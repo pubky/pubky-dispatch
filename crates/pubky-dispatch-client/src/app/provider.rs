@@ -745,7 +745,7 @@ impl App {
         if self.state.alarm.is_some() {
             return Ok(false);
         }
-        if self.state.own_doc.lists_removed(&me) {
+        if Self::own_unlisted_in(&self.state.own_doc, &me) {
             return Ok(!self.reader().exists(keys::GONE).await?);
         }
         if self.state.own_doc.generation() > self.state.meta.generation {
@@ -776,7 +776,7 @@ impl App {
             return Ok(ProviderStatus::Gone);
         }
         let me = self.state.meta.app_id;
-        if self.state.own_doc.lists_removed(&me) {
+        if Self::own_unlisted_in(&self.state.own_doc, &me) {
             self.mark_gone(GoneReason::NotCurrent).await?;
             return Ok(ProviderStatus::Gone);
         }
@@ -814,10 +814,18 @@ impl App {
             {
                 return Ok(status);
             }
+            if Self::own_unlisted_in(&self.state.own_doc, &me) {
+                self.mark_gone(GoneReason::NotCurrent).await?;
+                return Ok(ProviderStatus::Gone);
+            }
             if !self.provider_superseded() {
                 break;
             }
             let status = self.follow_generation().await?;
+            if Self::own_unlisted_in(&self.state.own_doc, &me) {
+                self.mark_gone(GoneReason::NotCurrent).await?;
+                return Ok(ProviderStatus::Gone);
+            }
             if !self.provider_superseded() {
                 return Ok(status);
             }
@@ -987,10 +995,10 @@ impl App {
                 self.give_up_move(&mv, freeze.as_ref()).await?;
                 return Ok(None);
             }
-            // A newer own document that removes the app, as the next service's directory
-            // brings it: the pass ends, and the read stops at it (`STATE.md`, "The provider
-            // change's loops").
-            if self.state.own_doc.lists_removed(&self.state.meta.app_id) {
+            // A newer own document that removes or drops the app, as the next service's
+            // directory brings it: the pass ends, and the read stops at it (`STATE.md`,
+            // "The provider change's loops").
+            if Self::own_unlisted_in(&self.state.own_doc, &self.state.meta.app_id) {
                 return Ok(None);
             }
             match self.move_step(&mut mv, freeze.as_ref()).await {
@@ -1100,7 +1108,9 @@ impl App {
                     // The read stops at the document that names it no more (`App::receive`).
                     Registering::NotHere => return Ok(None),
                 }
-                self.reregister(mv).await?;
+                if !self.reregister(mv).await? {
+                    return Ok(None);
+                }
                 mv.step = MoveStep::Registered;
                 mv.batch.clear();
                 self.save_move(mv).await?;
@@ -1605,12 +1615,16 @@ impl App {
                 // A newer own identity.json the directory brought removes the app or names
                 // another generation: nothing is registered here, and the read follows it.
                 Ok(super::renewal::Listed::NotCurrentHere) => return Ok(Registering::NotHere),
-                // The service holds no record of the app yet, so it answers nothing before
-                // the registration, the app's first call there (Dispatch wire 7.2): there is
-                // no entry, and the held record is the base. A refusal of the certificate
-                // the app presents, from a service that holds a record of it, refuses the
-                // registration for the same reason: nothing it would take goes out.
-                Err(error) if error.code() == Some(ErrorCode::NotCurrent) => {
+                // The service holds no record of the app yet, so it answers `403 not_current`
+                // without a verified head before the registration, the app's first call there
+                // (Dispatch wire 7.2): there is no entry, and the held record is the base. A
+                // refusal with a verified head comes from a service that holds a record of the
+                // app and refuses the certificate presented: propagate it so the caller handles
+                // it rather than settling the base as empty.
+                Err(error)
+                    if error.code() == Some(ErrorCode::NotCurrent)
+                        && self.client.latest_server_time().is_none() =>
+                {
                     Box::pin(self.settle_base(None, false)).await?;
                 }
                 Err(error) => return Err(error),
@@ -1670,18 +1684,33 @@ impl App {
     }
 
     /// Read the own entry in the next directory, then send the kept re-registration batch
-    /// (Dispatch spec 12.5 step 4, 3.6). An older key of the app shown as current is a
-    /// rollback of its registrations: reported, and the current key registered again. A key
-    /// no device of the app made is a compromise, or, while a restore asks about it,
-    /// unaccounted, the user asked ([`App::restore_asks_about`], Dispatch spec 12.4).
-    async fn reregister(&mut self, mv: &MoveRecord) -> Result<(), AppError> {
+    /// (Dispatch spec 12.5 step 4, 3.6). Returns `Ok(false)` when the directory's newer
+    /// `identity.json` removes/unlists the app or names another generation (nothing to do
+    /// here). A `403 not_current` without a verified head means the next service holds no
+    /// record of the app yet (Dispatch wire 7.2), so the kept registration batch proceeds as
+    /// the app's first call there. An older key of the app shown as current is a rollback of
+    /// its registrations: reported, and the current key registered again. A key no device of
+    /// the app made is a compromise, or, while a restore asks about it, unaccounted, the user
+    /// asked ([`App::restore_asks_about`], Dispatch spec 12.4).
+    async fn reregister(&mut self, mv: &MoveRecord) -> Result<bool, AppError> {
         let current = self
             .state
             .receive_keys
             .values()
             .next_back()
             .map(|held| (held.key.n, held.key.kid));
-        if let (Some(shown), Some((n, kid))) = (self.own_directory_key().await?, current)
+        let shown = match self.own_directory_key().await {
+            Ok(super::rotation::DirectoryKey::Key(shown)) => shown,
+            Ok(super::rotation::DirectoryKey::NotCurrentHere) => return Ok(false),
+            Err(error)
+                if error.code() == Some(ErrorCode::NotCurrent)
+                    && self.client.latest_server_time().is_none() =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if let (Some(shown), Some((n, kid))) = (shown, current)
             && shown.kid() != kid
         {
             if !self.state.known_kids.contains_key(&shown.kid())
@@ -1710,7 +1739,7 @@ impl App {
             }
         }
         if mv.batch.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let batch = Batch::from_body(mv.batch.clone())?;
         let proofs = match self.submit(&batch).await {
@@ -1742,7 +1771,7 @@ impl App {
             }
             self.commit(tx).await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The checks once the app follows the next service (Dispatch spec 12.5 step 4): the old

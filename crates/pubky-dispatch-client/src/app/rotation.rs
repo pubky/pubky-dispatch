@@ -35,6 +35,15 @@ use super::{App, AppError, DeviceKeys, HeldKeyOut, UserConfirmed};
 use crate::client::Batch;
 use crate::error::ClientError;
 
+/// What [`App::own_directory_key`] read from the own directory.
+pub(crate) enum DirectoryKey {
+    /// The app's current receive key record, if the directory shows one.
+    Key(Option<ReceiveKeyRecord>),
+    /// The directory's `identity.json` stopped the app here (removed, unlisted, or another
+    /// generation): nothing more to do at this service (Dispatch wire 7.4.10).
+    NotCurrentHere,
+}
+
 /// What a registration of the own app seen in the feed means for the read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RegistrationStep {
@@ -208,7 +217,14 @@ impl App {
             .and_then(|doc| ReceiveKeyRecord::verify(&doc, &self.state.cert).ok());
         let record = match named {
             Some(record) => Some(record),
-            None => self.own_directory_key().await?,
+            None => match self.own_directory_key().await? {
+                DirectoryKey::Key(record) => record,
+                DirectoryKey::NotCurrentHere => {
+                    return Err(
+                        Refusal::NotNow("the app is not current at this service".into()).into(),
+                    );
+                }
+            },
         };
         record.ok_or_else(|| {
             AppError::InvalidData(
@@ -331,16 +347,36 @@ impl App {
         chain.max(own)
     }
 
-    /// The own current receive key record from the directory, verified.
-    pub(crate) async fn own_directory_key(&mut self) -> Result<Option<ReceiveKeyRecord>, AppError> {
-        let result = self.client.directory(None).await;
-        let directory = self.take(result).await?;
+    /// Read the own directory for the app's current receive key record, taking any newer
+    /// `identity.json` the answer carries as [`App::take_directory_cert`] does (Dispatch
+    /// spec 12.5 step 4, Dispatch wire 7.4.10).
+    pub(crate) async fn own_directory_key(&mut self) -> Result<DirectoryKey, AppError> {
+        let (directory, head) = self.read_own_directory().await?;
+        let at = (head.generation == directory.identity.generation())
+            .then_some((head.generation, head.seq));
+        if directory.identity.version() > self.state.own_doc.version() {
+            self.take_own_copy_with(
+                directory.identity.clone(),
+                at,
+                Some(head.generation),
+                |_| Ok(()),
+            )
+            .await?;
+        }
+        if self.not_current_here().is_some() {
+            return Ok(DirectoryKey::NotCurrentHere);
+        }
+        if head.generation > self.state.meta.generation {
+            return Err(Self::later_generation_answer());
+        }
         let me = self.state.meta.app_id;
-        Ok(directory
-            .apps
-            .into_iter()
-            .find(|app| app.app_id == me)
-            .and_then(|app| app.receive_key))
+        Ok(DirectoryKey::Key(
+            directory
+                .apps
+                .into_iter()
+                .find(|app| app.app_id == me)
+                .and_then(|app| app.receive_key),
+        ))
     }
 
     /// A registration of the own app seen in the feed at `seq`, accepted at `at_ms`.

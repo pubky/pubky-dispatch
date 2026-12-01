@@ -10594,6 +10594,9 @@ enum Change {
 enum NothingHere {
     /// A newer own `identity.json` that removes the app, at the same generation.
     Removed,
+    /// A newer own `identity.json` that lists the app in neither `apps` nor `removed`
+    /// (standing "none", Dispatch wire 3.8), at the same generation.
+    Unlisted,
     /// A newer own `identity.json` of a later generation.
     LaterGeneration,
 }
@@ -10670,6 +10673,9 @@ async fn read_into_nothing_here(
                 distrust_from: w.clock.now_ms(),
             });
         }
+        NothingHere::Unlisted => {
+            body.apps.retain(|listed| listed.app_id != me);
+        }
         NothingHere::LaterGeneration => {
             let third = SigningKey::from_bytes(&seed("service/alice/third"));
             body.generation = 3;
@@ -10689,21 +10695,61 @@ async fn read_into_nothing_here(
 #[tokio::test]
 async fn test_provider_change_loops_end_on_every_answer_of_nothing_to_do() {
     // Every row of "The provider change's loops" with an answer of nothing to do here: the
-    // move and the loss, each meeting a removal at the same generation and a later
-    // generation in the next service's directory. Each loop ends: the read returns within
-    // two directory reads there, and nothing is registered there.
+    // move and the loss, each meeting a removal, an unlisted app (standing "none"), and a
+    // later generation in the next service's directory. Each loop reads the next service's
+    // directory at least once, returns within two reads there, registers nothing there, and
+    // ends with the expected outcome.
     for change in [Change::Move, Change::Loss] {
-        for answer in [NothingHere::Removed, NothingHere::LaterGeneration] {
+        for answer in [
+            NothingHere::Removed,
+            NothingHere::Unlisted,
+            NothingHere::LaterGeneration,
+        ] {
             let row = format!("{change:?}, {answer:?}");
-            let (router, _, read) = read_into_nothing_here(change, answer).await;
+            let (router, mut restored, read) = read_into_nothing_here(change, answer).await;
             let reads = directory_reads_at_next(&router);
-            assert!(reads <= 2, "{row}: {reads} directory reads: {read:?}");
+            assert!(
+                (1..=2).contains(&reads),
+                "{row}: expected 1..=2 directory reads at next, got {reads}: {read:?}"
+            );
             assert_eq!(ops_at_next(&router), 0, "{row}");
-            if let NothingHere::Removed = answer {
-                assert!(
-                    read.as_ref().is_ok_and(|report| report.stopped),
-                    "{row}: {read:?}"
-                );
+            match answer {
+                NothingHere::Removed | NothingHere::Unlisted => {
+                    let report = read.unwrap_or_else(|e| panic!("{row}: {e:?}"));
+                    assert!(report.stopped, "{row}");
+                    assert!(
+                        has(&report.events, |e| matches!(e, AppEvent::Removed)),
+                        "{row}: {:?}",
+                        report.events
+                    );
+                    // `own_identity_copy` stopped on the removal/unlisting (`feed.rs`) rather
+                    // than leaving only `receive_inner`'s check to catch it.
+                    assert!(restored.read_short, "{row}: own_identity_copy did not stop");
+                    assert_eq!(
+                        restored.follow_provider().await.unwrap(),
+                        ProviderStatus::Gone,
+                        "{row}"
+                    );
+                }
+                NothingHere::LaterGeneration => {
+                    assert!(
+                        matches!(&read, Err(AppError::Transport(_))),
+                        "{row}: expected transport error reaching generation 3, got {read:?}"
+                    );
+                    assert_eq!(restored.own_identity().generation(), 3, "{row}");
+                    assert_eq!(restored.state.meta.generation, 3, "{row}");
+                    let events = restored.take_events();
+                    assert!(
+                        has(&events, |e| matches!(
+                            e,
+                            AppEvent::ProviderChangeSuperseded {
+                                generation: 2,
+                                newer: 3,
+                            }
+                        )),
+                        "{row}: {events:?}"
+                    );
+                }
             }
         }
     }
@@ -10712,14 +10758,192 @@ async fn test_provider_change_loops_end_on_every_answer_of_nothing_to_do() {
 #[tokio::test]
 async fn test_move_after_a_restore_ends_when_the_next_service_removes_the_app() {
     // At the next service of a move, the directory brings a newer own document that removes
-    // the app at the same generation: the move's pass ends and the read stops, telling the
-    // removal, instead of reading that directory again and again.
-    let (router, _, read) = read_into_nothing_here(Change::Move, NothingHere::Removed).await;
+    // the app at the same generation: `own_identity_copy` stops the read (`read_short`), the
+    // move ends with `ProviderStatus::Gone`, and nothing is registered there.
+    let (router, mut restored, read) =
+        read_into_nothing_here(Change::Move, NothingHere::Removed).await;
     let report = read.unwrap();
     assert!(report.stopped);
     assert!(has(&report.events, |e| matches!(e, AppEvent::Removed)));
-    assert!(directory_reads_at_next(&router) <= 2);
+    assert!(restored.read_short);
+    assert_eq!(
+        restored.follow_provider().await.unwrap(),
+        ProviderStatus::Gone
+    );
+    let reads = directory_reads_at_next(&router);
+    assert!((1..=2).contains(&reads), "{reads}");
     assert_eq!(ops_at_next(&router), 0);
+}
+
+#[tokio::test]
+async fn test_move_reregister_directory_read_takes_newer_identity_doc() {
+    // When a non-restored app moves (`base_unsettled()` is false), `read_before_registering`
+    // skips its read and `reregister`'s own directory read (`own_directory_key`) is the only
+    // read at the next service. A newer `identity.json` there that removes the app, omits it
+    // (standing "none"), or names a later generation is taken and stops the registration
+    // before `mv.batch` is sent (Dispatch spec 12.5 step 4, Dispatch wire 7.4.10).
+    for answer in [
+        NothingHere::Removed,
+        NothingHere::Unlisted,
+        NothingHere::LaterGeneration,
+    ] {
+        let row = format!("reregister {answer:?}");
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join_on(
+            &w,
+            &router,
+            Arc::new(MemoryStore::new()),
+            w.protocol.clone(),
+            &[Permission::ReplyAdd],
+        )
+        .await;
+        let me = app.app_id();
+        app.receive(None).await.unwrap();
+        let n_key = next_key();
+        let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+        w.clock.advance_ms(1_000);
+        w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+        let next = w.dispatch.import_into(n_key.to_bytes());
+        router.add(NEXT, &next);
+        let second = publish_at(&w, &next, inbox, 2, None);
+        app.refresh_identity().await.unwrap();
+        // Deliver the newer document only to the next service.
+        let mut body = second.body().clone();
+        body.version += 1;
+        match answer {
+            NothingHere::Removed => {
+                body.apps.retain(|listed| listed.app_id != me);
+                body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                    app_id: me,
+                    distrust_from: w.clock.now_ms(),
+                });
+            }
+            NothingHere::Unlisted => {
+                body.apps.retain(|listed| listed.app_id != me);
+            }
+            NothingHere::LaterGeneration => {
+                let third = SigningKey::from_bytes(&seed("service/alice/third"));
+                body.generation = 3;
+                body.inbox = Inbox::new("https://third.example", third.verifying_key().to_bytes());
+            }
+        }
+        let later = IdentityDoc::sign(&w.alice, body).unwrap();
+        next.deliver_identity(&later).unwrap();
+        let status = app.follow_provider().await;
+        assert_eq!(directory_reads_at_next(&router), 1, "{row}");
+        assert_eq!(ops_at_next(&router), 0, "{row}");
+        match answer {
+            NothingHere::Removed | NothingHere::Unlisted => {
+                assert_eq!(status.unwrap(), ProviderStatus::Gone, "{row}");
+                assert!(app.read_short, "{row}");
+            }
+            NothingHere::LaterGeneration => {
+                assert!(
+                    matches!(&status, Err(AppError::Transport(_))),
+                    "{row}: {status:?}"
+                );
+                assert_eq!(app.own_identity().generation(), 3, "{row}");
+                assert_eq!(app.state.meta.generation, 3, "{row}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_move_to_destination_without_app_record_reaches_registration() {
+    // At a move's destination that holds no record of the app yet, `GET /directory` answers
+    // `403 not_current` without `Dispatch-Head` (Dispatch wire 7.2). Both a non-restored app
+    // (`reregister`) and a restored app (`read_before_registering` + `reregister`) treat that
+    // headless refusal as no entry there and proceed to send the kept registration batch,
+    // which is the app's first call at that service.
+    for restored_case in [false, true] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join_on(
+            &w,
+            &router,
+            Arc::new(MemoryStore::new()),
+            w.protocol.clone(),
+            &[Permission::ReplyAdd],
+        )
+        .await;
+        let me = app.app_id();
+        app.receive(None).await.unwrap();
+        let backup = app.backup().await.unwrap();
+        let n_key = next_key();
+        let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+        w.clock.advance_ms(1_000);
+        w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+        let next = w.dispatch.import_into(n_key.to_bytes());
+        // Drop the app's record and its registered kid at the destination so it holds no
+        // record of the app yet (first call must be its registration batch).
+        {
+            let mut inner = next.lock();
+            inner.apps.remove(&me);
+            inner.kids.clear();
+        }
+        router.add(NEXT, &next);
+        publish_at(&w, &next, inbox, 2, None);
+        let mut moving = if restored_case {
+            drop(app);
+            App::restore(
+                router.env(&w, Arc::new(MemoryStore::new())),
+                w.protocol.clone(),
+                World::config(),
+                &backup,
+            )
+            .await
+            .unwrap()
+        } else {
+            app
+        };
+        moving.refresh_identity().await.unwrap();
+        let report = moving.receive(None).await.unwrap();
+        assert!(!report.stopped, "restored={restored_case}: {report:?}");
+        assert_eq!(moving.state.meta.generation, 2, "restored={restored_case}");
+        assert!(
+            ops_at_next(&router) >= 1,
+            "restored={restored_case}: registration batch was not sent"
+        );
+        assert!(
+            next.lock()
+                .apps
+                .get(&me)
+                .and_then(|a| a.record.as_ref())
+                .is_some(),
+            "restored={restored_case}: destination did not record the app"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_unlisted_app_in_feed_stops_as_not_current() {
+    // An `identity.json` delivered in the feed that lists the app in neither `apps` nor
+    // `removed` (standing "none", Dispatch wire 3.8) stops the feed at that item, sets
+    // `read_short`, emits `AppEvent::Removed`, and marks the app gone.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::new(MemoryStore::new()),
+        w.protocol.clone(),
+        &[Permission::ReplyAdd],
+    )
+    .await;
+    let me = app.app_id();
+    app.receive(None).await.unwrap();
+    let mut body = app.own_identity().body().clone();
+    body.version += 1;
+    body.apps.retain(|listed| listed.app_id != me);
+    let unlisted = IdentityDoc::sign(&w.alice, body).unwrap();
+    w.dispatch.deliver_identity(&unlisted).unwrap();
+    // Keep the service returning the feed page so the app reads the identity delivery itself.
+    let report = app.receive(None).await.unwrap();
+    assert!(report.stopped);
+    assert!(has(&report.events, |e| matches!(e, AppEvent::Removed)));
+    assert_eq!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
 }
 
 #[tokio::test]

@@ -549,15 +549,16 @@ there, or failed, leaves. "Due" is a rebuild the next call runs, which tells the
 ### The provider change's loops
 
 Every loop a read can enter while it follows a provider change, with its exits. A step
-that answers "nothing to do here" (`Registering::NotHere`: the next service's newest
-`identity.json` removes the app or names another generation) ends its loop.
+that answers "nothing to do here" (`Registering::NotHere` or `DirectoryKey::NotCurrentHere`:
+the next service's newest `identity.json` removes or omits the app, or names another
+generation) ends its loop.
 
 | Loop | Each pass | Exits |
 |---|---|---|
 | `App::receive`, a read again after following | once | always |
-| `App::provider_step`'s passes | follows one generation | `FOLLOW_PASSES` passes; a pass with nothing newer |
-| `App::run_move_body` | one move step, which advances it or returns a status | a status; the move superseded (a later generation, a loss, another inbox); a newer document that removes the app; an error while not superseded |
-| `App::run_loss` | one loss step, which advances it | done; the list step left for after the feed; superseded; a newer document that removes the app or names another generation; an error while not superseded |
+| `App::provider_step`'s passes | follows one generation | `FOLLOW_PASSES` passes; a pass with nothing newer; a newer document that removes or omits the app (`ProviderStatus::Gone`) |
+| `App::run_move_body` | one move step, which advances it or returns a status | a status; the move superseded (a later generation, a loss, another inbox); a newer document that removes or omits the app; an error while not superseded |
+| `App::run_loss` | one loss step, which advances it | done; the list step left for after the feed; superseded; a newer document that removes or omits the app, or names another generation; an error while not superseded |
 | `App::loss_register`'s retry | one submit | accepted; a conflict without a registration; a conflict on the registration's own key |
 | the loss's reply grants | one batch, those peers dropped | no peer left |
 | the loss's re-sends | one protocol answered | every protocol answered |
@@ -567,11 +568,12 @@ that answers "nothing to do here" (`Registering::NotHere`: the next service's ne
 | a call the service answers with a timestamp to retry | one send | the retry's answer: one retry |
 | the roster's pending removals, at a loss | one stored document, past its key | none left |
 
-A `403 not_current` to the read before the registration at the next service counts as no
-entry there, and the registration goes (Dispatch wire 7.2). A refusal of the registration
-the app can't authenticate (a `403` without a verified head) ends the read with that error,
-and the next read tries again, as with a service that doesn't answer. Neither is a loop
-within a read.
+A `403 not_current` without a verified head to either directory read before the registration
+at the next service (`read_before_registering` or `reregister`) counts as no entry there, and
+the registration goes as the app's first call at that service (Dispatch wire 7.2). A refusal
+with a verified head, or a refusal of the registration the app can't authenticate (a `403`
+without a verified head), ends the read with that error, and the next read tries again, as
+with a service that doesn't answer. Neither is a loop within a read.
 
 Each "nothing to do here" answer is tested in the move and the loss loops, counting the
 next service's directory reads: the read returns within two.
