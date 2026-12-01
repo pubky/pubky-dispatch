@@ -1,8 +1,12 @@
 //! An in-memory service for the host's enrollment checks (Dispatch wire 7.4.1).
 
 use crate::environment::session;
+use crate::environment_fixtures::{SAMPLE_EXTRA_PATH, SAMPLE_PAIRED_PATH};
 use crate::signer::bind_signer;
-use crate::{HostHomeserver, HostStore, HostVault, Signer, SignerFfiError, protocol};
+use crate::{
+    AuthRequestInfo, HostHomeserver, HostStore, HostVault, SignedDocView, Signer, SignerFfiError,
+    protocol,
+};
 use pubky_dispatch_client::{
     clock::TestClock,
     store::StoreHandle,
@@ -132,6 +136,71 @@ impl FixtureService {
 
 /// The sample app the host programs approve: fixed test keys, which no production build has.
 const SAMPLE_APP_SECRETS: ([u8; 32], [u8; 32]) = ([2; 32], [3; 32]);
+
+/// A signed sample app request and its auth request, built from fixed test keys for the host
+/// programs only: no production build exports it (Dispatch wire 3.9).
+#[derive(Clone, uniffi::Record)]
+pub struct FixtureAppRequest {
+    /// The signed app request in carrying form (Dispatch wire 2.2, 3.9).
+    pub request: SignedDocView,
+    /// The non-secret auth request fields (Dispatch wire 3.9).
+    pub auth: AuthRequestInfo,
+    /// The fixed 32-byte test auth request secret (Dispatch wire 3.9).
+    pub auth_secret: Vec<u8>,
+    /// The 16-byte sample App ID (Dispatch wire 3.9).
+    pub app_id: Vec<u8>,
+}
+
+impl fmt::Debug for FixtureAppRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FixtureAppRequest(..)")
+    }
+}
+
+/// Build a signed sample app request from fixed test keys for the host programs (Dispatch wire
+/// 3.9). When `with_grant_paths` is true, requests both `sample-a:private-label` and `sample-b`
+/// with the sample protocol's two grant paths; otherwise requests `sample-a:private-label`
+/// alone. No production build exports it.
+#[uniffi::export]
+pub fn fixture_sample_app_request(
+    with_grant_paths: bool,
+) -> Result<FixtureAppRequest, SignerFfiError> {
+    let keys = AppKeys::from_secrets(SAMPLE_APP_SECRETS.0, SAMPLE_APP_SECRETS.1);
+    let record_path = app_record_path(&keys.app_id_bytes());
+    let (scopes, caps, secret) = if with_grant_paths {
+        (
+            vec!["sample-a:private-label".into(), "sample-b".into()],
+            format!("{record_path}:rw,{SAMPLE_EXTRA_PATH}:rw,{SAMPLE_PAIRED_PATH}:rw"),
+            [0x19; 32],
+        )
+    } else {
+        (
+            vec!["sample-a:private-label".into()],
+            format!("{record_path}:rw"),
+            [0x09; 32],
+        )
+    };
+    let auth = AuthRequest {
+        client_id: "app.example".into(),
+        client_key: [8; 32],
+        caps: caps.clone(),
+        secret,
+    };
+    let body = AppRequestBody::new(&keys, scopes, &auth);
+    let request = AppRequest::sign(&keys, body).map_err(|failure| SignerFfiError::InvalidData {
+        kind: (&failure).into(),
+    })?;
+    Ok(FixtureAppRequest {
+        request: request.signed().clone().into(),
+        auth: AuthRequestInfo {
+            client_id: auth.client_id.clone(),
+            client_key: auth.client_key.to_vec(),
+            caps,
+        },
+        auth_secret: secret.to_vec(),
+        app_id: keys.app_id_bytes().to_vec(),
+    })
+}
 
 #[uniffi::export]
 impl Signer {

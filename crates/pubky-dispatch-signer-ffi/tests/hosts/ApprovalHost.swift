@@ -1,0 +1,146 @@
+// The Swift host's checks of reviewing and approving an app request.
+import Foundation
+import PubkyDispatchSigner
+
+private let sampleExtraPath = "/pub/sample/extra.json"
+private let samplePairedPath = "/pub/sample/paired.json"
+
+/// Check app request review, declines, consent, approval and claim delivery (Dispatch spec 12.1).
+func checkApproval() async {
+    var completed = 0
+    func verify(_ condition: Bool, _ what: String) {
+        check(condition, what)
+        completed += 1
+    }
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    do {
+        try registerSampleProtocol()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = MemoryVault()
+        vault.importSeed()
+        try await step("approval: review, decline, consent, approve and claim delivery") {
+            let service = try FixtureService(seed: seed(), homeserver: MemoryHomeserver())
+            let signer = try await service.createSigner(vault: vault, store: FileStore(root),
+                                                        origin: "https://dispatch.example")
+            try await signer.resume()
+            let fixture = try fixtureSampleAppRequest(withGrantPaths: true)
+            let recordPath = String(fixture.auth.caps.split(separator: ":", maxSplits: 1)[0])
+
+            do {
+                _ = try await signer.review(request: fixture.request, auth: fixture.auth,
+                                            authSecret: Data(count: 31))
+                check(false, "short auth secret was accepted")
+            } catch SignerFfiError.InvalidInput {
+                verify(true, "short auth secret is invalid input")
+            }
+
+            do {
+                _ = try await signer.approved(requestHash: Data(count: 31))
+                check(false, "short request hash was accepted")
+            } catch SignerFfiError.InvalidInput {
+                verify(true, "short request hash is invalid input")
+            }
+
+            let review = try await signer.review(request: fixture.request, auth: fixture.auth,
+                                                 authSecret: fixture.authSecret)
+            let summary = try review.summary()
+            verify(String(reflecting: summary) == "AppReviewView(<redacted>)" &&
+                   Mirror(reflecting: summary).children.isEmpty,
+                   "review summary description and reflection are redacted")
+            verify(summary.appId == fixture.appId &&
+                   summary.requestHash == (try review.requestHash()) &&
+                   summary.scopes == ["sample-a:private-label", "sample-b"] &&
+                   summary.permissions == ["claims.read", "lists.read"] &&
+                   summary.keyed == ["sample-a:private-label"] &&
+                   !summary.renews &&
+                   summary.grantPaths.count == 2 &&
+                   summary.declined.isEmpty,
+                   "review summary matches request")
+
+            do {
+                try review.decline(paths: [recordPath])
+                check(false, "app record path was declined")
+            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _) {
+                verify(kind == .notDeclinable && (try review.declined().isEmpty),
+                       "app record path is not declinable")
+            }
+
+            do {
+                try review.decline(paths: [sampleExtraPath])
+                check(false, "declining extra alone succeeded")
+            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _) {
+                verify(kind == .protocolRule && (try review.declined().isEmpty),
+                       "protocol rule refuses declining extra alone")
+            }
+
+            try review.decline(paths: [samplePairedPath])
+            verify(try review.declined() == [samplePairedPath], "declining paired path succeeds")
+            let savedConsent = try review.consent()
+
+            let otherFixture = try fixtureSampleAppRequest(withGrantPaths: false)
+            let other = try await signer.review(request: otherFixture.request, auth: otherFixture.auth,
+                                                authSecret: otherFixture.authSecret)
+            do {
+                try other.applyConsent(consent: savedConsent)
+                check(false, "mismatched consent was applied")
+            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _) {
+                verify(kind == .approvalChanged && (try other.declined().isEmpty),
+                       "mismatched consent reports approval changed")
+            }
+
+            let fresh = try await signer.review(request: fixture.request, auth: fixture.auth,
+                                                authSecret: fixture.authSecret)
+            do {
+                try fresh.applyConsent(consent: Data("not-json".utf8))
+                check(false, "unreadable consent was applied")
+            } catch SignerFfiError.InvalidInput {
+                verify(true, "unreadable consent is invalid input")
+            }
+            try fresh.applyConsent(consent: savedConsent)
+            verify(try fresh.declined() == [samplePairedPath], "saved consent reapplies declines")
+
+            let approved = try await fresh.approve()
+            do {
+                _ = try await fresh.approve()
+                check(false, "consumed review was approved twice")
+            } catch SignerFfiError.InvalidInput {
+                verify(true, "consumed review cannot be approved twice")
+            }
+
+            verify(String(reflecting: approved) == "ApprovedRequestView(<redacted>)" &&
+                   Mirror(reflecting: approved).children.isEmpty,
+                   "approved request description and reflection are redacted")
+            verify(approved.appId == fixture.appId &&
+                   approved.caps == "\(recordPath):rw,\(sampleExtraPath):rw" &&
+                   !approved.caps.contains(samplePairedPath) &&
+                   !approved.claim.isEmpty,
+                   "approved request omits declined path and carries claim")
+
+            let held = try await signer.approved(requestHash: approved.request)
+            verify(held == approved, "signer.approved returns the held claim")
+            try await signer.claimDelivered(requestHash: approved.request)
+            verify(try await signer.approved(requestHash: approved.request) == nil,
+                   "claim_delivered drops the held claim")
+            try await signer.claimDelivered(requestHash: approved.request)
+
+            let kept = try await signer.review(request: otherFixture.request, auth: otherFixture.auth,
+                                               authSecret: otherFixture.authSecret)
+            verify(try kept.summary().renews, "second request for listed keys is a renewal")
+            try await signerEnd(signer)
+            verify(try kept.summary().appId == otherFixture.appId,
+                   "kept review still reads after close")
+            do {
+                _ = try await kept.approve()
+                check(false, "kept review approved on closed signer")
+            } catch SignerFfiError.InvalidInput(let reason) {
+                verify(reason == "the signer is closed", "kept review approve is refused as closed")
+            }
+        }
+        check(completed == 18, "every approval check ran")
+    } catch {
+        check(false, "unexpected signer approval failure")
+    }
+}

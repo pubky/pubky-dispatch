@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroize;
 
 use super::{AppCert, IdentityDoc, check_tag, decode, encode, fmt};
 use crate::enc::{app_id_bytes, hash, serde_b64, unb64_array, x25519_low_order, zbase32_encode};
@@ -73,6 +74,12 @@ impl std::fmt::Debug for AuthRequest {
             .field("client_id", &self.client_id)
             .field("caps", &self.caps)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for AuthRequest {
+    fn drop(&mut self) {
+        self.secret.zeroize();
     }
 }
 

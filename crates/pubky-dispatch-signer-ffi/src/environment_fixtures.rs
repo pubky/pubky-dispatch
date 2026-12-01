@@ -2,8 +2,12 @@
 
 use crate::{SignerFfiError, register_protocols};
 use pubky_dispatch_core::scopes::{Permission, split};
-use pubky_dispatch_signer::{Protocol, ScopeDef};
+use pubky_dispatch_signer::{GrantPath, Protocol, ScopeDef};
 use std::sync::{Arc, OnceLock};
+
+/// Sample protocol grant paths added when `sample-b` is requested (Dispatch spec 3.4).
+pub(crate) const SAMPLE_EXTRA_PATH: &str = "/pub/sample/extra.json";
+pub(crate) const SAMPLE_PAIRED_PATH: &str = "/pub/sample/paired.json";
 
 /// A protocol with one keyed scope and one dependent scope (Dispatch spec 3.2).
 pub(crate) struct Sample;
@@ -33,6 +37,37 @@ impl Protocol for Sample {
             permissions.push(Permission::ListsRead);
         }
         permissions
+    }
+
+    fn grant_paths(&self, _app_id: &[u8; 16], scopes: &[&str]) -> Vec<GrantPath> {
+        if !owns(scopes, "sample-b") {
+            return Vec::new();
+        }
+        vec![
+            GrantPath {
+                path: SAMPLE_EXTRA_PATH.into(),
+                purpose: "optional extra sample data".into(),
+            },
+            GrantPath {
+                path: SAMPLE_PAIRED_PATH.into(),
+                purpose: "paired sample data that requires extra".into(),
+            },
+        ]
+    }
+
+    fn check_grant_paths(
+        &self,
+        _app_id: &[u8; 16],
+        scopes: &[&str],
+        allowed: &[&str],
+    ) -> Result<(), String> {
+        if owns(scopes, "sample-b")
+            && allowed.contains(&SAMPLE_PAIRED_PATH)
+            && !allowed.contains(&SAMPLE_EXTRA_PATH)
+        {
+            return Err("paired sample data requires extra sample data".into());
+        }
+        Ok(())
     }
 }
 

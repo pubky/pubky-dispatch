@@ -29,8 +29,9 @@
 //! the bindings' own runtime, never on the thread the host calls from: a host thread only
 //! waits for the answer. A handle's own reads of what it already holds are synchronous: they
 //! run on the caller's thread, take no signer's turn and answer at once. They are a signer's
-//! `status`, `identity` and `install_id`, an alert's `facts` and `names_app`, and a keyring's
-//! public key and Pubky ID. Synchronous host callbacks, such as the
+//! `status`, `identity` and `install_id`, an alert's `facts` and `names_app`, a reviewed app's
+//! `summary`, `request_hash`, `declined`, `decline`, `consent` and `apply_consent`, and a
+//! keyring's public key and Pubky ID. Synchronous host callbacks, such as the
 //! vault's, run on the runtime's pool of ten blocking threads, never on the two workers
 //! that serve the network and the timers. A signer's call has one of those threads to
 //! itself while it runs, on which its vault callbacks run too, and takes one more for each
@@ -78,6 +79,7 @@
 mod alerts;
 #[cfg(feature = "test-fixtures")]
 mod app_fixtures;
+mod approval;
 mod environment;
 #[cfg(feature = "test-fixtures")]
 mod environment_fixtures;
@@ -102,6 +104,7 @@ mod vault;
 pub use alerts::*;
 #[cfg(feature = "test-fixtures")]
 pub use app_fixtures::*;
+pub use approval::*;
 pub use environment::*;
 #[cfg(feature = "test-fixtures")]
 pub use environment_fixtures::*;
