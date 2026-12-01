@@ -7,12 +7,9 @@ use serde_json::json;
 use super::Refusal;
 use super::body::{InviteCodePut, KeyBundlePut, OpBody, OpKind, RecordPut};
 use crate::enc::carrying;
-use crate::error::{Error, Result};
+use crate::error::Error;
 use crate::http::ErrorCode;
-use crate::json::parse_json;
-use crate::records::{
-    AppCert, AppRecord, IdentityDoc, ReceiveKeyBody, ReceiveKeyRecord, check_suite_keys,
-};
+use crate::records::{AppCert, AppRecord, IdentityDoc, ReceiveKeyRecord};
 use crate::scopes::Permission;
 use crate::sig::SignedDoc;
 
@@ -173,19 +170,7 @@ pub fn check_shape(body: &OpBody) -> std::result::Result<(), Refusal> {
             Ok(())
         }
         OpKind::ReceiveKeyPut { record } => {
-            let shape = || -> Result<()> {
-                ReceiveKeyRecord::check_size(record)?;
-                let value: serde_json::Value = parse_json(&record.body_bytes()?)?;
-                let read: ReceiveKeyBody = serde_json::from_value(value)?;
-                if crate::enc::x25519_low_order(&read.x25519) {
-                    return crate::error::invalid("Dispatch wire 3.4: a key of low order");
-                }
-                if let Some(keys) = &read.suite_keys {
-                    check_suite_keys(keys)?;
-                }
-                Ok(())
-            };
-            shape().map_err(|e| Refusal::bad_request(reason(e)))
+            ReceiveKeyRecord::check_shape(record).map_err(|e| Refusal::bad_request(reason(e)))
         }
         OpKind::KeyBundlePut(put) => {
             // Data epochs start at 1 (Dispatch spec 4.3), and a part's range runs from its
@@ -555,7 +540,7 @@ mod tests {
     use crate::keys::{AppKeys, ReceiveKey};
     use crate::ops::body::{BatchRef, IdInputs, RecordPut, RecordVersion};
     use crate::records::KeyBundle;
-    use crate::records::{AppCertBody, AppRecordBody, DEFAULT_CERT_LIFETIME_MS};
+    use crate::records::{AppCertBody, AppRecordBody, DEFAULT_CERT_LIFETIME_MS, ReceiveKeyBody};
     use crate::sealed::SealedValue;
 
     const ISSUED: u64 = 1_767_225_600_000;
@@ -1058,6 +1043,33 @@ mod tests {
                 .status(),
             400
         );
+        // Missing `v`, missing `kind`, or an unknown member is `400 bad_request` at shape check
+        // before signature verification (Dispatch wire 1.1, 3.4, 6.4 step 9).
+        let base_val: serde_json::Value =
+            serde_json::from_slice(&record.signed().body_bytes().unwrap()).unwrap();
+        for bad_val in [
+            {
+                let mut v = base_val.clone();
+                v.as_object_mut().unwrap().remove("v");
+                v
+            },
+            {
+                let mut v = base_val.clone();
+                v.as_object_mut().unwrap().remove("kind");
+                v
+            },
+            {
+                let mut v = base_val.clone();
+                v["extra"] = serde_json::json!(1);
+                v
+            },
+        ] {
+            let bad_doc = SignedDoc::from_parts(&serde_json::to_vec(&bad_val).unwrap(), &[0u8; 64]);
+            let refusal =
+                check_shape(&body(OpKind::ReceiveKeyPut { record: bad_doc })).unwrap_err();
+            assert_eq!(refusal.status(), 400);
+            assert_eq!(refusal.code, ErrorCode::BadRequest);
+        }
     }
 
     fn app_record(updated_at: u64, accepts: Vec<String>) -> AppRecord {

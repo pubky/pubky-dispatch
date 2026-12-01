@@ -8,7 +8,7 @@ use super::{
 };
 use crate::enc::{kid, serde_b64, x25519_low_order};
 use crate::error::{Result, invalid};
-use crate::json::reject_unknown_members;
+use crate::json::{parse_json, reject_unknown_members};
 use crate::keys::{AppKeys, ReceiveKey};
 use crate::labels;
 use crate::sig::SignedDoc;
@@ -68,17 +68,10 @@ impl ReceiveKeyBody {
         }
     }
 
-    /// Check the record for the app `cert` certifies (Dispatch wire 3.4): its identity and App
-    /// ID, `kid` derived from `x25519`, a key not of low order, and `suite_keys`, whose kids
+    /// Check the record's fields that don't depend on the certificate (Dispatch wire 3.4):
+    /// `kid` derived from `x25519`, a key not of low order, and `suite_keys`, whose kids
     /// differ from `kid`.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::Error::Invalid`] naming the first rule that fails.
-    pub fn check(&self, cert: &AppCert) -> Result<()> {
-        if self.identity != cert.identity() || self.app_id != cert.app_id() {
-            return invalid("Dispatch wire 3.4: identity and app_id aren't the certificate's");
-        }
+    fn check_fields(&self) -> Result<()> {
         if kid(&self.x25519) != self.kid {
             return invalid("Dispatch wire 3.4: kid isn't derived from x25519");
         }
@@ -92,6 +85,20 @@ impl ReceiveKeyBody {
             }
         }
         Ok(())
+    }
+
+    /// Check the record for the app `cert` certifies (Dispatch wire 3.4): its identity and App
+    /// ID, `kid` derived from `x25519`, a key not of low order, and `suite_keys`, whose kids
+    /// differ from `kid`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Invalid`] naming the first rule that fails.
+    pub fn check(&self, cert: &AppCert) -> Result<()> {
+        if self.identity != cert.identity() || self.app_id != cert.app_id() {
+            return invalid("Dispatch wire 3.4: identity and app_id aren't the certificate's");
+        }
+        self.check_fields()
     }
 
     /// The body's exact JSON bytes, as its app writes them.
@@ -127,6 +134,24 @@ impl ReceiveKeyRecord {
             MAX_RECEIVE_KEY_BODY_BYTES,
             "Dispatch wire 3.4",
         )
+    }
+
+    /// Check a receive key record's shape without checking its signature or its certificate
+    /// (Dispatch wire 1.1, 3.4, 6.4 step 9): the body size cap ([`Self::check_size`]), strict
+    /// JSON with no unknown members, `v: 1`, `kind`, well-formed fields, `kid` derived from
+    /// `x25519`, a key not of low order, and `suite_keys`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Invalid`] naming the first rule that fails.
+    pub fn check_shape(signed: &SignedDoc) -> Result<()> {
+        Self::check_size(signed)?;
+        let value = parse_json(&signed.body_bytes()?)?;
+        reject_unknown_members(&value, &RECEIVE_KEY_MEMBERS, "a receive key record")?;
+        reject_unknown_suite_key_members(&value)?;
+        check_tag(&value, RECEIVE_KEY_KIND, "Dispatch wire 3.4")?;
+        let body: ReceiveKeyBody = decode(value)?;
+        body.check_fields()
     }
 
     /// Sign a record with the app's signing key, for the app `cert` certifies.
@@ -351,5 +376,41 @@ mod tests {
             MAX_RECEIVE_KEY_BODY_BYTES
         );
         assert!(ReceiveKeyRecord::verify(record.signed(), &c).is_ok());
+    }
+
+    #[test]
+    fn test_receive_key_check_shape_checks_tag_unknown_members_and_kid() {
+        let unsigned = |v: &serde_json::Value| {
+            SignedDoc::from_parts(&serde_json::to_vec(v).unwrap(), &[0; 64])
+        };
+        assert!(ReceiveKeyRecord::check_shape(&unsigned(&value())).is_ok());
+
+        let mut no_v = value();
+        no_v.as_object_mut().unwrap().remove("v");
+        assert!(matches!(
+            ReceiveKeyRecord::check_shape(&unsigned(&no_v)),
+            Err(crate::Error::Invalid(_))
+        ));
+
+        let mut no_kind = value();
+        no_kind.as_object_mut().unwrap().remove("kind");
+        assert!(matches!(
+            ReceiveKeyRecord::check_shape(&unsigned(&no_kind)),
+            Err(crate::Error::Invalid(_))
+        ));
+
+        let mut extra = value();
+        extra["future"] = serde_json::json!(1);
+        assert!(matches!(
+            ReceiveKeyRecord::check_shape(&unsigned(&extra)),
+            Err(crate::Error::Invalid(_))
+        ));
+
+        let mut wrong_kid = value();
+        wrong_kid["kid"] = serde_json::json!(crate::enc::b64(&[0; 8]));
+        assert!(matches!(
+            ReceiveKeyRecord::check_shape(&unsigned(&wrong_kid)),
+            Err(crate::Error::Invalid(_))
+        ));
     }
 }
