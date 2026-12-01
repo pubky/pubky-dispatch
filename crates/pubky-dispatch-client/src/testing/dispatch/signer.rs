@@ -1130,20 +1130,23 @@ impl Inner {
     /// revoked from the enrollment's time.
     pub(super) fn apps_answer(&self) -> Answer {
         let mut ids: BTreeSet<[u8; 16]> = self.apps.keys().copied().collect();
-        ids.extend(self.kept_app_ids.iter().copied());
+        let kept_set: BTreeSet<[u8; 16]> = self.kept_app_ids.iter().copied().collect();
+        ids.extend(kept_set.iter().copied());
         if let Some(doc) = &self.doc {
             ids.extend(doc.body().apps.iter().map(|a| a.app_id));
         }
+        let current = self.current_app_ids();
         let apps: Vec<Value> = ids
             .iter()
             .map(|id| {
                 let held = self.apps.get(id);
-                let enrolled_kept = self.kept_app_ids.contains(id);
+                let enrolled_kept = kept_set.contains(id);
                 let kept = enrolled_kept || held.is_some_and(|a| a.departed);
                 let listed = self
                     .doc
                     .as_ref()
                     .is_some_and(|d| d.listed_cert(id).is_some());
+                let (unread_entries, sole_target_unread) = self.unread_counts_with(id, &current);
                 let ranges: Vec<Value> = self
                     .bundles
                     .get(id)
@@ -1174,8 +1177,8 @@ impl Inner {
                         .map(|(at, _)| pubky_dispatch_core::time::rfc3339(at)),
                     "awaiting_rotation": held.is_some_and(|a| a.departed_at.is_some() && !a.rotated),
                     "open_attempts": self.open_attempts(id),
-                    "unread_entries": self.unread_counts(id).0,
-                    "sole_target_unread": self.unread_counts(id).1,
+                    "unread_entries": unread_entries,
+                    "sole_target_unread": sole_target_unread,
                     "record_cert": held.and_then(|a| a.cert.as_ref()).map(|c| b64(&c.hash())),
                     "record_at": held.and_then(|a| a.record_at).map(pubky_dispatch_core::time::rfc3339),
                     "lagging": held.is_some_and(|a| a.lagging),

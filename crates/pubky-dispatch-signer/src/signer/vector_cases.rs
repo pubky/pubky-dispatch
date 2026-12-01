@@ -1154,26 +1154,58 @@ async fn test_vectors_old_signer_signs_nothing_over_the_cap_but_a_removal() {
     assert!(near_limit(&old.signer));
 }
 
-/// A removal cannot discard the renewal history of a listed app (Dispatch wire 3.3).
+/// A removal cannot discard the renewal history of a listed app (Dispatch wire 3.3). When only
+/// a future move's enrollment exceeds the cap (the removal's own delivery fits), the removal
+/// still goes through, keeps the listed app's history, and raises `IdentityNearLimit`; when
+/// even the removal's own delivery exceeds the cap (as on a document filled by a non-compliant
+/// signer), the removal is refused with `SizedBody::Delivery`.
 #[tokio::test]
 async fn test_removal_refuses_when_only_listed_history_exceeds_cap() {
+    let keys = load("keys.json");
+    let phone = app_keys(&keys, "phone").app_id_bytes();
+
+    // 1,300 closed entries of `wallet`: delivery fits, future move's enrollment exceeds cap.
+    // Revoking `phone` succeeds without discarding `wallet`'s listed history and raises the
+    // near-limit alert; subsequent growth is still refused.
     let mut old = old_signer().await;
     let before = with_renewed(&mut old, 1_300, Some(VECTOR_START_MS)).await;
-    let phone = app_keys(&load("keys.json"), "phone").app_id_bytes();
-    let refused = old
+    let removed = old
+        .signer
+        .revoke(phone, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    assert_eq!(removed.body().renewed, before.body().renewed);
+    assert!(removed.listed_cert(&phone).is_none());
+    assert!(near_limit(&old.signer));
+    assert!(matches!(
+        old.signer.set_record_max_age(Some(60)).await,
+        Err(SignerError::Refused(Refusal::IdentityTooLarge {
+            body: SizedBody::Enrollment,
+            ..
+        }))
+    ));
+
+    // 1,560 closed entries of `wallet`: even the removal's own delivery exceeds 256 KiB.
+    // The signer still cannot discard `wallet`'s listed history and refuses on Delivery.
+    let mut over = old_signer().await;
+    let before_over = with_renewed(&mut over, 1_560, Some(VECTOR_START_MS)).await;
+    let refused = over
         .signer
         .revoke(phone, None, UserConfirmed::shown_and_confirmed())
         .await
         .unwrap_err();
     assert!(matches!(
         refused,
-        SignerError::Refused(Refusal::IdentityTooLarge { .. })
+        SignerError::Refused(Refusal::IdentityTooLarge {
+            body: SizedBody::Delivery,
+            ..
+        })
     ));
     assert_eq!(
-        old.dispatch.identity_doc().unwrap().signed(),
-        before.signed()
+        over.dispatch.identity_doc().unwrap().signed(),
+        before_over.signed()
     );
-    assert!(near_limit(&old.signer));
+    assert!(near_limit(&over.signer));
 }
 
 /// A new signer taking over an identity near the size a delivery may carry is told at its
@@ -1359,14 +1391,15 @@ async fn test_vectors_old_signer_closes_a_reduction_within_the_headroom() {
     }
 }
 
-/// The measure of `body`, built on `prev`, that comes nearest its cap, as the signer judges
-/// it.
+/// The measure of `body`, priced conservatively with full `prev` and `MAX_INT` counters,
+/// that comes nearest its cap, as the signer judges it (Dispatch wire 3.3, 3.7).
 fn binding(
     signer: &Signer,
     body: &pubky_dispatch_core::records::IdentityBody,
-    prev: Option<[u8; 32]>,
+    _prev: Option<[u8; 32]>,
 ) -> super::Measure {
-    super::measures(&signer.state, body, prev)
+    let priced = super::priced_for_removal(body);
+    super::measures(&signer.state, &priced, Some([0; 32]))
         .unwrap()
         .into_iter()
         .max_by(|a, b| (a.bytes * b.limit).cmp(&(b.bytes * a.limit)))
@@ -1614,7 +1647,8 @@ async fn at_the_edge(old: &mut OldSigner, lo: usize, hi: usize) -> (IdentityDoc,
     let mut six = five.body().clone();
     six.version = 6;
     six.record_max_age = Some(60);
-    let measure = enrollment_measure(old, &six, five.hash());
+    let measure = binding(&old.signer, &six, Some(five.hash()));
+    assert_eq!(measure.body, SizedBody::Enrollment);
     assert!(measure.bytes + lo <= measure.limit && measure.bytes + hi >= measure.limit);
     let six = old.signer.set_record_max_age(Some(60)).await.unwrap();
     (six, super::enrollment_limit().unwrap())
@@ -1882,7 +1916,8 @@ async fn reduction_at_the_edge(old: &mut OldSigner) -> ([u8; 16], CertChange) {
         )
         .await
         .unwrap();
-    let measure = enrollment_measure(old, &renewing(five.body()), five.hash());
+    let measure = binding(&old.signer, &renewing(five.body()), Some(five.hash()));
+    assert_eq!(measure.body, SizedBody::Enrollment);
     assert!(measure.bytes + 16 <= measure.limit && measure.bytes + 20 >= measure.limit);
     old.clock.set_ms(VECTOR_START_MS + 2 * 60_000);
     let change = CertChange {
@@ -1983,4 +2018,339 @@ async fn test_vectors_old_signer_refuses_a_recovery_over_the_cap_before_enrollin
     assert_eq!(old.transport.requests().len(), sent, "nothing sent");
     assert!(old.signer.flow.is_none());
     assert!(!old.signer.state.recovering);
+}
+
+/// An identity with 1,385 removed apps recovering at a valid 261-byte origin: its own loss
+/// enrollment (~55.9 KiB) and its conservatively priced delivery (~154.3 KiB) fit their 256 KiB
+/// caps, while a projected cooperative move's enrollment exceeds 256 KiB. Provider-loss recovery
+/// is judged only by its own requests, so it succeeds, raises `IdentityNearLimit`, refuses
+/// subsequent growth, allows removals and purges, and allows growth again once purges restore
+/// move room (Dispatch spec 12.5, 12.6, 19 question 26; Dispatch wire 3.3, 3.7).
+#[tokio::test]
+async fn test_provider_loss_with_1385_removed_apps_and_261_byte_origin() {
+    // Valid 261-byte origin: "https://" (8) + 247-char domain + ":65535" (6) = 261 bytes.
+    let origin_261 = size_origin(247);
+    assert_eq!(origin_261.len(), 261);
+    let mut old = Box::pin(old_signer_at(&origin_261)).await;
+    let v3 = old.signer.identity_doc().unwrap().unwrap();
+    let keys = load("keys.json");
+    let phone = app_keys(&keys, "phone").app_id_bytes();
+    let mut body = v3.body().clone();
+    body.version = 4;
+    // Keep only `phone` listed and populate 1,385 removed apps (with matching tombstones).
+    body.apps.retain(|a| a.app_id == phone);
+    body.removed.clear();
+    body.renewed.clear();
+    old.signer.state.tombstones.clear();
+    for n in 0..1_385u128 {
+        let app_id = (10_000 + n).to_be_bytes();
+        body.removed.push(pubky_dispatch_core::records::RemovedApp {
+            app_id,
+            distrust_from: VECTOR_START_MS,
+        });
+        old.signer.state.tombstones.push(app_id);
+    }
+    let v4 = IdentityDoc::sign(&old.key, body).unwrap();
+    old.dispatch.deliver_identity(&v4).unwrap();
+    old.signer
+        .delivered(
+            old.signer.service().unwrap(),
+            v4.signed().clone(),
+            Some(v3.hash()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Check the exact three sizes before declaring loss.
+    let mut recovery_preview = v4.body().clone();
+    recovery_preview.version = 5;
+    recovery_preview.generation = 2;
+    recovery_preview.recovery_from = Some(1);
+    recovery_preview.inbox.url = origin_261.clone();
+    let loss_enroll = super::loss_enrollment_measure(&old.signer.state, &recovery_preview)
+        .unwrap()
+        .unwrap();
+    let priced_delivery =
+        super::delivery_measure(&super::priced_for_removal(&recovery_preview), Some([0; 32]))
+            .unwrap()
+            .unwrap();
+    let move_enroll = super::move_enrollment_measure(
+        &old.signer.state,
+        &super::priced_for_removal(&recovery_preview),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(loss_enroll.bytes < 60_000 && loss_enroll.bytes <= loss_enroll.limit);
+    assert!(
+        priced_delivery.bytes < 160_000
+            && priced_delivery.bytes + super::CAP_HEADROOM <= priced_delivery.limit
+    );
+    assert!(
+        move_enroll.bytes > move_enroll.limit,
+        "projected move enrollment must exceed cap: {} vs {}",
+        move_enroll.bytes,
+        move_enroll.limit
+    );
+
+    // Lose the account and recover at the 261-byte origin.
+    old.dispatch.lose_identity();
+    let recovered = old
+        .signer
+        .declare_provider_loss(&origin_261, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    assert_eq!(recovered.generation(), 2);
+    assert_eq!(recovered.inbox().url, origin_261);
+    assert!(near_limit(&old.signer));
+
+    // Growing changes are refused while projected move enrollment exceeds the cap.
+    assert!(matches!(
+        old.signer.set_record_max_age(Some(60)).await,
+        Err(SignerError::Refused(Refusal::IdentityTooLarge {
+            body: SizedBody::Enrollment,
+            ..
+        }))
+    ));
+
+    // Removing a listed app still succeeds (never refused for a future move's enrollment).
+    let removed = old
+        .signer
+        .revoke(phone, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    assert!(removed.listed_cert(&phone).is_none());
+    assert!(near_limit(&old.signer));
+
+    // Purging a removed app succeeds even while over the move cap.
+    let first_removed = old.signer.identity_doc().unwrap().unwrap().body().removed[0].app_id;
+    let after_one_purge = old.signer.purge_removed(first_removed).await.unwrap();
+    assert_eq!(after_one_purge.body().removed.len(), 1_385);
+
+    // Once enough removed entries are purged so `SizeCheck::Growing` fits again, growing
+    // changes succeed. Drop all but one excess entry and purge that last one through the API.
+    let current = old.signer.identity_doc().unwrap().unwrap();
+    let mut trimmed = current.body().clone();
+    trimmed.version += 1;
+    while trimmed.removed.len() > 1 {
+        let mut next = trimmed.clone();
+        next.removed.pop();
+        if super::Signer::over_limit(&old.signer.state, &next, super::SizeCheck::Growing)
+            .unwrap()
+            .is_none()
+        {
+            break;
+        }
+        trimmed = next;
+    }
+    assert!(
+        super::Signer::over_limit(&old.signer.state, &trimmed, super::SizeCheck::Growing)
+            .unwrap()
+            .is_some()
+    );
+    let trimmed_doc = IdentityDoc::sign(&old.key, trimmed).unwrap();
+    old.dispatch.deliver_identity(&trimmed_doc).unwrap();
+    old.signer
+        .delivered(
+            old.signer.service().unwrap(),
+            trimmed_doc.signed().clone(),
+            Some(current.hash()),
+            None,
+        )
+        .await
+        .unwrap();
+    let last_excess = trimmed_doc.body().removed.last().unwrap().app_id;
+    old.signer.purge_removed(last_excess).await.unwrap();
+    let grown = old.signer.set_record_max_age(Some(60)).await.unwrap();
+    assert_eq!(grown.body().record_max_age, Some(60));
+}
+
+/// A provider-loss recovery whose own loss enrollment (tombstones without `identity_doc`)
+/// exceeds `POST /enroll`'s 256 KiB cap is refused before anything is sent (Dispatch spec 12.6
+/// step 1; Dispatch wire 3.7, 7.1).
+#[tokio::test]
+async fn test_provider_loss_refuses_when_own_loss_enrollment_exceeds_cap() {
+    let mut old = old_signer().await;
+    // Each tombstone adds 29 bytes to enrollment JSON (~38.7 bytes base64url): 7,000 exceeds
+    // 256 KiB even without `identity_doc`.
+    for n in 0..7_000u128 {
+        old.signer.state.tombstones.push((50_000 + n).to_be_bytes());
+    }
+    old.dispatch.lose_identity();
+    let sent = old.transport.requests().len();
+    let refused = old
+        .signer
+        .declare_provider_loss(
+            "https://replacement.example",
+            UserConfirmed::shown_and_confirmed(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            SignerError::Refused(Refusal::IdentityTooLarge {
+                body: SizedBody::Enrollment,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(old.transport.requests().len(), sent, "nothing sent");
+    assert!(old.signer.flow.is_none());
+    assert!(!old.signer.state.recovering);
+}
+
+/// Hand-over and take-over size rules (Dispatch spec 12.8; Dispatch wire 3.3, 3.7):
+/// - The sending signer refuses to seal a hand-over when the document lacks removal room.
+/// - The receiving signer always takes a handed-over document (even one over the move cap),
+///   measures it, raises `IdentityNearLimit`, refuses growth until room exists, and still
+///   allows removals.
+#[tokio::test]
+async fn test_hand_over_checks_removal_room_and_take_over_accepts_and_refuses_growth() {
+    // 1. Sending signer refuses when delivery lacks removal room (1,560 entries > 256 KiB).
+    let mut over = old_signer().await;
+    with_renewed(&mut over, 1_560, Some(VECTOR_START_MS)).await;
+    let sent = over.transport.requests().len();
+    let refused = over
+        .signer
+        .hand_over_to(over.phone, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            SignerError::Refused(Refusal::IdentityTooLarge {
+                body: SizedBody::Delivery,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        over.transport
+            .requests()
+            .iter()
+            .skip(sent)
+            .all(|r| !(r.method == "PUT" && r.path_and_query.ends_with("/handover"))),
+        "no hand-over offer sealed or stored"
+    );
+    assert!(over.signer.flow.is_none());
+
+    // 2. Document leaves removal room (~223 KiB delivery) while over the move cap (1,300
+    // entries of `wallet`). Sending signer seals it; receiving signer always accepts, raises
+    // `IdentityNearLimit`, refuses growth, and allows removal.
+    let mut old = old_signer().await;
+    with_renewed(&mut old, 1_300, Some(VECTOR_START_MS)).await;
+    old.signer
+        .hand_over_to(old.phone, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    let keys = load("keys.json");
+    let alice = old.key.public();
+    let v3 = IdentityDoc::verify(&document("alice identity.json"), &alice).unwrap();
+    let phone = super::ReceivingApp {
+        keys: app_keys(&keys, "phone"),
+        cert: AppCert::verify(&document("phone certificate"), &alice).unwrap(),
+        origin: v3.inbox().url.clone(),
+        service_key: v3.inbox().service_key,
+    };
+    let env = SignerEnv {
+        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
+        clock: old.clock.clone(),
+        transport: old.transport.clone(),
+        homeserver: old.homeserver.clone(),
+        protocols: Protocols::new(vec![Arc::new(VectorScopes::new())]).unwrap(),
+    };
+    let mut new = Signer::receive_hand_over(env, &phone, Arc::new(Vault(Mutex::new(None))))
+        .await
+        .unwrap();
+    assert!(near_limit(&new));
+    assert!(matches!(
+        new.set_record_max_age(Some(60)).await,
+        Err(SignerError::Refused(Refusal::IdentityTooLarge {
+            body: SizedBody::Enrollment,
+            ..
+        }))
+    ));
+    let wallet = app_keys(&keys, "wallet").app_id_bytes();
+    let removed = new
+        .revoke(wallet, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    assert!(removed.listed_cert(&wallet).is_none());
+    // Dropping `wallet`'s closed entries restored move room, so growth succeeds now.
+    let grown = new.set_record_max_age(Some(60)).await.unwrap();
+    assert_eq!(grown.body().record_max_age, Some(60));
+}
+
+/// Renewal closing and in-place restore succeed even while a future move's enrollment exceeds
+/// its cap, as long as conservatively priced delivery leaves removal room (Dispatch spec 19
+/// question 26; Dispatch wire 3.3, 3.8, 3.13).
+#[tokio::test]
+async fn test_closing_and_restore_succeed_when_move_enrollment_over_cap() {
+    let mut old = old_signer().await;
+    let alice = old.key.public();
+    let renewed = AppCert::verify(&document("wallet certificate, renewed"), &alice).unwrap();
+    let renewing = IdentityDoc::verify(
+        &document("alice identity.json, wallet renewal in progress"),
+        &alice,
+    )
+    .unwrap();
+    let listed = AppCert::verify(&document("wallet certificate"), &alice).unwrap();
+    old.signer.state.certs.push(renewed.signed().clone());
+    // 1,300 closed entries: delivery (~223 KiB) leaves removal room, move enrollment (> 290 KiB)
+    // exceeds 256 KiB.
+    let filler: Vec<RenewedCert> = (0..1_300u32)
+        .map(|n| {
+            let mut earlier = listed.body().clone();
+            earlier.issued_at -= u64::from(n) + 1;
+            let cert = AppCert::issue(&old.key, earlier).unwrap();
+            old.signer.state.certs.push(cert.signed().clone());
+            RenewedCert {
+                app_id: cert.app_id(),
+                cert: cert.hash(),
+                until: Some(VECTOR_START_MS),
+            }
+        })
+        .collect();
+    let v3 = old.signer.identity_doc().unwrap().unwrap();
+    let mut body = renewing.body().clone();
+    body.inbox = v3.inbox().clone();
+    body.renewed.extend(filler);
+    let four = IdentityDoc::sign(&old.key, body).unwrap();
+    old.dispatch.deliver_identity(&four).unwrap();
+    old.signer
+        .delivered(
+            old.signer.service().unwrap(),
+            four.signed().clone(),
+            Some(v3.hash()),
+            Some(VECTOR_START_MS),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        super::Signer::over_limit(&old.signer.state, four.body(), super::SizeCheck::Growing)
+            .unwrap(),
+        Some(super::Measure {
+            body: SizedBody::Enrollment,
+            ..
+        })
+    ));
+    assert!(!old.signer.owed().unwrap().is_empty());
+
+    // Closing the reduction succeeds without being blocked by the move enrollment cap.
+    old.signer.resume().await.unwrap();
+    assert!(old.signer.owed().unwrap().is_empty());
+    let closed = old.signer.identity_doc().unwrap().unwrap();
+    assert_eq!(closed.version(), 5);
+
+    // Restoring in place also succeeds while over the move enrollment cap.
+    let restored = old
+        .signer
+        .restore(UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    assert_eq!(restored.version(), 6);
+    assert!(near_limit(&old.signer));
 }

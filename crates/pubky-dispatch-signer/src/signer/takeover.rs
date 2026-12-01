@@ -408,8 +408,9 @@ impl Signer {
         let mut state = self.state.clone();
         state.taking_over = false;
         state.alerts.retain(|a| *a != Alert::KeyNotInstalled);
-        // An identity taken over near the size a delivery may carry is told at once (Dispatch
-        // wire 3.7, 7.1). Only an alert: a measure that fails never holds back the win.
+        // An identity taken over near or past its room is told at once (Dispatch spec 12.8;
+        // Dispatch wire 3.3, 3.7, 7.1). Only an alert: the receiving signer always takes the
+        // document so an identity is never stranded, and refuses growth until room exists.
         if let Ok(nearest) = super::version_size(&state, &delivery.doc, Some(delivery.prev)) {
             state.note_size(nearest.bytes, nearest.limit);
         }

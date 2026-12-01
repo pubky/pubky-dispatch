@@ -66,7 +66,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 use super::clients::{RequestClient, Target};
 use super::restore::{KeptCopy, RestoreLocal, check_local_restore, no_copy, restored_alerts};
 use super::revocation::UserConfirmed;
-use super::{CAP_HEADROOM, Room, Signer, SignerEnv, enrollment_limit, gate};
+use super::{CAP_HEADROOM, Signer, SignerEnv, enrollment_limit, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
 use crate::key::{BackupView, IdentityKeyring};
@@ -802,9 +802,15 @@ impl Signer {
             published: false,
             delivered_at: None,
         });
-        // No content is added, so the plain cap: the copy was measured with the headroom.
+        // No content is added, and the document still leaves a removal its room (Dispatch spec 19
+        // question 26; Dispatch wire 3.3).
         state.earlier_distrust.clone_from(&plan.survey.earlier);
-        let body = Self::body_on(&state, &plan.copy, |_| {}, Room::Cap)?;
+        let body = Self::body_on(
+            &state,
+            &plan.copy,
+            |_| {},
+            super::SizeCheck::LeaveRemovalRoom,
+        )?;
         let doc = {
             let key = gate::signing_key(&self.keyring, &state, &self.store)?;
             IdentityDoc::sign(&key, body)?

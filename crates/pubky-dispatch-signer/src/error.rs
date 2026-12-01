@@ -118,13 +118,14 @@ pub enum RecordsFault {
     Invariant(&'static str),
 }
 
-/// A body a version of `identity.json` must fit in (Dispatch wire 3.7, 7.1).
+/// A body a version of `identity.json` or an enrollment must fit in (Dispatch wire 3.3, 3.7, 7.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SizedBody {
     /// Its delivery, `PUT /identity`.
     Delivery,
-    /// A move's enrollment carrying it, `POST /enroll`.
+    /// An enrollment, `POST /enroll` (a future move's carrying the document, or a provider-loss
+    /// enrollment carrying its tombstones).
     Enrollment,
 }
 
@@ -132,7 +133,7 @@ impl std::fmt::Display for SizedBody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Delivery => "delivery",
-            Self::Enrollment => "move's enrollment",
+            Self::Enrollment => "enrollment",
         })
     }
 }
@@ -234,12 +235,16 @@ pub enum Refusal {
         /// The Dispatch's signed time, in Unix milliseconds.
         dispatch_ms: u64,
     },
-    /// The version would be larger than `body` may carry: a delivery (`PUT /identity`'s body
-    /// cap), or a move's enrollment carrying it with the App IDs revoked (`POST /enroll`'s)
-    /// (Dispatch wire 3.7, 7.1). It is measured with its open `renewed` entries closed, as later
-    /// versions close them: the Dispatch could never take it or its closings, or the identity
-    /// could never move. Nothing is signed. At removal, the signer first makes room by
-    /// dropping closed entries of removed apps in the order of Dispatch wire 3.3.
+    /// The version or enrollment would not fit `body`'s cap: a delivery (`PUT /identity`'s body
+    /// cap), or an enrollment (`POST /enroll`'s) (Dispatch spec 12.5, 12.6, 19 question 26;
+    /// Dispatch wire 3.3, 3.7, 7.1). Every non-removal version is priced conservatively with a
+    /// full `prev` hash, `version` and `data_epoch` at `2^53 - 1`, open `renewed` entries closed
+    /// and 16 bytes of headroom so a later removal always fits its delivery. Growing versions
+    /// also require room for a future move's enrollment; a provider loss is judged only by its
+    /// own enrollment and delivery. Nothing is signed. At removal, the signer first drops closed
+    /// entries of removed apps in the order of Dispatch wire 3.3 and signs the removal whenever
+    /// its own delivery fits, raising [`crate::Alert::IdentityNearLimit`] instead of refusing
+    /// for a future move's enrollment.
     #[error("refused: identity.json would be over the size a {body} may carry")]
     IdentityTooLarge {
         /// The body that wouldn't fit.

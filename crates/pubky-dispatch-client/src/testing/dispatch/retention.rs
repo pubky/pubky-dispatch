@@ -27,11 +27,11 @@ impl Inner {
     /// The apps current now (Dispatch spec 3.4), expired ones included: the targets an entry
     /// waits for, and the apps the inbox quota is shared among.
     pub(super) fn current_app_ids(&self) -> Vec<[u8; 16]> {
+        let kept: std::collections::BTreeSet<[u8; 16]> =
+            self.kept_app_ids.iter().copied().collect();
         self.apps
             .keys()
-            .filter(|app| {
-                !self.kept_app_ids.contains(*app) && self.app_current_by(&self.apps, app, false)
-            })
+            .filter(|app| !kept.contains(*app) && self.app_current_by(&self.apps, app, false))
             .copied()
             .collect()
     }
@@ -73,14 +73,13 @@ impl Inner {
     }
 
     /// Each app's unread entries, and of those the ones it is the only current target of
-    /// (Dispatch wire 7.4.12 `unread_entries`, `sole_target_unread`).
-    pub(super) fn unread_counts(&self, app: &[u8; 16]) -> (u64, u64) {
+    /// (Dispatch wire 7.4.12 `unread_entries`, `sole_target_unread`), using precomputed `current`.
+    pub(super) fn unread_counts_with(&self, app: &[u8; 16], current: &[[u8; 16]]) -> (u64, u64) {
         // A purged app has no cursor: none of the entries naming it counts as unread for it,
         // as at the service.
         if self.apps.get(app).is_some_and(|held| held.purged) {
             return (0, 0);
         }
-        let current = self.current_app_ids();
         let cursor = self.cursor_of(app);
         let (mut unread, mut sole) = (0_u64, 0_u64);
         for item in &self.items {
