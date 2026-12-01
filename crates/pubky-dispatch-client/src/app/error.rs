@@ -322,6 +322,9 @@ pub enum AppError {
     /// with the same bytes.
     #[error(transparent)]
     Transport(TransportError),
+    /// The push relay refused or failed a device registration (Dispatch spec 9 step 2).
+    #[error(transparent)]
+    PushRelay(#[from] super::push::PushRelayError),
     /// The host store failed. After [`StoreError::Unknown`] the app reads its state again
     /// before it goes on.
     #[error(transparent)]

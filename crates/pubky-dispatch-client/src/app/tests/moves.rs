@@ -20,7 +20,6 @@ use crate::app::{
     MAX_STEP_LOCAL_BYTES, ObligationDeadline, ParkReason, ProviderLoss, ProviderStatus, PushRelay,
     Refusal, RefusedCall, UserConfirmed, Woken,
 };
-use crate::error::TransportError;
 use crate::error::{ClientError, StoreError};
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::{self, DISPATCH_ORIGIN as ORIGIN, Fault, Item};
@@ -5481,7 +5480,7 @@ impl PushRelay for NoRelay {
         _relay_url: String,
         device_token: String,
         _push_key: [u8; 32],
-    ) -> crate::transport::BoxFuture<'_, Result<String, TransportError>> {
+    ) -> crate::transport::BoxFuture<'_, Result<String, crate::app::PushRelayError>> {
         Box::pin(async move { Ok(format!("handle-{}", device_token.len())) })
     }
 }

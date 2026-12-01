@@ -1,9 +1,8 @@
 //! An app's push registration, and its end with the app (Dispatch spec 9, Dispatch wire 8.1).
 
 use pubky_dispatch::store::PUSH_PER_HOST;
-use pubky_dispatch_client::TransportError;
 use pubky_dispatch_client::app::{
-    AppError, LeaveMode, MAX_HANDLES, PushHandles, PushRegistration, PushRelay,
+    AppError, LeaveMode, MAX_HANDLES, PushHandles, PushRegistration, PushRelay, PushRelayError,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::http::ErrorCode;
@@ -33,7 +32,7 @@ impl PushRelay for Relay {
         _relay_url: String,
         device_token: String,
         _push_key: [u8; 32],
-    ) -> BoxFuture<'_, Result<String, TransportError>> {
+    ) -> BoxFuture<'_, Result<String, PushRelayError>> {
         Box::pin(async move { Ok(format!("{device_token} at the relay")) })
     }
 }
