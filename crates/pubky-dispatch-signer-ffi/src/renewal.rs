@@ -325,6 +325,37 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn test_renewal_default_change_keeps_scopes_and_sets_fresh_lifetime() {
+            bounded(async {
+                let (fixture, signer, _) = joined(1).await;
+                let [id]: [_; 1] = fixture.app_ids().try_into().unwrap();
+                let before = signer.identity_doc().await.unwrap().unwrap();
+                let old = app(&signer, &id).await.cert.unwrap();
+                let elapsed = 1_000_000;
+                fixture.advance_time_ms(elapsed);
+
+                let renewed = signer
+                    .renew(id.clone(), CertChangeView::default())
+                    .await
+                    .unwrap();
+                assert_eq!(renewed.version, before.version + 1);
+                assert_eq!(signer.identity_doc().await.unwrap().unwrap(), renewed);
+
+                let open = app(&signer, &id).await;
+                assert!(open.renewal_open);
+                let new = open.cert.unwrap();
+                assert_ne!(new.hash, old.hash);
+                assert_eq!(new.scopes, old.scopes);
+                assert_eq!(new.permissions, old.permissions);
+                assert_eq!(new.issued_at, START_MS + elapsed);
+                assert_eq!(new.expires_at, new.issued_at + DEFAULT_CERT_LIFETIME_MS);
+                assert!(new.expires_at > old.expires_at);
+                signer.shutdown().await.unwrap();
+            })
+            .await;
+        }
+
+        #[tokio::test]
         async fn test_renewal_scope_reduction() {
             bounded(async {
                 let (fixture, signer, _) = joined(1).await;
