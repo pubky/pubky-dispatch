@@ -1268,33 +1268,51 @@ impl App {
                         read.tx.put(super::claims::STUB_SEEN, &())?;
                         stub_noted = true;
                     }
-                    if let Some(key) = viewed_deletes.get(&seq)
-                        && let Some(envelope) = checked.envelopes.get(&seq)
-                        && let Some(hold) = self.state.put_backs.get(key)
-                        && hold.observation.generation == envelope.generation
-                        && hold.observation.delete.item_hash == envelope.item_hash
-                    {
-                        if self.may_tell_of(Some(&hold.observation.owner)) {
-                            self.saw_put_back_write(
-                                &key.0,
-                                Some(key),
-                                pubky_dispatch_core::shared::ApplicationRef {
-                                    generation: envelope.generation,
-                                    seq,
-                                    item_hash: envelope.item_hash,
-                                },
-                                None,
-                                Some(page.server_time_ms),
+                    let mut step = Step::Pass;
+                    if let Some(envelope) = checked.envelopes.get(&seq) {
+                        if let Some(key) = viewed_deletes.get(&seq)
+                            && let Some(hold) = self.state.put_backs.get(key)
+                            && hold.observation.generation == envelope.generation
+                            && hold.observation.delete.item_hash == envelope.item_hash
+                        {
+                            if self.may_tell_of(Some(&hold.observation.owner)) {
+                                let stub_time = (envelope.item_type == ItemType::Op
+                                    && hold.observation.is_original_op_stub(
+                                        envelope.generation,
+                                        seq,
+                                        envelope.item_hash,
+                                    )?)
+                                .then_some(envelope.server_time);
+                                self.saw_put_back_write(
+                                    &key.0,
+                                    Some(key),
+                                    pubky_dispatch_core::shared::ApplicationRef {
+                                        generation: envelope.generation,
+                                        seq,
+                                        item_hash: envelope.item_hash,
+                                    },
+                                    None,
+                                    Some((page.server_time_ms, stub_time)),
+                                    &mut read.tx,
+                                )
+                                .await?;
+                            } else {
+                                step = Step::Hold;
+                            }
+                        }
+                        if step == Step::Pass && envelope.item_type == ItemType::Op {
+                            self.date_retained_deletions_from_stub(
+                                envelope.generation,
+                                seq,
+                                envelope.item_hash,
+                                envelope.server_time,
+                                page.server_time_ms,
                                 &mut read.tx,
                             )
                             .await?;
-                            Step::Pass
-                        } else {
-                            Step::Hold
                         }
-                    } else {
-                        Step::Pass
                     }
+                    step
                 }
             };
             if let Some(envelope) = checked.envelopes.get(&seq) {

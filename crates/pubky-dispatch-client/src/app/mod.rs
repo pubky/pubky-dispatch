@@ -2812,7 +2812,8 @@ impl App {
                     .deletions
                     .iter()
                     .chain(backup.put_backs.iter().map(|h| &h.observation)),
-            )?;
+            )?
+            .for_app(meta.app_id);
             let (mut deletions, mut skipped) =
                 deletion::restore(local_deletions, &backup.deletions, &protocols, &grants)?;
             let deletion_receipts = deletion::layer_receipts(&backup.layers, &mut deletions)?;

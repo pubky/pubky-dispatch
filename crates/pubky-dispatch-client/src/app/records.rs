@@ -4221,14 +4221,16 @@ impl App {
                     let version = RecordVersion::new(r.deletion.generation, r.deletion.seq);
                     (key, version, r.deletion.item_hash)
                 });
-                let decision = self.saw_put_back_write(
-                    &key,
-                    due.or(original.as_ref()),
-                    accepted.write.applied,
-                    Some((&accepted, evidence.as_ref())),
-                    page_time_ms,
-                    tx,
-                ).await?;
+                let decision = self
+                    .saw_put_back_write(
+                        &key,
+                        due.or(original.as_ref()),
+                        accepted.write.applied,
+                        Some((&accepted, evidence.as_ref())),
+                        page_time_ms.map(|time| (time, None)),
+                        tx,
+                    )
+                    .await?;
                 // A retry for a different deletion checks only that duty. The feed or
                 // the matching duty takes the repair with its own owner's decision.
                 let other_delete = due.zip(original.as_ref()).is_some_and(|(due, original)| due != original);

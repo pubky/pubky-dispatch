@@ -4225,3 +4225,67 @@ fn test_record_current_export_checks_uploaded_proof_references() {
         );
     }
 }
+
+#[test]
+fn test_import_entry_sender_cert_size_cap() {
+    use crate::records::MAX_CERT_BODY_BYTES;
+
+    let peer = IdentityKey::from_secret([19; 32]);
+    let make_entry = |body_len: usize| -> EntryPart {
+        EntryPart {
+            seq: 5,
+            sender: peer.public(),
+            cert: SignedDoc::from_parts(&vec![b' '; body_len], &[0; 64]),
+            accepted_at_ms: START,
+            invite_code_hash: None,
+            envelope: vec![1, 2, 3],
+            targets: vec![app().app_id_bytes()],
+            result: EntryResult {
+                entry_id: [2; 16],
+                accepted_at: START,
+                directory_version: 1,
+            },
+            unreadable: false,
+            missed: None,
+        }
+    };
+
+    let build = |entry: EntryPart| {
+        let f = fixture();
+        let parts = sorted(f.with(|parts| parts.push(Part::Entry(entry))));
+        let chunks = pack(&parts, DEFAULT_CHUNK_TARGET).unwrap();
+        let manifest = f.resign(|b| {
+            b.parts = parts.len() as u64;
+            b.bytes = chunks.iter().map(|(r, _)| r.len).sum();
+            b.chunks = chunks.iter().map(|(r, _)| r.clone()).collect();
+        });
+        let verified = Manifest::verify(
+            manifest.signed(),
+            &old_key().verifying_key().to_bytes(),
+            &f.id,
+        )
+        .unwrap();
+        (f, parts, chunks, verified)
+    };
+
+    // At the cap: both Part::read / Manifest::read_parts and activate accept it
+    // (Dispatch wire 3.1, 10.5).
+    let (f, parts, chunks, verified) = build(make_entry(MAX_CERT_BODY_BYTES));
+    let bytes: Vec<_> = chunks.iter().map(|(_, data)| data.as_slice()).collect();
+    let decoded = verified.read_parts(&bytes).unwrap();
+    assert_eq!(decoded, parts);
+    f.run_manifest(&verified, &decoded).unwrap();
+
+    // One byte over the cap: refused as a malformed part (400) by both Part::read /
+    // Manifest::read_parts and activate (Dispatch wire 3.1, 10.5).
+    let (f, parts, chunks, verified) = build(make_entry(MAX_CERT_BODY_BYTES + 1));
+    let bytes: Vec<_> = chunks.iter().map(|(_, data)| data.as_slice()).collect();
+    let err = verified.read_parts(&bytes).unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(err.reason.contains("body exceeds"), "{err}");
+    refused(
+        f.run_manifest(&verified, &parts),
+        ErrorCode::BadRequest,
+        "carries a certificate body over",
+    );
+}

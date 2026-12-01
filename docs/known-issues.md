@@ -212,8 +212,6 @@ The service's store begins every transaction through a helper of its own, becaus
 
 ### Client
 
-- [data] As on `main`, a matching bare feed stub gives a retained deletion or put-back the feed page's time and can authenticate the put-back's position, but supplies no original write time to the duty.
-- [authorization] As on `main`, a put-back can remain pending when the current delete is refused or reach its owner for a qualifying successor without rechecking the original delete's grant.
 - [data] In-place restore pools dates only for deletes and prefers local observations and holds, so an undated local predecessor can survive a disqualifying backup receipt, just as `main` prefers the local copy without pooling predecessor dates.
 - [data] **Installations sharing an App ID share its service cursor.** Use one authoritative store or an exclusive synchronized handoff of pending observations and signed publications. An independent copy can advance that shared cursor before the other copy has restored the record. Keep independent evidence of completed actions when an absent record would otherwise allow the action again.
 - [data] **A device clock change can reopen a batch's retry window.** After a long suspension, a clock set back close to its earlier value can make an old service-time sample look recent, allowing a retry after the service forgot the batch ID. Reconcile the original effect before repeating work that could apply twice.
