@@ -3505,10 +3505,9 @@ async fn test_erase_settlement_bounded_by_pre_auth_limit_and_once_per_pending_st
             .parse()
             .expect("header"),
     );
-    assert_eq!(
-        code_of(&service.handle(bad_bob).await),
-        (404, json!("not_hosted"))
-    );
+    let bad_bob_answer = service.handle(bad_bob).await;
+    assert_eq!(bad_bob_answer.status, 404);
+    assert_eq!(text(&bad_bob_answer), NOT_HOSTED);
     assert_eq!(
         service.erasure_settlement_runs(),
         0,
@@ -3527,7 +3526,8 @@ async fn test_erase_settlement_bounded_by_pre_auth_limit_and_once_per_pending_st
                 .expect("header"),
         );
         let answer = service.handle(req).await;
-        assert_eq!(code_of(&answer), (404, json!("not_hosted")));
+        assert_eq!(answer.status, 404);
+        assert_eq!(text(&answer), NOT_HOSTED);
     }
     assert_eq!(
         service.erasure_settlement_runs(),
