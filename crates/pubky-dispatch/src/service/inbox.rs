@@ -421,18 +421,33 @@ impl Service {
                 not_current.push(json!(zbase32_encode(holder)));
                 continue;
             }
-            let current_key = state
-                .apps
-                .get(holder)
-                .and_then(|app| app.receive_key.as_ref());
+            let held_app = state.apps.get(holder);
+            let current_key = held_app.and_then(|app| app.receive_key.as_ref());
             if current_key.map(|key| key.kid()) == Some(*kid) {
                 targets.push(*holder);
+            } else if let Some(key) = current_key {
+                // An app that became reachable again after `sealed_for` (such as after a
+                // scope-removing reduction cut off its earlier receive key and it delivered
+                // its updated `app.put` and new `receive_key.put`, Dispatch wire 3.8, 7.6) is
+                // reported in `added_apps` so the sender checks its reduced certificate.
+                let re_added = own != Some(*holder)
+                    && held_app.is_some_and(|app| {
+                        app.record.is_some()
+                            && app.reachable_since.is_some_and(|since| since > sealed_for)
+                    });
+                if !re_added {
+                    named.insert(*holder);
+                    stale.push(json!({
+                        "app_id": zbase32_encode(holder),
+                        "record": key.signed().clone(),
+                    }));
+                }
             } else {
+                // A current app whose receive key was cut off by a scope-removing reduction
+                // and that has not yet re-registered is reported in `not_current` (Dispatch
+                // wire 3.8, 7.6).
                 named.insert(*holder);
-                stale.push(json!({
-                    "app_id": zbase32_encode(holder),
-                    "record": current_key.map(|key| key.signed().clone()),
-                }));
+                not_current.push(json!(zbase32_encode(holder)));
             }
         }
         let (_, apps_version) = txn

@@ -1079,6 +1079,28 @@ pub fn backup_taken_over(
     !losing && doc.version() >= mark.version()
 }
 
+/// Whether a verified backup's document `doc` built on `prev` proves a conflicting hand-over
+/// outcome against a mark that is itself a hand-over's take-over or abort built on `own_prev`
+/// (Dispatch spec 12.8; Dispatch wire 3.12, 3.13): another install's verified backup built on
+/// the same handed-over document (`prev == own_prev`, at any version, whether higher, equal or
+/// lower than the mark) is never a losing delivery, because neither a take-over nor an abort
+/// writes a backup before winning at the Dispatch.
+pub fn backup_handover_conflict(
+    doc: &IdentityDoc,
+    prev: Option<[u8; 32]>,
+    own_signer: &[u8; 16],
+    own_newest: Option<&IdentityDoc>,
+    own_prev: Option<[u8; 32]>,
+) -> bool {
+    if &doc.body().signer == own_signer {
+        return false;
+    }
+    let Some(mark) = own_newest else {
+        return false;
+    };
+    prev.is_some() && prev == own_prev && doc.signed() != mark.signed()
+}
+
 /// A delivery of a new `identity.json` version, by when it writes the backup (Dispatch wire
 /// 3.13 "When it is written").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1861,5 +1883,56 @@ mod tests {
             .open(&identity().public(), &mine.app_id(), &app().bundle_secret())
             .unwrap();
         assert_eq!(opened.certs().len(), 102);
+    }
+
+    #[test]
+    fn test_backup_handover_conflict_catches_competing_abort_and_takeover() {
+        let (mine, other) = certs();
+        let handed = doc(3, &[&mine, &other]);
+        let prev = Some(handed.hash());
+        let old_signer = handed.body().signer;
+        let new_signer = [99u8; 16];
+
+        let mut take_over_body = handed.body().clone();
+        take_over_body.version = 4;
+        take_over_body.signer = new_signer;
+        let take_over = IdentityDoc::sign(&identity(), take_over_body).unwrap();
+
+        let mut abort_body = handed.body().clone();
+        abort_body.version = 5;
+        let abort = IdentityDoc::sign(&identity(), abort_body).unwrap();
+
+        // New signer (v+1) sees old signer's abort backup (v+2) on the same handed-over prev.
+        assert!(backup_handover_conflict(
+            &abort,
+            prev,
+            &new_signer,
+            Some(&take_over),
+            prev,
+        ));
+        // Old signer (v+2) sees new signer's take-over backup (v+1, lower version!) on the same prev.
+        assert!(backup_handover_conflict(
+            &take_over,
+            prev,
+            &old_signer,
+            Some(&abort),
+            prev,
+        ));
+        // Pre-handover backup (v, different prev) is not a conflict for the new signer.
+        assert!(!backup_handover_conflict(
+            &handed,
+            Some([7u8; 32]),
+            &new_signer,
+            Some(&take_over),
+            prev,
+        ));
+        // Own backup is never a conflict.
+        assert!(!backup_handover_conflict(
+            &take_over,
+            prev,
+            &new_signer,
+            Some(&take_over),
+            prev,
+        ));
     }
 }

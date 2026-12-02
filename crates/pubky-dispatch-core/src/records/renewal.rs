@@ -71,6 +71,14 @@ pub fn is_reduction(old: &AppCert, new: &AppCert) -> bool {
         || new.expires_at() < old.expires_at()
 }
 
+/// Whether a renewal from `old` to `new` removes any scope (Dispatch spec 3.2, 3.6, 12.2;
+/// Dispatch wire 3.8, "A removed scope cuts off earlier receive keys"): the new certificate
+/// lacks at least one scope granted by `old` under the scope hierarchy, whether or not that
+/// scope has shared-record keys. Such a renewal cuts off the app's earlier receive keys.
+pub fn reduction_cuts_receive_keys(old: &AppCert, new: &AppCert) -> bool {
+    old.scopes().iter().any(|s| !scopes::holds(new.scopes(), s))
+}
+
 /// Whether a renewal rotates the data epoch (Dispatch wire 3.8, "A removed scope's keys
 /// rotate"): the new certificate lacks, by the scope hierarchy, a scope of the earlier one
 /// that has keys. Which scopes have keys is the protocol's choice, `has_keys`. Removing only
@@ -340,5 +348,45 @@ mod tests {
             "not a reduction"
         );
         assert!(owed_closings(&doc_with(&reduced, None), |_| None).is_empty());
+    }
+
+    #[test]
+    fn test_reduction_cuts_receive_keys_on_any_scope_removal() {
+        let old = issue(
+            &["scope-a", "scope-b:sub1"],
+            BOTH,
+            1_000,
+            1_000 + DEFAULT_CERT_LIFETIME_MS,
+        );
+        let removed_scope = issue(&["scope-a"], BOTH, 2_000, 1_000 + DEFAULT_CERT_LIFETIME_MS);
+        let narrower_sub = issue(
+            &["scope-a:only", "scope-b:sub1"],
+            BOTH,
+            2_000,
+            1_000 + DEFAULT_CERT_LIFETIME_MS,
+        );
+        let covered_sub = issue(
+            &["scope-a", "scope-b"],
+            BOTH,
+            2_000,
+            1_000 + DEFAULT_CERT_LIFETIME_MS,
+        );
+        let fewer_perms = issue(
+            &["scope-a", "scope-b:sub1"],
+            &[Permission::ClaimsRead],
+            2_000,
+            1_000 + DEFAULT_CERT_LIFETIME_MS,
+        );
+        let shorter_expiry = issue(
+            &["scope-a", "scope-b:sub1"],
+            BOTH,
+            2_000,
+            1_000 + DEFAULT_CERT_LIFETIME_MS / 2,
+        );
+        assert!(reduction_cuts_receive_keys(&old, &removed_scope));
+        assert!(reduction_cuts_receive_keys(&old, &narrower_sub));
+        assert!(!reduction_cuts_receive_keys(&old, &covered_sub));
+        assert!(!reduction_cuts_receive_keys(&old, &fewer_perms));
+        assert!(!reduction_cuts_receive_keys(&old, &shorter_expiry));
     }
 }

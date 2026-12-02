@@ -64,10 +64,11 @@ impl Counted {
 ///   identities' bytes.
 /// - **Total:** of what is left, past [`MAX_UNVERIFIED_TOTAL`], one entry at a time: the
 ///   one accepted earliest of the sender identity that holds the most. Of identities that
-///   hold as many, the one whose newest entry is newest in the entries' order
-///   ([`Counted::order`]: accepted latest, then the highest local ID), so a sender whose
-///   entries began earlier, as an honest one's do when its outage began first, doesn't
-///   lose the tie to identities that piled up later.
+///   hold as many, the one whose held entries were accepted latest in all (greatest sum of
+///   acceptance times across its held entries, and on equal sums the one whose newest entry
+///   is newest in [`Counted::order`]: accepted latest, then highest local ID; Dispatch spec
+///   8.2 and 19, question 32), so an honest sender whose waiting entries began earlier does
+///   not lose a tie merely because it received one recent message.
 pub(crate) fn over_bounds(entries: &[Counted], verified_ms: Option<u64>) -> Vec<(u64, DropReason)> {
     let mut sorted = entries.to_vec();
     sorted.sort_by_key(Counted::order);
@@ -95,8 +96,13 @@ pub(crate) fn over_bounds(entries: &[Counted], verified_ms: Option<u64>) -> Vec<
             .values_mut()
             .filter(|held| !held.is_empty())
             .min_by_key(|held| {
+                let sum_accepted_ms: u128 = held
+                    .iter()
+                    .map(|entry| u128::from(entry.accepted_at_ms))
+                    .sum();
                 (
                     std::cmp::Reverse(held.len()),
+                    std::cmp::Reverse(sum_accepted_ms),
                     std::cmp::Reverse(held.last().map(Counted::order)),
                 )
             });
@@ -690,6 +696,42 @@ mod tests {
         let drops = over_bounds(&entries, None);
         assert_eq!(drops, vec![(100, DropReason::Total)]);
         // The same entries in another order give the same drops.
+        entries.reverse();
+        assert_eq!(over_bounds(&entries, None), drops);
+    }
+
+    #[test]
+    fn test_unverified_bound_tie_goes_against_entries_accepted_latest_in_all() {
+        // Sender 1 has 63 earlier entries plus 1 recent entry (so its single newest entry is
+        // newer than sender 2's), while sender 2 piled up 64 entries later in all. With a
+        // third sender pushing total to 129, sender 2 loses the tie (Dispatch spec 8.2, 19
+        // question 32).
+        let mut entries: Vec<Counted> = (0..63).map(|n| entry(1 + n, 1, 1_000 + n)).collect();
+        entries.push(entry(64, 1, 5_000));
+        entries.extend((0..64).map(|n| entry(100 + n, 2, 2_000 + n)));
+        entries.push(entry(300, 3, 6_000));
+        let drops = over_bounds(&entries, None);
+        assert_eq!(drops, vec![(100, DropReason::Total)]);
+        entries.reverse();
+        assert_eq!(over_bounds(&entries, None), drops);
+    }
+
+    #[test]
+    fn test_unverified_bound_tie_on_equal_sum_uses_newest_entry() {
+        // Two holders of 64 with identical acceptance-time sums: sender 1 has (1000, 3000)
+        // pair mean 2000 (newest 3000), sender 2 has all entries at 2000 (newest 2000).
+        // Equal sums fall back to newest entry, so sender 1 loses the tie.
+        let mut entries = Vec::new();
+        for n in 0..32u64 {
+            entries.push(entry(1 + 2 * n, 1, 1_000));
+            entries.push(entry(2 + 2 * n, 1, 3_000));
+        }
+        for n in 0..64u64 {
+            entries.push(entry(100 + n, 2, 2_000));
+        }
+        entries.push(entry(300, 3, 4_000));
+        let drops = over_bounds(&entries, None);
+        assert_eq!(drops, vec![(1, DropReason::Total)]);
         entries.reverse();
         assert_eq!(over_bounds(&entries, None), drops);
     }

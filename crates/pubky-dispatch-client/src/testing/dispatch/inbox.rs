@@ -446,17 +446,36 @@ impl Inner {
         let mut not_current = BTreeSet::new();
         let mut unknown = Vec::new();
         let mut targets = Vec::new();
+        let mut named = BTreeSet::new();
         for kid in &kids {
             match self.holder_of(kid) {
                 Some(holder) if self.apps.get(&holder).is_some_and(|a| a.departed) => {
+                    named.insert(holder);
                     not_current.insert(zbase32_encode(&holder));
                 }
                 Some(holder) if self.current_kid(&holder) == Some(*kid) => {
                     targets.push(holder);
                 }
                 Some(holder) => {
-                    let record = self.apps.get(&holder).and_then(|a| a.receive_key.clone());
-                    stale.push(json!({ "app_id": zbase32_encode(&holder), "record": record }));
+                    let held = self.apps.get(&holder);
+                    let record = held.and_then(|a| a.receive_key.clone());
+                    if let Some(record) = record {
+                        let re_added = !(sender.is_none() && holder == app)
+                            && held.is_some_and(|a| a.record.is_some())
+                            && self
+                                .reachable_since
+                                .get(&holder)
+                                .is_some_and(|since| *since > sealed_for);
+                        if !re_added {
+                            named.insert(holder);
+                            stale.push(
+                                json!({ "app_id": zbase32_encode(&holder), "record": record }),
+                            );
+                        }
+                    } else {
+                        named.insert(holder);
+                        not_current.insert(zbase32_encode(&holder));
+                    }
                 }
                 None => unknown.push(b64(kid)),
             }
@@ -465,11 +484,14 @@ impl Inner {
             .reachable()
             .into_iter()
             .filter(|reached| {
+                if sender.is_none() && *reached == app {
+                    return false;
+                }
                 self.reachable_since
                     .get(reached)
                     .is_some_and(|since| *since > sealed_for)
                     && !targets.contains(reached)
-                    && !(sender.is_none() && *reached == app)
+                    && !named.contains(reached)
             })
             .filter_map(|reached| {
                 let held = self.apps.get(&reached)?;

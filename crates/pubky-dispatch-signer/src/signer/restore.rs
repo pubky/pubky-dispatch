@@ -1455,7 +1455,10 @@ impl Signer {
     /// the Dispatch raises [`Alert::BackupNotWritten`] and stays owed; nothing is held back by
     /// it.
     pub(super) async fn write_owed_backup(&mut self) -> Result<()> {
-        if !self.state.backup_owed || self.flow.is_some() || gate::refusal(&self.state).is_some() {
+        if !self.state.backup_owed
+            || self.flow.is_some()
+            || gate::owed_backup_refusal(&self.state).is_some()
+        {
             return Ok(());
         }
         let Some(newest) = self.state.newest.clone() else {
@@ -1493,11 +1496,46 @@ impl Signer {
             .put(SIGNER_BACKUP_PATH, bytes)
             .await
             .is_ok();
+        let confirmed = if written && self.state.handover_outcome {
+            // A hand-over take-over or abort reads the Homeserver signer backup back to
+            // confirm its own document stands before publishing or signing again (Dispatch
+            // spec 12.8; wire 3.12, 3.13).
+            match self.env.homeserver.get(SIGNER_BACKUP_PATH).await {
+                Ok(Some(read_back)) => match self.open_backup(&read_back)? {
+                    Some(found) => {
+                        let mark = self.state.newest_doc()?;
+                        let mark_prev = newest.prev;
+                        if mark
+                            .as_ref()
+                            .is_some_and(|m| m.hash() == found.identity_doc.hash())
+                        {
+                            true
+                        } else if found.handover_conflict(
+                            &self.state.install,
+                            mark.as_ref(),
+                            mark_prev,
+                        ) {
+                            return self
+                                .handover_conflict_alarm(found.identity_doc.version())
+                                .await;
+                        } else if found.taken_over(&self.state.install, mark.as_ref(), mark_prev) {
+                            return self.managed_by(found.identity_doc.body().signer).await;
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                },
+                Ok(None) | Err(_) => false,
+            }
+        } else {
+            written
+        };
         let mut state = self.state.clone();
         if let Some(alert) = raised {
             state.alert(alert);
         }
-        if written {
+        if confirmed {
             state.backup_owed = false;
             state.publish_after_backup = false;
             state.alerts.retain(|a| *a != Alert::BackupNotWritten);

@@ -61,11 +61,22 @@ impl App {
         self.state.receive_keys.keys().next_back().copied()
     }
 
-    /// Rotate if due (Dispatch spec 3.6): the interval passed since the last rotation and an
-    /// envelope wrapped to the current key was opened since. A push extension's peek never
-    /// gets here.
+    /// Rotate if due (Dispatch spec 3.2, 3.6): immediately after taking a renewed
+    /// certificate that removes any scope (delivering the updated `app.put` first if still
+    /// pending), or at the first read after the interval has passed since the last rotation
+    /// and an envelope wrapped to the current key was opened since. A push extension's peek
+    /// never gets here.
     pub(crate) async fn maybe_rotate(&mut self) -> Result<(), AppError> {
         let rotation = self.state.rotation;
+        if rotation.due_now {
+            if self.state.pending_record.is_some() {
+                self.deliver_pending_record().await?;
+            }
+            if self.state.pending_record.is_none() && self.current_n().is_some() {
+                self.rotate().await?;
+            }
+            return Ok(());
+        }
         let due = rotation.last_ms.saturating_add(self.config.rotation_ms());
         if rotation.opened_since && self.now() >= due {
             self.rotate().await?;
@@ -176,6 +187,7 @@ impl App {
         }
         self.state.rotation.last_ms = now;
         self.state.rotation.opened_since = false;
+        self.state.rotation.due_now = false;
         tx.put(key::ROTATION, &self.state.rotation)?;
         tx.put(key::CURSOR, &self.state.cursor)?;
         if let Some(chain) = self.state.chain.as_mut() {
@@ -260,6 +272,10 @@ impl App {
             };
             tx.put(&key::registration(record.n()), &registration)?;
             self.state.registrations.insert(record.n(), registration);
+            if self.state.rotation.due_now {
+                self.state.rotation.due_now = false;
+                tx.put(key::ROTATION, &self.state.rotation)?;
+            }
             self.commit(tx).await?;
             self.events.push(if known {
                 AppEvent::RotationLost { n: record.n() }
@@ -406,6 +422,7 @@ impl App {
             if was_pending && current == Some(n) && n > 0 {
                 self.state.rotation.last_ms = now;
                 self.state.rotation.opened_since = false;
+                self.state.rotation.due_now = false;
                 tx.put(key::ROTATION, &self.state.rotation)?;
             }
             return Ok(RegistrationStep::Continue);

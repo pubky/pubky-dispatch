@@ -266,6 +266,12 @@ async fn load_state(
         .await?
         .into_iter()
         .collect();
+    if !needs.kids.is_empty()
+        && let Some(app) = writer
+        && let Some(max_n) = txn.max_receive_key_n(app).await?
+    {
+        state.highest_receive_n.insert(*app, max_n);
+    }
     (state.directory_version, state.apps_version) = txn.directory_versions().await?;
     // A cursor move may drop the moving app's passed key bundle parts (Dispatch wire 6.2), so
     // its parts are read too.
@@ -412,6 +418,7 @@ pub(super) async fn settle_change(
     let mut after = before.clone();
     if let Some(doc) = delivered {
         after.doc = Some(doc.clone());
+        after.cut_off_reduced_receive_keys(&before);
     }
     if let Some(app) = revoked {
         after.kept.insert(app);

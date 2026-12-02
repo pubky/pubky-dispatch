@@ -1995,3 +1995,162 @@ async fn test_hand_over_waits_for_a_pending_revocation() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn test_hand_over_abort_detects_competing_take_over_backup_on_same_prev() {
+    // Faulty Dispatch answers 200 to both take-over (v+1) and abort (v+2), both built on the
+    // handed-over version v. When the new signer's backup (v+1, prev = hash(v)) is already on
+    // the Homeserver, the old signer's abort MUST NOT overwrite it (even though v+1 < v+2):
+    // it raises Alert::Equivocation (Source::Backup), leaves the backup intact, publishes
+    // nothing, keeps its key, and stops signing (Dispatch spec 12.8; wire 3.12, 3.13).
+    use pubky_dispatch_core::records::{Limits, SignerBackup, SignerRecords};
+    use pubky_dispatch_signer::Source;
+
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+
+    let old_backup_bytes = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+    let old_backup: SignerBackup = serde_json::from_slice(&old_backup_bytes).unwrap();
+    let created = old_backup.open(&world.key).unwrap().account_created();
+
+    let new_install = [77u8; 16];
+    let mut to_body = s.handed.body().clone();
+    to_body.version += 1;
+    to_body.signer = new_install;
+    let prev = s.handed.hash();
+    let to_doc = IdentityDoc::sign(&world.key, to_body).unwrap();
+    let to_records = SignerRecords::new(
+        world.key.clone(),
+        to_doc.clone(),
+        created,
+        &[],
+        std::slice::from_ref(&s.target.cert),
+        Limits::default(),
+        &[],
+        Some(prev),
+    )
+    .unwrap();
+    let to_backup =
+        serde_json::to_vec(&SignerBackup::seal(&world.key, &to_records).unwrap()).unwrap();
+    world.homeserver.set(SIGNER_BACKUP_PATH, to_backup.clone());
+    let hs_identity_before = world.homeserver.file(IDENTITY_PATH);
+
+    // Faulty Dispatch still holds `s.handed` and accepts the old signer's abort (v+2).
+    let err = s.old.abort_hand_over(confirmed()).await.unwrap_err();
+    assert_eq!(
+        err,
+        SignerError::Alarm(Alert::Equivocation {
+            source: Source::Backup,
+            version: to_doc.version(),
+        })
+    );
+    // New signer's backup is untouched and the abort was not published.
+    assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH), Some(to_backup));
+    assert_eq!(world.homeserver.file(IDENTITY_PATH), hs_identity_before);
+    // Old signer stops signing further versions.
+    assert!(matches!(
+        s.old.set_record_max_age(Some(60)).await,
+        Err(SignerError::Alarm(Alert::Equivocation {
+            source: Source::Backup,
+            ..
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn test_hand_over_take_over_detects_competing_abort_backup_on_same_prev() {
+    // Symmetric direction: old signer's abort backup (v+2, prev = hash(v)) is already on the
+    // Homeserver when a faulty Dispatch answers 200 to the new signer's take-over (v+1,
+    // prev = hash(v)). The new signer MUST NOT treat the abort backup as a losing delivery:
+    // it leaves the backup untouched, keeps its key, publishes nothing, raises
+    // Alert::Equivocation (Source::Backup), and stops signing (Dispatch spec 12.8; wire 3.12,
+    // 3.13).
+    use pubky_dispatch_core::records::{Limits, SignerBackup, SignerRecords, abort_body};
+    use pubky_dispatch_signer::Source;
+
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+
+    let old_backup_bytes = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+    let old_backup: SignerBackup = serde_json::from_slice(&old_backup_bytes).unwrap();
+    let created = old_backup.open(&world.key).unwrap().account_created();
+
+    let (ab_body, prev) = abort_body(&s.handed).unwrap();
+    let ab_doc = IdentityDoc::sign(&world.key, ab_body).unwrap();
+    let ab_records = SignerRecords::new(
+        world.key.clone(),
+        ab_doc.clone(),
+        created,
+        &[],
+        std::slice::from_ref(&s.target.cert),
+        Limits::default(),
+        &[],
+        Some(prev),
+    )
+    .unwrap();
+    let ab_backup =
+        serde_json::to_vec(&SignerBackup::seal(&world.key, &ab_records).unwrap()).unwrap();
+    world.homeserver.set(SIGNER_BACKUP_PATH, ab_backup.clone());
+    let hs_identity_before = world.homeserver.file(IDENTITY_PATH);
+
+    let store = Arc::new(MemoryStore::new());
+    let vault = empty_vault();
+    let err = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        SignerError::Alarm(Alert::Equivocation {
+            source: Source::Backup,
+            version: ab_doc.version(),
+        })
+    );
+    // Old signer's abort backup is untouched, nothing was published, and the new signer kept
+    // its key while stopping further signing.
+    assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH), Some(ab_backup));
+    assert_eq!(world.homeserver.file(IDENTITY_PATH), hs_identity_before);
+    assert!(vault_holds(&vault));
+    let keyring = IdentityKeyring::open(vault).unwrap();
+    let mut new = Signer::open(world.env(store), keyring).await.unwrap();
+    assert!(matches!(
+        new.set_record_max_age(Some(60)).await,
+        Err(SignerError::Alarm(Alert::Equivocation {
+            source: Source::Backup,
+            ..
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn test_hand_over_take_over_refuses_further_signing_until_backup_confirmed() {
+    // While the Homeserver backup write/read-back confirmation for a take-over fails, the new
+    // signer neither publishes its take-over nor signs any further version
+    // (Refusal::HandOverBackupUnconfirmed); once the Homeserver recovers, resume confirms the
+    // backup, publishes the take-over, and signing works again (Dispatch spec 12.8; wire 3.12,
+    // 3.13).
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    let hs_identity_before = world.homeserver.file(IDENTITY_PATH);
+
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let store = Arc::new(MemoryStore::new());
+    let vault = empty_vault();
+    let mut new = Signer::receive_hand_over(world.env(store), &s.target, vault)
+        .await
+        .unwrap();
+    assert!(new.alerts().contains(&Alert::BackupNotWritten));
+    assert_eq!(world.homeserver.file(IDENTITY_PATH), hs_identity_before);
+    assert_eq!(
+        new.set_record_max_age(Some(60)).await.unwrap_err(),
+        SignerError::Refused(Refusal::HandOverBackupUnconfirmed)
+    );
+
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    new.resume().await.unwrap();
+    assert!(!new.alerts().contains(&Alert::BackupNotWritten));
+    assert_ne!(world.homeserver.file(IDENTITY_PATH), hs_identity_before);
+    new.set_record_max_age(Some(60)).await.unwrap();
+}

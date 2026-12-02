@@ -422,10 +422,11 @@ impl Signer {
             delivered_at,
         });
         state.dispatch_unconfirmed = false;
-        // It raced the old signer, so its backup is written now it has won (Dispatch wire 3.13),
-        // and the version is published only once it is (Dispatch wire 3.12).
+        // It raced the old signer, so its backup is written and read back now it has won
+        // (Dispatch spec 12.8; wire 3.12, 3.13), and publication and further signing wait for it.
         state.backup_owed = true;
         state.publish_after_backup = true;
+        state.handover_outcome = true;
         state.alerts.retain(|a| *a != Alert::TakeOverRefused);
         self.commit(state, None).await
     }

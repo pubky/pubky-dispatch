@@ -315,6 +315,10 @@ pub(crate) struct Rotation {
     pub(crate) last_ms: u64,
     /// Whether an envelope wrapped to the current key was opened since.
     pub(crate) opened_since: bool,
+    /// Whether a scope-removing reduction requires immediate receive-key rotation without
+    /// waiting for the interval or an opened envelope (Dispatch spec 3.2, 3.6).
+    #[serde(default)]
+    pub(crate) due_now: bool,
 }
 
 /// `device`: whether the app runs on several devices sharing its keys (Dispatch spec 3.1).

@@ -521,6 +521,23 @@ impl BackupView {
             own_prev,
         )
     }
+
+    /// Whether this backup proves a conflicting hand-over outcome against a mark that is a
+    /// hand-over take-over or abort built on `own_prev` (Dispatch spec 12.8; wire 3.12, 3.13).
+    pub(crate) fn handover_conflict(
+        &self,
+        own_signer: &[u8; 16],
+        own_newest: Option<&IdentityDoc>,
+        own_prev: Option<[u8; 32]>,
+    ) -> bool {
+        pubky_dispatch_core::records::backup_handover_conflict(
+            &self.identity_doc,
+            self.prev,
+            own_signer,
+            own_newest,
+            own_prev,
+        )
+    }
 }
 
 /// The identity key for one call's signing steps, which only the signing gate hands out

@@ -429,6 +429,14 @@ impl Signer {
                 }
                 continue;
             }
+            // A hand-over take-over or abort must write and confirm its Homeserver backup
+            // before publishing or signing anything further (Dispatch spec 12.8; wire 3.12, 3.13).
+            if self.state.handover_outcome && self.state.backup_owed {
+                self.write_owed_backup().await?;
+                if self.state.backup_owed {
+                    return Ok(());
+                }
+            }
             // A closing delivery a reduction owes comes before anything else, publication
             // included: it cuts the earlier certificate off at the Dispatch, and a Homeserver
             // that refuses writes must not hold it back (Dispatch wire 3.8 "A closing delivery
@@ -946,6 +954,11 @@ impl Signer {
             return Ok(());
         }
         let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
+        if self.state.handover_outcome
+            && found.handover_conflict(&self.state.install, mark.as_ref(), mark_prev)
+        {
+            return self.handover_conflict_alarm(doc.version()).await;
+        }
         if found.taken_over(&self.state.install, mark.as_ref(), mark_prev) {
             return self.managed_by(doc.body().signer).await;
         }
@@ -955,6 +968,22 @@ impl Signer {
                 .await;
         }
         Ok(())
+    }
+
+    /// Record a signing alarm when the Homeserver signer backup holds another install's
+    /// verified document built on the same handed-over `prev` as this install's take-over or
+    /// abort (Dispatch spec 12.8; wire 3.12, 3.13): leave the backup untouched, keep the key,
+    /// publish nothing and stop signing.
+    pub(super) async fn handover_conflict_alarm(&mut self, version: u64) -> Result<()> {
+        let alert = Alert::Equivocation {
+            source: Source::Backup,
+            version,
+        };
+        let mut state = self.state.clone();
+        state.alert(alert.clone());
+        state.dispatch_unconfirmed = true;
+        self.commit(state, self.erasure_kept()).await?;
+        Err(SignerError::Alarm(alert))
     }
 
     /// Judge the Homeserver's `identity.json` against `mine`, the mark (Dispatch spec 4.3): a
@@ -2072,6 +2101,8 @@ impl Signer {
         // delivered (Dispatch spec 12.6 step 1).
         let key = if self.state.recovering {
             gate::recovery_key(&self.keyring, &self.state, &self.store)?
+        } else if self.state.handover_outcome && self.state.backup_owed {
+            gate::owed_backup_key(&self.keyring, &self.state, &self.store)?
         } else {
             self.signing_key()?
         };
@@ -2190,12 +2221,18 @@ impl Signer {
                 }
             }
         }
+        let mut abort_won = false;
         if let Some(handing) = state.handing_over.clone() {
             // The abort or the take-back won: the hand-over is over, and this install signs
             // again, so an alert that another install manages the identity no longer holds
             // (Dispatch wire 3.12).
             let take_back = handing.take_back.filter(|t| t.doc == doc);
-            if handing.abort == Some(delivered.hash()) || take_back.is_some() {
+            if handing.abort == Some(delivered.hash()) {
+                abort_won = true;
+                state.handover_outcome = true;
+                state.publish_after_backup = true;
+            }
+            if abort_won || take_back.is_some() {
                 state.handing_over = None;
                 state
                     .alerts
@@ -2245,10 +2282,14 @@ impl Signer {
         // carry (Dispatch wire 3.7, 7.1).
         let nearest = version_size(&state, &doc, prev)?;
         state.note_size(nearest.bytes, nearest.limit);
+        let same_doc = state.newest.as_ref().is_some_and(|n| n.doc == doc);
         let published = state
             .newest
             .as_ref()
             .is_some_and(|n| n.doc == doc && n.published);
+        if !abort_won && !same_doc {
+            state.handover_outcome = false;
+        }
         state.newest = Some(Newest {
             account: Some(account),
             doc,
@@ -2446,6 +2487,8 @@ impl Signer {
         });
         state.signed_through = state.signed_through.max(version);
         state.backup_owed = false;
+        state.publish_after_backup = false;
+        state.handover_outcome = false;
         state.managed_by = Some(signer);
         state.alert(Alert::ManagedByOtherInstall { install: signer });
         // An erasure in progress ends without erasing, in the same commit (Dispatch spec 12.7).

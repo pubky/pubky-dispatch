@@ -438,6 +438,11 @@ impl App {
         let widened = self.protocols.collections().iter().any(|collection| {
             collection.any_read_scope(&cert, |scope| !self.state.cert.holds_scope(scope))
         });
+        // A renewal that removes any scope cuts off earlier receive keys and requires an
+        // immediate rotation once the updated app record is delivered (Dispatch spec 3.2, 3.6;
+        // wire 3.8).
+        let scope_reduced =
+            pubky_dispatch_core::records::reduction_cuts_receive_keys(&self.state.cert, &cert);
         // A certificate that adds `lists.read`: the feed showed the deny list's changes
         // before it as stubs, so neither the copy of the lists nor the protocol follows
         // from them. The copy is marked not complete, in the same commit, and the next
@@ -493,6 +498,11 @@ impl App {
         if let Some(accepted) = &accepted {
             tx.put(key::ACCEPTED_RECORD, accepted)?;
         }
+        let mut next_rotation = self.state.rotation;
+        if scope_reduced {
+            next_rotation.due_now = true;
+            tx.put(key::ROTATION, &next_rotation)?;
+        }
         let (pending, dropped) = match judged {
             Some(judged) => {
                 tx.put(key::PENDING_RECORD, &judged.pending)?;
@@ -510,6 +520,7 @@ impl App {
         };
         self.commit(tx).await?;
         self.state.cert = cert;
+        self.state.rotation = next_rotation;
         self.state.cert_refused = None;
         self.time_fresh_at = None;
         self.install_client(client);

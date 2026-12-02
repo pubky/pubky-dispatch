@@ -22336,3 +22336,168 @@ async fn test_restore_duties_give_up_past_the_outbox_budget_is_not_named_left_ou
     let events = restored.unacknowledged_events().await.unwrap();
     assert_eq!(told_unknown(&events, &last), 1, "{events:?}");
 }
+
+#[tokio::test]
+async fn test_scope_reduction_cuts_off_receive_key_and_triggers_immediate_rotation() {
+    // A renewal removing any scope cuts off the app's earlier receive keys at the renewing
+    // delivery, advances `apps_version`, answers pre-reduction envelopes with `409 stale_key`
+    // (`not_current` until the app re-registers, `added_apps` with the updated record and new
+    // receive key once it does), and makes the app rotate immediately upon taking the reduced
+    // certificate without waiting for the rotation interval or an opened envelope (Dispatch
+    // spec 3.2, 3.6, 12.2; wire 3.8, 6.2, 7.6).
+    let s = Setup::new();
+    let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
+    let phone = join_scoped(&s, "phone", &["sample-a", "sample-c"]).await;
+    let wallet_id = wallet.cert().app_id();
+    let wallet_id_text = pubky_dispatch_core::enc::zbase32_encode(&wallet_id);
+
+    // Note wallet's pre-reduction receive key (n = 0) and apps_version.
+    let apps_version_before = s.w.dispatch.apps_version();
+    let old_rk = wallet
+        .backup()
+        .await
+        .unwrap()
+        .receive_keys
+        .into_iter()
+        .find(|k| k.key.n == 0)
+        .expect("initial receive key");
+
+    // Deliver a scope-removing reduction for wallet (removes `sample-a`, keeps `sample-c`).
+    // Advance only 1 second (well below the 24-hour rotation interval), and wallet has opened
+    // zero envelopes.
+    s.w.clock.advance_ms(1_000);
+    let earlier = wallet.cert().clone();
+    let renewed = renewed_cert(&s, "wallet", &["sample-c"]);
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
+    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+
+    // 1. Immediately after the renewing delivery (before wallet comes online):
+    //    `apps_version` advanced, wallet has no current receive key, and an envelope wrapped
+    //    to wallet's pre-reduction kid gets `409 stale_key` with wallet in `not_current`.
+    assert_eq!(s.w.dispatch.apps_version(), apps_version_before + 1);
+    let phone_rk = phone
+        .backup()
+        .await
+        .unwrap()
+        .receive_keys
+        .into_iter()
+        .find(|k| k.key.n == 0)
+        .expect("phone key");
+    let stale_env = pubky_dispatch_core::envelope::seal(
+        &s.w.alice.public(),
+        &[
+            pubky_dispatch_core::envelope::Recipient::new(old_rk.key.public),
+            pubky_dispatch_core::envelope::Recipient::new(phone_rk.key.public),
+        ],
+        b"sealed-before-reduction",
+        false,
+    )
+    .unwrap();
+    let phone_client = crate::client::DispatchClient::new(
+        crate::testing::DISPATCH_ORIGIN,
+        s.w.alice.public(),
+        crate::client::Credentials::App {
+            identity: s.w.alice.public(),
+            keys: app_keys("phone"),
+            cert: phone.cert().clone(),
+        },
+        Some(s.w.dispatch.service_key()),
+        s.env().transport,
+        s.w.clock.clone(),
+    )
+    .unwrap();
+    let err = phone_client
+        .append(stale_env.clone(), apps_version_before, None)
+        .await
+        .unwrap_err();
+    match err {
+        crate::ClientError::Dispatch {
+            code: pubky_dispatch_core::http::ErrorCode::StaleKey,
+            current,
+            ..
+        } => {
+            let not_current: Vec<&str> = current["not_current"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            assert!(
+                not_current.contains(&wallet_id_text.as_str()),
+                "wallet must be in not_current before re-registering: {current}"
+            );
+            assert!(
+                current["receive_keys"].as_array().unwrap().is_empty(),
+                "cut-off app must not appear in receive_keys: {current}"
+            );
+        }
+        other => panic!("expected 409 stale_key, got {other:?}"),
+    }
+
+    // 2. When wallet reads its feed (without advancing the 24h interval and with no opened
+    //    envelopes), it takes the reduced certificate, delivers its updated `app.put`, and
+    //    immediately rotates to receive key `n = 1`.
+    let report = wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.cert().hash(), renewed.hash());
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::Rotated { n: 1 })),
+        "scope reduction must trigger immediate rotation: {:?}",
+        report.events
+    );
+    assert_eq!(s.w.dispatch.apps_version(), apps_version_before + 2);
+
+    // 3. After wallet re-registered `n = 1`, a stale sender still wrapping to pre-reduction
+    //    `old_kid` at `apps_version_before` gets `409 stale_key` with wallet in `added_apps`
+    //    (carrying its updated `app_record` with the reduced cert and new `receive_key`), NOT
+    //    in `receive_keys`.
+    let err_after = phone_client
+        .append(stale_env, apps_version_before, None)
+        .await
+        .unwrap_err();
+    match err_after {
+        crate::ClientError::Dispatch {
+            code: pubky_dispatch_core::http::ErrorCode::StaleKey,
+            current,
+            ..
+        } => {
+            assert!(
+                current["receive_keys"].as_array().unwrap().is_empty(),
+                "re-registered reduced app must appear in added_apps, not receive_keys: {current}"
+            );
+            let added = current["added_apps"].as_array().unwrap();
+            let entry = added
+                .iter()
+                .find(|e| e["app_id"].as_str() == Some(wallet_id_text.as_str()))
+                .expect("wallet in added_apps");
+            let app_rec_doc: pubky_dispatch_core::sig::SignedDoc =
+                serde_json::from_value(entry["app_record"].clone()).unwrap();
+            let app_rec =
+                pubky_dispatch_core::records::AppRecord::verify(&app_rec_doc, &s.w.alice.public())
+                    .unwrap();
+            assert_eq!(app_rec.cert().hash(), renewed.hash());
+            let rk_doc: pubky_dispatch_core::sig::SignedDoc =
+                serde_json::from_value(entry["record"].clone()).unwrap();
+            let rk =
+                pubky_dispatch_core::records::ReceiveKeyRecord::verify(&rk_doc, app_rec.cert())
+                    .unwrap();
+            assert_eq!(rk.n(), 1);
+        }
+        other => panic!("expected 409 stale_key with added_apps, got {other:?}"),
+    }
+
+    // 4. Reading past the `n = 1` registration deletes the retired pre-reduction key `n = 0`.
+    wallet.receive(None).await.unwrap();
+    let remaining_ns: Vec<u64> = wallet
+        .backup()
+        .await
+        .unwrap()
+        .receive_keys
+        .into_iter()
+        .map(|k| k.key.n)
+        .collect();
+    assert_eq!(remaining_ns, vec![1]);
+}

@@ -14,8 +14,8 @@ use pubky_dispatch_core::ops::{
     AppPutEffect, BATCH_PROOFS_MS, BatchEffect, BatchRecord, CertPutEffect, CursorMove, Held,
     KeyBundleEffect, KeyBundlePut, OpKind, Position, ReceiveKeyEffect, Refusal, RetryCheck,
     SignedOp, Writer, batch_effect, check_app_put, check_batch, check_cert_put, check_conditions,
-    check_cursor, check_key_bundle_put, check_permission, check_receive_key_put, check_submission,
-    ops_hash, retry_check,
+    check_cursor, check_key_bundle_put, check_permission, check_receive_key_put_with_floor,
+    check_submission, ops_hash, retry_check,
 };
 use pubky_dispatch_core::records::{AppCert, AppRecord, ReceiveKeyRecord, Standing};
 use pubky_dispatch_core::sig::SignedDoc;
@@ -567,10 +567,21 @@ impl Inner {
             .as_ref()
             .map(|r| ReceiveKeyRecord::verify(r, cert))
             .transpose()?;
-        let effect = check_receive_key_put(
+        let highest_n = current
+            .as_ref()
+            .map(ReceiveKeyRecord::n)
+            .or(entry.receive_n);
+        let record_is_listed = entry
+            .cert
+            .as_ref()
+            .zip(self.doc.as_ref())
+            .is_some_and(|(rec_cert, doc)| doc.listed_cert(&app) == Some(rec_cert.hash()));
+        let effect = check_receive_key_put_with_floor(
             &new,
             current.as_ref(),
+            highest_n,
             entry.record.is_some(),
+            record_is_listed,
             self.any_first_n,
             draft.kids.contains_key(&new.kid()),
         )?;

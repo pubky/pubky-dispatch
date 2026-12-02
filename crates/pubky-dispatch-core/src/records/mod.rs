@@ -66,8 +66,8 @@ pub use freeze::{DiscardAnswer, FREEZE_KIND, Freeze, FreezeBody, Unfreeze, Unfre
 pub use handover::{
     BACKUP_KIND, DeliveryKind, HANDOVER_KIND, MAX_BUNDLE_PARTS, MAX_HANDOVER_ENVELOPES,
     RestoreStart, SignerBackup, SignerHandover, SignerRecords, TakeOver, abort_body,
-    backup_taken_over, check_handover_copies, check_restore_copies, revoked_after, succeeded,
-    take_over_body, taken_over,
+    backup_handover_conflict, backup_taken_over, check_handover_copies, check_restore_copies,
+    revoked_after, succeeded, take_over_body, taken_over,
 };
 pub use identity::{
     Admission, ConnectRequests, DEFAULT_RECORD_MAX_AGE_S, IDENTITY_KIND, IdentityBody, IdentityDoc,
@@ -85,7 +85,7 @@ pub use receive_key::{
 };
 pub use renewal::{
     CheckFailure, check_presented, closing_until, is_reduction, is_renewal, owed_closings,
-    reduction_rotates, renewal_epochs,
+    reduction_cuts_receive_keys, reduction_rotates, renewal_epochs,
 };
 
 use serde::de::DeserializeOwned;

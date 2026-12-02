@@ -14,8 +14,8 @@ use pubky_dispatch_core::{
         AppPutEffect, CertPutEffect, CursorMove, KeyBundleEffect, Limits, List, OpKind, Position,
         Quota, ReceiveKeyEffect, Refusal, SignedOp, StateAfter, StoredPart, Writer, check_app_put,
         check_cert_put, check_conditions, check_cursor, check_invite_code_put,
-        check_key_bundle_put, check_quota, check_receive_key_put, check_submission, covers,
-        invite_code_delete, keys_through, parts_to_drop, proof_state,
+        check_key_bundle_put, check_quota, check_receive_key_put_with_floor, check_submission,
+        covers, invite_code_delete, keys_through, parts_to_drop, proof_state,
     },
     records::{AppCert, AppRecord, ReceiveKeyRecord},
     scopes::Permission,
@@ -416,8 +416,8 @@ fn app_put(state: &mut OpsState, app: [u8; 16], record: &SignedDoc) -> Result<St
     Ok(StateAfter::App { app_id: app })
 }
 
-/// `receive_key.put`, by [`check_receive_key_put`]. An unchanged one's proof shows the
-/// current `n` and kid (Dispatch wire 6.4 "No-ops"). A stored key moves the directory; an
+/// `receive_key.put`, by [`check_receive_key_put_with_floor`]. An unchanged one's proof shows
+/// the current `n` and kid (Dispatch wire 6.4 "No-ops"). A stored key moves the directory; an
 /// app it makes reachable moves `apps_version` once the batch settles reachability
 /// ([`OpsState::settle_directory`], Dispatch wire 7.4.10).
 fn receive_key_put(
@@ -429,10 +429,19 @@ fn receive_key_put(
     let new = ReceiveKeyRecord::verify(record, cert).map_err(Refusal::from)?;
     let held = state.apps.get(&app);
     let current = held.and_then(|a| a.receive_key.as_ref());
-    let effect = check_receive_key_put(
+    let highest_n = current
+        .map(ReceiveKeyRecord::n)
+        .or_else(|| state.highest_receive_n.get(&app).copied());
+    let record_is_listed = held
+        .and_then(|a| a.record.as_ref())
+        .zip(state.doc.as_ref())
+        .is_some_and(|(rec, doc)| doc.listed_cert(&app) == Some(rec.cert().hash()));
+    let effect = check_receive_key_put_with_floor(
         &new,
         current,
+        highest_n,
         held.is_some_and(|a| a.record.is_some()),
+        record_is_listed,
         state.recovering,
         state.kids.contains(&new.kid()),
     )?;
@@ -440,6 +449,7 @@ fn receive_key_put(
         (ReceiveKeyEffect::Unchanged, Some(current)) => current.clone(),
         _ => {
             state.kids.insert(new.kid());
+            state.highest_receive_n.insert(app, new.n());
             state.directory_version = state.directory_version.saturating_add(1);
             let entry = state.apps.entry(app).or_default();
             entry.receive_key = Some(new.clone());

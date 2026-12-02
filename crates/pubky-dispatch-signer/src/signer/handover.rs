@@ -247,6 +247,7 @@ impl Signer {
             && abort.is_some()
             && self.high_water()?.map(|h| h.doc_hash) == abort;
         match result {
+            Err(error @ SignerError::Alarm(_)) => Err(error),
             _ if won => Ok(AbortOutcome::Aborted {
                 version: self.high_water()?.map_or(0, |h| h.version),
             }),

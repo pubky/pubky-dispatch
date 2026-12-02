@@ -311,6 +311,9 @@ pub struct OpsState {
     pub kept: BTreeSet<[u8; 16]>,
     /// The kids the batch names that some app registered, and those the batch registers.
     pub kids: BTreeSet<[u8; 8]>,
+    /// The highest receive-key `n` registered for each app that submits `receive_key.put`,
+    /// including keys retired by a scope-removing reduction (Dispatch wire 3.8, 6.2).
+    pub highest_receive_n: BTreeMap<[u8; 16], u64>,
     /// The receive keys the batch registers, in order: each is kept, so no kid is
     /// registered twice (Dispatch spec 3.6).
     pub new_receive_keys: Vec<([u8; 16], ReceiveKeyRecord)>,
@@ -355,6 +358,7 @@ impl OpsState {
             apps: BTreeMap::new(),
             kept: BTreeSet::new(),
             kids: BTreeSet::new(),
+            highest_receive_n: BTreeMap::new(),
             new_receive_keys: Vec::new(),
             parts: BTreeMap::new(),
             listed_epochs: BTreeMap::new(),
@@ -440,6 +444,37 @@ impl OpsState {
             .filter(|(app, held)| held.record.is_some() && self.is_current(app))
             .map(|(app, _)| *app)
             .collect()
+    }
+
+    /// Retire the current receive key of any app whose active certificate in `self` lacks a
+    /// scope granted by its active certificate in `before` (Dispatch spec 3.2, 3.6, 12.2;
+    /// Dispatch wire 3.8, 7.4.2). Called before [`Self::settle_directory`] so `apps_version`
+    /// advances when a reachable app loses its receive key.
+    pub fn cut_off_reduced_receive_keys(&mut self, before: &OpsState) {
+        let cut_off: Vec<[u8; 16]> = self
+            .apps
+            .keys()
+            .filter(|app| {
+                let Some(held) = self.apps.get(*app) else {
+                    return false;
+                };
+                if held.receive_key.is_none() {
+                    return false;
+                }
+                let (Some(prev), Some(next)) = (before.checked_cert(app), self.checked_cert(app))
+                else {
+                    return false;
+                };
+                prev.hash() != next.hash()
+                    && pubky_dispatch_core::records::reduction_cuts_receive_keys(prev, next)
+            })
+            .copied()
+            .collect();
+        for app in cut_off {
+            if let Some(held) = self.apps.get_mut(&app) {
+                held.receive_key = None;
+            }
+        }
     }
 
     /// After a change from `before`, the directory's two versions (Dispatch wire 7.4.10):
@@ -702,5 +737,113 @@ mod tests {
                 .kids
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn test_cut_off_reduced_receive_keys_retires_key_and_advances_apps_version() {
+        use pubky_dispatch_core::keys::{AppKeys, IdentityKey, ReceiveKey};
+        use pubky_dispatch_core::records::{
+            AppCertBody, AppRecordBody, DEFAULT_CERT_LIFETIME_MS, IdentityBody, IdentityPolicy,
+            Inbox, ListedApp, ReceiveKeyBody, RenewedCert,
+        };
+
+        let id = IdentityKey::from_secret([11; 32]);
+        let app_keys = AppKeys::from_secrets([12; 32], [13; 32]);
+        let app_id = app_keys.app_id_bytes();
+        let issue = |scopes: &[&str], perms: &[Permission], issued_at: u64| {
+            AppCert::issue(
+                &id,
+                AppCertBody {
+                    identity: id.public(),
+                    app_id,
+                    signing_key: app_keys.signing_public(),
+                    bundle_key: app_keys.bundle_public(),
+                    scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                    permissions: perms.iter().map(|p| p.as_str().to_owned()).collect(),
+                    issued_at,
+                    expires_at: issued_at + DEFAULT_CERT_LIFETIME_MS,
+                    suite_keys: None,
+                },
+            )
+            .unwrap()
+        };
+        let old_cert = issue(
+            &["tasks", "tasks_ext:cap"],
+            &[Permission::ClaimsRead, Permission::ListsRead],
+            1_000,
+        );
+        let perm_only_reduction = issue(
+            &["tasks", "tasks_ext:cap"],
+            &[Permission::ClaimsRead],
+            2_000,
+        );
+        let scope_reduction = issue(
+            &["tasks"],
+            &[Permission::ClaimsRead, Permission::ListsRead],
+            3_000,
+        );
+
+        let record =
+            AppRecord::sign(&app_keys, AppRecordBody::new(&old_cert, vec![], 1_000)).unwrap();
+        let rk = ReceiveKeyRecord::sign(
+            &app_keys,
+            &old_cert,
+            ReceiveKeyBody::new(&old_cert, &ReceiveKey::from_secret(0, [21; 32])),
+        )
+        .unwrap();
+        let doc_for = |version: u64, listed: &AppCert, renewed_old: Option<&AppCert>| {
+            let mut body = IdentityBody::first(
+                id.public(),
+                [1; 16],
+                Inbox::new("https://inbox.example", [2; 32]),
+                IdentityPolicy::default(),
+            );
+            body.version = version;
+            body.apps.push(ListedApp {
+                app_id,
+                cert: listed.hash(),
+            });
+            if let Some(prev) = renewed_old {
+                body.renewed.push(RenewedCert {
+                    app_id,
+                    cert: prev.hash(),
+                    until: None,
+                });
+            }
+            IdentityDoc::sign(&id, body).unwrap()
+        };
+
+        // 1. Permission-only reduction (same scopes): keeps receive key and apps_version.
+        let mut before = OpsState::new(id.public(), 1, 1, 2_500);
+        before.doc = Some(doc_for(1, &old_cert, None));
+        before.apps_version = 1;
+        before.apps.insert(
+            app_id,
+            HeldApp {
+                record: Some(record.clone()),
+                record_at: Some(1_000),
+                renewed: Some(perm_only_reduction.clone()),
+                receive_key: Some(rk.clone()),
+                reachable_since: Some(1),
+                ..HeldApp::default()
+            },
+        );
+        let mut after_perm = before.clone();
+        after_perm.doc = Some(doc_for(2, &perm_only_reduction, Some(&old_cert)));
+        after_perm.cut_off_reduced_receive_keys(&before);
+        after_perm.settle_directory(&before);
+        assert!(after_perm.apps[&app_id].receive_key.is_some());
+        assert_eq!(after_perm.apps_version, 1);
+
+        // 2. Scope-removing reduction (removing even an unkeyed scope `tasks_ext:cap`):
+        //    retires the receive key immediately and advances `apps_version`.
+        let mut before_scope = before.clone();
+        before_scope.apps.get_mut(&app_id).unwrap().renewed = Some(scope_reduction.clone());
+        let mut after_scope = before_scope.clone();
+        after_scope.doc = Some(doc_for(2, &scope_reduction, Some(&old_cert)));
+        after_scope.cut_off_reduced_receive_keys(&before_scope);
+        after_scope.settle_directory(&before_scope);
+        assert!(after_scope.apps[&app_id].receive_key.is_none());
+        assert_eq!(after_scope.apps_version, 2);
     }
 }

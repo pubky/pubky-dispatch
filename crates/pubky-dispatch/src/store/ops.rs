@@ -364,6 +364,24 @@ impl AccountTxn {
         rows.iter().map(|kid| array(kid, "kid")).collect()
     }
 
+    /// The highest receive-key `n` ever registered for `app_id` at this account, including
+    /// keys retired by a scope-removing reduction (Dispatch wire 3.8, 6.2).
+    pub async fn max_receive_key_n(
+        &mut self,
+        app_id: &[u8; 16],
+    ) -> Result<Option<u64>, StoreError> {
+        let id = self.head().id.clone();
+        let row: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(n) FROM receive_keys WHERE account_id = $1 AND app_id = $2",
+        )
+        .bind(id)
+        .bind(app_id.as_slice())
+        .fetch_one(self.conn())
+        .await
+        .map_err(db)?;
+        row.map(|n| from_db(n, "n")).transpose()
+    }
+
     /// Keep a registered receive key record.
     pub async fn add_receive_key(
         &mut self,
