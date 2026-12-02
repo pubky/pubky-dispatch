@@ -306,6 +306,7 @@ Use `set_protocol_member_with_expiry` to set a registered protocol's member and 
 | `Publication::Unchecked` | No publication was outstanding, but the check of the public copy failed. Show its status as unconfirmed and check again. |
 | `Publication::AwaitingRead` | A shared-key app's public copy is absent. Another device may be leaving. Read the service to establish current membership before restoring it. |
 | `AppEvent::RecordPublishFailed` | A required public write failed, or deleting the file during immediate or compromise leave failed. While active, publication remains owed. After leaving, ask the signer to clean up the public record. |
+| `AppEvent::OwnRecordConflict` | Two different records of this app share one `updated_at`. The client acted on neither and kept its earlier accepted record; tell the user and wait for a record with a strictly later `updated_at` to end the conflict. |
 | `AppEvent::Rotated` | The new receive key was registered. Update the encrypted backup and sync the new key to other devices. |
 | `AppEvent::RotationLost` | Another registration won this key number. The losing private key was discarded. Use the winning key if known, otherwise follow the sync or security notice. |
 | `AppEvent::KeysDeleted` | The cursor passed successor registrations, so retired receive keys were deleted locally. This device can no longer use those keys to open old envelopes. |
