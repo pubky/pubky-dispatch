@@ -143,6 +143,7 @@ struct Main {
         await checkAlerts()
         await checkRenewal()
         await checkApproval()
+        await checkUpkeep()
         print("signer bindings: Swift host passed")
     }
 }

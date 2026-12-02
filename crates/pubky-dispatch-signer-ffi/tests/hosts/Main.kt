@@ -141,6 +141,7 @@ fun main(args: Array<String>) = runBlocking {
     checkAlerts()
     checkRenewal()
     checkApproval()
+    checkUpkeep()
     println("signer bindings: Kotlin host passed")
 }
 

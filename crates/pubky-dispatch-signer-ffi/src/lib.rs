@@ -99,6 +99,7 @@ mod store;
 mod store_fixtures;
 #[cfg(test)]
 mod test_host;
+mod upkeep;
 mod vault;
 
 pub use alerts::*;
@@ -125,6 +126,7 @@ pub use status::*;
 pub use store::*;
 #[cfg(feature = "test-fixtures")]
 pub use store_fixtures::*;
+pub use upkeep::*;
 pub use vault::*;
 
 uniffi::setup_scaffolding!();
