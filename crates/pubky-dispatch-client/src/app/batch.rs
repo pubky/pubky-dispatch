@@ -1643,7 +1643,7 @@ impl App {
             }
         }
         super::kept::forget_delivery(tx, msg_id)?;
-        super::send::end_message_hold(tx, msg_id)
+        super::send::end_all_message_holds(tx, msg_id)
     }
 
     /// End, in `tx`, the holds ([`App::hold_message`]) of the messages the kept batch
@@ -1677,7 +1677,7 @@ impl App {
                 .iter()
                 .any(|other| other.queued.iter().any(|queued| queued.msg_id() == msg_id));
             if !in_outbox && !elsewhere {
-                super::send::end_message_hold(tx, msg_id)?;
+                super::send::end_all_message_holds(tx, msg_id)?;
             }
         }
         Ok(())

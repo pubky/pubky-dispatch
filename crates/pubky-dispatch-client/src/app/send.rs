@@ -132,6 +132,10 @@ pub(crate) fn put_hold(tx: &mut super::state::Tx, pubky: &[u8; 32]) -> Result<()
 /// A message the app holds ([`App::hold_message`]), by `msg_id`.
 pub(crate) const MESSAGE_HOLD_PREFIX: &str = "outheld/";
 
+/// A message a restore newly held ([`App::restore_held_messages`]), by `msg_id`, kept apart
+/// from [`App::hold_message`].
+pub(crate) const RESTORE_HOLD_PREFIX: &str = "outrheld/";
+
 /// Remove sent and queued plaintexts, their retention index and delivery holds on leave.
 pub(super) fn clear_on_leave(tx: &mut super::state::Tx) -> Result<(), AppError> {
     tx.delete_prefixes(&[
@@ -141,6 +145,7 @@ pub(super) fn clear_on_leave(tx: &mut super::state::Tx) -> Result<(), AppError> 
         GIVEN_UP_PREFIX,
         HOLD_PREFIX,
         MESSAGE_HOLD_PREFIX,
+        RESTORE_HOLD_PREFIX,
     ])
 }
 
@@ -148,14 +153,38 @@ fn message_hold_key(msg_id: &str) -> String {
     format!("{MESSAGE_HOLD_PREFIX}{msg_id}")
 }
 
-/// Hold the message `msg_id`, in `tx` ([`App::hold_message`]): a restore's commit.
+fn restore_hold_key(msg_id: &str) -> String {
+    format!("{RESTORE_HOLD_PREFIX}{msg_id}")
+}
+
+/// Hold the message `msg_id`, in `tx` ([`App::hold_message`]).
 pub(crate) fn put_message_hold(tx: &mut super::state::Tx, msg_id: &str) -> Result<(), AppError> {
     tx.put(&message_hold_key(msg_id), &())
 }
 
-/// End the hold of the message `msg_id`, in `tx`: in the commit that gives its delivery up.
+/// Lift the host hold of `msg_id`, in `tx` ([`App::release_message`]).
 pub(crate) fn end_message_hold(tx: &mut super::state::Tx, msg_id: &str) -> Result<(), AppError> {
     tx.delete(&message_hold_key(msg_id))
+}
+
+/// Hold the message `msg_id` at restore, in `tx` ([`App::restore_held_messages`]).
+pub(crate) fn put_restore_hold(tx: &mut super::state::Tx, msg_id: &str) -> Result<(), AppError> {
+    tx.put(&restore_hold_key(msg_id), &())
+}
+
+/// Lift the restore hold of `msg_id`, in `tx` ([`App::release_restore_hold`]).
+pub(crate) fn end_restore_hold(tx: &mut super::state::Tx, msg_id: &str) -> Result<(), AppError> {
+    tx.delete(&restore_hold_key(msg_id))
+}
+
+/// End both the host hold and any restore hold of `msg_id`, in `tx`: in the commit that ends
+/// its delivery.
+pub(crate) fn end_all_message_holds(
+    tx: &mut super::state::Tx,
+    msg_id: &str,
+) -> Result<(), AppError> {
+    end_message_hold(tx, msg_id)?;
+    end_restore_hold(tx, msg_id)
 }
 
 /// The kind of the message `msg_id` when `reader` owes its delivery at `now`: the outbox
@@ -181,14 +210,15 @@ async fn owed_kind(
         .map(|item| item.kind.clone()))
 }
 
-/// The messages `reader` holds ([`App::hold_message`]) whose delivery it owes at `now`,
-/// each with its kind, in `msg_id` order. Every commit that ends a delivery ends its hold,
-/// so none is left over; one that is isn't listed or carried.
-pub(crate) async fn held_messages_of(
+/// The messages held under `prefix` in `reader` whose delivery it owes at `now`, each with its
+/// kind, in `msg_id` order. Every commit that ends a delivery ends its holds, so none is left
+/// over; one that is isn't listed or carried.
+async fn held_under(
     reader: &super::state::Reader,
+    prefix: &str,
     now: u64,
 ) -> Result<Vec<(String, String)>, AppError> {
-    let marks = reader.scan::<()>(MESSAGE_HOLD_PREFIX).await?;
+    let marks = reader.scan::<()>(prefix).await?;
     if marks.is_empty() {
         return Ok(Vec::new());
     }
@@ -200,6 +230,24 @@ pub(crate) async fn held_messages_of(
         }
     }
     Ok(held)
+}
+
+/// The messages `reader` holds via [`App::hold_message`] whose delivery it owes at `now`,
+/// each with its kind, in `msg_id` order.
+pub(crate) async fn held_messages_of(
+    reader: &super::state::Reader,
+    now: u64,
+) -> Result<Vec<(String, String)>, AppError> {
+    held_under(reader, MESSAGE_HOLD_PREFIX, now).await
+}
+
+/// The messages `reader` holds from a restore ([`App::restore_held_messages`]) whose delivery
+/// it owes at `now`, each with its kind, in `msg_id` order.
+pub(crate) async fn restore_held_messages_of(
+    reader: &super::state::Reader,
+    now: u64,
+) -> Result<Vec<(String, String)>, AppError> {
+    held_under(reader, RESTORE_HOLD_PREFIX, now).await
 }
 
 /// The delivery state a restore in place leaves as the store holds it (Dispatch spec 12.4):
@@ -689,7 +737,8 @@ impl<'a> DeliveryView<'a> {
 }
 
 /// What releasing a message does about the reply grant its delivery would write
-/// ([`App::release_message`]): the entry that lets the recipient write back (Dispatch spec 7).
+/// ([`App::release_message`], [`App::release_restore_hold`]): the entry that lets the recipient
+/// write back (Dispatch spec 7).
 /// There is no default: the protocol chooses at each release. The choice lasts as long as
 /// the delivery, as a hold does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -732,8 +781,10 @@ pub struct QueuedMessage {
     pub resend: bool,
     /// The earliest retained batch that will materialize it; none if already in the outbox.
     pub kept_batch: Option<[u8; 16]>,
-    /// The per-message hold is set.
+    /// The per-message host hold is set ([`App::hold_message`]).
     pub held: bool,
+    /// The per-message restore hold is set ([`App::restore_held_messages`]).
+    pub restore_held: bool,
     /// The recipient-wide hold is set.
     pub counterparty_held: bool,
     /// The owning protocol currently permits this delivery; true for an unowned kind.
@@ -741,21 +792,23 @@ pub struct QueuedMessage {
 }
 
 impl QueuedMessage {
-    /// Whether a message, recipient or protocol hold prevents delivery now.
+    /// Whether a host message hold, restore hold, recipient hold or protocol hold prevents
+    /// delivery now.
     pub fn waits(&self) -> bool {
-        self.held || self.counterparty_held || !self.may_send
+        self.held || self.restore_held || self.counterparty_held || !self.may_send
     }
 }
 
 struct DeliveryHolds {
     message: bool,
+    restore: bool,
     counterparty: bool,
     may_send: bool,
 }
 
 impl DeliveryHolds {
     fn any(&self) -> bool {
-        self.message || self.counterparty || !self.may_send
+        self.message || self.restore || self.counterparty || !self.may_send
     }
 }
 
@@ -1927,9 +1980,10 @@ impl App {
     /// - **A backup carries it** for a message the backup carries in its outbox. A restore
     ///   keeps the store's holds of the messages its outbox owes as well as the backup's, so
     ///   a release made after the backup is undone by a restore in place: the protocol
-    ///   releases again. A restore also holds, itself, each delivery that only one of the
-    ///   backup and the store it replaces still owed
-    ///   ([`AppEvent::MessagesHeldAtRestore`]). A backup
+    ///   releases again. A restore also puts its own separate restore hold on each delivery
+    ///   that only one of the backup and the store it replaces still owed and neither already
+    ///   held ([`AppEvent::MessagesHeldAtRestore`], [`App::restore_held_messages`],
+    ///   [`App::release_restore_hold`]), kept apart from the protocol's own holds. A backup
     ///   taken before the hold doesn't carry it, nor one taken while the message was only
     ///   in a kept batch: the client delivers nothing during
     ///   [`App::restore`], [`App::load`] or [`App::receive`], so a protocol that holds again
@@ -1959,8 +2013,9 @@ impl App {
     }
 
     /// Lift [`App::hold_message`] of the protocol `protocol` for `msg_id`: it goes again
-    /// from the next flush, unless its counterparty is held ([`App::hold_queued`]).
-    /// Releasing a message that isn't held lifts nothing.
+    /// from the next flush, unless a restore hold ([`App::restore_held_messages`]) or a
+    /// counterparty hold ([`App::hold_queued`]) still holds it. Releasing a message that
+    /// isn't held by [`App::hold_message`] lifts nothing, and never lifts a restore hold.
     ///
     /// `reply_grant` is the protocol's choice for the reply grant the delivery would write
     /// ([`ReplyGrantOnRelease`]): what the recipient may write to this identity can have changed
@@ -1979,28 +2034,73 @@ impl App {
         reply_grant: ReplyGrantOnRelease,
     ) -> Result<(), AppError> {
         Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            let owed = self.owned_owed(protocol, msg_id).await?;
-            let mut tx = self.tx()?;
-            if owed.is_some() && reply_grant == ReplyGrantOnRelease::Withheld {
-                // The queued copy, and the one a kept batch puts in the outbox once it
-                // settles: whichever the delivery is tried from carries the choice.
-                if let Some(mut item) = self.read_outbox(msg_id).await?
-                    && item.withhold_reply_grant()
-                {
-                    tx.put(&out_key(msg_id), &item)?;
-                }
-                self.withhold_kept_reply_grant(msg_id, &mut tx).await?;
-            }
-            end_message_hold(&mut tx, msg_id)?;
-            self.commit(tx).await
+            self.release_hold_by(protocol, msg_id, reply_grant, false)
+                .await
         })
         .await
     }
 
-    /// The messages of the protocol `protocol` the app holds ([`App::hold_message`]) and
-    /// still owes a delivery of, in `msg_id` order.
+    /// Lift the restore hold ([`AppEvent::MessagesHeldAtRestore`],
+    /// [`App::restore_held_messages`]) of the protocol `protocol` for `msg_id`: it goes again
+    /// from the next flush, unless the protocol's own hold ([`App::hold_message`]) or a
+    /// counterparty hold ([`App::hold_queued`]) still holds it. Releasing a message without a
+    /// restore hold lifts nothing, and never lifts a hold placed by [`App::hold_message`].
+    ///
+    /// `reply_grant` is the protocol's choice for the reply grant the delivery would write
+    /// ([`ReplyGrantOnRelease`]): what the recipient may write to this identity can have changed
+    /// since the backup was taken, and only the protocol can tell.
+    /// [`ReplyGrantOnRelease::Withheld`] is written to the queued message in the release's commit,
+    /// held or not, and nothing brings the grant back for that delivery.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Usage`] for a protocol not registered, or a message of another
+    /// protocol's kind; [`Refusal::Stopped`] or [`Refusal::Left`]; a store failure.
+    pub async fn release_restore_hold(
+        &mut self,
+        protocol: &str,
+        msg_id: &str,
+        reply_grant: ReplyGrantOnRelease,
+    ) -> Result<(), AppError> {
+        Box::pin(async move {
+            self.release_hold_by(protocol, msg_id, reply_grant, true)
+                .await
+        })
+        .await
+    }
+
+    async fn release_hold_by(
+        &mut self,
+        protocol: &str,
+        msg_id: &str,
+        reply_grant: ReplyGrantOnRelease,
+        restore: bool,
+    ) -> Result<(), AppError> {
+        self.ready_local().await?;
+        self.refuse_when_stopped()?;
+        let owed = self.owned_owed(protocol, msg_id).await?;
+        let mut tx = self.tx()?;
+        if owed.is_some() && reply_grant == ReplyGrantOnRelease::Withheld {
+            // The queued copy, and the one a kept batch puts in the outbox once it
+            // settles: whichever the delivery is tried from carries the choice.
+            if let Some(mut item) = self.read_outbox(msg_id).await?
+                && item.withhold_reply_grant()
+            {
+                tx.put(&out_key(msg_id), &item)?;
+            }
+            self.withhold_kept_reply_grant(msg_id, &mut tx).await?;
+        }
+        if restore {
+            end_restore_hold(&mut tx, msg_id)?;
+        } else {
+            end_message_hold(&mut tx, msg_id)?;
+        }
+        self.commit(tx).await
+    }
+
+    /// The messages of the protocol `protocol` held by [`App::hold_message`] and still owed a
+    /// delivery, in `msg_id` order. Restore holds are listed separately by
+    /// [`App::restore_held_messages`].
     ///
     /// # Errors
     ///
@@ -2009,6 +2109,24 @@ impl App {
         self.check_registered(protocol)?;
         validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
         Ok(held_messages_of(&self.reader(), self.now())
+            .await?
+            .into_iter()
+            .filter(|(_, kind)| self.owns_kind(protocol, kind))
+            .map(|(msg_id, _)| msg_id)
+            .collect())
+    }
+
+    /// The messages of the protocol `protocol` held by a restore
+    /// ([`AppEvent::MessagesHeldAtRestore`]) and still owed a delivery, in `msg_id` order.
+    /// Kept apart from [`App::held_messages`].
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Usage`] for a protocol not registered; a store failure.
+    pub async fn restore_held_messages(&self, protocol: &str) -> Result<Vec<String>, AppError> {
+        self.check_registered(protocol)?;
+        validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
+        Ok(restore_held_messages_of(&self.reader(), self.now())
             .await?
             .into_iter()
             .filter(|(_, kind)| self.owns_kind(protocol, kind))
@@ -2082,6 +2200,7 @@ impl App {
                 resend,
                 kept_batch,
                 held: holds.message,
+                restore_held: holds.restore,
                 counterparty_held: holds.counterparty,
                 may_send: holds.may_send,
             });
@@ -3893,6 +4012,7 @@ impl App {
         let reader = self.reader();
         Ok(DeliveryHolds {
             message: reader.exists(&message_hold_key(&item.msg_id)).await?,
+            restore: reader.exists(&restore_hold_key(&item.msg_id)).await?,
             counterparty: reader.exists(&hold_key(&item.to)).await?,
             may_send: self.may_send(item),
         })
