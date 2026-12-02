@@ -85,7 +85,7 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::batch::PendingBatch;
-use super::claims::{ClaimRead, ObligationDeadline};
+use super::claims::ObligationDeadline;
 use super::context::{ClaimFetch, ContextWrites, ReceiveContext};
 use super::error::{Alarm, Refusal, RefusalPlace, refused_at, refused_for_good};
 use super::events::{AppEvent, DropReason, Duty, KeptRefusal, ParkReason};
@@ -2098,9 +2098,9 @@ impl App {
                         return Ok(Step::Hold);
                     }
                     message.conflict = Some(current);
-                    for (key, read) in self.read_written_again(&records, &claims).await? {
+                    for (key, lookup) in self.read_written_again(&records, &claims).await? {
                         if let Some((_, fetch)) = fetched.iter_mut().find(|(k, _)| *k == key) {
-                            *fetch = read.map_or(ClaimFetch::Absent, ClaimFetch::Read);
+                            *fetch = lookup.into_fetch();
                         }
                     }
                 }
@@ -2135,7 +2135,7 @@ impl App {
         &mut self,
         records: &[([u8; 32], Collection)],
         claims: &[[u8; 32]],
-    ) -> Result<Vec<([u8; 32], Option<ClaimRead>)>, AppError> {
+    ) -> Result<Vec<([u8; 32], super::ClaimLookup)>, AppError> {
         for (key, collection) in records {
             self.fetch_record(key, collection).await?;
         }
@@ -2170,8 +2170,7 @@ impl App {
         }
         for claim_key in new {
             let fetch = match self.read_claim_inner(&claim_key).await {
-                Ok(Some(read)) => ClaimFetch::Read(read),
-                Ok(None) => ClaimFetch::Absent,
+                Ok(lookup) => lookup.into_fetch(),
                 Err(error) => match &error {
                     AppError::Dispatch(_) => match refused_for_good(&error) {
                         Some(code) => ClaimFetch::Refused(code.as_str().to_owned()),

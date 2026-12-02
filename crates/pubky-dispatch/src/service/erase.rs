@@ -283,54 +283,70 @@ impl Service {
         )
     }
 
-    /// Publish only an established outcome, under the identity lock. Absence alone says
+    /// Publish only an established outcome, under the identity lock, at most once per
+    /// pending erasure attempt (Dispatch spec 6.1, Dispatch wire 7.3). Absence alone says
     /// nothing about a pending attempt after a restore or an unknown COMMIT answer.
     pub(super) async fn reconcile_erasure(&self, identity: &str) -> Result<bool, ApiError> {
         let unavailable = || ApiError::unavailable("7.6: an erasure outcome is unresolved");
-        if self
-            .marks
-            .erasure_attempt(identity)
-            .await
-            .map_err(|_| unavailable())?
-            .is_none()
-        {
-            return Ok(true);
-        }
-        let mut lock = self
-            .store
-            .lock_identity(identity)
-            .await
-            .map_err(|error| store_error(&error))?;
-        let Some(attempt) = self
-            .marks
-            .erasure_attempt(identity)
-            .await
-            .map_err(|_| unavailable())?
-        else {
-            return Ok(true);
-        };
-        // A completed external record survives losing the database receipt to a restore.
-        let completed = self
-            .marks
-            .erasure(identity)
-            .await
-            .map_err(|_| unavailable())?
-            .is_some_and(|at| at >= attempt.created_at_ms);
-        let outcome = if completed {
-            Some(true)
-        } else {
-            lock.erasure_outcome(&attempt)
+        loop {
+            let Some(attempt) = self
+                .marks
+                .erasure_attempt(identity)
                 .await
-                .map_err(|error| store_error(&error))?
-        };
-        if let Some(committed) = outcome {
-            publish_outcome(&self.marks, identity, attempt, committed)
-                .await
-                .map_err(|_| unavailable())?;
-            forget_outcome(lock, self.store.lock_freshness.as_ref()).await;
-            Ok(true)
-        } else {
-            Ok(false)
+                .map_err(|_| unavailable())?
+            else {
+                self.erasure_settlement.clear(identity);
+                return Ok(true);
+            };
+            let state = super::marking::PendingErasureState::Attempt(attempt.token);
+            match self.erasure_settlement.claim(identity, state) {
+                super::marking::SettlementClaim::AlreadyTried => return Ok(false),
+                super::marking::SettlementClaim::Wait(mut done) => {
+                    let _ = done.wait_for(|finished| *finished).await;
+                    continue;
+                }
+                super::marking::SettlementClaim::Run(guard) => {
+                    let mut lock = self
+                        .store
+                        .lock_identity(identity)
+                        .await
+                        .map_err(|error| store_error(&error))?;
+                    let Some(attempt) = self
+                        .marks
+                        .erasure_attempt(identity)
+                        .await
+                        .map_err(|_| unavailable())?
+                    else {
+                        guard.finish_resolved();
+                        return Ok(true);
+                    };
+                    // A completed external record survives losing the database receipt to a
+                    // restore.
+                    let completed = self
+                        .marks
+                        .erasure(identity)
+                        .await
+                        .map_err(|_| unavailable())?
+                        .is_some_and(|at| at >= attempt.created_at_ms);
+                    let outcome = if completed {
+                        Some(true)
+                    } else {
+                        lock.erasure_outcome(&attempt)
+                            .await
+                            .map_err(|error| store_error(&error))?
+                    };
+                    if let Some(committed) = outcome {
+                        publish_outcome(&self.marks, identity, attempt, committed)
+                            .await
+                            .map_err(|_| unavailable())?;
+                        forget_outcome(lock, self.store.lock_freshness.as_ref()).await;
+                        guard.finish_resolved();
+                        return Ok(true);
+                    }
+                    guard.finish_unresolved();
+                    return Ok(false);
+                }
+            }
         }
     }
 
@@ -802,6 +818,7 @@ impl Service {
 
     /// Forget every count the service keeps for `account` (Dispatch wire 7.4.16, 9.4).
     fn forget_account(&self, account: &str) {
+        self.erasure_settlement.clear(account);
         self.failed_auth.forget_account(account);
         self.reads_per_source.forget(|(at, _)| at == account);
         self.reads_per_account.forget(|at| at == account);

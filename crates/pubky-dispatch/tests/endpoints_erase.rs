@@ -3432,3 +3432,109 @@ async fn test_enroll_waiting_for_unresolved_erasure_changes_nothing() {
         "the waiting enrollment commits no account state"
     );
 }
+
+#[tokio::test]
+async fn test_erase_settlement_bounded_by_pre_auth_limit_and_once_per_pending_state() {
+    // At account lookup, a source already past its pre-authentication failure limit causes
+    // no locked erasure settlement, and repeated unauthenticated requests from non-limited
+    // sources settle a given pending erasure state at most once (Dispatch spec 6.1;
+    // Dispatch wire 7.3, Tables 1 and 3).
+    let Some(replay) = replay().await else { return };
+    serve_alice(&replay).await;
+    let at = hash_vector_time();
+    set_time(&replay.clock, &at);
+    let bob = bob_id();
+    // Create a leftover mark for bob that cannot be deleted because the marks directory is
+    // read-only, leaving a persistent pending erasure settlement state.
+    replay
+        .marks
+        .record_erasure(&bob, ms(&at) - 10_000)
+        .await
+        .expect("erasure record");
+    replay
+        .marks
+        .create_zero(&bob, service_public(&replay), ms(&at) - 20_000)
+        .await
+        .expect("leftover mark");
+
+    let service = replay.restarted_with(pubky_dispatch::limits::Limits {
+        auth_failures_per_source_per_min: 1,
+        ..pubky_dispatch::limits::Limits::default()
+    });
+    let marks_dir = replay.key_dir().join("accounts").join("marks");
+    set_read_only(&marks_dir, true);
+
+    let limited_source = Some(pubky_dispatch::http::source::NetworkSource::V4(
+        std::net::Ipv4Addr::new(203, 0, 113, 51),
+    ));
+    let other_source = Some(pubky_dispatch::http::source::NetworkSource::V4(
+        std::net::Ipv4Addr::new(203, 0, 113, 52),
+    ));
+
+    // Exhaust the pre-authentication failure limit for `limited_source` at alice.
+    let mut bad_alice = signer_request("GET", &apps_path(), Vec::new(), ms(&at));
+    bad_alice.source = limited_source;
+    bad_alice.headers.insert(
+        header::SIGNATURE,
+        pubky_dispatch_core::enc::b64(&[0u8; 64])
+            .parse()
+            .expect("header"),
+    );
+    assert_eq!(code_of(&service.handle(bad_alice).await).0, 401);
+    assert_eq!(service.erasure_settlement_runs(), 0);
+
+    // An unauthenticated erasure request from `limited_source` naming bob is refused with
+    // 429 before running any locked erasure settlement, and an unauthenticated read skips
+    // settlement too.
+    let mut bad_erase_bob =
+        signer_request("POST", &format!("/v1/{bob}/erase"), b"{}".to_vec(), ms(&at));
+    bad_erase_bob.source = limited_source;
+    bad_erase_bob.headers.insert(
+        header::SIGNATURE,
+        pubky_dispatch_core::enc::b64(&[0u8; 64])
+            .parse()
+            .expect("header"),
+    );
+    let limited_answer = service.handle(bad_erase_bob).await;
+    assert_eq!(code_of(&limited_answer), (429, json!("rate_limited")));
+    let mut bad_bob = signer_request("GET", &format!("/v1/{bob}/apps"), Vec::new(), ms(&at));
+    bad_bob.source = limited_source;
+    bad_bob.headers.insert(
+        header::SIGNATURE,
+        pubky_dispatch_core::enc::b64(&[0u8; 64])
+            .parse()
+            .expect("header"),
+    );
+    assert_eq!(
+        code_of(&service.handle(bad_bob).await),
+        (404, json!("not_hosted"))
+    );
+    assert_eq!(
+        service.erasure_settlement_runs(),
+        0,
+        "a rate-limited source must not trigger erasure settlement"
+    );
+
+    // Repeated unauthenticated requests from a non-limited source run settlement only once
+    // for the pending leftover mark.
+    for _ in 0..4 {
+        let mut req = signer_request("GET", &format!("/v1/{bob}/apps"), Vec::new(), ms(&at));
+        req.source = other_source;
+        req.headers.insert(
+            header::SIGNATURE,
+            pubky_dispatch_core::enc::b64(&[0u8; 64])
+                .parse()
+                .expect("header"),
+        );
+        let answer = service.handle(req).await;
+        assert_eq!(code_of(&answer), (404, json!("not_hosted")));
+    }
+    assert_eq!(
+        service.erasure_settlement_runs(),
+        1,
+        "erasure settlement must run at most once per pending state"
+    );
+
+    set_read_only(&marks_dir, false);
+    replay.db.drop_database().await.expect("drop");
+}

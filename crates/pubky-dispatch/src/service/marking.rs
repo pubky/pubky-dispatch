@@ -11,6 +11,12 @@
 
 mod recovery;
 
+use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
 use pubky_dispatch_core::{
     http::{IdentityDelivery, NoticeReason, RecoveryNotice, Uncompared, not_hosted_current},
     records::{AccountActivation, AccountBinding, IdentityBody},
@@ -36,6 +42,167 @@ use crate::{
 
 /// How many accounts' notices one process logs, each once.
 const MARK_REFUSALS_LOGGED: usize = 1024;
+
+/// Maximum number of identities tracked for once-per-pending-state erasure settlement.
+const MAX_SETTLEMENT_ENTRIES: usize = 4096;
+
+/// A specific pending erasure state for one identity (Dispatch spec 6.1, Dispatch wire 7.3).
+/// Settlement runs once per distinct pending state rather than on every request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PendingErasureState {
+    /// An unresolved erasure attempt in the mark store, identified by its unique token.
+    Attempt([u8; 32]),
+    /// A restored account that predates an erasure record and must be erased again.
+    EraseAgain {
+        account_created_at_ms: u64,
+        erased_at_ms: u64,
+    },
+    /// A leftover mark for an erased identity with no account.
+    LeftoverMark { erased_at_ms: u64 },
+}
+
+enum SettlementEntry {
+    InFlight {
+        done: Arc<tokio::sync::watch::Sender<bool>>,
+    },
+    Tried(PendingErasureState),
+}
+
+/// Coalesces concurrent and repeated erasure-settlement attempts per pending state so
+/// unauthenticated requests cannot repeatedly take the identity lock (Dispatch spec 6.1;
+/// Dispatch wire 7.3, Tables 1 and 3).
+#[derive(Default)]
+pub(super) struct ErasureSettlement {
+    entries: parking_lot::Mutex<HashMap<String, SettlementEntry>>,
+    runs: AtomicU64,
+}
+
+pub(super) enum SettlementClaim<'a> {
+    /// This exact pending state was already tried once in this process and did not settle.
+    AlreadyTried,
+    /// Another request is currently settling this identity; await completion via the
+    /// subscribed watch receiver (never misses an already-completed signal).
+    Wait(tokio::sync::watch::Receiver<bool>),
+    /// This caller claimed the single settlement run for this pending state.
+    Run(SettlementGuard<'a>),
+}
+
+pub(super) struct SettlementGuard<'a> {
+    settlement: &'a ErasureSettlement,
+    identity: String,
+    state: PendingErasureState,
+    done: Arc<tokio::sync::watch::Sender<bool>>,
+    finished: bool,
+}
+
+impl SettlementGuard<'_> {
+    /// Mark this pending state resolved and wake any concurrent waiters.
+    pub(super) fn finish_resolved(mut self) {
+        self.finished = true;
+        let mut map = self.settlement.entries.lock();
+        if matches!(
+            map.get(&self.identity),
+            Some(SettlementEntry::InFlight { done }) if Arc::ptr_eq(done, &self.done)
+        ) {
+            map.remove(&self.identity);
+        }
+        drop(map);
+        let _ = self.done.send(true);
+    }
+
+    /// Mark this pending state tried without resolving, so further requests naming the same
+    /// pending state skip taking the identity lock.
+    pub(super) fn finish_unresolved(mut self) {
+        self.finished = true;
+        let mut map = self.settlement.entries.lock();
+        if matches!(
+            map.get(&self.identity),
+            Some(SettlementEntry::InFlight { done }) if Arc::ptr_eq(done, &self.done)
+        ) {
+            if map.len() >= MAX_SETTLEMENT_ENTRIES {
+                map.retain(|_, entry| matches!(entry, SettlementEntry::InFlight { .. }));
+            }
+            map.insert(
+                self.identity.clone(),
+                SettlementEntry::Tried(self.state.clone()),
+            );
+        }
+        drop(map);
+        let _ = self.done.send(true);
+    }
+}
+
+impl Drop for SettlementGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut map = self.settlement.entries.lock();
+        if matches!(
+            map.get(&self.identity),
+            Some(SettlementEntry::InFlight { done }) if Arc::ptr_eq(done, &self.done)
+        ) {
+            map.remove(&self.identity);
+        }
+        drop(map);
+        let _ = self.done.send(true);
+    }
+}
+
+impl ErasureSettlement {
+    /// Claim a single settlement run for `(identity, state)`.
+    pub(super) fn claim<'a>(
+        &'a self,
+        identity: &str,
+        state: PendingErasureState,
+    ) -> SettlementClaim<'a> {
+        let mut map = self.entries.lock();
+        if let Some(existing) = map.get(identity) {
+            match existing {
+                SettlementEntry::Tried(tried) if *tried == state => {
+                    return SettlementClaim::AlreadyTried;
+                }
+                SettlementEntry::InFlight { done } => {
+                    return SettlementClaim::Wait(done.subscribe());
+                }
+                SettlementEntry::Tried(_) => {}
+            }
+        }
+        if map.len() >= MAX_SETTLEMENT_ENTRIES {
+            map.retain(|_, entry| matches!(entry, SettlementEntry::InFlight { .. }));
+        }
+        let (tx, _) = tokio::sync::watch::channel(false);
+        let done = Arc::new(tx);
+        map.insert(
+            identity.to_owned(),
+            SettlementEntry::InFlight {
+                done: Arc::clone(&done),
+            },
+        );
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        SettlementClaim::Run(SettlementGuard {
+            settlement: self,
+            identity: identity.to_owned(),
+            state,
+            done,
+            finished: false,
+        })
+    }
+
+    /// Clear any recorded unresolved settlement for `identity` once state changes.
+    pub(super) fn clear(&self, identity: &str) {
+        let mut map = self.entries.lock();
+        if matches!(map.get(identity), Some(SettlementEntry::Tried(_))) {
+            map.remove(identity);
+        }
+    }
+
+    /// How many locked settlement runs started in this process, for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) fn runs(&self) -> u64 {
+        self.runs.load(Ordering::Relaxed)
+    }
+}
 
 /// What an identity's verdict reads apart from its account (Dispatch wire 7.3, "The store").
 #[derive(Clone, Debug)]
@@ -393,7 +560,27 @@ impl Service {
         &self,
         identity: &str,
     ) -> Result<(Option<crate::store::FoundAccount>, Judged), ApiError> {
-        let reconciled = self.reconcile_erasure(identity).await;
+        self.judge_at_step_two_with(identity, true).await
+    }
+
+    /// Judge `identity` at step 2 from its lookup (Dispatch spec 6.1, Dispatch wire 7.3),
+    /// running locked erasure settlement only when `settle` is true (so a source already
+    /// past its pre-authentication rate limit causes no identity lock or erasure settlement)
+    /// and at most once per pending state.
+    ///
+    /// # Errors
+    ///
+    /// `503` when the account can't be looked up or erased again.
+    pub(super) async fn judge_at_step_two_with(
+        &self,
+        identity: &str,
+        settle: bool,
+    ) -> Result<(Option<crate::store::FoundAccount>, Judged), ApiError> {
+        let reconciled = if settle {
+            self.reconcile_erasure(identity).await
+        } else {
+            Ok(true)
+        };
         let mut inputs = self.mark_inputs(identity).await;
         if reconciled.is_err() {
             // Keep the account lookup and its committed time while refusing unresolved
@@ -410,8 +597,28 @@ impl Service {
             .judge_with(self.store.pool(), identity, account, inputs)
             .await;
         let mut found = found;
-        if judged.judgement.decision.erase_account_again {
-            self.erase_again(identity).await?;
+        if settle && judged.judgement.decision.erase_account_again {
+            let state = PendingErasureState::EraseAgain {
+                account_created_at_ms: found.as_ref().map_or(0, |f| f.created_at_ms),
+                erased_at_ms: judged.erasure_at_ms.unwrap_or(0),
+            };
+            match self.erasure_settlement.claim(identity, state) {
+                SettlementClaim::AlreadyTried => {
+                    return Err(ApiError::unavailable(
+                        "7.6: an erasure outcome is unresolved",
+                    ));
+                }
+                SettlementClaim::Wait(mut done) => {
+                    let _ = done.wait_for(|finished| *finished).await;
+                }
+                SettlementClaim::Run(guard) => match self.erase_again(identity).await {
+                    Ok(()) => guard.finish_resolved(),
+                    Err(error) => {
+                        guard.finish_unresolved();
+                        return Err(error);
+                    }
+                },
+            }
             // Gone now, or a later account made meanwhile.
             let inputs = self.mark_inputs(identity).await;
             found = self
@@ -424,10 +631,24 @@ impl Service {
                 .judge_with(self.store.pool(), identity, account, inputs)
                 .await;
         }
-        if let (verdict::Verdict::NotHosted { delete_mark: true }, Some(erased_at_ms)) =
-            (judged.judgement.decision.verdict, judged.erasure_at_ms)
+        if settle
+            && let (verdict::Verdict::NotHosted { delete_mark: true }, Some(erased_at_ms)) =
+                (judged.judgement.decision.verdict, judged.erasure_at_ms)
         {
-            let _ = self.delete_leftover(identity, erased_at_ms).await;
+            let state = PendingErasureState::LeftoverMark { erased_at_ms };
+            match self.erasure_settlement.claim(identity, state) {
+                SettlementClaim::AlreadyTried => {}
+                SettlementClaim::Wait(mut done) => {
+                    let _ = done.wait_for(|finished| *finished).await;
+                }
+                SettlementClaim::Run(guard) => {
+                    if self.delete_leftover(identity, erased_at_ms).await {
+                        guard.finish_resolved();
+                    } else {
+                        guard.finish_unresolved();
+                    }
+                }
+            }
         }
         Ok((found, judged))
     }
@@ -863,5 +1084,78 @@ pub(super) fn reason_label(reason: NoticeReason) -> &'static str {
         NoticeReason::Behind => "behind",
         NoticeReason::Fork => "fork",
         NoticeReason::MarkLost => "mark_lost",
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+
+    #[test]
+    fn test_erasure_settlement_runs_once_per_pending_state() {
+        let tracker = ErasureSettlement::default();
+        let attempt_a = PendingErasureState::Attempt([1; 32]);
+        let attempt_b = PendingErasureState::Attempt([2; 32]);
+
+        // First claim for attempt_a runs once and records unresolved.
+        match tracker.claim("alice", attempt_a.clone()) {
+            SettlementClaim::Run(guard) => guard.finish_unresolved(),
+            _ => panic!("expected Run for first claim"),
+        }
+        assert_eq!(tracker.runs(), 1);
+
+        // Repeated claims for the same pending state do not run again.
+        assert!(matches!(
+            tracker.claim("alice", attempt_a.clone()),
+            SettlementClaim::AlreadyTried
+        ));
+        assert!(matches!(
+            tracker.claim("alice", attempt_a.clone()),
+            SettlementClaim::AlreadyTried
+        ));
+        assert_eq!(tracker.runs(), 1);
+
+        // A new pending state (different attempt token) claims a fresh run.
+        match tracker.claim("alice", attempt_b.clone()) {
+            SettlementClaim::Run(guard) => guard.finish_resolved(),
+            _ => panic!("expected Run for new pending state"),
+        }
+        assert_eq!(tracker.runs(), 2);
+
+        // Clearing an unresolved state lets a later state change retry it.
+        match tracker.claim("alice", attempt_a.clone()) {
+            SettlementClaim::Run(guard) => guard.finish_unresolved(),
+            _ => panic!("expected Run after resolved"),
+        }
+        assert_eq!(tracker.runs(), 3);
+        tracker.clear("alice");
+        match tracker.claim("alice", attempt_a) {
+            SettlementClaim::Run(guard) => drop(guard),
+            _ => panic!("expected Run after clear"),
+        }
+        assert_eq!(tracker.runs(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_erasure_settlement_coalesces_concurrent_waiters() {
+        let tracker = ErasureSettlement::default();
+        let state = PendingErasureState::LeftoverMark { erased_at_ms: 42 };
+        let SettlementClaim::Run(guard) = tracker.claim("bob", state.clone()) else {
+            panic!("expected initial Run");
+        };
+        let SettlementClaim::Wait(mut done) = tracker.claim("bob", state.clone()) else {
+            panic!("expected Wait while settlement is in flight");
+        };
+        assert_eq!(tracker.runs(), 1);
+        let waiter = tokio::spawn(async move {
+            let _ = done.wait_for(|finished| *finished).await;
+        });
+        guard.finish_unresolved();
+        waiter.await.expect("waiter completed");
+        assert!(matches!(
+            tracker.claim("bob", state),
+            SettlementClaim::AlreadyTried
+        ));
+        assert_eq!(tracker.runs(), 1);
     }
 }

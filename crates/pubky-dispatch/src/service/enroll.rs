@@ -219,6 +219,7 @@ impl Service {
                 if let Some(created) = self
                     .create_account(enrollment, identity_text, enrollment_hash)
                     .await
+                    .inspect(|_| self.erasure_settlement.clear(identity_text))
                     .map_err(at)?
                 {
                     return Ok(created);

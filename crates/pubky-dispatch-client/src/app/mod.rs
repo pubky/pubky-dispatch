@@ -132,8 +132,8 @@ pub use batch::{
     KEPT_RESENDS_PER_READ, KEPT_RESENDS_PER_WRITE, MAX_KEPT_BATCHES_BYTES, OpBatch, server_time_in,
 };
 pub use claims::{
-    CLAIM_REREADS_PER_READ, ClaimDoubt, ClaimEntryRead, ClaimEvidence, ClaimOp, ClaimRead,
-    ClaimWritten, ObligationDeadline, claim_conflict,
+    CLAIM_REREADS_PER_READ, ClaimDoubt, ClaimEntryRead, ClaimEvidence, ClaimLookup, ClaimOp,
+    ClaimRead, ClaimWritten, ObligationDeadline, claim_conflict,
 };
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{

@@ -85,7 +85,10 @@ pub enum ClaimFetch {
     /// The Dispatch's answer, checked as [`super::App::read_claim`] checks it (Dispatch wire
     /// 7.4.8); the app keeps its view.
     Read(ClaimRead),
-    /// The Dispatch holds nothing for the key (`404`).
+    /// The Dispatch returned `404` after the claim's deletion time while this app still
+    /// keeps evidence of the finished claim (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+    DeletedAfterFinish(Box<super::ClaimEvidence>),
+    /// The Dispatch holds nothing for the key (`404`) and this app keeps no evidence of it.
     Absent,
     /// The Dispatch refused the read for good, such as `403 permission_missing` for an app
     /// without `claims.read` (Dispatch spec 10.2): the error code.
