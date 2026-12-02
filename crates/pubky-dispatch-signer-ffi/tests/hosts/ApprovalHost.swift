@@ -47,11 +47,12 @@ func checkApproval() async {
             let review = try await signer.review(request: fixture.request, auth: fixture.auth,
                                                  authSecret: fixture.authSecret)
             let summary = try review.summary()
+            let requestHash = try review.requestHash()
             verify(String(reflecting: summary) == "AppReviewView(<redacted>)" &&
                    Mirror(reflecting: summary).children.isEmpty,
                    "review summary description and reflection are redacted")
             verify(summary.appId == fixture.appId &&
-                   summary.requestHash == (try review.requestHash()) &&
+                   summary.requestHash == requestHash &&
                    summary.scopes == ["sample-a:private-label", "sample-b"] &&
                    summary.permissions == ["claims.read", "lists.read"] &&
                    summary.keyed == ["sample-a:private-label"] &&
@@ -64,7 +65,8 @@ func checkApproval() async {
                 try review.decline(paths: [recordPath])
                 check(false, "app record path was declined")
             } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _) {
-                verify(kind == .notDeclinable && (try review.declined().isEmpty),
+                let declined = try review.declined()
+                verify(kind == .notDeclinable && declined.isEmpty,
                        "app record path is not declinable")
             }
 
@@ -72,7 +74,8 @@ func checkApproval() async {
                 try review.decline(paths: [sampleExtraPath])
                 check(false, "declining extra alone succeeded")
             } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _) {
-                verify(kind == .protocolRule && (try review.declined().isEmpty),
+                let declined = try review.declined()
+                verify(kind == .protocolRule && declined.isEmpty,
                        "protocol rule refuses declining extra alone")
             }
 
@@ -87,7 +90,8 @@ func checkApproval() async {
                 try other.applyConsent(consent: savedConsent)
                 check(false, "mismatched consent was applied")
             } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _) {
-                verify(kind == .approvalChanged && (try other.declined().isEmpty),
+                let declined = try other.declined()
+                verify(kind == .approvalChanged && declined.isEmpty,
                        "mismatched consent reports approval changed")
             }
 

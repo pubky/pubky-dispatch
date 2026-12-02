@@ -421,7 +421,6 @@ impl ReviewedApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RefusalKind;
 
     #[test]
     fn test_approval_debug_redacts_all_records() {
@@ -490,8 +489,8 @@ mod tests {
         use crate::environment_fixtures::{SAMPLE_EXTRA_PATH, SAMPLE_PAIRED_PATH};
         use crate::test_host::MemoryHost;
         use crate::{
-            FixtureService, HomeserverFailure, HostHomeserver, HostVault, SignerStatus,
-            VaultAddOutcome, VaultFailure, fixture_sample_app_request, protocol,
+            FixtureService, HomeserverFailure, HostHomeserver, HostVault, RefusalKind,
+            SignerStatus, VaultAddOutcome, VaultFailure, fixture_sample_app_request, protocol,
         };
         use pubky_dispatch_core::records::app_record_path;
         use std::collections::BTreeMap;
