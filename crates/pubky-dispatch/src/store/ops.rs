@@ -38,6 +38,9 @@ pub struct StoredApp {
     pub renewed_cert: Option<SignedDoc>,
     /// Its current receive key record.
     pub receive_key: Option<SignedDoc>,
+    /// The highest receive-key `n` retired by a scope-removing reduction (Dispatch wire 3.8,
+    /// 7.6).
+    pub receive_key_cutoff_n: Option<u64>,
     /// Its cursor.
     pub cursor: Option<Position>,
     /// The `apps_version` at which it became reachable.
@@ -276,8 +279,9 @@ impl AccountTxn {
     pub async fn apps(&mut self) -> Result<Vec<StoredApp>, StoreError> {
         let id = self.head().id.clone();
         let rows = sqlx::query(
-            "SELECT app_id, record, record_at_ms, renewed_cert, receive_key, cursor_generation, \
-             cursor_seq, reachable_since, full_requested_ms, full_completed_seq FROM apps \
+            "SELECT app_id, record, record_at_ms, renewed_cert, receive_key, \
+             receive_key_cutoff_n, cursor_generation, cursor_seq, reachable_since, \
+             full_requested_ms, full_completed_seq FROM apps \
              WHERE account_id = $1 ORDER BY app_id",
         )
         .bind(id)
@@ -295,8 +299,9 @@ impl AccountTxn {
         current: impl Fn(&StoredApp) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         let mut rows = sqlx::query(
-            "SELECT app_id, record, record_at_ms, renewed_cert, receive_key, cursor_generation, \
-             cursor_seq, reachable_since, full_requested_ms, full_completed_seq FROM apps a \
+            "SELECT app_id, record, record_at_ms, renewed_cert, receive_key, \
+             receive_key_cutoff_n, cursor_generation, cursor_seq, reachable_since, \
+             full_requested_ms, full_completed_seq FROM apps a \
              WHERE account_id = $1 AND app_id = ANY($2::bytea[]) AND receive_key IS NOT NULL \
              AND NOT EXISTS (SELECT FROM kept_app_ids k WHERE k.account_id = a.account_id AND k.app_id = a.app_id)",
         )
@@ -317,12 +322,13 @@ impl AccountTxn {
         let doc = |doc: &Option<SignedDoc>| doc.as_ref().map(encode_doc).transpose();
         sqlx::query(
             "INSERT INTO apps (account_id, app_id, record, record_at_ms, renewed_cert, \
-             receive_key, cursor_generation, cursor_seq, reachable_since, full_requested_ms, \
-             full_completed_seq) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+             receive_key, receive_key_cutoff_n, cursor_generation, cursor_seq, \
+             reachable_since, full_requested_ms, full_completed_seq) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT (account_id, app_id) DO UPDATE SET record = $3, record_at_ms = $4, \
-             renewed_cert = $5, receive_key = $6, cursor_generation = $7, cursor_seq = $8, \
-             reachable_since = $9, full_requested_ms = $10, full_completed_seq = $11",
+             renewed_cert = $5, receive_key = $6, receive_key_cutoff_n = $7, \
+             cursor_generation = $8, cursor_seq = $9, reachable_since = $10, \
+             full_requested_ms = $11, full_completed_seq = $12",
         )
         .bind(id)
         .bind(app.app_id.as_slice())
@@ -330,6 +336,7 @@ impl AccountTxn {
         .bind(opt_to_db(app.record_at_ms, "record_at_ms")?)
         .bind(doc(&app.renewed_cert)?)
         .bind(doc(&app.receive_key)?)
+        .bind(opt_to_db(app.receive_key_cutoff_n, "receive_key_cutoff_n")?)
         .bind(opt_to_db(
             app.cursor.map(|c| c.generation),
             "cursor_generation",
@@ -1472,6 +1479,10 @@ fn app_of(row: &sqlx::postgres::PgRow) -> Result<StoredApp, StoreError> {
         record_at_ms: opt_u64(row.try_get("record_at_ms")?, "record_at_ms")?,
         renewed_cert: opt_doc(row.try_get("renewed_cert")?, "renewed cert")?,
         receive_key: opt_doc(row.try_get("receive_key")?, "receive key")?,
+        receive_key_cutoff_n: opt_u64(
+            row.try_get("receive_key_cutoff_n")?,
+            "receive_key_cutoff_n",
+        )?,
         cursor,
         reachable_since: opt_u64(row.try_get("reachable_since")?, "reachable_since")?,
         full_requested_ms: opt_u64(row.try_get("full_requested_ms")?, "full_requested_ms")?,
@@ -1489,9 +1500,9 @@ pub(super) async fn own_app_view(
 ) -> Result<Option<(Option<SignedDoc>, Option<StoredApp>, bool)>, StoreError> {
     let row = sqlx::query(
         "SELECT a.identity_doc, p.app_id, p.record, p.record_at_ms, p.renewed_cert, \
-         p.receive_key, p.cursor_generation, p.cursor_seq, p.reachable_since, \
-         p.full_requested_ms, p.full_completed_seq, EXISTS (SELECT 1 FROM kept_app_ids k \
-         WHERE k.account_id = a.id AND k.app_id = $2) AS kept \
+         p.receive_key, p.receive_key_cutoff_n, p.cursor_generation, p.cursor_seq, \
+         p.reachable_since, p.full_requested_ms, p.full_completed_seq, EXISTS (SELECT 1 FROM \
+         kept_app_ids k WHERE k.account_id = a.id AND k.app_id = $2) AS kept \
          FROM accounts a LEFT JOIN apps p ON p.account_id = a.id AND p.app_id = $2 \
          WHERE a.id = $1",
     )
@@ -1516,8 +1527,9 @@ pub(super) async fn app_row<'c>(
     app_id: &[u8; 16],
 ) -> Result<Option<StoredApp>, StoreError> {
     let row = sqlx::query(
-        "SELECT app_id, record, record_at_ms, renewed_cert, receive_key, cursor_generation, \
-         cursor_seq, reachable_since, full_requested_ms, full_completed_seq FROM apps \
+        "SELECT app_id, record, record_at_ms, renewed_cert, receive_key, \
+         receive_key_cutoff_n, cursor_generation, cursor_seq, reachable_since, \
+         full_requested_ms, full_completed_seq FROM apps \
          WHERE account_id = $1 AND app_id = $2",
     )
     .bind(id)

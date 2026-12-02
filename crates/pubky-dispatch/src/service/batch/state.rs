@@ -35,6 +35,9 @@ pub struct HeldApp {
     pub renewed: Option<AppCert>,
     /// The current receive key record.
     pub receive_key: Option<ReceiveKeyRecord>,
+    /// The highest receive-key `n` retired by a scope-removing reduction (Dispatch wire 3.8,
+    /// 7.6).
+    pub receive_key_cutoff_n: Option<u64>,
     /// The app's cursor.
     pub cursor: Option<Position>,
     /// The `apps_version` at which it became reachable (Dispatch wire 7.4.10).
@@ -471,8 +474,12 @@ impl OpsState {
             .copied()
             .collect();
         for app in cut_off {
-            if let Some(held) = self.apps.get_mut(&app) {
-                held.receive_key = None;
+            if let Some(held) = self.apps.get_mut(&app)
+                && let Some(key) = held.receive_key.take()
+            {
+                let cut = key.n();
+                held.receive_key_cutoff_n =
+                    Some(held.receive_key_cutoff_n.map_or(cut, |prev| prev.max(cut)));
             }
         }
     }
@@ -833,10 +840,11 @@ mod tests {
         after_perm.cut_off_reduced_receive_keys(&before);
         after_perm.settle_directory(&before);
         assert!(after_perm.apps[&app_id].receive_key.is_some());
+        assert_eq!(after_perm.apps[&app_id].receive_key_cutoff_n, None);
         assert_eq!(after_perm.apps_version, 1);
 
         // 2. Scope-removing reduction (removing even an unkeyed scope `tasks_ext:cap`):
-        //    retires the receive key immediately and advances `apps_version`.
+        //    retires the receive key immediately, records the cutoff `n`, and advances `apps_version`.
         let mut before_scope = before.clone();
         before_scope.apps.get_mut(&app_id).unwrap().renewed = Some(scope_reduction.clone());
         let mut after_scope = before_scope.clone();
@@ -844,6 +852,7 @@ mod tests {
         after_scope.cut_off_reduced_receive_keys(&before_scope);
         after_scope.settle_directory(&before_scope);
         assert!(after_scope.apps[&app_id].receive_key.is_none());
+        assert_eq!(after_scope.apps[&app_id].receive_key_cutoff_n, Some(0));
         assert_eq!(after_scope.apps_version, 2);
     }
 }

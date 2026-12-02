@@ -759,6 +759,12 @@ impl Inner {
             if prev.hash() != next.hash()
                 && pubky_dispatch_core::records::reduction_cuts_receive_keys(prev, next)
             {
+                if let Some(n) = app.receive_n {
+                    app.receive_key_cutoff_n = Some(
+                        app.receive_key_cutoff_n
+                            .map_or(n, |existing| existing.max(n)),
+                    );
+                }
                 app.receive_key = None;
                 cut_off_any = true;
             }

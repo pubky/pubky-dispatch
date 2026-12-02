@@ -188,6 +188,10 @@ CREATE TABLE apps (
     renewed_cert    BYTEA,
     -- The current receive key record (Dispatch wire 3.4).
     receive_key     BYTEA,
+    -- The highest receive-key `n` retired by a scope-removing reduction (Dispatch wire 3.8,
+    -- 7.6): envelopes targeting a kid at or below this `n` receive `added_apps` once the app
+    -- has re-registered, so senders check its reduced certificate before sealing again.
+    receive_key_cutoff_n BIGINT CHECK (receive_key_cutoff_n >= 0),
     -- The app's cursor (Dispatch wire 6.2 cursor.set): a position in the account's sequence.
     cursor_generation BIGINT CHECK (cursor_generation >= 0),
     cursor_seq      BIGINT  CHECK (cursor_seq >= 0),

@@ -64,7 +64,7 @@ struct Draft {
     bundles: BTreeMap<[u8; 16], Vec<(KeyBundlePut, u64)>>,
     /// Where each app's `keys_through` starts (Dispatch wire 7.4.12).
     listed_at_epoch: BTreeMap<[u8; 16], u64>,
-    kids: BTreeMap<[u8; 8], [u8; 16]>,
+    kids: BTreeMap<[u8; 8], ([u8; 16], u64)>,
     shared: Shared,
     /// The directory's versions (Dispatch wire 7.4.10).
     directory_version: u64,
@@ -591,7 +591,7 @@ impl Inner {
                 let first = entry.receive_key.is_none() && !entry.departed;
                 entry.receive_key = Some(record.clone());
                 entry.receive_n = Some(new.n());
-                draft.kids.insert(new.kid(), app);
+                draft.kids.insert(new.kid(), (app, new.n()));
                 draft.directory_version += 1;
                 if first {
                     draft.apps_version += 1;

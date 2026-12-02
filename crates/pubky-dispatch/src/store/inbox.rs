@@ -658,16 +658,16 @@ impl AccountTxn {
         Ok(())
     }
 
-    /// The app each of `kids` was registered by, for the kids the account ever registered
+    /// The app and registration number `n` for each of `kids` the account ever registered
     /// (Dispatch spec 3.6: a kid is never registered twice in an account).
     pub async fn kid_holders(
         &mut self,
         kids: &[[u8; 8]],
-    ) -> Result<Vec<([u8; 8], [u8; 16])>, StoreError> {
+    ) -> Result<Vec<([u8; 8], ([u8; 16], u64))>, StoreError> {
         let id = self.head().id.clone();
         let kids: Vec<Vec<u8>> = kids.iter().map(|kid| kid.to_vec()).collect();
         let rows = sqlx::query(
-            "SELECT kid, app_id FROM receive_keys WHERE account_id = $1 AND kid = ANY($2)",
+            "SELECT kid, app_id, n FROM receive_keys WHERE account_id = $1 AND kid = ANY($2)",
         )
         .bind(id)
         .bind(kids)
@@ -678,10 +678,14 @@ impl AccountTxn {
             .map(|row| {
                 let kid: Vec<u8> = row.try_get("kid")?;
                 let app: Vec<u8> = row.try_get("app_id")?;
+                let n: i64 = row.try_get("n")?;
                 Ok((
                     <[u8; 8]>::try_from(kid.as_slice()).map_err(|_| StoreError::Corrupt("kid"))?,
-                    <[u8; 16]>::try_from(app.as_slice())
-                        .map_err(|_| StoreError::Corrupt("app_id"))?,
+                    (
+                        <[u8; 16]>::try_from(app.as_slice())
+                            .map_err(|_| StoreError::Corrupt("app_id"))?,
+                        super::from_db(n, "n")?,
+                    ),
                 ))
             })
             .collect()
