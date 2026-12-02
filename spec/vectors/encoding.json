@@ -100,12 +100,13 @@
       ]
     },
     {
-      "key_material_hex": "0000000a7461736b5f6974656d7300000020cae868928268b49f0add7b766b25f7901ae63832a8e12282ff800a5db948de42",
-      "label": "pubky-dispatch/v1/collection",
-      "output_hex": "341dd42d1c5b27b632965dc3c85baaefed2026108b5e0a5536e3557ad85e12fe",
+      "key_material_hex": "00000020cae868928268b49f0add7b766b25f7901ae63832a8e12282ff800a5db948de42000000204b163953ff1eaaca4016ae31ccc59e378b0ecf55f32cd58cce0449fa755def470000000a7461736b5f6974656d73",
+      "label": "pubky-dispatch/v1/collection-id",
+      "output_hex": "e43c0557bd7dae94c63193efc1ab3bbd5ef83ce85137e8443e32131ec89a999b",
       "parts_hex": [
-        "7461736b5f6974656d73",
-        "cae868928268b49f0add7b766b25f7901ae63832a8e12282ff800a5db948de42"
+        "cae868928268b49f0add7b766b25f7901ae63832a8e12282ff800a5db948de42",
+        "4b163953ff1eaaca4016ae31ccc59e378b0ecf55f32cd58cce0449fa755def47",
+        "7461736b5f6974656d73"
       ]
     }
   ],

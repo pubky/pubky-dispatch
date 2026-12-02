@@ -121,7 +121,9 @@ fn share_run(
     put.policy = address.policy.clone();
     put.value_sealed.scope.clone_from(&put.policy.read_scope);
     put.expected_version = version("previous_version");
-    put.id_inputs = None;
+    put.id_inputs = pubky_dispatch_core::ops::IdInputs {
+        blinded_key: address.blinded_key,
+    };
     records.seal(&mut put, case, &serde_json::to_vec(&value).unwrap());
     (OpKind::RecordPut(put), conditions)
 }
@@ -328,7 +330,7 @@ pub(super) fn record_scope_cases(
             policy,
             expected_version: previous,
             value_sealed,
-            id_inputs: previous.is_none().then_some(inputs),
+            id_inputs: inputs,
         };
         let signer = SigningKey::from_bytes(&app.signing_secret);
         let batch = pubky_dispatch_core::ops::sign_batch(

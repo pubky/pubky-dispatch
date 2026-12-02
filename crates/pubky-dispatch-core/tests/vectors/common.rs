@@ -467,14 +467,12 @@ pub fn record_address(
         .iter()
         .find(|c| c["name"] == name)
         .expect(name);
-    let collection = st(c, "collection");
-    let blinded_key = keys.naming(identity).blind(natural_key);
+    let naming = keys.naming(identity);
+    let collection = ident::collection_id(identity, &naming, st(c, "collection"));
+    let blinded_key = naming.record_blind(&collection, natural_key);
     (
-        ident::collection_id(collection, identity),
-        ident::record_key_from_blinded(collection, &blinded_key, &policy.hash().unwrap()),
-        pubky_dispatch_core::ops::IdInputs {
-            collection: collection.into(),
-            blinded_key,
-        },
+        collection,
+        ident::record_key_from_blinded(&collection, &blinded_key, &policy.hash().unwrap()),
+        pubky_dispatch_core::ops::IdInputs { blinded_key },
     )
 }

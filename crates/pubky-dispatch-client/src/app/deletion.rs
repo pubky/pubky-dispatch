@@ -82,6 +82,7 @@ impl std::fmt::Debug for Observation {
 /// Original times available to every copy of a duty during this restore (Dispatch spec 12.4).
 pub(super) struct RestoreGrants<'a> {
     pub(super) doc: &'a IdentityDoc,
+    pub(super) naming: &'a pubky_dispatch_core::ident::NamingKey,
     dates: BTreeMap<[u8; 32], u64>,
     own_app_id: Option<[u8; 16]>,
 }
@@ -89,6 +90,7 @@ pub(super) struct RestoreGrants<'a> {
 impl<'a> RestoreGrants<'a> {
     pub(super) fn new<'b>(
         doc: &'a IdentityDoc,
+        naming: &'a pubky_dispatch_core::ident::NamingKey,
         local: impl Iterator<Item = &'b Observation>,
         backup: impl Iterator<Item = &'b Observation>,
     ) -> Result<Self, AppError> {
@@ -105,6 +107,7 @@ impl<'a> RestoreGrants<'a> {
         }
         Ok(Self {
             doc,
+            naming,
             dates,
             own_app_id: None,
         })
@@ -331,6 +334,7 @@ impl Observation {
         &self,
         protocols: &ProtocolSet,
         identity: &[u8; 32],
+        naming: &pubky_dispatch_core::ident::NamingKey,
     ) -> Result<AppCert, AppError> {
         let owner = protocols
             .of_collection(&self.collection)
@@ -358,10 +362,11 @@ impl Observation {
         };
         if signed.item_hash()? != self.delete.item_hash
             || deletion.key != self.key
+            || deletion.check_address().is_err()
             || !deletion.value_sealed.looks_like_delete()
             || !owner.protocol.collections().iter().any(|c| {
                 c.name == self.collection
-                    && c.id(identity) == deletion.collection
+                    && c.id(identity, naming) == deletion.collection
                     && c.admits(&deletion.policy)
             })
         {
@@ -508,7 +513,7 @@ pub(super) fn restore(
     let mut skipped = BTreeSet::new();
     for observed in backup {
         let mut observed = observed.clone();
-        let cert = observed.check(protocols, &grants.doc.identity())?;
+        let cert = observed.check(protocols, &grants.doc.identity(), grants.naming)?;
         if !observed.restore_evidence(grants, &cert)? {
             skipped.insert(observed.id());
             continue;
@@ -518,7 +523,7 @@ pub(super) fn restore(
         }
     }
     for (id, mut local) in local {
-        let cert = local.check(protocols, &grants.doc.identity())?;
+        let cert = local.check(protocols, &grants.doc.identity(), grants.naming)?;
         if !local.retain_local(grants, &cert)? {
             skipped.insert(id);
             continue;
@@ -546,13 +551,18 @@ impl App {
         let mut skipped_holds = Vec::new();
         let doc = &self.state.own_doc;
         for (id, observed) in self.state.deletions.range(ids.clone()) {
-            let writer = observed.check(&self.protocols, &doc.identity())?;
+            let writer = observed.check(&self.protocols, &doc.identity(), &self.state.naming)?;
             if !observed.role_counts(&writer, Some(doc))? {
                 skipped.insert(*id);
             }
         }
         for (id, hold) in self.state.put_backs.range(ids) {
-            let writer = hold.check(&self.protocols, &doc.identity(), &self.state.cert)?;
+            let writer = hold.check(
+                &self.protocols,
+                &doc.identity(),
+                &self.state.naming,
+                &self.state.cert,
+            )?;
             if !hold.observation.role_counts(&writer, Some(doc))? {
                 skipped_holds.push(*id);
             }

@@ -4323,8 +4323,7 @@ async fn test_records_split_role_create_and_update_the_same_record() {
     assert_eq!(writes.len(), 2);
     assert!(writes[0].expected_version.is_none());
     assert!(!writes[1].expected_version.is_none());
-    assert!(writes[0].id_inputs.is_some());
-    assert!(writes[1].id_inputs.is_none());
+    assert_eq!(writes[0].id_inputs, writes[1].id_inputs);
 }
 
 #[tokio::test]
@@ -5567,7 +5566,7 @@ async fn test_scripted_record_view_keeps_the_certificate_the_write_was_checked_a
     );
     let view = phone.client.record(&key).await.unwrap().view;
     assert_eq!(view.cert, *earlier.signed());
-    let id = items().id(&s.w.alice.public());
+    let id = items().id(&s.w.alice.public(), &s.w.alice.naming_key());
     let page = phone.client.records(&id, None, None).await.unwrap();
     assert_eq!(page.records.len(), 1);
     assert_eq!(page.records[0].cert, *earlier.signed());
@@ -8879,7 +8878,7 @@ async fn test_records_listing_pages_by_bytes() {
     }
     // A budget below one view: each page holds its first view alone (Dispatch wire 7.4.9).
     s.w.dispatch.lock().max_page_bytes = 1;
-    let id = items().id(&s.w.alice.public());
+    let id = items().id(&s.w.alice.public(), &s.w.alice.naming_key());
     let first = app.client.records(&id, None, None).await.unwrap();
     assert_eq!(first.records.len(), 1);
     let next = first.next.unwrap();
@@ -9449,7 +9448,7 @@ async fn phone_record(s: &Setup, phone: &mut App) -> String {
 }
 
 fn items_id(s: &Setup) -> String {
-    pubky_dispatch_core::enc::b64(&items().id(&s.w.alice.public()))
+    pubky_dispatch_core::enc::b64(&items().id(&s.w.alice.public(), &s.w.alice.naming_key()))
 }
 
 #[tokio::test]
@@ -9563,7 +9562,7 @@ async fn test_scripted_records_list_after_compares_the_key_text() {
         .put_record(&target, &value(&["b"]), vec![])
         .await
         .unwrap();
-    let id = items().id(&s.w.alice.public());
+    let id = items().id(&s.w.alice.public(), &s.w.alice.naming_key());
     let all = phone.client.records(&id, None, None).await.unwrap();
     let keys: Vec<String> = all
         .records
@@ -9967,7 +9966,13 @@ async fn test_records_fresh_read_after_a_list_ending_at_an_inbox_entry() {
     let (entry, _) = s.w.note(id, "after the record");
     let page = wallet
         .client
-        .records(&target.collection.id(&s.w.alice.public()), None, Some(10))
+        .records(
+            &target
+                .collection
+                .id(&s.w.alice.public(), &s.w.alice.naming_key()),
+            None,
+            Some(10),
+        )
         .await
         .unwrap();
     assert_eq!(page.seq, entry);
@@ -13888,8 +13893,10 @@ async fn test_deletion_omits_a_removed_predecessor_at_its_closure() {
         deletion::Observations::new(),
         reader.state.deletions.clone(),
     ] {
+        let naming = s.w.alice.naming_key();
         let grants =
-            deletion::RestoreGrants::new(&doc, local.values(), backup.deletions.iter()).unwrap();
+            deletion::RestoreGrants::new(&doc, &naming, local.values(), backup.deletions.iter())
+                .unwrap();
         let (restored, _) =
             deletion::restore(local, &backup.deletions, &reader.protocols, &grants).unwrap();
         assert!(restored[&id].predecessor.is_none());
@@ -17674,7 +17681,7 @@ async fn test_permanent_proved_zero_base_delete_raises_the_alarm() {
     };
     s.w.dispatch.drop_record(&put.key).unwrap();
     put.expected_version = RecordVersion::NONE;
-    assert!(put.id_inputs.is_none());
+    assert!(put.check_address().is_ok());
     put.value_sealed = pubky_dispatch_core::sealed::SealedValue::seal(
         &s.w.alice.scope_key(1, "sample-a"),
         &s.w.alice.public(),

@@ -3064,10 +3064,9 @@ async fn test_rule_recovery_retains_dates_and_reinstates_parent() {
     };
     let scope = put.policy.read_scope.clone();
     put.policy = put.policy.with_create_scope(&scope);
-    let inputs = put.id_inputs.as_ref().expect("create inputs");
     put.key = pubky_dispatch_core::ident::record_key_from_blinded(
-        &inputs.collection,
-        &inputs.blinded_key,
+        &put.collection,
+        &put.id_inputs.blinded_key,
         &put.policy.hash().expect("policy"),
     );
     let key = put.key;
@@ -3089,7 +3088,6 @@ async fn test_rule_recovery_retains_dates_and_reinstates_parent() {
     let applied = wallet_ops(&replay, &parent, at).await;
     assert_eq!(applied.status, 200, "{}", json_of(&applied));
     let a = wallet_get(&replay, &path, at).await;
-    put.id_inputs = None;
     put.expected_version = RecordVersion::new(1, a["version"].as_u64().expect("version"));
     put.value_sealed = seal(b"2");
     let child = wallet_batch(84, 1, vec![(vec![], OpKind::RecordPut(put))]);
@@ -3218,11 +3216,10 @@ async fn recovery_with_corrupt_parent(prove_child: bool) {
     .await
     .expect("corrupt the retained parent");
     assert_eq!(changed.rows_affected(), 1);
-    let inputs = other.id_inputs.as_mut().expect("create inputs");
-    inputs.blinded_key = [79; 32];
+    other.id_inputs.blinded_key = [79; 32];
     other.key = pubky_dispatch_core::ident::record_key_from_blinded(
-        &inputs.collection,
-        &inputs.blinded_key,
+        &other.collection,
+        &other.id_inputs.blinded_key,
         &other.policy.hash().expect("policy hash"),
     );
     let other_key = other.key;
@@ -3380,63 +3377,37 @@ async fn test_upload_unconfirmed_version_leaves_the_proved_record_divergent() {
 }
 
 #[tokio::test]
-async fn test_upload_known_limit_another_policy_uploaded_first_holds_the_key() {
-    // A known limit (Dispatch spec 19): at a key the service lacks, a proofless operation with
-    // another policy the uploader's certificate satisfies (an extra write scope; not a create,
-    // so no key derivation binds it) fills the record. The honest proved writes are then
-    // divergent, and a live write with the record's real policy is refused.
+async fn test_upload_forged_policy_at_an_empty_key_is_unverified() {
     let Some(replay) = replay().await else { return };
     let (lost, at) = recovered_with_the_wallet(&replay).await;
     let (record, _) = record_and_claim_keys();
     let mut put = vector_record_put();
-    let real_policy = put.policy.clone();
     let mut scopes = put.policy.write_scopes.clone();
     scopes.push("zzz".into());
     scopes.sort();
     put.policy.write_scopes = scopes;
     let forged = wallet_batch(94, 1, vec![(Vec::new(), OpKind::RecordPut(put))]);
     let answer = upload(&replay, &json!({ "records": [proofless(&forged[0])] }), at).await;
-    assert_eq!(
-        json_of(&answer)["result"]["records"],
-        json!([record]),
-        "{}",
-        json_of(&answer)
-    );
+    assert_eq!(answer.status, 200);
+    let result = &json_of(&answer)["result"];
+    assert_eq!(result["unverified"], 1);
+    assert_eq!(result["records"], json!([]));
+    assert_eq!(result["divergent"], json!([]));
     let honest = json!({
         "lost_identity": lost.signed(),
         "records": [uploaded_op(6, Some(CREATED)), uploaded_op(8, Some(UPDATED))],
     });
     let answer = upload(&replay, &honest, at).await;
-    assert_eq!(
-        json_of(&answer)["result"]["divergent"],
-        json!([record]),
-        "{}",
-        json_of(&answer)
-    );
-    let view = wallet_get(&replay, &format!("records/{record}"), at).await;
-    let mut write = vector_record_put();
-    write.policy = real_policy;
-    write.expected_version = RecordVersion::new(
-        view["generation"].as_u64().expect("generation"),
-        view["version"].as_u64().expect("version"),
-    );
-    let batch = |id: u8, write: &RecordPut| {
-        wallet_batch(id, 2, vec![(Vec::new(), OpKind::RecordPut(write.clone()))])
-    };
-    let mut answer = wallet_ops(&replay, &batch(95, &write), at).await;
-    if code(&answer).1 == "stale_epoch" {
-        let epoch = json_of(&answer)["current"]["data_epoch"]
-            .as_u64()
-            .expect("epoch");
-        write.value_sealed.data_epoch = epoch;
-        answer = wallet_ops(&replay, &batch(96, &write), at).await;
-    }
-    assert_eq!(
-        code(&answer),
-        (400, "bad_request".into()),
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_eq!(answer.status, 200);
+    let result = &json_of(&answer)["result"];
+    assert_eq!(result["records"], json!([record]));
+    assert_eq!(result["divergent"], json!([]));
+    let answer = upload(&replay, &json!({ "records": [proofless(&forged[0])] }), at).await;
+    assert_eq!(answer.status, 200);
+    let result = &json_of(&answer)["result"];
+    assert_eq!(result["unverified"], 1);
+    assert_eq!(result["records"], json!([]));
+    assert_eq!(result["divergent"], json!([]));
     replay.db.drop_database().await.expect("drop");
 }
 

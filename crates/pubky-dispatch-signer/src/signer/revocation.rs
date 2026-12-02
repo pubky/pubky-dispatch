@@ -981,7 +981,14 @@ mod tests {
         let until = 500_000;
         let written_at = until + 1;
         let distrust_from = 1_000_000;
-        let record_key = [9; 32];
+        let collection = [11; 32];
+        let blinded_key = [12; 32];
+        let policy = Policy::new("edit", &["edit"]).with_create_scope("create");
+        let record_key = pubky_dispatch_core::ident::record_key_from_blinded(
+            &collection,
+            &blinded_key,
+            &policy.hash().unwrap(),
+        );
         let value_sealed = SealedValue::seal(
             &key.scope_key(1, "edit"),
             &key.public(),
@@ -1004,11 +1011,11 @@ mod tests {
                 conditions: vec![],
                 kind: OpKind::RecordPut(RecordPut {
                     key: record_key,
-                    collection: [11; 32],
-                    policy: Policy::new("edit", &["edit"]).with_create_scope("create"),
+                    collection,
+                    policy,
                     expected_version: RecordVersion::new(1, 2),
                     value_sealed,
-                    id_inputs: None,
+                    id_inputs: pubky_dispatch_core::ops::IdInputs { blinded_key },
                 }),
             },
         )

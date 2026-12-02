@@ -1125,7 +1125,7 @@ Example (`operations.json` `claim attempt`: an `attempt` with a deadline, condit
   "conditions": [
     {
       "record_version": {
-        "key": "XFuIHpRFzqyXk7P-4zDUNX8bCgvqHuk6wVdtBOS831c",
+        "key": "GqkUnFGXKYUL02v_oC2AkXyqDabVxd3stnKpwoLcd-8",
         "generation": 1,
         "version": 6
       }
@@ -1223,8 +1223,8 @@ Example (`operations.json` `record.put create`, which `chain.json` applies at `s
     "count": 1
   },
   "op": "record.put",
-  "key": "XFuIHpRFzqyXk7P-4zDUNX8bCgvqHuk6wVdtBOS831c",
-  "collection": "NB3ULRxbJ7Yyll3DyFuq7-0gJhCLXgpVNuNVetheEv4",
+  "key": "GqkUnFGXKYUL02v_oC2AkXyqDabVxd3stnKpwoLcd-8",
+  "collection": "5DwFV719rpTGMZPvwas7vV74POhRN-hEPjITHsiamZs",
   "read_scope": "tasks",
   "write_scopes": [
     "tasks"
@@ -1240,8 +1240,7 @@ Example (`operations.json` `record.put create`, which `chain.json` applies at `s
     "ct": "BmHC7n2SM62SFoDPXpo9rhkU-do0ZSaDt8daClbR_H7ox7I7bHD9FYI..."
   },
   "id_inputs": {
-    "collection": "task_items",
-    "blinded_key": "r2gvxy8ICCLdaz4zUpFt_OW5nPbN-2MmF8AB5kpzBc4"
+    "blinded_key": "0U_G3wHChBQD-9Ul8Lr6m1SpVoWN50cuDFny5_PogrU"
   }
 }
 ```
@@ -1337,19 +1336,19 @@ A failed condition is `409 conflict`, with the current value the caller may read
   "proofs": [
     {
       "body": "eyJjaGFpbiI6eyJlbnZlbG9wZSI6ImV5SmphR0Zw...",
-      "sig": "25fFjWQU0KRo86KfQZhSwW4aJ5DLsagokCn5xVT0zMM7vNEBX1a8kG5DS5VAY1gEjqUrfRck4-Qbsy4-_GDyAA"
+      "sig": "TNz6ixvb7c00tWTxbOiaDAUbsZT6VehOTyJpmPjmTWBV7KrR1eIoRlPEqjozQvnbjf_eld2w1e-VDQQSHf6ADg"
     },
     {
       "body": "eyJjaGFpbiI6eyJlbnZlbG9wZSI6ImV5SmphR0Zw...",
-      "sig": "YmbtSSccUugpTiG51jNyY6IvLCctS7Qm7zqjjYvMST7Nw_tX2TJIuqRFTAuM_EmrkYKcTfgXh9Op6ev8aXHLBQ"
+      "sig": "dCklfnNg4xWdby05vFwH_kjbTXi7Ya8vOd2b_x8Hy3vZagE28GM5jLjLYuKGkmWX0tEdJx78p9swrfZqVZRbCQ"
     }
   ],
   "head": {
     "chain_version": 1,
     "generation": 1,
     "seq": 9,
-    "chain_hash": "EfReQYjRMEwIFQfFwzSrUUFIkW2m91QcFTYyfs03Vec",
-    "sig": "tmdNC-VI0Il-UT86EsWjuKw0zFCEqQiYQdBkxUrBfRRTe5f9JsqciKbbgLgy1mK96IO_zSb_Er4iXBjlzRbUCA"
+    "chain_hash": "z3TGge6b7QB-YL6ayuXyH-1i61CyNLEJCBbnDEPEwpg",
+    "sig": "Hs1cCWPcYh4iJtnyRbt_j8NmSGebjpGA_7-7xVaJ0HdmEhfZ_supsA2lAzqCoxb_GfrFQg4BO8z_QMZTUey0Cw"
   }
 }
 ```
@@ -2994,17 +2993,17 @@ The manifest body:
     "chain_version": 1,
     "generation": 1,
     "seq": 10,
-    "chain_hash": "OmUzXfOMNR0ATbxuxL87Kd1W4IHy5538tuxywPiKaqs",
-    "sig": "fwpjlSNQQvqNVmxThcpOvGeANqAf6nXgwj7dJ39L..."
+    "chain_hash": "YTTFPagUJUYC7phqqx11hF9zGTlAnKTJ8XeZ9Sbo1Ik",
+    "sig": "gYWBuklqGI6ejWSKLjO7jZq2N6EWjCWsRhF91Kzl..."
   },
   "checkpoint": null,
   "parts": 19,
-  "bytes": 28834,
+  "bytes": 28933,
   "chunks": [
     {
       "id": "00000",
-      "len": 28834,
-      "hash": "NEd4ZGTLExvPbLbQ7MXsO04BJFTVKYbMbGak1SSHauI",
+      "len": 28933,
+      "hash": "PTFj3eyw7WyAcwW4yk3dP_dJehYU9XYdnbSzNhsxq6E",
       "first": 0,
       "last": 18
     }
@@ -3092,11 +3091,11 @@ The `claim` part, the live claim of `seq` 7, and its one `claim_entry` part, the
   "seq": 7,
   "op": {
     "body": "eyJpZGVudGl0eSI6IjNtd2d0cnducG40ajZuczd4...",
-    "sig": "SyUf-Q7bjnMLKRxufi_jPCXUzZCOoPsLoQFr5zon..."
+    "sig": "g6eJfQzYUO8kxGuLpW3p32NXhIzhnU8jqteixyfz..."
   },
   "proof": {
     "body": "eyJjaGFpbiI6eyJlbnZlbG9wZSI6ImV5SmphR0Zw...",
-    "sig": "25fFjWQU0KRo86KfQZhSwW4aJ5DLsagokCn5xVT0..."
+    "sig": "TNz6ixvb7c00tWTxbOiaDAUbsZT6VehOTyJpmPjm..."
   },
   "cert": null
 }
@@ -3109,15 +3108,15 @@ The `record` part, with the proof of its current write (`chain.json` `seq` 8); `
   "part": "record",
   "record": {
     "cert": null,
-    "collection": "NB3ULRxbJ7Yyll3DyFuq7-0gJhCLXgpVNuNVetheEv4",
+    "collection": "5DwFV719rpTGMZPvwas7vV74POhRN-hEPjITHsiamZs",
     "deleted": false,
     "from_upload": false,
     "generation": 1,
-    "key": "XFuIHpRFzqyXk7P-4zDUNX8bCgvqHuk6wVdtBOS831c",
+    "key": "GqkUnFGXKYUL02v_oC2AkXyqDabVxd3stnKpwoLcd-8",
     "op": null,
     "proof": {
       "body": "eyJjaGFpbiI6eyJlbnZlbG9wZSI6ImV5SmphR0Zw...",
-      "sig": "YmbtSSccUugpTiG51jNyY6IvLCctS7Qm7zqjjYvM..."
+      "sig": "dCklfnNg4xWdby05vFwH_kjbTXi7Ya8vOd2b_x8H..."
     },
     "read_scope": "tasks",
     "seq": 8,

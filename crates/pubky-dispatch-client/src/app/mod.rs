@@ -2868,6 +2868,7 @@ impl App {
             };
             let grants = deletion::RestoreGrants::new(
                 authority,
+                &backup.naming,
                 local_deletions
                     .values()
                     .chain(local_holds.values().map(|h| &h.observation)),

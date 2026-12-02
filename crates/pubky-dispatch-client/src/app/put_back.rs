@@ -100,9 +100,10 @@ impl RecordHold {
         &self,
         protocols: &ProtocolSet,
         identity: &[u8; 32],
+        naming: &pubky_dispatch_core::ident::NamingKey,
         own: &AppCert,
     ) -> Result<AppCert, AppError> {
-        let cert = self.observation.check(protocols, identity)?;
+        let cert = self.observation.check(protocols, identity, naming)?;
         if self.cursor_generation.is_some()
             && self.pending.as_ref().is_none_or(|p| p.kept_ms.is_none())
         {
@@ -161,7 +162,7 @@ fn checked_replacement(
         || !pending.queued.is_empty()
         || !pending.invites.is_empty()
         || !pending.deadlines.is_empty()
-        || !matches!(&op.body().kind, OpKind::RecordPut(put) if put.id_inputs.is_none() && !put.value_sealed.looks_like_delete())
+        || !matches!(&op.body().kind, OpKind::RecordPut(put) if !put.expected_version.is_none() && put.check_address().is_ok() && !put.value_sealed.looks_like_delete())
     {
         return Err(super::corrupt());
     }
@@ -281,7 +282,7 @@ pub(super) async fn restore(
     let mut holds = Holds::new();
     let mut skipped = SkippedHolds::default();
     for hold in backed_up {
-        let writer = hold.check(protocols, &meta.identity, cert)?;
+        let writer = hold.check(protocols, &meta.identity, grants.naming, cert)?;
         let mut hold = hold.clone();
         if !hold.observation.restore_evidence(grants, &writer)? {
             skipped.skip(hold)?;
@@ -318,7 +319,7 @@ pub(super) async fn restore(
             }
         }
         for (key, mut hold) in local_holds {
-            let writer = hold.check(protocols, &meta.identity, cert)?;
+            let writer = hold.check(protocols, &meta.identity, grants.naming, cert)?;
             if !hold.observation.retain_local(grants, &writer)? {
                 skipped.skip(hold)?;
                 continue;
@@ -445,7 +446,8 @@ impl App {
                 };
 
             let owns_record = protocol.collections().iter().any(|collection| {
-                collection.id(identity) == put.collection && collection.admits(&put.policy)
+                collection.id(identity, &self.state.naming) == put.collection
+                    && collection.admits(&put.policy)
             });
             // A cursor move it carried went through its own delete, never past it.
             let cursor_matches = pending
@@ -781,7 +783,7 @@ impl App {
         if value.len() > pubky_dispatch_core::sealed::MAX_JSON_LEN
             || records::refuse_unmarkable(
                 &self.protocols,
-                &self.state.naming,
+                &self.state,
                 put.key,
                 &collection,
                 value,
@@ -840,7 +842,6 @@ impl App {
             ) => return Ok(false),
             Err(error) => return Err(error),
         };
-        put.id_inputs = None;
         let batch = self.sign_ops(vec![(vec![when], OpKind::RecordPut(put))], None)?;
         hold.pending = Some(PendingBatch {
             body: batch.body().to_vec(),
@@ -1424,7 +1425,12 @@ impl App {
     }
 
     pub(super) fn keep_put_back(&mut self, hold: RecordHold, tx: &mut Tx) -> Result<(), AppError> {
-        let writer = hold.check(&self.protocols, &self.state.meta.identity, &self.state.cert)?;
+        let writer = hold.check(
+            &self.protocols,
+            &self.state.meta.identity,
+            &self.state.naming,
+            &self.state.cert,
+        )?;
         if !hold.observation.role_counts(&writer, None)? {
             return Err(super::corrupt());
         }

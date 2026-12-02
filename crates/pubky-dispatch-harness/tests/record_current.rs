@@ -106,12 +106,13 @@ impl Writer {
     fn put(&self, natural: &[u8], expected: RecordVersion, value: &[u8]) -> RecordPut {
         let identity = self.who.key();
         let naming = NamingKey::from_root(&identity.dispatch_root());
-        let blinded_key = naming.blind(natural);
+        let collection = collection_id(&identity.public(), &naming, COLLECTION);
+        let blinded_key = naming.record_blind(&collection, natural);
         let policy = Policy::new(NOTES, &[NOTES]);
-        let key = record_key_from_blinded(COLLECTION, &blinded_key, &policy.hash().unwrap());
+        let key = record_key_from_blinded(&collection, &blinded_key, &policy.hash().unwrap());
         RecordPut {
             key,
-            collection: collection_id(COLLECTION, &self.who.public()),
+            collection,
             policy,
             expected_version: expected,
             value_sealed: SealedValue::seal(
@@ -123,10 +124,7 @@ impl Writer {
                 value,
             )
             .unwrap(),
-            id_inputs: (expected == RecordVersion::NONE).then(|| IdInputs {
-                collection: COLLECTION.into(),
-                blinded_key,
-            }),
+            id_inputs: IdInputs { blinded_key },
         }
     }
 
