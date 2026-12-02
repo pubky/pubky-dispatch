@@ -295,7 +295,7 @@ impl Service {
                 .await
                 .map_err(|_| unavailable())?
             else {
-                self.erasure_settlement.clear(identity);
+                self.erasure_settlement.clear_attempt(identity);
                 return Ok(true);
             };
             let state = super::marking::PendingErasureState::Attempt(attempt.token);

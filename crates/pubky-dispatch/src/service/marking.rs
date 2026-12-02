@@ -197,6 +197,18 @@ impl ErasureSettlement {
         }
     }
 
+    /// Clear only a recorded unresolved attempt settlement for `identity`, leaving any
+    /// unresolved `EraseAgain` or `LeftoverMark` state intact.
+    pub(super) fn clear_attempt(&self, identity: &str) {
+        let mut map = self.entries.lock();
+        if matches!(
+            map.get(identity),
+            Some(SettlementEntry::Tried(PendingErasureState::Attempt(_)))
+        ) {
+            map.remove(identity);
+        }
+    }
+
     /// How many locked settlement runs started in this process, for tests.
     #[cfg(any(test, feature = "test-util"))]
     pub(super) fn runs(&self) -> u64 {
@@ -1134,6 +1146,19 @@ mod settlement_tests {
             _ => panic!("expected Run after clear"),
         }
         assert_eq!(tracker.runs(), 4);
+
+        // `clear_attempt` must not wipe out an unresolved LeftoverMark state.
+        let leftover = PendingErasureState::LeftoverMark { erased_at_ms: 99 };
+        match tracker.claim("alice", leftover.clone()) {
+            SettlementClaim::Run(guard) => guard.finish_unresolved(),
+            _ => panic!("expected Run for leftover mark"),
+        }
+        tracker.clear_attempt("alice");
+        assert!(matches!(
+            tracker.claim("alice", leftover),
+            SettlementClaim::AlreadyTried
+        ));
+        assert_eq!(tracker.runs(), 5);
     }
 
     #[tokio::test]
