@@ -477,7 +477,9 @@ impl Signer {
     /// bytes, recording the parts each stores once the Dispatch took it, then go on to the
     /// version's delivery. Before each batch it sends, a resumed one included, it checks that
     /// this install still signs: the Dispatch's copy is its mark, and no other install's backup
-    /// took over (Dispatch spec 4.3, 12.8).
+    /// took over (Dispatch spec 4.3, 12.8). It also checks local revocations before each batch
+    /// and before delivering the version, giving the renewal up if any app the batch targets or
+    /// the version renews was revoked locally (Dispatch spec 3.2, 12.2).
     pub(super) async fn send_renewal(
         &mut self,
         account: Service,
@@ -491,6 +493,15 @@ impl Signer {
             // Before each batch, not once: another install may take over between two.
             self.ensure_signer().await?;
             let signed = batch.read(&self.state.identity)?;
+            // Before each batch, check local revocations so a resumed renewal never sends
+            // a new certificate or key parts for an app revoked locally before the service
+            // recorded the cut-off (Dispatch spec 3.2, 12.2).
+            if self.batch_targets_cut_off(batch, &signed) || self.renewal_doc_cut_off(&doc)? {
+                let mut state = self.state.clone();
+                self.note_refused_renewals(&mut state, &doc)?;
+                self.commit(state, None).await?;
+                return Ok(());
+            }
             match client.submit(&signed).await {
                 Ok(_) => {
                     // Each stored part replaces those whose range it overlaps (Dispatch wire
@@ -527,6 +538,12 @@ impl Signer {
                 Err(error) => return Err(error.into()),
             }
         }
+        if self.renewal_doc_cut_off(&doc)? {
+            let mut state = self.state.clone();
+            self.note_refused_renewals(&mut state, &doc)?;
+            self.commit(state, None).await?;
+            return Ok(());
+        }
         let deliver = Flow::Deliver {
             account,
             doc,
@@ -535,6 +552,32 @@ impl Signer {
             step: DeliverStep::Signed,
         };
         self.commit(self.state.clone(), Some(deliver)).await
+    }
+
+    /// Whether any operation or recorded key-bundle part in `batch` targets an app cut off
+    /// locally (Dispatch spec 3.2, 12.2).
+    fn batch_targets_cut_off(
+        &self,
+        batch: &RenewBatch,
+        signed: &pubky_dispatch_client::client::Batch,
+    ) -> bool {
+        batch.parts.iter().any(|part| self.cut_off(&part.app_id))
+            || signed.ops().iter().any(|op| match &op.body().kind {
+                OpKind::CertPut { target_app_id, .. } => self.cut_off(target_app_id),
+                OpKind::KeyBundlePut(put) => self.cut_off(&put.target_app_id),
+                _ => false,
+            })
+    }
+
+    /// Whether `doc` renews an app that has been cut off locally (Dispatch spec 3.2, 12.2).
+    fn renewal_doc_cut_off(&self, doc: &SignedDoc) -> Result<bool> {
+        let pending = crate::state::stored_identity(doc, &self.state.identity)?;
+        let Some(newest) = self.state.newest_doc()? else {
+            return Ok(false);
+        };
+        Ok(pending.body().apps.iter().any(|app| {
+            newest.listed_cert(&app.app_id) != Some(app.cert) && self.cut_off(&app.app_id)
+        }))
     }
 
     /// Raise [`Alert::RenewalRefused`] in `state` for each app whose listed certificate `doc`,

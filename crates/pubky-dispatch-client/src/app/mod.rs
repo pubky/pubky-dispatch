@@ -2558,10 +2558,26 @@ impl App {
             }
             // A held record that doesn't verify, such as one over its size cap (Dispatch wire
             // 3.4 Size), is signed again from the key the backup holds, with its `n` and kid, so
-            // the restored app can always register a key it holds (Dispatch spec 12.4).
+            // the restored app can always register a key it holds (Dispatch spec 12.4). Any
+            // pending batch a receive key carries must decode and hold only `receive_key.put`
+            // operations (Dispatch spec 3.6, 12.4; Dispatch wire 6.2).
             let mut receive_keys: BTreeMap<u64, HeldKey> = BTreeMap::new();
             for held in &backup.receive_keys {
                 let mut held = held.clone();
+                if !held.pending.is_empty() {
+                    let batch = Batch::from_body(held.pending.clone())
+                        .map_err(|_| invalid("a receive key's pending batch does not decode"))?;
+                    if batch.ops().is_empty()
+                        || batch
+                            .ops()
+                            .iter()
+                            .any(|op| !matches!(op.body().kind, OpKind::ReceiveKeyPut { .. }))
+                    {
+                        return Err(invalid(
+                            "a receive key's pending batch holds an operation other than receive_key.put",
+                        ));
+                    }
+                }
                 if ReceiveKeyRecord::verify(&held.record, &cert).is_err() {
                     let record = ReceiveKeyRecord::sign(
                         &backup.keys,

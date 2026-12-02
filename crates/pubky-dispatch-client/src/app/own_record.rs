@@ -779,6 +779,12 @@ impl App {
     /// [`Refusal::NotNow`] until then, naming the cause and what goes on from it: the
     /// caller submits the change, or publishes, again after it.
     pub(super) fn record_base_known(&self) -> Result<(), AppError> {
+        if self.state.base_unread.is_some() {
+            return match self.base_unread_now() {
+                None => Ok(()),
+                Some(cause) => Err(Refusal::NotNow(base_unread_text(cause).into()).into()),
+            };
+        }
         if self
             .state
             .restore
@@ -792,10 +798,7 @@ impl App {
             )
             .into());
         }
-        match self.base_unread_now() {
-            None => Ok(()),
-            Some(cause) => Err(Refusal::NotNow(base_unread_text(cause).into()).into()),
-        }
+        Ok(())
     }
 
     /// The base left unread as the gates see it: an entry that doesn't verify is passed

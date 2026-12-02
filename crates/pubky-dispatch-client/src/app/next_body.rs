@@ -5,6 +5,8 @@
 //! protocol gives it for the renewal. So no member is signed under a certificate its
 //! protocol didn't give it for.
 
+use std::collections::BTreeMap;
+
 use pubky_dispatch_core::json::check_json;
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::ops::{BatchRef, MAX_OP_BYTES, OpBody, OpKind, carrying_len};
@@ -21,6 +23,17 @@ use super::protocols::ProtocolSet;
 /// the certificate its members were given for.
 pub(super) struct NextBody(AppRecordBody, Box<AppCert>);
 
+/// The result of building a [`NextBody`] over a later verified record.
+pub(super) struct OverBody {
+    /// The resulting record body under the later record's certificate.
+    pub(super) body: NextBody,
+    /// Registered protocols whose member in `body` differs from the locally held record.
+    pub(super) changed: Vec<String>,
+    /// Local members displaced because there was no accepted record (`accepted` was `None`),
+    /// to be held aside for their owners.
+    pub(super) displaced: BTreeMap<String, Option<Map<String, Value>>>,
+}
+
 impl NextBody {
     /// The body of the record the app holds.
     pub(super) fn held(state: &AppState) -> pubky_dispatch_core::Result<Self> {
@@ -35,25 +48,34 @@ impl NextBody {
     /// The members of `later`, a later record of the app another device signed, with the
     /// changes made here since `accepted`, the newest record of this device the Dispatch
     /// accepted: each registered protocol's member as held when it differs from `accepted`,
-    /// else as in `later`; the others as in `later`. Also the registered protocols whose
-    /// member held is now another, gone or new.
+    /// else as in `later`; the others as in `later`. Without an accepted record (`accepted` is
+    /// `None`, as after a restore with no accepted history), the service's verified members in
+    /// `later` win, and every differing local member is returned to be held aside for its
+    /// owner (Dispatch spec 4.2, 12.4). Also returns the registered protocols whose member
+    /// held is now another, gone or new.
     pub(super) fn over(
         mut self,
         accepted: Option<&AppRecordBody>,
         later: &AppRecord,
         protocols: &ProtocolSet,
-    ) -> (Self, Vec<String>) {
+    ) -> OverBody {
         let later_cert = Box::new(later.cert().clone());
         let later = later.body();
         let mut members = later.protocols.clone();
         let mut changed = Vec::new();
+        let mut displaced = BTreeMap::new();
         for name in protocols.names() {
             let mine = self.0.protocols.get(&name);
+            let theirs = later.protocols.get(&name);
             let member = match accepted {
-                Some(accepted) if accepted.protocols.get(&name) == mine => {
-                    later.protocols.get(&name)
+                Some(accepted) if accepted.protocols.get(&name) == mine => theirs,
+                Some(_) => mine,
+                None => {
+                    if mine != theirs {
+                        displaced.insert(name.clone(), mine.cloned());
+                    }
+                    theirs
                 }
-                _ => mine,
             };
             if member != mine {
                 changed.push(name.clone());
@@ -66,7 +88,11 @@ impl NextBody {
         self.0.protocols = members;
         // The members not given here were given for the later record's certificate.
         self.1 = later_cert;
-        (self, changed)
+        OverBody {
+            body: self,
+            changed,
+            displaced,
+        }
     }
 
     /// Set `protocol`'s member, or remove it with `None`.

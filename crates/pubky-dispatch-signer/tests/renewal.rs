@@ -3652,3 +3652,134 @@ async fn test_renewal_refused_scope_asked_back_leaves_the_scopes_to_remove() {
         .unwrap();
     assert!(refused_renewals(&signer).is_empty());
 }
+
+#[tokio::test]
+async fn test_renewal_resumed_after_local_revocation_gives_up_without_sending_batches() {
+    // A pending renewal whose batch failed before reaching the service must check local
+    // revocations before each batch on resume and give the renewal up without sending the
+    // revoked app's new certificate or key parts (Dispatch spec 3.2, 12.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [11; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let original_cert = world
+        .dispatch
+        .identity_doc()
+        .unwrap()
+        .listed_cert(&id)
+        .unwrap();
+
+    // Start a renewal and fail before the first batch reaches the service.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+
+    // Revoke the app locally while the service cannot be reached, so the cut-off is
+    // recorded only in local signer state and not yet at the service.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+
+    // Resuming once the service is reachable again must not send the pending renewal's
+    // batches (`cert.put` / `key_bundle.put`) or deliver its renewing document.
+    let ops_before = world.distinct_requests("POST", "/ops");
+    let docs_before = world.sent_docs().len();
+    signer.resume().await.unwrap();
+    assert_eq!(
+        world.distinct_requests("POST", "/ops"),
+        ops_before,
+        "resuming after local revocation must send no renewal batch"
+    );
+    assert_eq!(
+        world.sent_docs().len(),
+        docs_before,
+        "resuming after local revocation must deliver no renewing identity doc"
+    );
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().listed_cert(&id),
+        Some(original_cert)
+    );
+    assert!(
+        refused_renewals(&signer).is_empty(),
+        "a locally revoked app is told of by its removal, not RenewalRefused"
+    );
+
+    // Completing removals now finishes the revocation cleanly.
+    assert!(signer.complete_removals().await.unwrap());
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn test_renewal_resumed_after_local_revocation_of_another_app_still_completes() {
+    // Revoking a different app locally must not abort an unrevoked app's pending renewal
+    // on resume: the unrevoked app's renewal still completes, and the revoked app is then
+    // removed cleanly (Dispatch spec 3.2, 12.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, b) = two_apps(&["notes", "notes_tags"], &["notes"]);
+    world.approve(&mut signer, &a).await;
+    world.approve(&mut signer, &b).await;
+    let id_a = a.keys.app_id_bytes();
+    let id_b = b.keys.app_id_bytes();
+    let original_cert_a = world
+        .dispatch
+        .identity_doc()
+        .unwrap()
+        .listed_cert(&id_a)
+        .unwrap();
+
+    // Start renewing `a` and fail before its first batch reaches the service.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    signer.renew(id_a, reduce(&["notes"])).await.unwrap_err();
+
+    // Locally revoke `b` while the Dispatch is unreachable.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id_b, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+
+    // Resuming completes `a`'s renewal since `a` was not revoked locally.
+    signer.resume().await.unwrap();
+    let after_resume = world.dispatch.identity_doc().unwrap();
+    assert_ne!(after_resume.listed_cert(&id_a), Some(original_cert_a));
+    assert!(after_resume.listed_cert(&id_a).is_some());
+
+    // Completing removals now removes `b` while keeping `a`'s renewed certificate.
+    assert!(signer.complete_removals().await.unwrap());
+    let after_remove = world.dispatch.identity_doc().unwrap();
+    assert!(after_remove.listed_cert(&id_b).is_none());
+    assert_eq!(
+        after_remove.listed_cert(&id_a),
+        after_resume.listed_cert(&id_a)
+    );
+}

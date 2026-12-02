@@ -871,7 +871,8 @@ impl Signer {
             };
             self.commit(self.state.clone(), Some(flow)).await?;
             match self.resume().await {
-                Ok(()) => answered.push(request.app_id),
+                Ok(()) if !self.cut_off(&request.app_id) => answered.push(request.app_id),
+                Ok(()) => {}
                 Err(SignerError::Dispatch(ClientError::Dispatch { status, .. }))
                     if (400..500).contains(&status) && status != 408 && status != 429 =>
                 {
