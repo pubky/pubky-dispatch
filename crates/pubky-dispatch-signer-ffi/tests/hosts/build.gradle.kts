@@ -26,6 +26,7 @@ kotlin {
             "StatusHost.kt",
             "AlertsHost.kt",
             "RenewalHost.kt",
+            "ApprovalHost.kt",
             "Watchdog.kt",
             "pubky/dispatch/signer/pubky_dispatch_signer_ffi.kt",
         )

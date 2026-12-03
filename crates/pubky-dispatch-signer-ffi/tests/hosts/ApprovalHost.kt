@@ -1,0 +1,159 @@
+// The Kotlin host's checks of reviewing and approving an app request.
+package pubky.dispatch.signer.tests
+
+import java.nio.file.Files
+import pubky.dispatch.signer.*
+
+private const val SAMPLE_EXTRA_PATH = "/pub/sample/extra.json"
+private const val SAMPLE_PAIRED_PATH = "/pub/sample/paired.json"
+
+/** Check app request review, declines, consent, approval and claim delivery (Dispatch spec 12.1). */
+suspend fun checkApproval() {
+    var completed = 0
+    fun verify(condition: Boolean, what: String) {
+        require(condition, what)
+        completed += 1
+    }
+
+    registerSampleProtocol()
+    val root = Files.createTempDirectory("signer-approval")
+    try {
+        val vault = MemoryVault().also { it.import() }
+        step("approval: review, decline, consent, approve and claim delivery") {
+            FixtureService(seed(), MemoryHomeserver()).use { service ->
+                service.createSigner(vault, FileStore(root), "https://dispatch.example").use { signer ->
+                    signer.resume()
+                    val fixture = fixtureSampleAppRequest(true)
+                    val recordPath = fixture.auth.caps.substringBefore(":rw")
+
+                    val shortSecret = try {
+                        signer.review(fixture.request, fixture.auth, ByteArray(31))
+                        false
+                    } catch (_: SignerFfiException.InvalidInput) {
+                        true
+                    }
+                    verify(shortSecret, "short auth secret is invalid input")
+
+                    val shortHash = try {
+                        signer.approved(ByteArray(31))
+                        false
+                    } catch (_: SignerFfiException.InvalidInput) {
+                        true
+                    }
+                    verify(shortHash, "short request hash is invalid input")
+
+                    val savedConsent = signer.review(fixture.request, fixture.auth, fixture.authSecret).use { review ->
+                        val summary = review.summary()
+                        verify(
+                            summary.toString() == "AppReviewView(<redacted>)",
+                            "review summary description is redacted",
+                        )
+                        verify(
+                            summary.appId.contentEquals(fixture.appId) &&
+                                summary.requestHash.contentEquals(review.requestHash()) &&
+                                summary.scopes == listOf("sample-a:private-label", "sample-b") &&
+                                summary.permissions == listOf("claims.read", "lists.read") &&
+                                summary.keyed == listOf("sample-a:private-label") &&
+                                !summary.renews &&
+                                summary.grantPaths.size == 2 &&
+                                summary.declined.isEmpty(),
+                            "review summary matches request",
+                        )
+
+                        val notDeclinable = try {
+                            review.decline(listOf(recordPath))
+                            false
+                        } catch (failure: SignerFfiException.Refused) {
+                            failure.kind == RefusalKind.NOT_DECLINABLE
+                        }
+                        verify(notDeclinable && review.declined().isEmpty(), "app record path is not declinable")
+
+                        val protocolRule = try {
+                            review.decline(listOf(SAMPLE_EXTRA_PATH))
+                            false
+                        } catch (failure: SignerFfiException.Refused) {
+                            failure.kind == RefusalKind.PROTOCOL_RULE
+                        }
+                        verify(protocolRule && review.declined().isEmpty(), "protocol rule refuses declining extra alone")
+
+                        review.decline(listOf(SAMPLE_PAIRED_PATH))
+                        verify(review.declined() == listOf(SAMPLE_PAIRED_PATH), "declining paired path succeeds")
+                        review.consent()
+                    }
+
+                    val otherFixture = fixtureSampleAppRequest(false)
+                    signer.review(otherFixture.request, otherFixture.auth, otherFixture.authSecret).use { other ->
+                        val changed = try {
+                            other.applyConsent(savedConsent)
+                            false
+                        } catch (failure: SignerFfiException.Refused) {
+                            failure.kind == RefusalKind.APPROVAL_CHANGED
+                        }
+                        verify(changed && other.declined().isEmpty(), "mismatched consent reports approval changed")
+                    }
+
+                    val approved = signer.review(fixture.request, fixture.auth, fixture.authSecret).use { fresh ->
+                        val badConsent = try {
+                            fresh.applyConsent("not-json".toByteArray())
+                            false
+                        } catch (_: SignerFfiException.InvalidInput) {
+                            true
+                        }
+                        verify(badConsent, "unreadable consent is invalid input")
+                        fresh.applyConsent(savedConsent)
+                        verify(fresh.declined() == listOf(SAMPLE_PAIRED_PATH), "saved consent reapplies declines")
+                        val issued = fresh.approve()
+                        val reused = try {
+                            fresh.approve()
+                            false
+                        } catch (_: SignerFfiException.InvalidInput) {
+                            true
+                        }
+                        verify(reused, "consumed review cannot be approved twice")
+                        issued
+                    }
+
+                    verify(
+                        approved.toString() == "ApprovedRequestView(<redacted>)",
+                        "approved request description is redacted",
+                    )
+                    verify(
+                        approved.appId.contentEquals(fixture.appId) &&
+                            approved.caps == "$recordPath:rw,$SAMPLE_EXTRA_PATH:rw" &&
+                            !approved.caps.contains(SAMPLE_PAIRED_PATH) &&
+                            approved.claim.isNotEmpty(),
+                        "approved request omits declined path and carries claim",
+                    )
+
+                    val held = checkNotNull(signer.approved(approved.request)) { "approved claim held" }
+                    verify(
+                        held.request.contentEquals(approved.request) &&
+                            held.appId.contentEquals(approved.appId) &&
+                            held.caps == approved.caps &&
+                            held.claim.contentEquals(approved.claim),
+                        "signer.approved returns the held claim",
+                    )
+                    signer.claimDelivered(approved.request)
+                    verify(signer.approved(approved.request) == null, "claim_delivered drops the held claim")
+                    signer.claimDelivered(approved.request)
+
+                    signer.review(otherFixture.request, otherFixture.auth, otherFixture.authSecret).use { kept ->
+                        verify(kept.summary().renews, "second request for listed keys is a renewal")
+                        signerEnd(signer)
+                        verify(kept.summary().appId.contentEquals(otherFixture.appId), "kept review still reads after close")
+                        val closed = try {
+                            kept.approve()
+                            false
+                        } catch (failure: SignerFfiException.InvalidInput) {
+                            failure.reason == "the signer is closed"
+                        }
+                        verify(closed, "kept review approve is refused as closed")
+                    }
+                }
+            }
+        }
+        require(completed == 18, "every approval check ran")
+    } finally {
+        root.toFile().deleteRecursively()
+    }
+}
