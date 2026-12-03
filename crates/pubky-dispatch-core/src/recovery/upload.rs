@@ -588,10 +588,10 @@ impl CheckedUpload {
             if let Err(reason) = grant {
                 if stored {
                     counted.discard.insert(hash);
-                    if self.rejected_dates.contains_key(&hash)
-                        || (unavailable
-                            && !item_hash(&record.op).is_some_and(|item| proof_only.remove(&item)))
-                    {
+                    if let Some(item) = item_hash(&record.op) {
+                        proof_only.remove(&item);
+                    }
+                    if self.rejected_dates.contains_key(&hash) {
                         continue;
                     }
                     held_refusals.insert(hash, reason);
@@ -605,7 +605,10 @@ impl CheckedUpload {
                 continue;
             }
             if unavailable {
-                counted.unverified += u64::from(!stored);
+                if !stored {
+                    held_refusals.remove(&hash);
+                    counted.unverified += 1;
+                }
             } else if !stored || !record.uploaded.version.exact {
                 // Taken under a certificate that qualifies: an operation installed is counted
                 // nowhere else, whatever a held copy under another certificate failed

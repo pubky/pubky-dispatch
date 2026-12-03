@@ -83,6 +83,7 @@ impl std::fmt::Debug for Observation {
 pub(super) struct RestoreGrants<'a> {
     pub(super) doc: &'a IdentityDoc,
     dates: BTreeMap<[u8; 32], u64>,
+    own_app_id: Option<[u8; 16]>,
 }
 
 impl<'a> RestoreGrants<'a> {
@@ -102,26 +103,40 @@ impl<'a> RestoreGrants<'a> {
                 dates.entry(deletion.item_hash()?).or_insert(time);
             }
         }
-        Ok(Self { doc, dates })
+        Ok(Self {
+            doc,
+            dates,
+            own_app_id: None,
+        })
+    }
+
+    /// Record the reading app's own App ID so an own uniform-policy predecessor keeps its
+    /// local standing rule (Dispatch spec 10.3 check 2).
+    pub(super) fn for_app(mut self, app_id: [u8; 16]) -> Self {
+        self.own_app_id = Some(app_id);
+        self
     }
 }
 
-/// A removed writer's standing limits every dated write (Dispatch spec 10.3).
+/// Standing and write-role check for a deletion observation or its predecessor
+/// (Dispatch spec 10.3 check 2).
 fn grant_counts(
     cert: &AppCert,
     put: &RecordPut,
     time: Option<u64>,
     doc: Option<&IdentityDoc>,
+    own_app_id: Option<[u8; 16]>,
 ) -> bool {
+    let uniform_own = own_app_id == Some(cert.app_id()) && !put.policy.has_operation_scopes();
     if let Some((doc, at)) = doc.zip(time) {
         let standing = doc.standing(&cert.app_id(), &cert.hash());
-        if (put.policy.has_operation_scopes() || matches!(standing, Standing::Removed { .. }))
+        if (!uniform_own || matches!(standing, Standing::Removed { .. }))
             && !standing.counts_for_write_at(at)
         {
             return false;
         }
     }
-    records::holds_write_role(cert, put, time)
+    uniform_own || records::holds_write_role(cert, put, time)
 }
 
 impl Observation {
@@ -130,6 +145,25 @@ impl Observation {
         self.written_at_ms = Some(time);
         self.time_proved = true;
         changed
+    }
+
+    /// Whether a verified chain stub at `(generation, seq, item_hash)` is the original
+    /// operation's stub, which dates the delete (Dispatch spec 10.3).
+    pub(super) fn is_original_op_stub(
+        &self,
+        generation: u64,
+        seq: u64,
+        item_hash: [u8; 32],
+    ) -> Result<bool, AppError> {
+        if self.generation != generation
+            || self.seq != seq
+            || self.delete.item_hash != item_hash
+            || self.delete.version != RecordVersion::new(generation, seq)
+        {
+            return Ok(false);
+        }
+        let signed = SignedOp::peek(&self.operation).map_err(|_| super::corrupt())?;
+        Ok(signed.body().generation == generation)
     }
 
     fn portable_date(
@@ -178,6 +212,7 @@ impl Observation {
         &self,
         doc: &IdentityDoc,
         deletion: &SignedOp,
+        own_app_id: Option<[u8; 16]>,
     ) -> Result<Option<SignedOp>, AppError> {
         let Some(prior) = &self.predecessor else {
             return Ok(None);
@@ -212,7 +247,7 @@ impl Observation {
             .and_then(|proof| pubky_dispatch_core::shared::date_write(proof, &op, doc).ok())
             .map(|dated| dated.time)
             .or(prior.written_at_ms);
-        if !grant_counts(&cert, put, time, Some(doc)) {
+        if !grant_counts(&cert, put, time, Some(doc), own_app_id) {
             return Ok(None);
         }
         Ok(Some(op))
@@ -247,7 +282,7 @@ impl Observation {
         if let Some(prior) = &mut self.predecessor {
             prior.written_at_ms = None;
         }
-        let Some(op) = self.prior_write(doc, &deletion)? else {
+        let Some(op) = self.prior_write(doc, &deletion, grants.own_app_id)? else {
             self.predecessor = None;
             return Ok(true);
         };
@@ -351,7 +386,10 @@ impl Observation {
         }
         if self.predecessor.is_some() {
             let deletion = SignedOp::peek(&self.operation).map_err(|_| super::corrupt())?;
-            if self.prior_write(doc, &deletion)?.is_none() {
+            if self
+                .prior_write(doc, &deletion, grants.own_app_id)?
+                .is_none()
+            {
                 self.predecessor = None;
             }
         }
@@ -375,7 +413,7 @@ impl Observation {
             .or_else(|| self.portable_date(&op, doc?).map(|d| d.time));
         Ok(
             pubky_dispatch_core::ops::check_permanent(put, op.body().generation).is_ok()
-                && grant_counts(cert, put, time, doc),
+                && grant_counts(cert, put, time, doc, None),
         )
     }
 }
@@ -500,7 +538,7 @@ impl App {
         self.check_deletion_grants(..).await
     }
 
-    async fn check_deletion_grants(
+    pub(super) async fn check_deletion_grants(
         &mut self,
         ids: impl std::ops::RangeBounds<Id> + Clone,
     ) -> Result<(), AppError> {
@@ -551,6 +589,127 @@ impl App {
         Ok(())
     }
 
+    /// Drop a put-back hold inside `tx` if its original delete's writer no longer qualifies
+    /// under `self.state.own_doc` (Dispatch spec 10.3 check 2). Returns `true` if dropped.
+    pub(super) async fn drop_invalid_put_back(
+        &mut self,
+        id: &Id,
+        current: Option<pubky_dispatch_core::shared::ApplicationRef>,
+        tx: &mut Tx,
+    ) -> Result<bool, AppError> {
+        let Some(mut hold) = self.state.put_backs.get(id).cloned() else {
+            return Ok(false);
+        };
+        let doc = &self.state.own_doc;
+        let writer = hold.check(&self.protocols, &doc.identity(), &self.state.cert)?;
+        if hold.observation.role_counts(&writer, Some(doc))? {
+            return Ok(false);
+        }
+        self.displace_publication(&mut hold, current, tx).await?;
+        self.forget_put_back(id, tx)?;
+        if !self.state.deletions.contains_key(id) {
+            self.keep_duty(
+                tx,
+                Duty::RestoreLeftBehind {
+                    duty_events: 0,
+                    owed_calls: 1,
+                    record_edits: 0,
+                },
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Date any retained deletion observation or put-back hold whose original operation matches
+    /// a verified feed stub, dropping any whose writer no longer qualifies (Dispatch spec 10.3).
+    pub(super) async fn date_retained_deletions_from_stub(
+        &mut self,
+        generation: u64,
+        seq: u64,
+        item_hash: [u8; 32],
+        server_time: u64,
+        page_time_ms: u64,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        let mut deletion_ids = Vec::new();
+        for (id, observed) in &self.state.deletions {
+            if observed.is_original_op_stub(generation, seq, item_hash)? {
+                deletion_ids.push(*id);
+            }
+        }
+        let mut dropped = BTreeSet::new();
+        for id in deletion_ids {
+            let Some(mut observed) = self.state.deletions.get(&id).cloned() else {
+                continue;
+            };
+            let mut changed = observed.date(server_time);
+            if !observed.authenticated {
+                observed.authenticated = true;
+                changed = true;
+            }
+            if observed.page_time_ms.is_none() {
+                observed.page_time_ms = Some(page_time_ms);
+                changed = true;
+            }
+            let doc = &self.state.own_doc;
+            let writer = observed.check(&self.protocols, &doc.identity())?;
+            if !observed.role_counts(&writer, Some(doc))? {
+                self.state.deletions.remove(&id);
+                tx.delete(&observed.store_key())?;
+                dropped.insert(id);
+            } else if changed {
+                tx.put(&observed.store_key(), &observed)?;
+                self.state.deletions.insert(id, observed);
+            }
+        }
+        let mut hold_ids = Vec::new();
+        for (id, hold) in &self.state.put_backs {
+            if hold
+                .observation
+                .is_original_op_stub(generation, seq, item_hash)?
+            {
+                hold_ids.push(*id);
+            }
+        }
+        for id in hold_ids {
+            let Some(mut hold) = self.state.put_backs.get(&id).cloned() else {
+                continue;
+            };
+            let mut changed = hold.observation.date(server_time);
+            if !hold.observation.authenticated {
+                hold.observation.authenticated = true;
+                changed = true;
+            }
+            if hold.observation.page_time_ms.is_none() {
+                hold.observation.page_time_ms = Some(page_time_ms);
+                changed = true;
+            }
+            let doc = &self.state.own_doc;
+            let writer = hold.check(&self.protocols, &doc.identity(), &self.state.cert)?;
+            if !hold.observation.role_counts(&writer, Some(doc))? {
+                self.displace_publication(&mut hold, None, tx).await?;
+                self.forget_put_back(&id, tx)?;
+                dropped.insert(id);
+            } else if changed {
+                self.keep_put_back(hold, tx)?;
+            }
+        }
+        dropped.retain(|id| {
+            !self.state.deletions.contains_key(id) && !self.state.put_backs.contains_key(id)
+        });
+        if !dropped.is_empty() {
+            self.keep_duty(
+                tx,
+                Duty::RestoreLeftBehind {
+                    duty_events: 0,
+                    owed_calls: dropped.len() as u64,
+                    record_edits: 0,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn consult_deletion(
         &self,
         hold: &Observation,
@@ -580,7 +739,8 @@ impl App {
         let OpKind::RecordPut(put) = &deletion.body().kind else {
             return Err(super::corrupt());
         };
-        let prior = hold.prior_write(&self.state.own_doc, deletion)?;
+        let prior =
+            hold.prior_write(&self.state.own_doc, deletion, Some(self.state.meta.app_id))?;
         let opened = prior.as_ref().and_then(|op| {
             let OpKind::RecordPut(put) = &op.body().kind else {
                 return None;

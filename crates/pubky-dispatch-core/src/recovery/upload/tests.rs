@@ -829,6 +829,43 @@ fn test_upload_missing_parent_counts_held_write_receipt_by_standing() {
 }
 
 #[test]
+fn test_upload_missing_parent_counts_held_write_refused_by_remembered_date() {
+    let held = scoped_upload(10, None);
+    let cert = cert();
+    let removed = [removed_at(&cert, NOW + 1)];
+    let renewed = [closed_at(&cert, NOW)];
+    let remembered = BTreeMap::from([(
+        held.uploaded.op_hash,
+        RecordDate {
+            version: 50,
+            time: NOW,
+        },
+    )]);
+    let request = body_with(vec![], vec![]);
+    for (apps, expected) in [(removed.as_slice(), (1, 0)), (&[], (0, 1))] {
+        let cx = UploadContext {
+            identity: &identity().public(),
+            recovery_from: LOST,
+            removed: apps,
+            renewed: &renewed,
+        };
+        let counted = check_upload(&request, &cx)
+            .review_available_records(
+                [&held],
+                &remembered,
+                apps,
+                &renewed,
+                &BTreeSet::from([held.put.key]),
+                &request.records,
+            )
+            .unwrap();
+        assert_eq!((counted.distrusted, counted.unverified), expected);
+        assert!(counted.records.is_empty());
+        assert!(counted.discard.contains(&held.uploaded.op_hash));
+    }
+}
+
+#[test]
 fn test_upload_replayed_write_counts_once_after_backdated_removal() {
     let op = record_op(LOST);
     let proof = record_proof(&op, RecordVersion::new(LOST, 50), NOW);

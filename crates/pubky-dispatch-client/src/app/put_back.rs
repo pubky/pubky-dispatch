@@ -542,6 +542,7 @@ impl App {
             .collect();
         due.sort_unstable();
         for (_, key) in due {
+            self.check_deletion_grants(key..=key).await?;
             let Some(hold) = self.state.put_backs.get(&key).cloned() else {
                 continue;
             };
@@ -573,7 +574,7 @@ impl App {
         due: Option<&Id>,
         revision: ApplicationRef,
         write: Option<(&records::Accepted, Option<&super::RecordRepair>)>,
-        feed_time: Option<u64>,
+        feed_time: Option<(u64, Option<u64>)>,
         tx: &mut Tx,
     ) -> Result<Publication, AppError> {
         let id = due.copied().or_else(|| {
@@ -593,13 +594,14 @@ impl App {
         if self.can_only_end(&hold) {
             return Ok(Publication::Observed);
         }
+        let hold_id = hold.observation.id();
         let original = &hold.observation;
         if revision.generation == original.generation
             && revision.seq == original.seq
             && revision.item_hash == original.delete.item_hash
         {
             if !hold.protects
-                && let Some(time) = feed_time
+                && let Some((time, stub_time)) = feed_time
                 && revision.seq > self.state.cursor.seq
             {
                 hold.protects = true;
@@ -608,8 +610,28 @@ impl App {
                 } else {
                     // The feed has verified the chain stub at this hash and position.
                     hold.observation.authenticated = true;
+                    if let Some(at) = stub_time {
+                        hold.observation.date(at);
+                    }
                 }
                 hold.observation.page_time_ms = Some(time);
+                let doc = &self.state.own_doc;
+                let writer = hold.check(&self.protocols, &doc.identity(), &self.state.cert)?;
+                if !hold.observation.role_counts(&writer, Some(doc))? {
+                    self.displace_publication(&mut hold, None, tx).await?;
+                    self.forget_put_back(&hold_id, tx)?;
+                    if !self.state.deletions.contains_key(&hold_id) {
+                        self.keep_duty(
+                            tx,
+                            Duty::RestoreLeftBehind {
+                                duty_events: 0,
+                                owed_calls: 1,
+                                record_edits: 0,
+                            },
+                        )?;
+                    }
+                    return Ok(Publication::Observed);
+                }
                 self.take_put_back_observation(hold, tx)?;
             }
         } else if let Some((write, repair)) = write
@@ -617,6 +639,12 @@ impl App {
             && self.feed_order(revision.generation, revision.seq)
                 > self.feed_order(original.generation, original.seq)
         {
+            if self
+                .drop_invalid_put_back(&hold_id, Some(write.revision()), tx)
+                .await?
+            {
+                return Ok(Publication::Observed);
+            }
             if hold.observing {
                 return Ok(Publication::PendingObservation);
             }
@@ -821,7 +849,7 @@ impl App {
         Ok(true)
     }
 
-    pub(super) async fn try_put_back(&mut self, mut hold: RecordHold) -> Result<(), AppError> {
+    pub(super) async fn try_put_back(&mut self, hold: RecordHold) -> Result<(), AppError> {
         if hold.observation.generation > self.state.meta.generation {
             return Ok(());
         }
@@ -833,6 +861,11 @@ impl App {
                 .await?;
             return self.commit(tx).await;
         }
+        let id = hold.observation.id();
+        self.check_deletion_grants(id..=id).await?;
+        let Some(mut hold) = self.state.put_backs.get(&id).cloned() else {
+            return Ok(());
+        };
         if !hold.writable(&self.state.cert)? {
             return self
                 .refuse_put_back(hold.observation.id(), "permission_missing")
@@ -855,19 +888,41 @@ impl App {
         }
         let write = match self.current_put_back_write(&hold.observation).await {
             Ok(Some(write)) => write,
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                // Reading the record may have refreshed `own_doc` and refused the current
+                // delete; recheck the original delete's grant so the hold does not stay pending.
+                self.check_deletion_grants(id..=id).await?;
+                return Ok(());
+            }
             Err(error) if waits(&error) || error.code() == Some(ErrorCode::PermissionMissing) => {
                 return Ok(());
             }
             Err(error) => return Err(error),
         };
-        let id = hold.observation.id();
         let current = write.revision();
         let deleted = current == hold.observation.revision();
         let mut tx = self.tx()?;
         let mut selected = false;
         if deleted {
             let changed = write.confirm_deletion(&mut hold.observation);
+            let doc = &self.state.own_doc;
+            let writer = hold.check(&self.protocols, &doc.identity(), &self.state.cert)?;
+            if !hold.observation.role_counts(&writer, Some(doc))? {
+                self.displace_publication(&mut hold, Some(current), &mut tx)
+                    .await?;
+                self.forget_put_back(&id, &mut tx)?;
+                if !self.state.deletions.contains_key(&id) {
+                    self.keep_duty(
+                        &mut tx,
+                        Duty::RestoreLeftBehind {
+                            duty_events: 0,
+                            owed_calls: 1,
+                            record_edits: 0,
+                        },
+                    )?;
+                }
+                return self.commit(tx).await;
+            }
             let signed =
                 SignedOp::peek(&hold.observation.operation).map_err(|_| super::corrupt())?;
             match self.consult_deletion(&hold.observation, &signed, &tx) {

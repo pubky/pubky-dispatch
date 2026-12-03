@@ -58,6 +58,7 @@ pub(crate) struct ItemsProtocol {
     observation_bytes: std::sync::atomic::AtomicUsize,
     observe_deletes: std::sync::atomic::AtomicBool,
     deletion_calls: std::sync::atomic::AtomicUsize,
+    successor_calls: std::sync::atomic::AtomicUsize,
     end_mark_at_delete: std::sync::atomic::AtomicBool,
     hold_deletes: std::sync::atomic::AtomicBool,
     /// Whether a delete held for its replacement keeps a receipt of the observation too.
@@ -324,6 +325,8 @@ impl Protocol for ItemsProtocol {
         successor: &crate::app::RecordSuccessor<'_>,
         _: &crate::app::ReceiveContext<'_>,
     ) -> Result<crate::app::PutBackSuccessor, crate::app::StoreFailure> {
+        self.successor_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let current = ids(Some(successor.value));
         let covered = *self.pending_publication.lock().unwrap() != Some(deletion.version)
             && deletion
@@ -13924,7 +13927,180 @@ async fn test_rule_put_back_hold_dated_outside() {
             .filter(|r| r.starts_with("POST ") && r.ends_with("/ops"))
             .count();
         assert_eq!(submissions, usize::from(!removed));
-        assert_eq!(reader.state.put_backs.contains_key(&id), removed);
+        assert!(!reader.state.put_backs.contains_key(&id));
+        if removed {
+            assert!(
+                reader
+                    .take_events()
+                    .iter()
+                    .any(|e| matches!(e, AppEvent::RestoreLeftBehind { owed_calls: 1, .. }))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_deletion_listed_app_closed_until_applies_to_uniform_policy() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let at = START + HOUR;
+    for restore in [true, false] {
+        for (until, counts) in [(at + 1, true), (at, false)] {
+            let s = Setup::new();
+            s.w.clock.set_ms(at);
+            let (writer, mut reader, _, _, _) = unread_deletion(&s, &value(&["issued"])).await;
+            s.protocol.observation_unavailable.store(true, SeqCst);
+            read_on(&mut reader).await;
+            let mut backup = reader.backup_layered().await.unwrap();
+            let observed = &backup.deletions[0];
+            assert!(!observed.put().unwrap().policy.has_operation_scopes());
+            assert!(observed.time_proved && observed.proof.is_some());
+            assert_eq!(observed.written_at_ms, Some(at));
+            let old_cert = writer.cert().clone();
+            let renewed_cert =
+                issue_cert(&s.w.alice, &writer.state.keys, &AppSpec::default(), at + 10).unwrap();
+            let doc =
+                s.w.next_doc(|body| list_renewal(body, &old_cert, &renewed_cert, Some(until)));
+            let calls = s.protocol.deletion_calls.load(SeqCst);
+            s.protocol.observation_unavailable.store(false, SeqCst);
+            if restore {
+                backup.own_doc = doc.signed().clone();
+                reader = Box::pin(App::restore(
+                    s.env_on(Arc::new(MemoryStore::new())),
+                    s.protocol.clone(),
+                    World::config(),
+                    &backup,
+                ))
+                .await
+                .unwrap();
+                assert_eq!(reader.state.deletions.len(), usize::from(counts));
+                reader.refresh_identity().await.unwrap();
+                read_on(&mut reader).await;
+                read_on(&mut reader).await;
+            } else {
+                reader.refresh_identity().await.unwrap();
+                reader
+                    .retry_deletions(&reader.begin_budget())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                s.protocol.deletion_calls.load(SeqCst) - calls,
+                usize::from(counts)
+            );
+            assert!(reader.state.deletions.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_put_back_rechecks_original_delete_before_notifying_successor() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for revoked in [false, true] {
+        let (s, mut writer, mut reader, target) = Box::pin(delete_scoped_record()).await;
+        let _ = Box::pin(observe_deletion(
+            &s,
+            &mut writer,
+            &mut reader,
+            &target,
+            true,
+        ))
+        .await;
+        let mut third = join_scoped(&s, "desktop", &["sample-a", "sample-c"]).await;
+        let _ = third.read_record_fresh(&target).await.unwrap();
+        let hold = reader.state.put_backs.values().next().unwrap().clone();
+        let id = hold.observation.id();
+        let key = hold.observation.key;
+        // Another current app writes a qualifying successor over the delete.
+        third
+            .put_record(&target, &value(&["original"]), vec![])
+            .await
+            .unwrap();
+        if revoked {
+            remove_app(&s, writer.app_id());
+            reader.refresh_identity().await.unwrap();
+        }
+        let calls_before = s.protocol.successor_calls.load(SeqCst);
+        let read = reader.read_record(&target).await.unwrap();
+        assert!(read.is_some());
+        assert!(!reader.state.put_backs.contains_key(&id));
+        assert_eq!(
+            s.protocol.successor_calls.load(SeqCst) - calls_before,
+            usize::from(!revoked),
+            "key={key:?}"
+        );
+        if revoked {
+            assert!(
+                reader
+                    .take_events()
+                    .iter()
+                    .any(|e| matches!(e, AppEvent::RestoreLeftBehind { owed_calls: 1, .. }))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_bare_feed_stub_dates_retained_deletion_and_rechecks_grant() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let at = START + HOUR;
+    for (until, counts) in [(at + 1, true), (at, false)] {
+        let s = Setup::new();
+        s.w.clock.set_ms(at);
+        let (writer, mut reader, target, _, _) = unread_deletion(&s, &value(&["issued"])).await;
+        let mut third = s.join("desktop").await;
+        read_on(&mut third).await;
+        // Observe the delete via a record read (holding a put-back not yet protecting the feed)
+        // with no proved original write time yet.
+        s.protocol.hold_deletes.store(true, SeqCst);
+        let key = reader.record_key(&target).unwrap();
+        let _ = reader.read_record(&target).await.unwrap();
+        let id = reader.state.put_backs.keys().next().copied().unwrap();
+        {
+            let mut hold = reader.state.put_backs.get(&id).unwrap().clone();
+            assert!(!hold.protects);
+            hold.observation.written_at_ms = None;
+            hold.observation.time_proved = false;
+            hold.observation.proof = None;
+            let mut tx = reader.tx().unwrap();
+            tx.put(&hold.store_key(), &hold).unwrap();
+            reader.commit(tx).await.unwrap();
+            reader.state.put_backs.insert(id, hold);
+        }
+        // Superseding the delete turns its feed item into a bare FeedItem::Stub whose
+        // verified envelope carries the original write time `at`.
+        let _ = third.read_record_fresh(&target).await.unwrap();
+        s.w.clock.set_ms(at + 15);
+        third
+            .put_record(&target, &value(&["other"]), vec![])
+            .await
+            .unwrap();
+        // Close the writer's earlier certificate while keeping the writer listed.
+        let old_cert = writer.cert().clone();
+        let renewed_cert =
+            issue_cert(&s.w.alice, &writer.state.keys, &AppSpec::default(), at + 10).unwrap();
+        s.w.next_doc(|body| list_renewal(body, &old_cert, &renewed_cert, Some(until)));
+        reader.refresh_identity().await.unwrap();
+        *s.protocol.put_back_time.lock().unwrap() = None;
+        let successor_before = s.protocol.successor_calls.load(SeqCst);
+        s.w.clock.set_ms(at + 20);
+        let report = reader.receive(None).await.unwrap();
+        if counts {
+            assert_eq!(*s.protocol.put_back_time.lock().unwrap(), Some(at));
+            let hold = reader.state.put_backs.get(&id).unwrap();
+            assert!(hold.observation.time_proved);
+            assert_eq!(hold.observation.written_at_ms, Some(at));
+            assert_eq!(hold.observation.key, key);
+        } else {
+            assert!(!reader.state.put_backs.contains_key(&id));
+            assert_eq!(*s.protocol.put_back_time.lock().unwrap(), None);
+            assert_eq!(s.protocol.successor_calls.load(SeqCst), successor_before);
+            assert!(
+                report
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, AppEvent::RestoreLeftBehind { owed_calls: 1, .. }))
+            );
+        }
     }
 }
 

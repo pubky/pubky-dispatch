@@ -33,8 +33,8 @@ use crate::enc::{b64, unb64_array, zbase32_encode};
 use crate::http::ErrorCode;
 use crate::ops::{OpKind, RecordVersion, Refusal, SignedOp};
 use crate::records::{
-    AppCert, AppRecord, CLOCK_TOLERANCE_MS, Freeze, IdentityDoc, ReceiveKeyRecord,
-    check_part_order as check_bundle_ranges, needed_generations,
+    AppCert, AppRecord, CLOCK_TOLERANCE_MS, Freeze, IdentityDoc, MAX_CERT_BODY_BYTES,
+    ReceiveKeyRecord, check_part_order as check_bundle_ranges, needed_generations,
 };
 use crate::scopes::Permission;
 use crate::shared::RecordState;
@@ -453,6 +453,12 @@ pub fn activate(cx: &Activation<'_>, parts: &[Part]) -> std::result::Result<Impo
         },
     )?;
     for entry in &gathered.entries {
+        if entry.cert.body_bytes().map_err(doc_refusal)?.len() > MAX_CERT_BODY_BYTES {
+            return Err(bad(format!(
+                "Dispatch wire 10.5: the inbox entry at seq {} carries a certificate body over {MAX_CERT_BODY_BYTES} bytes",
+                entry.seq
+            )));
+        }
         if entry.seq > meta.seq || facts.at.contains_key(&entry.seq) {
             return Err(conflict(format!(
                 "Dispatch wire 10.5: the inbox entry at seq {} isn't at a seq the old service gave an entry",

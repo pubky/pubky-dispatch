@@ -25,7 +25,7 @@ use crate::enc::{
 use crate::error::{Error, Result};
 use crate::json::MAX_INT;
 use crate::ops::{RecordVersion, Refusal};
-use crate::records::KeyBundle;
+use crate::records::{KeyBundle, MAX_CERT_BODY_BYTES};
 use crate::sig::SignedDoc;
 use crate::time::{parse_rfc3339, rfc3339};
 
@@ -116,6 +116,17 @@ impl EntryPart {
                 "entry",
                 "invite_code_hash",
                 "requires a readable entry",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_cert_size(&self) -> Result<()> {
+        if self.cert.body_bytes()?.len() > MAX_CERT_BODY_BYTES {
+            return Err(refuse(
+                "entry",
+                "cert",
+                &format!("body exceeds {MAX_CERT_BODY_BYTES} bytes (Dispatch wire 3.1, 10.5)"),
             ));
         }
         Ok(())
@@ -755,6 +766,7 @@ impl Part {
                     missed,
                 };
                 entry.check_invite_code_hash()?;
+                entry.check_cert_size()?;
                 Part::Entry(entry)
             }
             "app" => {

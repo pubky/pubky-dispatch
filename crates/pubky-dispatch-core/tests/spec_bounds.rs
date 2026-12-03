@@ -174,13 +174,16 @@ fn test_spec_bounds_largest_certificate() {
 
 #[test]
 fn test_spec_bounds_largest_certificate_and_receive_key_with_suite_keys() {
-    let cert = largest_cert(Some(largest_suite_keys()));
+    let cert = largest_cert(None);
     let receive_key = largest_receive_key(Some(largest_suite_keys()));
-    let before = "each certificate otherwise the largest of 3.12 (";
-    assert_eq!(cert, stated(before), "Dispatch wire 10.3");
+    assert_eq!(
+        cert,
+        stated("each certificate the largest of 3.12 ("),
+        "Dispatch wire 10.3"
+    );
     assert_eq!(
         receive_key,
-        stated(&format!("{before}{} and ", thousands(cert))),
+        stated("each receive key record carrying 4 suite keys of 4,096 bytes ("),
         "Dispatch wire 10.3"
     );
 }
@@ -232,11 +235,11 @@ fn test_spec_bounds_handover_state() {
 
 /// The export part bounds that carry a certificate or receive key records (Dispatch wire
 /// 10.3), and the record view that is one of them (7.1): each is the rest of its part, which
-/// the table counts apart and the caps of 9.2 bound, plus the largest certificate and receive
-/// key records with suite keys.
+/// the table counts apart and the caps of 9.2 bound, plus the largest certificate within its
+/// body cap and receive key records with suite keys.
 #[test]
 fn test_spec_bounds_export_parts() {
-    let cert = largest_cert(Some(largest_suite_keys()));
+    let cert = largest_cert(None);
     let receive_key = largest_receive_key(Some(largest_suite_keys()));
     let row = |part: &str| table_row(&format!("| `{part}` | "));
     assert_eq!(
@@ -270,12 +273,17 @@ fn test_spec_bounds_export_parts() {
         record - 970,
         "Dispatch wire 7.1: the record view, the part without its export members"
     );
+    assert_eq!(
+        stated("bounded by `max_record_keys`, not counted: at most "),
+        cert + 2_055,
+        "Dispatch wire 9.1: shared record certificate and proof budget"
+    );
 }
 
-/// The size caps of a certificate and a receive key record (Dispatch wire 3.1, 3.4): the body
-/// of the largest certificate a writer of this version produces, without suite keys, and of the
-/// largest receive key record with four suite keys, each equal to the number the text states
-/// and the constant the verifiers check.
+/// The size caps of a certificate and a receive key record (Dispatch wire 3.1, 3.4, 9.2): the
+/// body of the largest certificate a writer of this version produces, without suite keys, and
+/// of the largest receive key record with four suite keys, each equal to the number the text
+/// states, the 9.2 limits table row, and the constant the verifiers check.
 #[test]
 fn test_spec_bounds_size_caps() {
     let cap = "body, its decoded JSON body bytes (2.2), is at most ";
@@ -286,6 +294,11 @@ fn test_spec_bounds_size_caps() {
         "Dispatch wire 3.1"
     );
     assert_eq!(cert, MAX_CERT_BODY_BYTES, "AppCert::verify");
+    assert_eq!(
+        table_row("| `max_cert_body_bytes` | "),
+        MAX_CERT_BODY_BYTES,
+        "Dispatch wire 9.2"
+    );
     let record = largest_receive_key_body(Some(largest_suite_keys()));
     assert_eq!(
         record,
@@ -295,5 +308,10 @@ fn test_spec_bounds_size_caps() {
     assert_eq!(
         record, MAX_RECEIVE_KEY_BODY_BYTES,
         "ReceiveKeyRecord::verify"
+    );
+    assert_eq!(
+        table_row("| `max_receive_key_body_bytes` | "),
+        MAX_RECEIVE_KEY_BODY_BYTES,
+        "Dispatch wire 9.2"
     );
 }
