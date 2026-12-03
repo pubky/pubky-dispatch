@@ -352,6 +352,8 @@ impl App {
     /// spec 12.5 step 4, Dispatch wire 7.4.10).
     pub(crate) async fn own_directory_key(&mut self) -> Result<DirectoryKey, AppError> {
         let (directory, head) = self.read_own_directory().await?;
+        let me = self.state.meta.app_id;
+        self.answer_ends_go_ahead(directory.skipped.contains(&me));
         let at = (head.generation == directory.identity.generation())
             .then_some((head.generation, head.seq));
         if directory.identity.version() > self.state.own_doc.version() {
@@ -369,7 +371,6 @@ impl App {
         if head.generation > self.state.meta.generation {
             return Err(Self::later_generation_answer());
         }
-        let me = self.state.meta.app_id;
         Ok(DirectoryKey::Key(
             directory
                 .apps
