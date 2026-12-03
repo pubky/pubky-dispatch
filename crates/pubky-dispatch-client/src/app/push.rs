@@ -672,12 +672,15 @@ impl App {
     /// handles at once, while keeping the registration and its push key until replaced or
     /// the app stops being current.
     ///
-    /// A `409 conflict` means the registration is already gone or replaced at the service,
-    /// so this device's handle is already inactive; the local setting is deleted and
-    /// [`AppEvent::PushRemoved`] is raised. Without a saved setting, succeeds with no call.
-    /// With only a stale or incomplete setting (for example after a provider change or an
-    /// interrupted registration), deletes it locally so [`App::reregister_push`] does not
-    /// register it again.
+    /// A `409 conflict` for another or absent push key means the registration is already
+    /// gone or replaced at the service, so this device's handle is already inactive; the
+    /// local setting is deleted and [`AppEvent::PushRemoved`] is raised. If an in-flight
+    /// re-registration or rotation at the current service has no confirmed push key yet,
+    /// clears under the key being replaced or runs a same-relay start first to learn the
+    /// current key, replacing a conflicting registration under another relay so this device's
+    /// handle does not remain live at the service. Without a saved setting, succeeds with no
+    /// call. With a stale setting from a previous service, deletes it locally so
+    /// [`App::reregister_push`] does not register it again.
     ///
     /// # Errors
     ///
@@ -694,7 +697,57 @@ impl App {
             };
             let service = self.state.meta.service_key;
             let result = async {
-                if let Some(key) = record.push_key.filter(|_| record.service_key == service) {
+                if record.service_key != service {
+                    let had_key = record.push_key.is_some();
+                    self.delete_push().await?;
+                    if had_key {
+                        self.events.push(AppEvent::PushRemoved);
+                    }
+                    return Ok(());
+                }
+                let key = match record.push_key.or(record.replacing) {
+                    Some(key) => Some(key),
+                    None => {
+                        // A same-relay re-registration saves `push_key: None` before step 1
+                        // (Dispatch wire 8.1): run a start first to learn the service's
+                        // current key before clearing this device's handle.
+                        let start = PushSetting {
+                            relay_url: record.relay_url.clone(),
+                            handles: Vec::new(),
+                            push_key: None,
+                            replaces: None,
+                        };
+                        let answer = self.client.put_push(&start).await;
+                        match self.take(answer).await {
+                            Ok(answer) if answer.relay_url == record.relay_url => {
+                                Some(answer.push_key)
+                            }
+                            Ok(_) => {
+                                return Err(AppError::InvalidData(
+                                    "Dispatch wire 8.1: the answer names another relay".into(),
+                                ));
+                            }
+                            Err(AppError::Dispatch(ClientError::Dispatch {
+                                code: ErrorCode::Conflict,
+                                current,
+                                ..
+                            })) => match conflict_key(&current) {
+                                Some(Some(now)) => {
+                                    self.replace_push_empty(&record.relay_url, now).await?;
+                                    None
+                                }
+                                Some(None) => None,
+                                None => {
+                                    return Err(AppError::InvalidData(
+                                        "Dispatch wire 8.1: a conflict without a push key".into(),
+                                    ));
+                                }
+                            },
+                            Err(error) => return Err(error),
+                        }
+                    }
+                };
+                if let Some(key) = key {
                     let handles = self
                         .other_device_handles(key, record.handle.as_deref())
                         .await?;
@@ -713,23 +766,31 @@ impl App {
                                 "Dispatch wire 8.1: the answer is of another registration".into(),
                             ));
                         }
-                        // The registration is already gone or replaced with another key or
-                        // relay, so this device's handle is already inactive.
                         Err(AppError::Dispatch(ClientError::Dispatch {
                             code: ErrorCode::Conflict,
+                            current,
                             ..
-                        })) => {}
+                        })) => match conflict_key(&current) {
+                            // The same key is still current at the service under another
+                            // relay URL (for example an interrupted relay change): replace
+                            // it with an empty registration so its handles stop receiving.
+                            Some(Some(now)) if now == key => {
+                                self.replace_push_empty(&record.relay_url, key).await?;
+                            }
+                            // The registration is already gone or replaced with another
+                            // key, so this device's handle is already inactive.
+                            Some(_) => {}
+                            None => {
+                                return Err(AppError::InvalidData(
+                                    "Dispatch wire 8.1: a conflict without a push key".into(),
+                                ));
+                            }
+                        },
                         Err(error) => return Err(error),
                     }
-                    self.delete_push().await?;
-                    self.events.push(AppEvent::PushRemoved);
-                } else {
-                    let had_key = record.push_key.is_some();
-                    self.delete_push().await?;
-                    if had_key {
-                        self.events.push(AppEvent::PushRemoved);
-                    }
                 }
+                self.delete_push().await?;
+                self.events.push(AppEvent::PushRemoved);
                 Ok(())
             }
             .await;
@@ -739,6 +800,43 @@ impl App {
             result
         })
         .await
+    }
+
+    /// Replace a registration still active under `replaces` (for another relay URL) with an
+    /// empty registration so none of its old handles remain active (Dispatch wire 8.1).
+    async fn replace_push_empty(
+        &mut self,
+        relay_url: &str,
+        replaces: [u8; 32],
+    ) -> Result<(), AppError> {
+        let replace = PushSetting {
+            relay_url: relay_url.to_owned(),
+            handles: Vec::new(),
+            push_key: None,
+            replaces: Some(replaces),
+        };
+        let answer = self.client.put_push(&replace).await;
+        match self.take(answer).await {
+            Ok(answer) if answer.relay_url == relay_url => Ok(()),
+            Ok(_) => Err(AppError::InvalidData(
+                "Dispatch wire 8.1: the answer names another relay".into(),
+            )),
+            Err(AppError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::Conflict,
+                current,
+                ..
+            })) => match conflict_key(&current) {
+                // Already gone or replaced with a newer key.
+                Some(now) if now != Some(replaces) => Ok(()),
+                Some(_) => Err(AppError::InvalidData(
+                    "Dispatch wire 8.1: conflict kept the replaced push key".into(),
+                )),
+                None => Err(AppError::InvalidData(
+                    "Dispatch wire 8.1: a conflict without a push key".into(),
+                )),
+            },
+            Err(error) => Err(error),
+        }
     }
 
     /// The app's push registration at its current service, once set.

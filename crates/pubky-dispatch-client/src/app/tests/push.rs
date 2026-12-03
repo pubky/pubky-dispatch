@@ -1319,3 +1319,122 @@ async fn test_push_unregister_handles_conflict_failure_and_post_move_setting() {
     app.unregister_push().await.unwrap();
     assert!(app.reregister_push(&relay).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_push_unregister_after_interrupted_reregistration_rotation_or_relay_change() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let relay = FakeRelay::default();
+
+    // 1. Interrupted same-relay re-registration (`push_key: None`, `replacing: None`):
+    // step-1 answer lost leaves the original handle live at the service.
+    let first = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "push".into(),
+    });
+    assert!(matches!(
+        app.register_push(&relay, RELAY, "device-1-refreshed")
+            .await
+            .unwrap_err(),
+        AppError::Transport(_)
+    ));
+    // The earlier handle is still live at the service while the local record has `push_key: None`.
+    assert_eq!(w.dispatch.push_of(&me).unwrap().1, first.push_key);
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    app.take_events();
+
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    assert!(app.push_registration().await.unwrap().is_none());
+    let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
+    assert_eq!(key, first.push_key);
+    assert!(
+        handles.is_empty(),
+        "device handle must be cleared: {handles:?}"
+    );
+
+    // 2. Interrupted rotation where step 1 never reached the service (`replacing: Some(old)`):
+    let second = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "push".into(),
+        after: 0,
+    });
+    assert!(matches!(
+        app.rotate_push_key(&relay).await.unwrap_err(),
+        AppError::Transport(_)
+    ));
+    assert_eq!(w.dispatch.push_of(&me).unwrap().1, second.push_key);
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    app.take_events();
+
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
+    assert_eq!(key, second.push_key);
+    assert!(
+        handles.is_empty(),
+        "device handle must be cleared: {handles:?}"
+    );
+
+    // 3. Interrupted rotation where step 1 did land (answer lost, new key minted with []):
+    let third = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "push".into(),
+    });
+    assert!(matches!(
+        app.rotate_push_key(&relay).await.unwrap_err(),
+        AppError::Transport(_)
+    ));
+    let landed_key = w.dispatch.push_of(&me).unwrap().1;
+    assert_ne!(landed_key, third.push_key);
+    app.take_events();
+
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
+    assert_eq!(key, landed_key);
+    assert!(handles.is_empty(), "{handles:?}");
+
+    // 4. Interrupted relay change where step 1 never reached the service (old relay still holds
+    // this device's handle under the old key):
+    let fourth = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "push".into(),
+        after: 0,
+    });
+    assert!(matches!(
+        app.register_push(&relay, OTHER_RELAY, "device-1")
+            .await
+            .unwrap_err(),
+        AppError::Transport(_)
+    ));
+    assert_eq!(w.dispatch.push_of(&me).unwrap().0, RELAY);
+    assert_eq!(w.dispatch.push_of(&me).unwrap().1, fourth.push_key);
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    app.take_events();
+
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    let (_, _, handles) = w.dispatch.push_of(&me).unwrap();
+    assert!(
+        handles.is_empty(),
+        "old relay handle must be cleared: {handles:?}"
+    );
+}
