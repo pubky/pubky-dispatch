@@ -426,9 +426,13 @@ pub fn check_receive_key_put_with_floor(
     };
     if !follows {
         let held = current.map_or(serde_json::Value::Null, |c| signed_value(c.signed()));
+        let current_obj = match (current, floor) {
+            (None, Some(highest_n)) => json!({ "receive_key": held, "highest_n": highest_n }),
+            _ => json!({ "receive_key": held }),
+        };
         return Err(
             Refusal::conflict("Dispatch wire 6.2: the receive key's n isn't the next one")
-                .with_current(json!({ "receive_key": held })),
+                .with_current(current_obj),
         );
     }
     if kid_registered {
@@ -1202,17 +1206,29 @@ mod tests {
                 .status(),
             400
         );
-        assert_eq!(
+        let conflict_zero =
             check_receive_key_put_with_floor(&first, None, Some(0), true, true, false, false)
-                .unwrap_err()
-                .status(),
-            409
+                .unwrap_err();
+        assert_eq!(conflict_zero.status(), 409);
+        assert_eq!(
+            conflict_zero.current.as_ref().unwrap()["receive_key"],
+            serde_json::Value::Null
         );
         assert_eq!(
+            conflict_zero.current.as_ref().unwrap()["highest_n"],
+            serde_json::json!(0)
+        );
+        let conflict_high =
             check_receive_key_put_with_floor(&third, None, Some(0), true, true, false, false)
-                .unwrap_err()
-                .status(),
-            409
+                .unwrap_err();
+        assert_eq!(conflict_high.status(), 409);
+        assert_eq!(
+            conflict_high.current.as_ref().unwrap()["receive_key"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            conflict_high.current.as_ref().unwrap()["highest_n"],
+            serde_json::json!(0)
         );
         assert_eq!(
             check_receive_key_put_with_floor(&second, None, Some(0), true, true, false, false)

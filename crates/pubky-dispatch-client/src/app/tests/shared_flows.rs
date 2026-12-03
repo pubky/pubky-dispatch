@@ -22501,3 +22501,87 @@ async fn test_scope_reduction_cuts_off_receive_key_and_triggers_immediate_rotati
         .collect();
     assert_eq!(remaining_ns, vec![1]);
 }
+
+#[tokio::test]
+async fn test_restore_from_older_backup_after_scope_reduction_registers_above_cutoff_without_compromise()
+ {
+    // An app registers n = 0..3, a scope-removing renewal cuts off n = 3 (leaving no current
+    // receive key in the directory), and the app is restored from an older backup holding only
+    // n = 0 (Dispatch spec 3.6, 12.4; Dispatch wire 6.2). The restored app must discover the
+    // cutoff floor (`current.highest_n = 3`), register n = 4 above it, set `own_key_n = 4` so
+    // its earlier registrations n = 1..3 become a restore question instead of a `Compromise`
+    // alarm, and continue working cleanly.
+    let s = Setup::new();
+    let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
+    // Take a backup while the app only holds receive key n = 0.
+    let old_backup = wallet.backup().await.unwrap();
+    assert_eq!(
+        old_backup
+            .receive_keys
+            .iter()
+            .map(|k| k.key.n)
+            .collect::<Vec<_>>(),
+        vec![0]
+    );
+
+    // Rotate through n = 1, 2, 3 after the backup.
+    for expected_n in 1..=3 {
+        s.w.clock.advance_ms(1_000);
+        assert!(wallet.rotate().await.unwrap());
+        assert!(wallet.state.receive_keys.contains_key(&expected_n));
+    }
+
+    // Deliver a scope-removing renewal cutting off n = 3 while the app hasn't updated yet.
+    s.w.clock.advance_ms(1_000);
+    let earlier = wallet.cert().clone();
+    let renewed = renewed_cert(&s, "wallet", &["sample-c"]);
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
+    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+    drop(wallet);
+
+    // Restore from the older backup (holding only n = 0 and the pre-reduction certificate).
+    let mut restored = App::restore(
+        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        s.protocol.clone(),
+        World::config(),
+        &old_backup,
+    )
+    .await
+    .unwrap();
+
+    // First receive reads the feed (meeting n = 1..3 and cert.put), delivers app.put with the
+    // reduced cert, learns `highest_n = 3` from 409 conflict, and registers n = 4 without any
+    // InvalidData or Compromise alarm.
+    let report = restored.receive(None).await.unwrap();
+    assert!(restored.alarm().is_none(), "alarm: {:?}", restored.alarm());
+    assert_eq!(restored.cert().hash(), renewed.hash());
+    assert!(
+        restored.state.receive_keys.contains_key(&4),
+        "expected n = 4 registered above cutoff n = 3, got {:?}",
+        restored.state.receive_keys.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::Rotated { n: 4 })),
+        "expected Rotated {{ n: 4 }}: {:?}",
+        report.events
+    );
+
+    // The second receive walks the feed and meets the app's earlier registrations n = 1..3:
+    // because `own_key_n` was set to 4, `restore_asks_about` covers them as a restore
+    // question rather than raising a `Compromise` alarm.
+    let second = restored.receive(None).await.unwrap();
+    assert!(restored.alarm().is_none(), "alarm: {:?}", restored.alarm());
+    assert_eq!(restored.restore_question(), vec![1, 2, 3]);
+    assert!(
+        second
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::RestoreQuestion { n } if n == &[1, 2, 3])),
+        "expected RestoreQuestion([1, 2, 3]): {:?}",
+        second.events
+    );
+}

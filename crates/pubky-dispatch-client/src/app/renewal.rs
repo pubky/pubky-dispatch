@@ -991,7 +991,7 @@ impl App {
             Box::pin(self.settle_base(None, skipped)).await?;
             return Ok(match skipped {
                 true => Listed::Unverified,
-                false => Listed::Key(None),
+                false => Listed::NoEntry,
             });
         };
         // Boxed: a record held across the steps below would widen every read's future.
@@ -1155,8 +1155,12 @@ enum Held {
 
 /// What [`App::take_listed_cert`] found.
 pub(crate) enum Listed {
-    /// The app is current here: the own receive key record the directory shows, if any.
+    /// The app is current here and has a verified directory entry: its current receive key
+    /// record, or `None` when no receive key is current (for example after a scope-removing
+    /// reduction cut it off).
     Key(Option<pubky_dispatch_core::records::ReceiveKeyRecord>),
+    /// The app is current here and has no directory entry at the service yet.
+    NoEntry,
     /// The newest own `identity.json` removes the app or names another generation.
     NotCurrentHere,
     /// The app's entry is there and doesn't verify: no key of it is read.

@@ -1004,6 +1004,27 @@ impl Signer {
         else {
             return Ok(false);
         };
+        // For a hand-over's take-over (`v + 1`) or abort (`v + 2`), another install's
+        // verified document on the Homeserver at the same generation at or adjacent to the
+        // mark (and not the handed-over predecessor itself) proves a conflicting outcome from
+        // a faulty service (Dispatch spec 12.8; wire 3.12, 3.13).
+        let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
+        if self.state.handover_outcome
+            && copy.body().signer != self.state.install
+            && copy.generation() == mine.generation()
+            && copy.version() >= mine.version().saturating_sub(1)
+            && Some(copy.hash()) != mark_prev
+        {
+            let alert = Alert::Equivocation {
+                source: Source::Homeserver,
+                version: copy.version(),
+            };
+            let mut state = self.state.clone();
+            state.alert(alert.clone());
+            state.dispatch_unconfirmed = true;
+            self.commit(state, self.erasure_kept()).await?;
+            return Err(SignerError::Alarm(alert));
+        }
         if copy.version() > mine.version() && copy.generation() >= mine.generation() {
             self.adopt(copy, Source::Homeserver).await?;
             return Ok(false);

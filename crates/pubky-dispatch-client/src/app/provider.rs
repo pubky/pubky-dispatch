@@ -1611,7 +1611,11 @@ impl App {
         }
         if self.base_unsettled() {
             match Box::pin(self.take_listed_cert()).await {
-                Ok(super::renewal::Listed::Key(_) | super::renewal::Listed::Unverified) => {}
+                Ok(
+                    super::renewal::Listed::Key(_)
+                    | super::renewal::Listed::NoEntry
+                    | super::renewal::Listed::Unverified,
+                ) => {}
                 // A newer own identity.json the directory brought removes the app or names
                 // another generation: nothing is registered here, and the read follows it.
                 Ok(super::renewal::Listed::NotCurrentHere) => return Ok(Registering::NotHere),

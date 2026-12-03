@@ -2154,3 +2154,62 @@ async fn test_hand_over_take_over_refuses_further_signing_until_backup_confirmed
     assert_ne!(world.homeserver.file(IDENTITY_PATH), hs_identity_before);
     new.set_record_max_age(Some(60)).await.unwrap();
 }
+
+#[tokio::test]
+async fn test_hand_over_take_over_detects_competing_abort_on_homeserver_identity() {
+    // Even if overlapping last-writer-wins backup writes let the new signer's backup write
+    // and read-back see only its own backup, if the old signer already published its abort
+    // (v + 2) to Homeserver `/pub/pubky-dispatch/v1/identity.json`, the new signer's publish
+    // check raises Alert::Equivocation (Source::Homeserver), publishes nothing, and stops
+    // signing (Dispatch spec 12.8; wire 3.12, 3.13).
+    use pubky_dispatch_core::records::abort_body;
+    use pubky_dispatch_signer::Source;
+
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+
+    // Old signer's abort (v + 2) is already published on Homeserver `identity.json`, while
+    // the backup path still holds only the pre-hand-over backup (modeling an overlapping
+    // last-writer-wins backup check-write-read-back).
+    let (ab_body, _) = abort_body(&s.handed).unwrap();
+    let ab_doc = IdentityDoc::sign(&world.key, ab_body).unwrap();
+    let ab_bytes = serde_json::to_vec(ab_doc.signed()).unwrap();
+    world.homeserver.set(IDENTITY_PATH, ab_bytes.clone());
+
+    let store = Arc::new(MemoryStore::new());
+    let vault = empty_vault();
+    // Receive hand-over while `IDENTITY_PATH` temporarily appears as `s.handed` during
+    // pre-delivery checks, then holds `ab_doc` when publishing after the win: fail backup
+    // write first so the take-over wins and pauses before publishing, then publish `ab_doc`.
+    world.homeserver.set(
+        IDENTITY_PATH,
+        serde_json::to_vec(s.handed.signed()).unwrap(),
+    );
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let mut new = Signer::receive_hand_over(world.env(store), &s.target, vault)
+        .await
+        .unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+
+    // Now the old signer's abort is on Homeserver `identity.json`. Resuming confirms the
+    // new signer's backup, then checks `identity.json` before publishing and raises the
+    // Homeserver equivocation alarm instead of publishing over it or adopting it silently.
+    world.homeserver.set(IDENTITY_PATH, ab_bytes.clone());
+    let err = new.resume().await.unwrap_err();
+    assert_eq!(
+        err,
+        SignerError::Alarm(Alert::Equivocation {
+            source: Source::Homeserver,
+            version: ab_doc.version(),
+        })
+    );
+    assert_eq!(world.homeserver.file(IDENTITY_PATH), Some(ab_bytes));
+    assert!(matches!(
+        new.set_record_max_age(Some(60)).await,
+        Err(SignerError::Alarm(Alert::Equivocation {
+            source: Source::Homeserver,
+            ..
+        }))
+    ));
+}

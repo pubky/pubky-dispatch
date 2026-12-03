@@ -149,31 +149,60 @@ impl App {
     }
 
     /// Send key `n`'s registration batch until answered, and take the answer.
-    async fn register(&mut self, n: u64) -> Result<bool, AppError> {
-        let Some(held) = self.state.receive_keys.get(&n).cloned() else {
-            return Ok(false);
-        };
-        let batch = Batch::from_body(held.pending.clone())?;
-        match self.submit(&batch).await {
-            Ok(submitted) => {
-                let at = submitted
-                    .proofs
-                    .first()
-                    .map(|p| (p.envelope().seq, p.envelope().server_time));
-                self.key_registered(n, at).await?;
-                Ok(true)
+    ///
+    /// After a scope-removing reduction cut off the app's receive key, a `409 conflict` with
+    /// `current.receive_key: null` and `current.highest_n` tells the app the highest `n`
+    /// registered at the service (Dispatch spec 3.6; Dispatch wire 6.2). When `highest_n >= n`,
+    /// this device discards the unregistered `n` and retries once at `highest_n + 1`.
+    async fn register(&mut self, mut n: u64) -> Result<bool, AppError> {
+        let mut retried_floor = false;
+        loop {
+            let Some(held) = self.state.receive_keys.get(&n).cloned() else {
+                return Ok(false);
+            };
+            let batch = Batch::from_body(held.pending.clone())?;
+            match self.submit(&batch).await {
+                Ok(submitted) => {
+                    let at = submitted
+                        .proofs
+                        .first()
+                        .map(|p| (p.envelope().seq, p.envelope().server_time));
+                    self.key_registered(n, at).await?;
+                    return Ok(true);
+                }
+                Err(AppError::Dispatch(ClientError::Dispatch {
+                    code: ErrorCode::Conflict,
+                    current,
+                    ..
+                })) => {
+                    if !retried_floor
+                        && let Some(highest_n) = conflict_highest_n(&current)
+                        && highest_n >= n
+                    {
+                        let next_n = highest_n.checked_add(1).ok_or_else(|| {
+                            AppError::InvalidData("receive key numbers ran out".into())
+                        })?;
+                        let mut tx = self.tx()?;
+                        tx.delete(&key::receive_key(n))?;
+                        self.state.receive_keys.remove(&n);
+                        self.commit(tx).await?;
+                        self.new_key(next_n).await?;
+                        n = next_n;
+                        retried_floor = true;
+                        continue;
+                    }
+                    return self.registration_conflict(n, &held, &current).await;
+                }
+                Err(error) => return Err(error),
             }
-            Err(AppError::Dispatch(ClientError::Dispatch {
-                code: ErrorCode::Conflict,
-                current,
-                ..
-            })) => self.registration_conflict(n, &held, &current).await,
-            Err(error) => Err(error),
         }
     }
 
     /// Key `n` is registered: note it with the `seq` and service time of its chain item
-    /// when known.
+    /// when known. If a restore's key check was deferred (for example after a scope-removing
+    /// reduction cut off the app's receive key), record `own_key_n = Some(n)` here so the
+    /// app's own earlier registrations below `n` are asked about rather than treated as a
+    /// compromise (Dispatch spec 3.6, 12.4).
     async fn key_registered(&mut self, n: u64, at: Option<(u64, u64)>) -> Result<(), AppError> {
         let now = self.now();
         let mut tx = self.tx()?;
@@ -185,6 +214,16 @@ impl App {
             held.pending.clear();
             tx.put(&key::receive_key(n), held)?;
         }
+        let mut completed_restore = false;
+        if let Some(restore) = self.state.restore.as_mut()
+            && restore.own_key_n.is_none()
+        {
+            restore.key_checked = true;
+            restore.own_key_n = Some(n);
+            restore.key_current = Some(false);
+            tx.put(key::RESTORE, restore)?;
+            completed_restore = true;
+        }
         self.state.rotation.last_ms = now;
         self.state.rotation.opened_since = false;
         self.state.rotation.due_now = false;
@@ -194,6 +233,9 @@ impl App {
             chain.write(&mut tx)?;
         }
         self.commit(tx).await?;
+        if completed_restore {
+            self.push_restore_question();
+        }
         self.events.push(AppEvent::Rotated { n });
         Ok(())
     }
@@ -528,10 +570,20 @@ impl App {
     /// higher, and ask about a registration since the backup the app can't account for.
     /// `current` is the own receive key record the directory shows, read with the listed
     /// certificate ([`App::take_listed_cert`]).
+    ///
+    /// When the directory entry verified (`key_read`) and shows no current receive key for a
+    /// current app (for example after a scope-removing reduction cut off its receive key),
+    /// the app registers a fresh key above the highest registered `n` (using `current.highest_n`
+    /// from any `409 conflict`) and records `own_key_n` from that registration so earlier
+    /// registrations are asked about rather than treated as a compromise (Dispatch spec 3.6,
+    /// 12.4; Dispatch wire 6.2). If the app does not yet hold the listed certificate (awaiting
+    /// `cert.put` from the feed) or its `app.put` is still pending, the check stays open until
+    /// that renewal lands and registers the fresh key.
     pub(crate) async fn check_key_after_restore(
         &mut self,
         current: Option<ReceiveKeyRecord>,
         key_read: bool,
+        has_entry: bool,
     ) -> Result<(), AppError> {
         let Some(restore) = self.state.restore.clone() else {
             return Ok(());
@@ -543,6 +595,61 @@ impl App {
         // pending so it runs again at the first read where the own directory entry verifies
         // (Dispatch spec 3.6 "After a restore", 12.4).
         if !key_read {
+            return Ok(());
+        }
+        if current.is_none() && has_entry {
+            let me = self.state.meta.app_id;
+            let holds_listed = self.state.own_doc.listed_cert(&me) == Some(self.state.cert.hash());
+            if !holds_listed {
+                // Directory verified with no current receive key while the app still awaits
+                // `cert.put` in the feed for its reduced certificate (Dispatch wire 6.2).
+                // Mark `key_checked` so `take_listed_renewal` can adopt `cert.put` once read,
+                // while leaving `own_key_n = None` until the post-cutoff key registers so
+                // earlier registrations in the feed are asked about rather than treated as a
+                // compromise (Dispatch spec 3.6, 12.4).
+                let mut tx = self.tx()?;
+                if let Some(state) = self.state.restore.as_mut() {
+                    state.key_checked = true;
+                    state.own_key_n = None;
+                    state.key_current = Some(false);
+                    tx.put(key::RESTORE, state)?;
+                }
+                self.commit(tx).await?;
+                return Ok(());
+            }
+            if self.state.pending_record.is_some() {
+                self.deliver_pending_record().await?;
+                if self.state.pending_record.is_some() {
+                    return Ok(());
+                }
+            }
+            let n = match self.current_n() {
+                Some(cur)
+                    if self
+                        .state
+                        .receive_keys
+                        .get(&cur)
+                        .is_some_and(|held| !held.pending.is_empty()) =>
+                {
+                    cur
+                }
+                Some(cur) => {
+                    let next = cur.checked_add(1).ok_or_else(|| {
+                        AppError::InvalidData("receive key numbers ran out".into())
+                    })?;
+                    self.new_key(next).await?;
+                    next
+                }
+                None => {
+                    self.new_key(0).await?;
+                    0
+                }
+            };
+            if !self.register(n).await? {
+                return Err(
+                    Refusal::NotNow("another device registered a key meanwhile".into()).into(),
+                );
+            }
             return Ok(());
         }
         let mut tx = self.tx()?;
@@ -884,4 +991,17 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// After a scope-removing reduction cut off the app's receive key, a `409 conflict` on
+/// `receive_key.put` carries `current.receive_key: null` and `current.highest_n: <int>`
+/// (Dispatch wire 6.2).
+fn conflict_highest_n(current: &serde_json::Value) -> Option<u64> {
+    if !current
+        .get("receive_key")
+        .is_some_and(serde_json::Value::is_null)
+    {
+        return None;
+    }
+    current.get("highest_n").and_then(serde_json::Value::as_u64)
 }
