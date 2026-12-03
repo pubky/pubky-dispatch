@@ -3597,13 +3597,6 @@ async fn test_rate_limited_request_to_restored_erased_account_uses_time_base() {
     let initial = hash_vector_time();
     let later_ms = ms(&initial) + 120_000;
     let later = rfc3339(later_ms);
-    // Record an erasure covering alice's existing account and advance the service time base
-    // well past alice's committed time.
-    replay
-        .marks
-        .record_erasure(&alice_id(), ms(&initial) + 10_000)
-        .await
-        .expect("erasure record");
     set_time(&replay.clock, &later);
 
     let service = replay.restarted_with(pubky_dispatch::limits::Limits {
@@ -3617,21 +3610,25 @@ async fn test_rate_limited_request_to_restored_erased_account_uses_time_base() {
         std::net::Ipv4Addr::new(203, 0, 113, 62),
     ));
 
-    // Exhaust `limited_source`'s pre-auth failure limit against an unhosted identity.
-    let mut bad_other = signer_request(
-        "POST",
-        &format!("/v1/{}/erase", bob_id()),
-        b"{}".to_vec(),
-        later_ms,
-    );
-    bad_other.source = limited_source;
-    bad_other.headers.insert(
+    // Exhaust `limited_source`'s pre-auth failure limit while alice is still hosted. This
+    // commits nothing to alice's account, so alice's committed time stays at `initial`.
+    let mut bad_auth = signer_request("GET", &apps_path(), Vec::new(), later_ms);
+    bad_auth.source = limited_source;
+    bad_auth.headers.insert(
         header::SIGNATURE,
         pubky_dispatch_core::enc::b64(&[0u8; 64])
             .parse()
             .expect("header"),
     );
-    assert_eq!(code_of(&service.handle(bad_other).await).0, 401);
+    assert_eq!(code_of(&service.handle(bad_auth).await).0, 401);
+
+    // Record an erasure covering alice's existing account while the service time base is
+    // `later`, well past alice's committed time (`initial`).
+    replay
+        .marks
+        .record_erasure(&alice_id(), ms(&initial) + 10_000)
+        .await
+        .expect("erasure record");
 
     // A rate-limited `GET /identity` on the restored erased account gets `429` stamped at
     // the service's time base (`later`), not the restored account's earlier committed time.
