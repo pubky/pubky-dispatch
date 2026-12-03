@@ -3601,6 +3601,7 @@ async fn test_rate_limited_request_to_restored_erased_account_uses_time_base() {
 
     let service = replay.restarted_with(pubky_dispatch::limits::Limits {
         auth_failures_per_source_per_min: 1,
+        identity_reads_per_source_per_min: 1,
         ..pubky_dispatch::limits::Limits::default()
     });
     let limited_source = Some(pubky_dispatch::http::source::NetworkSource::V4(
@@ -3610,8 +3611,17 @@ async fn test_rate_limited_request_to_restored_erased_account_uses_time_base() {
         std::net::Ipv4Addr::new(203, 0, 113, 62),
     ));
 
-    // Exhaust `limited_source`'s pre-auth failure limit while alice is still hosted. This
-    // commits nothing to alice's account, so alice's committed time stays at `initial`.
+    // Exhaust `limited_source`'s public-read and pre-auth failure limits while alice is still
+    // hosted. Neither commits to alice's account, so alice's committed time stays at `initial`.
+    let mut warmup_identity = request(
+        "GET",
+        &format!("/v1/{}/identity", alice_id()),
+        &[],
+        Vec::new(),
+    );
+    warmup_identity.source = limited_source;
+    assert_eq!(service.handle(warmup_identity).await.status, 200);
+
     let mut bad_auth = signer_request("GET", &apps_path(), Vec::new(), later_ms);
     bad_auth.source = limited_source;
     bad_auth.headers.insert(
