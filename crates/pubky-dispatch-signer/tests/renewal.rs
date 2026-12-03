@@ -3729,6 +3729,86 @@ async fn test_renewal_resumed_after_local_revocation_gives_up_without_sending_ba
 }
 
 #[tokio::test]
+async fn test_renewal_deliver_resumed_after_local_revocation_gives_up_without_delivering() {
+    // A renewal that already reached `Flow::Deliver` (either `DeliverStep::Signed` awaiting
+    // backup write or `DeliverStep::BackupWritten` awaiting `/identity` delivery) must still
+    // check local revocations on `resume()` and give up without delivering the renewing
+    // `identity.json` (Dispatch spec 3.2, 12.2).
+    for fail_backup in [true, false] {
+        let world = World::new();
+        let (mut signer, _) = world.enrolled().await;
+        let app = App::new(&["notes", "notes_tags"], None, [12; 32]);
+        world.approve(&mut signer, &app).await;
+        let id = app.keys.app_id_bytes();
+        let original_cert = world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .unwrap();
+
+        // Let the renewal's batches reach the service, then fail at `Flow::Deliver`: either on
+        // the Homeserver backup write (`Signed`) or on the `/identity` delivery (`BackupWritten`).
+        if fail_backup {
+            *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+        } else {
+            world.dispatch.fail_next(DispatchFault::Unreachable {
+                path: "/identity".into(),
+                after: 0,
+            });
+        }
+        signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+        *world.homeserver.failing_path.lock().unwrap() = None;
+
+        // Revoke the app locally while the Dispatch is unreachable so the cut-off lives only
+        // in local signer state (`tombstones` / `revoking`).
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/apps/".into(),
+            after: 0,
+        });
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/apps".into(),
+            after: 0,
+        });
+        signer
+            .revoke(id, None, UserConfirmed::shown_and_confirmed())
+            .await
+            .unwrap_err();
+
+        // Resuming once the Dispatch is reachable must give up the pending delivery without
+        // publishing a renewed certificate for the revoked app.
+        let docs_before = world.sent_docs().len();
+        signer.resume().await.unwrap();
+        assert_eq!(
+            world.sent_docs().len(),
+            docs_before,
+            "fail_backup={fail_backup}: resuming after local revocation must deliver no renewing doc"
+        );
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().listed_cert(&id),
+            Some(original_cert),
+            "fail_backup={fail_backup}: Dispatch must still list the original certificate"
+        );
+        assert!(
+            refused_renewals(&signer).is_empty(),
+            "fail_backup={fail_backup}: locally revoked app must not raise RenewalRefused"
+        );
+
+        // Completing removals now finishes the revocation cleanly.
+        assert!(signer.complete_removals().await.unwrap());
+        assert!(
+            world
+                .dispatch
+                .identity_doc()
+                .unwrap()
+                .listed_cert(&id)
+                .is_none(),
+            "fail_backup={fail_backup}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_renewal_resumed_after_local_revocation_of_another_app_still_completes() {
     // Revoking a different app locally must not abort an unrevoked app's pending renewal
     // on resume: the unrevoked app's renewal still completes, and the revoked app is then

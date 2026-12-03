@@ -2653,6 +2653,57 @@ async fn test_own_record_over_without_accepted_prefers_service_members_and_holds
     assert_eq!(app.publish_record().await.unwrap(), Publication::Published);
 }
 
+#[tokio::test]
+async fn test_own_record_over_without_accepted_does_not_hold_missing_local_member_aside() {
+    // With `accepted == None`, a member present on the service's verified record (for example
+    // added by another device) that is absent from this device's local record must be adopted
+    // without inventing a held `None` removal or blocking publication (Dispatch spec 4.2, 12.4).
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let id = app.app_id();
+    let base_accepts = record_of(&app).body().accepts.clone();
+
+    // Leave a pending local record that carries no member for `PROTO` and clear `accepted`.
+    w.clock.advance_ms(1_000);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    app.set_protocol_member(PROTO, None, Some(w.clock.now_ms() + 60_000))
+        .await
+        .unwrap_err();
+    assert!(app.state.pending_record.is_some());
+    assert!(record_of(&app).body().protocol(PROTO).is_none());
+    app.state.accepted = None;
+
+    // Another device added `PROTO: {"a": 2}` at the Dispatch.
+    let mut service_body = AppRecordBody::new(app.cert(), base_accepts, w.clock.now_ms());
+    service_body
+        .protocols
+        .insert(PROTO.into(), member(json!({ "a": 2 })).unwrap());
+    let service_record = AppRecord::sign(&app_keys("wallet"), service_body).unwrap();
+    w.dispatch.lock().apps.get_mut(&id).unwrap().record = Some(service_record.signed().clone());
+    w.dispatch.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: json!({ "record": service_record.signed() }),
+    });
+
+    app.take_events();
+    assert_eq!(app.publish_record().await.unwrap(), Publication::Published);
+    assert_eq!(
+        record_of(&app).body().protocol(PROTO),
+        member(json!({ "a": 2 })).as_ref()
+    );
+    assert_eq!(app.held_record_edit(PROTO).await.unwrap(), None);
+    assert!(
+        !app.take_events()
+            .iter()
+            .any(|e| matches!(e, AppEvent::RecordEditsHeld { .. })),
+        "missing local member must not raise RecordEditsHeld"
+    );
+}
+
 /// The drop of a superseded kept record and the take of the later one are in the store: a
 /// load after them presents the later record as accepted, and an unchanged record call
 /// signs nothing.

@@ -570,7 +570,7 @@ impl Signer {
     }
 
     /// Whether `doc` renews an app that has been cut off locally (Dispatch spec 3.2, 12.2).
-    fn renewal_doc_cut_off(&self, doc: &SignedDoc) -> Result<bool> {
+    pub(super) fn renewal_doc_cut_off(&self, doc: &SignedDoc) -> Result<bool> {
         let pending = crate::state::stored_identity(doc, &self.state.identity)?;
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(false);

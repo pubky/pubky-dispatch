@@ -50,9 +50,10 @@ impl NextBody {
     /// accepted: each registered protocol's member as held when it differs from `accepted`,
     /// else as in `later`; the others as in `later`. Without an accepted record (`accepted` is
     /// `None`, as after a restore with no accepted history), the service's verified members in
-    /// `later` win, and every differing local member is returned to be held aside for its
-    /// owner (Dispatch spec 4.2, 12.4). Also returns the registered protocols whose member
-    /// held is now another, gone or new.
+    /// `later` win, and every present local member that differs from `later` is returned to be
+    /// held aside for its owner (a missing local member is not turned into a synthetic removal)
+    /// (Dispatch spec 4.2, 12.4). Also returns the registered protocols whose member held is
+    /// now another, gone or new.
     pub(super) fn over(
         mut self,
         accepted: Option<&AppRecordBody>,
@@ -71,8 +72,10 @@ impl NextBody {
                 Some(accepted) if accepted.protocols.get(&name) == mine => theirs,
                 Some(_) => mine,
                 None => {
-                    if mine != theirs {
-                        displaced.insert(name.clone(), mine.cloned());
+                    if let Some(mine) = mine
+                        && Some(mine) != theirs
+                    {
+                        displaced.insert(name.clone(), Some(mine.clone()));
                     }
                     theirs
                 }

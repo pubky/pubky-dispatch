@@ -1562,6 +1562,87 @@ async fn test_restore_refuses_receive_key_pending_batch_with_non_receive_key_op(
 }
 
 #[tokio::test]
+async fn test_restore_refuses_receive_key_pending_batch_for_another_record_or_multiple_ops() {
+    // A pending batch on receive key `n` must contain exactly one `receive_key.put` whose
+    // record bytes equal `held.record` (Dispatch spec 3.6, 12.4; Dispatch wire 6.2).
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    w.clock.advance_ms(1_000);
+    app.new_key(2).await.unwrap();
+    let mut backup = app.backup().await.unwrap();
+    let cert = app.cert().clone();
+
+    let key_other = pubky_dispatch_core::keys::ReceiveKey::generate(9).unwrap();
+    let rec_other = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
+        &app_keys("wallet"),
+        &cert,
+        pubky_dispatch_core::records::ReceiveKeyBody::new(&cert, &key_other),
+    )
+    .unwrap();
+    let other_batch = app
+        .sign_ops(
+            vec![(
+                Vec::new(),
+                pubky_dispatch_core::ops::OpKind::ReceiveKeyPut {
+                    record: rec_other.signed().clone(),
+                },
+            )],
+            None,
+        )
+        .unwrap();
+    let own_record = backup.receive_keys[0].record.clone();
+    let multi_batch = app
+        .sign_ops(
+            vec![
+                (
+                    Vec::new(),
+                    pubky_dispatch_core::ops::OpKind::ReceiveKeyPut {
+                        record: own_record.clone(),
+                    },
+                ),
+                (
+                    Vec::new(),
+                    pubky_dispatch_core::ops::OpKind::ReceiveKeyPut { record: own_record },
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+    drop(app);
+
+    // 1. A `receive_key.put` batch carrying another key's record is refused.
+    let mut mismatched = backup.clone();
+    mismatched.receive_keys[0].pending = other_batch.body().to_vec();
+    let err = App::restore(
+        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        publishing(),
+        &mismatched,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, AppError::InvalidData(ref msg) if msg.contains("does not match")),
+        "expected InvalidData for mismatched receive_key.put record, got {err:?}"
+    );
+
+    // 2. A batch carrying more than one `receive_key.put` op (even when one matches) is refused.
+    backup.receive_keys[0].pending = multi_batch.body().to_vec();
+    let err = App::restore(
+        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        publishing(),
+        &backup,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, AppError::InvalidData(ref msg) if msg.contains("exactly one")),
+        "expected InvalidData for multi-op pending batch, got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_restore_accepts_receive_key_pending_batch_with_receive_key_put() {
     // Positive path: a backup carrying a genuine pending `receive_key.put` batch restores.
     let w = World::new();
