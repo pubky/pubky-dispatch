@@ -136,7 +136,7 @@ fn carried_duties() -> Vec<Duty> {
         },
         Duty::MessagesHeldAtRestore {
             protocol: "sample".into(),
-            held: 2,
+            msg_ids: vec!["held-a".into(), "held-b".into()],
         },
     ]
 }

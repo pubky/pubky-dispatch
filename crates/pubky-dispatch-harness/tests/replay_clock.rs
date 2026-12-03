@@ -81,9 +81,9 @@ async fn prepare_at_deadline(world: &World, elapsed: u64) {
     .await
     .unwrap();
     // The protocol, after its read, still wants the message the restore holds.
-    for held in restored.held_messages("notes").await.unwrap() {
+    for held in restored.restore_held_messages("notes").await.unwrap() {
         restored
-            .release_message(
+            .release_restore_hold(
                 "notes",
                 &held,
                 pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,

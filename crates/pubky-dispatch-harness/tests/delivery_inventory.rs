@@ -156,13 +156,13 @@ async fn flow(world: &World) -> Vec<(DeliveryOrigin, bool)> {
         .find(|item| item.msg_id == reconstructed.msg_id())
         .unwrap();
     assert_eq!(
-        (own.origin, own.may_send, own.held),
-        (DeliveryOrigin::Original, true, true)
+        (own.origin, own.may_send, own.held, own.restore_held),
+        (DeliveryOrigin::Original, true, true, false)
     );
-    // The restore holds the copy too, which the protocol didn't.
+    // The restore holds the copy separately, which the protocol didn't.
     assert_eq!(
-        (copy.origin, copy.may_send, copy.held),
-        (DeliveryOrigin::Reconstructed, false, true)
+        (copy.origin, copy.may_send, copy.held, copy.restore_held),
+        (DeliveryOrigin::Reconstructed, false, false, true)
     );
     restored
         .release_message(
@@ -194,7 +194,7 @@ async fn flow(world: &World) -> Vec<(DeliveryOrigin, bool)> {
     );
     restored.release_queued(&bob.public()).await.unwrap();
     restored
-        .release_message(
+        .release_restore_hold(
             "notes",
             reconstructed.msg_id(),
             pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,
@@ -268,14 +268,22 @@ async fn restore_consumer(world: &World) -> (Vec<u64>, Vec<bool>, bool) {
     ))
     .await
     .unwrap();
-    let told: Vec<u64> = restored
+    let told: Vec<Vec<String>> = restored
         .take_events()
         .iter()
         .filter_map(|event| match event {
-            AppEvent::MessagesHeldAtRestore { held, .. } => Some(*held),
+            AppEvent::MessagesHeldAtRestore { msg_ids, .. } => Some(msg_ids.clone()),
             _ => None,
         })
         .collect();
+    let mut expected_held = vec![wanted.clone(), cancelled.clone()];
+    expected_held.sort();
+    assert_eq!(told, vec![expected_held.clone()]);
+    assert_eq!(
+        restored.restore_held_messages("notes").await.unwrap(),
+        expected_held
+    );
+    assert!(restored.held_messages("notes").await.unwrap().is_empty());
     restored.refresh_identity().await.unwrap();
     Box::pin(restored.receive(None)).await.unwrap();
     // Nothing goes before the consumer decides.
@@ -283,12 +291,12 @@ async fn restore_consumer(world: &World) -> (Vec<u64>, Vec<bool>, bool) {
     Box::pin(recipient.receive(None)).await.unwrap();
     assert!(received.received().is_empty());
     // Its own first read of the shared state, then a release or a withdrawal for each.
-    for msg_id in restored.held_messages("notes").await.unwrap() {
+    for msg_id in restored.restore_held_messages("notes").await.unwrap() {
         let target = RecordTarget::new(notes_collection(), msg_id.as_bytes());
         match Box::pin(restored.read_record(&target)).await.unwrap() {
             // No record of a cancellation: still wanted.
             None => restored
-                .release_message(
+                .release_restore_hold(
                     "notes",
                     &msg_id,
                     pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,
@@ -310,7 +318,11 @@ async fn restore_consumer(world: &World) -> (Vec<u64>, Vec<bool>, bool) {
         .map(|message| message.message.msg_id == wanted)
         .collect();
     let gone = restored.delivery(&cancelled).await.unwrap().is_none();
-    (told, got, gone)
+    (
+        told.into_iter().map(|ids| ids.len() as u64).collect(),
+        got,
+        gone,
+    )
 }
 
 #[tokio::test]
@@ -398,7 +410,7 @@ async fn message_reply_grant(world: &World) {
     Box::pin(sender.receive(None)).await.unwrap();
     // The protocol, after its read, still wants the message the restore holds.
     sender
-        .release_message(
+        .release_restore_hold(
             "notes",
             &carried,
             pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,
@@ -446,7 +458,7 @@ async fn message_reply_grant(world: &World) {
     Box::pin(sender.receive(None)).await.unwrap();
     for id in [from_record.msg_id(), batched.msg_id()] {
         sender
-            .release_message(
+            .release_restore_hold(
                 "notes",
                 id,
                 pubky_dispatch_client::app::ReplyGrantOnRelease::IfOwed,

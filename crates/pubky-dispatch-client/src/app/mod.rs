@@ -483,6 +483,10 @@ pub struct AppBackup {
     /// restore holds them too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held_messages: Vec<String>,
+    /// The messages of `outbox` held by an earlier restore ([`App::restore_held_messages`]),
+    /// by `msg_id`, kept apart from [`Self::held_messages`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    restore_held_messages: Vec<String>,
     /// Each protocol's expiry policy (`rexp`), retained on restore: fixed deadlines stay
     /// fixed and lifetimes resolve from each new signed timestamp. The earliest resolved
     /// finite policy is the record's expiry. Empty while no protocol asked for one.
@@ -1808,6 +1812,7 @@ impl App {
             outbox_left_out: Vec::new(),
             held_counterparties: Vec::new(),
             held_messages: Vec::new(),
+            restore_held_messages: Vec::new(),
             record_expiries: Vec::new(),
             record_members: Vec::new(),
             record_changes: Default::default(),
@@ -1832,18 +1837,20 @@ impl App {
     /// the world saw of a message is never undone. A record of the backup that goes back
     /// owed a delivery gets its replay deadline ([`send::OutboxItem::replay_until`]) from the
     /// backup's verified service time, or its device time without one, less the clock
-    /// tolerance, and never later than either copy's own. A delivery held here that
-    /// neither the backup (`AppBackup::held_messages`) nor the store (`store_held`) held
-    /// is counted for its protocols, each told once
-    /// ([`AppEvent::MessagesHeldAtRestore`]); the store's own holds stay for the deliveries
-    /// still owed. The messages the backup left out, with nothing of them in `live`, are
-    /// told to the protocol, in the same commit.
+    /// tolerance, and never later than either copy's own. A delivery newly held here that
+    /// neither the backup (`AppBackup::held_messages`, `AppBackup::restore_held_messages`)
+    /// nor the store (`store_held`, `store_restore_held`) held already gets a restore hold
+    /// (kept apart from [`App::hold_message`]) and is named for its protocols, each told once
+    /// ([`AppEvent::MessagesHeldAtRestore`]); the store's and backup's own holds stay as they
+    /// were for the deliveries still owed. The messages the backup left out, with nothing of
+    /// them in `live`, are told to the protocol, in the same commit.
     fn reinstall_outbox(
         &mut self,
         backup: &AppBackup,
         told: &BTreeSet<String>,
         live: &send::LiveOutbox,
         store_held: &BTreeSet<String>,
+        store_restore_held: &BTreeSet<String>,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         let baseline = backup
@@ -1872,9 +1879,9 @@ impl App {
                 .filter(|item| !carried.contains_key(item.msg_id()))
                 .map(|item| (item.msg_id(), None)),
         );
-        // The deliveries owed once restored, and those newly held per protocol.
+        // The deliveries owed once restored, and those newly held by this restore per protocol.
         let mut owed = BTreeSet::new();
-        let mut held: BTreeMap<String, u64> = BTreeMap::new();
+        let mut restore_held: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (msg_id, carried) in messages {
             let newest = live.item(msg_id);
             let backup_copy = carried.map_or(send::BackupCopy::Nothing, |item| item.backup_copy());
@@ -1891,14 +1898,15 @@ impl App {
             };
             if let Some(record) = record.filter(|record| record.delivery_pending()) {
                 owed.insert(msg_id);
-                // One the store or the backup held already stays held with their other
-                // holds, below, and isn't counted again.
-                if decision.holds()
-                    && !store_held.contains(msg_id)
-                    && !backup.held_messages.iter().any(|h| h == msg_id)
-                {
-                    self.count_held(record, &mut held);
-                    send::put_message_hold(tx, msg_id)?;
+                // One the store or the backup held already (host hold or restore hold) stays
+                // held with their other holds, below, and isn't named again.
+                let already_held = store_held.contains(msg_id)
+                    || store_restore_held.contains(msg_id)
+                    || backup.held_messages.iter().any(|h| h == msg_id)
+                    || backup.restore_held_messages.iter().any(|h| h == msg_id);
+                if decision.holds() && !already_held {
+                    self.note_restore_held(record, &mut restore_held);
+                    send::put_restore_hold(tx, msg_id)?;
                 }
             }
             match rewrite {
@@ -1923,20 +1931,27 @@ impl App {
                 .map_err(|_| AppError::InvalidData("a backup's held counterparty".into()))?;
             send::put_hold(tx, &pubky)?;
         }
-        // The store's holds of the deliveries still owed: a hold lasts as long as its
-        // delivery, and the restore's wipe took the marks.
+        // The store's host holds and restore holds of the deliveries still owed: each hold
+        // lasts as long as its delivery, and the restore's wipe took the marks.
         for msg_id in store_held {
             if owed.contains(msg_id.as_str()) {
                 send::put_message_hold(tx, msg_id)?;
             }
         }
-        // Each held message is one of the outbox the backup carries, its delivery owed: no
-        // writer carries the hold of another.
+        for msg_id in store_restore_held {
+            if owed.contains(msg_id.as_str()) {
+                send::put_restore_hold(tx, msg_id)?;
+            }
+        }
+        // Each held message is one of the outbox the backup carries, its delivery owed, named at
+        // most once: no writer carries the hold of another.
+        let mut seen_held = BTreeSet::new();
         for msg_id in &backup.held_messages {
             // A message the backup left out past its budget isn't one it carries.
-            if !carried
-                .get(msg_id.as_str())
-                .is_some_and(|item| item.delivery_pending())
+            if !seen_held.insert(msg_id.as_str())
+                || !carried
+                    .get(msg_id.as_str())
+                    .is_some_and(|item| item.delivery_pending())
                 || backup
                     .outbox_left_out
                     .iter()
@@ -1946,8 +1961,28 @@ impl App {
                     "a backup's held message isn't one of its outbox owed a delivery".into(),
                 ));
             }
-            if owed.contains(msg_id.as_str()) {
+            if owed.contains(msg_id.as_str()) && !store_held.contains(msg_id) {
                 send::put_message_hold(tx, msg_id)?;
+            }
+        }
+        let mut seen_restore_held = BTreeSet::new();
+        for msg_id in &backup.restore_held_messages {
+            if !seen_restore_held.insert(msg_id.as_str())
+                || !carried
+                    .get(msg_id.as_str())
+                    .is_some_and(|item| item.delivery_pending())
+                || backup
+                    .outbox_left_out
+                    .iter()
+                    .any(|(left, _)| left == msg_id)
+            {
+                return Err(AppError::InvalidData(
+                    "a backup's restore-held message isn't one of its outbox owed a delivery"
+                        .into(),
+                ));
+            }
+            if owed.contains(msg_id.as_str()) && !store_restore_held.contains(msg_id) {
+                send::put_restore_hold(tx, msg_id)?;
             }
         }
         // The device the backup came from still holds each message it left out, and may
@@ -1968,21 +2003,30 @@ impl App {
             };
             self.keep_duty(tx, duty)?;
         }
-        for (protocol, held) in held {
+        for (protocol, msg_ids) in restore_held {
             self.keep_duty_for(
                 tx,
                 vec![protocol.clone()],
-                events::Duty::MessagesHeldAtRestore { protocol, held },
+                events::Duty::MessagesHeldAtRestore {
+                    protocol,
+                    msg_ids: msg_ids.into_iter().collect(),
+                },
             )?;
         }
         Ok(())
     }
 
-    /// Count `item` held for each protocol its kind's events go to.
-    fn count_held(&self, item: &send::OutboxItem, held: &mut BTreeMap<String, u64>) {
+    /// Record `item`'s `msg_id` as newly held by this restore for each protocol its kind's
+    /// events go to.
+    fn note_restore_held(
+        &self,
+        item: &send::OutboxItem,
+        held: &mut BTreeMap<String, BTreeSet<String>>,
+    ) {
         for owner in self.owners_of_kind(item.kind()) {
-            let n = held.entry(owner).or_insert(0);
-            *n = n.saturating_add(1);
+            held.entry(owner)
+                .or_default()
+                .insert(item.msg_id().to_owned());
         }
     }
 
@@ -2029,6 +2073,12 @@ impl App {
         backup.cert_refused = self.state.cert_refused.clone();
         let carried = send::carried_outbox(reader).await?;
         backup.held_messages = send::held_messages_of(reader, self.now())
+            .await?
+            .into_iter()
+            .map(|(msg_id, _)| msg_id)
+            .filter(|msg_id| carried.items.iter().any(|item| item.msg_id() == msg_id))
+            .collect();
+        backup.restore_held_messages = send::restore_held_messages_of(reader, self.now())
             .await?
             .into_iter()
             .map(|(msg_id, _)| msg_id)
@@ -2284,10 +2334,13 @@ impl App {
     /// settles the restore's held cursor ([`App::restore_held_cursor`]).
     ///
     /// The backup's outbox goes back in with the same `msg_id` and bytes, each message owed
-    /// a delivery held ([`App::hold_message`]): the protocol state the backup brings back
-    /// may no longer want it, so each protocol with messages held is told once
+    /// a delivery that wasn't already held put under a restore hold
+    /// ([`App::restore_held_messages`]): the protocol state the backup brings back
+    /// may no longer want it, so each protocol with messages newly held is told once
     /// ([`AppEvent::MessagesHeldAtRestore`]) and, after its own read of the shared state,
-    /// releases ([`App::release_message`]) or withdraws ([`App::withdraw_message`]) each.
+    /// lifts the restore hold ([`App::release_restore_hold`]) or withdraws
+    /// ([`App::withdraw_message`]) each. Restore holds are kept apart from the protocol's own
+    /// holds ([`App::hold_message`], [`App::held_messages`], [`App::release_message`]).
     /// Nothing held is delivered until then. Onto the store of the same installation, that
     /// store's outbox, sent copies and give-up marks stay as they are, and each message is
     /// decided from both sides (`STATE.md`, "A restore decides on each message"): a
@@ -2477,6 +2530,16 @@ impl App {
                         .any(|(left, _)| left == msg_id)
                 {
                     return Err(invalid("a message it gives up is also one it left out"));
+                }
+                if let events::Duty::MessagesHeldAtRestore { protocol, msg_ids } = &kept.duty
+                    && (protocol.is_empty()
+                        || msg_ids.is_empty()
+                        || msg_ids.iter().any(String::is_empty)
+                        || !msg_ids.windows(2).all(|pair| pair[0] < pair[1]))
+                {
+                    return Err(invalid(
+                        "a restored-holds duty event it carries has invalid or unsorted msg_ids",
+                    ));
                 }
             }
             // The app record the restore installs carries that very certificate, so what the
@@ -3060,12 +3123,26 @@ impl App {
             } else {
                 send::LiveOutbox::default()
             };
-            // The store's message holds, kept for the deliveries the restored outbox owes.
-            let store_held: BTreeSet<String> = send::held_messages_of(&old, env.clock.now_ms())
-                .await?
-                .into_iter()
-                .map(|(msg_id, _)| msg_id)
-                .collect();
+            // The store's message holds, kept apart by kind for the deliveries the restored
+            // outbox owes.
+            let store_held: BTreeSet<String> = if same_installation {
+                send::held_messages_of(&old, env.clock.now_ms())
+                    .await?
+                    .into_iter()
+                    .map(|(msg_id, _)| msg_id)
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            let store_restore_held: BTreeSet<String> = if same_installation {
+                send::restore_held_messages_of(&old, env.clock.now_ms())
+                    .await?
+                    .into_iter()
+                    .map(|(msg_id, _)| msg_id)
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
             // No local ID is given out twice: past the backup's counter, the counter of the
             // store restored in place, every ID a carried duty event names, and every entry
             // the backup brings back.
@@ -3358,7 +3435,14 @@ impl App {
                         .iter()
                         .filter_map(|kept| kept.duty.given_up().map(str::to_owned)),
                 );
-                app.reinstall_outbox(backup, &told, &live_outbox, &store_held, &mut tx)?;
+                app.reinstall_outbox(
+                    backup,
+                    &told,
+                    &live_outbox,
+                    &store_held,
+                    &store_restore_held,
+                    &mut tx,
+                )?;
                 // One the backup holds too is put back with its outbox.
                 for rest in old_holds
                     .iter()
@@ -4293,10 +4377,10 @@ impl App {
             .as_ref()
             .map_or(self.state.next_duty, |r| r.next_duty);
         let next = n.checked_add(1).ok_or_else(corrupt)?;
-        // A message's hold ends in the commit that tells it undelivered: its delivery is no
-        // longer owed (`App::hold_message`).
+        // A message's holds end in the commit that tells it undelivered: its delivery is no
+        // longer owed (`App::hold_message`, `App::restore_held_messages`).
         if let Some(msg_id) = duty.given_up() {
-            send::end_message_hold(tx, msg_id)?;
+            send::end_all_message_holds(tx, msg_id)?;
             // Retaining an accepted item's record job never queues its ended delivery
             // again through the sent-message cache (Dispatch spec 11).
             send::note_given_up(tx, msg_id, self.now())?;

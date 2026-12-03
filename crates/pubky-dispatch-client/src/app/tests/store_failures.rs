@@ -3103,6 +3103,58 @@ async fn test_restore_in_place_refused_for_the_stores_own_state_says_it_carries_
 }
 
 #[tokio::test]
+async fn test_restore_in_place_refused_when_newly_held_messages_overflow_the_commit() {
+    // A backup that fits on its own, restored in place over a store that queued messages after
+    // the backup: the newly written restore holds (`outrheld/`) and `MessagesHeldAtRestore`
+    // duty event naming their `msg_id`s push the commit past its size limit, refusing with
+    // `CarriedTooLarge` and leaving the store untouched (Dispatch spec 12.4).
+    Box::pin(async {
+        let w = World::new();
+        let store = Arc::new(MemoryStore::new());
+        let protocol = CertCheckProtocol::new(Some(JOURNAL), None);
+        let mut app = app_at_the_size_edge(&w, &protocol, &store, 64, false, 0).await;
+        let backup = layered(&mut app).await;
+        for _ in 0..2 {
+            app.queue(crate::app::OutgoingMessage::new(
+                [9; 32],
+                "sample.note",
+                serde_json::Map::new(),
+            ))
+            .await
+            .unwrap();
+        }
+        let app_id = app.app_id();
+        drop(app);
+        let before = snapshot(&store, &app_id);
+        let error = restore_on(
+            &w,
+            protocol.clone(),
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            &backup,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AppError::Refused(crate::app::Refusal::CarriedTooLarge { .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(snapshot(&store, &app_id), before);
+        restore_on(
+            &w,
+            protocol.clone(),
+            Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
+            &backup,
+        )
+        .await
+        .unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_restore_in_place_keeps_the_gap_a_carried_call_holds() {
     // A gap the store still owes its protocol, past the backup's cursor, is carried by a
     // restore in place: the gap it holds is recorded as handed, past what the backup holds

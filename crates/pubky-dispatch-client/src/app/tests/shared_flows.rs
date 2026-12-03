@@ -12980,9 +12980,9 @@ async fn test_send_record_job_restored_before_its_write_stops_at_a_later_delete(
         .await
         .unwrap();
     // The protocol, after its read, still wants the message the restore holds.
-    for held in restored.held_messages("sample").await.unwrap() {
+    for held in restored.restore_held_messages("sample").await.unwrap() {
         restored
-            .release_message("sample", &held, crate::app::ReplyGrantOnRelease::IfOwed)
+            .release_restore_hold("sample", &held, crate::app::ReplyGrantOnRelease::IfOwed)
             .await
             .unwrap();
     }

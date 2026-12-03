@@ -971,12 +971,15 @@ pub enum AppEvent {
         msg_id: String,
     },
     /// A restore newly holds messages of this protocol that it can't tell are still wanted
-    /// (Dispatch spec 12.4): `held` of them, each a delivery that only one of the backup and
-    /// the store a restore in place replaced still owed. A message the protocol held itself
-    /// when the backup was taken, or that the store already held, stays held and isn't
-    /// counted: [`super::App::held_messages`] lists them all. A protocol does its own first
-    /// read of the shared state the messages would change, lists them and, for each,
-    /// releases it ([`super::App::release_message`]) or withdraws it
+    /// (Dispatch spec 12.4): `msg_ids`, in `msg_id` order, each a delivery that only one of
+    /// the backup and the store a restore in place replaced still owed. Restore holds are kept
+    /// apart from the protocol's own message holds ([`super::App::hold_message`]): a message
+    /// the protocol held itself when the backup was taken, or that the store already held,
+    /// stays held as it was and isn't named here. [`super::App::restore_held_messages`] lists
+    /// every restore hold still active, and [`super::App::held_messages`] lists the protocol's
+    /// own holds. A protocol does its own first read of the shared state the messages would
+    /// change, and for each restore-held message either lifts its restore hold
+    /// ([`super::App::release_restore_hold`]) or withdraws it
     /// ([`super::App::withdraw_message`]). A release tells nothing more; a withdrawal tells
     /// its give-up as any withdrawal does, [`AppEvent::DeliveryUnknown`] for a message the
     /// device the backup came from may have delivered. One left held goes past its replay
@@ -992,8 +995,8 @@ pub enum AppEvent {
     MessagesHeldAtRestore {
         /// The duty event's ID.
         id: EventId,
-        /// How many of the protocol's messages the restore holds.
-        held: u64,
+        /// The `msg_id`s of the protocol's messages the restore newly held, in `msg_id` order.
+        msg_ids: Vec<String>,
     },
     /// The shared record write a sent message named ([`super::RecordJob`]) was given up:
     /// still not made [`super::SENT_RETENTION_MS`] after the message's first acceptance,
@@ -1542,7 +1545,8 @@ pub(crate) enum Duty {
     MessagesHeldAtRestore {
         /// The protocol told, so no two protocols' events read alike.
         protocol: String,
-        held: u64,
+        /// The `msg_id`s of the protocol's messages the restore newly held, in `msg_id` order.
+        msg_ids: Vec<String>,
     },
     RecordJobDropped {
         msg_id: String,
@@ -1786,8 +1790,8 @@ impl Duty {
                 AppEvent::MessageUndelivered { id, msg_id, resend }
             }
             Self::DeliveryUnknown { msg_id } => AppEvent::DeliveryUnknown { id, msg_id },
-            Self::MessagesHeldAtRestore { held, .. } => {
-                AppEvent::MessagesHeldAtRestore { id, held }
+            Self::MessagesHeldAtRestore { msg_ids, .. } => {
+                AppEvent::MessagesHeldAtRestore { id, msg_ids }
             }
             Self::RecordJobDropped { msg_id, batch_id } => AppEvent::RecordJobDropped {
                 id,

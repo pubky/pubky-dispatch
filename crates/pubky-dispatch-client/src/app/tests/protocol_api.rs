@@ -1402,7 +1402,7 @@ impl Pair {
             .unwrap()
     }
 
-    fn env(&self, signer: &TestSigner, store: Arc<dyn StateStore>) -> AppEnv {
+    pub(super) fn env(&self, signer: &TestSigner, store: Arc<dyn StateStore>) -> AppEnv {
         signer.env_with(store, Arc::clone(&self.router) as Arc<dyn Transport>)
     }
 
@@ -4722,22 +4722,22 @@ async fn restored_wallet(p: &Pair, protocol: &Arc<ApiProtocol>, backup: &AppBack
         .unwrap()
 }
 
-/// How many messages each [`AppEvent::MessagesHeldAtRestore`] among `events` holds.
-fn held_at_restore(events: &[AppEvent]) -> Vec<u64> {
+/// Which messages each [`AppEvent::MessagesHeldAtRestore`] among `events` holds.
+fn held_at_restore(events: &[AppEvent]) -> Vec<Vec<String>> {
     events
         .iter()
         .filter_map(|e| match e {
-            AppEvent::MessagesHeldAtRestore { held, .. } => Some(*held),
+            AppEvent::MessagesHeldAtRestore { msg_ids, .. } => Some(msg_ids.clone()),
             _ => None,
         })
         .collect()
 }
 
-/// Release every message `app` holds for `protocol`, as a protocol does after a
+/// Lift every restore hold `app` holds for `protocol`, as a protocol does after a
 /// restore for each its own read of the shared state still wants.
 async fn release_held(app: &mut App, protocol: &str) {
-    for msg_id in app.held_messages(protocol).await.unwrap() {
-        app.release_message(protocol, &msg_id, crate::app::ReplyGrantOnRelease::IfOwed)
+    for msg_id in app.restore_held_messages(protocol).await.unwrap() {
+        app.release_restore_hold(protocol, &msg_id, crate::app::ReplyGrantOnRelease::IfOwed)
             .await
             .unwrap();
     }
@@ -4762,11 +4762,15 @@ async fn test_backup_outbox_restore_holds_a_queued_message_until_released() {
         ),
         "the restore put the message back in the outbox"
     );
-    assert_eq!(held_at_restore(&restored.take_events()), vec![1]);
     assert_eq!(
-        restored.held_messages("sample").await.unwrap(),
+        held_at_restore(&restored.take_events()),
+        vec![vec![msg_id.clone()]]
+    );
+    assert_eq!(
+        restored.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]
     );
+    assert!(restored.held_messages("sample").await.unwrap().is_empty());
     let report = restored.flush_outbox().await.unwrap();
     assert!(report.done.is_empty(), "{report:?}");
     assert_eq!(
@@ -4874,7 +4878,10 @@ async fn test_backup_outbox_restore_never_delivers_a_message_withdrawn_since() {
     drop(wallet);
     shop.invite(&p.alice.identity().public()).await.unwrap();
     let mut restored = restored_wallet(&p, &protocol, &backup).await;
-    assert_eq!(held_at_restore(&restored.take_events()), vec![1]);
+    assert_eq!(
+        held_at_restore(&restored.take_events()),
+        vec![vec![msg_id.clone()]]
+    );
     let report = restored.flush_outbox().await.unwrap();
     assert!(report.done.is_empty(), "{report:?}");
     assert!(restored.withdraw_message("sample", &msg_id).await.unwrap());
@@ -4916,6 +4923,13 @@ async fn test_backup_outbox_restore_held_message_is_given_up_at_its_deadline() {
     let report = restored.flush_outbox().await.unwrap();
     assert_eq!(report.unknown, vec![msg_id.clone()]);
     assert_eq!(unknown(&restored.take_events(), &msg_id), 1);
+    assert!(
+        restored
+            .restore_held_messages("sample")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(restored.held_messages("sample").await.unwrap().is_empty());
     assert_eq!(
         p.bob.dispatch().entries_from(&p.alice.identity().public()),
@@ -6569,25 +6583,31 @@ async fn test_backup_outbox_over_its_budget_carries_the_oldest() {
     assert_eq!(restored.delivery(last).await.unwrap(), None);
     let events = restored.take_events();
     assert_eq!(unknown(&events, last), 1, "{} events", events.len());
-    let mut carried = 0;
+    let mut carried = Vec::new();
     for msg_id in &queued {
         if restored.delivery(msg_id).await.unwrap().is_some() {
-            carried += 1;
+            carried.push(msg_id.clone());
         } else {
             assert_eq!(unknown(&events, msg_id), 1);
             assert!(undelivered(&events, msg_id).is_empty());
         }
     }
-    assert!(carried > 0 && carried < queued.len(), "{carried}");
+    carried.sort();
+    assert!(
+        !carried.is_empty() && carried.len() < queued.len(),
+        "{}",
+        carried.len()
+    );
     // Each give-up told leaves its mark, so a later restore doesn't tell or undo it.
     let marks = restored.reader().scan_raw("outgone/").await.unwrap();
-    assert_eq!(marks.len(), queued.len() - carried);
-    // Every message it carries is held, its protocol told once, however many.
-    assert_eq!(held_at_restore(&events), vec![carried as u64]);
+    assert_eq!(marks.len(), queued.len() - carried.len());
+    // Every message it carries is held, its protocol told once with the sorted IDs.
+    assert_eq!(held_at_restore(&events), vec![carried.clone()]);
     assert_eq!(
-        restored.held_messages("sample").await.unwrap().len(),
+        restored.restore_held_messages("sample").await.unwrap(),
         carried
     );
+    assert!(restored.held_messages("sample").await.unwrap().is_empty());
 }
 
 /// Alice's wallet on `store`, `count` notes of 40,000 bytes queued in it to bob, who
@@ -6635,12 +6655,12 @@ async fn test_backup_outbox_restore_in_place_holds_a_full_outbox() {
         .await
         .unwrap();
     let events = restored.take_events();
-    assert_eq!(held_at_restore(&events), vec![queued.len() as u64]);
-    let mut held = restored.held_messages("sample").await.unwrap();
-    held.sort();
     let mut expected = queued.clone();
     expected.sort();
+    assert_eq!(held_at_restore(&events), vec![expected.clone()]);
+    let held = restored.restore_held_messages("sample").await.unwrap();
     assert_eq!(held, expected);
+    assert!(restored.held_messages("sample").await.unwrap().is_empty());
     assert!(queued.iter().all(|msg_id| unknown(&events, msg_id) == 0));
 }
 
@@ -6658,11 +6678,14 @@ async fn test_backup_outbox_restore_in_place_holds_an_outbox_larger_than_one_com
         .await
         .unwrap();
     let events = restored.take_events();
-    assert_eq!(held_at_restore(&events), vec![queued.len() as u64]);
+    let mut expected = queued.clone();
+    expected.sort();
+    assert_eq!(held_at_restore(&events), vec![expected.clone()]);
     assert_eq!(
-        restored.held_messages("sample").await.unwrap().len(),
-        queued.len()
+        restored.restore_held_messages("sample").await.unwrap(),
+        expected
     );
+    assert!(restored.held_messages("sample").await.unwrap().is_empty());
     assert!(
         queued
             .iter()
@@ -7930,14 +7953,21 @@ async fn test_hold_message_survives_a_restore() {
     let mut first = App::restore(env, protocol.clone(), config(), &before)
         .await
         .unwrap();
-    // The restore holds it, and the protocol, after its read, releases it, then holds it
-    // again.
+    // The restore puts a restore hold on it, and the protocol, after its read, lifts it,
+    // then sets its own hold again.
     assert_eq!(
-        first.held_messages("sample").await.unwrap(),
+        first.restore_held_messages("sample").await.unwrap(),
         vec![signed.msg_id().to_owned()]
     );
-    release_held(&mut first, "sample").await;
     assert!(first.held_messages("sample").await.unwrap().is_empty());
+    release_held(&mut first, "sample").await;
+    assert!(
+        first
+            .restore_held_messages("sample")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(first.hold_message("sample", signed.msg_id()).await.unwrap());
     drop(first);
     let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
@@ -7947,6 +7977,13 @@ async fn test_hold_message_survives_a_restore() {
     assert_eq!(
         in_place.held_messages("sample").await.unwrap(),
         vec![signed.msg_id().to_owned()]
+    );
+    assert!(
+        in_place
+            .restore_held_messages("sample")
+            .await
+            .unwrap()
+            .is_empty()
     );
     in_place.flush_outbox().await.unwrap();
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0, "held in place");
@@ -7973,6 +8010,285 @@ async fn test_hold_message_backup_naming_a_message_outside_its_outbox_is_refused
         .await
         .unwrap_err();
     assert!(matches!(error, AppError::InvalidData(_)), "{error:?}");
+}
+
+/// Restore holds (`restore_held_messages`, `release_restore_hold`, `QueuedMessage::restore_held`)
+/// stay completely apart from host holds (`hold_message`, `held_messages`, `release_message`,
+/// `QueuedMessage::held`): lifting one leaves the other blocking delivery, `Withheld` sticks
+/// across both, and `withdraw_message` clears both (Dispatch spec 11, 12.4).
+#[tokio::test]
+async fn test_restore_hold_is_separate_from_host_hold() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let alice = p.alice.identity().public();
+    let bob = p.bob.identity().public();
+    let host_only = wallet.queue(Pair::note(&p.bob, "host only")).await.unwrap();
+    let restore_only = wallet
+        .queue(Pair::note(&p.bob, "restore only"))
+        .await
+        .unwrap();
+    let both_later = wallet
+        .queue(Pair::note(&p.bob, "both later"))
+        .await
+        .unwrap();
+    assert!(wallet.hold_message("sample", &host_only).await.unwrap());
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    shop.invite(&alice).await.unwrap();
+
+    let mut restored = restored_wallet(&p, &protocol, &backup).await;
+    let mut expected_restore = vec![restore_only.clone(), both_later.clone()];
+    expected_restore.sort();
+    assert_eq!(
+        held_at_restore(&restored.take_events()),
+        vec![expected_restore.clone()],
+        "only newly restore-held messages are named, in sorted msg_id order"
+    );
+    assert_eq!(
+        restored.held_messages("sample").await.unwrap(),
+        vec![host_only.clone()]
+    );
+    assert_eq!(
+        restored.restore_held_messages("sample").await.unwrap(),
+        expected_restore
+    );
+    let flags = |listed: &[crate::app::QueuedMessage], id: &str| {
+        let q = listed.iter().find(|q| q.msg_id == id).unwrap();
+        (q.held, q.restore_held)
+    };
+    let listed = restored.queued_messages("sample").await.unwrap();
+    assert_eq!(flags(&listed, &host_only), (true, false));
+    assert_eq!(flags(&listed, &restore_only), (false, true));
+    assert_eq!(flags(&listed, &both_later), (false, true));
+
+    // Releasing the wrong kind of hold lifts nothing and keeps delivery blocked.
+    restored
+        .release_message("sample", &restore_only, ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
+    restored
+        .release_restore_hold("sample", &host_only, ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
+    let listed = restored.queued_messages("sample").await.unwrap();
+    assert_eq!(flags(&listed, &host_only), (true, false));
+    assert_eq!(flags(&listed, &restore_only), (false, true));
+    restored.flush_outbox().await.unwrap();
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 0);
+
+    // Setting a host hold on a message that already has a restore hold sets both flags:
+    // lifting one leaves the other blocking until both are lifted, and `Withheld` sticks.
+    assert!(restored.hold_message("sample", &both_later).await.unwrap());
+    let listed = restored.queued_messages("sample").await.unwrap();
+    assert_eq!(flags(&listed, &both_later), (true, true));
+    assert!(
+        restored
+            .held_messages("sample")
+            .await
+            .unwrap()
+            .contains(&both_later)
+    );
+    assert!(
+        restored
+            .restore_held_messages("sample")
+            .await
+            .unwrap()
+            .contains(&both_later)
+    );
+    restored
+        .release_restore_hold("sample", &both_later, ReplyGrantOnRelease::Withheld)
+        .await
+        .unwrap();
+    let listed = restored.queued_messages("sample").await.unwrap();
+    assert_eq!(flags(&listed, &both_later), (true, false));
+    restored.flush_outbox().await.unwrap();
+    assert_eq!(
+        p.bob.dispatch().entries_from(&alice),
+        0,
+        "host hold still blocks delivery"
+    );
+    restored
+        .release_message("sample", &both_later, ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
+    let report = restored.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![both_later.clone()]);
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
+    assert_eq!(
+        reply_grants_for(p.alice.dispatch(), bob),
+        (0, 0),
+        "Withheld on release_restore_hold sticks across release_message"
+    );
+
+    // Withdrawing a message under both holds clears both.
+    assert!(
+        restored
+            .hold_message("sample", &restore_only)
+            .await
+            .unwrap()
+    );
+    assert!(
+        restored
+            .withdraw_message("sample", &restore_only)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        restored.held_messages("sample").await.unwrap(),
+        vec![host_only.clone()]
+    );
+    assert!(
+        restored
+            .restore_held_messages("sample")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Finally lifting the host hold delivers `host_only`.
+    restored
+        .release_message("sample", &host_only, ReplyGrantOnRelease::Withheld)
+        .await
+        .unwrap();
+    let report = restored.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![host_only]);
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 2);
+}
+
+/// A backup taken while a restore hold is active carries it separately in
+/// `restore_held_messages` (not `held_messages`); restoring that backup keeps it as a
+/// restore hold without raising `MessagesHeldAtRestore` again (Dispatch spec 12.4).
+#[tokio::test]
+async fn test_restore_hold_survives_backup_apart_from_host_hold() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let alice = p.alice.identity().public();
+    let msg_id = signed.msg_id().to_owned();
+    let first_backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    shop.invite(&alice).await.unwrap();
+
+    let mut first = restored_wallet(&p, &protocol, &first_backup).await;
+    let events = first.unacknowledged_events().await.unwrap();
+    assert_eq!(held_at_restore(&events), vec![vec![msg_id.clone()]]);
+    first
+        .ack_events(events.last().unwrap().id().unwrap())
+        .await
+        .unwrap();
+    let second_backup =
+        AppBackup::from_bytes(&first.backup().await.unwrap().to_bytes().unwrap()).unwrap();
+    assert!(second_backup.held_messages.is_empty());
+    assert_eq!(second_backup.restore_held_messages, vec![msg_id.clone()]);
+    drop(first);
+
+    let mut second = restored_wallet(&p, &protocol, &second_backup).await;
+    assert!(
+        held_at_restore(&second.take_events()).is_empty(),
+        "already restore-held in the backup, so not newly held"
+    );
+    assert!(second.held_messages("sample").await.unwrap().is_empty());
+    assert_eq!(
+        second.restore_held_messages("sample").await.unwrap(),
+        vec![msg_id.clone()]
+    );
+    let listed = second.queued_messages("sample").await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].held, listed[0].restore_held), (false, true));
+    second.flush_outbox().await.unwrap();
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 0);
+    second
+        .release_restore_hold("sample", &msg_id, ReplyGrantOnRelease::Withheld)
+        .await
+        .unwrap();
+    let report = second.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![msg_id]);
+}
+
+/// Tampered backups with invalid or duplicate `restore_held_messages` / `held_messages`, or
+/// a carried `MessagesHeldAtRestore` duty with empty, duplicate or unsorted `msg_ids`, are
+/// refused with `InvalidData` (Dispatch spec 12.4).
+#[tokio::test]
+async fn test_restore_hold_backup_validation_rejects_bad_holds_and_duties() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let (mut wallet, _shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let msg_id = signed.msg_id().to_owned();
+    assert!(wallet.hold_message("sample", &msg_id).await.unwrap());
+    let base = AppBackup::from_bytes(&wallet.backup().await.unwrap().to_bytes().unwrap()).unwrap();
+    drop(wallet);
+
+    // 1. `restore_held_messages` naming a message outside the outbox.
+    let mut bad_outside = base.clone();
+    bad_outside
+        .restore_held_messages
+        .push("not-in-outbox".into());
+    let err = App::restore(
+        p.env(&p.alice, Arc::new(MemoryStore::new())),
+        protocol.clone(),
+        config(),
+        &bad_outside,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::InvalidData(_)), "{err:?}");
+
+    // 2. Duplicate entry in `held_messages`.
+    let mut dup_host = base.clone();
+    dup_host.held_messages.push(msg_id.clone());
+    let err = App::restore(
+        p.env(&p.alice, Arc::new(MemoryStore::new())),
+        protocol.clone(),
+        config(),
+        &dup_host,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::InvalidData(_)), "{err:?}");
+
+    // 3. Duplicate entry in `restore_held_messages`.
+    let mut dup_restore = base.clone();
+    dup_restore.restore_held_messages = vec![msg_id.clone(), msg_id.clone()];
+    let err = App::restore(
+        p.env(&p.alice, Arc::new(MemoryStore::new())),
+        protocol.clone(),
+        config(),
+        &dup_restore,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::InvalidData(_)), "{err:?}");
+
+    // 4. Invalid carried `Duty::MessagesHeldAtRestore` shapes.
+    for bad_ids in [
+        vec![],
+        vec![String::new()],
+        vec!["a".into(), "a".into()],
+        vec!["b".into(), "a".into()],
+    ] {
+        let mut bad_duty = base.clone();
+        bad_duty.duties.push(crate::app::events::KeptDuty {
+            to: vec!["sample".into()],
+            duty: crate::app::events::Duty::MessagesHeldAtRestore {
+                protocol: "sample".into(),
+                msg_ids: bad_ids.clone(),
+            },
+        });
+        let err = App::restore(
+            p.env(&p.alice, Arc::new(MemoryStore::new())),
+            protocol.clone(),
+            config(),
+            &bad_duty,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::InvalidData(_)),
+            "{bad_ids:?}: {err:?}"
+        );
+    }
 }
 
 /// A kept batch that queues `signed` to bob, its first send unanswered, so it is kept.
@@ -8152,7 +8468,10 @@ async fn test_backup_outbox_restore_in_place_holds_a_message_queued_since() {
         wallet.delivery(&msg_id).await.unwrap(),
         Some(Delivery::Queued { .. })
     ));
-    assert_eq!(held_at_restore(&wallet.take_events()), vec![1]);
+    assert_eq!(
+        held_at_restore(&wallet.take_events()),
+        vec![vec![msg_id.clone()]]
+    );
     wallet.flush_outbox().await.unwrap();
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0, "held");
     // A second restore finds it held by the store: it stays held, and nothing new is told.
@@ -8164,11 +8483,12 @@ async fn test_backup_outbox_restore_in_place_holds_a_message_queued_since() {
     let pending = crate::app::tests::pending_events(&mut wallet)
         .await
         .unwrap();
-    assert_eq!(held_at_restore(&pending), vec![1]);
+    assert_eq!(held_at_restore(&pending), vec![vec![msg_id.clone()]]);
     assert_eq!(
-        wallet.held_messages("sample").await.unwrap(),
+        wallet.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]
     );
+    assert!(wallet.held_messages("sample").await.unwrap().is_empty());
     release_held(&mut wallet, "sample").await;
     wallet.flush_outbox().await.unwrap();
     assert_eq!(
@@ -8466,11 +8786,12 @@ async fn test_backup_outbox_restore_in_place_leaves_a_record_it_cant_take() {
         .await
         .unwrap();
     let events = restored.take_events();
-    assert_eq!(held_at_restore(&events), vec![1]);
+    assert_eq!(held_at_restore(&events), vec![vec![good.clone()]]);
     assert_eq!(
-        restored.held_messages("sample").await.unwrap(),
+        restored.restore_held_messages("sample").await.unwrap(),
         vec![good.clone()]
     );
+    assert!(restored.held_messages("sample").await.unwrap().is_empty());
     assert_eq!(undelivered(&events, &altered), vec![false]);
     let outbox = restored.reader().scan_raw("out/").await.unwrap();
     assert_eq!(outbox.len(), 1, "only the record it can take");
@@ -8487,7 +8808,11 @@ async fn test_backup_outbox_restore_in_place_leaves_a_record_it_cant_take() {
     let again = App::restore(env, protocol.clone(), config(), &carrying)
         .await
         .unwrap();
-    assert_eq!(again.held_messages("sample").await.unwrap(), vec![good]);
+    assert_eq!(
+        again.restore_held_messages("sample").await.unwrap(),
+        vec![good]
+    );
+    assert!(again.held_messages("sample").await.unwrap().is_empty());
     assert!(again.outbox_record(&altered).await.is_none());
 }
 
@@ -8550,12 +8875,20 @@ async fn test_backup_outbox_restore_in_place_holds_a_resend_queued_since() {
     let mut restored = App::restore(env, protocol.clone(), config(), &backup)
         .await
         .unwrap();
-    assert_eq!(held_at_restore(&restored.take_events()), vec![1]);
+    assert_eq!(
+        held_at_restore(&restored.take_events()),
+        vec![vec![msg_id.clone()]]
+    );
     let listed = restored.queued_messages("sample").await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(
-        (listed[0].msg_id.as_str(), listed[0].resend, listed[0].held),
-        (msg_id.as_str(), true, true)
+        (
+            listed[0].msg_id.as_str(),
+            listed[0].resend,
+            listed[0].held,
+            listed[0].restore_held
+        ),
+        (msg_id.as_str(), true, false, true)
     );
     let alice = p.alice.identity().public();
     let before = p.bob.dispatch().entries_from(&alice);
@@ -8742,21 +9075,26 @@ async fn test_backup_outbox_restore_hold_survives_a_crash_and_a_second_restore()
     let pending = crate::app::tests::pending_events(&mut loaded)
         .await
         .unwrap();
-    assert_eq!(held_at_restore(&pending), vec![1]);
+    assert_eq!(held_at_restore(&pending), vec![vec![msg_id.clone()]]);
     assert_eq!(
-        loaded.held_messages("sample").await.unwrap(),
+        loaded.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]
     );
+    assert!(loaded.held_messages("sample").await.unwrap().is_empty());
     drop(loaded);
     let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
     let mut again = App::restore(env, protocol.clone(), config(), &backup)
         .await
         .unwrap();
-    assert_eq!(again.held_messages("sample").await.unwrap(), vec![msg_id]);
+    assert_eq!(
+        again.restore_held_messages("sample").await.unwrap(),
+        vec![msg_id.clone()]
+    );
+    assert!(again.held_messages("sample").await.unwrap().is_empty());
     // The store already held it: the second restore counts nothing new, and the first
     // one's event, not acknowledged, is still owed once.
     let pending = crate::app::tests::pending_events(&mut again).await.unwrap();
-    assert_eq!(held_at_restore(&pending), vec![1]);
+    assert_eq!(held_at_restore(&pending), vec![vec![msg_id]]);
     again.flush_outbox().await.unwrap();
     assert_eq!(
         p.bob.dispatch().entries_from(&p.alice.identity().public()),
@@ -8784,7 +9122,7 @@ async fn test_backup_outbox_restore_in_place_ends_a_delivery_its_backup_gave_up(
         .await
         .unwrap();
     assert_eq!(
-        earlier.held_messages("sample").await.unwrap(),
+        earlier.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]
     );
     drop(earlier);
@@ -8793,6 +9131,13 @@ async fn test_backup_outbox_restore_in_place_ends_a_delivery_its_backup_gave_up(
         .await
         .unwrap();
     assert_eq!(restored.delivery(&msg_id).await.unwrap(), None);
+    assert!(
+        restored
+            .restore_held_messages("sample")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(restored.held_messages("sample").await.unwrap().is_empty());
     let pending = crate::app::tests::pending_events(&mut restored)
         .await
@@ -8837,12 +9182,12 @@ async fn test_backup_outbox_restore_in_place_keeps_a_message_its_backup_left_out
         assert!(undelivered(&events, msg_id).is_empty());
     }
     // Those the backup carries go on; only the ones it left out are held.
-    assert_eq!(held_at_restore(&events), vec![left_out.len() as u64]);
-    let mut held = restored.held_messages("sample").await.unwrap();
-    held.sort();
     let mut expected = left_out.clone();
     expected.sort();
+    assert_eq!(held_at_restore(&events), vec![expected.clone()]);
+    let held = restored.restore_held_messages("sample").await.unwrap();
     assert_eq!(held, expected);
+    assert!(restored.held_messages("sample").await.unwrap().is_empty());
 }
 
 /// The reply grants for `pubky` among the operations `dispatch` applied: those added and
@@ -8893,9 +9238,10 @@ async fn restored_with_a_held_note(
         .await
         .unwrap();
     assert_eq!(
-        restored.held_messages("sample").await.unwrap(),
+        restored.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]
     );
+    assert!(restored.held_messages("sample").await.unwrap().is_empty());
     (restored, shop, msg_id)
 }
 
@@ -8910,7 +9256,7 @@ async fn test_release_message_if_owed_writes_its_reply_grant() {
         restored_with_a_held_note(&p, &protocol, &store, true).await;
     let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
     restored
-        .release_message("sample", &msg_id, ReplyGrantOnRelease::IfOwed)
+        .release_restore_hold("sample", &msg_id, ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
     restored.flush_outbox().await.unwrap();
@@ -8929,7 +9275,7 @@ async fn test_release_message_withheld_delivers_without_a_reply_grant() {
         restored_with_a_held_note(&p, &protocol, &store, true).await;
     let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
     restored
-        .release_message("sample", &msg_id, ReplyGrantOnRelease::Withheld)
+        .release_restore_hold("sample", &msg_id, ReplyGrantOnRelease::Withheld)
         .await
         .unwrap();
     restored.flush_outbox().await.unwrap();
@@ -8948,7 +9294,7 @@ async fn test_release_message_withheld_stays_so_through_a_failed_try() {
         restored_with_a_held_note(&p, &protocol, &store, false).await;
     let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
     restored
-        .release_message("sample", &msg_id, ReplyGrantOnRelease::Withheld)
+        .release_restore_hold("sample", &msg_id, ReplyGrantOnRelease::Withheld)
         .await
         .unwrap();
     let delivery = restored.flush_message(&msg_id).await.unwrap().unwrap();
@@ -8981,7 +9327,7 @@ async fn test_release_message_withheld_survives_a_reload_and_a_restore_in_place(
     // A backup of the message held, its reply grant still owed.
     let backup = restored.backup().await.unwrap();
     restored
-        .release_message("sample", &msg_id, ReplyGrantOnRelease::Withheld)
+        .release_restore_hold("sample", &msg_id, ReplyGrantOnRelease::Withheld)
         .await
         .unwrap();
     let id = restored.app_id();
@@ -8990,20 +9336,28 @@ async fn test_release_message_withheld_survives_a_reload_and_a_restore_in_place(
     let loaded = App::load(env, protocol.clone(), config(), id)
         .await
         .unwrap();
+    assert!(
+        loaded
+            .restore_held_messages("sample")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(loaded.held_messages("sample").await.unwrap().is_empty());
     drop(loaded);
     // Both the store and the backup owe the delivery: the store's record goes on, under
-    // the hold the backup carries.
+    // the restore hold the backup carries.
     let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
     let mut again = App::restore(env, protocol.clone(), config(), &backup)
         .await
         .unwrap();
     assert_eq!(
-        again.held_messages("sample").await.unwrap(),
+        again.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]
     );
+    assert!(again.held_messages("sample").await.unwrap().is_empty());
     again
-        .release_message("sample", &msg_id, ReplyGrantOnRelease::IfOwed)
+        .release_restore_hold("sample", &msg_id, ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
     again.flush_outbox().await.unwrap();
@@ -9166,9 +9520,14 @@ async fn test_backup_outbox_restore_of_a_newer_backup_keeps_the_stores_earlier_d
     let listed = restored.queued_messages("sample").await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(
-        (listed[0].msg_id.as_str(), listed[0].resend, listed[0].held),
-        (msg_id.as_str(), true, true),
-        "the backup's re-send, under the store's hold"
+        (
+            listed[0].msg_id.as_str(),
+            listed[0].resend,
+            listed[0].held,
+            listed[0].restore_held
+        ),
+        (msg_id.as_str(), true, false, true),
+        "the backup's re-send, under the store's restore hold"
     );
     assert_eq!(
         restored
@@ -9220,14 +9579,22 @@ async fn test_backup_outbox_restore_of_a_newer_backup_holds_a_resend_the_store_n
     let listed = restored.queued_messages("sample").await.unwrap();
     assert_eq!(listed.len(), 1, "the re-send isn't lost");
     assert_eq!(
-        (listed[0].msg_id.as_str(), listed[0].resend, listed[0].held),
-        (msg_id.as_str(), true, true)
+        (
+            listed[0].msg_id.as_str(),
+            listed[0].resend,
+            listed[0].held,
+            listed[0].restore_held
+        ),
+        (msg_id.as_str(), true, false, true)
     );
     // Told beside the first restore's notice, which nobody acknowledged.
     let pending = crate::app::tests::pending_events(&mut restored)
         .await
         .unwrap();
-    assert_eq!(held_at_restore(&pending), vec![1, 1]);
+    assert_eq!(
+        held_at_restore(&pending),
+        vec![vec![msg_id.clone()], vec![msg_id.clone()]]
+    );
     restored.flush_outbox().await.unwrap();
     assert_eq!(p.bob.dispatch().entries_from(&alice), delivered, "held");
 }

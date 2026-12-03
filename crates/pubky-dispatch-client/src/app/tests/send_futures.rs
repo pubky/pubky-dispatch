@@ -6,7 +6,7 @@ use pubky_dispatch_core::message::MessagePlaintext;
 use serde_json::Map;
 
 use super::*;
-use crate::app::{AppBackup, LeaveMode, OutgoingMessage};
+use crate::app::{AppBackup, LeaveMode, OutgoingMessage, ReplyGrantOnRelease};
 
 fn assert_send<T: Send>(_: &T) {}
 
@@ -39,6 +39,11 @@ fn futures_are_send(
     assert_send(&app.hold_queued(&[0; 32]));
     assert_send(&app.release_queued(&[0; 32]));
     assert_send(&app.held_counterparties());
+    assert_send(&app.hold_message("sample", ""));
+    assert_send(&app.release_message("sample", "", ReplyGrantOnRelease::IfOwed));
+    assert_send(&app.release_restore_hold("sample", "", ReplyGrantOnRelease::Withheld));
+    assert_send(&app.held_messages("sample"));
+    assert_send(&app.restore_held_messages("sample"));
     assert_send(&app.withdraw_queued(&[0; 32]));
     assert_send(&app.leave(LeaveMode::TwoStep));
     assert_send(&App::load(
@@ -76,6 +81,11 @@ fn futures_are_sync(
     assert_sync(&app.hold_queued(&[0; 32]));
     assert_sync(&app.release_queued(&[0; 32]));
     assert_sync(&app.held_counterparties());
+    assert_sync(&app.hold_message("sample", ""));
+    assert_sync(&app.release_message("sample", "", ReplyGrantOnRelease::IfOwed));
+    assert_sync(&app.release_restore_hold("sample", "", ReplyGrantOnRelease::Withheld));
+    assert_sync(&app.held_messages("sample"));
+    assert_sync(&app.restore_held_messages("sample"));
     assert_sync(&App::load(
         env.clone(),
         Arc::clone(&protocol),

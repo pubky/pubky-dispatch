@@ -2912,6 +2912,75 @@ async fn test_protocol_set_message_holds_are_each_protocols_own() {
 }
 
 #[tokio::test]
+async fn test_protocol_set_restore_holds_are_per_protocol_and_separate_from_host_holds() {
+    // Each protocol gets its own `MessagesHeldAtRestore` naming only its newly restore-held
+    // messages (sorted), kept apart from its own `hold_message` holds, and cannot lift another
+    // protocol's restore hold (Dispatch spec 12.4).
+    let (p, _tasks, _chat, mut wallet, _shop) = senders().await;
+    let to = p.bob.identity().public();
+    let message = |kind: &str| OutgoingMessage::new(to, kind, serde_json::Map::new());
+    let t_host = wallet.queue(message("tasks.item")).await.unwrap();
+    let t_rest1 = wallet.queue(message("tasks.item")).await.unwrap();
+    let t_rest2 = wallet.queue(message("tasks.item")).await.unwrap();
+    let c_host = wallet.queue(message("chat.item")).await.unwrap();
+    let c_rest = wallet.queue(message("chat.item")).await.unwrap();
+    assert!(wallet.hold_message("tasks", &t_host).await.unwrap());
+    assert!(wallet.hold_message("chat", &c_host).await.unwrap());
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+
+    let set = ProtocolSet::new(vec![
+        Arc::new(named("tasks")) as Arc<dyn Protocol>,
+        Arc::new(named("chat")) as Arc<dyn Protocol>,
+    ])
+    .unwrap();
+    let mut restored = App::restore(
+        p.env(&p.alice, Arc::new(MemoryStore::new())),
+        set,
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+
+    let mut expected_tasks = vec![t_rest1, t_rest2];
+    expected_tasks.sort();
+    let tasks_events = restored.unacknowledged_events_for("tasks").await.unwrap();
+    let chat_events = restored.unacknowledged_events_for("chat").await.unwrap();
+    let held_of = |events: &[AppEvent]| -> Vec<Vec<String>> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AppEvent::MessagesHeldAtRestore { msg_ids, .. } => Some(msg_ids.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(held_of(&tasks_events), vec![expected_tasks.clone()]);
+    assert_eq!(held_of(&chat_events), vec![vec![c_rest.clone()]]);
+    assert_eq!(
+        restored.restore_held_messages("tasks").await.unwrap(),
+        expected_tasks
+    );
+    assert_eq!(restored.held_messages("tasks").await.unwrap(), vec![t_host]);
+    assert_eq!(
+        restored.restore_held_messages("chat").await.unwrap(),
+        vec![c_rest.clone()]
+    );
+    assert_eq!(restored.held_messages("chat").await.unwrap(), vec![c_host]);
+    usage(
+        restored
+            .release_restore_hold("tasks", &c_rest, crate::app::ReplyGrantOnRelease::Withheld)
+            .await,
+        "`tasks`",
+    );
+    usage(
+        restored.restore_held_messages("unknown").await.map(|_| ()),
+        "unknown",
+    );
+}
+
+#[tokio::test]
 async fn test_protocol_set_upload_transition_waits_behind_a_call_its_protocol_owes() {
     // An upload makes a record of `tasks` divergent while `tasks` owes a missed call it
     // keeps failing: the transition is held, so `tasks` is told nothing of the record past

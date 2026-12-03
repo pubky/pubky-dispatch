@@ -1305,24 +1305,30 @@ async fn test_queued_messages_lists_a_restored_outbox_with_its_holds() {
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     let mut restored = restored_wallet(&p, &protocol, &backup).await;
-    // The hold the backup carries, and the restore's own of the message it didn't hold.
+    // The host hold the backup carries, and the restore hold on the message it didn't hold.
     let listed = restored.queued_messages("sample").await.unwrap();
     assert_eq!(
         queued_ids(&listed),
         [signed.msg_id().to_owned(), other.clone()]
     );
     assert_eq!(
-        listed.iter().map(|queued| queued.held).collect::<Vec<_>>(),
-        [true, true]
+        listed
+            .iter()
+            .map(|queued| (queued.held, queued.restore_held))
+            .collect::<Vec<_>>(),
+        [(true, false), (false, true)]
     );
     restored
-        .release_message("sample", &other, crate::app::ReplyGrantOnRelease::IfOwed)
+        .release_restore_hold("sample", &other, crate::app::ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
     let listed = restored.queued_messages("sample").await.unwrap();
     assert_eq!(
-        listed.iter().map(|queued| queued.held).collect::<Vec<_>>(),
-        [true, false]
+        listed
+            .iter()
+            .map(|queued| (queued.held, queued.restore_held))
+            .collect::<Vec<_>>(),
+        [(true, false), (false, false)]
     );
     assert!(
         listed
