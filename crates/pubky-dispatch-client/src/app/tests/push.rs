@@ -1328,8 +1328,8 @@ async fn test_push_unregister_after_interrupted_reregistration_rotation_or_relay
     let me = app.app_id();
     let relay = FakeRelay::default();
 
-    // 1. Interrupted same-relay re-registration (`push_key: None`, `replacing: None`):
-    // step-1 answer lost leaves the original handle live at the service.
+    // 1. Interrupted same-relay re-registration: step-1 answer lost leaves the original handle
+    // live at the service and the local record keeps the earlier `push_key`.
     let first = app.register_push(&relay, RELAY, "device-1").await.unwrap();
     assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
     w.dispatch.fail_next(Fault::LoseAnswer {
@@ -1341,7 +1341,7 @@ async fn test_push_unregister_after_interrupted_reregistration_rotation_or_relay
             .unwrap_err(),
         AppError::Transport(_)
     ));
-    // The earlier handle is still live at the service while the local record has `push_key: None`.
+    // The earlier handle is still live at the service.
     assert_eq!(w.dispatch.push_of(&me).unwrap().1, first.push_key);
     assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
     app.take_events();
@@ -1436,5 +1436,101 @@ async fn test_push_unregister_after_interrupted_reregistration_rotation_or_relay
     assert!(
         handles.is_empty(),
         "old relay handle must be cleared: {handles:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_push_unregister_after_bad_request_start_deletes_unregistered_but_keeps_live_key() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let relay = FakeRelay::default();
+
+    // 1. Fresh registration refused with 400 bad_request (e.g. pushes disabled or unaccepted
+    // relay host): no prior key is held, so unregister_push deletes the saved setting locally
+    // on 400 without raising PushRemoved.
+    w.dispatch.fail_next(Fault::Error {
+        path: "push".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    assert!(matches!(
+        app.register_push(&relay, RELAY, "device-1")
+            .await
+            .unwrap_err(),
+        AppError::Dispatch(crate::ClientError::Dispatch {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
+    assert!(app.push_record().await.unwrap().is_some());
+    app.take_events();
+
+    w.dispatch.fail_next(Fault::Error {
+        path: "push".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    app.unregister_push().await.unwrap();
+    assert!(app.push_record().await.unwrap().is_none());
+    assert!(!has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    assert!(app.reregister_push(&relay).await.unwrap().is_none());
+
+    // 2. Same-relay re-registration after an active registration: the earlier push_key is kept
+    // in the local record, so a transient 400 (e.g. DNS timeout) during unregister_push keeps
+    // the setting for retry instead of abandoning the live handle at the service.
+    let active = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    w.dispatch.fail_next(Fault::Error {
+        path: "push".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    assert!(matches!(
+        app.register_push(&relay, RELAY, "device-1-refreshed")
+            .await
+            .unwrap_err(),
+        AppError::Dispatch(crate::ClientError::Dispatch {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
+    assert_eq!(
+        app.push_record().await.unwrap().unwrap().push_key,
+        Some(active.push_key)
+    );
+    app.take_events();
+
+    w.dispatch.fail_next(Fault::Error {
+        path: "push".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    assert!(matches!(
+        app.unregister_push().await.unwrap_err(),
+        AppError::Dispatch(crate::ClientError::Dispatch {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
+    assert!(app.push_record().await.unwrap().is_some());
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+
+    // Retrying unregister_push once the service accepts it clears the live handle.
+    app.unregister_push().await.unwrap();
+    assert!(app.push_record().await.unwrap().is_none());
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
+    assert_eq!(key, active.push_key);
+    assert!(
+        handles.is_empty(),
+        "live handle must be cleared: {handles:?}"
     );
 }

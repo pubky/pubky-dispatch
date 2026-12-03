@@ -575,11 +575,21 @@ impl App {
             self.may_write_own()?;
             let service = self.state.meta.service_key;
             let held = self.push_record().await?;
-            let replaces = held
-                .filter(|r| r.service_key == service && r.relay_url != relay_url)
-                .and_then(|r| r.push_key);
+            let (replaces, prior) = match held.filter(|r| r.service_key == service) {
+                Some(r) if r.relay_url != relay_url => (r.push_key.or(r.replacing), None),
+                Some(r) => {
+                    let replaces = r.replacing;
+                    let prior = if replaces.is_none() {
+                        r.push_key.map(|key| (key, r.handle))
+                    } else {
+                        None
+                    };
+                    (replaces, prior)
+                }
+                None => (None, None),
+            };
             let result = self
-                .push_flow(relay, relay_url, device_token, replaces)
+                .push_flow(relay, relay_url, device_token, replaces, prior)
                 .await;
             if result.is_err() {
                 self.reload = true;
@@ -617,7 +627,13 @@ impl App {
                 return Err(Refusal::NotNow("no push key to replace".into()).into());
             };
             let result = self
-                .push_flow(relay, &held.relay_url, &held.device_token, Some(replaces))
+                .push_flow(
+                    relay,
+                    &held.relay_url,
+                    &held.device_token,
+                    Some(replaces),
+                    None,
+                )
                 .await;
             if result.is_err() {
                 self.reload = true;
@@ -648,11 +664,15 @@ impl App {
             if held.set && held.service_key == self.state.meta.service_key {
                 return self.push_registration().await;
             }
-            let replaces = held
-                .replacing
-                .filter(|_| held.service_key == self.state.meta.service_key);
+            let same_service = held.service_key == self.state.meta.service_key;
+            let replaces = held.replacing.filter(|_| same_service);
+            let prior = if same_service && replaces.is_none() {
+                held.push_key.map(|key| (key, held.handle))
+            } else {
+                None
+            };
             let result = self
-                .push_flow(relay, &held.relay_url, &held.device_token, replaces)
+                .push_flow(relay, &held.relay_url, &held.device_token, replaces, prior)
                 .await
                 .map(Some);
             if result.is_err() {
@@ -675,10 +695,13 @@ impl App {
     /// A `409 conflict` for another or absent push key means the registration is already
     /// gone or replaced at the service, so this device's handle is already inactive; the
     /// local setting is deleted and [`AppEvent::PushRemoved`] is raised. If an in-flight
-    /// re-registration or rotation at the current service has no confirmed push key yet,
-    /// clears under the key being replaced or runs a same-relay start first to learn the
-    /// current key, replacing a conflicting registration under another relay so this device's
-    /// handle does not remain live at the service. Without a saved setting, succeeds with no
+    /// registration, re-registration, or rotation at the current service has no confirmed
+    /// push key yet, clears under any prior or replaced key or runs a same-relay start
+    /// first to learn the current key, replacing a conflicting registration under another
+    /// relay so this device's handle does not remain live at the service. If that learning
+    /// start is refused with `400 bad_request` (for example pushes disabled at the service
+    /// or an unaccepted relay host) while no prior key is held, deletes the setting locally
+    /// without raising [`AppEvent::PushRemoved`]. Without a saved setting, succeeds with no
     /// call. With a stale setting from a previous service, deletes it locally so
     /// [`App::reregister_push`] does not register it again.
     ///
@@ -743,6 +766,16 @@ impl App {
                                     ));
                                 }
                             },
+                            Err(AppError::Dispatch(ClientError::Dispatch {
+                                code: ErrorCode::BadRequest,
+                                ..
+                            })) => {
+                                // No earlier push key was held and the service refuses this
+                                // start (for example pushes disabled or rejected relay host):
+                                // delete the unfinished local setting without `PushRemoved`.
+                                self.delete_push().await?;
+                                return Ok(());
+                            }
                             Err(error) => return Err(error),
                         }
                     }
@@ -968,6 +1001,7 @@ impl App {
         relay_url: &str,
         device_token: &str,
         mut replaces: Option<[u8; 32]>,
+        prior: Option<([u8; 32], Option<String>)>,
     ) -> Result<PushRegistration, AppError> {
         // Dispatch wire 8.1: https on port 443, no user info; the service checks the host's
         // addresses.
@@ -976,12 +1010,16 @@ impl App {
         if device_token.is_empty() {
             return Err(usage("Dispatch spec 9: an empty device token"));
         }
+        let (prior_key, prior_handle) = match prior {
+            Some((key, handle)) => (Some(key), handle),
+            None => (None, None),
+        };
         let mut record = PushRecord {
             relay_url: relay_url.to_owned(),
             device_token: device_token.to_owned(),
             service_key: self.state.meta.service_key,
-            push_key: None,
-            handle: None,
+            push_key: prior_key,
+            handle: prior_handle,
             set: false,
             handles: 0,
             replacing: replaces,
@@ -1016,6 +1054,8 @@ impl App {
                     (None, Some(Some(now))) => {
                         replaces = Some(now);
                         record.replacing = replaces;
+                        record.push_key = None;
+                        record.handle = None;
                         self.save_push(&record).await?;
                         continue;
                     }
@@ -1023,6 +1063,8 @@ impl App {
                     (Some(_), Some(None)) => {
                         replaces = None;
                         record.replacing = None;
+                        record.push_key = None;
+                        record.handle = None;
                         self.save_push(&record).await?;
                         continue;
                     }
@@ -1034,6 +1076,9 @@ impl App {
                 },
                 Err(error) => return Err(error),
             };
+            if record.push_key != Some(key) {
+                record.handle = None;
+            }
             record.push_key = Some(key);
             record.replacing = None;
             replaces = None;
