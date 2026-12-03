@@ -1171,9 +1171,11 @@ impl Signer {
     /// Keep the longest history that fits after removal, dropping the earliest closures of
     /// removed apps and preserving the signed order of the rest (Dispatch wire 3.3, 3.7, 7.1).
     /// First tries to fit both the conservatively priced delivery and a future move's
-    /// enrollment with [`CAP_HEADROOM`]. If even dropping every eligible closed entry still
-    /// leaves a future move's enrollment over cap, signs the removal whenever its own
-    /// `PUT /identity` delivery fits the cap: missing move room is an alert, never a refusal.
+    /// enrollment with [`CAP_HEADROOM`]. If dropping every eligible closed entry still leaves
+    /// a future move's enrollment over cap, drops only as many entries as needed for the
+    /// conservatively priced delivery (or, failing that, the removal's own `PUT /identity`
+    /// delivery) to fit, rather than discarding history that buys no fit: missing move room is
+    /// an alert (`IdentityNearLimit`), never a refusal.
     fn select_removal_entries(
         state: &SignerState,
         mut body: IdentityBody,
@@ -1208,23 +1210,45 @@ impl Signer {
                     .filter_map(|(index, r)| (!dropped.contains(&index)).then_some(*r)),
             );
         };
-        // Dropping one more entry can only shorten both bodies. Find the first count that fits.
-        let (mut low, mut high) = (0, order.len());
-        while low < high {
-            let mid = low.midpoint(high);
-            keep_after(&mut body, mid);
-            if fits_growing(&body)? {
-                high = mid;
-            } else {
-                low = mid + 1;
+        // Dropping one more entry can only shorten both bodies. Find the smallest drop count
+        // that satisfies `fits`, returning `true` when one exists.
+        let min_drops = |body: &mut IdentityBody,
+                         fits: &dyn Fn(&IdentityBody) -> Result<bool>|
+         -> Result<bool> {
+            let (mut low, mut high) = (0, order.len());
+            while low < high {
+                let mid = low.midpoint(high);
+                keep_after(body, mid);
+                if fits(body)? {
+                    high = mid;
+                } else {
+                    low = mid + 1;
+                }
             }
-        }
-        keep_after(&mut body, low);
-        if fits_growing(&body)? {
+            keep_after(body, low);
+            fits(body)
+        };
+        if min_drops(&mut body, &fits_growing)? {
             return Ok(body);
         }
-        // A removal is never refused for a future move's enrollment: sign it whenever its own
-        // delivery fits `PUT /identity`'s cap (Dispatch spec 19 question 26; Dispatch wire 3.3).
+        // A future move's enrollment can't be brought under its cap even with every eligible
+        // closed entry dropped. Keep as much history as fits the removal's own conservatively
+        // priced delivery (often dropping nothing) and sign with `IdentityNearLimit` (Dispatch
+        // spec 19 question 26; Dispatch wire 3.3).
+        let fits_delivery = |body: &IdentityBody| -> Result<bool> {
+            Ok(Self::over_limit(state, body, SizeCheck::LeaveRemovalRoom)?.is_none())
+        };
+        if min_drops(&mut body, &fits_delivery)? {
+            return Ok(body);
+        }
+        // If even the conservatively priced delivery doesn't fit, keep as much history as fits
+        // the removal's actual `PUT /identity` cap.
+        let fits_actual_delivery = |body: &IdentityBody| -> Result<bool> {
+            Ok(!delivery_measure(body, Some(prev))?.is_some_and(|m| over_cap(m.bytes, m.limit, 0)))
+        };
+        if min_drops(&mut body, &fits_actual_delivery)? {
+            return Ok(body);
+        }
         if let Some(measure) = delivery_measure(&body, Some(prev))?
             && over_cap(measure.bytes, measure.limit, 0)
         {
@@ -3191,8 +3215,9 @@ mod tests {
     /// The removals at the edge of the move-enrollment cap: for each URL pad, which moves the
     /// edge across every byte of a tombstone's width, the most tombstones with which the
     /// removal still fits `SizeCheck::Growing`, and the body it keeps (Dispatch wire 3.3).
-    /// With one tombstone more, the removal is still signed (never refused for a future move),
-    /// dropping all eligible closed entries and reporting `SizeCheck::Growing` over cap.
+    /// With one tombstone more, dropping entries cannot bring a future move's enrollment under
+    /// cap, so the removal is still signed (never refused for a future move) and keeps all of
+    /// `[6; 16]`'s closed entries because the conservatively priced delivery already fits.
     fn removals_at_the_cap(listed: u128) -> Vec<(SignerState, IdentityBody)> {
         let prev = [8; 32];
         (0..48)
@@ -3215,11 +3240,12 @@ mod tests {
                     }
                 }
                 assert!(low > 1 && low < 12_000, "pad {pad}");
-                // One tombstone over the move cap: removal still succeeds, drops every
-                // eligible closed entry of the removed app, and lacks move room.
+                // One tombstone over the move cap: dropping buys no enrollment fit while the
+                // conservatively priced delivery already fits, so all closed entries of `[6; 16]`
+                // are kept and `SizeCheck::Growing` still reports the enrollment over cap.
                 state.tombstones = tombstones(low + 1);
                 let over = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
-                assert!(over.renewed.iter().all(|r| r.app_id != [6; 16]));
+                assert_eq!(over.renewed, body.renewed, "pad {pad}");
                 assert!(matches!(
                     Signer::over_limit(&state, &over, SizeCheck::Growing).unwrap(),
                     Some(Measure {
@@ -3227,6 +3253,11 @@ mod tests {
                         ..
                     })
                 ));
+                assert_eq!(
+                    Signer::over_limit(&state, &over, SizeCheck::LeaveRemovalRoom).unwrap(),
+                    None,
+                    "pad {pad}"
+                );
                 state.tombstones = tombstones(low);
                 let kept = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
                 (state, kept)
