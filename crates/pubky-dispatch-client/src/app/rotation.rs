@@ -216,9 +216,9 @@ impl App {
         }
         let mut completed_restore = false;
         if let Some(restore) = self.state.restore.as_mut()
+            && restore.key_checked
             && restore.own_key_n.is_none()
         {
-            restore.key_checked = true;
             restore.own_key_n = Some(n);
             restore.key_current = Some(false);
             tx.put(key::RESTORE, restore)?;
@@ -649,6 +649,20 @@ impl App {
                 return Err(
                     Refusal::NotNow("another device registered a key meanwhile".into()).into(),
                 );
+            }
+            let registered_n = self.current_n();
+            let mut tx = self.tx()?;
+            let mut completed_restore = false;
+            if let Some(state) = self.state.restore.as_mut() {
+                state.key_checked = true;
+                state.own_key_n = registered_n;
+                state.key_current = Some(false);
+                tx.put(key::RESTORE, state)?;
+                completed_restore = true;
+            }
+            self.commit(tx).await?;
+            if completed_restore {
+                self.push_restore_question();
             }
             return Ok(());
         }

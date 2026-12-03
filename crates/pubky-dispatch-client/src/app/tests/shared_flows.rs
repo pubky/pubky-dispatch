@@ -22585,3 +22585,68 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_cu
         second.events
     );
 }
+
+#[tokio::test]
+async fn test_rotate_before_first_read_after_restore_does_not_mark_key_checked() {
+    // Calling `rotate()` on a fresh restore before the first `receive()` must not mark the
+    // restore's key check done or allow record changes to overwrite a newer published app
+    // record before the directory is read (Dispatch spec 12.4).
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let backup = wallet.backup().await.unwrap();
+
+    // Publish a newer app record after the backup.
+    let mut member = serde_json::Map::new();
+    member.insert("v".into(), serde_json::json!(1));
+    wallet
+        .set_protocol_member("sample", Some(member), None)
+        .await
+        .unwrap();
+    drop(wallet);
+
+    // Restore from the older backup and rotate before the first read.
+    let mut restored = App::restore(
+        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        s.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    assert!(restored.rotate().await.unwrap());
+
+    // The restore key check is still pending, so record changes stay refused until receive().
+    let state = restored.state.restore.as_ref().expect("restore state");
+    assert!(
+        !state.key_checked,
+        "rotate() before first read must not set key_checked"
+    );
+    assert_eq!(state.own_key_n, None);
+    assert_eq!(state.key_current, None);
+
+    let mut second_member = serde_json::Map::new();
+    second_member.insert("v".into(), serde_json::json!(2));
+    assert!(matches!(
+        restored
+            .set_protocol_member("sample", Some(second_member.clone()), None)
+            .await
+            .unwrap_err(),
+        AppError::Refused(Refusal::NotNow(_))
+    ));
+
+    // After the first read, the directory is checked, key_checked becomes true with
+    // key_current == Some(true), and the newer published app record was read.
+    restored.receive(None).await.unwrap();
+    let state = restored.state.restore.as_ref().expect("restore state");
+    assert!(state.key_checked);
+    assert_eq!(state.key_current, Some(true));
+    let listed_record =
+        pubky_dispatch_core::records::AppRecord::verify(restored.record(), &s.w.alice.public())
+            .unwrap();
+    let listed = listed_record
+        .body()
+        .protocol("sample")
+        .and_then(|m| m.get("v"))
+        .and_then(|v| v.as_i64());
+    assert_eq!(listed, Some(1));
+}
