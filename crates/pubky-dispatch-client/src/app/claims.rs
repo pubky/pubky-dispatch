@@ -182,6 +182,11 @@ pub(crate) struct KeptClaim {
     settled_proof: Option<SignedDoc>,
     /// The service time of the newest entry seen, from its stub.
     last_entry_ms: Option<u64>,
+    /// The service time when this claim was first observed without entries (such as a
+    /// tombstone read by another app), giving a finite retention bound for pin-to-"none"
+    /// tombstones (Dispatch wire 6.8).
+    #[serde(default)]
+    observed_at_ms: Option<u64>,
     /// The deadline the app computes itself.
     own_deadline: ObligationDeadline,
 }
@@ -189,6 +194,12 @@ pub(crate) struct KeptClaim {
 impl KeptClaim {
     pub(crate) fn view(&self) -> Result<ClaimView, AppError> {
         Ok(ClaimView::from_value(&self.view)?)
+    }
+
+    /// Time base for local evidence retention: the newest entry's time when known, otherwise
+    /// the observation time recorded for an entryless tombstone (Dispatch wire 6.8).
+    fn evidence_time_ms(&self) -> Option<u64> {
+        self.last_entry_ms.or(self.observed_at_ms)
     }
 }
 
@@ -426,7 +437,7 @@ impl App {
         };
         let view = kept.view()?;
         let keep_until_ms = if finished_or_failed(&view) {
-            keep_until(&view, kept.own_deadline, kept.last_entry_ms)
+            keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
         } else {
             None
         };
@@ -731,11 +742,15 @@ impl App {
             view: Value::Null,
             settled_proof: None,
             last_entry_ms: None,
+            observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
         });
         let step_held = kept.view().map_or(0, |v| v.step);
         if read.view.step >= step_held {
             kept.view = read.view.to_value();
+        }
+        if read.entries.is_empty() && kept.observed_at_ms.is_none() {
+            kept.observed_at_ms = Some(self.service_now());
         }
         for (entry, item) in read.entries.iter().zip(&answer.entries) {
             kept.last_entry_ms = Some(
@@ -982,13 +997,20 @@ impl App {
         let Ok(view) = kept.view() else {
             return Ok(None);
         };
+        let pin = pin_of(&view);
         let deletable = if finished_or_failed(&view) {
             deletable_from(&view, kept.last_entry_ms)
         } else {
             None
         };
         let now = self.service_now();
-        let honest = deletable.is_some_and(|from| now >= from);
+        // A finished claim pinned to "none" whose entries this app never saw (for example a
+        // SETTLED tombstone read by a second app): the app does not know the last entry's
+        // time, so a `404` cannot prove an early deletion (Dispatch spec 6.3, 10.2; Dispatch
+        // wire 6.8).
+        let unprovable_no_pin =
+            finished_or_failed(&view) && pin == Some(None) && kept.last_entry_ms.is_none();
+        let honest = deletable.is_some_and(|from| now >= from) || unprovable_no_pin;
         if !honest {
             return Err(self
                 .raise(Alarm::Rollback {
@@ -999,7 +1021,7 @@ impl App {
                 })
                 .await);
         }
-        let differs = match (pin_of(&view), kept.own_deadline) {
+        let differs = match (pin, kept.own_deadline) {
             (Some(Some(pinned)), ObligationDeadline::At(own)) => pinned != own,
             (Some(Some(_)), ObligationDeadline::NoDeadline) => true,
             (Some(None), ObligationDeadline::At(_)) => true,
@@ -1010,7 +1032,7 @@ impl App {
                 claim_key: *claim_key,
             });
         }
-        let keep_until_ms = keep_until(&view, kept.own_deadline, kept.last_entry_ms);
+        let keep_until_ms = keep_until(&view, kept.own_deadline, kept.evidence_time_ms());
         Ok(Some(ClaimEvidence {
             view,
             settled_proof: kept.settled_proof,
@@ -1050,7 +1072,8 @@ impl App {
                 if !finished_or_failed(&view) {
                     continue;
                 }
-                let Some(until) = keep_until(&view, kept.own_deadline, kept.last_entry_ms) else {
+                let Some(until) = keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
+                else {
                     continue;
                 };
                 if until < horizon {
@@ -1282,6 +1305,7 @@ impl App {
             view: Value::Null,
             settled_proof: None,
             last_entry_ms: None,
+            observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
         });
         let held = (kept.view.clone(), kept.settled_proof.clone());

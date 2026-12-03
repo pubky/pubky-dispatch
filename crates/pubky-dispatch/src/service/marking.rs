@@ -12,10 +12,13 @@
 mod recovery;
 
 use std::collections::HashMap;
+#[cfg(any(test, feature = "test-util"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use pubky_dispatch_core::{
     http::{IdentityDelivery, NoticeReason, RecoveryNotice, Uncompared, not_hosted_current},
@@ -46,6 +49,11 @@ const MARK_REFUSALS_LOGGED: usize = 1024;
 /// Maximum number of identities tracked for once-per-pending-state erasure settlement.
 const MAX_SETTLEMENT_ENTRIES: usize = 4096;
 
+/// Cooldown before retrying a transiently failed `EraseAgain` or `LeftoverMark` settlement
+/// so a single store error does not wedge the identity while repeated unauthenticated
+/// requests stay bounded (Dispatch spec 6.1; Dispatch wire 7.3, Tables 1 and 3).
+const DEFAULT_RETRY_COOLDOWN_MS: u64 = 5_000;
+
 /// A specific pending erasure state for one identity (Dispatch spec 6.1, Dispatch wire 7.3).
 /// Settlement runs once per distinct pending state rather than on every request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,20 +69,45 @@ pub(super) enum PendingErasureState {
     LeftoverMark { erased_at_ms: u64 },
 }
 
+impl PendingErasureState {
+    /// Whether a failed settlement of this pending state may be retried after the cooldown
+    /// rather than staying wedged until the next state change.
+    fn retryable(&self) -> bool {
+        matches!(self, Self::EraseAgain { .. } | Self::LeftoverMark { .. })
+    }
+}
+
 enum SettlementEntry {
     InFlight {
         done: Arc<tokio::sync::watch::Sender<bool>>,
     },
-    Tried(PendingErasureState),
+    Tried {
+        state: PendingErasureState,
+        tried_at: Option<Instant>,
+    },
 }
 
 /// Coalesces concurrent and repeated erasure-settlement attempts per pending state so
 /// unauthenticated requests cannot repeatedly take the identity lock (Dispatch spec 6.1;
 /// Dispatch wire 7.3, Tables 1 and 3).
-#[derive(Default)]
 pub(super) struct ErasureSettlement {
     entries: parking_lot::Mutex<HashMap<String, SettlementEntry>>,
     runs: AtomicU64,
+    retry_cooldown_ms: AtomicU64,
+    #[cfg(any(test, feature = "test-util"))]
+    fail_next_erase_again: AtomicBool,
+}
+
+impl Default for ErasureSettlement {
+    fn default() -> Self {
+        Self {
+            entries: parking_lot::Mutex::new(HashMap::new()),
+            runs: AtomicU64::new(0),
+            retry_cooldown_ms: AtomicU64::new(DEFAULT_RETRY_COOLDOWN_MS),
+            #[cfg(any(test, feature = "test-util"))]
+            fail_next_erase_again: AtomicBool::new(false),
+        }
+    }
 }
 
 pub(super) enum SettlementClaim<'a> {
@@ -111,9 +144,15 @@ impl SettlementGuard<'_> {
     }
 
     /// Mark this pending state tried without resolving, so further requests naming the same
-    /// pending state skip taking the identity lock.
-    pub(super) fn finish_unresolved(mut self) {
+    /// pending state skip taking the identity lock (until the retry cooldown for retryable
+    /// `EraseAgain`/`LeftoverMark` states).
+    pub(super) fn finish_unresolved(self) {
+        self.finish_unresolved_at(Instant::now());
+    }
+
+    fn finish_unresolved_at(mut self, now: Instant) {
         self.finished = true;
+        let tried_at = self.state.retryable().then_some(now);
         let mut map = self.settlement.entries.lock();
         if matches!(
             map.get(&self.identity),
@@ -124,7 +163,10 @@ impl SettlementGuard<'_> {
             }
             map.insert(
                 self.identity.clone(),
-                SettlementEntry::Tried(self.state.clone()),
+                SettlementEntry::Tried {
+                    state: self.state.clone(),
+                    tried_at,
+                },
             );
         }
         drop(map);
@@ -156,16 +198,31 @@ impl ErasureSettlement {
         identity: &str,
         state: PendingErasureState,
     ) -> SettlementClaim<'a> {
+        self.claim_at(identity, state, Instant::now())
+    }
+
+    fn claim_at<'a>(
+        &'a self,
+        identity: &str,
+        state: PendingErasureState,
+        now: Instant,
+    ) -> SettlementClaim<'a> {
+        let cooldown = Duration::from_millis(self.retry_cooldown_ms.load(Ordering::Relaxed));
         let mut map = self.entries.lock();
         if let Some(existing) = map.get(identity) {
             match existing {
-                SettlementEntry::Tried(tried) if *tried == state => {
+                SettlementEntry::Tried {
+                    state: tried,
+                    tried_at,
+                } if *tried == state
+                    && tried_at.is_none_or(|at| now.saturating_duration_since(at) < cooldown) =>
+                {
                     return SettlementClaim::AlreadyTried;
                 }
                 SettlementEntry::InFlight { done } => {
                     return SettlementClaim::Wait(done.subscribe());
                 }
-                SettlementEntry::Tried(_) => {}
+                SettlementEntry::Tried { .. } => {}
             }
         }
         if map.len() >= MAX_SETTLEMENT_ENTRIES {
@@ -192,7 +249,7 @@ impl ErasureSettlement {
     /// Clear any recorded unresolved settlement for `identity` once state changes.
     pub(super) fn clear(&self, identity: &str) {
         let mut map = self.entries.lock();
-        if matches!(map.get(identity), Some(SettlementEntry::Tried(_))) {
+        if matches!(map.get(identity), Some(SettlementEntry::Tried { .. })) {
             map.remove(identity);
         }
     }
@@ -203,10 +260,32 @@ impl ErasureSettlement {
         let mut map = self.entries.lock();
         if matches!(
             map.get(identity),
-            Some(SettlementEntry::Tried(PendingErasureState::Attempt(_)))
+            Some(SettlementEntry::Tried {
+                state: PendingErasureState::Attempt(_),
+                ..
+            })
         ) {
             map.remove(identity);
         }
+    }
+
+    /// Override the cooldown before retrying failed `EraseAgain`/`LeftoverMark` settlement,
+    /// for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) fn set_retry_cooldown(&self, cooldown: Duration) {
+        let ms = u64::try_from(cooldown.as_millis()).unwrap_or(u64::MAX);
+        self.retry_cooldown_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Inject a single transient failure on the next `erase_again` call, for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) fn fail_next_erase_again(&self) {
+        self.fail_next_erase_again.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) fn take_fail_next_erase_again(&self) -> bool {
+        self.fail_next_erase_again.swap(false, Ordering::Relaxed)
     }
 
     /// How many locked settlement runs started in this process, for tests.
@@ -524,6 +603,10 @@ impl Service {
     /// `503` when the erasure doesn't commit: nothing is served for the account, and the
     /// next request tries again.
     pub(super) async fn erase_again(&self, identity: &str) -> Result<(), ApiError> {
+        #[cfg(any(test, feature = "test-util"))]
+        if self.erasure_settlement.take_fail_next_erase_again() {
+            return Err(ApiError::unavailable("7.6: a temporary failure"));
+        }
         if !self.erase_restored(identity).await {
             return Err(ApiError::unavailable("7.6: a temporary failure"));
         }
@@ -1182,5 +1265,41 @@ mod settlement_tests {
             SettlementClaim::AlreadyTried
         ));
         assert_eq!(tracker.runs(), 1);
+    }
+
+    #[test]
+    fn test_erasure_settlement_retries_erase_again_and_leftover_after_cooldown() {
+        let tracker = ErasureSettlement::default();
+        let start = Instant::now();
+        let cooldown = Duration::from_millis(DEFAULT_RETRY_COOLDOWN_MS);
+
+        for state in [
+            PendingErasureState::EraseAgain {
+                account_created_at_ms: 10,
+                erased_at_ms: 20,
+            },
+            PendingErasureState::LeftoverMark { erased_at_ms: 30 },
+        ] {
+            let runs_before = tracker.runs();
+            match tracker.claim_at("carol", state.clone(), start) {
+                SettlementClaim::Run(guard) => guard.finish_unresolved_at(start),
+                _ => panic!("expected initial Run"),
+            }
+            assert_eq!(tracker.runs(), runs_before + 1);
+
+            // Within the cooldown, repeated requests hit AlreadyTried (anti-DoS bound).
+            assert!(matches!(
+                tracker.claim_at("carol", state.clone(), start + Duration::from_millis(1)),
+                SettlementClaim::AlreadyTried
+            ));
+            assert_eq!(tracker.runs(), runs_before + 1);
+
+            // Once the cooldown elapses, a later request retries and resolves cleanly.
+            match tracker.claim_at("carol", state.clone(), start + cooldown) {
+                SettlementClaim::Run(guard) => guard.finish_resolved(),
+                _ => panic!("expected retry Run after cooldown"),
+            }
+            assert_eq!(tracker.runs(), runs_before + 2);
+        }
     }
 }

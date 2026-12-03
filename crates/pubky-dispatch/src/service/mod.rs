@@ -740,6 +740,19 @@ impl Service {
         self.erasure_settlement.runs()
     }
 
+    /// Set the retry cooldown after a failed `EraseAgain`/`LeftoverMark` settlement, for
+    /// tests (Dispatch spec 6.1, Dispatch wire 7.3).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_erasure_retry_cooldown(&self, cooldown: std::time::Duration) {
+        self.erasure_settlement.set_retry_cooldown(cooldown);
+    }
+
+    /// Make the next `erase_again` attempt fail once with `503 unavailable`, for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_next_erase_again(&self) {
+        self.erasure_settlement.fail_next_erase_again();
+    }
+
     async fn serve(&self, request: DispatchRequest) -> DispatchResponse {
         // One reading gives both the time base and whether it is trusted, so nothing that
         // waits for trusted time runs on a base read without it.
@@ -825,9 +838,16 @@ impl Service {
         // across a restore; the mark was read before the account (Dispatch wire 7.3, "Trusted
         // time").
         let mark_floor_ms = judged.time_floor_ms();
-        let committed_ms = found
-            .as_ref()
-            .map(|found| found.committed_ms(self.run, mark_floor_ms));
+        // A restored account that predates an erasure record is treated as gone (Dispatch
+        // wire 7.3 Table 1 row 1 -> row "None"): never sign a response with its committed
+        // time, even when pre-authentication rate limiting skips locked erasure settlement.
+        let committed_ms = if judged.judgement.decision.erase_account_again {
+            None
+        } else {
+            found
+                .as_ref()
+                .map(|found| found.committed_ms(self.run, mark_floor_ms))
+        };
         // The identity's service time (step 3), which the checks before the lock that depend
         // on time take: the time base, or the last time it stamped where the time base is
         // earlier.
