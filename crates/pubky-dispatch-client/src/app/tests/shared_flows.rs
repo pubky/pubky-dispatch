@@ -7444,12 +7444,13 @@ async fn test_claims_non_settled_read_or_feed_entry_never_overwrites_kept_settle
         .keep_until_ms;
 
     // Advance past the tombstone deletion bound, sweep the tombstone, and have writer recreate
-    // the claim with a failed attempt -> FREE at step 2.
+    // the claim with a failed attempt -> FREE at step 2. Verify that retrying writer's own
+    // attempt after a lost answer still recognizes the kept entry (`repeated: true`).
     s.w.clock.set_ms(deadline + RECONCILIATION_MS + HOUR);
     assert!(writer.read_claim(&CLAIM).await.unwrap().is_none());
     let attempt2 = [9u8; 16];
     let later_deadline = deadline + RECONCILIATION_MS + 10 * DAY_MS;
-    writer
+    let first_attempt2 = writer
         .write_claim(
             ClaimOp::attempt(CLAIM, 0, attempt2, 3600, Some(later_deadline)),
             vec![],
@@ -7457,6 +7458,19 @@ async fn test_claims_non_settled_read_or_feed_entry_never_overwrites_kept_settle
         )
         .await
         .unwrap();
+    assert!(!first_attempt2.repeated);
+    let retried_attempt2 = writer
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, attempt2, 3600, Some(later_deadline)),
+            vec![],
+            ObligationDeadline::At(later_deadline),
+        )
+        .await
+        .unwrap();
+    assert!(
+        retried_attempt2.repeated,
+        "own attempt entry on recreated claim must stay kept for idempotent retry"
+    );
     writer
         .write_claim(
             ClaimOp::failed(CLAIM, 1, attempt2),
