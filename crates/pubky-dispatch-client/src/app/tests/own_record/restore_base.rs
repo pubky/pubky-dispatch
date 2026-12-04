@@ -1293,30 +1293,104 @@ async fn test_own_record_go_ahead_rows_close_the_gate_and_tell_the_cause() {
 
 #[tokio::test]
 async fn test_own_record_go_ahead_lost_while_its_rebuild_fails_is_told_again() {
-    // The host acknowledges `EntryUnverified` and goes on; a setter's commit fails, and the
-    // next call's rebuild fails reading the kept events. That call fails with the store's
-    // error, the rebuild stays due, and the call after it tells the cause again.
-    let w = World::new();
-    let store = fault_store();
-    let (mut app, _) = restored_with_go_ahead(&w, &store).await;
-    assert!(told(&mut app).await.is_empty());
-    store.fail_put_once(b"");
-    app.set_multi_device(true).await.unwrap_err();
-    store.fail_scan(crate::app::state::key::DUTY_PREFIX.as_bytes(), 2);
-    let first = app
-        .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
-        .await;
-    assert!(
-        matches!(&first, Err(AppError::Store(StoreError::Unavailable))),
-        "{first:?}"
-    );
-    not_now(
-        app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
-            .await,
-        "build_on_held_record",
-    );
-    assert_eq!(handed(&mut app), [RecordBaseCause::EntryUnverified]);
-    assert_eq!(told(&mut app).await, [RecordBaseCause::EntryUnverified]);
+    // At every duty scan of a rebuild (`next_duty`, `queue_unreported_duties`, and
+    // `go_ahead_lost`), both with every duty acknowledged and with an earlier duty still
+    // unacknowledged: a failed scan fails with `Store(Unavailable)`, leaves the rebuild due
+    // (`app.reload`) and the go-ahead lost, and the next call completes the rebuild and hands
+    // the fresh `EntryUnverified` reminder to the host.
+    use crate::app::GoAhead;
+    for acked in [true, false] {
+        for skip in 0..=2 {
+            let row = format!("acked={acked}, skip={skip}");
+            let w = World::new();
+            let store = fault_store();
+            let (mut app, _) = if acked {
+                restored_with_go_ahead(&w, &store).await
+            } else {
+                let (base, backup) = backed_up(&w).await;
+                let id = base.app_id();
+                drop(base);
+                let key = unverifiable_entry(&w, id);
+                let mut restored = App::restore(
+                    w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+                    w.protocol.clone(),
+                    publishing(),
+                    &backup,
+                )
+                .await
+                .unwrap();
+                restored.receive(None).await.unwrap();
+                restored.build_on_held_record().await.unwrap();
+                restored.take_events();
+                (restored, key)
+            };
+            let earlier_max = app
+                .unacknowledged_events()
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(AppEvent::id)
+                .map(|id| id.counter())
+                .max()
+                .unwrap_or(0);
+            if acked {
+                assert_eq!(earlier_max, 0, "{row}");
+            } else {
+                assert!(earlier_max > 0, "{row}: expected an unacknowledged duty");
+            }
+            store.fail_put_once(b"");
+            app.set_multi_device(true).await.unwrap_err();
+            assert!(app.reload, "{row}: failed commit must arm rebuild");
+            store.fail_scan(crate::app::state::key::DUTY_PREFIX.as_bytes(), skip);
+            let first = app
+                .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+                .await;
+            assert!(
+                matches!(&first, Err(AppError::Store(StoreError::Unavailable))),
+                "{row}: {first:?}"
+            );
+            assert!(
+                app.reload,
+                "{row}: rebuild must stay due after a failed duty scan"
+            );
+            assert!(
+                matches!(app.state.go_ahead, GoAhead::Lost { .. }),
+                "{row}: {:?}",
+                app.state.go_ahead
+            );
+            not_now(
+                app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+                    .await,
+                "build_on_held_record",
+            );
+            assert!(
+                !app.reload,
+                "{row}: rebuild must finish once the scan passes"
+            );
+            assert_eq!(app.state.go_ahead, GoAhead::None, "{row}");
+            let events = app.take_events();
+            let fresh_id = events
+                .iter()
+                .filter_map(|e| match e {
+                    AppEvent::RecordBaseUnread {
+                        id,
+                        cause: RecordBaseCause::EntryUnverified,
+                    } => Some(id.counter()),
+                    _ => None,
+                })
+                .max();
+            assert!(
+                fresh_id.is_some_and(|id| id > earlier_max),
+                "{row}: expected fresh EntryUnverified > {earlier_max}, got {events:?}"
+            );
+            assert!(
+                told(&mut app)
+                    .await
+                    .contains(&RecordBaseCause::EntryUnverified),
+                "{row}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

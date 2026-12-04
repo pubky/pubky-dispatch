@@ -4499,7 +4499,7 @@ impl App {
         self.events.push(AppEvent::IdentityUpdated {
             version: doc.version(),
         });
-        if doc.lists_removed(&me) {
+        if Self::own_unlisted_in(&doc, &me) {
             self.push_once(AppEvent::Removed);
             self.read_short = true;
             return Ok(Step::Stop);
@@ -4532,12 +4532,18 @@ impl App {
         Ok(Step::Pass)
     }
 
+    /// Whether `doc` gives app `me` no current standing: it lists the app in `removed` or in
+    /// neither `apps` nor `removed` (standing "none", Dispatch wire 3.8, Dispatch spec 3.4).
+    pub(crate) fn own_unlisted_in(doc: &IdentityDoc, me: &[u8; 16]) -> bool {
+        doc.lists_removed(me) || doc.listed_cert(me).is_none()
+    }
+
     /// Whether the newest own `identity.json` says the app isn't current at this service:
-    /// removed, or the identity moved to another generation, which the provider-change flow
-    /// follows.
+    /// removed or unlisted (standing "none", Dispatch wire 3.8), or the identity moved to
+    /// another generation, which the provider-change flow follows.
     pub(crate) fn not_current_here(&self) -> Option<AppEvent> {
         let doc = &self.state.own_doc;
-        if doc.lists_removed(&self.state.meta.app_id) {
+        if Self::own_unlisted_in(doc, &self.state.meta.app_id) {
             return Some(AppEvent::Removed);
         }
         (doc.generation() != self.state.meta.generation).then(|| AppEvent::ProviderChanged {
