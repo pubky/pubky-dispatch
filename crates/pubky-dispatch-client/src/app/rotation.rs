@@ -461,11 +461,21 @@ impl App {
             held.reg_time_ms = Some(at_ms);
             held.pending.clear();
             tx.put(&key::receive_key(n), held)?;
-            if was_pending && current == Some(n) && n > 0 {
-                self.state.rotation.last_ms = now;
-                self.state.rotation.opened_since = false;
-                self.state.rotation.due_now = false;
-                tx.put(key::ROTATION, &self.state.rotation)?;
+            if was_pending && current == Some(n) {
+                if n > 0 {
+                    self.state.rotation.last_ms = now;
+                    self.state.rotation.opened_since = false;
+                    self.state.rotation.due_now = false;
+                    tx.put(key::ROTATION, &self.state.rotation)?;
+                }
+                if let Some(restore) = self.state.restore.as_mut()
+                    && restore.key_checked
+                    && restore.own_key_n.is_none()
+                {
+                    restore.own_key_n = Some(n);
+                    restore.key_current = Some(false);
+                    tx.put(key::RESTORE, restore)?;
+                }
             }
             return Ok(RegistrationStep::Continue);
         }
@@ -645,24 +655,26 @@ impl App {
                     0
                 }
             };
+            // Persist the deferred post-cutoff restore state and `due_now` before calling
+            // `register(n)` so `key_registered` finishes the restore atomically in the
+            // registration's own transaction, and a store or network failure during
+            // `register(n)` retries via `maybe_rotate` without ever re-entering the generic
+            // restore branch with `key_current = Some(true)` (Dispatch spec 3.6, 12.4;
+            // Dispatch wire 6.2).
+            let mut tx = self.tx()?;
+            if let Some(state) = self.state.restore.as_mut() {
+                state.key_checked = true;
+                state.own_key_n = None;
+                state.key_current = Some(false);
+                tx.put(key::RESTORE, state)?;
+            }
+            self.state.rotation.due_now = true;
+            tx.put(key::ROTATION, &self.state.rotation)?;
+            self.commit(tx).await?;
             if !self.register(n).await? {
                 return Err(
                     Refusal::NotNow("another device registered a key meanwhile".into()).into(),
                 );
-            }
-            let registered_n = self.current_n();
-            let mut tx = self.tx()?;
-            let mut completed_restore = false;
-            if let Some(state) = self.state.restore.as_mut() {
-                state.key_checked = true;
-                state.own_key_n = registered_n;
-                state.key_current = Some(false);
-                tx.put(key::RESTORE, state)?;
-                completed_restore = true;
-            }
-            self.commit(tx).await?;
-            if completed_restore {
-                self.push_restore_question();
             }
             return Ok(());
         }

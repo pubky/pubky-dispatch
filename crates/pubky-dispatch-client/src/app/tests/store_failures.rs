@@ -3470,3 +3470,121 @@ async fn test_certificate_adoption_unknown_save_reloads_exact_record() {
     assert_eq!(w.dispatch.app(&id).record, Some(signed));
     assert!(app.state.pending_record.is_none());
 }
+
+#[tokio::test]
+async fn test_restore_cutoff_registration_store_failure_keeps_own_key_n_and_key_current_false() {
+    // Regression test for the `holds_listed` post-cutoff branch in `check_key_after_restore`:
+    // if the store fails when committing `key_registered(n)` after the service already accepted
+    // the fresh key `n = 4` above cutoff `highest_n = 3`, the next `receive()` must recover
+    // `own_key_n = Some(4)` and `key_current = Some(false)` instead of falling into the generic
+    // branch with `own_key_n = Some(n_floor + 1)` and `key_current = Some(true)` (Dispatch spec
+    // 3.6, 12.4; Dispatch wire 6.2).
+    let w = World::new();
+    let request = w.approve(&app_keys("wallet"), &["sample-a", "sample-b"]);
+    let mut wallet = App::join(w.env(), w.protocol.clone(), World::config(), request)
+        .await
+        .unwrap();
+    let me = wallet.app_id();
+    let old_backup = wallet.backup().await.unwrap();
+
+    // Rotate through n = 1, 2, 3 after the backup.
+    for expected_n in 1..=3 {
+        w.clock.advance_ms(1_000);
+        assert!(wallet.rotate().await.unwrap());
+        assert!(wallet.state.receive_keys.contains_key(&expected_n));
+    }
+
+    // Deliver a scope-removing renewal (`["sample-a", "sample-b"]` -> `["sample-a"]`) and close
+    // the old cert so the service cuts off receive key `n = 3` (`current: None, highest_n: 3`).
+    w.clock.advance_ms(1_000);
+    let old_cert = wallet.cert().clone();
+    let renewed = super::flows::renew_listed(&w, &wallet);
+    let until = w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    w.next_doc(|body| {
+        body.renewed
+            .retain(|r| !(r.app_id == me && r.cert == old_cert.hash()));
+        body.renewed
+            .push(pubky_dispatch_core::records::RenewedCert {
+                app_id: me,
+                cert: old_cert.hash(),
+                until: Some(until),
+            });
+    });
+    assert!(w.dispatch.app(&me).receive_key.is_none());
+    // Have `wallet` adopt the reduced certificate (and deliver `app.put`) without registering
+    // a new receive key yet, then carry its adopted cert/record/identity onto `old_backup` so
+    // the restored app enters `holds_listed` with `n_floor = 0`, discovers `highest_n = 3` via
+    // `409` to register `n = 4`, and walks `n = 1..3` in the feed afterward.
+    wallet.refresh_identity().await.unwrap();
+    let mut tx = wallet.tx().unwrap();
+    wallet
+        .note_renewal(renewed.signed(), (1, w.dispatch.tip_seq()), &mut tx)
+        .unwrap();
+    wallet.commit(tx).await.unwrap();
+    wallet.adopt_renewal(None).await.unwrap();
+    assert_eq!(wallet.cert().hash(), renewed.hash());
+    assert!(w.dispatch.app(&me).receive_key.is_none());
+    let adopted_backup = wallet.backup().await.unwrap();
+    drop(wallet);
+
+    let mut reduced_backup = old_backup;
+    reduced_backup.cert = adopted_backup.cert;
+    reduced_backup.record = adopted_backup.record;
+    reduced_backup.own_doc = adopted_backup.own_doc;
+
+    // Restore onto a `FaultStore` and fail the `key_registered(4)` commit (`key::CURSOR` is
+    // written only in `key_registered`, after the service has already accepted `n = 4`).
+    let inner = Arc::new(MemoryStore::new());
+    let store = Arc::new(FaultStore::new(inner.clone(), StoreFault::None));
+    let mut restored = App::restore(
+        w.env_on(store.clone()),
+        Arc::new(SampleProtocol::default()),
+        World::config(),
+        &reduced_backup,
+    )
+    .await
+    .unwrap();
+    store.fail_put_once(crate::app::state::key::CURSOR.as_bytes());
+
+    assert!(matches!(
+        restored.receive(None).await,
+        Err(AppError::Store(StoreError::Unavailable))
+    ));
+    // The service already accepted `n = 4`, while local state rolled back to deferred
+    // `key_checked = true, own_key_n = None, key_current = Some(false)`.
+    assert_eq!(
+        w.dispatch.app(&me).receive_key.as_ref().map(|r| {
+            pubky_dispatch_core::records::ReceiveKeyRecord::verify(r, &renewed)
+                .unwrap()
+                .n()
+        }),
+        Some(4)
+    );
+    // Check the persisted store directly: `key_registered(4)`'s transaction rolled back, so
+    // the store holds the pre-register deferred state (`key_checked = true, own_key_n = None,
+    // key_current = Some(false)`), and `restored` is marked for reload.
+    assert!(restored.reload);
+    let reloaded = App::load(
+        w.env_on(inner.clone()),
+        Arc::new(SampleProtocol::default()),
+        World::config(),
+        me,
+    )
+    .await
+    .unwrap();
+    let mid_restore = reloaded.state.restore.as_ref().expect("restore state");
+    assert!(mid_restore.key_checked);
+    assert_eq!(mid_restore.own_key_n, None);
+    assert_eq!(mid_restore.key_current, Some(false));
+
+    // Next receive recovers via `maybe_rotate` (`409` with own key `n = 4`), setting
+    // `own_key_n = Some(4)` and `key_current = Some(false)` with no false `Compromise` alarm.
+    restored.receive(None).await.unwrap();
+    assert!(restored.alarm().is_none(), "alarm: {:?}", restored.alarm());
+    let done = restored.state.restore.as_ref().expect("restore state");
+    assert!(done.key_checked);
+    assert_eq!(done.own_key_n, Some(4));
+    assert_eq!(done.key_current, Some(false));
+    assert!(restored.state.receive_keys.contains_key(&4));
+    assert_eq!(restored.restore_question(), vec![1, 2, 3]);
+}
