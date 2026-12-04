@@ -45,7 +45,7 @@ use pubky_dispatch_client::ClientError;
 use super::clients::{RequestClient, Target};
 use super::erasure::withdraw_reminders;
 use super::revocation::UserConfirmed;
-use super::{Room, Signer, gate};
+use super::{Signer, gate};
 use crate::alert::{Alert, Source};
 use crate::error::{RecordsFault, Refusal, Result, SignerError};
 use crate::state::{self, DeliverStep, Flow, RecoveryEnrollment, Service, SignerState};
@@ -422,23 +422,29 @@ impl Signer {
                 )))?;
             body.generation = generation;
             body.recovery_from = Some(lost);
-            return Self::measured(&self.state, body, None, Room::Cap);
+            return Self::measured_recovery(&self.state, body);
         };
         let owed = self.owed_in(base)?;
-        self.next_body_on(
-            base,
-            |body| {
-                body.generation = generation;
-                body.recovery_from = Some(lost);
-                body.inbox = Inbox::new(origin, service_key);
-                // Every lost generation's key is left out (wire 3.3): nothing resolves it.
-                body.service_keys.retain(|entry| entry.generation > lost);
-                for app in &owed {
-                    body.close_renewals(app, until);
-                }
-            },
-            Room::Cap,
-        )
+        let version = base
+            .version()
+            .max(self.state.signed_through)
+            .checked_add(1)
+            .ok_or(SignerError::Records(RecordsFault::Invariant(
+                "the version can't go higher",
+            )))?;
+        let mut body = base.body().clone();
+        body.version = version;
+        body.signer = self.state.install;
+        body.generation = generation;
+        body.recovery_from = Some(lost);
+        body.inbox = Inbox::new(origin, service_key);
+        // Every lost generation's key is left out (wire 3.3): nothing resolves it.
+        body.service_keys.retain(|entry| entry.generation > lost);
+        for app in &owed {
+            body.close_renewals(app, until);
+        }
+        Self::apply_earlier_distrust(&self.state, &mut body);
+        Self::measured_recovery(&self.state, body)
     }
 
     /// Continue only this recovery's preparation or original signed enrollment.

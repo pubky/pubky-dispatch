@@ -320,7 +320,7 @@ impl Signer {
         alerts.extend(found.alerts);
         let batches = self.sign_batches(&key, newest.generation(), ops)?;
         let mut before_sizing = 0;
-        let next = self.next_version(&key, |body| {
+        let next = self.next_version_closing(&key, |body| {
             remove_from_document(body, &removing);
             body.renewed.retain(|r| held.contains(&r.cert));
             before_sizing = body.renewed.len();
@@ -336,7 +336,9 @@ impl Signer {
         }
         let (doc, flow) = next?;
         let mut state = self.state.clone();
-        if doc.body().renewed.len() < before_sizing {
+        if let Some(over) = Self::over_limit(&state, doc.body(), super::SizeCheck::Growing)? {
+            state.warn_size(over.bytes as u64, over.limit as u64);
+        } else if doc.body().renewed.len() < before_sizing {
             let size = super::version_size(&state, doc.signed(), Some(newest.hash()))?;
             state.warn_size(size.bytes as u64, size.limit as u64);
         }
@@ -731,7 +733,7 @@ impl Signer {
         if !newest.body().removed.iter().any(|r| r.app_id == app_id) {
             return Err(Refusal::NotRemoved.into());
         }
-        self.new_version(|body| {
+        self.new_version_closing(|body| {
             body.removed.retain(|r| r.app_id != app_id);
             body.renewed.retain(|r| r.app_id != app_id);
         })

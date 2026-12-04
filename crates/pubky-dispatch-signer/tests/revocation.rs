@@ -1294,16 +1294,24 @@ async fn test_removal_restore_keeps_the_same_closures_at_the_size_limit() {
     });
     let signed = IdentityDoc::sign(&world.key, expected.clone()).unwrap();
 
-    // Fill the enrollment with purged IDs until it fits this subset with headroom, but
-    // cannot carry one more closure (Dispatch wire 3.3, 3.7, 7.1).
+    // Fill the enrollment with purged IDs until the conservatively priced subset fits with
+    // headroom, but cannot carry one more closure (Dispatch wire 3.3, 3.7, 7.1).
+    let mut priced_expected = expected.clone();
+    priced_expected.version = pubky_dispatch_core::json::MAX_INT;
+    priced_expected.data_epoch = pubky_dispatch_core::json::MAX_INT;
+    let priced_signed = IdentityDoc::sign(&world.key, priced_expected).unwrap();
     let mut reserved = vec![survivor.keys.app_id_bytes(), lower, higher];
     reserved.extend((0..7_000_u128).map(u128::to_be_bytes));
     let limit = pubky_dispatch_core::http::body_cap("POST", "/v1/enroll").unwrap();
     let lengths: Vec<_> = (ids.len() + 1..=reserved.len()).collect();
     let fits = lengths.partition_point(|&n| {
-        Enrollment::max_request_len(&expected.policy, Some(signed.signed()), &reserved[..n])
-            .unwrap()
-            + 32
+        Enrollment::max_request_len(
+            &expected.policy,
+            Some(priced_signed.signed()),
+            &reserved[..n],
+        )
+        .unwrap()
+            + 16
             <= limit
     });
     assert!(fits > 0 && fits < lengths.len());

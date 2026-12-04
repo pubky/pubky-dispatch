@@ -815,9 +815,28 @@ impl Signer {
     /// version whose document went out in a flow that was dropped is never signed again
     /// (Dispatch spec 4.3, 13.2).
     async fn new_version(&mut self, change: impl FnOnce(&mut IdentityBody)) -> Result<IdentityDoc> {
+        self.new_version_in(change, SizeCheck::Growing).await
+    }
+
+    /// As [`Signer::new_version`], for a non-growing change (such as purging a removed app)
+    /// that must still run while a future cooperative move's enrollment lacks room
+    /// (Dispatch spec 19 question 26; Dispatch wire 3.3).
+    async fn new_version_closing(
+        &mut self,
+        change: impl FnOnce(&mut IdentityBody),
+    ) -> Result<IdentityDoc> {
+        self.new_version_in(change, SizeCheck::LeaveRemovalRoom)
+            .await
+    }
+
+    async fn new_version_in(
+        &mut self,
+        change: impl FnOnce(&mut IdentityBody),
+        check: SizeCheck,
+    ) -> Result<IdentityDoc> {
         self.ready().await?;
         let key = self.signing_key()?;
-        let (doc, flow) = self.next_version(&key, change)?;
+        let (doc, flow) = self.next_version_in(&key, change, check)?;
         drop(key);
         let mut state = self.state.clone();
         state.signed_through = doc.version();
@@ -968,37 +987,38 @@ impl Signer {
     }
 
     /// The next version, built from the newest with `change` and signed with `key`, and the
-    /// flow that delivers it, for a change that adds content: it keeps [`CAP_HEADROOM`] under
-    /// the cap, a removal after dropping what history it must (Dispatch wire 3.3). Nothing is
-    /// committed.
+    /// flow that delivers it, for a change that grows the document: both the conservatively
+    /// priced delivery and a future move's enrollment keep [`CAP_HEADROOM`] under their caps
+    /// (Dispatch spec 19 question 26; Dispatch wire 3.3, 3.7). Nothing is committed.
     pub(crate) fn next_version(
         &self,
         key: &SigningKey,
         change: impl FnOnce(&mut IdentityBody),
     ) -> Result<(IdentityDoc, Flow)> {
-        self.next_version_in(key, change, Room::Headroom)
+        self.next_version_in(key, change, SizeCheck::Growing)
     }
 
-    /// As [`Signer::next_version`], for a version that adds no content to what is signed
-    /// already: a closing of renewals, an epoch completion, a restore's next version. Measured
-    /// against the plain cap, since the headroom kept when that content was signed is there
-    /// for exactly this: a digit more of `version` or `data_epoch`.
+    /// As [`Signer::next_version`], for a non-growing version: a closing of renewals, an epoch
+    /// completion, a restore's next version, dropping unheld entries, or a removal. Every
+    /// non-removal version still leaves a removal its room (conservatively priced delivery with
+    /// [`CAP_HEADROOM`]), without requiring room for a future cooperative move's enrollment
+    /// (Dispatch spec 19 question 26; Dispatch wire 3.3).
     pub(crate) fn next_version_closing(
         &self,
         key: &SigningKey,
         change: impl FnOnce(&mut IdentityBody),
     ) -> Result<(IdentityDoc, Flow)> {
-        self.next_version_in(key, change, Room::Cap)
+        self.next_version_in(key, change, SizeCheck::LeaveRemovalRoom)
     }
 
     fn next_version_in(
         &self,
         key: &SigningKey,
         change: impl FnOnce(&mut IdentityBody),
-        room: Room,
+        check: SizeCheck,
     ) -> Result<(IdentityDoc, Flow)> {
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
-        let body = self.next_body_on(&newest, change, room)?;
+        let body = self.next_body_on(&newest, change, check)?;
         let doc = IdentityDoc::sign(key, body)?;
         let flow = Flow::Deliver {
             account: self.newest_account()?,
@@ -1011,16 +1031,16 @@ impl Signer {
     }
 
     /// The body of the next version built on `base` with `change`, at a version above both
-    /// `base`'s and every version this install signed. A removal keeps the history that
-    /// fits the caps with [`CAP_HEADROOM`] (Dispatch wire 3.3). Other changes use `room`.
-    /// Nothing is signed.
+    /// `base`'s and every version this install signed. A removal drops closed entries of
+    /// removed apps as needed and signs whenever its own delivery fits (Dispatch wire 3.3).
+    /// Other changes use `check`. Nothing is signed.
     fn next_body_on(
         &self,
         base: &IdentityDoc,
         change: impl FnOnce(&mut IdentityBody),
-        room: Room,
+        check: SizeCheck,
     ) -> Result<IdentityBody> {
-        Self::body_on(&self.state, base, change, room)
+        Self::body_on(&self.state, base, change, check)
     }
 
     /// Whether the newest version names a certificate, of an app it lists or in `renewed`,
@@ -1052,7 +1072,7 @@ impl Signer {
         state: &SignerState,
         base: &IdentityDoc,
         change: impl FnOnce(&mut IdentityBody),
-        room: Room,
+        check: SizeCheck,
     ) -> Result<IdentityBody> {
         let version = base
             .version()
@@ -1069,8 +1089,7 @@ impl Signer {
         if body.removed.len() > base.body().removed.len() {
             return Self::select_removal_entries(state, body, base.hash());
         }
-        // Measured as a delivery built on `base`, which a recovery's `null` is no longer than.
-        Self::measured(state, body, Some(base.hash()), room)
+        Self::measured(state, body, check)
     }
 
     fn apply_earlier_distrust(state: &SignerState, body: &mut IdentityBody) {
@@ -1087,15 +1106,13 @@ impl Signer {
         }
     }
 
-    /// `body`, once measured against the cap with `room` as a delivery built on `prev`, for
-    /// the records `state`. Nothing is signed.
-    fn measured(
+    /// `body`, once checked against `check` for the records `state`. Nothing is signed.
+    pub(super) fn measured(
         state: &SignerState,
         body: IdentityBody,
-        prev: Option<[u8; 32]>,
-        room: Room,
+        check: SizeCheck,
     ) -> Result<IdentityBody> {
-        if let Some(measure) = Self::over_limit(state, &body, prev, room)? {
+        if let Some(measure) = Self::over_limit(state, &body, check)? {
             return Err(Refusal::IdentityTooLarge {
                 body: measure.body,
                 bytes: u64::try_from(measure.bytes).unwrap_or(u64::MAX),
@@ -1106,37 +1123,68 @@ impl Signer {
         Ok(body)
     }
 
-    /// The first body over its budget with all open renewals closed (Dispatch wire 3.3, 3.7, 7.1).
-    fn over_limit(
+    /// `body` for a provider-loss recovery, judged only by its own two requests: its loss
+    /// enrollment without `identity_doc` against `POST /enroll`'s cap, and its conservatively
+    /// priced delivery leaving removal room against `PUT /identity`'s cap; never by a
+    /// projected cooperative move (Dispatch spec 12.6 step 1; Dispatch wire 3.3, 3.7, 7.1).
+    pub(super) fn measured_recovery(
+        state: &SignerState,
+        body: IdentityBody,
+    ) -> Result<IdentityBody> {
+        if let Some(measure) = loss_enrollment_measure(state, &body)?
+            && over_cap(measure.bytes, measure.limit, 0)
+        {
+            return Err(Refusal::IdentityTooLarge {
+                body: measure.body,
+                bytes: u64::try_from(measure.bytes).unwrap_or(u64::MAX),
+                limit: u64::try_from(measure.limit).unwrap_or(u64::MAX),
+            }
+            .into());
+        }
+        Self::measured(state, body, SizeCheck::LeaveRemovalRoom)
+    }
+
+    /// The first body over its budget under `check`, with conservative pricing: full `prev`
+    /// hash, `version` and `data_epoch` at `2^53 - 1`, open renewals closed, and
+    /// [`CAP_HEADROOM`] under each checked cap (Dispatch spec 19 question 26; Dispatch wire
+    /// 3.3, 3.7, 7.1).
+    pub(super) fn over_limit(
         state: &SignerState,
         body: &IdentityBody,
-        prev: Option<[u8; 32]>,
-        room: Room,
+        check: SizeCheck,
     ) -> Result<Option<Measure>> {
-        let mut closed = body.clone();
-        for entry in &mut closed.renewed {
-            // Every time is written at the same length, three fraction digits (wire 1.6).
-            entry.until.get_or_insert(0);
+        let priced = priced_for_removal(body);
+        if let Some(measure) = delivery_measure(&priced, FULL_PREV)?
+            && over_cap(measure.bytes, measure.limit, CAP_HEADROOM)
+        {
+            return Ok(Some(measure));
         }
-        Ok(measures(state, &closed, prev)?
-            .into_iter()
-            .find(|m| over_cap(m.bytes, m.limit, room)))
+        if check == SizeCheck::Growing
+            && let Some(measure) = move_enrollment_measure(state, &priced)?
+            && over_cap(measure.bytes, measure.limit, CAP_HEADROOM)
+        {
+            return Ok(Some(measure));
+        }
+        Ok(None)
     }
 
     /// Keep the longest history that fits after removal, dropping the earliest closures of
     /// removed apps and preserving the signed order of the rest (Dispatch wire 3.3, 3.7, 7.1).
-    /// A removal is measured as a version that adds content is, with [`CAP_HEADROOM`] kept:
-    /// the versions built on it, a closing, an epoch completion, a restore's own version or
-    /// a purge, are measured the same way and so still fit.
+    /// First tries to fit both the conservatively priced delivery and a future move's
+    /// enrollment with [`CAP_HEADROOM`]. If dropping every eligible closed entry still leaves
+    /// a future move's enrollment over cap, drops only as many entries as needed for the
+    /// conservatively priced delivery (or, failing that, the removal's own `PUT /identity`
+    /// delivery) to fit, rather than discarding history that buys no fit: missing move room is
+    /// an alert (`IdentityNearLimit`), never a refusal.
     fn select_removal_entries(
         state: &SignerState,
         mut body: IdentityBody,
         prev: [u8; 32],
     ) -> Result<IdentityBody> {
-        let fits = |body: &IdentityBody| -> Result<bool> {
-            Ok(Self::over_limit(state, body, Some(prev), Room::Headroom)?.is_none())
+        let fits_growing = |body: &IdentityBody| -> Result<bool> {
+            Ok(Self::over_limit(state, body, SizeCheck::Growing)?.is_none())
         };
-        if fits(&body)? {
+        if fits_growing(&body)? {
             return Ok(body);
         }
         let removed: BTreeSet<_> = body.removed.iter().map(|r| r.app_id).collect();
@@ -1162,20 +1210,56 @@ impl Signer {
                     .filter_map(|(index, r)| (!dropped.contains(&index)).then_some(*r)),
             );
         };
-        // Dropping one more entry can only shorten both bodies. Find the first count that fits.
-        let (mut low, mut high) = (0, order.len());
-        while low < high {
-            let mid = low.midpoint(high);
-            keep_after(&mut body, mid);
-            if fits(&body)? {
-                high = mid;
-            } else {
-                low = mid + 1;
+        // Dropping one more entry can only shorten both bodies. Find the smallest drop count
+        // that satisfies `fits`, returning `true` when one exists.
+        let min_drops = |body: &mut IdentityBody,
+                         fits: &dyn Fn(&IdentityBody) -> Result<bool>|
+         -> Result<bool> {
+            let (mut low, mut high) = (0, order.len());
+            while low < high {
+                let mid = low.midpoint(high);
+                keep_after(body, mid);
+                if fits(body)? {
+                    high = mid;
+                } else {
+                    low = mid + 1;
+                }
             }
+            keep_after(body, low);
+            fits(body)
+        };
+        if min_drops(&mut body, &fits_growing)? {
+            return Ok(body);
         }
-        keep_after(&mut body, low);
-        // If even the empty eligible subset is too large, report the limiting body.
-        Self::measured(state, body, Some(prev), Room::Headroom)
+        // A future move's enrollment can't be brought under its cap even with every eligible
+        // closed entry dropped. Keep as much history as fits the removal's own conservatively
+        // priced delivery (often dropping nothing) and sign with `IdentityNearLimit` (Dispatch
+        // spec 19 question 26; Dispatch wire 3.3).
+        let fits_delivery = |body: &IdentityBody| -> Result<bool> {
+            Ok(Self::over_limit(state, body, SizeCheck::LeaveRemovalRoom)?.is_none())
+        };
+        if min_drops(&mut body, &fits_delivery)? {
+            return Ok(body);
+        }
+        // If even the conservatively priced delivery doesn't fit, keep as much history as fits
+        // the removal's actual `PUT /identity` cap.
+        let fits_actual_delivery = |body: &IdentityBody| -> Result<bool> {
+            Ok(!delivery_measure(body, Some(prev))?.is_some_and(|m| over_cap(m.bytes, m.limit, 0)))
+        };
+        if min_drops(&mut body, &fits_actual_delivery)? {
+            return Ok(body);
+        }
+        if let Some(measure) = delivery_measure(&body, Some(prev))?
+            && over_cap(measure.bytes, measure.limit, 0)
+        {
+            return Err(Refusal::IdentityTooLarge {
+                body: measure.body,
+                bytes: u64::try_from(measure.bytes).unwrap_or(u64::MAX),
+                limit: u64::try_from(measure.limit).unwrap_or(u64::MAX),
+            }
+            .into());
+        }
+        Ok(body)
     }
 
     /// Refuse every signing call while another install is the signer (Dispatch spec 4.3).
@@ -2506,67 +2590,133 @@ pub(super) struct Measure {
     pub(super) limit: usize,
 }
 
-/// Every body the version `body`, built on `prev`, must later fit in, for the records
-/// `state`, each with its own cap (Dispatch wire 3.7, 7.1): its delivery, `PUT /identity`, and
-/// a move's enrollment carrying it, `POST /enroll`, with every App ID revoked, those of
-/// `state` and of the version's `removed`, and those of the apps it lists, as if revoked
-/// already, at the longest origin a Dispatch may have, since the one a move goes to isn't known
-/// yet. The one measure both the check before signing and the near-limit alert use. The
-/// delivery is measured as sent, byte for byte; the enrollment is an upper bound, above a
-/// real move's by the listed apps' IDs, so committing their tombstones adds no further IDs.
-/// The version's signed form is measured from its body, with a signature of the length
-/// every signature has.
+/// Full-width `prev` hash (43 base64url characters) used to price deliveries conservatively
+/// so a later version building on a document never grows past the budget through `prev`
+/// changing from `null` to a hash (Dispatch wire 3.3).
+const FULL_PREV: Option<[u8; 32]> = Some([0; 32]);
+
+/// `body` priced conservatively for a future removal: `version` and `data_epoch` at the widest
+/// JSON integer (`2^53 - 1`) and every open `renewed` entry closed (Dispatch spec 19 question
+/// 26; Dispatch wire 3.3).
+pub(super) fn priced_for_removal(body: &IdentityBody) -> IdentityBody {
+    let mut priced = body.clone();
+    priced.version = pubky_dispatch_core::json::MAX_INT;
+    priced.data_epoch = pubky_dispatch_core::json::MAX_INT;
+    for entry in &mut priced.renewed {
+        // Every time is written at the same length, three fraction digits (wire 1.6).
+        entry.until.get_or_insert(0);
+    }
+    priced
+}
+
+/// A signed form of `body`, as long as a real signed one: every signature is 64 bytes.
+fn signed_placeholder(body: &IdentityBody) -> Result<SignedDoc> {
+    Ok(SignedDoc {
+        body: pubky_dispatch_core::enc::b64(&body.to_json()?),
+        sig: pubky_dispatch_core::enc::b64(&[0; 64]),
+    })
+}
+
+/// The delivery (`PUT /identity`) measure of `body` built on `prev`, byte for byte.
+pub(super) fn delivery_measure(
+    body: &IdentityBody,
+    prev: Option<[u8; 32]>,
+) -> Result<Option<Measure>> {
+    let Some(limit) = identity_limit() else {
+        return Ok(None);
+    };
+    let doc = signed_placeholder(body)?;
+    let delivery = IdentityDelivery {
+        identity: doc,
+        prev,
+    };
+    Ok(Some(Measure {
+        body: SizedBody::Delivery,
+        bytes: delivery.to_json().len(),
+        limit,
+    }))
+}
+
+/// The future cooperative move's enrollment (`POST /enroll`) measure carrying `body` and every
+/// revoked App ID (those in `state.tombstones`, `body.removed`, and `body.apps` as if revoked
+/// already), at the longest origin a Dispatch may have (Dispatch wire 3.7, 7.1).
+pub(super) fn move_enrollment_measure(
+    state: &SignerState,
+    body: &IdentityBody,
+) -> Result<Option<Measure>> {
+    let Some(limit) = enrollment_limit() else {
+        return Ok(None);
+    };
+    let doc = signed_placeholder(body)?;
+    let mut revoked = state.tombstones.clone();
+    revoked.extend(body.removed.iter().map(|removed| removed.app_id));
+    // And every app the version lists, as if revoked already: a later removal moves its
+    // App ID into `revoked_apps`, which an enrollment carries whatever the version shrinks
+    // to, and a tombstone committed before its removal is signed, as a revocation commits
+    // it, adds nothing then. So the measure is an upper bound, by these IDs.
+    revoked.extend(body.apps.iter().map(|listed| listed.app_id));
+    revoked.sort_unstable();
+    revoked.dedup();
+    Ok(Some(Measure {
+        body: SizedBody::Enrollment,
+        bytes: Enrollment::max_request_len(&body.policy, Some(&doc), &revoked)?,
+        limit,
+    }))
+}
+
+/// A provider-loss enrollment (`POST /enroll`) measure without `identity_doc`: tombstones not
+/// listed in `body.apps`, matching what recovery actually sends (Dispatch spec 12.6 step 1;
+/// Dispatch wire 3.7, 7.1).
+pub(super) fn loss_enrollment_measure(
+    state: &SignerState,
+    body: &IdentityBody,
+) -> Result<Option<Measure>> {
+    let Some(limit) = enrollment_limit() else {
+        return Ok(None);
+    };
+    let mut revoked: Vec<[u8; 16]> = state
+        .tombstones
+        .iter()
+        .copied()
+        .filter(|app| body.apps.iter().all(|listed| listed.app_id != *app))
+        .collect();
+    revoked.sort_unstable();
+    revoked.dedup();
+    Ok(Some(Measure {
+        body: SizedBody::Enrollment,
+        bytes: Enrollment::max_request_len(&body.policy, None, &revoked)?,
+        limit,
+    }))
+}
+
+/// Every body the version `body`, built on `prev`, may carry, for the records `state`, each
+/// with its own cap (Dispatch wire 3.7, 7.1): its delivery, `PUT /identity`, and a move's
+/// enrollment carrying it, `POST /enroll`.
 pub(super) fn measures(
     state: &SignerState,
     body: &IdentityBody,
     prev: Option<[u8; 32]>,
 ) -> Result<Vec<Measure>> {
-    // A signed form of `json`, as long as a signed one: every signature is 64 bytes.
-    let carried = |json: &[u8]| SignedDoc {
-        body: pubky_dispatch_core::enc::b64(json),
-        sig: pubky_dispatch_core::enc::b64(&[0; 64]),
-    };
-    let doc = carried(&body.to_json()?);
     let mut measured = Vec::new();
-    if let Some(limit) = identity_limit() {
-        let delivery = IdentityDelivery {
-            identity: doc.clone(),
-            prev,
-        };
-        measured.push(Measure {
-            body: SizedBody::Delivery,
-            bytes: delivery.to_json().len(),
-            limit,
-        });
+    if let Some(delivery) = delivery_measure(body, prev)? {
+        measured.push(delivery);
     }
-    if let Some(limit) = enrollment_limit() {
-        let mut revoked = state.tombstones.clone();
-        revoked.extend(body.removed.iter().map(|removed| removed.app_id));
-        // And every app the version lists, as if revoked already: a later removal moves its
-        // App ID into `revoked_apps`, which an enrollment carries whatever the version
-        // shrinks to, and a tombstone committed before its removal is signed, as a revocation
-        // commits it, adds nothing then. So the measure is an upper bound, by these IDs.
-        revoked.extend(body.apps.iter().map(|listed| listed.app_id));
-        revoked.sort_unstable();
-        revoked.dedup();
-        measured.push(Measure {
-            body: SizedBody::Enrollment,
-            bytes: Enrollment::max_request_len(&body.policy, Some(&doc), &revoked)?,
-            limit,
-        });
+    if let Some(enrollment) = move_enrollment_measure(state, body)? {
+        measured.push(enrollment);
     }
     Ok(measured)
 }
 
-/// The measure of the version signed as `doc`, built on `prev`, that comes nearest its cap,
-/// for the near-limit alert ([`measures`]).
+/// The measure of the version signed as `doc`, priced conservatively with [`priced_for_removal`]
+/// and [`FULL_PREV`], that comes nearest its cap, for the near-limit alert ([`measures`]).
 pub(super) fn version_size(
     state: &SignerState,
     doc: &SignedDoc,
-    prev: Option<[u8; 32]>,
+    _prev: Option<[u8; 32]>,
 ) -> Result<Measure> {
     let verified = IdentityDoc::verify(doc, &state.identity)?;
-    measures(state, verified.body(), prev)?
+    let priced = priced_for_removal(verified.body());
+    measures(state, &priced, FULL_PREV)?
         .into_iter()
         // The larger share of its cap, compared without division.
         .max_by(|a, b| {
@@ -2579,11 +2729,9 @@ pub(super) fn version_size(
         )))
 }
 
-/// Room kept under the cap for what a later version adds to one measured now without any
-/// change of content: a digit more of `version`, and of `data_epoch` in a rotation, as each
-/// rolls over (99 to 100), and the closing's own `version`. A few bytes once encoded (Dispatch
-/// wire 2.2); without it, a version signed at the cap leaves its closing over it, and an owed
-/// reduction closing then blocks every signing step.
+/// Room kept under the cap on top of conservative counter and `prev` pricing so a later
+/// removal, closing, or generation increment never crosses the cap through comma or base64
+/// padding changes (Dispatch spec 19 question 26; Dispatch wire 3.3, 3.7).
 const CAP_HEADROOM: usize = 16;
 
 /// The most certificates one call renews by itself, the soonest to expire first: the rest are
@@ -2641,22 +2789,22 @@ pub(crate) const DELETION_CHECKS_PER_RUN: usize = 32;
 /// step in progress finishes its unit of work; each step's own work is bounded too.
 pub(crate) const RUN_DUE_STEPS_MS: u64 = 30_000;
 
-/// How much room a version must leave under the cap.
+/// What size rules a version must satisfy before the signer signs it
+/// (Dispatch spec 12.5, 12.6, 19 question 26; Dispatch wire 3.3, 3.7, 7.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Room {
-    /// A version that adds content keeps [`CAP_HEADROOM`].
-    Headroom,
-    /// A version that only closes or completes what is signed already may use the headroom.
-    Cap,
+pub(super) enum SizeCheck {
+    /// A version that grows the document (or a cooperative move): both the conservatively priced
+    /// delivery and a future move's enrollment keep [`CAP_HEADROOM`] under their caps.
+    Growing,
+    /// A non-growing, non-removal version (a closing of renewals, an epoch completion, a
+    /// restore's next version, an at-service key recovery, a purge, a hand-over offer): the
+    /// conservatively priced delivery keeps [`CAP_HEADROOM`] under its cap so any subsequent
+    /// removal fits, without requiring room for a future cooperative move's enrollment.
+    LeaveRemovalRoom,
 }
 
-/// Whether a delivery of `bytes` is too close to the cap `limit` to sign: over it, or, for a
-/// version that adds content, within [`CAP_HEADROOM`] of it (Dispatch wire 7.1).
-fn over_cap(bytes: usize, limit: usize, room: Room) -> bool {
-    let headroom = match room {
-        Room::Headroom => CAP_HEADROOM,
-        Room::Cap => 0,
-    };
+/// Whether `bytes` exceeds `limit` after reserving `headroom` bytes (Dispatch wire 7.1).
+fn over_cap(bytes: usize, limit: usize, headroom: usize) -> bool {
     bytes.saturating_add(headroom) > limit
 }
 
@@ -3005,12 +3153,12 @@ mod tests {
     #[test]
     fn test_identity_cap_keeps_its_headroom() {
         let limit = identity_limit().unwrap();
-        assert!(!over_cap(limit - CAP_HEADROOM, limit, Room::Headroom));
-        assert!(over_cap(limit - CAP_HEADROOM + 1, limit, Room::Headroom));
-        assert!(over_cap(limit, limit, Room::Headroom));
-        // A closing may use the headroom, not more.
-        assert!(!over_cap(limit, limit, Room::Cap));
-        assert!(over_cap(limit + 1, limit, Room::Cap));
+        assert!(!over_cap(limit - CAP_HEADROOM, limit, CAP_HEADROOM));
+        assert!(over_cap(limit - CAP_HEADROOM + 1, limit, CAP_HEADROOM));
+        assert!(over_cap(limit, limit, CAP_HEADROOM));
+        // Plain cap allows up to `limit`, not more.
+        assert!(!over_cap(limit, limit, 0));
+        assert!(over_cap(limit + 1, limit, 0));
     }
 
     /// A removal's state and body at version 99,999 and data epoch 99: `listed` apps listed,
@@ -3064,33 +3212,52 @@ mod tests {
             .collect()
     }
 
-    /// The removals at the edge of the cap: for each URL pad, which moves the edge across
-    /// every byte of a tombstone's width, the most tombstones with which the removal is
-    /// still signed, and the body it keeps (Dispatch wire 3.3).
+    /// The removals at the edge of the move-enrollment cap: for each URL pad, which moves the
+    /// edge across every byte of a tombstone's width, the most tombstones with which the
+    /// removal still fits `SizeCheck::Growing`, and the body it keeps (Dispatch wire 3.3).
+    /// With one tombstone more, dropping entries cannot bring a future move's enrollment under
+    /// cap, so the removal is still signed (never refused for a future move) and keeps all of
+    /// `[6; 16]`'s closed entries because the conservatively priced delivery already fits.
     fn removals_at_the_cap(listed: u128) -> Vec<(SignerState, IdentityBody)> {
         let prev = [8; 32];
         (0..48)
             .map(|pad| {
                 let (mut state, body) = removal_at_roll_over(listed, pad);
-                let signed = |state: &SignerState| {
-                    Signer::select_removal_entries(state, body.clone(), prev).is_ok()
+                let fits_move = |state: &SignerState| {
+                    let kept = Signer::select_removal_entries(state, body.clone(), prev).unwrap();
+                    Signer::over_limit(state, &kept, SizeCheck::Growing)
+                        .unwrap()
+                        .is_none()
                 };
                 let (mut low, mut high): (u128, u128) = (1, 12_000);
                 while low < high {
                     let mid = (low + high).div_ceil(2);
                     state.tombstones = tombstones(mid);
-                    if signed(&state) {
+                    if fits_move(&state) {
                         low = mid;
                     } else {
                         high = mid - 1;
                     }
                 }
                 assert!(low > 1 && low < 12_000, "pad {pad}");
+                // One tombstone over the move cap: dropping buys no enrollment fit while the
+                // conservatively priced delivery already fits, so all closed entries of `[6; 16]`
+                // are kept and `SizeCheck::Growing` still reports the enrollment over cap.
                 state.tombstones = tombstones(low + 1);
+                let over = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
+                assert_eq!(over.renewed, body.renewed, "pad {pad}");
                 assert!(matches!(
-                    Signer::select_removal_entries(&state, body.clone(), prev),
-                    Err(SignerError::Refused(Refusal::IdentityTooLarge { .. }))
+                    Signer::over_limit(&state, &over, SizeCheck::Growing).unwrap(),
+                    Some(Measure {
+                        body: SizedBody::Enrollment,
+                        ..
+                    })
                 ));
+                assert_eq!(
+                    Signer::over_limit(&state, &over, SizeCheck::LeaveRemovalRoom).unwrap(),
+                    None,
+                    "pad {pad}"
+                );
                 state.tombstones = tombstones(low);
                 let kept = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
                 (state, kept)
@@ -3100,15 +3267,20 @@ mod tests {
 
     #[test]
     fn test_removal_leaves_room_for_its_restore_at_a_counter_roll_over() {
-        // A restore signs the removal again as its own version, 100,000, a digit longer,
-        // measured as a closing is. It fits whatever the removal kept (Dispatch wire 3.3,
-        // 3.13).
+        // A restore signs the removal again as its own version, 100,000, a digit longer. With
+        // conservative counter pricing it fits both `LeaveRemovalRoom` and `Growing` whatever
+        // the removal kept (Dispatch wire 3.3, 3.13).
         for listed in [0, 50] {
             for (state, kept) in removals_at_the_cap(listed) {
                 let mut own = kept;
                 own.version += 1;
                 assert_eq!(
-                    Signer::over_limit(&state, &own, Some([9; 32]), Room::Cap).unwrap(),
+                    Signer::over_limit(&state, &own, SizeCheck::LeaveRemovalRoom).unwrap(),
+                    None,
+                    "{listed} listed"
+                );
+                assert_eq!(
+                    Signer::over_limit(&state, &own, SizeCheck::Growing).unwrap(),
                     None,
                     "{listed} listed"
                 );
@@ -3118,11 +3290,10 @@ mod tests {
 
     #[test]
     fn test_removal_at_the_cap_leaves_room_for_the_versions_after_it() {
-        // After a removal signed at the edge of the cap: the closing of the open renewal and
-        // an epoch completion, each measured against the plain cap, and a purge of the
-        // removed app, which keeps the headroom, all fit (Dispatch wire 3.3, 3.7).
+        // After a removal signed at the edge of the cap: the closing of the open renewal,
+        // an epoch completion, and a purge of the removed app all fit both `LeaveRemovalRoom`
+        // and `Growing` (Dispatch wire 3.3, 3.7).
         for (state, kept) in removals_at_the_cap(50) {
-            let prev = Some([9; 32]);
             let mut closing = kept.clone();
             closing.version += 1;
             for entry in &mut closing.renewed {
@@ -3135,13 +3306,13 @@ mod tests {
             purge.version += 1;
             purge.removed.retain(|r| r.app_id != [6; 16]);
             purge.renewed.retain(|r| r.app_id != [6; 16]);
-            for (version, room) in [
-                (&closing, Room::Cap),
-                (&completion, Room::Cap),
-                (&purge, Room::Headroom),
-            ] {
+            for version in [&closing, &completion, &purge] {
                 assert_eq!(
-                    Signer::over_limit(&state, version, prev, room).unwrap(),
+                    Signer::over_limit(&state, version, SizeCheck::LeaveRemovalRoom).unwrap(),
+                    None
+                );
+                assert_eq!(
+                    Signer::over_limit(&state, version, SizeCheck::Growing).unwrap(),
                     None
                 );
             }
@@ -3366,5 +3537,294 @@ mod tests {
         let mut state = SignerState::new([1; 32], [2; 16]);
         state.taking_over = true;
         assert_eq!(status_of(&state), SignerStatus::TakingOver);
+    }
+
+    /// Build a body padded right up to `SizeCheck::LeaveRemovalRoom` (conservatively priced
+    /// delivery within `CAP_HEADROOM` of `PUT /identity`'s 256 KiB cap), starting at version 1,
+    /// data_epoch 1, with two listed apps (one with an open renewal, one with no renewal
+    /// history at all) and `removed` closed renewals.
+    fn body_at_delivery_boundary() -> (SignerState, IdentityBody) {
+        let key = pubky_dispatch_core::keys::IdentityKey::from_secret([3; 32]);
+        let app_a = [0x11; 16];
+        let app_b = [0x22; 16];
+        let mut body = IdentityBody::first(
+            key.public(),
+            [4; 16],
+            Inbox {
+                url: "https://dispatch.example".into(),
+                service_key: [5; 32],
+            },
+            IdentityPolicy::default(),
+        );
+        body.apps.push(pubky_dispatch_core::records::ListedApp {
+            app_id: app_a,
+            cert: [0xA1; 32],
+        });
+        body.apps.push(pubky_dispatch_core::records::ListedApp {
+            app_id: app_b,
+            cert: [0xB1; 32],
+        });
+        // `app_a` has an open renewal; `app_b` has none.
+        body.renewed
+            .push(pubky_dispatch_core::records::RenewedCert {
+                app_id: app_a,
+                cert: [0xA0; 32],
+                until: None,
+            });
+        let limit = identity_limit().unwrap();
+        let state = SignerState::new(key.public(), [4; 16]);
+        // Binary search the maximum number of closed renewals of `app_a` that still leaves
+        // removal room, then pad the inbox URL to reach within a few bytes of the exact edge.
+        let with_entries = |count: u32| {
+            let mut candidate = body.clone();
+            for n in 0..count {
+                let mut cert = [0u8; 32];
+                cert[..4].copy_from_slice(&n.to_be_bytes());
+                candidate
+                    .renewed
+                    .push(pubky_dispatch_core::records::RenewedCert {
+                        app_id: app_a,
+                        cert,
+                        until: Some(1_700_000_000_000),
+                    });
+            }
+            candidate
+        };
+        let (mut low, mut high) = (0u32, 2_000u32);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let candidate = with_entries(mid);
+            if Signer::over_limit(&state, &candidate, SizeCheck::LeaveRemovalRoom)
+                .unwrap()
+                .is_none()
+            {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let mut at_edge = with_entries(low);
+        // Fine-tune with inbox URL length so priced delivery sits right at `limit - CAP_HEADROOM`.
+        for pad in (1..=180usize).rev() {
+            let mut labels = Vec::new();
+            let mut rem = pad;
+            for ch in ['a', 'b', 'c'] {
+                if rem == 0 {
+                    break;
+                }
+                let len = rem.min(60);
+                labels.push(ch.to_string().repeat(len));
+                rem -= len;
+            }
+            labels.push("example".into());
+            let url = format!("https://{}", labels.join("."));
+            at_edge.inbox.url = url;
+            let priced = priced_for_removal(&at_edge);
+            let bytes = delivery_measure(&priced, FULL_PREV).unwrap().unwrap().bytes;
+            if bytes + CAP_HEADROOM <= limit {
+                assert!(
+                    limit - (bytes + CAP_HEADROOM) <= 12,
+                    "expected near exact delivery boundary, slack = {}",
+                    limit - (bytes + CAP_HEADROOM)
+                );
+                return (state, at_edge);
+            }
+        }
+        panic!("could not reach delivery boundary")
+    }
+
+    #[test]
+    fn test_conservative_pricing_leaves_room_for_removal_at_max_counters() {
+        // A non-removal version at the exact `SizeCheck::LeaveRemovalRoom` boundary (starting
+        // at version 1, data_epoch 1, prev: None) still leaves enough room for a subsequent
+        // removal of an app with zero renewal history, even with `version` and `data_epoch`
+        // jumped all the way to `MAX_INT` and a full 43-char `prev` hash (Dispatch spec 19
+        // question 26; Dispatch wire 3.3).
+        let (state, at_edge) = body_at_delivery_boundary();
+        assert_eq!(
+            Signer::over_limit(&state, &at_edge, SizeCheck::LeaveRemovalRoom).unwrap(),
+            None
+        );
+        // One more entry pushes conservatively priced delivery past `LeaveRemovalRoom`.
+        let mut over = at_edge.clone();
+        over.renewed
+            .push(pubky_dispatch_core::records::RenewedCert {
+                app_id: [0x11; 16],
+                cert: [0xFF; 32],
+                until: Some(1_700_000_000_000),
+            });
+        assert!(matches!(
+            Signer::over_limit(&state, &over, SizeCheck::LeaveRemovalRoom).unwrap(),
+            Some(Measure {
+                body: SizedBody::Delivery,
+                ..
+            })
+        ));
+
+        // Remove `app_b` (zero renewal history) at maximum counters and full `prev` hash.
+        let mut removed = at_edge;
+        removed.version = pubky_dispatch_core::json::MAX_INT;
+        removed.data_epoch = pubky_dispatch_core::json::MAX_INT;
+        removed.apps.retain(|a| a.app_id != [0x22; 16]);
+        removed
+            .removed
+            .push(pubky_dispatch_core::records::RemovedApp {
+                app_id: [0x22; 16],
+                distrust_from: pubky_dispatch_core::time::MAX_TIME_MS,
+            });
+        let selected = Signer::select_removal_entries(&state, removed, [7; 32]).unwrap();
+        let delivery = delivery_measure(&selected, Some([7; 32])).unwrap().unwrap();
+        assert!(delivery.bytes <= delivery.limit);
+        // Even with the other app's open renewal closed, delivery still leaves removal room.
+        assert_eq!(
+            Signer::over_limit(&state, &selected, SizeCheck::LeaveRemovalRoom).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_boundary_every_version_kind() {
+        // Exercise the exact boundary (pass vs refuse) for each version kind: approval,
+        // renewal opening, renewal closing, epoch completion, at-service key recovery,
+        // restore, purge, hand-over offer, provider-loss recovery, and removal (Dispatch spec
+        // 12.5, 12.6, 12.8, 19 question 26; Dispatch wire 3.3, 3.7).
+        let (state, at_delivery_edge) = body_at_delivery_boundary();
+        let key = pubky_dispatch_core::keys::IdentityKey::from_secret([3; 32]);
+        let base_doc = IdentityDoc::sign(&key, at_delivery_edge.clone()).unwrap();
+
+        // At the delivery edge (~256 KiB delivery), MoveEnrollment is far over 256 KiB.
+        assert!(matches!(
+            Signer::over_limit(&state, &at_delivery_edge, SizeCheck::Growing).unwrap(),
+            Some(Measure {
+                body: SizedBody::Enrollment,
+                ..
+            })
+        ));
+
+        // 1. Approval (Growing): refused on Enrollment when move enrollment exceeds cap.
+        let mut approval = at_delivery_edge.clone();
+        approval.apps.push(pubky_dispatch_core::records::ListedApp {
+            app_id: [0x33; 16],
+            cert: [0xC1; 32],
+        });
+        assert!(matches!(
+            Signer::measured(&state, approval, SizeCheck::Growing),
+            Err(SignerError::Refused(Refusal::IdentityTooLarge {
+                body: SizedBody::Delivery,
+                ..
+            }))
+        ));
+
+        // 2. Renewal opening (Growing): refused when over budget.
+        let mut renewal_open = at_delivery_edge.clone();
+        renewal_open
+            .renewed
+            .push(pubky_dispatch_core::records::RenewedCert {
+                app_id: [0x22; 16],
+                cert: [0xB0; 32],
+                until: None,
+            });
+        assert!(matches!(
+            Signer::measured(&state, renewal_open, SizeCheck::Growing),
+            Err(SignerError::Refused(Refusal::IdentityTooLarge {
+                body: SizedBody::Delivery,
+                ..
+            }))
+        ));
+
+        // 3. Renewal closing (LeaveRemovalRoom): passes even with MoveEnrollment over cap.
+        let closed = Signer::body_on(
+            &state,
+            &base_doc,
+            |b| {
+                for entry in &mut b.renewed {
+                    entry.until.get_or_insert(1_800_000_000_000);
+                }
+            },
+            SizeCheck::LeaveRemovalRoom,
+        )
+        .unwrap();
+        assert!(closed.renewed.iter().all(|r| r.until.is_some()));
+
+        // 4. Epoch completion (LeaveRemovalRoom): passes even with MoveEnrollment over cap.
+        let epoch_done = Signer::body_on(
+            &state,
+            &base_doc,
+            |b| b.data_epoch += 1,
+            SizeCheck::LeaveRemovalRoom,
+        )
+        .unwrap();
+        assert_eq!(epoch_done.data_epoch, 2);
+
+        // 5. Restore & 6. At-service key recovery & 7. Hand-over sending check
+        // (LeaveRemovalRoom): all pass at the delivery edge even when MoveEnrollment is over cap.
+        let restored =
+            Signer::body_on(&state, &base_doc, |_| {}, SizeCheck::LeaveRemovalRoom).unwrap();
+        assert_eq!(restored.version, 2);
+        Signer::measured(
+            &state,
+            at_delivery_edge.clone(),
+            SizeCheck::LeaveRemovalRoom,
+        )
+        .unwrap();
+
+        // 8. Removal (select_removal_entries): passes at the delivery edge even when
+        // MoveEnrollment is over cap and `app_b` has zero renewal history to drop.
+        let removed = Signer::body_on(
+            &state,
+            &base_doc,
+            |b| {
+                b.apps.retain(|a| a.app_id != [0x22; 16]);
+                b.removed.push(pubky_dispatch_core::records::RemovedApp {
+                    app_id: [0x22; 16],
+                    distrust_from: 1_800_000_000_000,
+                });
+                b.data_epoch += 1;
+            },
+            SizeCheck::LeaveRemovalRoom,
+        )
+        .unwrap();
+        let removed_doc = IdentityDoc::sign(&key, removed).unwrap();
+
+        // 9. Purge (LeaveRemovalRoom): passes after removal even while MoveEnrollment is over cap.
+        let purged = Signer::body_on(
+            &state,
+            &removed_doc,
+            |b| b.removed.retain(|r| r.app_id != [0x22; 16]),
+            SizeCheck::LeaveRemovalRoom,
+        )
+        .unwrap();
+        assert!(purged.removed.is_empty());
+
+        // 10. Provider-loss recovery (measured_recovery): passes at delivery edge with
+        // MoveEnrollment over cap; refuses when loss enrollment itself exceeds 256 KiB; refuses
+        // when recovery delivery exceeds `LeaveRemovalRoom`.
+        let mut recovery = at_delivery_edge.clone();
+        recovery.generation = 2;
+        recovery.recovery_from = Some(1);
+        // Same-length origin passes (delivery fits LeaveRemovalRoom, loss enrollment is tiny).
+        Signer::measured_recovery(&state, recovery.clone()).unwrap();
+        // Longer origin pushes delivery past LeaveRemovalRoom -> refused on Delivery.
+        let mut long_recovery = recovery.clone();
+        long_recovery.inbox.url = format!("https://{}.example", "z".repeat(120));
+        assert!(matches!(
+            Signer::measured_recovery(&state, long_recovery),
+            Err(SignerError::Refused(Refusal::IdentityTooLarge {
+                body: SizedBody::Delivery,
+                ..
+            }))
+        ));
+        // Too many tombstones pushes loss enrollment past 256 KiB -> refused on Enrollment.
+        let mut huge_tombstones = state;
+        for n in 0..7_000u128 {
+            huge_tombstones.tombstones.push((10_000 + n).to_be_bytes());
+        }
+        assert!(matches!(
+            Signer::measured_recovery(&huge_tombstones, recovery),
+            Err(SignerError::Refused(Refusal::IdentityTooLarge {
+                body: SizedBody::Enrollment,
+                ..
+            }))
+        ));
     }
 }

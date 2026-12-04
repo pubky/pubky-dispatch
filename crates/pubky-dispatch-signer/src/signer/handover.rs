@@ -122,6 +122,14 @@ impl Signer {
                 install: doc.body().signer,
             });
         }
+        // Check that the handed-over document leaves a removal its room before sealing the offer
+        // (Dispatch spec 12.8, 19 question 26; Dispatch wire 3.3). The receiving signer always
+        // takes the document so an identity is never stranded.
+        Self::measured(
+            &self.state,
+            doc.body().clone(),
+            super::SizeCheck::LeaveRemovalRoom,
+        )?;
         let cert_hash = doc.listed_cert(&to_app).ok_or(Refusal::NotListed)?;
         // Current in spec 3.4's sense, and served: its certificate hasn't expired at the
         // Dispatch's signed time.
