@@ -745,18 +745,29 @@ impl App {
             observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
         });
-        let step_held = kept.view().map_or(0, |v| v.step);
-        if read.view.step >= step_held {
+        let held_view = kept.view();
+        let held_settled = held_view
+            .as_ref()
+            .is_ok_and(|v| v.status == ClaimStatus::Settled);
+        let step_held = held_view.map_or(0, |v| v.step);
+        // Once this app has seen a claim SETTLED, never let a non-SETTLED view (such as a
+        // recreated FREE claim at step >= step_held) overwrite the kept SETTLED view or bump
+        // its entry/observation timestamps, while still keeping returned entries and writers
+        // (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+        let preserve_settled = held_settled && read.view.status != ClaimStatus::Settled;
+        if !preserve_settled && read.view.step >= step_held {
             kept.view = read.view.to_value();
         }
-        if read.entries.is_empty() && kept.observed_at_ms.is_none() {
+        if !preserve_settled && read.entries.is_empty() && kept.observed_at_ms.is_none() {
             kept.observed_at_ms = Some(self.service_now());
         }
         for (entry, item) in read.entries.iter().zip(&answer.entries) {
-            kept.last_entry_ms = Some(
-                kept.last_entry_ms
-                    .map_or(entry.at_ms, |t| t.max(entry.at_ms)),
-            );
+            if !preserve_settled {
+                kept.last_entry_ms = Some(
+                    kept.last_entry_ms
+                        .map_or(entry.at_ms, |t| t.max(entry.at_ms)),
+                );
+            }
             tx.put(
                 &entry_key(claim_key, entry.step),
                 &KeptEntry {
@@ -1309,8 +1320,16 @@ impl App {
             own_deadline: ObligationDeadline::NotKnown,
         });
         let held = (kept.view.clone(), kept.settled_proof.clone());
-        let held_step = kept.view().map_or(0, |v| v.step);
-        if view.step >= held_step {
+        let held_view = kept.view();
+        let held_settled = held_view
+            .as_ref()
+            .is_ok_and(|v| v.status == ClaimStatus::Settled);
+        let held_step = held_view.map_or(0, |v| v.step);
+        // Once this app holds a SETTLED view for the claim, a non-SETTLED entry must not
+        // overwrite the kept SETTLED view or advance `last_entry_ms`, while still recording
+        // the entry, `own_deadline`, and writer (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+        let preserve_settled = held_settled && view.status != ClaimStatus::Settled;
+        if !preserve_settled && view.step >= held_step {
             kept.view = view.to_value();
         }
         if view.status == ClaimStatus::Settled {
@@ -1320,7 +1339,9 @@ impl App {
         // kept batch's answer, then its item in the feed), changes nothing.
         let changed = held != (kept.view.clone(), kept.settled_proof.clone());
         let at = proof.envelope().server_time;
-        kept.last_entry_ms = Some(kept.last_entry_ms.map_or(at, |t| t.max(at)));
+        if !preserve_settled {
+            kept.last_entry_ms = Some(kept.last_entry_ms.map_or(at, |t| t.max(at)));
+        }
         if let Some(deadline) = deadline {
             kept.own_deadline = deadline;
         }
