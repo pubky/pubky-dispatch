@@ -745,35 +745,44 @@ impl App {
             observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
         });
-        let step_held = kept.view().map_or(0, |v| v.step);
-        if read.view.step >= step_held {
-            kept.view = read.view.to_value();
-        }
-        if read.entries.is_empty() && kept.observed_at_ms.is_none() {
-            kept.observed_at_ms = Some(self.service_now());
-        }
-        for (entry, item) in read.entries.iter().zip(&answer.entries) {
-            kept.last_entry_ms = Some(
-                kept.last_entry_ms
-                    .map_or(entry.at_ms, |t| t.max(entry.at_ms)),
-            );
-            tx.put(
-                &entry_key(claim_key, entry.step),
-                &KeptEntry {
-                    op: item.op.clone(),
-                    proof: item.proof.clone(),
-                    seq: item.seq,
-                },
-            )?;
-            self.note_entry_writer(&item.op, &mut tx).await?;
-            let state = TransitionProof::peek(&item.proof)
-                .ok()
-                .and_then(|p| ClaimView::from_value(&p.body().state).ok());
-            if state.is_some_and(|s| s.status == ClaimStatus::Settled) {
-                kept.settled_proof = Some(item.proof.clone());
+        let held_view = kept.view();
+        let held_settled = held_view
+            .as_ref()
+            .is_ok_and(|v| v.status == ClaimStatus::Settled);
+        let step_held = held_view.map_or(0, |v| v.step);
+        // Once this app has seen a claim SETTLED, never let a non-SETTLED view (such as a
+        // recreated FREE claim at step >= step_held) overwrite the kept SETTLED view or bump
+        // its entry/observation timestamps (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+        if !held_settled || read.view.status == ClaimStatus::Settled {
+            if read.view.step >= step_held {
+                kept.view = read.view.to_value();
             }
+            if read.entries.is_empty() && kept.observed_at_ms.is_none() {
+                kept.observed_at_ms = Some(self.service_now());
+            }
+            for (entry, item) in read.entries.iter().zip(&answer.entries) {
+                kept.last_entry_ms = Some(
+                    kept.last_entry_ms
+                        .map_or(entry.at_ms, |t| t.max(entry.at_ms)),
+                );
+                tx.put(
+                    &entry_key(claim_key, entry.step),
+                    &KeptEntry {
+                        op: item.op.clone(),
+                        proof: item.proof.clone(),
+                        seq: item.seq,
+                    },
+                )?;
+                self.note_entry_writer(&item.op, &mut tx).await?;
+                let state = TransitionProof::peek(&item.proof)
+                    .ok()
+                    .and_then(|p| ClaimView::from_value(&p.body().state).ok());
+                if state.is_some_and(|s| s.status == ClaimStatus::Settled) {
+                    kept.settled_proof = Some(item.proof.clone());
+                }
+            }
+            tx.put(&claim_key_of(claim_key), &kept)?;
         }
-        tx.put(&claim_key_of(claim_key), &kept)?;
         // Any read of the claim is the read again a stub asked for (Dispatch wire 7.5).
         tx.delete(&reread_key(claim_key))?;
         self.commit(tx).await?;
@@ -1309,7 +1318,18 @@ impl App {
             own_deadline: ObligationDeadline::NotKnown,
         });
         let held = (kept.view.clone(), kept.settled_proof.clone());
-        let held_step = kept.view().map_or(0, |v| v.step);
+        let held_view = kept.view();
+        let held_settled = held_view
+            .as_ref()
+            .is_ok_and(|v| v.status == ClaimStatus::Settled);
+        let held_step = held_view.map_or(0, |v| v.step);
+        if held_settled && view.status != ClaimStatus::Settled {
+            // Once this app holds a SETTLED view for the claim, a non-SETTLED feed entry
+            // (such as another app's attempt/failed on a recreated claim) must not overwrite
+            // the kept SETTLED view or advance its timestamps (Dispatch spec 6.3, 10.2;
+            // Dispatch wire 6.8).
+            return Ok(());
+        }
         if view.step >= held_step {
             kept.view = view.to_value();
         }

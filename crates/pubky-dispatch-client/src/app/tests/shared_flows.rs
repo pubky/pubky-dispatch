@@ -7397,6 +7397,103 @@ async fn test_claims_reader_of_pin_to_none_tombstone_gets_no_alarm_on_honest_404
 }
 
 #[tokio::test]
+async fn test_claims_non_settled_read_or_feed_entry_never_overwrites_kept_settled_view() {
+    // Once an app holds a kept SETTLED view (even proofless from reading a tombstone), neither
+    // a later `read_claim` returning a recreated FREE claim at step >= held nor feed entries
+    // (`receive` -> `feed_claim_entry` -> `keep_entry`) may overwrite that kept SETTLED view or
+    // bump its timestamps (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+    use pubky_dispatch_core::claims::RECONCILIATION_MS;
+    let s = Setup::new();
+    let mut writer = s.join("writer").await;
+    let mut reader_by_read = s.join("reader-a").await;
+    let mut reader_by_feed = s.join("reader-b").await;
+    let deadline = START + HOUR;
+
+    // Writer opens an attempt and settles it into a step-2 tombstone.
+    writer
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(deadline)),
+            vec![],
+            ObligationDeadline::At(deadline),
+        )
+        .await
+        .unwrap();
+    writer
+        .write_claim(
+            ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+            vec![],
+            ObligationDeadline::At(deadline),
+        )
+        .await
+        .unwrap();
+
+    // Both readers only read the SETTLED tombstone (proofless SETTLED view at step 2).
+    for reader in [&mut reader_by_read, &mut reader_by_feed] {
+        let read = reader.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(read.view.status, ClaimStatus::Settled);
+        assert_eq!(read.view.step, 2);
+        let ev = reader.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(ev.view.status, ClaimStatus::Settled);
+        assert!(ev.settled_proof.is_none());
+    }
+    let orig_keep_until = reader_by_read
+        .claim_evidence(&CLAIM)
+        .await
+        .unwrap()
+        .unwrap()
+        .keep_until_ms;
+
+    // Advance past the tombstone deletion bound, sweep the tombstone, and have writer recreate
+    // the claim with a failed attempt -> FREE at step 2.
+    s.w.clock.set_ms(deadline + RECONCILIATION_MS + HOUR);
+    assert!(writer.read_claim(&CLAIM).await.unwrap().is_none());
+    let attempt2 = [9u8; 16];
+    let later_deadline = deadline + RECONCILIATION_MS + 10 * DAY_MS;
+    writer
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, attempt2, 3600, Some(later_deadline)),
+            vec![],
+            ObligationDeadline::At(later_deadline),
+        )
+        .await
+        .unwrap();
+    writer
+        .write_claim(
+            ClaimOp::failed(CLAIM, 1, attempt2),
+            vec![],
+            ObligationDeadline::At(later_deadline),
+        )
+        .await
+        .unwrap();
+
+    // 1. Direct `read_claim` returns the service's FREE view at step 2, while kept evidence
+    // stays SETTLED at step 2 with its original retention bound untouched.
+    let fresh = reader_by_read.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(fresh.view.status, ClaimStatus::Free);
+    assert_eq!(fresh.view.step, 2);
+    let kept_after_read = reader_by_read
+        .claim_evidence(&CLAIM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept_after_read.view.status, ClaimStatus::Settled);
+    assert_eq!(kept_after_read.view.step, 2);
+    assert_eq!(kept_after_read.keep_until_ms, orig_keep_until);
+
+    // 2. Routine `receive()` walking the recreated FREE entries in the feed likewise leaves the
+    // kept SETTLED view and its original retention bound intact.
+    reader_by_feed.receive(None).await.unwrap();
+    let kept_after_feed = reader_by_feed
+        .claim_evidence(&CLAIM)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept_after_feed.view.status, ClaimStatus::Settled);
+    assert_eq!(kept_after_feed.view.step, 2);
+    assert_eq!(kept_after_feed.keep_until_ms, orig_keep_until);
+}
+
+#[tokio::test]
 async fn test_claims_missing_before_its_window_is_a_rollback() {
     let s = Setup::new();
     let (mut app, deadline) = settled(&s).await;
