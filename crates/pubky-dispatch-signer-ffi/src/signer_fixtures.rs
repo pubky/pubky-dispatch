@@ -8,17 +8,22 @@ use crate::{
     protocol,
 };
 use pubky_dispatch_client::{
-    clock::TestClock,
+    clock::{Clock, TestClock},
     store::StoreHandle,
     testing::{Fault, START_MS, ScriptedDispatch},
     transport::{HttpConfig, MockTransport},
 };
 use pubky_dispatch_core::{
     keys::{AppKeys, IdentityKey},
-    records::{AppRequest, AppRequestBody, AuthRequest, app_record_path},
+    ops::OpKind,
+    records::{AppRecord, AppRecordBody, AppRequest, AppRequestBody, AuthRequest, app_record_path},
 };
 use pubky_dispatch_signer::{Homeserver, IdentitySecret, Protocols, SignerEnv};
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    sync::{Arc, Mutex, PoisonError},
+};
 use zeroize::Zeroize;
 
 const ENROLL: &str = "/v1/enroll";
@@ -31,6 +36,7 @@ pub struct FixtureService {
     clock: Arc<TestClock>,
     homeserver: Arc<dyn Homeserver>,
     protocols: Protocols,
+    joined: Arc<Mutex<Vec<[u8; 16]>>>,
 }
 
 impl fmt::Debug for FixtureService {
@@ -72,6 +78,7 @@ impl FixtureService {
             clock,
             homeserver: session(Arc::from(homeserver), &HttpConfig::default()),
             protocols: protocol::registered()?,
+            joined: Arc::new(Mutex::new(Vec::new())),
         }))
     }
 
@@ -131,6 +138,121 @@ impl FixtureService {
             .map(|r| r.body)
             .collect();
         u64::try_from(bodies.len()).unwrap_or(u64::MAX)
+    }
+
+    /// Enroll a signer, approve `apps` distinct sample apps and deliver each app's record at
+    /// this service so every app is joined (Dispatch spec 12.1 step 2). For the host programs
+    /// only: no production build exports it.
+    pub async fn create_signer_with_joined_apps(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        origin: String,
+        apps: u32,
+    ) -> Result<Arc<Signer>, SignerFfiError> {
+        if apps > 16 {
+            return Err(SignerFfiError::InvalidInput {
+                reason: "fixture supports at most 16 joined apps".into(),
+            });
+        }
+        let signer = self.create_signer(vault, store, origin).await?;
+        signer.resume().await?;
+        let mut ids = Vec::with_capacity(usize::try_from(apps).unwrap_or(0));
+        for index in 0..apps {
+            let tag = u8::try_from(index).unwrap_or(0);
+            let keys = AppKeys::from_secrets([10 + tag; 32], [50 + tag; 32]);
+            let app_id = keys.app_id_bytes();
+            let auth = AuthRequest {
+                client_id: format!("app-{index}.example"),
+                client_key: [80 + tag; 32],
+                caps: format!("{}:rw", app_record_path(&app_id)),
+                secret: [120 + tag; 32],
+            };
+            let body = AppRequestBody::new(&keys, vec!["sample-a".into()], &auth);
+            let request =
+                AppRequest::sign(&keys, body).map_err(|failure| SignerFfiError::InvalidData {
+                    kind: (&failure).into(),
+                })?;
+            let cert = signer
+                .call(move |native| {
+                    Box::pin(async move {
+                        let review = native.review(request.signed(), &auth)?;
+                        let approved = native.approve(review).await?;
+                        native.claim_delivered(&approved.request).await?;
+                        let cert = native
+                            .certificates()?
+                            .into_iter()
+                            .find(|c| c.app_id() == app_id)
+                            .ok_or_else(|| SignerFfiError::InvalidInput {
+                                reason: "approved certificate missing".into(),
+                            })?;
+                        Ok(cert)
+                    })
+                })
+                .await?;
+            let record = AppRecord::sign(
+                &keys,
+                AppRecordBody::new(&cert, Vec::new(), self.clock.now_ms()),
+            )
+            .map_err(|failure| SignerFfiError::InvalidData {
+                kind: (&failure).into(),
+            })?;
+            self.service
+                .app_op(
+                    &keys,
+                    OpKind::AppPut {
+                        record: record.signed().clone(),
+                    },
+                )
+                .map_err(|_| SignerFfiError::InvalidInput {
+                    reason: "fixture app record delivery failed".into(),
+                })?;
+            ids.push(app_id);
+        }
+        *self.joined.lock().unwrap_or_else(PoisonError::into_inner) = ids;
+        Ok(signer)
+    }
+
+    /// The App IDs joined by [`FixtureService::create_signer_with_joined_apps`], in approval
+    /// order (Dispatch spec 12.1).
+    pub fn joined_app_ids(&self) -> Vec<Vec<u8>> {
+        self.joined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|id| id.to_vec())
+            .collect()
+    }
+
+    /// Mark `app_id` as departed at this service, as `POST /apps/{app_id}/leave` does
+    /// (Dispatch wire 7.4.12).
+    pub fn app_leave(&self, app_id: Vec<u8>) -> Result<(), SignerFfiError> {
+        let id: [u8; 16] =
+            app_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| SignerFfiError::InvalidInput {
+                    reason: "an app ID must be 16 bytes".into(),
+                })?;
+        self.service
+            .leave(id)
+            .map_err(|_| SignerFfiError::InvalidInput {
+                reason: "fixture app leave failed".into(),
+            })
+    }
+
+    /// Record a pending full-bundle request for `app_id` at this service, as
+    /// `POST /apps/{app_id}/keys` does (Dispatch wire 7.4.11).
+    pub fn request_full_bundle(&self, app_id: Vec<u8>) -> Result<(), SignerFfiError> {
+        let id: [u8; 16] =
+            app_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| SignerFfiError::InvalidInput {
+                    reason: "an app ID must be 16 bytes".into(),
+                })?;
+        self.service.request_full_bundle(id);
+        Ok(())
     }
 }
 
