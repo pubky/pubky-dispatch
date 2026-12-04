@@ -2522,6 +2522,186 @@ async fn test_own_record_conflict_naming_no_record_with_a_same_time_record_keeps
     assert!(outcome.is_err(), "{outcome:?}");
     assert!(app.state.pending_record.is_some());
     assert_eq!(app.state.accepted, accepted);
+    let updated_at = shown.updated_at();
+    assert!(
+        app.take_events().iter().any(|e| matches!(
+            e,
+            AppEvent::OwnRecordConflict { updated_at: at } if *at == updated_at
+        )),
+        "expected OwnRecordConflict event for equal-time different body"
+    );
+}
+
+/// A `409` naming no record, with a directory showing a record whose `updated_at` is more
+/// than `CLOCK_TOLERANCE_MS` ahead of the device clock: the far-future record is ignored
+/// and takes part in no comparison; at the exact tolerance boundary it supersedes the kept
+/// record (Dispatch spec 4.2).
+#[tokio::test]
+async fn test_own_record_directory_comparison_ignores_record_ahead_of_clock_tolerance() {
+    use pubky_dispatch_core::enc::zbase32_encode;
+    use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let id = app.app_id();
+    let accepted = app.state.accepted.clone();
+    w.clock.advance_ms(1_000);
+    let accepts = record_of(&app).body().accepts.clone();
+    let ahead_time = w.clock.now_ms() + CLOCK_TOLERANCE_MS + 1;
+    let mut far_future = AppRecordBody::new(app.cert(), accepts, ahead_time);
+    far_future.protocols.insert("calendar".into(), Map::new());
+    let far_future = AppRecord::sign(&app_keys("wallet"), far_future).unwrap();
+
+    // More than CLOCK_TOLERANCE_MS ahead: ignored, pending record stays, not adopted.
+    w.dispatch.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: json!({}),
+    });
+    w.dispatch.fail_next(Fault::Replace {
+        path: "/directory".into(),
+        member: "apps".into(),
+        value: json!([{ "app_id": zbase32_encode(&id), "record": far_future.signed(), "receive_key": null }]),
+    });
+    let outcome = app
+        .set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
+        .await;
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert!(app.state.pending_record.is_some());
+    assert_eq!(app.state.accepted, accepted);
+    assert_ne!(app.record(), far_future.signed());
+
+    // Advance 1 ms so `ahead_time == now + CLOCK_TOLERANCE_MS`: now within tolerance and
+    // adopted as the superseding record.
+    w.clock.advance_ms(1);
+    w.dispatch.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: json!({}),
+    });
+    w.dispatch.fail_next(Fault::Replace {
+        path: "/directory".into(),
+        member: "apps".into(),
+        value: json!([{ "app_id": zbase32_encode(&id), "record": far_future.signed(), "receive_key": null }]),
+    });
+    let _ = app.publish_record().await.unwrap();
+    assert!(app.state.pending_record.is_none());
+    assert_eq!(app.record(), far_future.signed());
+    assert_eq!(app.state.accepted.as_ref(), Some(far_future.signed()));
+}
+
+/// After a restore with no accepted record (`accepted` is `None`), building over the
+/// service's verified record lets the service's verified members win and holds differing
+/// local members aside for their owners (Dispatch spec 4.2, 12.4).
+#[tokio::test]
+async fn test_own_record_over_without_accepted_prefers_service_members_and_holds_local_aside() {
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let id = app.app_id();
+    let base_accepts = record_of(&app).body().accepts.clone();
+
+    // Put a local change that fails before reaching the service, leaving `pending_record`
+    // set while the service holds another verified record under the same certificate.
+    w.clock.advance_ms(1_000);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
+        .await
+        .unwrap_err();
+    assert!(app.state.pending_record.is_some());
+    // Simulate a restored state with no record accepted from this installation.
+    app.state.accepted = None;
+
+    // Another device wrote `{"a": 2}` at the same or later timestamp at the Dispatch.
+    let mut service_body = AppRecordBody::new(app.cert(), base_accepts, w.clock.now_ms());
+    service_body
+        .protocols
+        .insert(PROTO.into(), member(json!({ "a": 2 })).unwrap());
+    let service_record = AppRecord::sign(&app_keys("wallet"), service_body).unwrap();
+    w.dispatch.lock().apps.get_mut(&id).unwrap().record = Some(service_record.signed().clone());
+    w.dispatch.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: json!({ "record": service_record.signed() }),
+    });
+
+    app.take_events();
+    // Resolving the conflict holds the displaced local member aside, so publication waits
+    // until the owner decides on the held edit (Dispatch spec 4.2, 12.4).
+    assert_eq!(
+        app.publish_record().await.unwrap(),
+        Publication::AwaitingRecord
+    );
+    // The service's verified member won in the newly signed record.
+    assert_eq!(
+        record_of(&app).body().protocol(PROTO),
+        member(json!({ "a": 2 })).as_ref()
+    );
+    // The displaced local member was held aside for its owner.
+    let held = app.held_record_edit(PROTO).await.unwrap().unwrap();
+    assert_eq!(held.member, member(json!({ "a": 1 })));
+    assert!(
+        app.take_events().iter().any(|e| matches!(
+            e,
+            AppEvent::RecordEditsHeld { protocols, .. } if protocols == &[PROTO.to_string()]
+        )),
+        "expected RecordEditsHeld for displaced local member"
+    );
+    // Once the owner clears the held edit, publication completes normally.
+    app.clear_held_record_edit(PROTO).await.unwrap();
+    assert_eq!(app.publish_record().await.unwrap(), Publication::Published);
+}
+
+#[tokio::test]
+async fn test_own_record_over_without_accepted_does_not_hold_missing_local_member_aside() {
+    // With `accepted == None`, a member present on the service's verified record (for example
+    // added by another device) that is absent from this device's local record must be adopted
+    // without inventing a held `None` removal or blocking publication (Dispatch spec 4.2, 12.4).
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let id = app.app_id();
+    let base_accepts = record_of(&app).body().accepts.clone();
+
+    // Leave a pending local record that carries no member for `PROTO` and clear `accepted`.
+    w.clock.advance_ms(1_000);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    app.set_protocol_member(PROTO, None, Some(w.clock.now_ms() + 60_000))
+        .await
+        .unwrap_err();
+    assert!(app.state.pending_record.is_some());
+    assert!(record_of(&app).body().protocol(PROTO).is_none());
+    app.state.accepted = None;
+
+    // Another device added `PROTO: {"a": 2}` at the Dispatch.
+    let mut service_body = AppRecordBody::new(app.cert(), base_accepts, w.clock.now_ms());
+    service_body
+        .protocols
+        .insert(PROTO.into(), member(json!({ "a": 2 })).unwrap());
+    let service_record = AppRecord::sign(&app_keys("wallet"), service_body).unwrap();
+    w.dispatch.lock().apps.get_mut(&id).unwrap().record = Some(service_record.signed().clone());
+    w.dispatch.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::Conflict,
+        current: json!({ "record": service_record.signed() }),
+    });
+
+    app.take_events();
+    assert_eq!(app.publish_record().await.unwrap(), Publication::Published);
+    assert_eq!(
+        record_of(&app).body().protocol(PROTO),
+        member(json!({ "a": 2 })).as_ref()
+    );
+    assert_eq!(app.held_record_edit(PROTO).await.unwrap(), None);
+    assert!(
+        !app.take_events()
+            .iter()
+            .any(|e| matches!(e, AppEvent::RecordEditsHeld { .. })),
+        "missing local member must not raise RecordEditsHeld"
+    );
 }
 
 /// The drop of a superseded kept record and the take of the later one are in the store: a

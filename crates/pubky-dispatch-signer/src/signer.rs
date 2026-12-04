@@ -558,14 +558,30 @@ impl Signer {
                     prev,
                     backup,
                     step: DeliverStep::Signed,
-                } => self.write_backup(account, &doc, prev, backup).await?,
+                } => {
+                    if self.renewal_doc_cut_off(&doc)? {
+                        let mut state = self.state.clone();
+                        self.note_refused_renewals(&mut state, &doc)?;
+                        self.commit(state, None).await?;
+                    } else {
+                        self.write_backup(account, &doc, prev, backup).await?;
+                    }
+                }
                 Flow::Deliver {
                     account,
                     doc,
                     prev,
                     step: DeliverStep::BackupWritten,
                     ..
-                } => self.deliver(account, doc, prev).await?,
+                } => {
+                    if self.renewal_doc_cut_off(&doc)? {
+                        let mut state = self.state.clone();
+                        self.note_refused_renewals(&mut state, &doc)?;
+                        self.commit(state, None).await?;
+                    } else {
+                        self.deliver(account, doc, prev).await?;
+                    }
+                }
             }
         }
         Ok(())

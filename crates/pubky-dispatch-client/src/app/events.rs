@@ -661,6 +661,15 @@ pub enum AppEvent {
         /// Why the write failed.
         error: String,
     },
+    /// Two different records of this app share one `updated_at` (Dispatch spec 4.2 "Two
+    /// records at one time are a conflict"): the client acted on neither and kept its
+    /// earlier accepted record. A record with a strictly later `updated_at` ends the
+    /// conflict.
+    #[non_exhaustive]
+    OwnRecordConflict {
+        /// The `updated_at` timestamp shared by the two differing records, in milliseconds.
+        updated_at: u64,
+    },
     /// A listing of the collections is owed and waits for a scope key the app lacks at the
     /// current data epoch: the read ended before the feed, handing nothing over, and the
     /// app asks for its full key bundle again at a bounded interval (Dispatch spec 3.5, 8.2).

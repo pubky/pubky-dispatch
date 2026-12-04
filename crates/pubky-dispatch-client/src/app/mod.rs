@@ -2625,10 +2625,37 @@ impl App {
             }
             // A held record that doesn't verify, such as one over its size cap (Dispatch wire
             // 3.4 Size), is signed again from the key the backup holds, with its `n` and kid, so
-            // the restored app can always register a key it holds (Dispatch spec 12.4).
+            // the restored app can always register a key it holds (Dispatch spec 12.4). Any
+            // pending batch a receive key carries must decode and hold exactly one
+            // `receive_key.put` operation whose record matches `held.record` (Dispatch spec 3.6,
+            // 12.4; Dispatch wire 6.2).
             let mut receive_keys: BTreeMap<u64, HeldKey> = BTreeMap::new();
             for held in &backup.receive_keys {
                 let mut held = held.clone();
+                if !held.pending.is_empty() {
+                    let batch = Batch::from_body(held.pending.clone())
+                        .map_err(|_| invalid("a receive key's pending batch does not decode"))?;
+                    match batch.ops() {
+                        [op] => match &op.body().kind {
+                            OpKind::ReceiveKeyPut { record } if record == &held.record => {}
+                            OpKind::ReceiveKeyPut { .. } => {
+                                return Err(invalid(
+                                    "a receive key's pending batch does not match its held record",
+                                ));
+                            }
+                            _ => {
+                                return Err(invalid(
+                                    "a receive key's pending batch holds an operation other than receive_key.put",
+                                ));
+                            }
+                        },
+                        _ => {
+                            return Err(invalid(
+                                "a receive key's pending batch must hold exactly one receive_key.put",
+                            ));
+                        }
+                    }
+                }
                 if ReceiveKeyRecord::verify(&held.record, &cert).is_err() {
                     let record = ReceiveKeyRecord::sign(
                         &backup.keys,

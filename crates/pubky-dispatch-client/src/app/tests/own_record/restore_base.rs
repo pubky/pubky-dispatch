@@ -1562,3 +1562,221 @@ async fn test_own_record_go_ahead_ends_when_the_entry_is_gone() {
         "build_on_held_record",
     );
 }
+
+#[tokio::test]
+async fn test_own_record_restore_base_ignores_published_record_ahead_of_clock_tolerance() {
+    // At restore, a published record more than CLOCK_TOLERANCE_MS ahead of the device clock
+    // is ignored and does not replace the backup's base; once within the tolerance it is
+    // taken normally (Dispatch spec 4.2, 12.4).
+    use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    let w = World::new();
+    let (app, backup) = backed_up(&w).await;
+    let id = app.app_id();
+    let cert = app.cert().clone();
+    let accepts = record_of(&app).body().accepts.clone();
+    let backed_up_record = app.record().clone();
+    drop(app);
+
+    let ahead_time = w.clock.now_ms() + CLOCK_TOLERANCE_MS + 1;
+    let mut future_body = AppRecordBody::new(&cert, accepts, ahead_time);
+    future_body
+        .protocols
+        .insert(PROTO.into(), member(json!({ "a": 99 })).unwrap());
+    let future_record = AppRecord::sign(&app_keys("wallet"), future_body).unwrap();
+    w.dispatch.lock().apps.get_mut(&id).unwrap().record = Some(future_record.signed().clone());
+
+    let mut restored = restored_publishing(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.record(), &backed_up_record);
+
+    // Advance 1 ms so `ahead_time == now + CLOCK_TOLERANCE_MS`: restoring now takes it.
+    w.clock.advance_ms(1);
+    let mut restored_within = restored_publishing(&w, &backup).await;
+    restored_within.receive(None).await.unwrap();
+    assert_eq!(restored_within.record(), future_record.signed());
+}
+
+#[tokio::test]
+async fn test_restore_refuses_receive_key_pending_batch_with_non_receive_key_op() {
+    // A backup whose receive key carries a pending batch containing an operation other than
+    // `receive_key.put`, or undecodable bytes, is refused at restore (Dispatch spec 3.6,
+    // 12.4; Dispatch wire 6.2).
+    let w = World::new();
+    let (app, mut backup) = backed_up(&w).await;
+    let non_rk_batch = app.record_batch(app.record()).unwrap().body().to_vec();
+    drop(app);
+
+    backup.receive_keys[0].pending = non_rk_batch;
+    let err = App::restore(
+        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        publishing(),
+        &backup,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, AppError::InvalidData(ref msg) if msg.contains("receive_key.put")),
+        "expected InvalidData naming receive_key.put, got {err:?}"
+    );
+
+    backup.receive_keys[0].pending = b"not a valid batch".to_vec();
+    let err = App::restore(
+        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        publishing(),
+        &backup,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, AppError::InvalidData(ref msg) if msg.contains("does not decode")),
+        "expected InvalidData for undecodable pending batch, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_restore_refuses_receive_key_pending_batch_for_another_record_or_multiple_ops() {
+    // A pending batch on receive key `n` must contain exactly one `receive_key.put` whose
+    // record bytes equal `held.record` (Dispatch spec 3.6, 12.4; Dispatch wire 6.2).
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    w.clock.advance_ms(1_000);
+    app.new_key(2).await.unwrap();
+    let mut backup = app.backup().await.unwrap();
+    let cert = app.cert().clone();
+
+    let key_other = pubky_dispatch_core::keys::ReceiveKey::generate(9).unwrap();
+    let rec_other = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
+        &app_keys("wallet"),
+        &cert,
+        pubky_dispatch_core::records::ReceiveKeyBody::new(&cert, &key_other),
+    )
+    .unwrap();
+    let other_batch = app
+        .sign_ops(
+            vec![(
+                Vec::new(),
+                pubky_dispatch_core::ops::OpKind::ReceiveKeyPut {
+                    record: rec_other.signed().clone(),
+                },
+            )],
+            None,
+        )
+        .unwrap();
+    let own_record = backup.receive_keys[0].record.clone();
+    let multi_batch = app
+        .sign_ops(
+            vec![
+                (
+                    Vec::new(),
+                    pubky_dispatch_core::ops::OpKind::ReceiveKeyPut {
+                        record: own_record.clone(),
+                    },
+                ),
+                (
+                    Vec::new(),
+                    pubky_dispatch_core::ops::OpKind::ReceiveKeyPut { record: own_record },
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+    drop(app);
+
+    // 1. A `receive_key.put` batch carrying another key's record is refused.
+    let mut mismatched = backup.clone();
+    mismatched.receive_keys[0].pending = other_batch.body().to_vec();
+    let err = App::restore(
+        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        publishing(),
+        &mismatched,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, AppError::InvalidData(ref msg) if msg.contains("does not match")),
+        "expected InvalidData for mismatched receive_key.put record, got {err:?}"
+    );
+
+    // 2. A batch carrying more than one `receive_key.put` op (even when one matches) is refused.
+    backup.receive_keys[0].pending = multi_batch.body().to_vec();
+    let err = App::restore(
+        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        publishing(),
+        &backup,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, AppError::InvalidData(ref msg) if msg.contains("exactly one")),
+        "expected InvalidData for multi-op pending batch, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_restore_accepts_receive_key_pending_batch_with_receive_key_put() {
+    // Positive path: a backup carrying a genuine pending `receive_key.put` batch restores.
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    w.clock.advance_ms(1_000);
+    app.new_key(2).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    assert!(backup.receive_keys.iter().any(|k| !k.pending.is_empty()));
+    drop(app);
+
+    let restored = restored_publishing(&w, &backup).await;
+    assert!(restored.state.receive_keys.contains_key(&2));
+}
+
+#[tokio::test]
+async fn test_restore_key_check_runs_again_when_unverified_entry_later_verifies() {
+    // When the app's own directory entry does not verify on the first read after restore,
+    // the restore's key check stays pending and runs at the first later read where the
+    // entry verifies (Dispatch spec 3.6 "After a restore", 12.4).
+    let w = World::new();
+    let (app, backup) = backed_up(&w).await;
+    let id = app.app_id();
+    let cert = app.cert().clone();
+    drop(app);
+
+    // Another copy of the app rotated to receive key n = 2 at the Dispatch.
+    let newer_key = pubky_dispatch_core::keys::ReceiveKey::generate(2).unwrap();
+    let newer_rec = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
+        &app_keys("wallet"),
+        &cert,
+        pubky_dispatch_core::records::ReceiveKeyBody::new(&cert, &newer_key),
+    )
+    .unwrap();
+    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = Some(newer_rec.signed().clone());
+
+    // First read after restore: the entry fails to verify.
+    let saved_key = unverifiable_entry(&w, id);
+    let mut restored = restored_publishing(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert_eq!(
+        told(&mut restored).await,
+        [RecordBaseCause::EntryUnverified]
+    );
+    assert!(
+        !restored.state.restore.as_ref().unwrap().key_checked,
+        "key check must remain pending when the own directory entry did not verify"
+    );
+    assert_eq!(restored.state.restore.as_ref().unwrap().key_current, None);
+    assert!(restored.restore_question().is_empty());
+
+    // Second read: the directory entry verifies again, showing key n = 2. The key check
+    // now runs, asks about the unaccounted registration n = 2, and registers n = 3.
+    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = saved_key;
+    w.clock.advance_ms(1_000);
+    restored.receive(None).await.unwrap();
+    assert!(restored.state.restore.as_ref().unwrap().key_checked);
+    assert_eq!(
+        restored.state.restore.as_ref().unwrap().key_current,
+        Some(false)
+    );
+    assert_eq!(restored.restore_question(), vec![2]);
+    assert!(restored.state.receive_keys.contains_key(&3));
+}

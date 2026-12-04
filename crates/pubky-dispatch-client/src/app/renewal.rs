@@ -11,18 +11,23 @@
 //! spec 3.2 step 3: after a restore, and at a read's start while its own `identity.json`
 //! lists another certificate (Dispatch wire 7.2 "How an own app reads it").
 
+use std::collections::BTreeMap;
+
 use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind};
-use pubky_dispatch_core::records::{AppCert, AppRecord, AppRecordBody, IdentityDoc, is_renewal};
+use pubky_dispatch_core::records::{
+    AppCert, AppRecord, AppRecordBody, IdentityDoc, RecordOrder, is_renewal,
+};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::events::{AppEvent, Duty, RecordBaseCause};
 use super::next_body::{CertBody, NextBody};
-use super::own_record::RecordExpiries;
-use super::record_members::RecordMembers;
+use super::own_record::{RecordExpiries, RecordExpiry};
+use super::record_members::{HeldEdits, HeldRecordEdit, RecordMembers};
 use super::state::{PendingRecord, Tx, key};
 use super::{App, AppError, GoAhead, Publication};
 use crate::client::Batch;
@@ -116,11 +121,12 @@ impl App {
         // refused: what it holds is read, only its certificate isn't one the app can
         // present, so the record for this renewal is built over it, which settles the
         // base at the next read. Any other cause waits for the read that settles it.
-        if self
-            .state
-            .restore
-            .as_ref()
-            .is_some_and(|restore| !restore.key_checked)
+        if self.state.base_unread.is_none()
+            && self
+                .state
+                .restore
+                .as_ref()
+                .is_some_and(|restore| !restore.key_checked)
         {
             return Ok(false);
         }
@@ -241,16 +247,20 @@ impl App {
             Some(accepted) => Some(AppRecord::verify(accepted, &self.state.meta.identity)?),
             None => None,
         };
+        let asks_before = asks.clone();
         let mut asks = asks;
-        let (mut held, changed) = match over {
+        let (mut held, changed, held_edits) = match over {
             Some(later) => {
                 let accepted = accepted.as_ref().map(AppRecord::body);
                 let before = held.body().clone();
-                let (built, changed) = held.over(accepted, later, &self.protocols);
-                keep_asks(&mut asks, &before, built.body(), &edits.members);
-                (built, changed)
+                let built = held.over(accepted, later, &self.protocols);
+                let held_edits = self
+                    .hold_displaced_members(&built.displaced, &asks_before, &edits.members)
+                    .await?;
+                keep_asks(&mut asks, &before, built.body.body(), &edits.members);
+                (built.body, built.changed, held_edits)
             }
-            None => (held, Vec::new()),
+            None => (held, Vec::new(), HeldEdits::default()),
         };
         edits.apply(&mut held);
         let judging = CertBody::judged(held, cert, &self.protocols, &asks, |ask| {
@@ -270,6 +280,7 @@ impl App {
             asks: judging.asks,
             dropped: judging.dropped,
             changed,
+            held_edits,
         })
     }
 
@@ -314,8 +325,10 @@ impl App {
             return Ok(());
         }
         // A later one, or another body at the same time: the Dispatch's is the base, and no
-        // record is signed over a body the app didn't take.
+        // record is signed over a body the app didn't take. A record more than the clock
+        // tolerance ahead of the device clock isn't used at all (Dispatch spec 4.2).
         if published.cert().hash() != self.state.cert.hash()
+            || published.is_ahead(self.now())
             || published.updated_at() < held.updated_at()
         {
             return Ok(());
@@ -359,6 +372,7 @@ impl App {
         if self.state.pending_record.is_some()
             || !self.record_members().await?.is_empty()
             || record.cert().hash() != self.state.cert.hash()
+            || record.is_ahead(self.now())
             || record.updated_at() <= held.updated_at()
         {
             return Ok(false);
@@ -485,6 +499,8 @@ impl App {
                 tx.put(key::RECORD_EXPIRIES, &judged.asks)?;
                 tx.delete(key::RECORD_MEMBERS)?;
                 self.tell_changed(&mut tx, judged.changed)?;
+                judged.held_edits.put(&mut tx)?;
+                self.tell_held_record_edits(&mut tx, &judged.held_edits)?;
                 (Some(judged.pending), judged.dropped)
             }
             None => {
@@ -618,7 +634,8 @@ impl App {
                     AppError::Dispatch(ClientError::Dispatch { current, .. }) => current
                         .get("record")
                         .and_then(|value| SignedDoc::from_strict_value(value).ok())
-                        .and_then(|doc| AppRecord::verify(&doc, &self.state.meta.identity).ok()),
+                        .and_then(|doc| AppRecord::verify(&doc, &self.state.meta.identity).ok())
+                        .filter(|record| !record.is_ahead(self.now())),
                     _ => None,
                 };
                 // Boxed: the directory read is rare, and would otherwise widen every future
@@ -630,6 +647,10 @@ impl App {
                             let (later, identity) = *later;
                             Box::pin(self.take_superseding(later, identity)).await?;
                             return Ok(false);
+                        }
+                        Held::Conflict(updated_at) => {
+                            self.events.push(AppEvent::OwnRecordConflict { updated_at });
+                            return Err(error);
                         }
                         Held::Other => return Err(error),
                     }
@@ -648,17 +669,23 @@ impl App {
             // Another device's record under this certificate: its members are built on.
             let mut body = NextBody::held(&self.state)?;
             let mut changed = Vec::new();
+            let mut displaced = BTreeMap::new();
             if held.cert().hash() == self.state.cert.hash() {
                 let accepted = match &self.state.accepted {
                     Some(accepted) => Some(AppRecord::verify(accepted, &self.state.meta.identity)?),
                     None => None,
                 };
                 let accepted = accepted.as_ref().map(AppRecord::body);
-                (body, changed) = body.over(accepted, &held, &self.protocols);
+                let built = body.over(accepted, &held, &self.protocols);
+                body = built.body;
+                changed = built.changed;
+                displaced = built.displaced;
             }
             // The asks of members gone from it go before it is signed.
             let mut asks = Box::pin(self.record_expiries()).await?;
             let edits = Box::pin(self.record_members()).await?;
+            let held_edits =
+                Box::pin(self.hold_displaced_members(&displaced, &asks, &edits.members)).await?;
             let cleared = keep_asks(&mut asks, mine.body(), body.body(), &edits.members);
             edits.apply(&mut body);
             let previous = held.updated_at().max(mine.updated_at());
@@ -670,6 +697,8 @@ impl App {
                 tx.put(key::RECORD_EXPIRIES, &asks)?;
             }
             self.tell_changed(&mut tx, changed)?;
+            held_edits.put(&mut tx)?;
+            self.tell_held_record_edits(&mut tx, &held_edits)?;
             tx.delete(key::RECORD_MEMBERS)?;
             tx.put(key::RECORD, record.signed())?;
             let pending = PendingRecord {
@@ -823,7 +852,8 @@ impl App {
     }
 
     /// What the Dispatch's directory shows it holds for this app, beside the record `batch`
-    /// delivers.
+    /// delivers (Dispatch spec 4.2): a record more than the clock tolerance ahead of the
+    /// device clock is ignored, and a different body at the same `updated_at` is a conflict.
     async fn dispatch_holds(&mut self, batch: &Batch) -> Result<Held, AppError> {
         let record = delivered_record(batch)?;
         let mine = AppRecord::verify(&record, &self.state.meta.identity)?;
@@ -833,13 +863,51 @@ impl App {
         let Some(entry) = directory.apps.iter().find(|app| app.app_id == me) else {
             return Ok(Held::Other);
         };
+        if entry.record.is_ahead(self.now()) {
+            return Ok(Held::Other);
+        }
         Ok(if entry.record.signed() == &record {
             Held::This
-        } else if entry.record.updated_at() > mine.updated_at() {
-            Held::Later(Box::new((entry.record.clone(), directory.identity.clone())))
         } else {
-            Held::Other
+            match entry.record.order(&mine) {
+                RecordOrder::Later => {
+                    Held::Later(Box::new((entry.record.clone(), directory.identity.clone())))
+                }
+                RecordOrder::Conflict => Held::Conflict(mine.updated_at()),
+                RecordOrder::Same | RecordOrder::Earlier => Held::Other,
+            }
         })
+    }
+
+    /// Build [`HeldEdits`] for local members displaced when building over a service record
+    /// without an accepted local base (Dispatch spec 4.2, 12.4), skipping protocols that
+    /// already have a newer unsigned edit in this run or held aside in the store.
+    async fn hold_displaced_members(
+        &self,
+        displaced: &BTreeMap<String, Option<Map<String, Value>>>,
+        asks: &RecordExpiries,
+        pending_edits: &RecordMembers,
+    ) -> Result<HeldEdits, AppError> {
+        if displaced.is_empty() {
+            return Ok(HeldEdits::default());
+        }
+        let (before, _) = HeldEdits::read(&self.reader(), &self.protocols).await?;
+        let mut held = HeldEdits::default();
+        for (name, member) in displaced {
+            if pending_edits.contains_key(name) || before.members.contains_key(name) {
+                continue;
+            }
+            held.members.insert(
+                name.clone(),
+                HeldRecordEdit {
+                    member: member.clone(),
+                    expiry: asks.get(name).copied().unwrap_or(RecordExpiry::Never),
+                    asked_renewal: false,
+                },
+            );
+        }
+        let (fit, _) = held.fit(&self.protocols);
+        Ok(fit)
     }
 
     /// The listed certificate from the own record in the directory, when the own
@@ -1068,7 +1136,9 @@ enum Held {
     /// App ID as every directory entry is, with the own `identity.json` the same answer
     /// carried.
     Later(Box<(AppRecord, IdentityDoc)>),
-    /// Another record, or none.
+    /// A different record of the app with the same `updated_at` (Dispatch spec 4.2).
+    Conflict(u64),
+    /// Another record, one ahead of the clock tolerance, or none.
     Other,
 }
 
@@ -1112,6 +1182,8 @@ pub(super) struct Judged {
     dropped: Vec<String>,
     /// The registered protocols whose member held is another, gone or new in it.
     changed: Vec<String>,
+    /// Local members displaced without an accepted base, held aside for their owners.
+    held_edits: HeldEdits,
 }
 
 /// Keep in `asks` only those of members `built` carries, and those whose member `held`
