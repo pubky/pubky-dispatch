@@ -8,7 +8,8 @@
 //!    rotates its push key or moves to another relay. A start for another relay without
 //!    `replaces` is `409 conflict` naming the current key, which the app then names.
 //! 2. **Relay**: the device registers its token with the vendor's relay, bound to that push
-//!    key, through the host's [`PushRelay`]; the relay answers an opaque handle.
+//!    key, through [`HttpPushRelay`] (for the reference relay's `POST /v1/register`) or the
+//!    host's own [`PushRelay`]; the relay answers an opaque handle.
 //! 3. **Set** (`PUT /push` with the handles and the push key): a push key that isn't the
 //!    current registration's is `409 conflict`, and the app starts again. The list replaces
 //!    the service's, so an app on several devices sends the merged list: this device's
@@ -23,7 +24,11 @@
 //! service holds no registration, so the app starts afresh there; when the app stops being
 //! current the service drops it, and the app drops its setting.
 
+use std::sync::Arc;
+
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::json::parse_json;
 use pubky_dispatch_core::net::{UrlUse, check_url};
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +37,7 @@ use super::error::{AppError, Refusal};
 use super::events::AppEvent;
 use crate::client::answers::PushSetting;
 use crate::error::{ClientError, TransportError};
-use crate::transport::BoxFuture;
+use crate::transport::{BoxFuture, Header, Request, Response, TimeoutClass, Transport};
 
 /// The longest handle the app keeps from a relay, its own bound on the opaque handle
 /// (Dispatch spec 9 step 2).
@@ -40,6 +45,15 @@ pub const MAX_HANDLE_BYTES: usize = 1024;
 
 /// The most handles one registration holds, one per device (Dispatch wire 8.1).
 pub const MAX_HANDLES: usize = 8;
+
+/// The longest device token [`HttpPushRelay`] sends to the reference push relay.
+pub const MAX_DEVICE_TOKEN_BYTES: usize = 4096;
+
+/// The largest response body [`HttpPushRelay`] reads from `POST /v1/register`.
+pub const MAX_RELAY_RESPONSE_BYTES: usize = 16 * 1024;
+
+/// The reference push relay's registration path.
+const REGISTER_PATH: &str = "/v1/register";
 
 /// The key of the push setting (`STATE.md`, "Moves, recovery and push").
 pub(crate) const KEY: &str = "push";
@@ -65,8 +79,403 @@ impl std::fmt::Debug for PushHandles {
     }
 }
 
+/// A failure to register a device with a push relay (Dispatch spec 9 step 2).
+///
+/// Tells apart a lasting refusal ([`PushRelayError::Refused`]) from a failure that may pass
+/// ([`PushRelayError::Unavailable`] and transient [`PushRelayError::Transport`] failures).
+/// No variant carries a device token, a push key, a handle or a raw response body.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PushRelayError {
+    /// The relay refused the registration for good, or the inputs failed a local check
+    /// before anything was sent (for example, HTTP `400`, `404`, `413`, `429 quota_exceeded`,
+    /// an invalid device token or a relay URL outside the configured origin). Retrying the
+    /// same inputs unchanged won't succeed.
+    #[error("push relay refused: {reason}")]
+    Refused {
+        /// The HTTP status the relay answered with, if the request reached it.
+        status: Option<u16>,
+        /// Why the registration was refused, without tokens, keys, handles or raw bodies.
+        reason: String,
+    },
+    /// A failure that may pass (for example, HTTP `408`, `429 rate_limited`, `500`, `502`,
+    /// `503` or an unreadable answer): retrying later may succeed.
+    #[error("push relay unavailable: {reason}")]
+    Unavailable {
+        /// The HTTP status the relay answered with, if one was received.
+        status: Option<u16>,
+        /// Retry delay in seconds from the relay's answer, if any.
+        retry_after: Option<u64>,
+        /// Why the call failed, without tokens, keys, handles or raw bodies.
+        reason: String,
+    },
+    /// The request didn't reach the relay, or its answer didn't come back.
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+}
+
+impl PushRelayError {
+    /// Whether retrying the same inputs unchanged is refused for good.
+    pub fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused { .. }
+                | Self::Transport(TransportError::Refused(_) | TransportError::InvalidRequest(_))
+        )
+    }
+
+    /// The retry delay in seconds the relay asked for, if any.
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::Unavailable { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+}
+
+/// The APNs gateway environment for an iOS device token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApnsEnv {
+    /// Apple production APNs gateway.
+    Production,
+    /// Apple sandbox APNs gateway.
+    Sandbox,
+}
+
+/// The mobile push platform a device registers for with the reference push relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushPlatform {
+    /// Apple Push Notification service (iOS). When `env` is `None`, `apns_env` is omitted
+    /// and the relay applies its configured default environment.
+    Apns {
+        /// Explicit APNs gateway environment, or `None` for the relay's default.
+        env: Option<ApnsEnv>,
+    },
+    /// Firebase Cloud Messaging (Android).
+    Fcm,
+}
+
+impl PushPlatform {
+    fn as_wire(self) -> (&'static str, Option<ApnsEnv>) {
+        match self {
+            Self::Apns { env } => ("apns", env),
+            Self::Fcm => ("fcm", None),
+        }
+    }
+}
+
+/// An HTTP [`PushRelay`] client for the reference push relay's `POST /v1/register`, built
+/// on the [`Transport`] the client already uses (Dispatch spec 9 step 2, Dispatch wire 8.3).
+///
+/// The host gives the relay's `https://` origin on port 443; every `register` call checks
+/// that `relay_url` belongs to that origin before sending anything, so tokens and push keys
+/// never go elsewhere. Its `Debug` shows no origin, token, key or handle.
+#[derive(Clone)]
+pub struct HttpPushRelay {
+    origin: String,
+    origin_host: String,
+    platform: PushPlatform,
+    transport: Arc<dyn Transport>,
+}
+
+impl std::fmt::Debug for HttpPushRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpPushRelay")
+            .field("platform", &self.platform)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpPushRelay {
+    /// Build a push relay client for `origin` (an `https://<host>` origin on port 443, with
+    /// no path, query, fragment or user info), sending registrations for `platform` through
+    /// `transport`.
+    ///
+    /// # Errors
+    ///
+    /// [`PushRelayError::Refused`] if `origin` isn't a valid `https://` origin on port 443
+    /// with a public host (Dispatch wire 8.1).
+    pub fn new(
+        origin: &str,
+        platform: PushPlatform,
+        transport: Arc<dyn Transport>,
+    ) -> Result<Self, PushRelayError> {
+        let checked = check_url(
+            origin,
+            &UrlUse::DispatchOrigin {
+                extra_ports: Vec::new(),
+            },
+        )
+        .map_err(|_| PushRelayError::Refused {
+            status: None,
+            reason: "Dispatch wire 8.1: the relay origin must be https on port 443 with no path, \
+                     query, fragment or user info, and a public host"
+                .into(),
+        })?;
+        Ok(Self {
+            origin: origin.to_owned(),
+            origin_host: checked.host,
+            platform,
+            transport,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct RegisterRequest<'a> {
+    platform: &'static str,
+    device_token: &'a str,
+    push_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apns_env: Option<ApnsEnv>,
+}
+
+/// Known machine-readable error codes of the reference push relay's `POST /v1/register`.
+/// Only values in this closed set are recognized; raw strings from the response body are
+/// never copied into errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayErrorCode {
+    BadRequest,
+    NotFound,
+    RequestTimeout,
+    TooLarge,
+    RateLimited,
+    QuotaExceeded,
+    InternalError,
+    UpstreamError,
+    Unavailable,
+}
+
+impl RelayErrorCode {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "bad_request" => Some(Self::BadRequest),
+            "not_found" => Some(Self::NotFound),
+            "request_timeout" => Some(Self::RequestTimeout),
+            "too_large" => Some(Self::TooLarge),
+            "rate_limited" => Some(Self::RateLimited),
+            "quota_exceeded" => Some(Self::QuotaExceeded),
+            "internal_error" => Some(Self::InternalError),
+            "upstream_error" => Some(Self::UpstreamError),
+            "unavailable" => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
+/// Read only the closed error code and numeric `retry_after` from a relay error response.
+/// Arbitrary text in the body is discarded so untrusted responses cannot inject tokens,
+/// keys, handles or body excerpts into errors or logs.
+fn parse_relay_error_fields(response: &Response) -> (Option<RelayErrorCode>, Option<u64>) {
+    let header_retry = response
+        .header("retry-after")
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let Ok(value) = parse_json::<serde_json::Value>(&response.body) else {
+        return (None, header_retry);
+    };
+    let code = value
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .and_then(RelayErrorCode::parse);
+    let body_retry = value.get("retry_after").and_then(serde_json::Value::as_u64);
+    (code, body_retry.or(header_retry))
+}
+
+fn parse_register_response(response: &Response) -> Result<String, PushRelayError> {
+    if response.body.len() > MAX_RELAY_RESPONSE_BYTES {
+        return Err(PushRelayError::Unavailable {
+            status: Some(response.status),
+            retry_after: None,
+            reason: "relay answer exceeded size limit".into(),
+        });
+    }
+    if response.status == 200 {
+        let Ok(value) = parse_json::<serde_json::Value>(&response.body) else {
+            return Err(PushRelayError::Unavailable {
+                status: Some(200),
+                retry_after: None,
+                reason: "relay answer was not valid JSON".into(),
+            });
+        };
+        let Some(handle) = value.get("handle").and_then(serde_json::Value::as_str) else {
+            return Err(PushRelayError::Unavailable {
+                status: Some(200),
+                retry_after: None,
+                reason: "relay answer did not carry a handle".into(),
+            });
+        };
+        if handle.is_empty() || handle.len() > MAX_HANDLE_BYTES {
+            return Err(PushRelayError::Unavailable {
+                status: Some(200),
+                retry_after: None,
+                reason: "relay answer carried a handle the app does not keep".into(),
+            });
+        }
+        return Ok(handle.to_owned());
+    }
+
+    let (code, retry_after) = parse_relay_error_fields(response);
+    match response.status {
+        400 => Err(PushRelayError::Refused {
+            status: Some(400),
+            reason: match code {
+                Some(RelayErrorCode::BadRequest) => {
+                    "relay refused the registration request (HTTP 400 bad_request)".into()
+                }
+                _ => "relay refused the registration request (HTTP 400)".into(),
+            },
+        }),
+        404 => Err(PushRelayError::Refused {
+            status: Some(404),
+            reason: match code {
+                Some(RelayErrorCode::NotFound) => {
+                    "relay registration endpoint not found (HTTP 404 not_found)".into()
+                }
+                _ => "relay registration endpoint not found (HTTP 404)".into(),
+            },
+        }),
+        408 => Err(PushRelayError::Unavailable {
+            status: Some(408),
+            retry_after,
+            reason: match code {
+                Some(RelayErrorCode::RequestTimeout) => {
+                    "relay request timed out (HTTP 408 request_timeout)".into()
+                }
+                _ => "relay request timed out (HTTP 408)".into(),
+            },
+        }),
+        413 => Err(PushRelayError::Refused {
+            status: Some(413),
+            reason: match code {
+                Some(RelayErrorCode::TooLarge) => {
+                    "relay refused registration body as too large (HTTP 413 too_large)".into()
+                }
+                _ => "relay refused registration body as too large (HTTP 413)".into(),
+            },
+        }),
+        429 => match code {
+            Some(RelayErrorCode::QuotaExceeded) => Err(PushRelayError::Refused {
+                status: Some(429),
+                reason: "relay push key handle quota exceeded (HTTP 429 quota_exceeded)".into(),
+            }),
+            Some(RelayErrorCode::RateLimited) => Err(PushRelayError::Unavailable {
+                status: Some(429),
+                retry_after,
+                reason: "relay rate limited registration (HTTP 429 rate_limited)".into(),
+            }),
+            _ => Err(PushRelayError::Unavailable {
+                status: Some(429),
+                retry_after,
+                reason: "relay rate limited registration (HTTP 429)".into(),
+            }),
+        },
+        status if (400..500).contains(&status) => Err(PushRelayError::Refused {
+            status: Some(status),
+            reason: format!("relay refused registration (HTTP {status})"),
+        }),
+        500 => Err(PushRelayError::Unavailable {
+            status: Some(500),
+            retry_after,
+            reason: match code {
+                Some(RelayErrorCode::InternalError) => {
+                    "relay internal error (HTTP 500 internal_error)".into()
+                }
+                _ => "relay internal error (HTTP 500)".into(),
+            },
+        }),
+        502 => Err(PushRelayError::Unavailable {
+            status: Some(502),
+            retry_after,
+            reason: match code {
+                Some(RelayErrorCode::UpstreamError) => {
+                    "relay upstream error (HTTP 502 upstream_error)".into()
+                }
+                _ => "relay upstream error (HTTP 502)".into(),
+            },
+        }),
+        503 => Err(PushRelayError::Unavailable {
+            status: Some(503),
+            retry_after,
+            reason: match code {
+                Some(RelayErrorCode::Unavailable) => {
+                    "relay unavailable (HTTP 503 unavailable)".into()
+                }
+                _ => "relay unavailable (HTTP 503)".into(),
+            },
+        }),
+        status if (500..600).contains(&status) => Err(PushRelayError::Unavailable {
+            status: Some(status),
+            retry_after,
+            reason: format!("relay server error (HTTP {status})"),
+        }),
+        status => Err(PushRelayError::Unavailable {
+            status: Some(status),
+            retry_after: None,
+            reason: format!("relay answered with an unexpected status (HTTP {status})"),
+        }),
+    }
+}
+
+impl PushRelay for HttpPushRelay {
+    fn register(
+        &self,
+        relay_url: String,
+        device_token: String,
+        push_key: [u8; 32],
+    ) -> BoxFuture<'_, Result<String, PushRelayError>> {
+        Box::pin(async move {
+            let checked =
+                check_url(&relay_url, &UrlUse::Relay).map_err(|_| PushRelayError::Refused {
+                    status: None,
+                    reason: "Dispatch wire 8.1: the relay URL isn't https on port 443".into(),
+                })?;
+            if checked.host != self.origin_host {
+                return Err(PushRelayError::Refused {
+                    status: None,
+                    reason: "the relay URL does not match the configured relay origin".into(),
+                });
+            }
+            if device_token.is_empty()
+                || device_token.len() > MAX_DEVICE_TOKEN_BYTES
+                || device_token.chars().any(char::is_control)
+                || device_token.bytes().any(|b| b.is_ascii_whitespace())
+            {
+                return Err(PushRelayError::Refused {
+                    status: None,
+                    reason: "device token must be 1 to 4096 bytes with no whitespace or control \
+                             characters"
+                        .into(),
+                });
+            }
+            let (platform, apns_env) = self.platform.as_wire();
+            let payload = RegisterRequest {
+                platform,
+                device_token: &device_token,
+                push_key: b64(&push_key),
+                apns_env,
+            };
+            let body = serde_json::to_vec(&payload).map_err(|_| PushRelayError::Refused {
+                status: None,
+                reason: "could not encode registration request".into(),
+            })?;
+            let request = Request {
+                method: "POST".into(),
+                origin: self.origin.clone(),
+                path_and_query: REGISTER_PATH.into(),
+                headers: vec![Header::new("content-type", "application/json")],
+                body,
+                timeout: TimeoutClass::Ordinary,
+            };
+            let response = self.transport.send(request).await?;
+            parse_register_response(&response)
+        })
+    }
+}
+
 /// The vendor's push relay, as the app registers its device there (Dispatch spec 9 step 2,
-/// Dispatch wire 8.3). The host implements it; object-safe, the app takes `&dyn PushRelay`.
+/// Dispatch wire 8.3). The host implements it, or uses [`HttpPushRelay`] for the reference
+/// relay; object-safe, the app takes `&dyn PushRelay`.
 pub trait PushRelay: Send + Sync {
     /// Register `device_token` with the relay at `relay_url`, bound to `push_key`, the public
     /// half of the push key the app's service minted. Returns the relay's handle, random and
@@ -74,13 +483,14 @@ pub trait PushRelay: Send + Sync {
     ///
     /// # Errors
     ///
-    /// A [`TransportError`] when the relay can't be reached or refuses.
+    /// A [`PushRelayError`] telling apart a lasting refusal from a failure that may pass,
+    /// without quoting the device token, the push key or a raw response body.
     fn register(
         &self,
         relay_url: String,
         device_token: String,
         push_key: [u8; 32],
-    ) -> BoxFuture<'_, Result<String, TransportError>>;
+    ) -> BoxFuture<'_, Result<String, PushRelayError>>;
 }
 
 /// The app's push registration at its current service.
@@ -165,11 +575,21 @@ impl App {
             self.may_write_own()?;
             let service = self.state.meta.service_key;
             let held = self.push_record().await?;
-            let replaces = held
-                .filter(|r| r.service_key == service && r.relay_url != relay_url)
-                .and_then(|r| r.push_key);
+            let (replaces, prior) = match held.filter(|r| r.service_key == service) {
+                Some(r) if r.relay_url != relay_url => (r.push_key.or(r.replacing), None),
+                Some(r) => {
+                    let replaces = r.replacing;
+                    let prior = if replaces.is_none() {
+                        r.push_key.map(|key| (key, r.handle))
+                    } else {
+                        None
+                    };
+                    (replaces, prior)
+                }
+                None => (None, None),
+            };
             let result = self
-                .push_flow(relay, relay_url, device_token, replaces)
+                .push_flow(relay, relay_url, device_token, replaces, prior)
                 .await;
             if result.is_err() {
                 self.reload = true;
@@ -207,7 +627,13 @@ impl App {
                 return Err(Refusal::NotNow("no push key to replace".into()).into());
             };
             let result = self
-                .push_flow(relay, &held.relay_url, &held.device_token, Some(replaces))
+                .push_flow(
+                    relay,
+                    &held.relay_url,
+                    &held.device_token,
+                    Some(replaces),
+                    None,
+                )
                 .await;
             if result.is_err() {
                 self.reload = true;
@@ -238,11 +664,15 @@ impl App {
             if held.set && held.service_key == self.state.meta.service_key {
                 return self.push_registration().await;
             }
-            let replaces = held
-                .replacing
-                .filter(|_| held.service_key == self.state.meta.service_key);
+            let same_service = held.service_key == self.state.meta.service_key;
+            let replaces = held.replacing.filter(|_| same_service);
+            let prior = if same_service && replaces.is_none() {
+                held.push_key.map(|key| (key, held.handle))
+            } else {
+                None
+            };
             let result = self
-                .push_flow(relay, &held.relay_url, &held.device_token, replaces)
+                .push_flow(relay, &held.relay_url, &held.device_token, replaces, prior)
                 .await
                 .map(Some);
             if result.is_err() {
@@ -251,6 +681,195 @@ impl App {
             result
         })
         .await
+    }
+
+    /// Remove this device's push registration (Dispatch spec 9 step 3, Dispatch wire 8.1).
+    ///
+    /// When this device holds a registration at the app's current service, sends
+    /// `PUT /v1/{id}/push` under its current push key with only the app's other devices'
+    /// handles (`[]` for the last device), then deletes this device's saved push setting and
+    /// raises [`AppEvent::PushRemoved`]. The service stops sending webhooks for dropped
+    /// handles at once, while keeping the registration and its push key until replaced or
+    /// the app stops being current.
+    ///
+    /// A `409 conflict` for another or absent push key means the registration is already
+    /// gone or replaced at the service, so this device's handle is already inactive; the
+    /// local setting is deleted and [`AppEvent::PushRemoved`] is raised. If an in-flight
+    /// registration, re-registration, or rotation at the current service has no confirmed
+    /// push key yet, clears under any prior or replaced key or runs a same-relay start
+    /// first to learn the current key, replacing a conflicting registration under another
+    /// relay so this device's handle does not remain live at the service. If that learning
+    /// start is refused with `400 bad_request` (for example pushes disabled at the service
+    /// or an unaccepted relay host) while no prior key is held, deletes the setting locally
+    /// without raising [`AppEvent::PushRemoved`]. Without a saved setting, succeeds with no
+    /// call. With a stale setting from a previous service, deletes it locally so
+    /// [`App::reregister_push`] does not register it again.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Stopped`], [`Refusal::Left`], [`Refusal::Gone`] or
+    /// [`Refusal::RecoveryRequired`] when the app can't write to its service; a network,
+    /// Dispatch or store failure, after which the setting stays and the call may be retried.
+    pub async fn unregister_push(&mut self) -> Result<(), AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            self.may_write_own()?;
+            let Some(record) = self.push_record().await? else {
+                return Ok(());
+            };
+            let service = self.state.meta.service_key;
+            let result = async {
+                if record.service_key != service {
+                    let had_key = record.push_key.is_some();
+                    self.delete_push().await?;
+                    if had_key {
+                        self.events.push(AppEvent::PushRemoved);
+                    }
+                    return Ok(());
+                }
+                let key = match record.push_key.or(record.replacing) {
+                    Some(key) => Some(key),
+                    None => {
+                        // A same-relay re-registration saves `push_key: None` before step 1
+                        // (Dispatch wire 8.1): run a start first to learn the service's
+                        // current key before clearing this device's handle.
+                        let start = PushSetting {
+                            relay_url: record.relay_url.clone(),
+                            handles: Vec::new(),
+                            push_key: None,
+                            replaces: None,
+                        };
+                        let answer = self.client.put_push(&start).await;
+                        match self.take(answer).await {
+                            Ok(answer) if answer.relay_url == record.relay_url => {
+                                Some(answer.push_key)
+                            }
+                            Ok(_) => {
+                                return Err(AppError::InvalidData(
+                                    "Dispatch wire 8.1: the answer names another relay".into(),
+                                ));
+                            }
+                            Err(AppError::Dispatch(ClientError::Dispatch {
+                                code: ErrorCode::Conflict,
+                                current,
+                                ..
+                            })) => match conflict_key(&current) {
+                                Some(Some(now)) => {
+                                    self.replace_push_empty(&record.relay_url, now).await?;
+                                    None
+                                }
+                                Some(None) => None,
+                                None => {
+                                    return Err(AppError::InvalidData(
+                                        "Dispatch wire 8.1: a conflict without a push key".into(),
+                                    ));
+                                }
+                            },
+                            Err(AppError::Dispatch(ClientError::Dispatch {
+                                code: ErrorCode::BadRequest,
+                                ..
+                            })) => {
+                                // No earlier push key was held and the service refuses this
+                                // start (for example pushes disabled or rejected relay host):
+                                // delete the unfinished local setting without `PushRemoved`.
+                                self.delete_push().await?;
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                };
+                if let Some(key) = key {
+                    let handles = self
+                        .other_device_handles(key, record.handle.as_deref())
+                        .await?;
+                    let clear = PushSetting {
+                        relay_url: record.relay_url.clone(),
+                        handles,
+                        push_key: Some(key),
+                        replaces: None,
+                    };
+                    let answer = self.client.put_push(&clear).await;
+                    match self.take(answer).await {
+                        Ok(answer)
+                            if answer.push_key == key && answer.relay_url == record.relay_url => {}
+                        Ok(_) => {
+                            return Err(AppError::InvalidData(
+                                "Dispatch wire 8.1: the answer is of another registration".into(),
+                            ));
+                        }
+                        Err(AppError::Dispatch(ClientError::Dispatch {
+                            code: ErrorCode::Conflict,
+                            current,
+                            ..
+                        })) => match conflict_key(&current) {
+                            // The same key is still current at the service under another
+                            // relay URL (for example an interrupted relay change): replace
+                            // it with an empty registration so its handles stop receiving.
+                            Some(Some(now)) if now == key => {
+                                self.replace_push_empty(&record.relay_url, key).await?;
+                            }
+                            // The registration is already gone or replaced with another
+                            // key, so this device's handle is already inactive.
+                            Some(_) => {}
+                            None => {
+                                return Err(AppError::InvalidData(
+                                    "Dispatch wire 8.1: a conflict without a push key".into(),
+                                ));
+                            }
+                        },
+                        Err(error) => return Err(error),
+                    }
+                }
+                self.delete_push().await?;
+                self.events.push(AppEvent::PushRemoved);
+                Ok(())
+            }
+            .await;
+            if result.is_err() {
+                self.reload = true;
+            }
+            result
+        })
+        .await
+    }
+
+    /// Replace a registration still active under `replaces` (for another relay URL) with an
+    /// empty registration so none of its old handles remain active (Dispatch wire 8.1).
+    async fn replace_push_empty(
+        &mut self,
+        relay_url: &str,
+        replaces: [u8; 32],
+    ) -> Result<(), AppError> {
+        let replace = PushSetting {
+            relay_url: relay_url.to_owned(),
+            handles: Vec::new(),
+            push_key: None,
+            replaces: Some(replaces),
+        };
+        let answer = self.client.put_push(&replace).await;
+        match self.take(answer).await {
+            Ok(answer) if answer.relay_url == relay_url => Ok(()),
+            Ok(_) => Err(AppError::InvalidData(
+                "Dispatch wire 8.1: the answer names another relay".into(),
+            )),
+            Err(AppError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::Conflict,
+                current,
+                ..
+            })) => match conflict_key(&current) {
+                // Already gone or replaced with a newer key.
+                Some(now) if now != Some(replaces) => Ok(()),
+                Some(_) => Err(AppError::InvalidData(
+                    "Dispatch wire 8.1: conflict kept the replaced push key".into(),
+                )),
+                None => Err(AppError::InvalidData(
+                    "Dispatch wire 8.1: a conflict without a push key".into(),
+                )),
+            },
+            Err(error) => Err(error),
+        }
     }
 
     /// The app's push registration at its current service, once set.
@@ -336,6 +955,29 @@ impl App {
         Ok(handles)
     }
 
+    /// The handles of the app's other devices bound to `key`, omitting `own` if present,
+    /// each once, at most [`MAX_HANDLES`].
+    async fn other_device_handles(
+        &self,
+        key: [u8; 32],
+        own: Option<&str>,
+    ) -> Result<Vec<String>, AppError> {
+        let mut handles = Vec::new();
+        if let Some(others) = self.reader().get::<PushHandles>(DEVICES_KEY).await?
+            && others.push_key == key
+        {
+            for handle in others.handles {
+                if own != Some(handle.as_str())
+                    && !handles.contains(&handle)
+                    && handles.len() < MAX_HANDLES
+                {
+                    handles.push(handle);
+                }
+            }
+        }
+        Ok(handles)
+    }
+
     pub(crate) async fn push_record(&self) -> Result<Option<PushRecord>, AppError> {
         self.reader().get(KEY).await
     }
@@ -346,6 +988,12 @@ impl App {
         self.commit(tx).await
     }
 
+    async fn delete_push(&mut self) -> Result<(), AppError> {
+        let mut tx = self.tx()?;
+        tx.delete(KEY)?;
+        self.commit(tx).await
+    }
+
     /// The three steps, each committed as it completes.
     async fn push_flow(
         &mut self,
@@ -353,6 +1001,7 @@ impl App {
         relay_url: &str,
         device_token: &str,
         mut replaces: Option<[u8; 32]>,
+        prior: Option<([u8; 32], Option<String>)>,
     ) -> Result<PushRegistration, AppError> {
         // Dispatch wire 8.1: https on port 443, no user info; the service checks the host's
         // addresses.
@@ -361,12 +1010,16 @@ impl App {
         if device_token.is_empty() {
             return Err(usage("Dispatch spec 9: an empty device token"));
         }
+        let (prior_key, prior_handle) = match prior {
+            Some((key, handle)) => (Some(key), handle),
+            None => (None, None),
+        };
         let mut record = PushRecord {
             relay_url: relay_url.to_owned(),
             device_token: device_token.to_owned(),
             service_key: self.state.meta.service_key,
-            push_key: None,
-            handle: None,
+            push_key: prior_key,
+            handle: prior_handle,
             set: false,
             handles: 0,
             replacing: replaces,
@@ -401,6 +1054,8 @@ impl App {
                     (None, Some(Some(now))) => {
                         replaces = Some(now);
                         record.replacing = replaces;
+                        record.push_key = None;
+                        record.handle = None;
                         self.save_push(&record).await?;
                         continue;
                     }
@@ -408,6 +1063,8 @@ impl App {
                     (Some(_), Some(None)) => {
                         replaces = None;
                         record.replacing = None;
+                        record.push_key = None;
+                        record.handle = None;
                         self.save_push(&record).await?;
                         continue;
                     }
@@ -419,6 +1076,9 @@ impl App {
                 },
                 Err(error) => return Err(error),
             };
+            if record.push_key != Some(key) {
+                record.handle = None;
+            }
             record.push_key = Some(key);
             record.replacing = None;
             replaces = None;

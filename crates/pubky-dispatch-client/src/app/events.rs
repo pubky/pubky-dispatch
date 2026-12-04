@@ -911,8 +911,9 @@ pub enum AppEvent {
         /// The handles the service keeps.
         handles: u64,
     },
-    /// The app's push registration went with the service it was made at, or because the
-    /// app stopped being current; the app registers again at its current service.
+    /// The app's push registration was removed on this device ([`super::App::unregister_push`]),
+    /// went with the service it was made at, or ended because the app stopped being current;
+    /// the app registers again at its current service when push is wanted.
     PushRemoved,
     /// The recipient's inbox accepted a message: its delivery is complete (Dispatch spec 11).
     MessageAccepted {

@@ -6,7 +6,10 @@ use pubky_dispatch_core::http::{ErrorCode, sign_webhook, verify_webhook, webhook
 
 use super::moves::{NEXT, Router, freeze_for, has, join, join_on, next_key, publish_at};
 use super::*;
-use crate::app::{AppError, AppEvent, Peeked, PushRelay, Refusal};
+use crate::app::{
+    ApnsEnv, AppError, AppEvent, HttpPushRelay, MAX_DEVICE_TOKEN_BYTES, MAX_HANDLE_BYTES,
+    MAX_RELAY_RESPONSE_BYTES, Peeked, PushPlatform, PushRelay, PushRelayError, Refusal,
+};
 use crate::error::TransportError;
 use crate::store::StateStore;
 use crate::testing::Fault;
@@ -39,7 +42,7 @@ impl PushRelay for FakeRelay {
         relay_url: String,
         device_token: String,
         push_key: [u8; 32],
-    ) -> BoxFuture<'_, Result<String, TransportError>> {
+    ) -> BoxFuture<'_, Result<String, PushRelayError>> {
         if let Some(before) = self.before.lock().unwrap().take() {
             before();
         }
@@ -710,4 +713,824 @@ async fn test_push_handles_past_8_at_one_relay_host_are_refused() {
         assert_eq!(set.is_ok(), taken, "{held} held: {set:?}");
         assert_eq!(handles.len(), usize::from(taken), "{held} held");
     }
+}
+
+// -------------------------------------------------------------------------------------
+// HTTP push relay client and push removal (Dispatch spec 9, Dispatch wire 8.1, 8.3)
+
+const RELAY_ORIGIN: &str = "https://push.example";
+
+fn json_response(status: u16, body: &serde_json::Value) -> crate::transport::Response {
+    crate::transport::Response {
+        status,
+        headers: vec![crate::transport::Header::new(
+            "content-type",
+            "application/json",
+        )],
+        body: body.to_string().into_bytes(),
+    }
+}
+
+#[tokio::test]
+async fn test_http_push_relay_registers_platforms_and_apns_env() {
+    let cases = [
+        (
+            PushPlatform::Apns {
+                env: Some(ApnsEnv::Production),
+            },
+            "apns",
+            Some("production"),
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        (
+            PushPlatform::Apns {
+                env: Some(ApnsEnv::Sandbox),
+            },
+            "apns",
+            Some("sandbox"),
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        ),
+        (
+            PushPlatform::Apns { env: None },
+            "apns",
+            None,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (PushPlatform::Fcm, "fcm", None, "fcm-registration-token-123"),
+    ];
+
+    for (platform, expected_platform, expected_env, token) in cases {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join(&w, &router).await;
+        let me = app.app_id();
+        let mock = Arc::new(crate::transport::MockTransport::new());
+        mock.push_response(json_response(
+            200,
+            &serde_json::json!({ "handle": "dH9r2POzhkcCmW_2TUIRFQ" }),
+        ));
+        let relay = HttpPushRelay::new(
+            RELAY_ORIGIN,
+            platform,
+            Arc::clone(&mock) as Arc<dyn crate::transport::Transport>,
+        )
+        .unwrap();
+
+        let reg = app.register_push(&relay, RELAY, token).await.unwrap();
+        let (url, key, handles) = w.dispatch.push_of(&me).unwrap();
+        assert_eq!(url, RELAY);
+        assert_eq!(reg.push_key, key);
+        assert_eq!(reg.handles, 1);
+        assert_eq!(handles, vec!["dH9r2POzhkcCmW_2TUIRFQ".to_owned()]);
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        let req = &requests[0];
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.origin, RELAY_ORIGIN);
+        assert_eq!(req.path_and_query, "/v1/register");
+        assert_eq!(req.header("content-type"), Some("application/json"));
+        assert_eq!(req.timeout, crate::transport::TimeoutClass::Ordinary);
+
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["platform"], expected_platform);
+        assert_eq!(body["device_token"], token);
+        assert_eq!(body["push_key"], pubky_dispatch_core::enc::b64(&key));
+        match expected_env {
+            Some(env) => assert_eq!(body["apns_env"], env),
+            None => assert!(body.get("apns_env").is_none(), "{body}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_http_push_relay_new_device_token_and_rotated_push_key() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let mock = Arc::new(crate::transport::MockTransport::new());
+    let relay = HttpPushRelay::new(
+        RELAY_ORIGIN,
+        PushPlatform::Fcm,
+        Arc::clone(&mock) as Arc<dyn crate::transport::Transport>,
+    )
+    .unwrap();
+
+    // 1. Initial registration.
+    mock.push_response(json_response(
+        200,
+        &serde_json::json!({ "handle": "handle-initial" }),
+    ));
+    let first = app
+        .register_push(&relay, RELAY, "fcm-token-old")
+        .await
+        .unwrap();
+    assert_eq!(
+        w.dispatch.push_of(&me).unwrap().2,
+        vec!["handle-initial".to_owned()]
+    );
+
+    // 2. New device token under the same relay keeps the push key and replaces the handle.
+    mock.push_response(json_response(
+        200,
+        &serde_json::json!({ "handle": "handle-new-token" }),
+    ));
+    let updated = app
+        .register_push(&relay, RELAY, "fcm-token-new")
+        .await
+        .unwrap();
+    assert_eq!(updated.push_key, first.push_key);
+    assert_eq!(
+        w.dispatch.push_of(&me).unwrap().2,
+        vec!["handle-new-token".to_owned()]
+    );
+
+    // 3. Rotating the push key registers the saved new device token under the new push key.
+    mock.push_response(json_response(
+        200,
+        &serde_json::json!({ "handle": "handle-rotated" }),
+    ));
+    let rotated = app.rotate_push_key(&relay).await.unwrap();
+    assert_ne!(rotated.push_key, first.push_key);
+    assert_eq!(
+        w.dispatch.push_of(&me).unwrap().2,
+        vec!["handle-rotated".to_owned()]
+    );
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    let second_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(second_body["device_token"], "fcm-token-new");
+    assert_eq!(
+        second_body["push_key"],
+        pubky_dispatch_core::enc::b64(&first.push_key)
+    );
+    let third_body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(third_body["device_token"], "fcm-token-new");
+    assert_eq!(
+        third_body["push_key"],
+        pubky_dispatch_core::enc::b64(&rotated.push_key)
+    );
+}
+
+#[tokio::test]
+async fn test_http_push_relay_rejects_bad_origin_and_inputs_before_sending() {
+    let mock = Arc::new(crate::transport::MockTransport::new());
+    let transport = Arc::clone(&mock) as Arc<dyn crate::transport::Transport>;
+
+    for bad_origin in [
+        "http://push.example",
+        "https://push.example:8443",
+        "https://push.example/v1/hook",
+        "https://push.example/",
+        "https://user@push.example",
+        "https://127.0.0.1",
+        "https://10.0.0.1",
+    ] {
+        let err =
+            HttpPushRelay::new(bad_origin, PushPlatform::Fcm, Arc::clone(&transport)).unwrap_err();
+        assert!(err.is_refusal(), "{bad_origin}: {err:?}");
+        assert!(matches!(err, PushRelayError::Refused { status: None, .. }));
+    }
+
+    let relay = HttpPushRelay::new(RELAY_ORIGIN, PushPlatform::Fcm, transport).unwrap();
+    let key = [7u8; 32];
+
+    // Mismatched relay origin is refused without hitting the transport.
+    let err = relay
+        .register(OTHER_RELAY.into(), "valid-token".into(), key)
+        .await
+        .unwrap_err();
+    assert!(err.is_refusal());
+    assert!(matches!(err, PushRelayError::Refused { status: None, .. }));
+
+    // Invalid device tokens are refused locally without hitting the transport.
+    let too_long = "a".repeat(MAX_DEVICE_TOKEN_BYTES + 1);
+    for bad_token in ["", "has space", "has\nnewline", "has\x00nul", &too_long] {
+        let err = relay
+            .register(RELAY.into(), bad_token.into(), key)
+            .await
+            .unwrap_err();
+        assert!(err.is_refusal(), "{err:?}");
+        assert!(matches!(err, PushRelayError::Refused { status: None, .. }));
+    }
+    assert!(mock.requests().is_empty());
+}
+
+#[tokio::test]
+async fn test_http_push_relay_distinguishes_refusal_from_transient_and_transport_failure() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let mock = Arc::new(crate::transport::MockTransport::new());
+    let relay = HttpPushRelay::new(
+        RELAY_ORIGIN,
+        PushPlatform::Fcm,
+        Arc::clone(&mock) as Arc<dyn crate::transport::Transport>,
+    )
+    .unwrap();
+
+    // Lasting refusals: 400 bad_request, 404 not_found, 413 too_large, 429 quota_exceeded.
+    let refusals = [
+        (
+            400,
+            serde_json::json!({ "code": "bad_request", "message": "bad token" }),
+        ),
+        (
+            404,
+            serde_json::json!({ "code": "not_found", "message": "not found" }),
+        ),
+        (
+            413,
+            serde_json::json!({ "code": "too_large", "message": "too large" }),
+        ),
+        (
+            429,
+            serde_json::json!({ "code": "quota_exceeded", "message": "max handles reached" }),
+        ),
+        (
+            403,
+            serde_json::json!({ "code": "forbidden", "message": "denied" }),
+        ),
+    ];
+    for (status, body) in refusals {
+        mock.push_response(json_response(status, &body));
+        let err = app
+            .register_push(&relay, RELAY, "fcm-token-1")
+            .await
+            .unwrap_err();
+        match err {
+            AppError::PushRelay(relay_err) => {
+                assert!(relay_err.is_refusal(), "status {status}: {relay_err:?}");
+                assert_eq!(relay_err.retry_after(), None);
+                assert!(matches!(
+                    relay_err,
+                    PushRelayError::Refused {
+                        status: Some(s),
+                        ..
+                    } if s == status
+                ));
+            }
+            other => panic!("status {status}: expected PushRelay error, got {other:?}"),
+        }
+    }
+
+    // Transient failures: 408, 429 rate_limited (JSON retry_after), 429 (header Retry-After),
+    // 500, 502, 503, and malformed/oversized 200 answers.
+    let transients = [
+        (
+            408,
+            vec![],
+            serde_json::json!({ "code": "request_timeout", "message": "timed out" })
+                .to_string()
+                .into_bytes(),
+            None,
+        ),
+        (
+            429,
+            vec![crate::transport::Header::new("retry-after", "12")],
+            serde_json::json!({
+                "code": "rate_limited",
+                "message": "slow down",
+                "retry_after": 30
+            })
+            .to_string()
+            .into_bytes(),
+            Some(30),
+        ),
+        (
+            429,
+            vec![crate::transport::Header::new("retry-after", "45")],
+            b"rate limited".to_vec(),
+            Some(45),
+        ),
+        (
+            500,
+            vec![],
+            serde_json::json!({ "code": "internal_error", "message": "db down" })
+                .to_string()
+                .into_bytes(),
+            None,
+        ),
+        (
+            502,
+            vec![],
+            serde_json::json!({ "code": "upstream_error", "message": "bad gateway" })
+                .to_string()
+                .into_bytes(),
+            None,
+        ),
+        (
+            503,
+            vec![crate::transport::Header::new("retry-after", "5")],
+            serde_json::json!({ "code": "unavailable", "message": "overloaded" })
+                .to_string()
+                .into_bytes(),
+            Some(5),
+        ),
+        (200, vec![], b"not json".to_vec(), None),
+        (
+            200,
+            vec![],
+            serde_json::json!({ "handle": "" }).to_string().into_bytes(),
+            None,
+        ),
+        (
+            200,
+            vec![],
+            serde_json::json!({ "handle": "h".repeat(MAX_HANDLE_BYTES + 1) })
+                .to_string()
+                .into_bytes(),
+            None,
+        ),
+        (200, vec![], vec![b'x'; MAX_RELAY_RESPONSE_BYTES + 1], None),
+        (302, vec![], Vec::new(), None),
+    ];
+    for (status, headers, body, expected_retry_after) in transients {
+        mock.push_response(crate::transport::Response {
+            status,
+            headers,
+            body,
+        });
+        let err = app
+            .register_push(&relay, RELAY, "fcm-token-1")
+            .await
+            .unwrap_err();
+        match err {
+            AppError::PushRelay(relay_err) => {
+                assert!(!relay_err.is_refusal(), "status {status}: {relay_err:?}");
+                assert_eq!(relay_err.retry_after(), expected_retry_after);
+                assert!(matches!(
+                    relay_err,
+                    PushRelayError::Unavailable {
+                        status: Some(s),
+                        ..
+                    } if s == status
+                ));
+            }
+            other => panic!("status {status}: expected PushRelay error, got {other:?}"),
+        }
+    }
+
+    // Relay does not answer: timeout and connect failures pass through as transient transport errors.
+    for transport_err in [
+        TransportError::Timeout,
+        TransportError::Connect("connection refused".into()),
+    ] {
+        mock.push_error(transport_err.clone());
+        let err = app
+            .register_push(&relay, RELAY, "fcm-token-1")
+            .await
+            .unwrap_err();
+        match err {
+            AppError::PushRelay(relay_err) => {
+                assert!(!relay_err.is_refusal());
+                assert_eq!(relay_err, PushRelayError::Transport(transport_err));
+            }
+            other => panic!("expected PushRelay::Transport, got {other:?}"),
+        }
+    }
+
+    // A transport-level origin refusal is a lasting refusal.
+    mock.push_error(TransportError::Refused("private address".into()));
+    let err = app
+        .register_push(&relay, RELAY, "fcm-token-1")
+        .await
+        .unwrap_err();
+    match err {
+        AppError::PushRelay(relay_err) => assert!(relay_err.is_refusal()),
+        other => panic!("expected PushRelay::Transport(Refused), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_http_push_relay_redacts_secrets_from_debug_and_errors() {
+    let secret_token = "super-secret-device-token-9876543210";
+    let push_key = [0xABu8; 32];
+    let push_key_b64 = pubky_dispatch_core::enc::b64(&push_key);
+    let push_key_hex = "abababababababab";
+    let secret_handle = "secret-handle-do-not-log";
+    let raw_sentinel = "raw-body-sentinel-text";
+
+    let mock = Arc::new(crate::transport::MockTransport::new());
+    let relay = HttpPushRelay::new(
+        RELAY_ORIGIN,
+        PushPlatform::Fcm,
+        Arc::clone(&mock) as Arc<dyn crate::transport::Transport>,
+    )
+    .unwrap();
+
+    // Debug of HttpPushRelay leaks neither the origin nor any token/key/handle.
+    let relay_debug = format!("{relay:?}");
+    for forbidden in [RELAY_ORIGIN, "push.example", secret_token, &push_key_b64] {
+        assert!(
+            !relay_debug.contains(forbidden),
+            "HttpPushRelay Debug leaked {forbidden}: {relay_debug}"
+        );
+    }
+
+    // Even if a malicious relay echoes the token, push key and handle inside error fields or
+    // malformed 200 responses, Display and Debug of PushRelayError must contain none of them.
+    let hostile_responses = [
+        json_response(
+            400,
+            &serde_json::json!({
+                "code": secret_token,
+                "message": format!("{secret_token} {push_key_b64} {push_key_hex} {raw_sentinel}")
+            }),
+        ),
+        json_response(
+            429,
+            &serde_json::json!({
+                "code": "quota_exceeded",
+                "message": format!("{secret_token} {push_key_b64} {raw_sentinel}")
+            }),
+        ),
+        json_response(
+            503,
+            &serde_json::json!({
+                "code": "unavailable",
+                "message": format!("{secret_token} {push_key_b64} {raw_sentinel}")
+            }),
+        ),
+        crate::transport::Response {
+            status: 200,
+            headers: Vec::new(),
+            body: format!(
+                "{{\"handle\":\"{secret_handle}{}\"}}",
+                "z".repeat(MAX_HANDLE_BYTES)
+            )
+            .into_bytes(),
+        },
+        crate::transport::Response {
+            status: 200,
+            headers: Vec::new(),
+            body: format!("malformed {secret_token} {push_key_b64} {secret_handle} {raw_sentinel}")
+                .into_bytes(),
+        },
+    ];
+
+    for response in hostile_responses {
+        mock.push_response(response);
+        let err = relay
+            .register(RELAY.into(), secret_token.into(), push_key)
+            .await
+            .unwrap_err();
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        for text in [&display, &debug] {
+            for forbidden in [
+                secret_token,
+                &push_key_b64,
+                push_key_hex,
+                secret_handle,
+                raw_sentinel,
+                RELAY_ORIGIN,
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "error leaked {forbidden} in `{text}`"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_push_unregister_clears_handles_and_local_setting() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let relay = FakeRelay::default();
+
+    // Unregistering with nothing registered is a no-op.
+    app.unregister_push().await.unwrap();
+    assert!(app.take_events().is_empty());
+
+    // Register, then unregister as the last device: Dispatch holds [] under the same push key,
+    // and the local setting is deleted.
+    let first = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    app.take_events();
+    app.unregister_push().await.unwrap();
+    let events = app.take_events();
+    assert!(has(&events, |e| matches!(e, AppEvent::PushRemoved)));
+    assert!(app.push_registration().await.unwrap().is_none());
+    assert!(app.push_handles().await.unwrap().is_none());
+    assert!(app.reregister_push(&relay).await.unwrap().is_none());
+
+    let (url, key, handles) = w.dispatch.push_of(&me).unwrap();
+    assert_eq!(url, RELAY);
+    assert_eq!(key, first.push_key);
+    assert!(handles.is_empty());
+
+    // Registering again later reuses the registration and sets a handle again.
+    let again = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    assert_eq!(again.push_key, first.push_key);
+    assert_eq!(again.handles, 1);
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+}
+
+#[tokio::test]
+async fn test_push_unregister_keeps_other_devices_handles() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let relay = FakeRelay::default();
+
+    let reg = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    let own_handle = app.push_handles().await.unwrap().unwrap().handles[0].clone();
+    // Other devices' handles (including a duplicate of own_handle to verify filtering).
+    app.take_device_push_handles(crate::app::PushHandles {
+        push_key: reg.push_key,
+        handles: vec!["other-device-1".into(), own_handle, "other-device-2".into()],
+    })
+    .await
+    .unwrap();
+    app.take_events();
+
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    assert!(app.push_registration().await.unwrap().is_none());
+    let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
+    assert_eq!(key, reg.push_key);
+    assert_eq!(
+        handles,
+        vec!["other-device-1".to_owned(), "other-device-2".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn test_push_unregister_handles_conflict_failure_and_post_move_setting() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let relay = FakeRelay::default();
+
+    // 1. Transient failure keeps the local setting so a retry succeeds.
+    app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "push".into(),
+    });
+    assert!(matches!(
+        app.unregister_push().await.unwrap_err(),
+        AppError::Transport(_)
+    ));
+    assert!(app.push_registration().await.unwrap().is_some());
+    app.unregister_push().await.unwrap();
+    assert!(app.push_registration().await.unwrap().is_none());
+
+    // 2. If another device rotated the registration (409 conflict), unregister drops the local
+    // setting cleanly without disturbing the newer registration.
+    app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    w.dispatch.rotate_push_behind(&me);
+    let newer_key = w.dispatch.push_of(&me).unwrap().1;
+    app.take_events();
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    assert!(app.push_registration().await.unwrap().is_none());
+    assert_eq!(w.dispatch.push_of(&me).unwrap().1, newer_key);
+
+    // 3. After a provider move, unregister clears the saved setting so reregister_push does
+    // nothing.
+    app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    app.receive(None).await.unwrap();
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    app.receive(None).await.unwrap();
+    app.unregister_push().await.unwrap();
+    assert!(app.reregister_push(&relay).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_push_unregister_after_interrupted_reregistration_rotation_or_relay_change() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let relay = FakeRelay::default();
+
+    // 1. Interrupted same-relay re-registration: step-1 answer lost leaves the original handle
+    // live at the service and the local record keeps the earlier `push_key`.
+    let first = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "push".into(),
+    });
+    assert!(matches!(
+        app.register_push(&relay, RELAY, "device-1-refreshed")
+            .await
+            .unwrap_err(),
+        AppError::Transport(_)
+    ));
+    // The earlier handle is still live at the service.
+    assert_eq!(w.dispatch.push_of(&me).unwrap().1, first.push_key);
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    app.take_events();
+
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    assert!(app.push_registration().await.unwrap().is_none());
+    let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
+    assert_eq!(key, first.push_key);
+    assert!(
+        handles.is_empty(),
+        "device handle must be cleared: {handles:?}"
+    );
+
+    // 2. Interrupted rotation where step 1 never reached the service (`replacing: Some(old)`):
+    let second = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "push".into(),
+        after: 0,
+    });
+    assert!(matches!(
+        app.rotate_push_key(&relay).await.unwrap_err(),
+        AppError::Transport(_)
+    ));
+    assert_eq!(w.dispatch.push_of(&me).unwrap().1, second.push_key);
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    app.take_events();
+
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
+    assert_eq!(key, second.push_key);
+    assert!(
+        handles.is_empty(),
+        "device handle must be cleared: {handles:?}"
+    );
+
+    // 3. Interrupted rotation where step 1 did land (answer lost, new key minted with []):
+    let third = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "push".into(),
+    });
+    assert!(matches!(
+        app.rotate_push_key(&relay).await.unwrap_err(),
+        AppError::Transport(_)
+    ));
+    let landed_key = w.dispatch.push_of(&me).unwrap().1;
+    assert_ne!(landed_key, third.push_key);
+    app.take_events();
+
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
+    assert_eq!(key, landed_key);
+    assert!(handles.is_empty(), "{handles:?}");
+
+    // 4. Interrupted relay change where step 1 never reached the service (old relay still holds
+    // this device's handle under the old key):
+    let fourth = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "push".into(),
+        after: 0,
+    });
+    assert!(matches!(
+        app.register_push(&relay, OTHER_RELAY, "device-1")
+            .await
+            .unwrap_err(),
+        AppError::Transport(_)
+    ));
+    assert_eq!(w.dispatch.push_of(&me).unwrap().0, RELAY);
+    assert_eq!(w.dispatch.push_of(&me).unwrap().1, fourth.push_key);
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    app.take_events();
+
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    let (_, _, handles) = w.dispatch.push_of(&me).unwrap();
+    assert!(
+        handles.is_empty(),
+        "old relay handle must be cleared: {handles:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_push_unregister_after_bad_request_start_deletes_unregistered_but_keeps_live_key() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let relay = FakeRelay::default();
+
+    // 1. Fresh registration refused with 400 bad_request (e.g. pushes disabled or unaccepted
+    // relay host): no prior key is held, so unregister_push deletes the saved setting locally
+    // on 400 without raising PushRemoved.
+    w.dispatch.fail_next(Fault::Error {
+        path: "push".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    assert!(matches!(
+        app.register_push(&relay, RELAY, "device-1")
+            .await
+            .unwrap_err(),
+        AppError::Dispatch(crate::ClientError::Dispatch {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
+    assert!(app.push_record().await.unwrap().is_some());
+    app.take_events();
+
+    w.dispatch.fail_next(Fault::Error {
+        path: "push".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    app.unregister_push().await.unwrap();
+    assert!(app.push_record().await.unwrap().is_none());
+    assert!(!has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    assert!(app.reregister_push(&relay).await.unwrap().is_none());
+
+    // 2. Same-relay re-registration after an active registration: the earlier push_key is kept
+    // in the local record, so a transient 400 (e.g. DNS timeout) during unregister_push keeps
+    // the setting for retry instead of abandoning the live handle at the service.
+    let active = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+    w.dispatch.fail_next(Fault::Error {
+        path: "push".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    assert!(matches!(
+        app.register_push(&relay, RELAY, "device-1-refreshed")
+            .await
+            .unwrap_err(),
+        AppError::Dispatch(crate::ClientError::Dispatch {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
+    assert_eq!(
+        app.push_record().await.unwrap().unwrap().push_key,
+        Some(active.push_key)
+    );
+    app.take_events();
+
+    w.dispatch.fail_next(Fault::Error {
+        path: "push".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    assert!(matches!(
+        app.unregister_push().await.unwrap_err(),
+        AppError::Dispatch(crate::ClientError::Dispatch {
+            code: ErrorCode::BadRequest,
+            ..
+        })
+    ));
+    assert!(app.push_record().await.unwrap().is_some());
+    assert_eq!(w.dispatch.push_of(&me).unwrap().2.len(), 1);
+
+    // Retrying unregister_push once the service accepts it clears the live handle.
+    app.unregister_push().await.unwrap();
+    assert!(app.push_record().await.unwrap().is_none());
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
+    let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
+    assert_eq!(key, active.push_key);
+    assert!(
+        handles.is_empty(),
+        "live handle must be cleared: {handles:?}"
+    );
 }

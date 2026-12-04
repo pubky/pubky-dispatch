@@ -124,11 +124,23 @@ Use `feed_wait(seconds)` and its `wait()` between reads. The handle makes no cha
 | `Woken::ReadNow` | A real read is due, or the wait failed, saw a freeze or could not interpret the answer. Call `receive(None)` once with the prescribed pacing. |
 | `Woken::ReadLater` | No wait was sent. The last read stopped, needs keys, or the app is halted or gone. Address that condition and use the pause before another read. |
 | `AppEvent::PushRegistered` | The service accepted the push handles. The count is available for diagnostics. |
-| `AppEvent::PushRemoved` | The old service registration no longer applies or the app ceased to be current. Register again when current and push is wanted. |
+| `AppEvent::PushRemoved` | This device's push registration was removed, the old service registration no longer applies, or the app ceased to be current. Register again when current and push is wanted. |
+| `PushPlatform::Apns` | Register an iOS device token with the reference push relay's APNs backend. Set `env` to an explicit `ApnsEnv` or `None` to let the relay apply its default. |
+| `PushPlatform::Fcm` | Register an Android device token with the reference push relay's FCM backend (`apns_env` is omitted). |
+| `ApnsEnv::Production` | Target Apple's production APNs gateway for App Store and TestFlight builds. |
+| `ApnsEnv::Sandbox` | Target Apple's sandbox APNs gateway for debug builds. |
+| `PushRelayError::Refused` | The relay refused the registration for good, or inputs failed local checks before sending (`400`, `404`, `413`, `429 quota_exceeded`, invalid token or mismatched origin). Do not retry unchanged; fix the inputs or rotate the push key when quota is full. |
+| `PushRelayError::Unavailable` | A temporary relay failure (`408`, `429 rate_limited`, `5xx`, or an unreadable answer). Retry later, honouring `retry_after` when present. |
+| `PushRelayError::Transport` | Reaching the relay failed at the transport layer. Check `is_refusal()` for a blocked origin or invalid request; otherwise retry later. |
 | `Peeked::Show` | Read-only `peek` checked this message using available state. Show content according to the user's notification settings. The main app still has to receive it. |
 | `Peeked::Generic` | The peek could not safely show the contents. Show only a generic notification. If `PeekReport::more` is set, use one generic notification for the unchecked remainder. |
 
-Supply a `PushRelay` for `register_push`, `rotate_push_key` and `reregister_push`. Bind the device token to the service's public push key at the relay. Read `push_registration` and `push_handles`, and exchange `take_device_push_handles` through the app's own device sync. A push is a wake-up. Use the feed to decide what happened.
+Supply a `PushRelay` for `register_push`, `rotate_push_key` and `reregister_push`:
+
+- Use `HttpPushRelay` when talking to a relay that implements the reference `POST /v1/register` contract. Pass the host's configured `https://` relay origin (port 443, no path), the device's `PushPlatform` (`Apns` with optional `ApnsEnv`, or `Fcm`), and the same `Transport` the client already uses. `HttpPushRelay` checks that `relay_url` belongs to that origin before sending anything, keeps tokens, push keys and handles out of `Debug` output and errors, and returns `PushRelayError` (`is_refusal()` separates lasting refusals such as `400`, `404`, `413` or `429 quota_exceeded` from transient `Unavailable` / transport failures and `retry_after()`).
+- Implement `PushRelay` yourself when your relay uses another registration protocol, requires host-specific authentication, or runs behind a custom client layer. Map permanent rejections to `PushRelayError::Refused` and temporary failures to `PushRelayError::Unavailable` or `PushRelayError::Transport`, without quoting device tokens, push keys or raw response bodies.
+
+Call `unregister_push` to stop pushes to this device: it sets the remaining devices' handles (`[]` for the last device) under the current push key, deletes this device's local push setting, and raises `AppEvent::PushRemoved`. The service stops sending webhooks for dropped handles at once while keeping the registration and its push key until replaced or the app stops being current. Read `push_registration` and `push_handles`, and exchange `take_device_push_handles` through the app's own device sync. A push is a wake-up. Use the feed to decide what happened.
 
 ## Looking up a recipient and sending
 
@@ -496,7 +508,8 @@ A failed multi-step call may already have saved work. Read its outer error befor
 | Case | What happened and what to do |
 |---|---|
 | `AppError::Dispatch` | A service call or client check failed. Use the nested client error and any authenticated refusal code below. |
-| `AppError::Transport` | The network, homeserver or relay operation failed. Check whether the request could have left and resume any saved work. |
+| `AppError::Transport` | The network or homeserver operation failed. Check whether the request could have left and resume any saved work. |
+| `AppError::PushRelay` | Registering a device token with the push relay failed or was refused. Use `PushRelayError::is_refusal()` and `retry_after()` to separate a lasting refusal from a transient failure. |
 | `AppError::Store` | Reading or writing the host's store failed. Show the storage problem and follow its certainty about that commit. |
 | `AppError::Protocol` | A protocol callback failed in its own store, for example during loss recovery. Repair that store and resume the saved step. |
 | `AppError::InvalidData` | A document, proof, saved value or host input failed its checks. Use the failed rule to inspect the source. Some proof checks happen after the remote write, so check its outcome before repeating any action. |
