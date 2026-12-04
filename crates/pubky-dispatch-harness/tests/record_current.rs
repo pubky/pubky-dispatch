@@ -30,6 +30,10 @@ use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::{Signer, UserConfirmed};
 use serde_json::{Value, json};
 
+#[path = "record_current/opaque.rs"]
+mod opaque;
+use opaque::{held_policy, read_scope, wire_names};
+
 const ORIGIN: &str = "https://dispatch.example";
 const COLLECTION: &str = "example.items";
 
@@ -106,12 +110,13 @@ impl Writer {
     fn put(&self, natural: &[u8], expected: RecordVersion, value: &[u8]) -> RecordPut {
         let identity = self.who.key();
         let naming = NamingKey::from_root(&identity.dispatch_root());
-        let blinded_key = naming.blind(natural);
+        let collection = collection_id(&identity.public(), &naming, COLLECTION);
+        let blinded_key = naming.record_blind(&collection, natural);
         let policy = Policy::new(NOTES, &[NOTES]);
-        let key = record_key_from_blinded(COLLECTION, &blinded_key, &policy.hash().unwrap());
+        let key = record_key_from_blinded(&collection, &blinded_key, &policy.hash().unwrap());
         RecordPut {
             key,
-            collection: collection_id(COLLECTION, &self.who.public()),
+            collection,
             policy,
             expected_version: expected,
             value_sealed: SealedValue::seal(
@@ -123,10 +128,7 @@ impl Writer {
                 value,
             )
             .unwrap(),
-            id_inputs: (expected == RecordVersion::NONE).then(|| IdInputs {
-                collection: COLLECTION.into(),
-                blinded_key,
-            }),
+            id_inputs: IdInputs { blinded_key },
         }
     }
 
@@ -350,6 +352,7 @@ async fn lost_answer(world: &World) {
 
 async fn upload(world: &World) {
     let mut w = Box::pin(writer(world)).await;
+    opaque::watch(world);
     let mut source = w.write(1, b"upload", RecordVersion::NONE, b"{}").await;
     for n in 2..=8 {
         source = w.write(n, b"upload", version(&source), b"{}").await;
@@ -826,4 +829,27 @@ backend_test!(
     test_list_condition_timeouts_service,
     Backend::Service,
     list_condition_timeouts
+);
+
+backend_test!(
+    test_record_held_policy_service,
+    Backend::Service,
+    held_policy
+);
+backend_test!(
+    test_record_held_policy_scripted,
+    Backend::Scripted,
+    held_policy
+);
+backend_test!(test_record_read_scope_service, Backend::Service, read_scope);
+backend_test!(
+    test_record_read_scope_scripted,
+    Backend::Scripted,
+    read_scope
+);
+backend_test!(test_record_wire_names_service, Backend::Service, wire_names);
+backend_test!(
+    test_record_wire_names_scripted,
+    Backend::Scripted,
+    wire_names
 );

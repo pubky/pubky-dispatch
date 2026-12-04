@@ -352,7 +352,6 @@ fn shape_cases(v: &Value, records: &RecordCases<'_>, bundle: &ops::KeyBundlePut)
                     }
                     "record.put: a delete at a permanent policy" => {
                         // Wire 6.4 checks conditions before shapes. This delete has no claim guard.
-                        put.id_inputs = None;
                         put.expected_version =
                             ops::RecordVersion::new(body.generation, int(base, "previous_version"));
                         // The delete's own nonce, as its base seals it.

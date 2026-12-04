@@ -157,6 +157,7 @@ fn natural_keys<'a>(
 pub(super) struct RecordAddress {
     pub natural: Vec<u8>,
     pub collection: [u8; 32],
+    pub blinded_key: [u8; 32],
     pub key: [u8; 32],
     pub policy: Policy,
 }
@@ -255,6 +256,7 @@ pub(super) fn identifier_cases(keys: &Keys) -> Identifiers {
     }
     for (i, c) in arr(&v, "collections").iter().enumerate() {
         let identity = keys.identity(st(c, "account"));
+        let naming = keys.naming(&identity);
         generated_members(
             FILE,
             &format!("/collections/{i}"),
@@ -262,7 +264,11 @@ pub(super) fn identifier_cases(keys: &Keys) -> Identifiers {
                 ("identity", json!(enc::pubky_id(&identity))),
                 (
                     "collection_id",
-                    json!(b64(&ident::collection_id(st(c, "name"), &identity))),
+                    json!(b64(&ident::collection_id(
+                        &identity,
+                        &naming,
+                        st(c, "name")
+                    ))),
                 ),
             ],
         );
@@ -279,11 +285,11 @@ pub(super) fn identifier_cases(keys: &Keys) -> Identifiers {
             RecordAddress {
                 natural: natural.clone(),
                 collection: collection_id,
+                blinded_key: inputs.blinded_key,
                 key,
                 policy: policy.clone(),
             },
         );
-        let collection = inputs.collection.as_bytes();
         let path = format!("/record_keys/{i}");
         generated_members(
             FILE,
@@ -297,7 +303,7 @@ pub(super) fn identifier_cases(keys: &Keys) -> Identifiers {
                 (
                     "key_material_hex",
                     json!(hex::encode(lp(&[
-                        collection,
+                        &collection_id,
                         &inputs.blinded_key,
                         &policy_hash
                     ]))),

@@ -69,7 +69,6 @@ fn futures_are_sync(
     app: &mut App,
     env: AppEnv,
     protocol: Arc<dyn Protocol>,
-    backup: &AppBackup,
     plaintext: &MessagePlaintext,
 ) {
     assert_sync(&app.withdraw_queued(&[0; 32]));
@@ -86,19 +85,12 @@ fn futures_are_sync(
     assert_sync(&app.release_restore_hold("sample", "", ReplyGrantOnRelease::Withheld));
     assert_sync(&app.held_messages("sample"));
     assert_sync(&app.restore_held_messages("sample"));
-    assert_sync(&App::load(
-        env.clone(),
-        Arc::clone(&protocol),
-        AppConfig::default(),
-        [0; 16],
-    ));
-    assert_sync(&App::restore(env, protocol, AppConfig::default(), backup));
+    assert_sync(&App::load(env, protocol, AppConfig::default(), [0; 16]));
 }
 
 #[test]
 fn test_send_futures_of_the_app_that_are_sync_stay_sync() {
-    let _ =
-        futures_are_sync as fn(&mut App, AppEnv, Arc<dyn Protocol>, &AppBackup, &MessagePlaintext);
+    let _ = futures_are_sync as fn(&mut App, AppEnv, Arc<dyn Protocol>, &MessagePlaintext);
 }
 
 #[test]

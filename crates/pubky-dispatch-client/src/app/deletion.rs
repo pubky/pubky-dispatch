@@ -82,6 +82,7 @@ impl std::fmt::Debug for Observation {
 /// Original times available to every copy of a duty during this restore (Dispatch spec 12.4).
 pub(super) struct RestoreGrants<'a> {
     pub(super) doc: &'a IdentityDoc,
+    pub(super) naming: &'a pubky_dispatch_core::ident::NamingKey,
     dates: BTreeMap<[u8; 32], u64>,
     own_app_id: Option<[u8; 16]>,
 }
@@ -89,6 +90,7 @@ pub(super) struct RestoreGrants<'a> {
 impl<'a> RestoreGrants<'a> {
     pub(super) fn new<'b>(
         doc: &'a IdentityDoc,
+        naming: &'a pubky_dispatch_core::ident::NamingKey,
         local: impl Iterator<Item = &'b Observation>,
         backup: impl Iterator<Item = &'b Observation>,
     ) -> Result<Self, AppError> {
@@ -105,6 +107,7 @@ impl<'a> RestoreGrants<'a> {
         }
         Ok(Self {
             doc,
+            naming,
             dates,
             own_app_id: None,
         })
@@ -213,6 +216,7 @@ impl Observation {
         doc: &IdentityDoc,
         deletion: &SignedOp,
         own_app_id: Option<[u8; 16]>,
+        naming: &pubky_dispatch_core::ident::NamingKey,
     ) -> Result<Option<SignedOp>, AppError> {
         let Some(prior) = &self.predecessor else {
             return Ok(None);
@@ -232,9 +236,14 @@ impl Observation {
             return Err(super::corrupt());
         };
         if put.key != self.key
-            || put.collection != d.collection
-            || put.policy != d.policy
-            || put.policy.read_scope != put.value_sealed.scope
+            || records::check_record_address(
+                put,
+                &super::Collection::new(&self.collection, d.policy.clone()),
+                &identity,
+                naming,
+                None,
+            )
+            .is_some()
             || put.value_sealed.looks_like_delete()
             || (!put.policy.has_operation_scopes() && !put.allows_writer(&cert))
         {
@@ -282,7 +291,7 @@ impl Observation {
         if let Some(prior) = &mut self.predecessor {
             prior.written_at_ms = None;
         }
-        let Some(op) = self.prior_write(doc, &deletion, grants.own_app_id)? else {
+        let Some(op) = self.prior_write(doc, &deletion, grants.own_app_id, grants.naming)? else {
             self.predecessor = None;
             return Ok(true);
         };
@@ -331,6 +340,7 @@ impl Observation {
         &self,
         protocols: &ProtocolSet,
         identity: &[u8; 32],
+        naming: &pubky_dispatch_core::ident::NamingKey,
     ) -> Result<AppCert, AppError> {
         let owner = protocols
             .of_collection(&self.collection)
@@ -361,11 +371,22 @@ impl Observation {
             || !deletion.value_sealed.looks_like_delete()
             || !owner.protocol.collections().iter().any(|c| {
                 c.name == self.collection
-                    && c.id(identity) == deletion.collection
-                    && c.admits(&deletion.policy)
+                    && records::check_record_address(deletion, c, identity, naming, None).is_none()
             })
         {
             return Err(super::corrupt());
+        }
+        if let Some(prior) = &self.predecessor {
+            let op = SignedOp::peek(&prior.source.op).map_err(|_| super::corrupt())?;
+            let OpKind::RecordPut(put) = &op.body().kind else {
+                return Err(super::corrupt());
+            };
+            let member = super::Collection::new(&self.collection, deletion.policy.clone());
+            if put.key != self.key
+                || records::check_record_address(put, &member, identity, naming, None).is_some()
+            {
+                return Err(super::corrupt());
+            }
         }
         Ok(cert)
     }
@@ -387,7 +408,7 @@ impl Observation {
         if self.predecessor.is_some() {
             let deletion = SignedOp::peek(&self.operation).map_err(|_| super::corrupt())?;
             if self
-                .prior_write(doc, &deletion, grants.own_app_id)?
+                .prior_write(doc, &deletion, grants.own_app_id, grants.naming)?
                 .is_none()
             {
                 self.predecessor = None;
@@ -508,7 +529,7 @@ pub(super) fn restore(
     let mut skipped = BTreeSet::new();
     for observed in backup {
         let mut observed = observed.clone();
-        let cert = observed.check(protocols, &grants.doc.identity())?;
+        let cert = observed.check(protocols, &grants.doc.identity(), grants.naming)?;
         if !observed.restore_evidence(grants, &cert)? {
             skipped.insert(observed.id());
             continue;
@@ -518,7 +539,7 @@ pub(super) fn restore(
         }
     }
     for (id, mut local) in local {
-        let cert = local.check(protocols, &grants.doc.identity())?;
+        let cert = local.check(protocols, &grants.doc.identity(), grants.naming)?;
         if !local.retain_local(grants, &cert)? {
             skipped.insert(id);
             continue;
@@ -546,13 +567,18 @@ impl App {
         let mut skipped_holds = Vec::new();
         let doc = &self.state.own_doc;
         for (id, observed) in self.state.deletions.range(ids.clone()) {
-            let writer = observed.check(&self.protocols, &doc.identity())?;
+            let writer = observed.check(&self.protocols, &doc.identity(), &self.state.naming)?;
             if !observed.role_counts(&writer, Some(doc))? {
                 skipped.insert(*id);
             }
         }
         for (id, hold) in self.state.put_backs.range(ids) {
-            let writer = hold.check(&self.protocols, &doc.identity(), &self.state.cert)?;
+            let writer = hold.check(
+                &self.protocols,
+                &doc.identity(),
+                &self.state.naming,
+                &self.state.cert,
+            )?;
             if !hold.observation.role_counts(&writer, Some(doc))? {
                 skipped_holds.push(*id);
             }
@@ -601,7 +627,12 @@ impl App {
             return Ok(false);
         };
         let doc = &self.state.own_doc;
-        let writer = hold.check(&self.protocols, &doc.identity(), &self.state.cert)?;
+        let writer = hold.check(
+            &self.protocols,
+            &doc.identity(),
+            &self.state.naming,
+            &self.state.cert,
+        )?;
         if hold.observation.role_counts(&writer, Some(doc))? {
             return Ok(false);
         }
@@ -652,7 +683,7 @@ impl App {
                 changed = true;
             }
             let doc = &self.state.own_doc;
-            let writer = observed.check(&self.protocols, &doc.identity())?;
+            let writer = observed.check(&self.protocols, &doc.identity(), &self.state.naming)?;
             if !observed.role_counts(&writer, Some(doc))? {
                 self.state.deletions.remove(&id);
                 tx.delete(&observed.store_key())?;
@@ -685,7 +716,12 @@ impl App {
                 changed = true;
             }
             let doc = &self.state.own_doc;
-            let writer = hold.check(&self.protocols, &doc.identity(), &self.state.cert)?;
+            let writer = hold.check(
+                &self.protocols,
+                &doc.identity(),
+                &self.state.naming,
+                &self.state.cert,
+            )?;
             if !hold.observation.role_counts(&writer, Some(doc))? {
                 self.displace_publication(&mut hold, None, tx).await?;
                 self.forget_put_back(&id, tx)?;
@@ -739,8 +775,12 @@ impl App {
         let OpKind::RecordPut(put) = &deletion.body().kind else {
             return Err(super::corrupt());
         };
-        let prior =
-            hold.prior_write(&self.state.own_doc, deletion, Some(self.state.meta.app_id))?;
+        let prior = hold.prior_write(
+            &self.state.own_doc,
+            deletion,
+            Some(self.state.meta.app_id),
+            &self.state.naming,
+        )?;
         let opened = prior.as_ref().and_then(|op| {
             let OpKind::RecordPut(put) = &op.body().kind else {
                 return None;

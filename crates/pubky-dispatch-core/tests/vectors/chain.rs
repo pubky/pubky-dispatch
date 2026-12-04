@@ -832,7 +832,7 @@ fn record_put(
         } else {
             RecordVersion::new(0, 0)
         },
-        id_inputs: (!update).then_some(inputs),
+        id_inputs: inputs,
         value_sealed,
     })
 }

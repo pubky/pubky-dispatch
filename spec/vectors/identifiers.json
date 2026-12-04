@@ -70,31 +70,31 @@
   "collections": [
     {
       "account": "alice",
-      "collection_id": "NB3ULRxbJ7Yyll3DyFuq7-0gJhCLXgpVNuNVetheEv4",
+      "collection_id": "5DwFV719rpTGMZPvwas7vV74POhRN-hEPjITHsiamZs",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
       "name": "task_items"
     },
     {
       "account": "alice",
-      "collection_id": "nQOnjVVMYoFKI9cOT2AqR4T_MYK0IRet-hMT1yF3RmU",
+      "collection_id": "1M_xAQtBXBd8smXwGKhkqC4vlyGUEnf8UI0UzKYIyI0",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
       "name": "task_assignments"
     },
     {
       "account": "alice",
-      "collection_id": "pOYxClWjWYJVk5HMjicASfOJ1AiLgknSJG9LSo6TdC8",
+      "collection_id": "KHajT3DSBR0wFnJvp1Ei4ruCY1iyMMUTgMbE9Cq0RMU",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
       "name": "task_lists"
     },
     {
       "account": "alice",
-      "collection_id": "0c3zCVXMCcQjwkorFf8LtZwg56cc9aQVyYvFP2UHVOA",
+      "collection_id": "Q1O3x1s8e2roRZZ0id0CYx_t8ze47IXSEbK1vwPY9Kk",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
       "name": "shares"
     },
     {
       "account": "alice",
-      "collection_id": "_T7kiVxqKspi-ZTU-EmHqooBVMTriH9xh_uljhYeAS8",
+      "collection_id": "KDSzaYJVOUbwMp1diZor6YFE6Ak_TJOirmysLkIK-w8",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
       "name": "share_runs"
     }
@@ -343,121 +343,121 @@
   "record_keys": [
     {
       "account": "alice",
-      "blinded_natural_key": "r2gvxy8ICCLdaz4zUpFt_OW5nPbN-2MmF8AB5kpzBc4",
+      "blinded_natural_key": "0U_G3wHChBQD-9Ul8Lr6m1SpVoWN50cuDFny5_PogrU",
       "collection": "task_items",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
-      "key_material_hex": "0000000a7461736b5f6974656d7300000020af682fc72f080822dd6b3e3352916dfce5b99cf6cdfb632617c001e64a7305ce00000020a4a6b2fff6fb59695709b714818706e1a847e856ebb79cddcaddd3c61a55db45",
+      "key_material_hex": "00000020e43c0557bd7dae94c63193efc1ab3bbd5ef83ce85137e8443e32131ec89a999b00000020d14fc6df01c2841403fbd525f0bafa9b54a956858de7472e0c59f2e7f3e882b500000020a4a6b2fff6fb59695709b714818706e1a847e856ebb79cddcaddd3c61a55db45",
       "name": "task_items record of an assignment",
       "natural_key": "AAAAIEYMETVtex1K-Yjq6AaSa1k40mtTY7Jq9GabiKtMG8weAAAAIPlyrffmkghHIj0kgd2PyPpuJOCtiOCaVfUcp12_pFPv",
       "natural_key_hex": "00000020460c11356d7b1d4af988eae806926b5938d26b5363b26af4669b88ab4c1bcc1e00000020f972adf7e6920847223d2481dd8fc8fa6e24e0ad88e09a55f51ca75dbfa453ef",
       "policy": "task_items",
       "policy_hash": "pKay__b7WWlXCbcUgYcG4ahH6Fbrt5zdyt3TxhpV20U",
-      "record_key": "XFuIHpRFzqyXk7P-4zDUNX8bCgvqHuk6wVdtBOS831c"
+      "record_key": "GqkUnFGXKYUL02v_oC2AkXyqDabVxd3stnKpwoLcd-8"
     },
     {
       "account": "alice",
-      "blinded_natural_key": "1dXA0qSULGzqdXIx2FUCLHCEIsQwTUjzcbLqyZ907JQ",
+      "blinded_natural_key": "lao8Srp2Nor3sTEOlHyM8WSTAfbDVBXSREiuVFFJeOM",
       "collection": "task_items",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
-      "key_material_hex": "0000000a7461736b5f6974656d7300000020d5d5c0d2a4942c6cea757231d855022c708422c4304d48f371b2eac99f74ec9400000020a4a6b2fff6fb59695709b714818706e1a847e856ebb79cddcaddd3c61a55db45",
+      "key_material_hex": "00000020e43c0557bd7dae94c63193efc1ab3bbd5ef83ce85137e8443e32131ec89a999b0000002095aa3c4aba76368af7b1310e947c8cf1649301f6c35415d24448ae54514978e300000020a4a6b2fff6fb59695709b714818706e1a847e856ebb79cddcaddd3c61a55db45",
       "name": "task_items record of a round (February)",
       "natural_key": "AAAAIEYMETVtex1K-Yjq6AaSa1k40mtTY7Jq9GabiKtMG8weAAAAIHzMRonMifihACH3ZIom3FEpQAT53xZZP0IP2yauMpa0AAAACAAAAABpojAA",
       "natural_key_hex": "00000020460c11356d7b1d4af988eae806926b5938d26b5363b26af4669b88ab4c1bcc1e000000207ccc4689cc89f8a10021f7648a26dc51294004f9df16593f420fdb26ae3296b4000000080000000069a23000",
       "period_start": 1772236800,
       "policy": "task_items",
       "policy_hash": "pKay__b7WWlXCbcUgYcG4ahH6Fbrt5zdyt3TxhpV20U",
-      "record_key": "JgJhP9nTPkcMOSK0b2FsRzCcf42DH8K9aXVDSBVvnjI"
+      "record_key": "k6h7n49bJKnS_8Lk9_5yp67A_z_fukJ_ohcYxlGByD4"
     },
     {
       "account": "alice",
       "attempt_seed_label": "attempt/unrequested",
-      "blinded_natural_key": "e7vSR3U_7IT-6OhLsDIsW8ZuCYBDMsAxQ2OT2kpigfA",
+      "blinded_natural_key": "Z2HxpOUu09dQ8HuVbMvX7G1XjgqlW4sR_OcMiYTDtc8",
       "collection": "task_items",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
-      "key_material_hex": "0000000a7461736b5f6974656d73000000207bbbd247753fec84fee8e84bb0322c5bc66e09804332c031436393da4a6281f000000020a4a6b2fff6fb59695709b714818706e1a847e856ebb79cddcaddd3c61a55db45",
+      "key_material_hex": "00000020e43c0557bd7dae94c63193efc1ab3bbd5ef83ce85137e8443e32131ec89a999b000000206761f1a4e52ed3d750f07b956ccbd7ec6d578e0aa55b8b11fce70c8984c3b5cf00000020a4a6b2fff6fb59695709b714818706e1a847e856ebb79cddcaddd3c61a55db45",
       "name": "task_items record of a task done without an assignment",
       "natural_key": "AAAAIMroaJKCaLSfCt17dmsl95Aa5jgyqOEigv-ACl25SN5CAAAAEN8OZQaLEyJcFBOAAdxSjJM",
       "natural_key_hex": "00000020cae868928268b49f0add7b766b25f7901ae63832a8e12282ff800a5db948de4200000010df0e65068b13225c14138001dc528c93",
       "policy": "task_items",
       "policy_hash": "pKay__b7WWlXCbcUgYcG4ahH6Fbrt5zdyt3TxhpV20U",
-      "record_key": "UnYZn2WLpr-Mx5Lf5nrwX_3TJyPEukexZU9Gfv-H_Qg"
+      "record_key": "RxX4pfKqcJpZLVJfQ-vAJl0bWYDWDVmRB_HL8zJILuQ"
     },
     {
       "account": "bob",
-      "blinded_natural_key": "ojA43OC9LMVKQj71D63bM4kLskLfZmxatdPfdkkdr6o",
+      "blinded_natural_key": "HzeSrsBzT_m8CMQbtl5PizMtQ_jKvgsy1wyLkhsn3zk",
       "collection": "task_assignments",
       "identity": "eagbnpmpxcqwi6ce7mwyprummrhpr44ucq3gi7dguqrksuy53oxy",
-      "key_material_hex": "000000107461736b5f61737369676e6d656e747300000020a23038dce0bd2cc54a423ef50faddb33890bb242df666c5ab5d3df76491dafaa00000020d90b87b84dbc3a09942495f1d81e1d9f85c89d68ace701ec27943e65afda6f3d",
+      "key_material_hex": "0000002024320f41c578fcabc230b8e587880f6c44ddc48e013ca0a14d09158f670736eb000000201f3792aec0734ff9bc08c41bb65e4f8b332d43f8cabe0b32d70c8b921b27df3900000020d90b87b84dbc3a09942495f1d81e1d9f85c89d68ace701ec27943e65afda6f3d",
       "name": "task_assignments record of an assignment",
       "natural_from": "task_items record of an assignment",
       "natural_key": "AAAAIEYMETVtex1K-Yjq6AaSa1k40mtTY7Jq9GabiKtMG8weAAAAIPlyrffmkghHIj0kgd2PyPpuJOCtiOCaVfUcp12_pFPv",
       "natural_key_hex": "00000020460c11356d7b1d4af988eae806926b5938d26b5363b26af4669b88ab4c1bcc1e00000020f972adf7e6920847223d2481dd8fc8fa6e24e0ad88e09a55f51ca75dbfa453ef",
       "policy": "task_assignments",
       "policy_hash": "2QuHuE28OgmUJJXx2B4dn4XInWis5wHsJ5Q-Za_abz0",
-      "record_key": "XXcoxU_22DmHZ7SgutA7ToWHDLaOM1OadqmFpk_OBx0"
+      "record_key": "kOoyb9DKEXaanfvbwgTY2DRL_DOLHhOIV1BHvzoAuc0"
     },
     {
       "account": "bob",
-      "blinded_natural_key": "EF-Q2GrwDsNl1BlxCtNX_ur1j9C_Ejg8ggvbTb2c6cE",
+      "blinded_natural_key": "uWR-mYqO0OFnUqxn5W6O4nU46iypXZcAFBhbF6NRwac",
       "board": "home",
       "collection": "task_assignments",
       "identity": "eagbnpmpxcqwi6ce7mwyprummrhpr44ucq3gi7dguqrksuy53oxy",
-      "key_material_hex": "000000107461736b5f61737369676e6d656e747300000020105f90d86af00ec365d419710ad357feeaf58fd0bf12383c820bdb4dbd9ce9c100000020d90b87b84dbc3a09942495f1d81e1d9f85c89d68ace701ec27943e65afda6f3d",
+      "key_material_hex": "0000002024320f41c578fcabc230b8e587880f6c44ddc48e013ca0a14d09158f670736eb00000020b9647e998a8ed0e16752ac67e56e8ee27538ea2ca95d970014185b17a351c1a700000020d90b87b84dbc3a09942495f1d81e1d9f85c89d68ace701ec27943e65afda6f3d",
       "name": "task_assignments record of a task done without an assignment",
       "natural_key": "AAAABGhvbWUAAAAPU3dlZXAgdGhlIHBvcmNo",
       "natural_key_hex": "00000004686f6d650000000f53776565702074686520706f726368",
       "policy": "task_assignments",
       "policy_hash": "2QuHuE28OgmUJJXx2B4dn4XInWis5wHsJ5Q-Za_abz0",
-      "record_key": "DZukkmsSDYsAxOVOwP7VLExW8-J_ghPgHA-BjJy41zs",
+      "record_key": "OaXjU_ZV1pQS6vX7_BfkiG5Z8jFAsjVb-VNg3x-wjhY",
       "task": "Sweep the porch"
     },
     {
       "account": "alice",
-      "blinded_natural_key": "pPnqrkIR37abaoKH6zMRZYilPdNYLn3PKhUUVdDx1Uo",
+      "blinded_natural_key": "k3DSrT6-70b5Ku-_SPT22w3QqCstNrDditNsKY8q1jg",
       "collection": "task_lists",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
-      "key_material_hex": "0000000a7461736b5f6c6973747300000020a4f9eaae4211dfb69b6a8287eb33116588a53dd3582e7dcf2a151455d0f1d54a00000020a4a6b2fff6fb59695709b714818706e1a847e856ebb79cddcaddd3c61a55db45",
+      "key_material_hex": "000000202876a34f70d2051d3016726fa75122e2bb826358b230c51380c6c4f42ab444c5000000209370d2ad3ebeef46f92aefbf48f4f6db0dd0a82b2d36b0dd8ad36c298f2ad63800000020a4a6b2fff6fb59695709b714818706e1a847e856ebb79cddcaddd3c61a55db45",
       "name": "task_lists record of the shop app",
       "natural_key": "AAAAIEYMETVtex1K-Yjq6AaSa1k40mtTY7Jq9GabiKtMG8weAAAAEP8EhxPlJpDdfxollh_uV_E",
       "natural_key_hex": "00000020460c11356d7b1d4af988eae806926b5938d26b5363b26af4669b88ab4c1bcc1e00000010ff048713e52690dd7f1a25961fee57f1",
       "policy": "task_lists",
       "policy_hash": "pKay__b7WWlXCbcUgYcG4ahH6Fbrt5zdyt3TxhpV20U",
-      "record_key": "Bo0lr1OjcOU1PmfFZlWUIV_PbjiRD-tE3pTsmoPhb-g"
+      "record_key": "fktFk4m_rBpzo-uMLTPnoDi3FwnBy1tOjjd-xHJ0gnI"
     },
     {
       "account": "alice",
-      "blinded_natural_key": "SH9K8lJQJ13H8w7YP4-eVTRoy6iExmkQQxkw5rc0BkQ",
+      "blinded_natural_key": "5CraQVMxMEOwW9QbVAWm11hPFo1W45sCd0LWOh1Ql_Y",
       "collection": "shares",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
-      "key_material_hex": "0000000673686172657300000020487f4af25250275dc7f30ed83f8f9e553468cba884c66910431930e6b7340644000000209819c8ae6a27add6790c729f0d3f23d529154d57d65c8575881411f25f8767ac",
+      "key_material_hex": "000000204353b7c75b3c7b6ae845967489dd02631fedf337b8ec85d211b2b5bf03d8f4a900000020e42ada4153313043b05bd41b5405a6d7584f168d56e39b027742d63a1d5097f6000000209819c8ae6a27add6790c729f0d3f23d529154d57d65c8575881411f25f8767ac",
       "name": "shares record",
       "natural_key": "AAAAIEYMETVtex1K-Yjq6AaSa1k40mtTY7Jq9GabiKtMG8weAAAAJDIyZDkwYzdjLTdmOTItNGJlMS1iYTRlLTVlM2NmYzE1Y2RhMA",
       "natural_key_hex": "00000020460c11356d7b1d4af988eae806926b5938d26b5363b26af4669b88ab4c1bcc1e0000002432326439306337632d376639322d346265312d626134652d356533636663313563646130",
       "policy": "shares",
       "policy_hash": "mBnIrmonrdZ5DHKfDT8j1SkVTVfWXIV1iBQR8l-HZ6w",
-      "record_key": "f_dxShtkNooBa4ECFV5CY72Gti5v4pT25-KdTdJxQls",
+      "record_key": "1J6IJLqZGHq3XY3Bpx1sTY_1Enn8EF9tkCSgFiI4jSA",
       "share_seed_label": "share/1"
     },
     {
       "account": "alice",
-      "blinded_natural_key": "SH9K8lJQJ13H8w7YP4-eVTRoy6iExmkQQxkw5rc0BkQ",
+      "blinded_natural_key": "8wnKA9dcG2sPB0JXTCGQWOliTZX6QKdGU6PZ-WJ8RDE",
       "collection": "share_runs",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
-      "key_material_hex": "0000000a73686172655f72756e7300000020487f4af25250275dc7f30ed83f8f9e553468cba884c66910431930e6b734064400000020e884fd404bd39a6cb9d42108a04e6d91e083f46f7c98eab12ca8ee20dc8a8cb1",
+      "key_material_hex": "000000202834b36982553946f0329d5d899a2be98144e8093f4c93a2ae6cac2e420afb0f00000020f309ca03d75c1b6b0f0742574c219058e9624d95fa40a74653a3d9f9627c443100000020e884fd404bd39a6cb9d42108a04e6d91e083f46f7c98eab12ca8ee20dc8a8cb1",
       "name": "share_runs record",
       "natural_from": "shares record",
       "natural_key": "AAAAIEYMETVtex1K-Yjq6AaSa1k40mtTY7Jq9GabiKtMG8weAAAAJDIyZDkwYzdjLTdmOTItNGJlMS1iYTRlLTVlM2NmYzE1Y2RhMA",
       "natural_key_hex": "00000020460c11356d7b1d4af988eae806926b5938d26b5363b26af4669b88ab4c1bcc1e0000002432326439306337632d376639322d346265312d626134652d356533636663313563646130",
       "policy": "share_runs",
       "policy_hash": "6IT9QEvTmmy51CEIoE5tkeCD9G98mOqxLKjuINyKjLE",
-      "record_key": "Xrj2gZETlc6JNGceVSU5jTQ9D4VYq713NFAeHy3dpF4"
+      "record_key": "nkDNx4zB3tcSmlIshU7M7qLAQShtEAeHaFfWuRzq9PA"
     },
     {
       "account": "bob",
-      "blinded_natural_key": "Ji-6bQnzk50XP_RgquOdgDzt3N5WDAx2ztHV6nWK540",
+      "blinded_natural_key": "YV5B3IQviBrg8ol3LTZBvCErpNs7KQZee7iA2Awx1z8",
       "collection": "task_assignments",
       "identity": "eagbnpmpxcqwi6ce7mwyprummrhpr44ucq3gi7dguqrksuy53oxy",
-      "key_material_hex": "000000107461736b5f61737369676e6d656e747300000020262fba6d09f3939d173ff460aae39d803ceddcde560c0c76ced1d5ea758ae78d000000201bcf8f9bdb9d8d70b9cb29119285950aac41909559006e2706fc63759d8e6a00",
+      "key_material_hex": "0000002024320f41c578fcabc230b8e587880f6c44ddc48e013ca0a14d09158f670736eb00000020615e41dc842f881ae0f289772d3641bc212ba4db3b29065e7bb880d80c31d73f000000201bcf8f9bdb9d8d70b9cb29119285950aac41909559006e2706fc63759d8e6a00",
       "message": {
         "body": {
           "due": "2026-05-02T00:00:00.000Z",
@@ -476,49 +476,49 @@
       "natural_key_hex": "00000020460c11356d7b1d4af988eae806926b5938d26b5363b26af4669b88ab4c1bcc1e000000203674f1ca8f7e4bff4ed88086af6f943ba9c940b03e10a4b7820af195df9c120d",
       "policy": "task_assignments of an assignment labelled team1",
       "policy_hash": "G8-Pm9udjXC5yykRkoWVCqxBkJVZAG4nBvxjdZ2OagA",
-      "record_key": "mQwqZZBpyjpnIWI7f23XPrDZXROSQl9iVba1f3rgkIs"
+      "record_key": "n7xauFnN5Cio0FBPG3rApeFXmNychwWILlDtrgP8AGU"
     },
     {
       "account": "alice",
-      "blinded_natural_key": "e7vSR3U_7IT-6OhLsDIsW8ZuCYBDMsAxQ2OT2kpigfA",
+      "blinded_natural_key": "AFkYYDjIXzJy6Wp3nblnQc1B9FfGXVJEtz-_-QHGguo",
       "collection": "task_closures",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
-      "key_material_hex": "0000000d7461736b5f636c6f7375726573000000207bbbd247753fec84fee8e84bb0322c5bc66e09804332c031436393da4a6281f000000020c13ac9b57a0bbabdecbdc85849ecfed0b388e00f43d444e560803a8e22945dd4",
+      "key_material_hex": "00000020f651ad1fbf4c7592c2ebee5da360988cd48348e3acca90f117c5d1e883112a66000000200059186038c85f3272e96a779db96741cd41f457c65d5244b73fbff901c682ea00000020c13ac9b57a0bbabdecbdc85849ecfed0b388e00f43d444e560803a8e22945dd4",
       "name": "task_closures record of a task done without an assignment",
       "natural_from": "task_items record of a task done without an assignment",
       "natural_key": "AAAAIMroaJKCaLSfCt17dmsl95Aa5jgyqOEigv-ACl25SN5CAAAAEN8OZQaLEyJcFBOAAdxSjJM",
       "natural_key_hex": "00000020cae868928268b49f0add7b766b25f7901ae63832a8e12282ff800a5db948de4200000010df0e65068b13225c14138001dc528c93",
       "policy": "task_closures, permanent",
       "policy_hash": "wTrJtXoLur3svchYSez-0LOI4A9D1ETlYIA6jiKUXdQ",
-      "record_key": "t5eLZ9-8cAusDd_3srW-qCRCn9Pbdz5NgOOucb_yY4E"
+      "record_key": "If9O-daRbKJyCXmsLtNpf4HX44UvoXNa5cb7vmTSNQM"
     },
     {
       "account": "alice",
-      "blinded_natural_key": "LRsSLlcxfQUvzriCeeaATxUoIlBNgLomMQYXtfc5PZk",
+      "blinded_natural_key": "SgFTZx12Jiv_67qFyOuZqckNxhZJeWuSE9kgvujkAms",
       "collection": "share_counts",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
-      "key_material_hex": "0000000c73686172655f636f756e7473000000202d1b122e57317d052fceb88279e6804f152822504d80ba26310617b5f7393d99000000202114bf8ef90ce1af248f27f7329a4ac7f12ef73fc9f4f416d2ab66aa7cf32ea7",
+      "key_material_hex": "00000020624e76df1fbf3c9921e7a5eafa4c996687497a40f71ab11ba407950b078728e5000000204a0153671d76262bffebba85c8eb99a9c90dc61649796b9213d920bee8e4026b000000202114bf8ef90ce1af248f27f7329a4ac7f12ef73fc9f4f416d2ab66aa7cf32ea7",
       "name": "share_counts record of generation 1",
       "natural_from": "shares record",
       "natural_key": "AAAAIEYMETVtex1K-Yjq6AaSa1k40mtTY7Jq9GabiKtMG8weAAAAJDIyZDkwYzdjLTdmOTItNGJlMS1iYTRlLTVlM2NmYzE1Y2RhMAAAAAgAAAAAAAAAAQ",
       "natural_key_hex": "00000020460c11356d7b1d4af988eae806926b5938d26b5363b26af4669b88ab4c1bcc1e0000002432326439306337632d376639322d346265312d626134652d356533636663313563646130000000080000000000000001",
       "policy": "share_counts, permanent for generation 1",
       "policy_hash": "IRS_jvkM4a8kjyf3MppKx_Eu9z_J9PQW0qtmqnzzLqc",
-      "record_key": "HzjzIDT4aFYwzbuShTi4bndvHiMWby8AmBh67f3R_uQ"
+      "record_key": "dSN1NEVGMC_fyYZT7-IZhjHSFxT3TLKaaVAj31X0gLU"
     },
     {
       "account": "alice",
-      "blinded_natural_key": "SH9K8lJQJ13H8w7YP4-eVTRoy6iExmkQQxkw5rc0BkQ",
+      "blinded_natural_key": "1E2_yAw6iX6Xkm4jCO9ulFMZh20CTi7GGy5NK9FGI-I",
       "collection": "share_counts",
       "identity": "3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by",
-      "key_material_hex": "0000000c73686172655f636f756e747300000020487f4af25250275dc7f30ed83f8f9e553468cba884c66910431930e6b734064400000020446d68d41cc531247f1c83f4e9e9872212747824bba892b328e985ba1441e893",
+      "key_material_hex": "00000020624e76df1fbf3c9921e7a5eafa4c996687497a40f71ab11ba407950b078728e500000020d44dbfc80c3a897e97926e2308ef6e945319876d024e2ec61b2e4d2bd14623e200000020446d68d41cc531247f1c83f4e9e9872212747824bba892b328e985ba1441e893",
       "name": "share_counts record with a separate create scope",
       "natural_from": "shares record",
       "natural_key": "AAAAIEYMETVtex1K-Yjq6AaSa1k40mtTY7Jq9GabiKtMG8weAAAAJDIyZDkwYzdjLTdmOTItNGJlMS1iYTRlLTVlM2NmYzE1Y2RhMA",
       "natural_key_hex": "00000020460c11356d7b1d4af988eae806926b5938d26b5363b26af4669b88ab4c1bcc1e0000002432326439306337632d376639322d346265312d626134652d356533636663313563646130",
       "policy": "share_counts, separate create scope and permanent",
       "policy_hash": "RG1o1BzFMSR_HIP06emHIhJ0eCS7qJKzKOmFuhRB6JM",
-      "record_key": "8rsNo9c7RCNT0v05_kESqyjf_A8YjU6dtjk2g1v0_5Y"
+      "record_key": "wgF0ZDrY8pqvhst0pHwvyo6FFqSCVoIk3ctFW8zoxX0"
     }
   ]
 }

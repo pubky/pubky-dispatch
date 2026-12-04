@@ -121,7 +121,7 @@ pub(super) fn test_vectors_encoding() {
         test_label.as_str(),
         labels::derive::KID,
         labels::derive::KEY_COMMIT,
-        labels::derive::COLLECTION,
+        labels::derive::COLLECTION_ID,
     ];
     let cases = examples(&e, "derive");
     assert_eq!(cases.len(), derive_labels.len());
@@ -136,9 +136,11 @@ pub(super) fn test_vectors_encoding() {
             5 => {
                 let ids = load("identifiers.json");
                 let collection = st(&ids["collections"][0], "name");
+                let alice = keys.identity("alice");
                 vec![
+                    alice.to_vec(),
+                    keys.naming(&alice).to_bytes().to_vec(),
                     collection.as_bytes().to_vec(),
-                    keys.identity("alice").to_vec(),
                 ]
             }
             _ => strings(&c["parts_hex"]).iter().map(|s| hx(s)).collect(),
