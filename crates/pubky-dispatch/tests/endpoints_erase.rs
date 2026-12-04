@@ -3432,3 +3432,257 @@ async fn test_enroll_waiting_for_unresolved_erasure_changes_nothing() {
         "the waiting enrollment commits no account state"
     );
 }
+
+#[tokio::test]
+async fn test_erase_settlement_bounded_by_pre_auth_limit_and_once_per_pending_state() {
+    // At account lookup, a source already past its pre-authentication failure limit causes
+    // no locked erasure settlement, and repeated unauthenticated requests from non-limited
+    // sources settle a given pending erasure state at most once (Dispatch spec 6.1;
+    // Dispatch wire 7.3, Tables 1 and 3).
+    let Some(replay) = replay().await else { return };
+    serve_alice(&replay).await;
+    let at = hash_vector_time();
+    set_time(&replay.clock, &at);
+    let bob = bob_id();
+    // Create a leftover mark for bob that cannot be deleted because the marks directory is
+    // read-only, leaving a persistent pending erasure settlement state.
+    replay
+        .marks
+        .record_erasure(&bob, ms(&at) - 10_000)
+        .await
+        .expect("erasure record");
+    replay
+        .marks
+        .create_zero(&bob, service_public(&replay), ms(&at) - 20_000)
+        .await
+        .expect("leftover mark");
+
+    let service = replay.restarted_with(pubky_dispatch::limits::Limits {
+        auth_failures_per_source_per_min: 1,
+        ..pubky_dispatch::limits::Limits::default()
+    });
+    let marks_dir = replay.key_dir().join("accounts").join("marks");
+    set_read_only(&marks_dir, true);
+
+    let limited_source = Some(pubky_dispatch::http::source::NetworkSource::V4(
+        std::net::Ipv4Addr::new(203, 0, 113, 51),
+    ));
+    let other_source = Some(pubky_dispatch::http::source::NetworkSource::V4(
+        std::net::Ipv4Addr::new(203, 0, 113, 52),
+    ));
+
+    // Exhaust the pre-authentication failure limit for `limited_source` at alice.
+    let mut bad_alice = signer_request("GET", &apps_path(), Vec::new(), ms(&at));
+    bad_alice.source = limited_source;
+    bad_alice.headers.insert(
+        header::SIGNATURE,
+        pubky_dispatch_core::enc::b64(&[0u8; 64])
+            .parse()
+            .expect("header"),
+    );
+    assert_eq!(code_of(&service.handle(bad_alice).await).0, 401);
+    assert_eq!(service.erasure_settlement_runs(), 0);
+
+    // An unauthenticated erasure request from `limited_source` naming bob is refused with
+    // 429 before running any locked erasure settlement, and an unauthenticated read skips
+    // settlement too.
+    let mut bad_erase_bob =
+        signer_request("POST", &format!("/v1/{bob}/erase"), b"{}".to_vec(), ms(&at));
+    bad_erase_bob.source = limited_source;
+    bad_erase_bob.headers.insert(
+        header::SIGNATURE,
+        pubky_dispatch_core::enc::b64(&[0u8; 64])
+            .parse()
+            .expect("header"),
+    );
+    let limited_answer = service.handle(bad_erase_bob).await;
+    assert_eq!(code_of(&limited_answer), (429, json!("rate_limited")));
+    let mut bad_bob = signer_request("GET", &format!("/v1/{bob}/apps"), Vec::new(), ms(&at));
+    bad_bob.source = limited_source;
+    bad_bob.headers.insert(
+        header::SIGNATURE,
+        pubky_dispatch_core::enc::b64(&[0u8; 64])
+            .parse()
+            .expect("header"),
+    );
+    let bad_bob_answer = service.handle(bad_bob).await;
+    assert_eq!(bad_bob_answer.status, 404);
+    assert_eq!(text(&bad_bob_answer), NOT_HOSTED);
+    assert_eq!(
+        service.erasure_settlement_runs(),
+        0,
+        "a rate-limited source must not trigger erasure settlement"
+    );
+
+    // Repeated unauthenticated requests from a non-limited source run settlement only once
+    // for the pending leftover mark.
+    for _ in 0..4 {
+        let mut req = signer_request("GET", &format!("/v1/{bob}/apps"), Vec::new(), ms(&at));
+        req.source = other_source;
+        req.headers.insert(
+            header::SIGNATURE,
+            pubky_dispatch_core::enc::b64(&[0u8; 64])
+                .parse()
+                .expect("header"),
+        );
+        let answer = service.handle(req).await;
+        assert_eq!(answer.status, 404);
+        assert_eq!(text(&answer), NOT_HOSTED);
+    }
+    assert_eq!(
+        service.erasure_settlement_runs(),
+        1,
+        "erasure settlement must run at most once per pending state"
+    );
+
+    set_read_only(&marks_dir, false);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_erase_again_retries_after_transient_failure_and_recovers() {
+    // A single transient store error during `erase_again` must not wedge the identity with
+    // `503` until process restart: once the retry cooldown passes, a later request retries
+    // and erases the restored account (Dispatch spec 6.1; Dispatch wire 7.3, Table 1).
+    let Some(replay) = replay().await else { return };
+    serve_alice(&replay).await;
+    let at = hash_vector_time();
+    let after = ms(&at) + 60_000;
+    set_time(&replay.clock, &rfc3339(after));
+    // Record an erasure newer than alice's account so the restored account needs `erase_again`.
+    replay
+        .marks
+        .record_erasure(&alice_id(), ms(&at) + 10_000)
+        .await
+        .expect("erasure record");
+
+    let service = replay.restarted_with(pubky_dispatch::limits::Limits::default());
+    // Inject one transient failure on the first `erase_again` run.
+    service.fail_next_erase_again();
+
+    let first = service
+        .handle(signer_request("GET", &apps_path(), Vec::new(), after))
+        .await;
+    assert_eq!(first.status, 503, "transient store failure returns 503");
+    assert_eq!(service.erasure_settlement_runs(), 1);
+
+    // Within the cooldown, a repeated request hits `AlreadyTried` without running again.
+    let bounded = service
+        .handle(signer_request("GET", &apps_path(), Vec::new(), after))
+        .await;
+    assert_eq!(bounded.status, 503);
+    assert_eq!(service.erasure_settlement_runs(), 1);
+
+    // Once the retry cooldown elapses, the next request retries `erase_again` and finishes
+    // erasing the restored account.
+    service.set_erasure_retry_cooldown(Duration::ZERO);
+    let second = service
+        .handle(signer_request("GET", &apps_path(), Vec::new(), after))
+        .await;
+    assert_eq!(second.status, 404);
+    assert_eq!(text(&second), NOT_HOSTED);
+    assert_eq!(service.erasure_settlement_runs(), 2);
+
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_rate_limited_request_to_restored_erased_account_uses_time_base() {
+    // When a rate-limited source hits a restored account that must be erased again, the
+    // service must not sign the `429` with the restored account's committed time; it answers
+    // as row "None" (time base, no account committed time) and leaves the account for an
+    // unlimited request to erase (Dispatch wire 7.1 Timestamp, 7.2, 7.3 Table 1).
+    let Some(replay) = replay().await else { return };
+    serve_alice(&replay).await;
+    let initial = hash_vector_time();
+    let later_ms = ms(&initial) + 120_000;
+    let later = rfc3339(later_ms);
+    set_time(&replay.clock, &later);
+
+    let service = replay.restarted_with(pubky_dispatch::limits::Limits {
+        auth_failures_per_source_per_min: 1,
+        identity_reads_per_source_per_min: 1,
+        ..pubky_dispatch::limits::Limits::default()
+    });
+    let limited_source = Some(pubky_dispatch::http::source::NetworkSource::V4(
+        std::net::Ipv4Addr::new(203, 0, 113, 61),
+    ));
+    let other_source = Some(pubky_dispatch::http::source::NetworkSource::V4(
+        std::net::Ipv4Addr::new(203, 0, 113, 62),
+    ));
+
+    // Exhaust `limited_source`'s public-read and pre-auth failure limits while alice is still
+    // hosted. Neither commits to alice's account, so alice's committed time stays at `initial`.
+    let mut warmup_identity = request(
+        "GET",
+        &format!("/v1/{}/identity", alice_id()),
+        &[],
+        Vec::new(),
+    );
+    warmup_identity.source = limited_source;
+    assert_eq!(service.handle(warmup_identity).await.status, 200);
+
+    let mut bad_auth = signer_request("GET", &apps_path(), Vec::new(), later_ms);
+    bad_auth.source = limited_source;
+    bad_auth.headers.insert(
+        header::SIGNATURE,
+        pubky_dispatch_core::enc::b64(&[0u8; 64])
+            .parse()
+            .expect("header"),
+    );
+    assert_eq!(code_of(&service.handle(bad_auth).await).0, 401);
+
+    // Record an erasure covering alice's existing account while the service time base is
+    // `later`, well past alice's committed time (`initial`).
+    replay
+        .marks
+        .record_erasure(&alice_id(), ms(&initial) + 10_000)
+        .await
+        .expect("erasure record");
+
+    // A rate-limited `GET /identity` on the restored erased account gets `429` stamped at
+    // the service's time base (`later`), not the restored account's earlier committed time.
+    let mut limited_identity = request(
+        "GET",
+        &format!("/v1/{}/identity", alice_id()),
+        &[],
+        Vec::new(),
+    );
+    limited_identity.source = limited_source;
+    let id_answer = service.handle(limited_identity).await;
+    assert_eq!(code_of(&id_answer), (429, json!("rate_limited")));
+    assert_eq!(
+        header_text(&id_answer, header::SERVER_TIME),
+        Some(later.as_str()),
+        "rate-limited answer to restored erased account must use time base, not account time"
+    );
+
+    // A rate-limited `GET /apps` answers row "None" (`404 not_hosted`) at the time base,
+    // without running locked erasure settlement.
+    let mut limited_apps = signer_request("GET", &apps_path(), Vec::new(), later_ms);
+    limited_apps.source = limited_source;
+    limited_apps.headers.insert(
+        header::SIGNATURE,
+        pubky_dispatch_core::enc::b64(&[0u8; 64])
+            .parse()
+            .expect("header"),
+    );
+    let apps_answer = service.handle(limited_apps).await;
+    assert_eq!(apps_answer.status, 404);
+    assert_eq!(text(&apps_answer), NOT_HOSTED);
+    assert_eq!(
+        header_text(&apps_answer, header::SERVER_TIME),
+        Some(later.as_str())
+    );
+    assert_eq!(service.erasure_settlement_runs(), 0);
+
+    // An unlimited request triggers `erase_again` and erases the restored account.
+    let mut unlimited = signer_request("GET", &apps_path(), Vec::new(), later_ms);
+    unlimited.source = other_source;
+    let erased = service.handle(unlimited).await;
+    assert_eq!(erased.status, 404);
+    assert_eq!(text(&erased), NOT_HOSTED);
+    assert_eq!(service.erasure_settlement_runs(), 1);
+
+    replay.db.drop_database().await.expect("drop");
+}

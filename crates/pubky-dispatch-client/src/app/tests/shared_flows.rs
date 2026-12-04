@@ -7114,6 +7114,119 @@ async fn test_claims_tombstone_kept_until_its_window_ends() {
 }
 
 #[tokio::test]
+async fn test_claims_deleted_after_finish_returns_kept_evidence_until_retention_bound() {
+    // After a claim's deletion time at the service, `read_claim_with_evidence` returns
+    // `ClaimLookup::DeletedAfterFinish` carrying the kept evidence rather than `Absent`,
+    // and keeps that evidence until its own retention bound (Dispatch spec 6.3, 10.2;
+    // Dispatch wire 6.8).
+    use crate::app::ClaimLookup;
+    let s = Setup::new();
+    let (mut app, deadline) = settled(&s).await;
+    // An own deadline later than the pinned deadline keeps the evidence past the service's
+    // deletion time until `own_deadline + RECONCILIATION_MS`.
+    let own_deadline = deadline + 60 * DAY_MS;
+    app.set_obligation_deadline(&CLAIM, ObligationDeadline::At(own_deadline))
+        .await
+        .unwrap();
+
+    // A claim that never existed returns `ClaimLookup::Absent`.
+    assert_eq!(
+        app.read_claim_with_evidence(&[99; 32]).await.unwrap(),
+        ClaimLookup::Absent
+    );
+
+    // Past the service's deletion time (`deadline + RECONCILIATION_MS`), the Dispatch
+    // answers 404, while this app still keeps evidence until `own_deadline + RECONCILIATION_MS`.
+    s.w.clock.set_ms(deadline + RECONCILIATION_MS + HOUR);
+    let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
+    let ClaimLookup::DeletedAfterFinish(evidence) = lookup else {
+        panic!("expected DeletedAfterFinish carrying kept evidence, got {lookup:?}");
+    };
+    assert_eq!(evidence.view.status, ClaimStatus::Settled);
+    assert!(evidence.settled_proof.is_some());
+    assert_eq!(evidence.own_deadline, ObligationDeadline::At(own_deadline));
+    assert_eq!(
+        evidence.keep_until_ms,
+        Some(own_deadline + RECONCILIATION_MS)
+    );
+    assert!(app.alarm().is_none());
+
+    // Pruning before our own retention bound keeps the evidence intact.
+    assert_eq!(app.prune_claim_evidence().await.unwrap(), 0);
+    assert!(matches!(
+        app.read_claim_with_evidence(&CLAIM).await.unwrap(),
+        ClaimLookup::DeletedAfterFinish(_)
+    ));
+
+    // Once our own retention bound passes and evidence is pruned, the claim reads as Absent.
+    s.w.clock.set_ms(own_deadline + RECONCILIATION_MS + HOUR);
+    // Refresh verified service time so pruning observes the new horizon.
+    let _ = app.read_claim_with_evidence(&[99; 32]).await.unwrap();
+    assert_eq!(app.prune_claim_evidence().await.unwrap(), 1);
+    assert_eq!(
+        app.read_claim_with_evidence(&CLAIM).await.unwrap(),
+        ClaimLookup::Absent
+    );
+}
+
+#[tokio::test]
+async fn test_claims_reader_of_pin_to_none_tombstone_gets_no_alarm_on_honest_404() {
+    // A second app that only ever saw a SETTLED tombstone pinned to "none" has no entry
+    // timestamps (`last_entry_ms == None`): an honest `404` 400+ days later must not raise
+    // `Alarm::Rollback`, and the kept evidence has a finite retention bound so it prunes
+    // cleanly (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+    use crate::app::ClaimLookup;
+    use pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS;
+    let s = Setup::new();
+    let mut writer = s.join("writer").await;
+    let mut reader = s.join("reader").await;
+
+    // Writer opens an attempt pinned to "none" and settles it into a tombstone.
+    writer
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+    writer
+        .write_claim(
+            ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+
+    // Reader never saw any entry: reading the SETTLED tombstone leaves `last_entry_ms == None`
+    // while giving a finite retention bound from the observation time.
+    let observed_at = START + DAY_MS;
+    s.w.clock.set_ms(observed_at);
+    let read = reader.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert!(read.view.tombstone);
+    assert!(read.entries.is_empty());
+    let evidence = reader.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.keep_until_ms, Some(observed_at + MAX_CLAIM_AGE_MS));
+
+    // 400+ days after the last entry, the service deletes the tombstone honestly and returns
+    // 404: the reader must not raise a rollback alarm.
+    s.w.clock.set_ms(START + MAX_CLAIM_AGE_MS + HOUR);
+    let lookup = reader.read_claim_with_evidence(&CLAIM).await.unwrap();
+    assert!(
+        matches!(lookup, ClaimLookup::DeletedAfterFinish(ref ev) if ev.view.status == ClaimStatus::Settled),
+        "expected DeletedAfterFinish without alarm, got {lookup:?}"
+    );
+    assert!(reader.alarm().is_none());
+
+    // Once the reader's finite retention bound passes, the tombstone evidence prunes cleanly.
+    s.w.clock.set_ms(observed_at + MAX_CLAIM_AGE_MS + HOUR);
+    let _ = reader.read_claim_with_evidence(&[99; 32]).await.unwrap();
+    assert_eq!(reader.prune_claim_evidence().await.unwrap(), 1);
+    assert!(reader.claim_evidence(&CLAIM).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn test_claims_missing_before_its_window_is_a_rollback() {
     let s = Setup::new();
     let (mut app, deadline) = settled(&s).await;

@@ -107,8 +107,12 @@ The client verifies the envelope and signed message, recipient, sender standing,
 | `Outcome::Need` | Discard this run's staged changes and ask the client to read missing facts. Expect a fresh callback with those facts, subject to the read limit. |
 | `Need::Claim` | Ask for this claim key once. Inspect `dispatch_claim` on the next callback. A transient lookup failure leaves the input waiting. |
 | `ClaimFetch::Read` | A checked claim view was fetched. Use the supplied view and entries. |
-| `ClaimFetch::Absent` | The service answered that it holds no claim at this key. Handle absence under the protocol's rules. |
+| `ClaimFetch::DeletedAfterFinish` | The service returned `404` after a finished claim's deletion time while this app still retains evidence of it. Treat the obligation using the kept evidence rather than as a claim that never existed. |
+| `ClaimFetch::Absent` | The service answered that it holds no claim at this key and this app keeps no evidence of it. Handle absence under the protocol's rules. |
 | `ClaimFetch::Refused` | The service gave a lasting refusal for this read. Handle the code without asking for the same read again. |
+| `ClaimLookup::Found` | The service returned a live or tombstone claim with its signed entries and proofs. Use the checked view and entries. |
+| `ClaimLookup::DeletedAfterFinish` | The service returned `404` after a finished claim's deletion time while this app still keeps evidence of it. Use the kept evidence rather than treating the claim as never having existed; evidence stays until its own retention bound. |
+| `ClaimLookup::Absent` | The service holds no claim at this key and this app keeps no evidence of it. |
 | `Outcome::AwaitAdmission` | The protocol's ordinary storage rule cannot admit the input yet. Staged changes are discarded. The client keeps either the waiting payload or its drop notice before passing it. |
 | `Outcome::AwaitAdmissionWithCustody` | Use when the protocol must keep evidence now while ordinary admission waits. Put replay-safe, exact-key writes in `AdmissionCustody`. They commit with the original input or its drop notice. On retry, check ordinary admission again even if the evidence is already present. |
 | `Outcome::AwaitKey` | The step needs a scope key at this epoch. The client discards staged changes. Obtain the missing key and read again. The waiting copy can reach a shared limit or fail a recipient check on retry. |

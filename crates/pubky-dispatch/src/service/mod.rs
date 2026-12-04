@@ -142,6 +142,9 @@ pub struct Service {
     mark_refused_accounts: parking_lot::Mutex<std::collections::HashSet<String>>,
     /// Whether a notice found the logged accounts full and said so, once.
     mark_refusals_overflowed: std::sync::atomic::AtomicBool,
+    /// Per-identity deduplication of locked erasure-settlement runs (Dispatch spec 6.1,
+    /// Dispatch wire 7.3).
+    erasure_settlement: marking::ErasureSettlement,
     /// Requests refused because they depend on the service's time and trusted time is
     /// missing (Dispatch spec 10.1).
     time_refusals: std::sync::atomic::AtomicU64,
@@ -496,6 +499,7 @@ impl Service {
             mark_refusals: std::sync::atomic::AtomicU64::new(0),
             mark_refused_accounts: parking_lot::Mutex::default(),
             mark_refusals_overflowed: std::sync::atomic::AtomicBool::new(false),
+            erasure_settlement: marking::ErasureSettlement::default(),
             time_refusals: std::sync::atomic::AtomicU64::new(0),
             changes: ChangeHub::new(),
             entry_ids: Arc::new(random_entry_id),
@@ -729,6 +733,26 @@ impl Service {
         &self.failed_auth
     }
 
+    /// How many locked erasure-settlement runs started in this service process, for tests
+    /// (Dispatch spec 6.1, Dispatch wire 7.3).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn erasure_settlement_runs(&self) -> u64 {
+        self.erasure_settlement.runs()
+    }
+
+    /// Set the retry cooldown after a failed `EraseAgain`/`LeftoverMark` settlement, for
+    /// tests (Dispatch spec 6.1, Dispatch wire 7.3).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_erasure_retry_cooldown(&self, cooldown: std::time::Duration) {
+        self.erasure_settlement.set_retry_cooldown(cooldown);
+    }
+
+    /// Make the next `erase_again` attempt fail once with `503 unavailable`, for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fail_next_erase_again(&self) {
+        self.erasure_settlement.fail_next_erase_again();
+    }
+
     async fn serve(&self, request: DispatchRequest) -> DispatchResponse {
         // One reading gives both the time base and whether it is trusted, so nothing that
         // waits for trusted time runs on a base read without it.
@@ -775,7 +799,12 @@ impl Service {
             return self.service_error(asked, AnswerTime::Unbound(base_ms), &error);
         };
         let call = &request.route.call;
-        if *call == Call::Erase {
+        // Apply the per-source pre-authentication limit before any locked erasure settlement
+        // so rate-limited unauthenticated traffic cannot hold the identity lock (Dispatch
+        // spec 6.1 "cheap before costly"; Dispatch wire 7.3, 9.4).
+        let source_limited = self.source_limited_before_auth(&account, &request, base_ms);
+        let settle = source_limited.is_none();
+        if *call == Call::Erase && settle {
             match self.reconcile_erasure(&account).await {
                 Ok(false) => return self.retry_erasure(&account, &request, base_ms, asked).await,
                 Ok(true) => {}
@@ -791,7 +820,7 @@ impl Service {
         // Step 2: the account and its mark, judged together, before the lock (Dispatch wire
         // 7.3, Table 1). A failure here is a `503 unavailable`, which counts in no comparison
         // (Dispatch wire 7.1 Timestamp).
-        let (found, judged) = match self.judge_at_step_two(&account).await {
+        let (found, judged) = match self.judge_at_step_two_with(&account, settle).await {
             Ok(judged) => judged,
             Err(error) => {
                 let at = AnswerTime::TimeBase(base_ms, Uncompared::Unavailable);
@@ -809,13 +838,47 @@ impl Service {
         // across a restore; the mark was read before the account (Dispatch wire 7.3, "Trusted
         // time").
         let mark_floor_ms = judged.time_floor_ms();
-        let committed_ms = found
-            .as_ref()
-            .map(|found| found.committed_ms(self.run, mark_floor_ms));
+        // A restored account that predates an erasure record is treated as gone (Dispatch
+        // wire 7.3 Table 1 row 1 -> row "None"): never sign a response with its committed
+        // time, even when pre-authentication rate limiting skips locked erasure settlement.
+        let committed_ms = if judged.judgement.decision.erase_account_again {
+            None
+        } else {
+            found
+                .as_ref()
+                .map(|found| found.committed_ms(self.run, mark_floor_ms))
+        };
         // The identity's service time (step 3), which the checks before the lock that depend
         // on time take: the time base, or the last time it stamped where the time base is
         // earlier.
         let service_ms = committed_ms.map_or(base_ms, |committed| base_ms.max(committed));
+        // When erasure settlement was skipped because this source is already over its
+        // pre-authentication limit, answer `429 rate_limited` wherever `429` is valid under
+        // the timestamp rules (hosted accounts, `Call::Erase`, and `Call::GetIdentity`); at
+        // an unhosted account for other calls, `verdict_answer` answers `404`/`503`/notice
+        // directly without running any locked settlement (Dispatch spec 6.1; Dispatch wire
+        // 7.1 Timestamp, 7.3).
+        if let Some(limited) = source_limited
+            && (judged.judgement.decision.erase_account_again
+                || matches!(
+                    judged.judgement.decision.verdict,
+                    verdict::Verdict::NotHosted { delete_mark: true }
+                )
+                || matches!(routed.route, Route::Unavailable)
+                || *call == Call::Erase)
+        {
+            let at = match (committed_ms, call) {
+                (Some(committed_ms), _) => Some(AnswerTime::Account(committed_ms)),
+                (None, Call::Erase) => Some(AnswerTime::TimeBase(base_ms, Uncompared::Erasure)),
+                (None, Call::GetIdentity) => {
+                    Some(AnswerTime::TimeBase(base_ms, Uncompared::PublicRead))
+                }
+                (None, _) => None,
+            };
+            if let Some(at) = at {
+                return self.keyed_error(&routed.key, asked, at, &limited);
+            }
+        }
         if matches!(routed.route, Route::Notice(_))
             || (matches!(routed.route, Route::NotHosted)
                 && judged.mark().is_some()
@@ -981,6 +1044,40 @@ impl Service {
     /// The service's current key.
     fn current_key(&self) -> [u8; 32] {
         self.keys.current().public_key_bytes()
+    }
+
+    /// Read-only check of the per-source pre-authentication limit, used before erasure
+    /// settlement so rate-limited sources do not acquire the identity lock (Dispatch spec
+    /// 6.1, Dispatch wire 9.4). Does not consume a public-read quota slot.
+    fn source_limited_before_auth(
+        &self,
+        account: &str,
+        request: &DispatchRequest,
+        base_ms: u64,
+    ) -> Option<ApiError> {
+        if request.route.call == Call::GetIdentity {
+            let source = request.source?;
+            if self
+                .reads_per_source
+                .count(&(account.to_string(), source), base_ms)
+                >= self.limits.identity_reads_per_source_per_min
+            {
+                return Some(ApiError::rate_limited(
+                    "9.4: public identity.json reads from this network source",
+                    crate::ratelimit::retry_after_s(base_ms),
+                ));
+            }
+            return None;
+        }
+        self.failed_auth
+            .check(request.source, base_ms)
+            .err()
+            .map(|retry_after| {
+                ApiError::rate_limited(
+                    "9.4: too many failed authentications from this network source",
+                    retry_after,
+                )
+            })
     }
 
     /// The `429` a request gets before it is authenticated, if any: the public read's limits,
