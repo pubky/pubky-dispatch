@@ -14,8 +14,8 @@ use pubky_dispatch_core::ops::{
     AppPutEffect, BATCH_PROOFS_MS, BatchEffect, BatchRecord, CertPutEffect, CursorMove, Held,
     KeyBundleEffect, KeyBundlePut, OpKind, Position, ReceiveKeyEffect, Refusal, RetryCheck,
     SignedOp, Writer, batch_effect, check_app_put, check_batch, check_cert_put, check_conditions,
-    check_cursor, check_key_bundle_put, check_permission, check_receive_key_put, check_submission,
-    ops_hash, retry_check,
+    check_cursor, check_key_bundle_put, check_permission, check_receive_key_put_with_floor,
+    check_submission, ops_hash, retry_check,
 };
 use pubky_dispatch_core::records::{AppCert, AppRecord, ReceiveKeyRecord, Standing};
 use pubky_dispatch_core::sig::SignedDoc;
@@ -64,7 +64,7 @@ struct Draft {
     bundles: BTreeMap<[u8; 16], Vec<(KeyBundlePut, u64)>>,
     /// Where each app's `keys_through` starts (Dispatch wire 7.4.12).
     listed_at_epoch: BTreeMap<[u8; 16], u64>,
-    kids: BTreeMap<[u8; 8], [u8; 16]>,
+    kids: BTreeMap<[u8; 8], ([u8; 16], u64)>,
     shared: Shared,
     /// The directory's versions (Dispatch wire 7.4.10).
     directory_version: u64,
@@ -567,10 +567,21 @@ impl Inner {
             .as_ref()
             .map(|r| ReceiveKeyRecord::verify(r, cert))
             .transpose()?;
-        let effect = check_receive_key_put(
+        let highest_n = current
+            .as_ref()
+            .map(ReceiveKeyRecord::n)
+            .or(entry.receive_n);
+        let record_is_listed = entry
+            .cert
+            .as_ref()
+            .zip(self.doc.as_ref())
+            .is_some_and(|(rec_cert, doc)| doc.listed_cert(&app) == Some(rec_cert.hash()));
+        let effect = check_receive_key_put_with_floor(
             &new,
             current.as_ref(),
+            highest_n,
             entry.record.is_some(),
+            record_is_listed,
             self.any_first_n,
             draft.kids.contains_key(&new.kid()),
         )?;
@@ -580,7 +591,7 @@ impl Inner {
                 let first = entry.receive_key.is_none() && !entry.departed;
                 entry.receive_key = Some(record.clone());
                 entry.receive_n = Some(new.n());
-                draft.kids.insert(new.kid(), app);
+                draft.kids.insert(new.kid(), (app, new.n()));
                 draft.directory_version += 1;
                 if first {
                     draft.apps_version += 1;

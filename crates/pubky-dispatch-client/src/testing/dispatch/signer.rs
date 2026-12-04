@@ -733,7 +733,46 @@ impl Inner {
             }
         }
         self.keep_document_exclusions(doc);
+        // A scope-removing reduction cuts off the app's earlier receive keys immediately
+        // (Dispatch spec 3.2, 3.6, 12.2; Dispatch wire 3.8, 7.4.2).
+        let old_doc = self.doc.clone();
+        let mut cut_off_any = false;
+        for (app_id, app) in &mut self.apps {
+            if app.receive_key.is_none() || app.departed {
+                continue;
+            }
+            let active_in =
+                |d: Option<&IdentityDoc>| -> Option<&pubky_dispatch_core::records::AppCert> {
+                    match (&app.renewed, d) {
+                        (Some(renewed), Some(doc))
+                            if doc.listed_cert(app_id) == Some(renewed.hash()) =>
+                        {
+                            Some(renewed)
+                        }
+                        _ => app.cert.as_ref(),
+                    }
+                };
+            let (Some(prev), Some(next)) = (active_in(old_doc.as_ref()), active_in(Some(doc)))
+            else {
+                continue;
+            };
+            if prev.hash() != next.hash()
+                && pubky_dispatch_core::records::reduction_cuts_receive_keys(prev, next)
+            {
+                if let Some(n) = app.receive_n {
+                    app.receive_key_cutoff_n = Some(
+                        app.receive_key_cutoff_n
+                            .map_or(n, |existing| existing.max(n)),
+                    );
+                }
+                app.receive_key = None;
+                cut_off_any = true;
+            }
+        }
         self.doc = Some(doc.clone());
+        if cut_off_any {
+            self.apps_version += 1;
+        }
         // The next version, whoever delivered it, ends a stored hand-over (Dispatch wire 7.4.17).
         self.handover = None;
         self.delivery_proof = Some(proof.clone());

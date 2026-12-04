@@ -165,7 +165,7 @@ async fn test_not_registered_purged_app_ends_as_removed() {
             .lock()
             .kids
             .values()
-            .filter(|holder| **holder == me)
+            .filter(|(holder, _)| *holder == me)
             .count()
     };
     let registered = kids(&w);

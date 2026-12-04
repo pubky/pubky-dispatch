@@ -425,6 +425,10 @@ failure_kinds! {
         /// this signer's newest version hasn't succeeded yet (Dispatch spec 4.3). What to do:
         /// [signer host guide, 2.15 Alarms](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#215-alarms).
         DispatchUnconfirmed,
+        /// A hand-over take-over or abort won at the Dispatch, and its Homeserver signer backup
+        /// has not yet been written and read back to confirm sole signership (Dispatch spec
+        /// 12.8; wire 3.12, 3.13). What to do: [signer host guide, 2.15 Alarms](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#215-alarms).
+        HandOverBackupUnconfirmed,
         /// There is no ordinary recovery that the holder can stop before its version is signed
         /// (Dispatch spec 12.8). What to do: [signer host guide, 2.13 Backup and restore](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
         NoPendingKeyRecovery,
@@ -1426,6 +1430,7 @@ mod tests {
             (R::StaleBackup, K::StaleBackup),
             (R::NotRemoved, K::NotRemoved),
             (R::DispatchUnconfirmed, K::DispatchUnconfirmed),
+            (R::HandOverBackupUnconfirmed, K::HandOverBackupUnconfirmed),
             (R::NoPendingKeyRecovery, K::NoPendingKeyRecovery),
             (R::FirstEnrollmentUnavailable, K::FirstEnrollmentUnavailable),
             (R::FirstEnrollmentHeld, K::FirstEnrollmentHeld),

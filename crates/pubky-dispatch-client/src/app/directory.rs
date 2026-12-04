@@ -1348,6 +1348,12 @@ impl App {
                 if record.cert().app_id() != app_id
                     || !doc.current_now(&app_id, &record.cert().hash())
                 {
+                    // If the Homeserver's `identity.json` hasn't caught up to an updated
+                    // certificate carried in `added_apps`, mark the directory stale so the
+                    // next send reads `GET /directory` (Dispatch wire 7.4.10, 7.6).
+                    if record.cert().app_id() == app_id {
+                        cached.stale = true;
+                    }
                     continue;
                 }
                 if self

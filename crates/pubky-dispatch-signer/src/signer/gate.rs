@@ -41,6 +41,18 @@ impl GatePassed {
 /// routine step ([`Refusal::HandingOver`], [`Refusal::TakingOver`]): only
 /// [`hand_over_key`] and [`taking_over_key`] serve those flows' own steps.
 pub(crate) fn refusal(state: &SignerState) -> Option<SignerError> {
+    owed_backup_refusal(state).or_else(|| {
+        if state.handover_outcome && state.backup_owed {
+            Some(Refusal::HandOverBackupUnconfirmed.into())
+        } else {
+            None
+        }
+    })
+}
+
+/// The checks every signing step passes except the hand-over backup confirmation wait: used
+/// when sealing the owed backup that performs that confirmation (Dispatch wire 3.12, 3.13).
+pub(crate) fn owed_backup_refusal(state: &SignerState) -> Option<SignerError> {
     base_refusal(state).or_else(|| {
         if let Some(handing) = &state.handing_over {
             Some(
@@ -101,6 +113,22 @@ pub(crate) fn signing_key(
         return Err(refused);
     }
     // A received key serves only the take-over's own steps.
+    if keyring.is_received() {
+        return Err(Refusal::TakingOver.into());
+    }
+    Ok(keyring.signing_key(GatePassed(store.ownership()?))?)
+}
+
+/// The identity key for sealing the owed signer backup of a hand-over take-over or abort
+/// before it is confirmed on the Homeserver (Dispatch wire 3.12, 3.13).
+pub(crate) fn owed_backup_key(
+    keyring: &IdentityKeyring,
+    state: &SignerState,
+    store: &OwnedStoreHandle,
+) -> Result<SigningKey> {
+    if let Some(refused) = owed_backup_refusal(state) {
+        return Err(refused);
+    }
     if keyring.is_received() {
         return Err(Refusal::TakingOver.into());
     }

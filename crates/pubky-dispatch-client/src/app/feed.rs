@@ -553,7 +553,7 @@ impl App {
         {
             // Whether the answer showed the app's key: an entry that doesn't verify shows
             // none.
-            let (current, key_read) = match self.take_listed_cert().await? {
+            let (current, key_read, has_entry) = match self.take_listed_cert().await? {
                 super::renewal::Listed::Key(current) => {
                     // That was this read's look for a listed renewal: none again just after.
                     let me = self.state.meta.app_id;
@@ -565,9 +565,21 @@ impl App {
                     {
                         self.renewal_looked_ms = Some(self.now());
                     }
-                    (current, true)
+                    (current, true, true)
                 }
-                super::renewal::Listed::Unverified => (None, false),
+                super::renewal::Listed::NoEntry => {
+                    let me = self.state.meta.app_id;
+                    if self
+                        .state
+                        .own_doc
+                        .listed_cert(&me)
+                        .is_some_and(|listed| listed != self.state.cert.hash())
+                    {
+                        self.renewal_looked_ms = Some(self.now());
+                    }
+                    (None, true, false)
+                }
+                super::renewal::Listed::Unverified => (None, false, false),
                 // A newer own document the directory brought: the next read follows it.
                 super::renewal::Listed::NotCurrentHere => {
                     if let Some(stop) = self.not_current_here() {
@@ -580,7 +592,8 @@ impl App {
                     });
                 }
             };
-            self.check_key_after_restore(current, key_read).await?;
+            self.check_key_after_restore(current, key_read, has_entry)
+                .await?;
         }
         // A renewed certificate is taken before the kept effect goes again: the effect may
         // wait on it, refused for the expired one (`403 cert_expired`). So is one another

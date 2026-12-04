@@ -293,9 +293,15 @@ pub(crate) struct SignerState {
     /// This install is taking the identity over from a hand-over, until its first delivery
     /// has won and the received secret is in the vault (Dispatch wire 3.12).
     pub(crate) taking_over: bool,
-    /// A take-over's first version won, and its publication waits for its backup (Dispatch wire
-    /// 3.12): the old signer's deletion relies on that order.
+    /// A take-over's or abort's version won, and its publication waits for its backup (Dispatch
+    /// wire 3.12, 3.13): the old signer's deletion and split-brain check rely on that order.
     pub(crate) publish_after_backup: bool,
+    /// The newest version is a hand-over take-over or abort (Dispatch spec 12.8; Dispatch wire
+    /// 3.12, 3.13): another install's verified backup on the same `prev` at any version proves
+    /// a conflicting outcome rather than a losing delivery, and its backup must be written and
+    /// read back before publication or any further signing.
+    #[serde(default)]
+    pub(crate) handover_outcome: bool,
     /// The hand-over took effect, naming this install as the signer: committed before the key
     /// is deleted, so records a crash leaves behind are deleted on the next open and count as
     /// none for a new set-up (Dispatch spec 12.8).
@@ -606,6 +612,7 @@ impl SignerState {
             taking_over: false,
             handed_over_to: None,
             publish_after_backup: false,
+            handover_outcome: false,
             refused_requests: Vec::new(),
             listed_at: Vec::new(),
             alerts: Vec::new(),

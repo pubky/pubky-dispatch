@@ -51,8 +51,8 @@ pub use proof_state::{StateAfter, proof_state};
 pub use rules::{
     AppPutEffect, CertPutEffect, KeyBundleEffect, MAX_INVITE_USES, Need, ReceiveKeyEffect, Writer,
     check_app_put, check_cert_put, check_invite_code_put, check_key_bundle_put, check_permanent,
-    check_permission, check_receive_key_put, check_record_version, check_shape, check_submission,
-    is_signer_target,
+    check_permission, check_receive_key_put, check_receive_key_put_with_floor,
+    check_record_version, check_shape, check_submission, is_signer_target,
 };
 
 use crate::error::{Error, SizeRefusal};

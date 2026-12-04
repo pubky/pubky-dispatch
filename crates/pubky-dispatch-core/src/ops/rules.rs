@@ -366,20 +366,73 @@ pub fn check_receive_key_put(
     recovering: bool,
     kid_registered: bool,
 ) -> std::result::Result<ReceiveKeyEffect, Refusal> {
+    check_receive_key_put_with_floor(
+        record,
+        current,
+        current.map(ReceiveKeyRecord::n),
+        has_app_record,
+        true,
+        recovering,
+        kid_registered,
+    )
+}
+
+/// The rules of `receive_key.put` (Dispatch wire 6.2, 3.8; Dispatch spec 3.2, 3.6), including
+/// after a scope-removing reduction cut off the app's earlier receive keys:
+///
+/// - `app.put` must have been stored earlier in the same batch or before (`has_app_record`),
+///   else `400`;
+/// - when a scope-removing reduction cut off the app's earlier receive key (`current` is
+///   `None` while `highest_registered_n` is `Some`), the app's stored `app.put` must already
+///   carry the certificate the newest `identity.json` lists (`record_is_listed`), else `400`;
+/// - the current record again, byte for byte, is unchanged;
+/// - the first record of an app at a service has `n` 0, or any `n` at a recovering account
+///   (`recovering`); each later one has `n` exactly one more than the highest `n` registered
+///   for the app at this service (`highest_registered_n`, including a key retired by a
+///   scope-removing reduction); else `409 conflict` with `current.receive_key`, the current
+///   record or `null`;
+/// - a kid any app registered already (`kid_registered`) is `400`.
+///
+/// # Errors
+///
+/// As above.
+pub fn check_receive_key_put_with_floor(
+    record: &ReceiveKeyRecord,
+    current: Option<&ReceiveKeyRecord>,
+    highest_registered_n: Option<u64>,
+    has_app_record: bool,
+    record_is_listed: bool,
+    recovering: bool,
+    kid_registered: bool,
+) -> std::result::Result<ReceiveKeyEffect, Refusal> {
     if !has_app_record {
         return Err(Refusal::bad_request(
             "Dispatch wire 6.2: receive_key.put before the app's app.put",
         ));
     }
+    let cut_off = current.is_none() && highest_registered_n.is_some();
+    if cut_off && !record_is_listed {
+        return Err(Refusal::bad_request(
+            "Dispatch wire 6.2: receive_key.put requires app.put carrying the listed certificate after a scope reduction",
+        ));
+    }
     if current.is_some_and(|c| c.signed() == record.signed()) {
         return Ok(ReceiveKeyEffect::Unchanged);
     }
-    let follows = record.follows(current) || (current.is_none() && recovering);
+    let floor = highest_registered_n.or_else(|| current.map(ReceiveKeyRecord::n));
+    let follows = match floor {
+        Some(prev) => prev.checked_add(1) == Some(record.n()),
+        None => record.n() == 0 || recovering,
+    };
     if !follows {
         let held = current.map_or(serde_json::Value::Null, |c| signed_value(c.signed()));
+        let current_obj = match (current, floor) {
+            (None, Some(highest_n)) => json!({ "receive_key": held, "highest_n": highest_n }),
+            _ => json!({ "receive_key": held }),
+        };
         return Err(
             Refusal::conflict("Dispatch wire 6.2: the receive key's n isn't the next one")
-                .with_current(json!({ "receive_key": held })),
+                .with_current(current_obj),
         );
     }
     if kid_registered {
@@ -1143,6 +1196,44 @@ mod tests {
                 .unwrap_err()
                 .status(),
             400
+        );
+        // After a scope-removing reduction cut off `first` (n = 0):
+        // - requires app.put carrying the listed certificate (`400` until then);
+        // - requires `n = 1` (highest_registered_n + 1), refusing `n = 0` or `n = 2` with `409`.
+        assert_eq!(
+            check_receive_key_put_with_floor(&second, None, Some(0), true, false, false, false)
+                .unwrap_err()
+                .status(),
+            400
+        );
+        let conflict_zero =
+            check_receive_key_put_with_floor(&first, None, Some(0), true, true, false, false)
+                .unwrap_err();
+        assert_eq!(conflict_zero.status(), 409);
+        assert_eq!(
+            conflict_zero.current.as_ref().unwrap()["receive_key"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            conflict_zero.current.as_ref().unwrap()["highest_n"],
+            serde_json::json!(0)
+        );
+        let conflict_high =
+            check_receive_key_put_with_floor(&third, None, Some(0), true, true, false, false)
+                .unwrap_err();
+        assert_eq!(conflict_high.status(), 409);
+        assert_eq!(
+            conflict_high.current.as_ref().unwrap()["receive_key"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            conflict_high.current.as_ref().unwrap()["highest_n"],
+            serde_json::json!(0)
+        );
+        assert_eq!(
+            check_receive_key_put_with_floor(&second, None, Some(0), true, true, false, false)
+                .unwrap(),
+            ReceiveKeyEffect::Registers
         );
     }
 

@@ -1742,6 +1742,7 @@ mod tests {
             record_at_ms: Some(0),
             renewed_cert: Some(renewed.clone()),
             receive_key: None,
+            receive_key_cutoff_n: None,
             cursor: None,
             reachable_since: None,
             full_requested_ms: None,

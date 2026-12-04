@@ -1259,6 +1259,7 @@ impl App {
                 rotation: Rotation {
                     last_ms: now,
                     opened_since: false,
+                    due_now: false,
                 },
                 device: Device::default(),
                 cursor: Cursor {

@@ -143,6 +143,9 @@ pub struct DispatchApp {
     pub receive_key: Option<SignedDoc>,
     /// The current receive key's number `n`.
     pub receive_n: Option<u64>,
+    /// The highest receive-key `n` retired by a scope-removing reduction (Dispatch wire 3.8,
+    /// 7.6).
+    pub receive_key_cutoff_n: Option<u64>,
     /// The cursor's `seq`.
     pub cursor: u64,
     /// Whether the app is marked lagging: its unread entries passed its share of the inbox
@@ -335,7 +338,7 @@ pub(crate) struct Inner {
     pub(crate) bundles: BTreeMap<[u8; 16], Vec<(KeyBundlePut, u64)>>,
     /// Every kid an app of the account registered (Dispatch spec 3.6), with the app it
     /// belongs to.
-    pub(crate) kids: BTreeMap<[u8; 8], [u8; 16]>,
+    pub(crate) kids: BTreeMap<[u8; 8], ([u8; 16], u64)>,
     /// The batch records by batch ID (Dispatch wire 6.4 step 5).
     pub(crate) batches: HashMap<[u8; 16], BatchRecord>,
     pub(crate) checkpoint: Option<SignedHead>,

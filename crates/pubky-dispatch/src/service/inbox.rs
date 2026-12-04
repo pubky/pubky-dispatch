@@ -388,7 +388,7 @@ impl Service {
             .await
             .map_err(|e| store_error(&e))?;
         let kids: Vec<[u8; 8]> = header.kids().collect();
-        let holders: BTreeMap<[u8; 8], [u8; 16]> = txn
+        let holders: BTreeMap<[u8; 8], ([u8; 16], u64)> = txn
             .kid_holders(&kids)
             .await
             .map_err(|e| store_error(&e))?
@@ -398,17 +398,18 @@ impl Service {
         let mut stale = Vec::new();
         let mut not_current = Vec::new();
         let mut unknown = Vec::new();
+        let mut added = Vec::new();
         // One app wrapped to twice is `400` (Dispatch wire 4.4). The header check sees a kid
         // twice; two kids of one app show only here, as their holders resolve.
         let mut wrapped = BTreeSet::new();
-        if holders.values().any(|holder| !wrapped.insert(*holder)) {
+        if holders.values().any(|(holder, _)| !wrapped.insert(*holder)) {
             return Err(ApiError::bad_request("4.4: one app wrapped to twice"));
         }
         // `receive_keys`, `not_current` and `added_apps` together name each app at most once
         // (Dispatch wire 7.6): an app stale or no longer current isn't among `added_apps` too.
         let mut named = BTreeSet::new();
         for kid in &kids {
-            let Some(holder) = holders.get(kid) else {
+            let Some(&(holder, kid_n)) = holders.get(kid) else {
                 unknown.push(json!(b64(kid)));
                 continue;
             };
@@ -416,30 +417,51 @@ impl Service {
             // 7.6 `not_current`, spec 3.4), its certificate's expiry apart: that is the
             // sender's own check on the record the directory gave it (wire 3.8 check 3, spec
             // 8.1), and an entry wrapped to a lapsed app is held for it as its others are.
-            if !state.is_current(holder) {
-                named.insert(*holder);
-                not_current.push(json!(zbase32_encode(holder)));
+            if !state.is_current(&holder) {
+                named.insert(holder);
+                not_current.push(json!(zbase32_encode(&holder)));
                 continue;
             }
-            let current_key = state
-                .apps
-                .get(holder)
-                .and_then(|app| app.receive_key.as_ref());
+            let held_app = state.apps.get(&holder);
+            let current_key = held_app.and_then(|app| app.receive_key.as_ref());
             if current_key.map(|key| key.kid()) == Some(*kid) {
-                targets.push(*holder);
+                targets.push(holder);
+            } else if let Some(key) = current_key {
+                // When the target kid was retired by a scope-removing reduction (`kid_n <=
+                // cutoff_n`) and the app has since delivered its updated `app.put` and new
+                // `receive_key.put`, report it in `added_apps` (carrying its updated
+                // `app_record` and new `receive_key`) rather than `receive_keys` so the sender
+                // checks the reduced certificate before sealing again (Dispatch wire 3.8, 7.6).
+                let cut_by_reduction = held_app
+                    .and_then(|app| app.receive_key_cutoff_n)
+                    .is_some_and(|cut| kid_n <= cut);
+                named.insert(holder);
+                if cut_by_reduction
+                    && let Some(app_record) = held_app.and_then(|app| app.record.as_ref())
+                {
+                    added.push(json!({
+                        "app_id": zbase32_encode(&holder),
+                        "app_record": app_record.signed().clone(),
+                        "record": key.signed().clone(),
+                    }));
+                } else {
+                    stale.push(json!({
+                        "app_id": zbase32_encode(&holder),
+                        "record": key.signed().clone(),
+                    }));
+                }
             } else {
-                named.insert(*holder);
-                stale.push(json!({
-                    "app_id": zbase32_encode(holder),
-                    "record": current_key.map(|key| key.signed().clone()),
-                }));
+                // A current app whose receive key was cut off by a scope-removing reduction
+                // and that has not yet re-registered is reported in `not_current` (Dispatch
+                // wire 3.8, 7.6).
+                named.insert(holder);
+                not_current.push(json!(zbase32_encode(&holder)));
             }
         }
         let (_, apps_version) = txn
             .directory_versions()
             .await
             .map_err(|e| store_error(&e))?;
-        let mut added = Vec::new();
         for app in &apps {
             let since = app.reachable_since.unwrap_or(0);
             if app.reachable_since.is_none()

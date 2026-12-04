@@ -331,7 +331,7 @@ impl Inner {
     }
 
     /// The app holding receive key `kid`, current or not.
-    fn holder_of(&self, kid: &[u8; 8]) -> Option<[u8; 16]> {
+    fn holder_of(&self, kid: &[u8; 8]) -> Option<([u8; 16], u64)> {
         self.kids.get(kid).copied()
     }
 
@@ -446,38 +446,65 @@ impl Inner {
         let mut not_current = BTreeSet::new();
         let mut unknown = Vec::new();
         let mut targets = Vec::new();
+        let mut added = Vec::new();
+        let mut named = BTreeSet::new();
         for kid in &kids {
             match self.holder_of(kid) {
-                Some(holder) if self.apps.get(&holder).is_some_and(|a| a.departed) => {
+                Some((holder, _)) if self.apps.get(&holder).is_some_and(|a| a.departed) => {
+                    named.insert(holder);
                     not_current.insert(zbase32_encode(&holder));
                 }
-                Some(holder) if self.current_kid(&holder) == Some(*kid) => {
+                Some((holder, _)) if self.current_kid(&holder) == Some(*kid) => {
                     targets.push(holder);
                 }
-                Some(holder) => {
-                    let record = self.apps.get(&holder).and_then(|a| a.receive_key.clone());
-                    stale.push(json!({ "app_id": zbase32_encode(&holder), "record": record }));
+                Some((holder, kid_n)) => {
+                    let held = self.apps.get(&holder);
+                    let record = held.and_then(|a| a.receive_key.clone());
+                    named.insert(holder);
+                    if let Some(record) = record {
+                        let cut_by_reduction = held
+                            .and_then(|a| a.receive_key_cutoff_n)
+                            .is_some_and(|cut| kid_n <= cut);
+                        if cut_by_reduction
+                            && let Some(app_record) = held.and_then(|a| a.record.clone())
+                        {
+                            added.push(json!({
+                                "app_id": zbase32_encode(&holder),
+                                "app_record": app_record,
+                                "record": record,
+                            }));
+                        } else {
+                            stale.push(
+                                json!({ "app_id": zbase32_encode(&holder), "record": record }),
+                            );
+                        }
+                    } else {
+                        not_current.insert(zbase32_encode(&holder));
+                    }
                 }
                 None => unknown.push(b64(kid)),
             }
         }
-        let added: Vec<Value> = self
-            .reachable()
-            .into_iter()
-            .filter(|reached| {
-                self.reachable_since
-                    .get(reached)
-                    .is_some_and(|since| *since > sealed_for)
-                    && !targets.contains(reached)
-                    && !(sender.is_none() && *reached == app)
-            })
-            .filter_map(|reached| {
-                let held = self.apps.get(&reached)?;
-                Some(json!({ "app_id": zbase32_encode(&reached),
-                             "app_record": held.record.clone()?,
-                             "record": held.receive_key.clone()? }))
-            })
-            .collect();
+        added.extend(
+            self.reachable()
+                .into_iter()
+                .filter(|reached| {
+                    if sender.is_none() && *reached == app {
+                        return false;
+                    }
+                    self.reachable_since
+                        .get(reached)
+                        .is_some_and(|since| *since > sealed_for)
+                        && !targets.contains(reached)
+                        && !named.contains(reached)
+                })
+                .filter_map(|reached| {
+                    let held = self.apps.get(&reached)?;
+                    Some(json!({ "app_id": zbase32_encode(&reached),
+                                 "app_record": held.record.clone()?,
+                                 "record": held.receive_key.clone()? }))
+                }),
+        );
         if !stale.is_empty() || !not_current.is_empty() || !unknown.is_empty() || !added.is_empty()
         {
             return Ok(bad(

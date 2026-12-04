@@ -266,6 +266,12 @@ async fn load_state(
         .await?
         .into_iter()
         .collect();
+    if !needs.kids.is_empty()
+        && let Some(app) = writer
+        && let Some(max_n) = txn.max_receive_key_n(app).await?
+    {
+        state.highest_receive_n.insert(*app, max_n);
+    }
     (state.directory_version, state.apps_version) = txn.directory_versions().await?;
     // A cursor move may drop the moving app's passed key bundle parts (Dispatch wire 6.2), so
     // its parts are read too.
@@ -412,6 +418,7 @@ pub(super) async fn settle_change(
     let mut after = before.clone();
     if let Some(doc) = delivered {
         after.doc = Some(doc.clone());
+        after.cut_off_reduced_receive_keys(&before);
     }
     if let Some(app) = revoked {
         after.kept.insert(app);
@@ -581,6 +588,7 @@ pub(crate) fn held_app(app: &StoredApp, identity: &[u8; 32]) -> Result<HeldApp, 
         record_at: app.record_at_ms,
         renewed,
         receive_key,
+        receive_key_cutoff_n: app.receive_key_cutoff_n,
         cursor: app.cursor,
         reachable_since: app.reachable_since,
         full_requested: app.full_requested_ms,
@@ -1051,6 +1059,7 @@ fn stored_app(app_id: [u8; 16], app: &HeldApp) -> StoredApp {
         record_at_ms: app.record_at,
         renewed_cert: app.renewed.as_ref().map(|c| c.signed().clone()),
         receive_key: app.receive_key.as_ref().map(|k| k.signed().clone()),
+        receive_key_cutoff_n: app.receive_key_cutoff_n,
         cursor: app.cursor,
         reachable_since: app.reachable_since,
         full_requested_ms: app.full_requested,

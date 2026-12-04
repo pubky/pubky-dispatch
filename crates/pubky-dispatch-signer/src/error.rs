@@ -359,6 +359,12 @@ pub enum Refusal {
     /// ([`crate::Signer::resume`] sends it).
     #[error("refused: the Dispatch isn't confirmed since an alarm")]
     DispatchUnconfirmed,
+    /// A hand-over take-over or abort won at the Dispatch, and its Homeserver signer backup
+    /// has not yet been written and read back to confirm sole signership: nothing new is
+    /// published or signed until that confirmation succeeds (Dispatch spec 12.8; wire 3.12,
+    /// 3.13; [`crate::Signer::resume`] retries it).
+    #[error("refused: the hand-over backup confirmation hasn't succeeded yet")]
+    HandOverBackupUnconfirmed,
     /// There is no ordinary recovery that the holder can stop before its version is signed
     /// (Dispatch spec 12.8). A signed delivery or other pending work resumes normally.
     #[error("refused: no ordinary key recovery is pending before its signed version")]
