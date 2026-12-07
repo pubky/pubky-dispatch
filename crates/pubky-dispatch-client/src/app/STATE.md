@@ -542,6 +542,34 @@ an entry that doesn't verify and an event of the cause held is handed to the hos
 the drop; and no row makes a record pending whose sending the next unchanged read, the
 go-ahead or a listed renewal can't open.
 
+### The base after a load
+
+After a load the base is read again, once: `App::base_read` is false until a directory
+answer this run takes the app's entry, and `App::load_read_due` says so, unless a
+restore's own first read is due, whose rule holds instead (`App::record_base_known`).
+`App::base_unsettled` includes it, so the first `receive` reads the entry, and the first
+change of the record reads it before its body is built (`App::read_base_after_load`, in
+`App::own_record_body` and `App::retire_protocol`). The answer is taken as after a
+restore: `take_published_base` takes a later record under the certificate presented,
+`settle_base` keeps any cause it leaves, and the go-ahead covers an entry that doesn't
+verify. No entry leaves the record held as the base. A read that fails fails the change,
+and nothing of it is kept. A `409 conflict` on a delivery names the record the Dispatch
+holds, so it reads the base too. Every signing passes `App::record_gate`, which refuses
+while the read is due. The base counts as read only once the answer's settle kept any
+cause it leaves; between the answer's published record and that settle, `App::taking_base`
+lets a renewal the record carries be built, and every call clears it at its start, so a
+call that failed or was dropped in between leaves the read due.
+
+| Input | `base_read` | Next change |
+|---|---|---|
+| a join | true | built on the record held |
+| a restore | true; the restore's own first read gates | refused until that read |
+| a load | false | reads the entry first; a read that fails fails the change |
+| a load resuming a restore's first read | false, not due | refused under the restore's rule, no read of its own |
+| a directory answer that takes the entry, or shows none | true | built on the later record |
+| a `409 conflict` on a delivery | true | built on the record it names |
+| a call that failed or was dropped during the answer | unchanged | reads the entry first while it was false |
+
 ### What a dropped call leaves
 
 Every await on the paths that end the go-ahead or tell its cause, with what a call dropped
