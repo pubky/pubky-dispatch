@@ -3,6 +3,7 @@
 //! 4.2, 12.1 step 2; Dispatch wire 2.1, 3.2, 6.2), and signing under a protocol's own label
 //! (Dispatch spec 13.2).
 
+mod load_base;
 mod restore_base;
 mod restore_publication;
 
@@ -52,9 +53,11 @@ impl World {
     }
 
     async fn load_publishing_on(&self, store: Arc<dyn StateStore>, app: [u8; 16]) -> App {
-        App::load(self.env_on(store), self.protocol.clone(), publishing(), app)
+        let mut app = App::load(self.env_on(store), self.protocol.clone(), publishing(), app)
             .await
-            .unwrap()
+            .unwrap();
+        base_read_after_load(&mut app);
+        app
     }
 
     /// The record the Homeserver holds for `app`, as its bytes.
@@ -466,6 +469,7 @@ async fn test_own_record_restore_in_place_keeps_the_stores_held_accepts_over_the
         app = App::load(w.env(), protocol.clone(), publishing(), id)
             .await
             .unwrap();
+        base_read_after_load(&mut app);
         let held = app.held_accepts().await.unwrap().unwrap();
         if step == 0 {
             assert!(held.len() > 1 && held[0] == narrow[0], "{held:?}");
@@ -3446,6 +3450,7 @@ async fn test_own_record_lifetime_rollback_samples_current_time_before_signing()
     )
     .await
     .unwrap();
+    base_read_after_load(&mut app);
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/feed".into(),
         after: 0,

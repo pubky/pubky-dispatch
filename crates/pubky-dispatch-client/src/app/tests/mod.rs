@@ -70,6 +70,13 @@ pub(crate) async fn pending_events(app: &mut App) -> Result<Vec<super::AppEvent>
         .collect())
 }
 
+/// For a test of what follows a load that isn't about the load's read of the app's own
+/// entry, which `own_record::load_base` tests: that read counts as done (`STATE.md`, "The
+/// base after a load").
+pub(crate) fn base_read_after_load(app: &mut App) {
+    app.base_read = true;
+}
+
 pub(crate) fn seed(label: &str) -> [u8; 32] {
     Seeds::default().seed(label)
 }

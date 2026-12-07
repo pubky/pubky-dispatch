@@ -658,6 +658,7 @@ impl App {
     async fn own_record_body(&mut self) -> Result<(NextBody, RecordEdits), AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
+        self.read_base_after_load().await?;
         // Before the base is known nothing is saved either: an edit worked out against the
         // backup's record could say something else on the record published since.
         self.record_gate()?;
@@ -771,8 +772,9 @@ impl App {
     /// newest of the held and that one, never on the backup's alone (Dispatch spec 4.2, the
     /// later `updated_at` wins). Nor while a read left that record unread
     /// ([`RecordBaseCause`]), until a read takes one or, for an entry that doesn't verify,
-    /// the user goes on from the record held ([`App::build_on_held_record`]). A load or
-    /// join holds its newest record and needs no read.
+    /// the user goes on from the record held ([`App::build_on_held_record`]). A join holds
+    /// its newest record and needs no read; after a load, the first change reads the
+    /// Dispatch's record first ([`App::read_base_after_load`]).
     ///
     /// # Errors
     ///
@@ -843,7 +845,42 @@ impl App {
     /// [`Refusal::NotNow`], naming the cause and what goes on from it.
     pub(super) fn record_gate(&self) -> Result<(), AppError> {
         self.record_base_known()?;
+        if self.load_read_due() {
+            return Err(Refusal::NotNow(
+                "the app's record at the Dispatch isn't read since the load: read (receive), \
+                 then submit the change again"
+                    .into(),
+            )
+            .into());
+        }
         self.record_send_gate()
+    }
+
+    /// Before the first change of the app's record after a load, read the app's own entry
+    /// at the Dispatch once, and take its record as the base when it is the later one
+    /// (Dispatch spec 4.2, "The base after a load"; [`App::take_listed_cert`]). After a
+    /// restore whose first read is still to come, its own rule holds instead
+    /// ([`App::record_base_known`]).
+    ///
+    /// # Errors
+    ///
+    /// The read's own error when the Dispatch can't be reached or its answer isn't read,
+    /// never a [`Refusal`]: nothing of the change is kept or signed, and the host makes it
+    /// again once the Dispatch can be reached. The removal or provider change a newer own
+    /// `identity.json` names, as [`Refusal::NotNow`], for the next read to follow.
+    pub(super) async fn read_base_after_load(&mut self) -> Result<(), AppError> {
+        if !self.load_read_due() {
+            return Ok(());
+        }
+        match self.take_listed_cert().await? {
+            super::renewal::Listed::NotCurrentHere => Err(Refusal::NotNow(
+                "the app's own identity.json names a change at the Dispatch: read (receive), \
+                 then submit the change again"
+                    .into(),
+            )
+            .into()),
+            _ => Ok(()),
+        }
     }
 
     /// The gate where a record of the app is sent (`app.put`): no base a read after a

@@ -27,6 +27,7 @@ impl App {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.check_registered(name)?;
+            self.read_base_after_load().await?;
             let remaining = self.protocols.without(name)?;
             remaining.check_cert(&self.state.cert)?;
             remaining.check_own_certificate(&self.state.cert)?;

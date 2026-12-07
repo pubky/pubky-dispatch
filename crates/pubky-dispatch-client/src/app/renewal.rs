@@ -641,6 +641,9 @@ impl App {
         let held = match result {
             Ok(_) => None,
             Err(error) if error.code() == Some(ErrorCode::Conflict) => {
+                // The conflict names the record the Dispatch holds, or the directory is read
+                // for it: what follows builds on it, the base after a load read.
+                self.base_read = true;
                 let named = match &error {
                     AppError::Dispatch(ClientError::Dispatch { current, .. }) => current
                         .get("record")
@@ -989,6 +992,7 @@ impl App {
             // No entry of the app: the held record is the base. One there that doesn't
             // verify leaves it unread, and shows no key.
             Box::pin(self.settle_base(None, skipped)).await?;
+            self.base_read = true;
             return Ok(match skipped {
                 true => Listed::Unverified,
                 false => Listed::NoEntry,
@@ -1001,10 +1005,19 @@ impl App {
         if self.base_unsettled() {
             self.take_published_base(&shown).await?;
         }
-        Box::pin(self.take_entry_cert(&shown, at)).await?;
-        // What the answer settles of the base, once any renewal its record carries is
-        // taken.
-        Box::pin(self.settle_base(Some(&shown), false)).await?;
+        // A renewal the answer's record carries is built over the newer of the two; the base
+        // after a load counts as read once the settle below kept any cause it leaves.
+        self.taking_base = true;
+        let taken = async {
+            Box::pin(self.take_entry_cert(&shown, at)).await?;
+            // What the answer settles of the base, once any renewal its record carries is
+            // taken.
+            Box::pin(self.settle_base(Some(&shown), false)).await
+        }
+        .await;
+        self.taking_base = false;
+        taken?;
+        self.base_read = true;
         Ok(Listed::Key(key))
     }
 
@@ -1045,8 +1058,8 @@ impl App {
         Ok(())
     }
 
-    /// Whether the base a record of the app builds on after a restore is still to be read
-    /// or was left unread: each directory answer then settles it again
+    /// Whether the base a record of the app builds on is still to be read, after a restore
+    /// or a load, or was left unread: each directory answer then settles it again
     /// ([`App::settle_base`]).
     pub(crate) fn base_unsettled(&self) -> bool {
         self.state
@@ -1054,6 +1067,20 @@ impl App {
             .as_ref()
             .is_some_and(|restore| !restore.key_checked)
             || self.state.base_unread.is_some()
+            || self.load_read_due()
+    }
+
+    /// Whether the base after a load is still to be read: no directory answer this run took
+    /// the app's entry, and no restore's own first read is due, whose rule holds instead
+    /// ([`App::record_base_known`]).
+    pub(crate) fn load_read_due(&self) -> bool {
+        !self.base_read
+            && !self.taking_base
+            && !self
+                .state
+                .restore
+                .as_ref()
+                .is_some_and(|restore| !restore.key_checked)
     }
 
     /// After a restore, settle from a directory answer whether the record the Dispatch holds

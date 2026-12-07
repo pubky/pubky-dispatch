@@ -7752,9 +7752,10 @@ async fn reader_owing_an_unchecked_deny_change(
     )
     .await
     .unwrap();
+    // Past the read of the app's own entry, the base after the load.
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/directory".into(),
-        after: 0,
+        after: 1,
     });
     let _ = reader.receive(None).await;
     let owed = reader
@@ -9063,9 +9064,10 @@ async fn router_reader_owing_an_unchecked_change_behind(
     )
     .await
     .unwrap();
+    // Past the read of the app's own entry, the base after the load.
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/directory".into(),
-        after: 0,
+        after: 1,
     });
     let _ = reader.receive(None).await;
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
