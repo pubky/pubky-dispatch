@@ -865,15 +865,12 @@ pub struct App {
     client: DispatchClient,
     /// The next state-changing call must reload from the store.
     reload: bool,
-    /// Whether this run read the app's own entry at the Dispatch, the base its next record
-    /// builds on (Dispatch spec 4.2, "The base after a load"; `STATE.md`, "The base after a
-    /// load"): false after a load until a directory answer takes it and settles. A join
-    /// holds the newest record, and a restore has its own first read.
+    /// Whether this run resolved the base its next record builds on after a load (Dispatch
+    /// spec 4.2, "The base after a load"; `STATE.md`, "The base after a load"): false after
+    /// a load until a directory answer is taken and classified, and a kept record, if any,
+    /// delivered or merged ([`App::read_base_after_load`]). A join holds the newest record,
+    /// and a restore has its own first read.
     base_read: bool,
-    /// Whether a directory answer is taking the app's entry, between its published record
-    /// and its settle: a renewal the record carries may be built then. Every call clears
-    /// it at its start, so a call dropped in between leaves the read due.
-    taking_base: bool,
     /// A failed or interrupted save may have left memory and the store out of sync.
     save_needs_reload: bool,
     /// The service time record changed and goes with the next commit.
@@ -1320,7 +1317,6 @@ impl App {
                 client,
                 reload: false,
                 base_read: true,
-                taking_base: false,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -1506,7 +1502,6 @@ impl App {
                 client,
                 reload: false,
                 base_read: false,
-                taking_base: false,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -3336,7 +3331,6 @@ impl App {
                 client,
                 reload: false,
                 base_read: true,
-                taking_base: false,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -5287,8 +5281,6 @@ impl App {
     async fn ready_local(&mut self) -> Result<(), AppError> {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
-        // A directory answer a dropped call was taking settled nothing.
-        self.taking_base = false;
         let told = self.reload || !self.told_loaded;
         if self.reload {
             // The state rebuilt holds no go-ahead: one given or lost here is lost, its cause

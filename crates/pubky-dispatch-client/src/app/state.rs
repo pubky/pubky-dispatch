@@ -99,6 +99,9 @@ pub(crate) mod key {
     /// The accepted kinds an unsigned edit asked, held aside as the members are.
     pub(crate) const RECORD_HELD_ACCEPTS: &str = "rhelda";
     pub(crate) const RECORD_BASE: &str = "rbase";
+    /// The protocols a member change the read after a load took is owed to, told in feed
+    /// order once each can be (`renewal.rs`, `App::tell_owed_member_changes`).
+    pub(crate) const MEMBER_CHANGES_OWED: &str = "mchgo";
     pub(crate) const KEYS: &str = "keys";
     pub(crate) const CERT: &str = "cert";
     pub(crate) const CERT_RENEWAL: &str = "cert/renewal";

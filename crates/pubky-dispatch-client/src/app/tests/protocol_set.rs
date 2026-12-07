@@ -576,9 +576,7 @@ impl Pair {
     }
 
     async fn load(&self, app: [u8; 16]) -> Result<App, AppError> {
-        let mut app = App::load(self.env(), self.set(), World::config(), app).await?;
-        base_read_after_load(&mut app);
-        Ok(app)
+        App::load(self.env(), self.set(), World::config(), app).await
     }
 
     /// A message of `kind` from bob's app to `to`.

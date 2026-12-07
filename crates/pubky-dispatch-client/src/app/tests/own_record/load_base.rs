@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::app::RecordBaseCause;
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::AppRecord;
 
 const TASKS: &str = "tasks";
@@ -172,6 +173,9 @@ async fn test_own_record_load_first_change_fails_with_the_read_error_when_the_di
     assert_eq!(app.record(), &held);
     assert_eq!(app.state.pending_record, None);
     assert_eq!(w.app_puts(), puts);
+    // Nor is it held as an unsigned edit.
+    assert!(!app.protocol_record(PROTO).await.unwrap().pending);
+    assert!(app.held_record_edit(PROTO).await.unwrap().is_none());
     w.clock.advance_ms(1_000);
     app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
         .await
@@ -377,5 +381,435 @@ async fn test_own_record_load_conflict_on_a_kept_record_builds_on_the_record_it_
     assert_eq!(
         record.body().protocol(PROTO),
         member(json!({ "a": 2 })).as_ref()
+    );
+}
+
+/// The record the Dispatch holds for `id`, verified.
+fn at_dispatch(w: &World, id: [u8; 16]) -> AppRecord {
+    AppRecord::verify(&w.held(id).unwrap(), &w.alice.public()).unwrap()
+}
+
+/// Another device delivers a later record that `change` makes of the one the Dispatch holds.
+fn other_device_changes(
+    w: &World,
+    id: [u8; 16],
+    change: impl FnOnce(&mut pubky_dispatch_core::records::AppRecordBody),
+) -> AppRecord {
+    w.clock.advance_ms(1_000);
+    let mut body = at_dispatch(w, id).body().clone();
+    body.updated_at = w.clock.now_ms();
+    change(&mut body);
+    let later = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+    w.dispatch
+        .app_op(
+            &app_keys("wallet"),
+            OpKind::AppPut {
+                record: later.signed().clone(),
+            },
+        )
+        .unwrap();
+    later
+}
+
+/// A change of `PROTO` the app signs and keeps, its delivery failing.
+async fn keep_a_change(w: &World, app: &mut App, value: i64) {
+    w.clock.advance_ms(1_000);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    app.set_protocol_member(PROTO, member(json!({ "a": value })), None)
+        .await
+        .unwrap_err();
+    assert!(app.state.pending_record.is_some());
+}
+
+fn base_causes(events: &[AppEvent]) -> Vec<RecordBaseCause> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::RecordBaseUnread { cause, .. } => Some(*cause),
+            _ => None,
+        })
+        .collect()
+}
+
+fn member_changes(events: &[AppEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::MemberChanged { protocol, .. } => Some(protocol.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A certificate of the app's App ID with its signing key and another bundle key: no
+/// renewal of the one it presents.
+fn other_keys_cert(w: &World) -> pubky_dispatch_core::records::AppCert {
+    let spec = crate::app::tests::sample_app(&["sample-a"]);
+    let issued = w.clock.now_ms();
+    let body = pubky_dispatch_core::records::AppCertBody::new(
+        w.alice.public(),
+        app_keys("wallet").signing_public(),
+        app_keys("other").bundle_public(),
+        spec.scopes.clone(),
+        &spec.permissions,
+        issued,
+        issued + 30 * pubky_dispatch_core::records::DAY_MS,
+    );
+    pubky_dispatch_core::records::AppCert::issue(&w.alice, body).unwrap()
+}
+
+#[tokio::test]
+async fn test_own_record_load_sends_a_kept_record_before_building_and_keeps_a_later_withdrawal() {
+    // A change of `sample` is kept, not delivered; another device then withdraws `tasks`,
+    // later. After the load the kept record goes first as it is, and its conflict merges it
+    // over the withdrawal: the next change builds on that, and `tasks` stays withdrawn.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut app = joined(&w, &store).await;
+    let id = app.app_id();
+    keep_a_change(&w, &mut app, 2).await;
+    drop(app);
+    other_device_changes(&w, id, |body| {
+        body.protocols.remove(TASKS);
+    });
+    let mut app = loaded(&w, &store, id).await;
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(PROTO, member(json!({ "a": 3 })), None)
+        .await
+        .unwrap();
+    let record = at_dispatch(&w, id);
+    assert_eq!(record.body().protocol(TASKS), None);
+    assert_eq!(
+        record.body().protocol(PROTO),
+        member(json!({ "a": 3 })).as_ref()
+    );
+    assert_eq!(app.state.pending_record, None);
+}
+
+#[tokio::test]
+async fn test_own_record_load_over_a_record_under_another_certificate_holds_the_change() {
+    // After the load the Dispatch shows a record under a certificate of the App ID with
+    // other keys: the answer is classified as after a restore, the cause told, and the
+    // change refused; nothing is sent.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let app = joined(&w, &store).await;
+    let id = app.app_id();
+    drop(app);
+    w.clock.advance_ms(1_000);
+    let other = other_keys_cert(&w);
+    let body = pubky_dispatch_core::records::AppRecordBody::new(&other, vec![], w.clock.now_ms());
+    let shown = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+    w.dispatch.lock().apps.get_mut(&id).unwrap().record = Some(shown.signed().clone());
+    let mut app = loaded(&w, &store, id).await;
+    let puts = w.app_puts();
+    let refused = app
+        .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+        .await;
+    assert!(
+        matches!(&refused, Err(AppError::Refused(Refusal::NotNow(_)))),
+        "{refused:?}"
+    );
+    assert_eq!(w.app_puts(), puts);
+    let told = app.unacknowledged_events().await.unwrap();
+    assert_eq!(base_causes(&told), [RecordBaseCause::OtherCertificate]);
+}
+
+#[tokio::test]
+async fn test_own_record_load_under_a_refused_renewal_holds_the_change() {
+    // After the load the own document lists a renewal with a scope no protocol takes, and
+    // another device's record is under it: the cause is told, and the change refused.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let app = joined(&w, &store).await;
+    let id = app.app_id();
+    let old = app.cert().clone();
+    drop(app);
+    w.clock.advance_ms(1_000);
+    let renewed = cert_for(
+        &w.alice,
+        &app_keys("wallet"),
+        w.clock.now_ms(),
+        &["sample-a", "news"],
+    );
+    w.dispatch
+        .signer_batch(vec![OpKind::CertPut {
+            target_app_id: id,
+            cert: renewed.signed().clone(),
+        }])
+        .unwrap();
+    list_renewal(&w, id, &old, &renewed);
+    w.clock.advance_ms(1_000);
+    let body = pubky_dispatch_core::records::AppRecordBody::new(&renewed, vec![], w.clock.now_ms());
+    let theirs = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+    w.dispatch
+        .app_op(
+            &app_keys("wallet"),
+            OpKind::AppPut {
+                record: theirs.signed().clone(),
+            },
+        )
+        .unwrap();
+    let mut app = loaded(&w, &store, id).await;
+    let refused = app
+        .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+        .await;
+    assert!(
+        matches!(&refused, Err(AppError::Refused(Refusal::NotNow(_)))),
+        "{refused:?}"
+    );
+    assert_eq!(app.cert().hash(), old.hash());
+    let told = app.unacknowledged_events().await.unwrap();
+    assert_eq!(base_causes(&told), [RecordBaseCause::CertificateRefused]);
+}
+
+#[tokio::test]
+async fn test_own_record_load_takes_no_kept_renewal_before_the_base_is_read() {
+    // The app keeps a renewal its own document doesn't list yet; after the load the
+    // document lists it. Taking that document before the base is read takes no renewal and
+    // signs nothing; the first read reads the base, then takes it.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut app = joined(&w, &store).await;
+    let id = app.app_id();
+    let old = app.cert().clone();
+    w.clock.advance_ms(1_000);
+    let renewed = cert_for(
+        &w.alice,
+        &app_keys("wallet"),
+        w.clock.now_ms(),
+        &["sample-a"],
+    );
+    w.dispatch
+        .signer_batch(vec![OpKind::CertPut {
+            target_app_id: id,
+            cert: renewed.signed().clone(),
+        }])
+        .unwrap();
+    app.receive(None).await.unwrap();
+    assert_eq!(app.kept_renewal().map(|r| r.hash()), Some(renewed.hash()));
+    drop(app);
+    list_renewal(&w, id, &old, &renewed);
+    let mut app = loaded(&w, &store, id).await;
+    let puts = w.app_puts();
+    app.refresh_identity().await.unwrap();
+    assert_eq!(app.cert().hash(), old.hash());
+    assert_eq!(w.app_puts(), puts);
+    w.clock.advance_ms(1_000);
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cert().hash(), renewed.hash());
+}
+
+#[tokio::test]
+async fn test_own_record_load_conflict_before_the_base_is_read_keeps_the_kept_record() {
+    // A kept record meets a later one at the Dispatch before the base after the load is
+    // read: its conflict isn't merged then, the error is returned and the batch stays as it
+    // is. The first change reads the base, and then the conflict merges.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut app = joined(&w, &store).await;
+    let id = app.app_id();
+    keep_a_change(&w, &mut app, 2).await;
+    drop(app);
+    other_device_changes(&w, id, |body| {
+        body.protocols
+            .insert(TASKS.into(), member(json!({ "t": 2 })).unwrap());
+    });
+    let mut app = loaded(&w, &store, id).await;
+    let kept = app.state.pending_record.clone();
+    let puts = w.app_puts();
+    let conflict = app.deliver_pending_record().await;
+    assert!(
+        matches!(&conflict, Err(error) if error.code() == Some(ErrorCode::Conflict)),
+        "{conflict:?}"
+    );
+    assert_eq!(app.state.pending_record, kept);
+    assert_eq!(w.app_puts(), puts);
+    assert!(app.load_read_due());
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(PROTO, member(json!({ "a": 3 })), None)
+        .await
+        .unwrap();
+    let record = at_dispatch(&w, id);
+    assert_eq!(
+        record.body().protocol(TASKS),
+        member(json!({ "t": 2 })).as_ref()
+    );
+    assert_eq!(
+        record.body().protocol(PROTO),
+        member(json!({ "a": 3 })).as_ref()
+    );
+}
+
+#[tokio::test]
+async fn test_own_record_load_tells_a_member_change_it_took_once_at_a_read() {
+    // The read after a load takes another device's change of `tasks` out of the feed's
+    // order: the change builds on it at once, but `tasks` is told at a read, in order. A
+    // second later change of `tasks` taken after another load, before that read, is told
+    // with it: once.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let app = joined(&w, &store).await;
+    let id = app.app_id();
+    drop(app);
+    other_device_changes(&w, id, |body| {
+        body.protocols
+            .insert(TASKS.into(), member(json!({ "t": 2 })).unwrap());
+    });
+    let mut app = loaded(&w, &store, id).await;
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        record_of(&app).body().protocol(TASKS),
+        member(json!({ "t": 2 })).as_ref()
+    );
+    let kept = app.unacknowledged_events().await.unwrap();
+    assert!(member_changes(&kept).is_empty(), "{kept:?}");
+    // The run ends before a read; another device changes `tasks` again.
+    drop(app);
+    other_device_changes(&w, id, |body| {
+        body.protocols
+            .insert(TASKS.into(), member(json!({ "t": 3 })).unwrap());
+    });
+    let mut app = loaded(&w, &store, id).await;
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(PROTO, member(json!({ "a": 3 })), None)
+        .await
+        .unwrap();
+    w.clock.advance_ms(1_000);
+    app.receive(None).await.unwrap();
+    let told = app.unacknowledged_events().await.unwrap();
+    assert_eq!(member_changes(&told), [TASKS.to_string()]);
+    assert_eq!(
+        app.protocol_record(TASKS).await.unwrap().member,
+        member(json!({ "t": 3 }))
+    );
+}
+
+#[tokio::test]
+async fn test_own_record_load_retirement_drops_a_member_change_owed_to_it() {
+    // Another device withdrew `tasks`; the read after the load takes it and owes `tasks`
+    // the change. Retiring `tasks` drops what is owed to it in the same commit: nothing is
+    // told to a protocol gone.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let app = joined(&w, &store).await;
+    let id = app.app_id();
+    drop(app);
+    other_device_changes(&w, id, |body| {
+        body.protocols.remove(TASKS);
+    });
+    let mut app = loaded(&w, &store, id).await;
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+        .await
+        .unwrap();
+    app.retire_protocol(TASKS).await.unwrap();
+    let mut app = App::load(
+        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        crate::app::ProtocolSet::new(vec![w.protocol.clone()]).unwrap(),
+        publishing(),
+        id,
+    )
+    .await
+    .unwrap();
+    // Dropped in the retirement's commit, not only left untold.
+    let owed: Option<Vec<String>> = app
+        .reader()
+        .get(crate::app::state::key::MEMBER_CHANGES_OWED)
+        .await
+        .unwrap();
+    assert!(!owed.unwrap_or_default().iter().any(|name| name == TASKS));
+    w.clock.advance_ms(1_000);
+    app.receive(None).await.unwrap();
+    let told = app.unacknowledged_events().await.unwrap();
+    assert!(member_changes(&told).is_empty(), "{told:?}");
+}
+
+#[tokio::test]
+async fn test_own_record_load_first_change_fails_with_a_signed_service_error() {
+    // The service answers the read with a signed error: the change fails with it, not a
+    // refusal, and nothing of it is kept, signed or held unsigned.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let app = joined(&w, &store).await;
+    let id = app.app_id();
+    drop(app);
+    let mut app = loaded(&w, &store, id).await;
+    let held = app.record().clone();
+    w.dispatch.fail_next(Fault::Error {
+        path: "/directory".into(),
+        code: ErrorCode::Unavailable,
+        current: json!(null),
+    });
+    let failed = app
+        .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+        .await;
+    assert!(matches!(&failed, Err(AppError::Dispatch(_))), "{failed:?}");
+    assert_eq!(app.record(), &held);
+    assert!(!app.protocol_record(PROTO).await.unwrap().pending);
+    assert!(app.held_record_edit(PROTO).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_own_record_load_publication_reads_the_base_first() {
+    // An explicit publication is an operation on the record too: after a load it reads the
+    // base first, so a directory that can't be reached stops it.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let app = joined(&w, &store).await;
+    let id = app.app_id();
+    drop(app);
+    let mut app = loaded(&w, &store, id).await;
+    directory_unreachable(&w);
+    let failed = app.publish_record().await;
+    assert!(matches!(&failed, Err(AppError::Transport(_))), "{failed:?}");
+    app.publish_record().await.unwrap();
+    assert!(!app.load_read_due());
+}
+
+#[tokio::test]
+async fn test_own_record_load_settle_cut_by_a_store_failure_leaves_the_read_due() {
+    // The answer's settle can't commit its cause: the change fails with the store's error,
+    // the read stays due, and the next change reads again and is refused for the cause.
+    let w = World::new();
+    let inner = Arc::new(MemoryStore::new());
+    let app = joined(&w, &inner).await;
+    let id = app.app_id();
+    drop(app);
+    w.clock.advance_ms(1_000);
+    let other = other_keys_cert(&w);
+    let body = pubky_dispatch_core::records::AppRecordBody::new(&other, vec![], w.clock.now_ms());
+    let shown = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+    w.dispatch.lock().apps.get_mut(&id).unwrap().record = Some(shown.signed().clone());
+    let store = Arc::new(crate::store::FaultStore::new(
+        Arc::clone(&inner) as Arc<dyn StateStore>,
+        crate::store::Fault::None,
+    ));
+    let mut app = App::load(
+        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        protocols(&w),
+        publishing(),
+        id,
+    )
+    .await
+    .unwrap();
+    store.fail_put_once(crate::app::state::key::RECORD_BASE.as_bytes());
+    let failed = app
+        .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+        .await;
+    assert!(matches!(&failed, Err(AppError::Store(_))), "{failed:?}");
+    assert!(app.load_read_due());
+    let refused = app
+        .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+        .await;
+    assert!(
+        matches!(&refused, Err(AppError::Refused(Refusal::NotNow(_)))),
+        "{refused:?}"
     );
 }

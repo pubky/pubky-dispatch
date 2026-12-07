@@ -53,11 +53,9 @@ impl World {
     }
 
     async fn load_publishing_on(&self, store: Arc<dyn StateStore>, app: [u8; 16]) -> App {
-        let mut app = App::load(self.env_on(store), self.protocol.clone(), publishing(), app)
+        App::load(self.env_on(store), self.protocol.clone(), publishing(), app)
             .await
-            .unwrap();
-        base_read_after_load(&mut app);
-        app
+            .unwrap()
     }
 
     /// The record the Homeserver holds for `app`, as its bytes.
@@ -469,7 +467,8 @@ async fn test_own_record_restore_in_place_keeps_the_stores_held_accepts_over_the
         app = App::load(w.env(), protocol.clone(), publishing(), id)
             .await
             .unwrap();
-        base_read_after_load(&mut app);
+        // The read of the base after the load, before the next edit (Dispatch spec 4.2).
+        app.read_base_after_load().await.unwrap();
         let held = app.held_accepts().await.unwrap().unwrap();
         if step == 0 {
             assert!(held.len() > 1 && held[0] == narrow[0], "{held:?}");
@@ -3450,7 +3449,8 @@ async fn test_own_record_lifetime_rollback_samples_current_time_before_signing()
     )
     .await
     .unwrap();
-    base_read_after_load(&mut app);
+    // The read of the base after the load, before the renewal (Dispatch spec 4.2).
+    app.read_base_after_load().await.unwrap();
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/feed".into(),
         after: 0,
