@@ -588,10 +588,23 @@ Nothing is resent, merged or signed by the read, so nothing in a kept record (an
 past, a size over the operation's) can stop an operation after the load. Before the answer
 is taken, a delivery's `409 conflict`, naming a record or not, returns its error and keeps
 the batch as it is. A kept record also waits, and isn't sent, while the newest
-`identity.json` lists another certificate than the one the kept record carries: the Dispatch
+`identity.json` lists another certificate than the one the app presents, which a kept record
+carries too, since a renewal taken signs it anew: the Dispatch
 refuses it, and a renewal the app takes builds it anew (Dispatch spec 4.2, "A kept record
 waits for its certificate"). If no such renewal comes, it keeps waiting, and the reads go
 on.
+
+No host call meets that refusal while the read is due, since every path that signs the
+record reads the base first or waits for it:
+
+- the setters (`App::set_member_expiry`, `App::update_accepts`, through
+  `App::own_record_body`), `App::retire_protocol` and `App::publish_record` read it first;
+- `App::prepare_pending_members` signs only this run's unsigned edits, and a load holds an
+  earlier run's aside;
+- `App::take_listed_renewal`, the one caller of the renewal judge on the record held, defers
+  while the read is due; `App::take_later` builds over a record the Dispatch holds;
+- `App::deliver_pending_record`'s conflict merge returns the conflict's error while the
+  read is due.
 
 A read that fails fails the operation with its own error, and nothing of it is kept, a
 withdrawal or a renewal near its expiry included; the read stays due. A directory that
