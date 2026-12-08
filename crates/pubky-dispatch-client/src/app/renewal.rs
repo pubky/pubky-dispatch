@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 use super::events::{AppEvent, Duty, RecordBaseCause};
 use super::next_body::{CertBody, NextBody};
 use super::own_record::{RecordExpiries, RecordExpiry};
-use super::record_members::{HeldEdits, HeldRecordEdit, RecordMembers};
+use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMembers};
 use super::state::{PendingRecord, Tx, key};
 use super::{App, AppError, GoAhead, Publication};
 use crate::client::Batch;
@@ -262,7 +262,7 @@ impl App {
                 let before = held.body().clone();
                 let built = held.over(accepted, later, &self.protocols);
                 let held_edits = self
-                    .hold_displaced_members(&built.displaced, &asks_before, &edits.members)
+                    .hold_displaced(&built.displaced, None, &asks_before, &edits)
                     .await?;
                 keep_asks(&mut asks, &before, built.body.body(), &edits.members);
                 (built.body, built.changed, held_edits)
@@ -365,8 +365,9 @@ impl App {
         }))
     }
 
-    /// At the feed item that delivered `record`, the record the app holds: tell the member
-    /// changes owed for it, in `tx`, when every protocol they are for can take them now;
+    /// At the feed item that delivered `record`, the record the read after a load took, which
+    /// the app holds or signed a record over since: tell the member changes owed for it, in
+    /// `tx`, when every protocol they are for can take them now;
     /// otherwise the item waits, as for a record taken here (`order` module). Returns
     /// whether it waits.
     pub(crate) async fn tell_owed_member_changes_at(
@@ -492,15 +493,12 @@ impl App {
         }
         let asks = Box::pin(self.record_expiries()).await?;
         let edits = Box::pin(self.record_members()).await?;
-        let mut held =
-            Box::pin(self.hold_displaced_members(&displaced, &asks, &edits.members)).await?;
         let base_accepts = match &accepted {
             Some(accepted) => &accepted.body().accepts,
             None => &published.body().accepts,
         };
-        if held.accepts.is_none() && &kept.body().accepts != base_accepts {
-            held.accepts = Some(kept.body().accepts.clone());
-        }
+        let accepts = (&kept.body().accepts != base_accepts).then(|| kept.body().accepts.clone());
+        let held = Box::pin(self.hold_displaced(&displaced, accepts, &asks, &edits)).await?;
         let later = published.signed().clone();
         let mut tx = self.tx()?;
         tx.delete(key::PENDING_RECORD)?;
@@ -909,8 +907,7 @@ impl App {
             // The asks of members gone from it go before it is signed.
             let mut asks = Box::pin(self.record_expiries()).await?;
             let edits = Box::pin(self.record_members()).await?;
-            let held_edits =
-                Box::pin(self.hold_displaced_members(&displaced, &asks, &edits.members)).await?;
+            let held_edits = Box::pin(self.hold_displaced(&displaced, None, &asks, &edits)).await?;
             let cleared = keep_asks(&mut asks, mine.body(), body.body(), &edits.members);
             edits.apply(&mut body);
             let previous = held.updated_at().max(mine.updated_at());
@@ -1104,22 +1101,25 @@ impl App {
         })
     }
 
-    /// Build [`HeldEdits`] for local members displaced when building over a service record
-    /// without an accepted local base (Dispatch spec 4.2, 12.4), skipping protocols that
-    /// already have a newer unsigned edit in this run or held aside in the store.
-    async fn hold_displaced_members(
+    /// Build [`HeldEdits`] for what a record of the app displaced: the local members of
+    /// `displaced`, when building over a service record without an accepted local base
+    /// (Dispatch spec 4.2, 12.4), and `accepts`, the accepted kinds of a kept record that is
+    /// dropped. One already held aside in the store, or with an unsigned edit in `pending`,
+    /// is skipped: that edit is the newer one, and stays.
+    async fn hold_displaced(
         &self,
         displaced: &BTreeMap<String, Option<Map<String, Value>>>,
+        accepts: Option<Vec<String>>,
         asks: &RecordExpiries,
-        pending_edits: &RecordMembers,
+        pending: &RecordEdits,
     ) -> Result<HeldEdits, AppError> {
-        if displaced.is_empty() {
+        if displaced.is_empty() && accepts.is_none() {
             return Ok(HeldEdits::default());
         }
         let (before, _) = HeldEdits::read(&self.reader(), &self.protocols).await?;
         let mut held = HeldEdits::default();
         for (name, member) in displaced {
-            if pending_edits.contains_key(name) || before.members.contains_key(name) {
+            if pending.members.contains_key(name) || before.members.contains_key(name) {
                 continue;
             }
             held.members.insert(
@@ -1130,6 +1130,9 @@ impl App {
                     asked_renewal: false,
                 },
             );
+        }
+        if before.accepts.is_none() && pending.changes.accepts.is_none() {
+            held.accepts = accepts;
         }
         let (fit, _) = held.fit(&self.protocols);
         Ok(fit)
@@ -1172,7 +1175,25 @@ impl App {
         Ok((directory, head))
     }
 
+    /// Take a directory answer for the app's own entry: the newer own `identity.json` it
+    /// carries, the base it settles and the certificate it lists ([`App::take_listed_cert`]).
+    /// Whichever step read it, a load's own read, a restore's or a cause's re-read, a
+    /// registration's or a renewal's look, an answer taken and classified resolves the base
+    /// after a load, cause or not ([`App::base_after_load_taken`]; Dispatch spec 4.2, "The
+    /// base after a load"). One that names a change at the Dispatch resolves nothing.
     pub(super) async fn take_directory_cert(
+        &mut self,
+        directory: Directory,
+        head: SignedHead,
+    ) -> Result<Listed, AppError> {
+        let listed = self.take_directory_entry(directory, head).await?;
+        if !matches!(listed, Listed::NotCurrentHere) {
+            Box::pin(self.base_after_load_taken()).await?;
+        }
+        Ok(listed)
+    }
+
+    async fn take_directory_entry(
         &mut self,
         directory: Directory,
         head: SignedHead,

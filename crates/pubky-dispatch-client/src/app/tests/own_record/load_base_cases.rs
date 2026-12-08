@@ -3,6 +3,7 @@
 //! self-contained.
 
 use super::*;
+use crate::app::RecordBaseCause;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{AppRecord, AppRecordBody};
 
@@ -486,4 +487,177 @@ async fn test_own_record_load_kept_record_waits_while_a_certificate_never_taken_
     assert_eq!(app.state.pending_record, kept);
     assert_eq!(w.dispatch.applied().len(), applied);
     assert_eq!(app.cert().hash(), c0.hash());
+}
+
+#[tokio::test]
+async fn test_own_record_load_kept_record_dropped_keeps_a_later_accepts_edit_held_aside() {
+    // A record changing the accepted kinds is kept, its delivery lost; a later change of
+    // them stays unsigned and the load holds it aside. Another device's record is later
+    // than the accepted one: the kept record is dropped, and the later edit held aside
+    // stays, not the kept record's older one.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let protocol = Arc::new(Narrowing::default());
+    *protocol.only.lock().unwrap() = Some(vec!["sample.notice".into()]);
+    let request = w.approve(&app_keys("wallet"), &["sample-a"]);
+    let mut app = App::join(
+        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        protocol.clone(),
+        publishing(),
+        request,
+    )
+    .await
+    .unwrap();
+    let id = app.app_id();
+    *protocol.only.lock().unwrap() = Some(vec!["sample.note".into()]);
+    w.clock.advance_ms(1_000);
+    w.dispatch.fail_next(unreachable_ops());
+    let _ = app.update_accepts().await;
+    assert!(app.state.pending_record.is_some());
+    let later: Vec<String> = vec!["sample.note".into(), "sample.notice".into()];
+    *protocol.only.lock().unwrap() = Some(later.clone());
+    w.clock.advance_ms(1_000);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    app.update_accepts().await.unwrap_err();
+    drop(app);
+    other_device_changes(&w, id, |_| {});
+    let mut app = App::load(
+        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        protocol.clone(),
+        publishing(),
+        id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(app.held_accepts().await.unwrap(), Some(later.clone()));
+    w.clock.advance_ms(1_000);
+    app.publish_record().await.unwrap();
+    assert_eq!(app.state.pending_record, None);
+    assert_eq!(app.held_accepts().await.unwrap(), Some(later));
+}
+
+#[tokio::test]
+async fn test_own_record_load_member_change_comes_before_a_later_message_while_a_newer_record_waits()
+ {
+    // Another device changes `sample`'s member between two messages to `sample`, and a
+    // renewal whose `cert.put` hasn't come is listed. After the load a change of `tasks`
+    // takes that record and signs one over it, which waits for the renewal. The read tells
+    // `sample` of its member at the item that delivered the record: after the first message
+    // and before the second.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let app = joined(&w, &store).await;
+    let id = app.app_id();
+    let c0 = app.cert().clone();
+    drop(app);
+    w.note(id, "before the change");
+    other_device_changes(&w, id, |body| {
+        body.protocols
+            .insert(PROTO.into(), member(json!({ "a": 5 })).unwrap());
+    });
+    w.note(id, "after the change");
+    w.clock.advance_ms(1_000);
+    let c1 = cert_for(
+        &w.alice,
+        &app_keys("wallet"),
+        w.clock.now_ms(),
+        &["sample-a"],
+    );
+    list_renewal(&w, id, &c0, &c1);
+    let mut app = loaded(&w, &store, id).await;
+    w.clock.advance_ms(1_000);
+    let _ = app
+        .set_protocol_member(TASKS, member(json!({ "t": 2 })), None)
+        .await;
+    assert!(app.state.pending_record.is_some());
+    let mut events = app.take_events();
+    w.clock.advance_ms(1_000);
+    events.extend(app.receive(None).await.unwrap().events);
+    assert!(app.state.pending_record.is_some());
+    let notes: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, AppEvent::MessageReceived { .. }))
+        .map(|(at, _)| at)
+        .collect();
+    let changed = events
+        .iter()
+        .position(|e| matches!(e, AppEvent::MemberChanged { protocol, .. } if protocol == PROTO));
+    assert_eq!(notes.len(), 2, "{events:?}");
+    let changed = changed.unwrap_or_else(|| panic!("{events:?}"));
+    assert!(notes[0] < changed && changed < notes[1], "{events:?}");
+}
+
+#[tokio::test]
+async fn test_own_record_load_refused_renewal_kept_from_an_earlier_run_then_an_accepted_one_taken_by_reads()
+ {
+    // A run read the record under a renewal C1 the protocols refuse, and kept that cause.
+    // While the app is closed the identity holder lists an accepted renewal C2. After the
+    // load the reads alone take C2, the way out the cause names.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let app = joined(&w, &store).await;
+    let id = app.app_id();
+    let c0 = app.cert().clone();
+    drop(app);
+    w.clock.advance_ms(1_000);
+    let c1 = cert_for(
+        &w.alice,
+        &app_keys("wallet"),
+        w.clock.now_ms(),
+        &["sample-a", "news"],
+    );
+    w.dispatch
+        .signer_batch(vec![OpKind::CertPut {
+            target_app_id: id,
+            cert: c1.signed().clone(),
+        }])
+        .unwrap();
+    list_renewal(&w, id, &c0, &c1);
+    w.clock.advance_ms(1_000);
+    let body = AppRecordBody::new(&c1, vec![], w.clock.now_ms());
+    let theirs = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+    w.dispatch
+        .app_op(
+            &app_keys("wallet"),
+            OpKind::AppPut {
+                record: theirs.signed().clone(),
+            },
+        )
+        .unwrap();
+    let mut app = loaded(&w, &store, id).await;
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(PROTO, member(json!({ "a": 3 })), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        app.state.base_unread,
+        Some(RecordBaseCause::CertificateRefused)
+    );
+    drop(app);
+    w.clock.advance_ms(1_000);
+    let c2 = cert_for(
+        &w.alice,
+        &app_keys("wallet"),
+        w.clock.now_ms(),
+        &["sample-a"],
+    );
+    w.dispatch
+        .signer_batch(vec![OpKind::CertPut {
+            target_app_id: id,
+            cert: c2.signed().clone(),
+        }])
+        .unwrap();
+    list_renewal(&w, id, &c1, &c2);
+    let mut app = loaded(&w, &store, id).await;
+    for _ in 0..3 {
+        w.clock.advance_ms(1_000);
+        let read = app.receive(None).await;
+        assert!(read.is_ok(), "{read:?}");
+    }
+    assert_eq!(app.cert().hash(), c2.hash());
+    assert_eq!(app.state.base_unread, None);
 }

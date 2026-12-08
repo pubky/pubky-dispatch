@@ -903,7 +903,7 @@ impl App {
             )
             .into());
         }
-        self.base_after_load_taken().await
+        Ok(())
     }
 
     /// Whether a read has work on the app's record that waits for the base after a load
@@ -920,10 +920,10 @@ impl App {
                 .is_some_and(|listed| listed != self.state.cert.hash())
     }
 
-    /// The step of [`App::read_base_after_load`] once a directory answer was taken: the base
-    /// is resolved, and a kept renewal the newest `identity.json` lists is taken now, on
-    /// that base, under the rules a cause the answer left sets
-    /// ([`App::take_listed_renewal`]).
+    /// The step of every directory answer for the app's own entry once it is taken and
+    /// classified ([`App::take_directory_cert`]): the base after a load is resolved, and a
+    /// kept renewal the newest `identity.json` lists is taken now, on that base, under the
+    /// rules a cause the answer left sets ([`App::take_listed_renewal`]).
     ///
     /// # Errors
     ///

@@ -555,11 +555,28 @@ feed takes other devices' records in order, as `take_own_later` does. `App::base
 `App::load_read_due` says so, unless a restore's own first read is due, whose rule holds
 instead (`App::record_base_known`).
 
+Every step that takes a directory answer for the app's own entry goes through
+`App::take_directory_cert`, which resolves the base after a load once the answer is taken
+and classified, whichever step read it:
+
+| Step | When it reads |
+|---|---|
+| `App::read_base_after_load` | the first operation on the record, or a `receive` with work on it |
+| the restore block of `receive` | a restore's first read, and every read while a cause is kept (`rbase`), after a load too |
+| `App::read_before_registering` | a registration after a provider change, while the base is unsettled |
+| `App::take_renewal_listed_elsewhere` | a renewal listed and not held |
+| `follow_page_reader` | a collection reader's look for a listed certificate |
+
+An answer that names a change at the Dispatch (`Listed::NotCurrentHere`) resolves nothing.
+Three reads of the own directory take no answer for the entry and resolve nothing: the
+receive key read (`App::own_directory_key`), and the looks at the record shown
+(`dispatch_holds` at a conflict, `shown_record` for a renewal), which run only once the base
+is resolved.
+
 The answer is taken as after a restore, deciding once at its start whether it settles the
 base (`settling` in `App::take_directory_cert`): `take_published_base` takes a later record
 under the certificate presented, and `App::settle_base_if` keeps any cause it leaves. The
-base is resolved once the answer is taken, cause or not (`App::base_after_load_taken`, which
-a collection reader's directory answer also reaches): a cause holds the record and takes
+base is resolved once the answer is taken, cause or not (`App::base_after_load_taken`): a cause holds the record and takes
 the restore's own way out, a renewal the protocols run with built over the record shown
 (`builds_over`) or the user's go-ahead for an entry that doesn't verify. A kept renewal the
 newest `identity.json` lists is taken right then, on the base the answer settled; none is
@@ -575,7 +592,7 @@ accepted from the app (`accepted`). The Dispatch decides an `app.put` by time al
 |---|---|
 | the kept record itself | accepted; its batch goes again as a no-op |
 | the accepted record, or no entry | stays, and goes out by the ordinary delivery |
-| any other record under the certificate presented, not ahead of the clock and not older than the accepted record | dropped; its changes against the accepted record held aside for their owners (`rheld/`, `rhelda`, with `RecordEditsHeld`), and the record shown taken, in one commit |
+| any other record under the certificate presented, not ahead of the clock and not older than the accepted record | dropped; its changes against the accepted record held aside for their owners (`rheld/`, `rhelda`, with `RecordEditsHeld`), but for a member or the accepted kinds held aside or unsigned already, the newer edit, which stays (`hold_displaced`); and the record shown taken, in one commit |
 | a record under another certificate, ahead of the clock, or older than the accepted record | as the restore's classification makes it |
 
 A record the app sent and the Dispatch applied, its answer lost (P1), then replaced in the
@@ -614,7 +631,8 @@ on.
 
 A member change the read takes out of the feed's order is told in that order
 (`OwedMemberChanges`, `mchgo`, written in the commit that takes the record): at the feed
-item that delivered that record, under that item's own wait for its protocols
+item that delivered that record, whether the app still holds it or has signed a record
+over it since, under that item's own wait for its protocols
 (`App::tell_owed_member_changes_at`), or, when a read's walk reaches the feed's end without
 meeting it, there (`App::tell_owed_member_changes`). One name a protocol: a later take adds
 none, and keeps the newest record. Each read of the row keeps only registered names, each

@@ -136,8 +136,6 @@ impl App {
         ) {
             return Ok(());
         }
-        // The answer took the base after a load too (Dispatch spec 4.2).
-        Box::pin(self.base_after_load_taken()).await?;
         let Some(cert) = listed.filter(|hash| {
             *hash != self.state.cert.hash() && self.state.own_doc.listed_cert(&me) == Some(*hash)
         }) else {
