@@ -4084,6 +4084,8 @@ async fn test_protocol_set_record_lifetime_restore_rejects_invalid_policies() {
 
 #[tokio::test]
 async fn test_protocol_set_record_lifetime_conflict_keeps_a_lapsed_fixed_deadline() {
+    // In one run: after a load, a kept record another device went past is held aside
+    // instead (`own_record::load_base`).
     let p = Pair::new();
     let mut app = p.join().await;
     let day = pubky_dispatch_core::records::DAY_MS;
@@ -4122,8 +4124,6 @@ async fn test_protocol_set_record_lifetime_conflict_keeps_a_lapsed_fixed_deadlin
         )
         .unwrap();
     let id = app.app_id();
-    drop(app);
-    let mut app = p.load(id).await.unwrap();
     p.w.clock.advance_ms(1);
     usage(app.publish_record().await, "`chat`");
     assert_eq!(app.record(), &pending);

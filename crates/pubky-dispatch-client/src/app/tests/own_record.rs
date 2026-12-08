@@ -4,6 +4,7 @@
 //! (Dispatch spec 13.2).
 
 mod load_base;
+mod load_base_cases;
 mod restore_base;
 mod restore_publication;
 
@@ -3380,7 +3381,9 @@ async fn test_own_record_lifetime_keeps_exact_unknown_delivery_across_reload() {
 }
 
 #[tokio::test]
-async fn test_own_record_lifetime_conflict_after_reload_resolves_at_new_timestamp() {
+async fn test_own_record_lifetime_conflict_in_a_run_resolves_at_new_timestamp() {
+    // In one run: after a load, a kept record another device went past is held aside
+    // instead (`own_record::load_base`).
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
     let day = pubky_dispatch_core::records::DAY_MS;
@@ -3411,8 +3414,6 @@ async fn test_own_record_lifetime_conflict_after_reload_resolves_at_new_timestam
         )
         .unwrap();
     let id = app.app_id();
-    drop(app);
-    let mut app = w.load_publishing_on(w.store.clone(), id).await;
     w.clock.advance_ms(1);
     app.publish_record().await.unwrap();
     let record = record_of(&app);

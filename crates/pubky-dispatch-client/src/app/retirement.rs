@@ -94,11 +94,11 @@ impl App {
                 None
             };
             // A member change owed to it goes with it: nothing is told to a protocol gone.
-            let owed: Option<Vec<String>> = self.reader().get(key::MEMBER_CHANGES_OWED).await?;
+            let owed = self.owed_member_changes().await?;
             let mut tx = self.tx()?;
             if let Some(mut owed) = owed {
-                owed.retain(|owner| owner != name);
-                match owed.is_empty() {
+                owed.names.retain(|owner| owner != name);
+                match owed.names.is_empty() {
                     true => tx.delete(key::MEMBER_CHANGES_OWED)?,
                     false => tx.put(key::MEMBER_CHANGES_OWED, &owed)?,
                 }

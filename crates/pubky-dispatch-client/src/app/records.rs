@@ -5438,7 +5438,9 @@ impl App {
                         self.took_accepted(record.clone());
                         self.published_check = None;
                     }
-                    Ok(false)
+                    // The read after a load took it out of order: its member changes are told
+                    // here, at its feed item.
+                    Box::pin(self.tell_owed_member_changes_at(record, tx)).await
                 } else {
                     Box::pin(self.take_own_later(record, tx)).await
                 }

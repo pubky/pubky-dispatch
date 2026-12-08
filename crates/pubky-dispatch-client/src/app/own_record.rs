@@ -871,43 +871,23 @@ impl App {
         Ok(())
     }
 
-    /// [`App::sign_record_at`] for the record a conflict names, merged over while the base
-    /// after a load is being resolved: that record is the base read
-    /// ([`App::read_base_after_load`]).
-    pub(super) fn sign_record_over_base(
-        &self,
-        body: NextBody,
-        expiries: &RecordExpiries,
-        updated_at: u64,
-    ) -> Result<AppRecord, AppError> {
-        self.record_base_known()?;
-        self.record_send_gate()?;
-        let expires_at = self.resolve_record_expiries(expiries, updated_at)?;
-        body.check_writable(self.state.meta.generation, updated_at, expires_at)
-            .map_err(refused)?;
-        let record = body
-            .sign(&self.state.keys, updated_at, expires_at)
-            .map_err(refused)?;
-        self.read_back(&record)
-    }
-
     /// Before the first operation on the app's record after a load, and at the first read,
     /// resolve the base the next record builds on (Dispatch spec 4.2, "The base after a
-    /// load"): read the app's own entry at the Dispatch once and take its record when it is
-    /// the later one ([`App::take_listed_cert`]), classified as after a restore; then, with
-    /// no cause left, send a kept record as it is, whose conflict merges its changes over
-    /// the record the Dispatch holds. Only then is the base resolved. A cause the answer
-    /// leaves holds the record as after a restore, and the read stays due. After a restore
-    /// whose first read is still to come, its own rule holds instead
-    /// ([`App::record_base_known`]).
+    /// load"): read the app's own entry at the Dispatch once and take the answer as after a
+    /// restore ([`App::take_listed_cert`]). A later record under the certificate presented
+    /// becomes the base; a record kept from an earlier run that the answer shows the
+    /// Dispatch went past is dropped, its changes held aside for their owners
+    /// ([`App::take_published_base`]); a cause the answer leaves holds the record as after a
+    /// restore, with the restore's own way out. The base is resolved once the answer is
+    /// taken, cause or not. After a restore whose first read is still to come, its own rule
+    /// holds instead ([`App::record_base_known`]).
     ///
     /// # Errors
     ///
-    /// The read's or the delivery's own error when the Dispatch can't be reached or its
-    /// answer isn't read, never a [`Refusal`]: nothing of the operation is kept or signed,
-    /// and the host makes it again once the Dispatch can be reached. The removal or provider
-    /// change a newer own `identity.json` names, as [`Refusal::NotNow`], for the next read
-    /// to follow.
+    /// The read's own error when the Dispatch can't be reached or its answer isn't read,
+    /// never a [`Refusal`]: nothing of the operation is kept or signed, and the host makes
+    /// it again once the Dispatch can be reached. The removal or provider change a newer own
+    /// `identity.json` names, as [`Refusal::NotNow`], for the next read to follow.
     pub(super) async fn read_base_after_load(&mut self) -> Result<(), AppError> {
         if !self.load_read_due() {
             return Ok(());
@@ -923,25 +903,20 @@ impl App {
         self.base_after_load_taken().await
     }
 
-    /// The steps of [`App::read_base_after_load`] once a directory answer took and
-    /// classified the base: with no cause left, a kept record is sent as it is and merged
-    /// by its conflict; then the base is resolved. A cause, or a kept record that waits,
-    /// leaves the read due.
+    /// The step of [`App::read_base_after_load`] once a directory answer was taken: the base
+    /// is resolved, and a kept renewal the newest `identity.json` lists is taken now, on
+    /// that base, under the rules a cause the answer left sets
+    /// ([`App::take_listed_renewal`]).
     ///
     /// # Errors
     ///
-    /// The delivery's own error.
+    /// The renewal's own error.
     pub(super) async fn base_after_load_taken(&mut self) -> Result<(), AppError> {
-        if !self.load_read_due() || self.base_unread_now().is_some() {
+        if !self.load_read_due() {
             return Ok(());
         }
-        if self.state.pending_record.is_some() {
-            Box::pin(self.deliver_pending_record_with(true)).await?;
-            if self.state.pending_record.is_some() {
-                return Ok(());
-            }
-        }
         self.base_read = true;
+        Box::pin(self.adopt_renewal(None)).await?;
         Ok(())
     }
 

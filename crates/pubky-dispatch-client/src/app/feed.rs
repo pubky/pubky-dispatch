@@ -737,10 +737,7 @@ impl App {
             let calls_held = self.owed_known == Some(true);
             calls_held || self.tell_deny_gap_if_owed().await?
         };
-        // A member change the read after a load took, to each protocol that can take it now.
-        if !owed_held && !failing {
-            self.tell_owed_member_changes().await?;
-        }
+
         // A call a protocol failed again holds that protocol, and counts as a read held for
         // the host's notice; a deny list change or gap, or a call every protocol is held
         // at, stops the read.
@@ -926,6 +923,11 @@ impl App {
         // The walk is over: what isn't in feed order reaches only a protocol told through
         // everything the reads covered (`order` module).
         self.walk = None;
+        // A member change the read after a load took whose item the walk didn't meet, once
+        // the feed's end is reached.
+        if !report.more && !report.stopped {
+            self.tell_owed_member_changes().await?;
+        }
         if self.state.alarm.is_none() {
             self.retry_put_backs(&mut attempted_put_backs, budget)
                 .await?;

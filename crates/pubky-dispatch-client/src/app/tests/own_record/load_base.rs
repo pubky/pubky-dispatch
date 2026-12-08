@@ -336,10 +336,11 @@ async fn test_own_record_load_retirement_builds_on_the_later_record_at_the_dispa
 }
 
 #[tokio::test]
-async fn test_own_record_load_conflict_on_a_kept_record_builds_on_the_record_it_names() {
-    // A record kept for delivery before the load meets, at its delivery after the load, a
-    // different record of the same time at the Dispatch (`409 conflict`). The conflict names
-    // the Dispatch's record, so the base is read: the record built again goes, on it.
+async fn test_own_record_load_kept_record_meeting_another_of_the_same_time_is_held_aside() {
+    // A record kept before the load meets, after it, a different record of the same time at
+    // the Dispatch, which another device delivered and the kept one wasn't built over. The
+    // kept record is dropped, its change held aside for its owner; the Dispatch's record is
+    // the base, and nothing is signed over it.
     let w = World::new();
     let store = Arc::new(MemoryStore::new());
     let mut app = joined(&w, &store).await;
@@ -372,16 +373,11 @@ async fn test_own_record_load_conflict_on_a_kept_record_builds_on_the_record_it_
     let mut app = loaded(&w, &store, id).await;
     w.clock.advance_ms(1_000);
     app.publish_record().await.unwrap();
-    let record = AppRecord::verify(&w.held(id).unwrap(), &w.alice.public()).unwrap();
-    assert!(record.updated_at() > theirs.updated_at());
-    assert_eq!(
-        record.body().protocol(TASKS),
-        member(json!({ "t": 2 })).as_ref()
-    );
-    assert_eq!(
-        record.body().protocol(PROTO),
-        member(json!({ "a": 2 })).as_ref()
-    );
+    assert_eq!(w.held(id).as_ref(), Some(theirs.signed()));
+    assert_eq!(app.record(), theirs.signed());
+    assert_eq!(app.state.pending_record, None);
+    let held = app.held_record_edit(PROTO).await.unwrap().unwrap();
+    assert_eq!(held.member, member(json!({ "a": 2 })));
 }
 
 /// The record the Dispatch holds for `id`, verified.
@@ -462,10 +458,10 @@ fn other_keys_cert(w: &World) -> pubky_dispatch_core::records::AppCert {
 }
 
 #[tokio::test]
-async fn test_own_record_load_sends_a_kept_record_before_building_and_keeps_a_later_withdrawal() {
-    // A change of `sample` is kept, not delivered; another device then withdraws `tasks`,
-    // later. After the load the kept record goes first as it is, and its conflict merges it
-    // over the withdrawal: the next change builds on that, and `tasks` stays withdrawn.
+async fn test_own_record_load_drops_a_kept_record_the_dispatch_went_past_and_holds_its_change() {
+    // A change of `sample` is kept, not delivered; another device then withdraws `tasks`.
+    // After the load the kept record is dropped, its change of `sample` held aside for its
+    // owner: the next change builds on the withdrawal, and `tasks` stays withdrawn.
     let w = World::new();
     let store = Arc::new(MemoryStore::new());
     let mut app = joined(&w, &store).await;
@@ -487,6 +483,8 @@ async fn test_own_record_load_sends_a_kept_record_before_building_and_keeps_a_la
         member(json!({ "a": 3 })).as_ref()
     );
     assert_eq!(app.state.pending_record, None);
+    let held = app.held_record_edit(PROTO).await.unwrap().unwrap();
+    assert_eq!(held.member, member(json!({ "a": 2 })));
 }
 
 #[tokio::test]
@@ -606,8 +604,9 @@ async fn test_own_record_load_takes_no_kept_renewal_before_the_base_is_read() {
 #[tokio::test]
 async fn test_own_record_load_conflict_before_the_base_is_read_keeps_the_kept_record() {
     // A kept record meets a later one at the Dispatch before the base after the load is
-    // read: its conflict isn't merged then, the error is returned and the batch stays as it
-    // is. The first change reads the base, and then the conflict merges.
+    // read: nothing is built or dropped on its conflict, the error is returned and the batch
+    // stays as it is. The first change reads the base: the kept record, which the later one
+    // wasn't built over, is dropped and its change held aside.
     let w = World::new();
     let store = Arc::new(MemoryStore::new());
     let mut app = joined(&w, &store).await;
@@ -642,6 +641,8 @@ async fn test_own_record_load_conflict_before_the_base_is_read_keeps_the_kept_re
         record.body().protocol(PROTO),
         member(json!({ "a": 3 })).as_ref()
     );
+    let held = app.held_record_edit(PROTO).await.unwrap().unwrap();
+    assert_eq!(held.member, member(json!({ "a": 2 })));
 }
 
 #[tokio::test]
@@ -719,12 +720,13 @@ async fn test_own_record_load_retirement_drops_a_member_change_owed_to_it() {
     .await
     .unwrap();
     // Dropped in the retirement's commit, not only left untold.
-    let owed: Option<Vec<String>> = app
+    // The row as stored, not as a read of it keeps only registered names.
+    let owed: Option<crate::app::renewal::OwedMemberChanges> = app
         .reader()
         .get(crate::app::state::key::MEMBER_CHANGES_OWED)
         .await
         .unwrap();
-    assert!(!owed.unwrap_or_default().iter().any(|name| name == TASKS));
+    assert!(owed.is_none_or(|owed| !owed.names.iter().any(|name| name == TASKS)));
     w.clock.advance_ms(1_000);
     app.receive(None).await.unwrap();
     let told = app.unacknowledged_events().await.unwrap();
