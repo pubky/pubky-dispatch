@@ -3819,11 +3819,37 @@ impl App {
         // On a delete-forbidden collection, a proved delete by a writer whose certificates in
         // force do not grant the write and delete scopes the policy requires (when the reader
         // holds all such certificates) is service misbehaviour (Dispatch spec 10.3).
+        // Keep a removed writer's legitimate pre-removal delete (which may fail standing only
+        // due to a backdated `distrust_from`) and a newer certificate not yet in the held
+        // `identity.json` out of this alarm.
+        let excused_by_standing = |c: &AppCert| {
+            if !holds_write_role(c, put, time) || time.is_some_and(|t| c.expired_at(t)) {
+                return false;
+            }
+            match self.state.own_doc.standing(&writer, &c.hash()) {
+                Standing::Removed {
+                    distrust_from,
+                    until,
+                } => time.is_some_and(|t| t > distrust_from && until.is_none_or(|end| t < end)),
+                Standing::None => self
+                    .state
+                    .own_doc
+                    .listed_cert(&writer)
+                    .and_then(|listed| certs.known.iter().find(|k| k.hash() == listed))
+                    .is_none_or(|listed| c.issued_at() > listed.issued_at()),
+                Standing::Listed | Standing::RenewedOpen | Standing::RenewedClosed { .. } => false,
+            }
+        };
         if delete_forbidden
             && !unheld
             && proven.is_some()
             && !uniform_own
-            && !holds_write_role(&cert, put, time)
+            && !counts
+            && !certs
+                .view
+                .iter()
+                .chain(&certs.known)
+                .any(excused_by_standing)
         {
             return Ok(Err(Refused::Misbehaviour(
                 "Dispatch spec 10.3: proved delete without the required delete scope".into(),
