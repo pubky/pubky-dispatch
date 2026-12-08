@@ -853,17 +853,19 @@ impl App {
 
     /// After a load, no record of the app is signed before the base after the load is
     /// resolved ([`App::read_base_after_load`]): every signing passes this, the renewal judge
-    /// included.
+    /// included. No host call reaches it while the read is due: each operation on the
+    /// record reads the base itself first, and a read's own signers wait for it
+    /// (`STATE.md`, "The base after a load").
     ///
     /// # Errors
     ///
-    /// [`Refusal::NotNow`] while it is due, naming the way on: read (receive), then submit
-    /// the change again.
+    /// [`Refusal::NotNow`] while it is due, naming the way on: make the operation again,
+    /// which reads the record first.
     pub(super) fn load_base_known(&self) -> Result<(), AppError> {
         if self.load_read_due() {
             return Err(Refusal::NotNow(
-                "the app's record at the Dispatch isn't read since the load: read (receive), \
-                 then submit the change again"
+                "the app's record at the Dispatch isn't read since the load: make the operation \
+                 again, which reads it first"
                     .into(),
             )
             .into());
@@ -871,8 +873,9 @@ impl App {
         Ok(())
     }
 
-    /// Before the first operation on the app's record after a load, and at the first read,
-    /// resolve the base the next record builds on (Dispatch spec 4.2, "The base after a
+    /// Before the first operation on the app's record after a load, and at a read with work
+    /// on that record ([`App::own_record_work_due`]), resolve the base the next record builds
+    /// on (Dispatch spec 4.2, "The base after a
     /// load"): read the app's own entry at the Dispatch once and take the answer as after a
     /// restore ([`App::take_listed_cert`]). A later record under the certificate presented
     /// becomes the base; a record kept from an earlier run that the answer shows the

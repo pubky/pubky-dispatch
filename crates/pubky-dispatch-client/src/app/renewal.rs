@@ -828,25 +828,23 @@ impl App {
         if self.record_send_gate().is_err() {
             return Ok(false);
         }
+        // Nor while the newest `identity.json` lists another certificate than the one the
+        // app presents, which a kept record carries too, since a renewal taken signs it
+        // anew: the Dispatch refuses it, and the renewal builds it anew (Dispatch spec 4.2,
+        // "A kept record waits for its certificate").
+        if self
+            .state
+            .own_doc
+            .listed_cert(&self.state.meta.app_id)
+            .is_some_and(|listed| listed != self.state.cert.hash())
+        {
+            return Ok(false);
+        }
         Box::pin(self.prepare_pending_members()).await?;
         let Some(pending) = self.state.pending_record.clone() else {
             return Ok(false);
         };
         let mut batch = Batch::from_body(pending.body)?;
-        // Nor while the newest `identity.json` lists another certificate than the one the
-        // kept record carries: the Dispatch refuses it, and a renewal the app takes builds
-        // it anew (Dispatch spec 4.2, "A kept record waits for its certificate").
-        let carried = AppRecord::verify(&delivered_record(&batch)?, &self.state.meta.identity)?
-            .cert()
-            .hash();
-        if self
-            .state
-            .own_doc
-            .listed_cert(&self.state.meta.app_id)
-            .is_some_and(|listed| listed != carried)
-        {
-            return Ok(false);
-        }
         let result = self.submit(&batch).await;
         let held = match result {
             Ok(_) => None,
