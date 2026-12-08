@@ -1462,6 +1462,19 @@ pub trait Protocol: Send + Sync {
         false
     }
 
+    /// Whether this protocol forbids deleting records in `collection` (for example,
+    /// when a policy names a `delete_scope` that no valid certificate in this version
+    /// may hold). When `true`:
+    /// - local delete operations on `collection` are refused as [`Refusal::Usage`];
+    /// - an authenticated delete (backed by a current-service transition proof or
+    ///   verified stub) raises the rollback alarm (Dispatch spec 10.1);
+    /// - an unauthenticated delete is ignored without naming a writer, never taken
+    ///   and never built on.
+    fn delete_forbidden(&self, collection: &str) -> bool {
+        let _ = collection;
+        false
+    }
+
     /// Update this collection owner's local state when a verified current deletion ends
     /// the record's mark lifetime (Dispatch spec 8.2). The deletion may be this app's own.
     /// A later read may first establish coverage or confirm the same deletion again.

@@ -10165,3 +10165,40 @@ fn test_receive_runs_on_a_one_mebibyte_stack() {
         });
     }
 }
+
+#[tokio::test]
+async fn test_delivery_view_derives_opaque_collection_id_and_record_key() {
+    let w = World::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut app = join(&w, &protocol, "wallet").await;
+    let target = inbox();
+    let expected_cid = app.collection_id(&target.collection.name);
+    let expected_key = app.record_key(&target).unwrap();
+    let expected_blind = app
+        .naming_key()
+        .record_blind(&expected_cid, &target.natural_key);
+    let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checked_cb = Arc::clone(&checked);
+    let target_cb = target.clone();
+    *protocol.delivery_check.lock().unwrap() = Some(Arc::new(move |delivery| {
+        assert_eq!(
+            delivery.collection_id(&target_cb.collection.name),
+            expected_cid
+        );
+        assert_eq!(
+            delivery.record_blind(&expected_cid, &target_cb.natural_key),
+            expected_blind
+        );
+        assert_eq!(delivery.record_key(&target_cb).unwrap(), expected_key);
+        checked_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(true)
+    }));
+    app.send(OutgoingMessage::new(
+        w.bob.public(),
+        "sample.note",
+        json!({ "text": "hi" }).as_object().unwrap().clone(),
+    ))
+    .await
+    .unwrap();
+    assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+}

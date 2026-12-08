@@ -712,6 +712,28 @@ impl<'a> DeliveryView<'a> {
         self.naming.blind(input)
     }
 
+    /// The opaque collection ID for a canonical collection name under the app's naming key
+    /// (Dispatch wire 1.5).
+    pub fn collection_id(&self, name: &str) -> [u8; 32] {
+        pubky_dispatch_core::ident::collection_id(&self.local.identity(), self.naming, name)
+    }
+
+    /// The record blind for a natural key in `collection` under the app's naming key
+    /// (Dispatch wire 1.5).
+    pub fn record_blind(&self, collection: &[u8; 32], natural_key: &[u8]) -> [u8; 32] {
+        self.naming.record_blind(collection, natural_key)
+    }
+
+    /// Derive the physical record key of `target` under the app's naming key
+    /// (Dispatch spec 13.3).
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::InvalidData`] for a policy whose write scopes aren't sorted and unique.
+    pub fn record_key(&self, target: &super::RecordTarget) -> Result<[u8; 32], AppError> {
+        target.key_with(&self.local.identity(), self.naming)
+    }
+
     /// The current host wall time in Unix milliseconds, sampled on each call.
     ///
     /// This is the app's [`crate::clock::Clock`], not a verified service time.

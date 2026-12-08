@@ -1517,6 +1517,16 @@ impl App {
     // ---------------------------------------------------------------------------------
     // Keys and local reads
 
+    /// The opaque collection ID for a canonical collection name under the app's naming key
+    /// (Dispatch wire 1.5).
+    pub fn collection_id(&self, name: &str) -> [u8; 32] {
+        pubky_dispatch_core::ident::collection_id(
+            &self.state.meta.identity,
+            &self.state.naming,
+            name,
+        )
+    }
+
     /// The record key of `target`, from the naming key and the collection's policy (Dispatch
     /// spec 13.3).
     ///
@@ -3655,6 +3665,15 @@ impl App {
                 None => Refused::Ignored,
             }));
         }
+        if put.value_sealed.looks_like_delete() && self.protocols.delete_forbidden(&collection.name)
+        {
+            return Ok(Err(match proven {
+                Some(_) => Refused::Misbehaviour(
+                    "protocol forbids deleting records in this collection".into(),
+                ),
+                None => Refused::Ignored,
+            }));
+        }
         // A proved new create means the service let the held live record go
         // (Dispatch spec 10.3.1). The writer's grant cannot excuse that application.
         if let Some((write, placement)) = &checked
@@ -5184,6 +5203,12 @@ impl App {
     ) -> Result<(Vec<Condition>, OpKind), AppError> {
         self.refuse_when_stopped()?;
         self.may_write_own()?;
+        if value.is_none() && self.protocols.delete_forbidden(&collection.name) {
+            return Err(Refusal::Usage(
+                "protocol forbids deleting records in this collection".into(),
+            )
+            .into());
+        }
         refuse_non_json(value)?;
         let epoch = self.state.own_doc.data_epoch();
         if self

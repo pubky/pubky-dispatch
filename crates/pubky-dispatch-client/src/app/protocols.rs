@@ -360,6 +360,12 @@ impl ProtocolSet {
             .and_then(|r| r.protocol.record_regression(collection, seen, value, base))
     }
 
+    /// Whether the owning protocol forbids deleting records in `collection`.
+    pub(crate) fn delete_forbidden(&self, collection: &str) -> bool {
+        self.of_collection(collection)
+            .is_some_and(|r| r.protocol.delete_forbidden(collection))
+    }
+
     /// A sent message's record write, by the record's collection's protocol.
     pub(crate) fn sent_record(
         &self,

@@ -406,6 +406,16 @@ impl<'a> RestoreContext<'a> {
         self.naming.record_blind(collection, natural_key)
     }
 
+    /// Derive the physical record key of `target` under the authenticated naming key
+    /// (Dispatch spec 13.3).
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::InvalidData`] for a policy whose write scopes aren't sorted and unique.
+    pub fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32], AppError> {
+        target.key_with(&self.identity, self.naming)
+    }
+
     /// `blind(input)` under the backup's naming key (Dispatch wire 1.5), as
     /// [`super::App::blind`] and [`ReceiveContext::blind`] give it once restored: what a
     /// protocol derives its shared keys from, such as its claim keys (Dispatch spec 10.2,
@@ -516,6 +526,16 @@ impl<'a> ReceiveContext<'a> {
             None => Ok(None),
             Some(bytes) => decode(&bytes).map(Some),
         }
+    }
+
+    /// The opaque collection ID for a canonical collection name under the app's naming key
+    /// (Dispatch wire 1.5).
+    pub fn collection_id(&self, name: &str) -> [u8; 32] {
+        pubky_dispatch_core::ident::collection_id(
+            &self.state.meta.identity,
+            &self.state.naming,
+            name,
+        )
     }
 
     /// The record key of `target`, from the naming key and the collection's policy (Dispatch
@@ -840,6 +860,12 @@ impl<'a> ReceiveContext<'a> {
     ) -> Result<[u8; 32], AppError> {
         self.room()?;
         super::records::refuse_foreign_collection(self.protocols, self.name, member)?;
+        if value.is_none() && self.protocols.delete_forbidden(&member.name) {
+            return Err(Refusal::Usage(
+                "protocol forbids deleting records in this collection".into(),
+            )
+            .into());
+        }
         super::records::refuse_non_json(value)?;
         if let Some(value) = value {
             let seen = self.record_seen(&key)?;

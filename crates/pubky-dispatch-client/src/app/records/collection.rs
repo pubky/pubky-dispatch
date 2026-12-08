@@ -244,7 +244,7 @@ impl App {
     }
 
     /// The collection member matching both the ID and an admitted policy.
-    pub(super) fn collection_of(&self, put: &RecordPut) -> Option<Collection> {
+    pub(crate) fn collection_of(&self, put: &RecordPut) -> Option<Collection> {
         let identity = self.state.meta.identity;
         self.protocols
             .collections()

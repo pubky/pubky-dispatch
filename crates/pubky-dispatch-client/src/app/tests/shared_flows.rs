@@ -70,6 +70,8 @@ pub(crate) struct ItemsProtocol {
     observation_unavailable: std::sync::atomic::AtomicBool,
     /// Whether a delete fails a check of the protocol's own, seen or not.
     pub(crate) refuses_deletes: std::sync::atomic::AtomicBool,
+    /// Whether the protocol forbids deleting records in its collections altogether.
+    pub(crate) forbids_deletes: std::sync::atomic::AtomicBool,
     /// An item no write may hold, seen or not: a check of the protocol's own that a first
     /// write fails too.
     pub(crate) forbidden: std::sync::Mutex<Option<String>>,
@@ -277,6 +279,12 @@ impl Protocol for ItemsProtocol {
             && self
                 .end_mark_at_delete
                 .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn delete_forbidden(&self, collection: &str) -> bool {
+        let _ = collection;
+        self.forbids_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn record_lifetime_ended(
@@ -22760,4 +22768,107 @@ async fn test_rotate_before_first_read_after_restore_does_not_mark_key_checked()
         .and_then(|m| m.get("v"))
         .and_then(|v| v.as_i64());
     assert_eq!(listed, Some(1));
+}
+
+#[tokio::test]
+async fn test_delete_forbidden_refuses_local_delete_and_alarms_on_proved_delete() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (s, mut creator, reader, target) = Box::pin(delete_scoped_record()).await;
+    let key = reader.record_key(&target).unwrap();
+    assert_eq!(
+        reader.collection_id(&target.collection.name),
+        target
+            .collection
+            .id(&reader.identity(), reader.naming_key())
+    );
+    // The reader's protocol forbids deleting this collection; the creator simulates an
+    // out-of-band writer holding the delete scope.
+    let reader_protocol = Arc::new(ItemsProtocol::default());
+    *reader_protocol.collections.lock().unwrap() = Some(vec![target.collection.clone()]);
+    reader_protocol.forbids_deletes.store(true, SeqCst);
+    let mut guarded = App::join(
+        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        reader_protocol,
+        World::config(),
+        s.w.approve(&app_keys("guarded"), &["sample-a"]),
+    )
+    .await
+    .unwrap();
+    guarded.receive(None).await.unwrap();
+    assert_eq!(
+        ids(guarded
+            .shared_record(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .value()),
+        ["original"]
+    );
+    // Local delete is refused up front with Usage.
+    assert!(matches!(
+        guarded.delete_record(&target, vec![]).await.unwrap_err(),
+        AppError::Refused(Refusal::Usage(_))
+    ));
+    // An unproved delete returned without a transition proof or stub is ignored without
+    // raising an alarm, naming a writer, or replacing the held copy.
+    let (_, raw_delete) = creator.record_op(&target, None, vec![]).await.unwrap();
+    let delete_op =
+        s.w.dispatch
+            .app_op(&app_keys("creator"), raw_delete)
+            .unwrap();
+    let mut unproved_view =
+        s.w.dispatch
+            .lock()
+            .shared
+            .records
+            .get(&key)
+            .unwrap()
+            .clone();
+    unproved_view.proof = None;
+    let saved_view =
+        s.w.dispatch
+            .lock()
+            .shared
+            .records
+            .insert(key, unproved_view)
+            .unwrap();
+    let unproved = guarded.read_record_fresh(&target).await.unwrap();
+    assert!(matches!(
+        unproved,
+        RecordRead::Kept {
+            reason: KeptReason::Refused,
+            ..
+        }
+    ));
+    assert_eq!(guarded.alarm(), None);
+    assert!(guarded.flagged_writes().await.unwrap().is_empty());
+    assert_eq!(
+        ids(guarded
+            .shared_record(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .value()),
+        ["original"]
+    );
+    // Restore the proved view: the authenticated delete raises the rollback alarm and keeps
+    // the last verified copy intact.
+    s.w.dispatch.lock().shared.records.insert(key, saved_view);
+    let _ = delete_op;
+    let alarmed = guarded.read_record_fresh(&target).await.unwrap_err();
+    assert!(matches!(alarmed, AppError::Alarm(_)), "{alarmed:?}");
+    assert!(guarded.alarm().is_some());
+    assert_eq!(
+        ids(guarded
+            .shared_record(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .value()),
+        ["original"]
+    );
 }
