@@ -87,6 +87,53 @@ fn dep_name(key: &str) -> &str {
     key.split('.').next().unwrap_or(key).trim()
 }
 
+/// A quoted TOML string's contents, either quote.
+fn unquote(value: &str) -> &str {
+    value.trim().trim_matches(['"', '\''])
+}
+
+/// The `package = "<name>"` a renamed dependency gives, if any.
+fn package_in(value: &str) -> Option<&str> {
+    let rest = value
+        .split("package")
+        .nth(1)?
+        .trim_start()
+        .strip_prefix('=')?;
+    let rest = rest.trim_start();
+    let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    rest[1..].split(quote).next()
+}
+
+/// Each dependency of a manifest: its section (`[dependencies.x]` counts under
+/// `dependencies`), the crate it names (a `package` rename counts) and its value.
+fn dependencies(manifest: &Manifest) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for (section, entries) in manifest {
+        if section.ends_with("dependencies") {
+            for (key, value) in entries {
+                let name = package_in(value).unwrap_or(dep_name(key));
+                out.push((section.clone(), name.to_owned(), value.clone()));
+            }
+        } else if let Some(at) = section.rfind("dependencies.") {
+            let value: Vec<String> = entries.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+            let value = value.join("\n");
+            let key = unquote(&section[at + "dependencies.".len()..]);
+            let name = package_in(&value).unwrap_or(key).to_owned();
+            out.push((section[..at + "dependencies".len()].to_owned(), name, value));
+        }
+    }
+    out
+}
+
+/// Whether a manifest value enables a test-only feature.
+fn is_test_feature(value: &str) -> bool {
+    TEST_FEATURES.iter().any(|(owner, feature)| {
+        value.contains(&format!("\"{feature}\""))
+            || value.contains(&format!("'{feature}'"))
+            || value.contains(&format!("{owner}/{feature}"))
+    })
+}
+
 /// Whether a section lists dependencies a production build of the crate uses.
 fn is_normal_deps(section: &str) -> bool {
     section == "dependencies" || section == "build-dependencies" || {
@@ -103,7 +150,7 @@ fn workspace_crates() -> Vec<(String, Manifest)> {
             let name = manifest["package"]
                 .iter()
                 .find(|(k, _)| k == "name")
-                .map(|(_, v)| v.trim().trim_matches('"').to_owned())
+                .map(|(_, v)| unquote(v).to_owned())
                 .expect("a package name");
             (name, manifest)
         })
@@ -119,26 +166,76 @@ fn test_workspace_dependency_direction() {
     for expected in [CORE, CLIENT, SIGNER, SERVICE, HARNESS] {
         assert!(names.contains(&expected), "no crate named {expected}");
     }
-    for (name, manifest) in &crates {
-        for (section, entries) in manifest {
-            if !section.contains("dependencies") {
-                continue;
-            }
-            for (key, _) in entries {
-                let dep = dep_name(key);
-                // Nothing depends on the harness, in any section.
-                assert_ne!(dep, HARNESS, "{name} [{section}] names the harness");
-                // The core builds on no other crate of the workspace.
-                if name == CORE && dep != CORE {
-                    assert!(!names.contains(&dep), "{CORE} [{section}] depends on {dep}");
-                }
-                // The client and the signer never pull in the service.
-                if (name == CLIENT || name == SIGNER) && is_normal_deps(section) {
-                    assert_ne!(dep, SERVICE, "{name} [{section}] depends on the service");
-                }
+    let problems: Vec<String> = crates
+        .iter()
+        .flat_map(|(name, manifest)| direction_problems(name, manifest, &names))
+        .collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Where a crate's dependencies break the workspace's direction.
+fn direction_problems(name: &str, manifest: &Manifest, names: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (section, dep, _) in dependencies(manifest) {
+        // Nothing depends on the harness, in any section.
+        if dep == HARNESS {
+            out.push(format!("{name} [{section}] names the harness"));
+        }
+        // The core builds on no other crate of the workspace.
+        if name == CORE && dep != CORE && names.contains(&dep.as_str()) {
+            out.push(format!("{CORE} [{section}] depends on {dep}"));
+        }
+        // The client and the signer never pull in the service.
+        if (name == CLIENT || name == SIGNER) && is_normal_deps(&section) && dep == SERVICE {
+            out.push(format!("{name} [{section}] depends on the service"));
+        }
+    }
+    out
+}
+
+/// Where a crate's manifest lets a test-only feature into a production build.
+fn feature_problems(name: &str, manifest: &Manifest) -> Vec<String> {
+    let mut out = Vec::new();
+    let is_listed = |feature: &str| TEST_FEATURES.contains(&(name, feature));
+    for (key, value) in manifest.get("features").into_iter().flatten() {
+        // Every test-only feature is listed, so none is enabled unseen.
+        if key.starts_with("test-") && !is_listed(key) {
+            out.push(format!("{name} feature {key} is not in TEST_FEATURES"));
+        }
+        // A feature that isn't test-only, `default` included, enables none.
+        if !is_listed(key) && is_test_feature(value) {
+            out.push(format!("{name} feature {key} enables a test-only feature"));
+        }
+    }
+    // The harness is for tests only, and turns the test-only features on.
+    if name != HARNESS {
+        for (section, dep, value) in dependencies(manifest) {
+            if is_normal_deps(&section) && is_test_feature(&value) {
+                out.push(format!(
+                    "{name} [{section}] {dep} enables a test-only feature"
+                ));
             }
         }
     }
+    out
+}
+
+/// Where the root manifest lets a test-only feature or the harness into a plain build.
+fn root_problems(manifest: &Manifest) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, value) in manifest.get("workspace.dependencies").into_iter().flatten() {
+        if is_test_feature(value) {
+            out.push(format!(
+                "[workspace.dependencies] {key} enables a test-only feature"
+            ));
+        }
+    }
+    for (key, value) in manifest.get("workspace").into_iter().flatten() {
+        if key == "default-members" && value.contains(HARNESS) {
+            out.push("default-members lists the harness".to_owned());
+        }
+    }
+    out
 }
 
 #[test]
@@ -154,35 +251,36 @@ fn test_workspace_test_features_stay_out_of_production_builds() {
             "{owner} has no feature {feature}"
         );
     }
-    let is_test_feature = |value: &str| {
-        TEST_FEATURES.iter().any(|(owner, feature)| {
-            value.contains(&format!("\"{feature}\""))
-                || value.contains(&format!("{owner}/{feature}"))
-        })
-    };
+    let mut problems = root_problems(&sections(&read("Cargo.toml")));
     for (name, manifest) in &crates {
-        // The harness is for tests only, and turns the test-only features on.
-        if name == HARNESS {
-            continue;
-        }
-        for (section, entries) in manifest {
-            for (key, value) in entries {
-                if is_normal_deps(section) {
-                    assert!(
-                        !is_test_feature(value),
-                        "{name} [{section}] {key} enables a test-only feature"
-                    );
-                }
-                // A feature that isn't test-only, `default` included, enables none.
-                if section == "features" && !TEST_FEATURES.iter().any(|(_, f)| f == key) {
-                    assert!(
-                        !is_test_feature(value),
-                        "{name} feature {key} enables a test-only feature"
-                    );
-                }
-            }
-        }
+        problems.extend(feature_problems(name, manifest));
     }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn test_workspace_manifest_checks_catch_problems() {
+    let sample = sections(
+        "[package]\nname = 'x'\n[features]\ndefault = ['test-vectors']\ntest-new = []\n\
+         [dependencies]\nsvc = { package = 'pubky-dispatch', features = [\"test-util\"] }\n\
+         [target.'cfg(unix)'.dependencies.h]\npackage = \"pubky-dispatch-harness\"\n",
+    );
+    assert_eq!(unquote(&sample["package"][0].1), "x");
+    let deps = dependencies(&sample);
+    assert_eq!(
+        (deps[0].0.as_str(), deps[0].1.as_str()),
+        ("dependencies", SERVICE)
+    );
+    assert_eq!(deps[1].0, "target.'cfg(unix)'.dependencies");
+    assert_eq!(deps[1].1, HARNESS);
+    assert_eq!(direction_problems(CLIENT, &sample, &[]).len(), 2);
+    // `default` enables a test-only feature, `test-new` is unlisted, `svc` enables one.
+    assert_eq!(feature_problems("x", &sample).len(), 3);
+    let root = sections(
+        "[workspace]\ndefault-members = [\n  \"crates/pubky-dispatch-harness\",\n]\n\
+         [workspace.dependencies]\nc = { path = \"c\", features = ['test-support'] }\n",
+    );
+    assert_eq!(root_problems(&root).len(), 2);
 }
 
 /// The source with comments and `#[cfg(test)]` items removed, and the files of
@@ -223,6 +321,16 @@ fn non_test_source(file: &Path, src: &str, skip: &mut Vec<PathBuf>) -> String {
     out
 }
 
+/// Whether `code` holds `word` as a whole word: `Instant` but not `Instantiate`.
+fn uses(code: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(word).any(|(at, _)| {
+        let before = code[..at].chars().next_back().is_some_and(ident);
+        let after = code[at + word.len()..].chars().next().is_some_and(ident);
+        !after && !(before && word.starts_with(ident))
+    })
+}
+
 #[test]
 fn test_workspace_core_stays_pure() {
     // The core does no I/O and reads no clock (the crate's docs): no runtime, HTTP client or
@@ -260,8 +368,15 @@ fn test_workspace_core_stays_pure() {
         "std::env",
         "std::process",
         "std::thread",
-        "SystemTime::now",
-        "Instant::now",
+        ".await",
+        // Sockets and clocks, by type: the address types of `std::net` stay allowed.
+        "TcpListener",
+        "TcpStream",
+        "UdpSocket",
+        "UnixStream",
+        "UnixListener",
+        "SystemTime",
+        "Instant",
     ];
     let src_dir = root().join("crates/pubky-dispatch-core/src");
     let mut files: Vec<PathBuf> = tracked(&["crates/pubky-dispatch-core/src/*.rs"])
@@ -284,12 +399,8 @@ fn test_workspace_core_stays_pure() {
         }
         let rel = file.strip_prefix(&src_dir).unwrap_or(file).display();
         for pattern in forbidden {
-            assert!(!code.contains(pattern), "core src/{rel} uses {pattern}");
+            assert!(!uses(&code, pattern), "core src/{rel} uses {pattern}");
         }
-        let awaits = code.match_indices(".await").any(|(at, m)| {
-            !code[at + m.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-        });
-        assert!(!awaits, "core src/{rel} uses .await");
         scanned += 1;
     }
     assert!(
@@ -305,6 +416,8 @@ fn test_workspace_non_test_source_drops_test_items() {
     let code = non_test_source(Path::new("src/message.rs"), src, &mut skip);
     assert!(code.contains("fn a()") && code.contains("std::env"));
     assert!(!code.contains("std::fs") && !code.contains("fn t()"));
+    assert!(uses("let t = Instant::now();", "Instant") && uses("x.await;", ".await"));
+    assert!(!uses("Instantiate(); x.awaiting", "Instant") && !uses("x.awaiting", ".await"));
     assert_eq!(
         skip,
         [
@@ -332,8 +445,12 @@ fn relative_links(text: &str) -> Vec<(usize, String)> {
         let prose: String = line.split('`').step_by(2).collect::<Vec<_>>().join(" ");
         for (at, _) in prose.match_indices("](") {
             let rest = &prose[at + 2..];
-            let end = rest.find([')', ' ']).unwrap_or(rest.len());
-            let target = rest[..end].split('#').next().unwrap_or("");
+            // An angle-bracket destination is a path that may hold spaces.
+            let target = match rest.strip_prefix('<') {
+                Some(inner) => inner.split('>').next().unwrap_or(""),
+                None => &rest[..rest.find([')', ' ']).unwrap_or(rest.len())],
+            };
+            let target = target.split('#').next().unwrap_or("");
             let external = ["http://", "https://", "mailto:"]
                 .iter()
                 .any(|s| rest.starts_with(s));
@@ -366,19 +483,16 @@ fn test_workspace_markdown_links_resolve() {
 
 #[test]
 fn test_workspace_markdown_links_found_and_ignored() {
-    let text = "See [a](docs/a.md#part), [b](<x>), [c](https://x.y) and [d](#top).\n\
-                `[e](code.md)`\n```\n[f](fenced.md)\n```\n[g](../g.md \"title\")\n";
+    let text = "See [a](docs/a.md#part), [b](<x y.md>), [c](https://x.y) and [d](#top).\n\
+                `[e](code.md)`\n```\n[f](fenced.md)\n```\n[g](../g.md \"title\") [h](${x})\n";
     let links = relative_links(text);
-    assert_eq!(
-        links,
-        [(1, "docs/a.md".to_owned()), (6, "../g.md".to_owned())]
-    );
+    let expected = [(1, "docs/a.md"), (1, "x y.md"), (6, "../g.md")];
+    assert_eq!(links, expected.map(|(n, t)| (n, t.to_owned())));
 }
 
 #[test]
 fn test_workspace_files_are_ascii() {
-    // Files are ASCII (CLAUDE.md). This one writes a multi-byte character literally in a test.
-    let allowed = ["crates/pubky-dispatch-client/src/app/tests/shared_flows.rs"];
+    // Files are ASCII (CLAUDE.md).
     let files = tracked(&[
         "*.rs",
         "*.toml",
@@ -393,7 +507,7 @@ fn test_workspace_files_are_ascii() {
         "CLAUDE.md is not listed"
     );
     let mut found = Vec::new();
-    for rel in files.iter().filter(|f| !allowed.contains(&f.as_str())) {
+    for rel in &files {
         let bytes = std::fs::read(root().join(rel)).expect("read a tracked file");
         if let Some(n) = bytes.split(|b| *b == b'\n').position(|l| !l.is_ascii()) {
             found.push(format!("{rel}:{}", n + 1));
