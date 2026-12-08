@@ -548,7 +548,10 @@ go-ahead or a listed renewal can't open.
 After a load the base the next record builds on is resolved again, once
 (`App::read_base_after_load`): before the first operation on the record of any kind (a
 change, through `App::own_record_body`; `App::retire_protocol`; `App::publish_record`), and
-at the first `receive`. `App::base_read` is false until a directory answer is taken, and
+at a `receive` that has work on the record (`App::own_record_work_due`: a kept record to
+send, or a renewal kept or listed and not taken). A `receive` without such work reads no
+directory: nothing in it signs the record or takes a renewal while the base is due, and its
+feed takes other devices' records in order, as `take_own_later` does. `App::base_read` is false until a directory answer is taken, and
 `App::load_read_due` says so, unless a restore's own first read is due, whose rule holds
 instead (`App::record_base_known`).
 
@@ -575,11 +578,17 @@ accepted from the app (`accepted`). The Dispatch decides an `app.put` by time al
 | any other record under the certificate presented, not ahead of the clock and not older than the accepted record | dropped; its changes against the accepted record held aside for their owners (`rheld/`, `rhelda`, with `RecordEditsHeld`), and the record shown taken, in one commit |
 | a record under another certificate, ahead of the clock, or older than the accepted record | as the restore's classification makes it |
 
+A record the app sent and the Dispatch applied, its answer lost (P1), then replaced in the
+same run by a further change built over it (P2) and kept, meets after the load a directory
+that shows P1: neither P2 nor the accepted record, so P2 is dropped and its changes are held
+aside for their owners, though no other device acted. Nothing is lost, and the owners are
+told; the owner submits its change again.
+
 Nothing is resent, merged or signed by the read, so nothing in a kept record (an expiry
 past, a size over the operation's) can stop an operation after the load. Before the answer
 is taken, a delivery's `409 conflict`, naming a record or not, returns its error and keeps
 the batch as it is. A kept record also waits, and isn't sent, while the newest
-`identity.json` lists another certificate than the one the app presents: the Dispatch
+`identity.json` lists another certificate than the one the kept record carries: the Dispatch
 refuses it, and a renewal the app takes builds it anew (Dispatch spec 4.2, "A kept record
 waits for its certificate"). If no such renewal comes, it keeps waiting, and the reads go
 on.
@@ -587,7 +596,8 @@ on.
 A read that fails fails the operation with its own error, and nothing of it is kept, a
 withdrawal or a renewal near its expiry included; the read stays due. A directory that
 can't be reached therefore stops the first own-record operation, an explicit publication
-included, and the first `receive`.
+included, and a `receive` that has work on the record; a `receive` without such work goes
+on.
 
 A member change the read takes out of the feed's order is told in that order
 (`OwedMemberChanges`, `mchgo`, written in the commit that takes the record): at the feed
@@ -608,6 +618,7 @@ it must not.
 | a join | true | built on the record held |
 | a restore | true; the restore's own first read gates | refused until that read |
 | a load | false | reads the entry first |
+| a `receive` with no work on the record | unchanged, false | reads the entry first |
 | a load resuming a restore's first read | false, not due | refused under the restore's rule, no read of its own |
 | an answer taken, no cause | true | built on the base the answer settled |
 | an answer taken with a cause | true | refused for the cause until its way out |
