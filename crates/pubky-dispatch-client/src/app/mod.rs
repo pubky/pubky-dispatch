@@ -3968,8 +3968,12 @@ impl App {
     /// (Dispatch spec 8.3, 12.4). The protocol makes no new attempts until its reconciliation
     /// ends it ([`App::end_reconcile`]).
     pub fn reconcile_mode(&self) -> bool {
-        self.state.restore.as_ref().is_some_and(|r| r.reconcile)
-            || self.state.chain.as_ref().is_some_and(|c| c.gap.is_some())
+        self.state.restore.as_ref().is_some_and(|r| r.reconcile) || self.chain_gap()
+    }
+
+    /// Whether the app's verified chain currently has a continuity gap (Dispatch spec 8.3).
+    pub fn chain_gap(&self) -> bool {
+        self.state.chain.as_ref().is_some_and(|c| c.gap.is_some())
     }
 
     /// Whether the app may make an attempt now (Dispatch spec 3.6, 10.1, 12.4): no alarm, not

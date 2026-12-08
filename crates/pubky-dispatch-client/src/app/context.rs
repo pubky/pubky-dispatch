@@ -499,6 +499,18 @@ impl<'a> ReceiveContext<'a> {
         self.state.service_time.map(|time| time.highest_ms)
     }
 
+    /// Whether the app is in reconcile mode: after a restore, or with continuity unverified
+    /// (Dispatch spec 8.3, 12.4), as [`super::App::reconcile_mode`].
+    pub fn reconcile_mode(&self) -> bool {
+        self.state.restore.as_ref().is_some_and(|r| r.reconcile) || self.chain_gap()
+    }
+
+    /// Whether the app's verified chain currently has a continuity gap (Dispatch spec 8.3), as
+    /// [`super::App::chain_gap`].
+    pub fn chain_gap(&self) -> bool {
+        self.state.chain.as_ref().is_some_and(|c| c.gap.is_some())
+    }
+
     /// Compare two feed positions in feed order, `None` where the app can't tell, as
     /// [`super::App::received_order`] does.
     pub fn received_order(
