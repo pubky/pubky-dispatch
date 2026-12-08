@@ -447,7 +447,7 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
 | `rexp` | each registered protocol's expiry policy: `Never`, `At` a writable absolute time, or `Lifetime` a positive duration. Absolute deadlines remain fixed; each new record resolves lifetimes from its exact `updated_at`, capped by the current identity's `record_max_age`, and signs the earliest finite expiry. The policy map, record and pending `app.put` commit together. An exact retry keeps its bytes; conflict and certificate re-signing resolve policies again. An unchanged lifetime setter preserves policy and finishes delivery: accepted and pending records keep their bytes, while an unaccepted restored record is signed anew with the saved policies. Removal clears that protocol's policy. A renewal the app takes signs each member with the ask its protocol gives with it (`Protocol::member_for`), in the commit that takes the certificate, and no ask for a member removed; a record taken as it is from another device clears the asks of members absent from it. An unusable sibling policy refuses signing. A policy-only renewal keeps the valid caller's ask; a member setter instead keeps its requested member and ask atomically in `rmem` and `rexp`, so protocols can each replace or withdraw their members in turn. A backup carries the policies (`record_expiries`); restore validates owner, bounds and unique owner names before replacement (Dispatch spec 4.2, wire 3.2) | |
 | `rmem` | unsigned member edits, at most one per registered protocol. A present null removes the member; an absent name leaves it unchanged. Each edit has an explicit policy in `rexp`, written in the same commit. The optional `_changes` member keeps requested accepts, each edited owner's previous policy and whether it requested a renewal even with the same body. A verified time read of the same run can finish these changes. Only the run that saved them signs them: a load moves the row to `rheld/` and `rhelda`, puts each edited owner's previous policy back in `rexp`, and keeps `RecordEditsHeld` for the owners in the same commit. When a draft's own deadline has passed, the read restores its previous policy and reports the refusal once. Every member edit is written with the policy it changes: a row with a member and no policy for it is corrupt. The map is bounded by the operation byte cap, and each setter checks the resulting record's JSON and minimum operation size before retaining it. Every signature checks the exact resolved finite or null expiry against the operation cap; a lapsed sibling's future expiry is not invented for the unsigned check. Every local signature applies the edits, including after a record conflict, before a renewed certificate's protocol callbacks, and during retirement of another owner. The record and pending `app.put` commit deletes applied edits; an unanswered delivery then retries the exact signed bytes. The desired-state accessor reports pending edits separately from the held signed record and publication result. Backups carry them as `record_members`, with `_changes` as `record_changes`, and under them what `rheld/` holds, in the same form; a restore validates owners, unique names, matching policies, form and size, each edit on its own, and installs them in `rheld/`, never here. A restore in place holds the store's own aside over the backup's, and keeps the store's own held record, with its `rexp`, as the base when it is newer than the backup's under the same certificate. After a restore no record is changed, signed or published until the first read took the directory's record of the app as the base, when it verifies under the certificate presented and is newer or another body at the same time, and finished the restore's key check (`App::record_base_known`, `App::take_published_base`). A newer local signature establishes newer intent independently of delivery; it is not called publication. Retirement waits for the retiring owner's edit to be signed (Dispatch spec 4.2, 12.4) | |
 | `rheld/<protocol>` | the unsigned record edit of a registered protocol held aside at a load or restore: the member asked or its removal, the expiry policy asked, and whether a renewal was asked. One key a protocol, so each is read, written and cleared alone, and each is written once: a load's hold writes only what it newly holds. No signing code reads it: the protocol reads its entry (`App::held_record_edit`), submits it again with the ordinary setter, and clears it (`App::clear_held_record_edit`), the only call that deletes it; a later unsigned edit of the same protocol held aside replaces it, and a protocol isn't retired while it has one. Written by a load, from `rmem`, with `RecordEditsHeld` in the same commit for the entries the store didn't hold already; an edit of a protocol not registered at that load is kept under its key, untold. Written by every restore, from the backup's unsigned edits and, in place, the store's own over them, with one `RecordEditsHeld` in the same commit for all it holds, in place of those the store kept. Read and carried only as fits now: entries of registered protocols that decode and that one record takes. One that doesn't is skipped by a load, a backup and a restore, never their error; its own read fails with `InvalidData`, and its clearing deletes the key undecoded. A restore counts the entries it leaves behind, the store's and its `rmem`'s, in `RestoreLeftBehind`. Carried by a backup as unsigned edits (Dispatch spec 4.2) | |
-| `mchgo` | the protocols a member change the read after a load took is owed to, one name a protocol, written in the commit that takes the record and told in feed order ("The base after a load"); a retirement drops its protocol's name, a backup carries none, and a restore drops them | |
+| `mchgo` | the member changes the read after a load took out of the feed's order (`OwedMemberChanges`): the record taken and the protocols owed its change, one name a protocol, written in the commit that takes the record and told at that record's feed item or at the feed's end ("The base after a load"); a retirement drops its protocol's name, a backup carries no row, and a restore drops it | |
 | `rhelda` | the accepted kinds an unsigned edit asked, held aside as `rheld/` holds a member's: read as those a registered protocol owns (`App::held_accepts`), cleared by `App::clear_held_accepts`, told and carried with the members | |
 | `rbase` | after a restore, or at the read after a load ("The base after a load"), why a read didn't take the record the Dispatch holds for the app as the base the next record builds on (`RecordBaseCause`): its entry doesn't verify, or the record is under a renewal the app refused or under another certificate. Written with `RecordBaseUnread` when the cause is new or changes, deleted once a read takes a base, and only then: the user's go-ahead over an entry that doesn't verify (`App::build_on_held_record`) passes the gates in memory, for the generation it was given at, and leaves the row. While it is present, every change of the record and every publication is refused (`Refusal::NotNow`), no renewal is taken but one built over a record under a later certificate with the app's keys, and each read reads the directory again. A load with the row present and no `RecordBaseUnread` pending tells it again, so a go-ahead lost with a reload is asked again. Kept apart from `restore`, which reconciliation's end removes; not carried by a backup: every restore reads its base anew | |
 | `duty/<id>` | a duty event (`AppEvent::is_duty`) with its remaining protocol recipients, written in the commit of the change it reports, until the host acknowledges it (`App::ack_events` or exact `App::ack_event_with`); one per entry stored for good, kept batch or `attempt` dropped, kept batch refused for good, outbox message given up, outbox record job given up (`RecordJobDropped`) or stopped at a delete it wasn't queued against (`RecordJobStopped`), protocol call whose local writes were over the bound (`LocalWritesRefused`), record write whose mark was over its bound (`RecordUncheckable`), record a view first showed divergent (`RecordDivergent`, in the commit that writes `rcdiv/<key>`, kept after the mark is removed), recovery notice raised or cleared (`RecoveryRequired`, `RecoveryNoticeCleared`), what a restore left behind (`RestoreLeftBehind`), unsigned record edits held aside at a load or restore (`RecordEditsHeld`, for the protocols it names), a base left unread after a restore or a load (`RecordBaseUnread`, in the commit that writes `rbase` with a new cause), a member change the read after a load took, owed until its protocol may be told (`MemberChanged`, in the commit that removes its name from `mchgo`), restored lists not yet verified or left out of a backup, in the restore's commit and in a provider loss's (`ListsUnverified`), entry waiting for sender standing, a key or admission that was dropped past the shared bounds or failed a recipient check when tried again (`StoredEntryDropped`, with its exact message identity, waiting reason, original observed receipt and stable notice ID, without payload or any claim that another copy/effect is absent), released entry that ran as a duplicate (`ReleasedDuplicate`), or account taken as erased (`AccountGone`, in the commit that writes `gone`, and removed unacknowledged in the commit that takes the account back). Only acknowledgements remove them, apart from that: nothing bounds them for a host that never acknowledges | |
@@ -548,44 +548,60 @@ go-ahead or a listed renewal can't open.
 After a load the base the next record builds on is resolved again, once
 (`App::read_base_after_load`): before the first operation on the record of any kind (a
 change, through `App::own_record_body`; `App::retire_protocol`; `App::publish_record`), and
-at the first `receive`. `App::base_read` is false until it is resolved, and
+at the first `receive`. `App::base_read` is false until a directory answer is taken, and
 `App::load_read_due` says so, unless a restore's own first read is due, whose rule holds
-instead (`App::record_base_known`). The order:
+instead (`App::record_base_known`).
 
-1. A directory answer is read and classified as after a restore. Whether it settles the
-   base is decided once, at the answer's start, before anything it brings is taken
-   (`settling` in `App::take_directory_cert`): `take_published_base` takes a later record
-   under the certificate presented, and `App::settle_base_if` keeps any cause it leaves. A
-   cause leaves the read due; the go-ahead covers an entry that doesn't verify.
-2. With no cause, a kept record is sent as it is (`App::deliver_pending_record_with`). Its
-   `409 conflict` is merged over the record it names only here
-   (`App::sign_record_over_base`); anywhere else while the read is due, such as a key
-   rotation's or a restore key check's flush, the conflict's error is returned and the
-   batch stays kept as it is.
-3. Only then is `base_read` true (`App::base_after_load_taken`, which a collection reader's
-   directory answer also reaches).
+The answer is taken as after a restore, deciding once at its start whether it settles the
+base (`settling` in `App::take_directory_cert`): `take_published_base` takes a later record
+under the certificate presented, and `App::settle_base_if` keeps any cause it leaves. The
+base is resolved once the answer is taken, cause or not (`App::base_after_load_taken`, which
+a collection reader's directory answer also reaches): a cause holds the record and takes
+the restore's own way out, a renewal the protocols run with built over the record shown
+(`builds_over`) or the user's go-ahead for an entry that doesn't verify. A kept renewal the
+newest `identity.json` lists is taken right then, on the base the answer settled; none is
+taken before (`App::take_listed_renewal`), and the renewal judge (`App::judge_for_cert`),
+like `App::record_gate`, refuses to sign while the read is due.
 
-A read or a delivery that fails fails the operation with its own error, and nothing of it
-is kept, a withdrawal or a renewal near its expiry included; the read stays due. A
-directory that can't be reached therefore stops the first own-record operation, an
-explicit publication included, and the first `receive`.
+A record kept from an earlier run (`pending`) was built over the record the Dispatch last
+accepted from the app (`accepted`). The Dispatch decides an `app.put` by time alone
+(Dispatch wire 6.2), so the read compares the records themselves
+(`App::take_published_over_kept`):
 
-While the read is due nothing signs a record of the app: `App::record_gate` and the renewal
-judge (`App::judge_for_cert`) both refuse with `Refusal::NotNow`. A renewal is taken then
-only within the answer that took the base, when the record it shows is under the
-certificate presented (`base_taken`); a newer own `identity.json` taken before that, or by
-`App::refresh_identity`, takes none.
+| The directory shows | The kept record |
+|---|---|
+| the kept record itself | accepted; its batch goes again as a no-op |
+| the accepted record, or no entry | stays, and goes out by the ordinary delivery |
+| any other record under the certificate presented, not ahead of the clock and not older than the accepted record | dropped; its changes against the accepted record held aside for their owners (`rheld/`, `rhelda`, with `RecordEditsHeld`), and the record shown taken, in one commit |
+| a record under another certificate, ahead of the clock, or older than the accepted record | as the restore's classification makes it |
 
-A member change the read takes is told in feed order. The record is the signing base at
-once, and each protocol it changes is owed its `AppEvent::MemberChanged` (`mchgo`, one name
-a protocol, written in the record's commit), told at a read once that protocol may be told
-(`App::tell_owed_member_changes`, after the owed calls), in the commit that removes it. A
-later take for the same protocol adds no second name, so it is told once, of its member as
-it is then. Retiring a protocol drops its name in the retirement's commit. A backup
-carries none, and a restore drops them with the rest of the store's state but the outbox:
-its own first read takes the record again. The protocol calls owed (`owed/`) aren't the
-place for them: those are calls into a protocol that a backup carries, and this is a duty
-event to the host that no backup carries.
+Nothing is resent, merged or signed by the read, so nothing in a kept record (an expiry
+past, a size over the operation's) can stop an operation after the load. Before the answer
+is taken, a delivery's `409 conflict`, naming a record or not, returns its error and keeps
+the batch as it is. A kept record also waits, and isn't sent, while the newest
+`identity.json` lists another certificate than the one the app presents: the Dispatch
+refuses it, and a renewal the app takes builds it anew (Dispatch spec 4.2, "A kept record
+waits for its certificate"). If no such renewal comes, it keeps waiting, and the reads go
+on.
+
+A read that fails fails the operation with its own error, and nothing of it is kept, a
+withdrawal or a renewal near its expiry included; the read stays due. A directory that
+can't be reached therefore stops the first own-record operation, an explicit publication
+included, and the first `receive`.
+
+A member change the read takes out of the feed's order is told in that order
+(`OwedMemberChanges`, `mchgo`, written in the commit that takes the record): at the feed
+item that delivered that record, under that item's own wait for its protocols
+(`App::tell_owed_member_changes_at`), or, when a read's walk reaches the feed's end without
+meeting it, there (`App::tell_owed_member_changes`). One name a protocol: a later take adds
+none, and keeps the newest record. Each read of the row keeps only registered names, each
+once. Retiring a protocol drops its name in the retirement's commit. A backup carries no
+row: a backup taken after a name was told carries its `MemberChanged` duty, as any duty; a
+restore drops the row with the rest of the store's state but the outbox, and its own first
+read, which sees the record unchanged, tells nothing, so a change owed and not yet told is not
+told after a restore. The protocol calls owed (`owed/`) aren't the place for it: those are
+calls into a protocol, which a backup carries, and this is a duty event to the host, which
+it must not.
 
 | Input | `base_read` | Next operation on the record |
 |---|---|---|
@@ -593,10 +609,9 @@ event to the host that no backup carries.
 | a restore | true; the restore's own first read gates | refused until that read |
 | a load | false | reads the entry first |
 | a load resuming a restore's first read | false, not due | refused under the restore's rule, no read of its own |
-| an answer classified with no cause, no kept record | true | built on the later record |
-| an answer classified with no cause, a kept record | true once it is delivered or merged | built on that |
-| an answer that leaves a cause | false | refused for the cause; the go-ahead for an entry that doesn't verify |
-| a read or delivery that fails, or a call dropped before the end | unchanged | reads again |
+| an answer taken, no cause | true | built on the base the answer settled |
+| an answer taken with a cause | true | refused for the cause until its way out |
+| a read that fails, or a call dropped before the answer is taken | unchanged | reads again |
 
 ### What a dropped call leaves
 
