@@ -813,6 +813,8 @@ async fn test_record_members_backup_with_a_held_and_a_pending_edit_restores_both
         if name == "tasks" {
             drop(app);
             app = p.load(id).await.unwrap();
+            // The read of the base after the load, before the edit (Dispatch spec 4.2).
+            app.read_base_after_load().await.unwrap();
         }
     }
     assert!(app.held_record_edit("tasks").await.unwrap().is_some());
@@ -919,6 +921,8 @@ async fn test_record_members_newest_held_edit_replaces_the_one_held_and_is_told_
             .unwrap_err();
         drop(app);
         app = p.load(id).await.unwrap();
+        // The read of the base after the load, before the edit (Dispatch spec 4.2).
+        app.read_base_after_load().await.unwrap();
         assert_eq!(
             app.held_record_edit("chat").await.unwrap(),
             held(expected, RecordExpiry::Never)
@@ -936,6 +940,8 @@ async fn test_record_members_newest_held_edit_replaces_the_one_held_and_is_told_
         .unwrap_err();
     drop(app);
     app = p.load(id).await.unwrap();
+    // The read of the base after the load, before the edit (Dispatch spec 4.2).
+    app.read_base_after_load().await.unwrap();
     let told: Vec<Vec<String>> = app
         .unacknowledged_events()
         .await
@@ -1011,6 +1017,8 @@ async fn hold_at_reload(
     edit: Option<serde_json::Map<String, serde_json::Value>>,
 ) -> App {
     let id = app.app_id();
+    // The read of the base after a load, before the edit (Dispatch spec 4.2).
+    app.read_base_after_load().await.unwrap();
     p.w.clock.advance_ms(1);
     p.w.dispatch.fail_next(Fault::Unreachable {
         path: "/feed".into(),
@@ -1148,6 +1156,8 @@ async fn test_record_members_restore_in_place_counts_the_edits_it_leaves_behind(
         .unwrap();
     app.receive(None).await.unwrap();
     let mut app = hold_at_reload(&p, app, "chat", member(9)).await;
+    // The read of the base after the load, before the edit (Dispatch spec 4.2).
+    app.read_base_after_load().await.unwrap();
     p.w.clock.advance_ms(1);
     p.w.dispatch.fail_next(Fault::Unreachable {
         path: "/feed".into(),

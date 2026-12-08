@@ -865,6 +865,11 @@ pub struct App {
     client: DispatchClient,
     /// The next state-changing call must reload from the store.
     reload: bool,
+    /// Whether this run resolved the base its next record builds on after a load (Dispatch
+    /// spec 4.2, "The base after a load"; `STATE.md`, "The base after a load"): false after
+    /// a load until a directory answer is taken, cause or not ([`App::read_base_after_load`]).
+    /// A join holds the newest record, and a restore has its own first read.
+    base_read: bool,
     /// A failed or interrupted save may have left memory and the store out of sync.
     save_needs_reload: bool,
     /// The service time record changed and goes with the next commit.
@@ -1310,6 +1315,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                base_read: true,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -1494,6 +1500,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                base_read: false,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -3322,6 +3329,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                base_read: true,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,

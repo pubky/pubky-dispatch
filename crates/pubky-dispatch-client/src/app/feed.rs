@@ -543,8 +543,29 @@ impl App {
         }
         // After a restore the first read reads the record the Dispatch holds, with the
         // restore's key check, and each read reads it again while it was left unread
-        // (`App::settle_base`).
-        if self.base_unsettled()
+        // (`App::settle_base`). After a load, a read resolves the base the next record
+        // builds on only when it has work on that record (`App::own_record_work_due`):
+        // otherwise its feed takes other devices' records in order, and the first
+        // operation on the record reads it (`App::read_base_after_load`).
+        if self.load_read_due() && !self.restore_base_unsettled() && self.own_record_work_due() {
+            match Box::pin(self.read_base_after_load()).await {
+                Ok(()) => {}
+                Err(AppError::Refused(super::Refusal::NotNow(_)))
+                    if self.not_current_here().is_some() =>
+                {
+                    if let Some(stop) = self.not_current_here() {
+                        self.push_once(stop);
+                    }
+                    return Ok(ReceiveReport {
+                        stopped: true,
+                        cursor: self.cursor(),
+                        ..ReceiveReport::default()
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if self.restore_base_unsettled()
             || self
                 .state
                 .restore
@@ -903,6 +924,11 @@ impl App {
         // The walk is over: what isn't in feed order reaches only a protocol told through
         // everything the reads covered (`order` module).
         self.walk = None;
+        // A member change the read after a load took whose item the walk didn't meet, once
+        // the feed's end is reached.
+        if !report.more && !report.stopped {
+            self.tell_owed_member_changes().await?;
+        }
         if self.state.alarm.is_none() {
             self.retry_put_backs(&mut attempted_put_backs, budget)
                 .await?;

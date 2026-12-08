@@ -913,10 +913,16 @@ async fn test_own_record_restored_base_rows_tell_the_cause_held_at_each_load() {
                 };
                 let told = told(&mut app).await;
                 assert!(told.contains(&cause), "{row}: {told:?}");
-                // The gate is closed for that cause.
-                let refused = app
-                    .set_protocol_member(PROTO, member(json!({ "a": 9 })), None)
-                    .await;
+                // The gate is closed for that cause. After a load, a change would read the
+                // base first, which settles a cause written here over an entry that
+                // verifies: the gate is asked as it stands.
+                let refused = match rebuild {
+                    true => app
+                        .set_protocol_member(PROTO, member(json!({ "a": 9 })), None)
+                        .await
+                        .map(|_| ()),
+                    false => app.record_base_known(),
+                };
                 assert!(
                     matches!(&refused, Err(AppError::Refused(Refusal::NotNow(_)))),
                     "{row}: {refused:?}"

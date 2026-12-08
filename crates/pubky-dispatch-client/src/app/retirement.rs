@@ -27,6 +27,7 @@ impl App {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.check_registered(name)?;
+            self.read_base_after_load().await?;
             let remaining = self.protocols.without(name)?;
             remaining.check_cert(&self.state.cert)?;
             remaining.check_own_certificate(&self.state.cert)?;
@@ -92,7 +93,16 @@ impl App {
             } else {
                 None
             };
+            // A member change owed to it goes with it: nothing is told to a protocol gone.
+            let owed = self.owed_member_changes().await?;
             let mut tx = self.tx()?;
+            if let Some(mut owed) = owed {
+                owed.names.retain(|owner| owner != name);
+                match owed.names.is_empty() {
+                    true => tx.delete(key::MEMBER_CHANGES_OWED)?,
+                    false => tx.put(key::MEMBER_CHANGES_OWED, &owed)?,
+                }
+            }
             if let Some(record) = record {
                 self.stage_own_record(&record, &mut tx)?;
                 tx.delete(key::RECORD_MEMBERS)?;

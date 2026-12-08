@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 use super::events::{AppEvent, Duty, RecordBaseCause};
 use super::next_body::{CertBody, NextBody};
 use super::own_record::{RecordExpiries, RecordExpiry};
-use super::record_members::{HeldEdits, HeldRecordEdit, RecordMembers};
+use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMembers};
 use super::state::{PendingRecord, Tx, key};
 use super::{App, AppError, GoAhead, Publication};
 use crate::client::Batch;
@@ -128,6 +128,12 @@ impl App {
                 .as_ref()
                 .is_some_and(|restore| !restore.key_checked)
         {
+            return Ok(false);
+        }
+        // Nor after a load before its base is resolved: the next record builds on the record
+        // the Dispatch holds, which isn't read yet (Dispatch spec 4.2, "The base after a
+        // load"); it is taken once that answer is ([`App::base_after_load_taken`]).
+        if self.load_read_due() {
             return Ok(false);
         }
         let over = match self.base_unread_now() {
@@ -237,6 +243,7 @@ impl App {
         // is the base.
         if over.is_none() {
             self.record_base_known()?;
+            self.load_base_known()?;
         }
         let asks = self.record_expiries().await?;
         let edits = self.record_members().await?;
@@ -255,7 +262,7 @@ impl App {
                 let before = held.body().clone();
                 let built = held.over(accepted, later, &self.protocols);
                 let held_edits = self
-                    .hold_displaced_members(&built.displaced, &asks_before, &edits.members)
+                    .hold_displaced(&built.displaced, None, &asks_before, &edits)
                     .await?;
                 keep_asks(&mut asks, &before, built.body.body(), &edits.members);
                 (built.body, built.changed, held_edits)
@@ -289,16 +296,97 @@ impl App {
     /// ([`AppEvent::MemberChanged`]); an ask goes with its member, and one whose member was
     /// absent already stays ([`keep_asks`]).
     async fn took_elsewhere(&mut self, tx: &mut Tx, taken: &SignedDoc) -> Result<(), AppError> {
+        self.took_elsewhere_holding(tx, taken, false).await
+    }
+
+    /// [`App::took_elsewhere`]; with `hold`, the member changes aren't told now but owed,
+    /// each told in feed order once its protocol can take it
+    /// ([`App::tell_owed_member_changes`]): the read after a load takes the record out of
+    /// the feed's order (Dispatch spec 4.2, "The base after a load"; 8.3).
+    async fn took_elsewhere_holding(
+        &mut self,
+        tx: &mut Tx,
+        signed: &SignedDoc,
+        hold: bool,
+    ) -> Result<(), AppError> {
         let identity = self.state.meta.identity;
         let held = AppRecord::verify(&self.state.record, &identity)?;
-        let taken = AppRecord::verify(taken, &identity)?;
+        let taken = AppRecord::verify(signed, &identity)?;
         let mut asks = self.record_expiries().await?;
         let edits = self.record_members().await?;
         if keep_asks(&mut asks, held.body(), taken.body(), &edits.members) {
             tx.put(key::RECORD_EXPIRIES, &asks)?;
         }
         let changed = self.changed_from(held.body(), taken.body());
-        self.tell_changed(tx, changed)
+        if !hold {
+            return self.tell_changed(tx, changed);
+        }
+        // One name a protocol, at the record now taken: a name owed from an earlier take
+        // stays owed, told with this record (Dispatch spec 4.2, "The base after a load").
+        let mut names = match self.owed_member_changes().await? {
+            Some(owed) => owed.names,
+            None => Vec::new(),
+        };
+        for name in changed {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if !names.is_empty() {
+            let owed = OwedMemberChanges {
+                record: signed.clone(),
+                names,
+            };
+            tx.put(key::MEMBER_CHANGES_OWED, &owed)?;
+        }
+        Ok(())
+    }
+
+    /// The member changes the read after a load took and owes (`mchgo`), as only registered
+    /// protocols can be told them, each once.
+    pub(crate) async fn owed_member_changes(&self) -> Result<Option<OwedMemberChanges>, AppError> {
+        let Some(owed) = self
+            .reader()
+            .get::<OwedMemberChanges>(key::MEMBER_CHANGES_OWED)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let registered = self.protocols.names();
+        let mut names: Vec<String> = Vec::new();
+        for name in owed.names {
+            if registered.contains(&name) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Ok(Some(OwedMemberChanges {
+            record: owed.record,
+            names,
+        }))
+    }
+
+    /// At the feed item that delivered `record`, the record the read after a load took, which
+    /// the app holds or signed a record over since: tell the member changes owed for it, in
+    /// `tx`, when every protocol they are for can take them now;
+    /// otherwise the item waits, as for a record taken here (`order` module). Returns
+    /// whether it waits.
+    pub(crate) async fn tell_owed_member_changes_at(
+        &mut self,
+        record: &SignedDoc,
+        tx: &mut Tx,
+    ) -> Result<bool, AppError> {
+        let Some(owed) = self.owed_member_changes().await? else {
+            return Ok(false);
+        };
+        if &owed.record != record {
+            return Ok(false);
+        }
+        if !owed.names.iter().all(|name| self.may_tell(name)) {
+            return Ok(true);
+        }
+        self.tell_changed(tx, owed.names)?;
+        tx.delete(key::MEMBER_CHANGES_OWED)?;
+        Ok(false)
     }
 
     /// After a restore, take `published`, the record the Dispatch holds for the app, as the
@@ -310,6 +398,10 @@ impl App {
     async fn take_published_base(&mut self, published: &AppRecord) -> Result<(), AppError> {
         let held = AppRecord::verify(&self.state.record, &self.state.meta.identity)?;
         if self.state.pending_record.is_some() {
+            // After a load, a kept record is judged against the record it was built over.
+            if self.load_read_due() {
+                return Box::pin(self.take_published_over_kept(published)).await;
+            }
             return Ok(());
         }
         // The held record itself: the Dispatch accepted it, as the store it came from knew
@@ -335,10 +427,88 @@ impl App {
         }
         let later = published.signed().clone();
         let mut tx = self.tx()?;
-        self.took_elsewhere(&mut tx, &later).await?;
+        // After a load, out of the feed's order: its member changes are told in that order.
+        let hold = self.load_read_due();
+        self.took_elsewhere_holding(&mut tx, &later, hold).await?;
         tx.put(key::RECORD, &later)?;
         tx.put(key::ACCEPTED_RECORD, &later)?;
         self.commit(tx).await?;
+        self.state.record = later.clone();
+        self.state.accepted = Some(later);
+        self.published_check = None;
+        Ok(())
+    }
+
+    /// After a load, with a record kept from an earlier run: that record was built over the
+    /// record the Dispatch last accepted from the app (Dispatch spec 4.2, "The base after a
+    /// load"). The Dispatch decides an `app.put` by time alone (Dispatch wire 6.2), so the
+    /// two are compared by what they are, not by when. `published` the kept record itself:
+    /// it was accepted. `published` the accepted record: the kept one goes out by the
+    /// ordinary delivery. Any other record under the certificate presented, another device
+    /// delivered it, which the kept one wasn't built over: the kept record is dropped, its
+    /// changes against the accepted record are held aside for their owners and told, and
+    /// `published` is the base, in one commit. One under another certificate, ahead of the
+    /// clock or older than the accepted record is left as the restore's classification
+    /// makes it.
+    async fn take_published_over_kept(&mut self, published: &AppRecord) -> Result<(), AppError> {
+        let identity = self.state.meta.identity;
+        if published.signed() == &self.state.record {
+            if self.state.accepted.as_ref() != Some(&self.state.record) {
+                let record = self.state.record.clone();
+                let mut tx = self.tx()?;
+                self.note_accepted(&record, &mut tx)?;
+                self.commit(tx).await?;
+                self.took_accepted(record);
+            }
+            return Ok(());
+        }
+        let accepted = match &self.state.accepted {
+            Some(accepted) => Some(AppRecord::verify(accepted, &identity)?),
+            None => None,
+        };
+        if accepted
+            .as_ref()
+            .is_some_and(|accepted| accepted.signed() == published.signed())
+        {
+            return Ok(());
+        }
+        if published.cert().hash() != self.state.cert.hash()
+            || published.is_ahead(self.now())
+            || accepted
+                .as_ref()
+                .is_some_and(|accepted| published.updated_at() < accepted.updated_at())
+        {
+            return Ok(());
+        }
+        let kept = AppRecord::verify(&self.state.record, &identity)?;
+        let mut displaced = BTreeMap::new();
+        for name in self.protocols.names() {
+            let mine = kept.body().protocols.get(&name);
+            let base = accepted
+                .as_ref()
+                .and_then(|accepted| accepted.body().protocols.get(&name));
+            if mine != base {
+                displaced.insert(name, mine.cloned());
+            }
+        }
+        let asks = Box::pin(self.record_expiries()).await?;
+        let edits = Box::pin(self.record_members()).await?;
+        let base_accepts = match &accepted {
+            Some(accepted) => &accepted.body().accepts,
+            None => &published.body().accepts,
+        };
+        let accepts = (&kept.body().accepts != base_accepts).then(|| kept.body().accepts.clone());
+        let held = Box::pin(self.hold_displaced(&displaced, accepts, &asks, &edits)).await?;
+        let later = published.signed().clone();
+        let mut tx = self.tx()?;
+        tx.delete(key::PENDING_RECORD)?;
+        self.took_elsewhere_holding(&mut tx, &later, true).await?;
+        held.put(&mut tx)?;
+        self.tell_held_record_edits(&mut tx, &held)?;
+        tx.put(key::RECORD, &later)?;
+        tx.put(key::ACCEPTED_RECORD, &later)?;
+        self.commit(tx).await?;
+        self.state.pending_record = None;
         self.state.record = later.clone();
         self.state.accepted = Some(later);
         self.published_check = None;
@@ -388,6 +558,30 @@ impl App {
         self.state.accepted = Some(later.clone());
         self.published_check = None;
         Ok(false)
+    }
+
+    /// Tell the member changes the read after a load took and owes, each to a protocol that
+    /// can take it now (`order` module), once a read's walk reached the feed's end without
+    /// meeting the item that delivered their record; the others stay owed (Dispatch spec
+    /// 4.2, "The base after a load"; 8.3).
+    pub(crate) async fn tell_owed_member_changes(&mut self) -> Result<(), AppError> {
+        let Some(owed) = self.owed_member_changes().await? else {
+            return Ok(());
+        };
+        let (now, later): (Vec<String>, Vec<String>) =
+            owed.names.into_iter().partition(|name| self.may_tell(name));
+        let mut tx = self.tx()?;
+        self.tell_changed(&mut tx, now)?;
+        if later.is_empty() {
+            tx.delete(key::MEMBER_CHANGES_OWED)?;
+        } else {
+            let owed = OwedMemberChanges {
+                record: owed.record,
+                names: later,
+            };
+            tx.put(key::MEMBER_CHANGES_OWED, &owed)?;
+        }
+        self.commit(tx).await
     }
 
     /// Tell each protocol of `changed` its member is new, changed or gone, in `tx`
@@ -632,6 +826,18 @@ impl App {
         if self.record_send_gate().is_err() {
             return Ok(false);
         }
+        // Nor while the newest `identity.json` lists another certificate than the one the
+        // app presents, which a kept record carries too, since a renewal taken signs it
+        // anew: the Dispatch refuses it, and the renewal builds it anew (Dispatch spec 4.2,
+        // "A kept record waits for its certificate").
+        if self
+            .state
+            .own_doc
+            .listed_cert(&self.state.meta.app_id)
+            .is_some_and(|listed| listed != self.state.cert.hash())
+        {
+            return Ok(false);
+        }
         Box::pin(self.prepare_pending_members()).await?;
         let Some(pending) = self.state.pending_record.clone() else {
             return Ok(false);
@@ -641,6 +847,12 @@ impl App {
         let held = match result {
             Ok(_) => None,
             Err(error) if error.code() == Some(ErrorCode::Conflict) => {
+                // Before the base after a load is read nothing is built or dropped on a
+                // conflict: its error is returned, and the batch stays kept as it is
+                // (Dispatch spec 4.2, "The base after a load").
+                if self.load_read_due() {
+                    return Err(error);
+                }
                 let named = match &error {
                     AppError::Dispatch(ClientError::Dispatch { current, .. }) => current
                         .get("record")
@@ -695,8 +907,7 @@ impl App {
             // The asks of members gone from it go before it is signed.
             let mut asks = Box::pin(self.record_expiries()).await?;
             let edits = Box::pin(self.record_members()).await?;
-            let held_edits =
-                Box::pin(self.hold_displaced_members(&displaced, &asks, &edits.members)).await?;
+            let held_edits = Box::pin(self.hold_displaced(&displaced, None, &asks, &edits)).await?;
             let cleared = keep_asks(&mut asks, mine.body(), body.body(), &edits.members);
             edits.apply(&mut body);
             let previous = held.updated_at().max(mine.updated_at());
@@ -890,22 +1101,25 @@ impl App {
         })
     }
 
-    /// Build [`HeldEdits`] for local members displaced when building over a service record
-    /// without an accepted local base (Dispatch spec 4.2, 12.4), skipping protocols that
-    /// already have a newer unsigned edit in this run or held aside in the store.
-    async fn hold_displaced_members(
+    /// Build [`HeldEdits`] for what a record of the app displaced: the local members of
+    /// `displaced`, when building over a service record without an accepted local base
+    /// (Dispatch spec 4.2, 12.4), and `accepts`, the accepted kinds of a kept record that is
+    /// dropped. One already held aside in the store, or with an unsigned edit in `pending`,
+    /// is skipped: that edit is the newer one, and stays.
+    async fn hold_displaced(
         &self,
         displaced: &BTreeMap<String, Option<Map<String, Value>>>,
+        accepts: Option<Vec<String>>,
         asks: &RecordExpiries,
-        pending_edits: &RecordMembers,
+        pending: &RecordEdits,
     ) -> Result<HeldEdits, AppError> {
-        if displaced.is_empty() {
+        if displaced.is_empty() && accepts.is_none() {
             return Ok(HeldEdits::default());
         }
         let (before, _) = HeldEdits::read(&self.reader(), &self.protocols).await?;
         let mut held = HeldEdits::default();
         for (name, member) in displaced {
-            if pending_edits.contains_key(name) || before.members.contains_key(name) {
+            if pending.members.contains_key(name) || before.members.contains_key(name) {
                 continue;
             }
             held.members.insert(
@@ -916,6 +1130,9 @@ impl App {
                     asked_renewal: false,
                 },
             );
+        }
+        if before.accepts.is_none() && pending.changes.accepts.is_none() {
+            held.accepts = accepts;
         }
         let (fit, _) = held.fit(&self.protocols);
         Ok(fit)
@@ -958,12 +1175,32 @@ impl App {
         Ok((directory, head))
     }
 
+    /// Take a directory answer for the app's own entry: the newer own `identity.json` it
+    /// carries, the base it settles and the certificate it lists ([`App::take_listed_cert`]).
+    /// Whichever step read it, a load's own read, a restore's or a cause's re-read, a
+    /// registration's or a renewal's look, an answer taken and classified resolves the base
+    /// after a load, cause or not ([`App::base_after_load_taken`]; Dispatch spec 4.2, "The
+    /// base after a load"). One that names a change at the Dispatch resolves nothing.
     pub(super) async fn take_directory_cert(
         &mut self,
         directory: Directory,
         head: SignedHead,
     ) -> Result<Listed, AppError> {
+        let listed = self.take_directory_entry(directory, head).await?;
+        if !matches!(listed, Listed::NotCurrentHere) {
+            Box::pin(self.base_after_load_taken()).await?;
+        }
+        Ok(listed)
+    }
+
+    async fn take_directory_entry(
+        &mut self,
+        directory: Directory,
+        head: SignedHead,
+    ) -> Result<Listed, AppError> {
         let me = self.state.meta.app_id;
+        // Whether this answer settles the base, decided before anything it brings is taken.
+        let settling = self.base_unsettled();
         // Before anything the answer brings is taken.
         self.answer_ends_go_ahead(directory.skipped.contains(&me));
         let at = (head.generation == directory.identity.generation())
@@ -988,7 +1225,7 @@ impl App {
         let Some(entry) = directory.apps.into_iter().find(|app| app.app_id == me) else {
             // No entry of the app: the held record is the base. One there that doesn't
             // verify leaves it unread, and shows no key.
-            Box::pin(self.settle_base(None, skipped)).await?;
+            Box::pin(self.settle_base_if(None, skipped, settling)).await?;
             return Ok(match skipped {
                 true => Listed::Unverified,
                 false => Listed::NoEntry,
@@ -998,13 +1235,12 @@ impl App {
         let shown = Box::new(entry.record);
         let key = entry.receive_key;
         // Each answer while the base is unsettled, a retry's too.
-        if self.base_unsettled() {
+        if settling {
             self.take_published_base(&shown).await?;
         }
         Box::pin(self.take_entry_cert(&shown, at)).await?;
-        // What the answer settles of the base, once any renewal its record carries is
-        // taken.
-        Box::pin(self.settle_base(Some(&shown), false)).await?;
+        // What the answer settles of the base, once any renewal its record carries is taken.
+        Box::pin(self.settle_base_if(Some(&shown), false, settling)).await?;
         Ok(Listed::Key(key))
     }
 
@@ -1021,18 +1257,20 @@ impl App {
         if listed == self.state.cert.hash() {
             return Ok(());
         }
+        let cert = shown.cert().clone();
+        let shown_carries_it = cert.signing_key() == self.state.keys.signing_public()
+            && cert.bundle_key() == self.state.keys.bundle_public()
+            && is_renewal(&self.state.cert, &cert)
+            && cert.hash() == listed;
         // A kept renewal not taken, as on a base left unread, may still be the one the
-        // Dispatch's record carries.
-        if self.kept_renewal().is_some_and(|r| r.hash() == listed) && self.adopt_renewal(at).await?
+        // Dispatch's record carries; that record, when the answer shows it, goes first.
+        if !shown_carries_it
+            && self.kept_renewal().is_some_and(|r| r.hash() == listed)
+            && self.adopt_renewal(at).await?
         {
             return Ok(());
         }
-        let cert = shown.cert().clone();
-        if cert.signing_key() == self.state.keys.signing_public()
-            && cert.bundle_key() == self.state.keys.bundle_public()
-            && is_renewal(&self.state.cert, &cert)
-            && cert.hash() == listed
-        {
+        if shown_carries_it {
             // The Dispatch holds that record: it is the newest it accepted, and the published
             // copy is checked against it. A record change kept under the earlier certificate
             // is signed anew under this one, later than both records, and delivered by the
@@ -1045,15 +1283,33 @@ impl App {
         Ok(())
     }
 
-    /// Whether the base a record of the app builds on after a restore is still to be read
-    /// or was left unread: each directory answer then settles it again
+    /// Whether the base a record of the app builds on is still to be read, after a restore
+    /// or a load, or was left unread: each directory answer then settles it again
     /// ([`App::settle_base`]).
     pub(crate) fn base_unsettled(&self) -> bool {
+        self.restore_base_unsettled() || self.load_read_due()
+    }
+
+    /// [`App::base_unsettled`] for a restore's first read or a cause a read left: each read
+    /// reads the entry again while it holds.
+    pub(crate) fn restore_base_unsettled(&self) -> bool {
         self.state
             .restore
             .as_ref()
             .is_some_and(|restore| !restore.key_checked)
             || self.state.base_unread.is_some()
+    }
+
+    /// Whether the base after a load is still to be read: no directory answer this run took
+    /// the app's entry, and no restore's own first read is due, whose rule holds instead
+    /// ([`App::record_base_known`]).
+    pub(crate) fn load_read_due(&self) -> bool {
+        !self.base_read
+            && !self
+                .state
+                .restore
+                .as_ref()
+                .is_some_and(|restore| !restore.key_checked)
     }
 
     /// After a restore, settle from a directory answer whether the record the Dispatch holds
@@ -1071,7 +1327,19 @@ impl App {
         shown: Option<&AppRecord>,
         skipped: bool,
     ) -> Result<(), AppError> {
-        if !self.base_unsettled() {
+        let unsettled = self.base_unsettled();
+        self.settle_base_if(shown, skipped, unsettled).await
+    }
+
+    /// [`App::settle_base`] with whether the base is to be settled decided by the caller,
+    /// before the answer's other steps ran.
+    async fn settle_base_if(
+        &mut self,
+        shown: Option<&AppRecord>,
+        skipped: bool,
+        unsettled: bool,
+    ) -> Result<(), AppError> {
+        if !unsettled {
             return Ok(());
         }
         let protocols = &self.protocols;
@@ -1216,4 +1484,15 @@ fn keep_asks(
             || !held.protocols.contains_key(name)
     });
     asks.len() != before
+}
+
+/// The member changes the read after a load took out of the feed's order (`mchgo`): told at
+/// the feed item that delivered `record`, or once a read reaches the feed's end without
+/// meeting it (Dispatch spec 4.2, "The base after a load"; 8.3).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OwedMemberChanges {
+    /// The record taken.
+    pub(crate) record: SignedDoc,
+    /// The protocols owed its change, each once.
+    pub(crate) names: Vec<String>,
 }

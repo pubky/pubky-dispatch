@@ -3,6 +3,8 @@
 //! 4.2, 12.1 step 2; Dispatch wire 2.1, 3.2, 6.2), and signing under a protocol's own label
 //! (Dispatch spec 13.2).
 
+mod load_base;
+mod load_base_cases;
 mod restore_base;
 mod restore_publication;
 
@@ -466,6 +468,8 @@ async fn test_own_record_restore_in_place_keeps_the_stores_held_accepts_over_the
         app = App::load(w.env(), protocol.clone(), publishing(), id)
             .await
             .unwrap();
+        // The read of the base after the load, before the next edit (Dispatch spec 4.2).
+        app.read_base_after_load().await.unwrap();
         let held = app.held_accepts().await.unwrap().unwrap();
         if step == 0 {
             assert!(held.len() > 1 && held[0] == narrow[0], "{held:?}");
@@ -3377,7 +3381,9 @@ async fn test_own_record_lifetime_keeps_exact_unknown_delivery_across_reload() {
 }
 
 #[tokio::test]
-async fn test_own_record_lifetime_conflict_after_reload_resolves_at_new_timestamp() {
+async fn test_own_record_lifetime_conflict_in_a_run_resolves_at_new_timestamp() {
+    // In one run: after a load, a kept record another device went past is held aside
+    // instead (`own_record::load_base`).
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
     let day = pubky_dispatch_core::records::DAY_MS;
@@ -3408,8 +3414,6 @@ async fn test_own_record_lifetime_conflict_after_reload_resolves_at_new_timestam
         )
         .unwrap();
     let id = app.app_id();
-    drop(app);
-    let mut app = w.load_publishing_on(w.store.clone(), id).await;
     w.clock.advance_ms(1);
     app.publish_record().await.unwrap();
     let record = record_of(&app);
@@ -3446,6 +3450,8 @@ async fn test_own_record_lifetime_rollback_samples_current_time_before_signing()
     )
     .await
     .unwrap();
+    // The read of the base after the load, before the renewal (Dispatch spec 4.2).
+    app.read_base_after_load().await.unwrap();
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/feed".into(),
         after: 0,

@@ -5430,14 +5430,21 @@ impl App {
                 .map(|()| false),
             OpKind::AppPut { record } => {
                 self.feed_app_record(record, tx)?;
-                if record == &self.state.record {
-                    // The verified feed can establish delivery lost before a backup.
-                    // A matching Homeserver copy alone does not establish acceptance.
-                    if self.record_is_newer_than_accepted()? {
-                        self.note_accepted(record, tx)?;
-                        self.took_accepted(record.clone());
-                        self.published_check = None;
-                    }
+                let held = record == &self.state.record;
+                // The verified feed can establish delivery lost before a backup.
+                // A matching Homeserver copy alone does not establish acceptance.
+                if held && self.record_is_newer_than_accepted()? {
+                    self.note_accepted(record, tx)?;
+                    self.took_accepted(record.clone());
+                    self.published_check = None;
+                }
+                // The read after a load took it out of order: its member changes are told
+                // here, at its feed item, whether the app holds it or signed a record over it
+                // since.
+                if Box::pin(self.tell_owed_member_changes_at(record, tx)).await? {
+                    return Ok(true);
+                }
+                if held {
                     Ok(false)
                 } else {
                     Box::pin(self.take_own_later(record, tx)).await

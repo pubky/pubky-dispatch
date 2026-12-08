@@ -621,8 +621,10 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            // After a restore nothing of the backup's is published before the first read.
+            // After a restore nothing of the backup's is published before the first read;
+            // after a load, the base is read first (Dispatch spec 4.2, "The base after a load").
             self.record_base_known()?;
+            self.read_base_after_load().await?;
             // The copy is read whatever the last check.
             self.published_check = None;
             self.deliver_record().await
@@ -658,6 +660,7 @@ impl App {
     async fn own_record_body(&mut self) -> Result<(NextBody, RecordEdits), AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
+        self.read_base_after_load().await?;
         // Before the base is known nothing is saved either: an edit worked out against the
         // backup's record could say something else on the record published since.
         self.record_gate()?;
@@ -771,8 +774,9 @@ impl App {
     /// newest of the held and that one, never on the backup's alone (Dispatch spec 4.2, the
     /// later `updated_at` wins). Nor while a read left that record unread
     /// ([`RecordBaseCause`]), until a read takes one or, for an entry that doesn't verify,
-    /// the user goes on from the record held ([`App::build_on_held_record`]). A load or
-    /// join holds its newest record and needs no read.
+    /// the user goes on from the record held ([`App::build_on_held_record`]). A join holds
+    /// its newest record and needs no read; after a load, the first change reads the
+    /// Dispatch's record first ([`App::read_base_after_load`]).
     ///
     /// # Errors
     ///
@@ -843,7 +847,94 @@ impl App {
     /// [`Refusal::NotNow`], naming the cause and what goes on from it.
     pub(super) fn record_gate(&self) -> Result<(), AppError> {
         self.record_base_known()?;
+        self.load_base_known()?;
         self.record_send_gate()
+    }
+
+    /// After a load, no record of the app is signed before the base after the load is
+    /// resolved ([`App::read_base_after_load`]): every signing passes this, the renewal judge
+    /// included. No host call reaches it while the read is due: each operation on the
+    /// record reads the base itself first, and a read's own signers wait for it
+    /// (`STATE.md`, "The base after a load").
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NotNow`] while it is due, naming the way on: make the operation again,
+    /// which reads the record first.
+    pub(super) fn load_base_known(&self) -> Result<(), AppError> {
+        if self.load_read_due() {
+            return Err(Refusal::NotNow(
+                "the app's record at the Dispatch isn't read since the load: make the operation \
+                 again, which reads it first"
+                    .into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Before the first operation on the app's record after a load, and at a read with work
+    /// on that record ([`App::own_record_work_due`]), resolve the base the next record builds
+    /// on (Dispatch spec 4.2, "The base after a
+    /// load"): read the app's own entry at the Dispatch once and take the answer as after a
+    /// restore ([`App::take_listed_cert`]). A later record under the certificate presented
+    /// becomes the base; a record kept from an earlier run that the answer shows the
+    /// Dispatch went past is dropped, its changes held aside for their owners
+    /// ([`App::take_published_base`]); a cause the answer leaves holds the record as after a
+    /// restore, with the restore's own way out. The base is resolved once the answer is
+    /// taken, cause or not. After a restore whose first read is still to come, its own rule
+    /// holds instead ([`App::record_base_known`]).
+    ///
+    /// # Errors
+    ///
+    /// The read's own error when the Dispatch can't be reached or its answer isn't read,
+    /// never a [`Refusal`]: nothing of the operation is kept or signed, and the host makes
+    /// it again once the Dispatch can be reached. The removal or provider change a newer own
+    /// `identity.json` names, as [`Refusal::NotNow`], for the next read to follow.
+    pub(super) async fn read_base_after_load(&mut self) -> Result<(), AppError> {
+        if !self.load_read_due() {
+            return Ok(());
+        }
+        if let super::renewal::Listed::NotCurrentHere = self.take_listed_cert().await? {
+            return Err(Refusal::NotNow(
+                "the app's own identity.json names a change at the Dispatch: read (receive), \
+                 then submit the change again"
+                    .into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Whether a read has work on the app's record that waits for the base after a load
+    /// (Dispatch spec 4.2, "The base after a load"): a kept record to send, or a renewal to
+    /// take, kept or listed and not taken yet. Without it a read makes no directory read:
+    /// none of its steps signs the record or takes a renewal while the base is due.
+    pub(super) fn own_record_work_due(&self) -> bool {
+        self.state.pending_record.is_some()
+            || self.kept_renewal().is_some()
+            || self
+                .state
+                .own_doc
+                .listed_cert(&self.state.meta.app_id)
+                .is_some_and(|listed| listed != self.state.cert.hash())
+    }
+
+    /// The step of every directory answer for the app's own entry once it is taken and
+    /// classified ([`App::take_directory_cert`]): the base after a load is resolved, and a
+    /// kept renewal the newest `identity.json` lists is taken now, on that base, under the
+    /// rules a cause the answer left sets ([`App::take_listed_renewal`]).
+    ///
+    /// # Errors
+    ///
+    /// The renewal's own error.
+    pub(super) async fn base_after_load_taken(&mut self) -> Result<(), AppError> {
+        if !self.load_read_due() {
+            return Ok(());
+        }
+        self.base_read = true;
+        Box::pin(self.adopt_renewal(None)).await?;
+        Ok(())
     }
 
     /// The gate where a record of the app is sent (`app.put`): no base a read after a
