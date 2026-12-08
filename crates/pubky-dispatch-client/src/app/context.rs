@@ -397,6 +397,9 @@ impl<'a> RestoreContext<'a> {
     }
 
     /// The collection ID for a canonical name under the authenticated naming key (Dispatch wire 1.5).
+    ///
+    /// Pass the protocol's canonical name prefixed with its protocol root, as for kinds
+    /// (Dispatch spec 1, Dispatch wire 1.5), since the ID depends on the exact UTF-8 bytes.
     pub fn collection_id(&self, name: &str) -> [u8; 32] {
         pubky_dispatch_core::ident::collection_id(&self.identity, self.naming, name)
     }
@@ -530,6 +533,9 @@ impl<'a> ReceiveContext<'a> {
 
     /// The opaque collection ID for a canonical collection name under the app's naming key
     /// (Dispatch wire 1.5).
+    ///
+    /// Pass the protocol's canonical name prefixed with its protocol root, as for kinds
+    /// (Dispatch spec 1, Dispatch wire 1.5), since the ID depends on the exact UTF-8 bytes.
     pub fn collection_id(&self, name: &str) -> [u8; 32] {
         pubky_dispatch_core::ident::collection_id(
             &self.state.meta.identity,

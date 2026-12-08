@@ -22771,7 +22771,7 @@ async fn test_rotate_before_first_read_after_restore_does_not_mark_key_checked()
 }
 
 #[tokio::test]
-async fn test_delete_forbidden_refuses_local_delete_and_alarms_on_proved_delete() {
+async fn test_delete_forbidden_refuses_authorized_delete_without_alarm_and_keeps_held_copy() {
     use std::sync::atomic::Ordering::SeqCst;
 
     let (s, mut creator, reader, target) = Box::pin(delete_scoped_record()).await;
@@ -22783,7 +22783,8 @@ async fn test_delete_forbidden_refuses_local_delete_and_alarms_on_proved_delete(
             .id(&reader.identity(), reader.naming_key())
     );
     // The reader's protocol forbids deleting this collection; the creator simulates an
-    // out-of-band writer holding the delete scope.
+    // out-of-band writer holding the delete scope, whose delete the service accepts per
+    // Dispatch spec 10.3.
     let reader_protocol = Arc::new(ItemsProtocol::default());
     *reader_protocol.collections.lock().unwrap() = Some(vec![target.collection.clone()]);
     reader_protocol.forbids_deletes.store(true, SeqCst);
@@ -22811,39 +22812,24 @@ async fn test_delete_forbidden_refuses_local_delete_and_alarms_on_proved_delete(
         guarded.delete_record(&target, vec![]).await.unwrap_err(),
         AppError::Refused(Refusal::Usage(_))
     ));
-    // An unproved delete returned without a transition proof or stub is ignored without
-    // raising an alarm, naming a writer, or replacing the held copy.
+    // An authorized delete (writer holds the delete scope) is valid at the Dispatch, so
+    // the reader refuses it under the protocol's rule without raising the rollback alarm,
+    // keeps its held copy, flags the writer, and follows the refused write's version.
     let (_, raw_delete) = creator.record_op(&target, None, vec![]).await.unwrap();
-    let delete_op =
+    let _delete_op =
         s.w.dispatch
             .app_op(&app_keys("creator"), raw_delete)
             .unwrap();
-    let mut unproved_view =
-        s.w.dispatch
-            .lock()
-            .shared
-            .records
-            .get(&key)
-            .unwrap()
-            .clone();
-    unproved_view.proof = None;
-    let saved_view =
-        s.w.dispatch
-            .lock()
-            .shared
-            .records
-            .insert(key, unproved_view)
-            .unwrap();
-    let unproved = guarded.read_record_fresh(&target).await.unwrap();
+    let read = guarded.read_record_fresh(&target).await.unwrap();
     assert!(matches!(
-        unproved,
+        read,
         RecordRead::Kept {
             reason: KeptReason::Refused,
             ..
         }
     ));
     assert_eq!(guarded.alarm(), None);
-    assert!(guarded.flagged_writes().await.unwrap().is_empty());
+    assert_eq!(guarded.flagged_writes().await.unwrap().len(), 1);
     assert_eq!(
         ids(guarded
             .shared_record(&key)
@@ -22854,13 +22840,152 @@ async fn test_delete_forbidden_refuses_local_delete_and_alarms_on_proved_delete(
             .value()),
         ["original"]
     );
-    // Restore the proved view: the authenticated delete raises the rollback alarm and keeps
-    // the last verified copy intact.
-    s.w.dispatch.lock().shared.records.insert(key, saved_view);
-    let _ = delete_op;
-    let alarmed = guarded.read_record_fresh(&target).await.unwrap_err();
-    assert!(matches!(alarmed, AppError::Alarm(_)), "{alarmed:?}");
-    assert!(guarded.alarm().is_some());
+    // Following the refused delete's version lets the reader write a successor over the
+    // service's kept delete without looping on 409 conflict.
+    guarded
+        .put_record(&target, &value(&["original", "next"]), vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(guarded
+            .shared_record(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .value()),
+        ["original", "next"]
+    );
+}
+
+#[tokio::test]
+async fn test_delete_forbidden_alarms_only_on_proved_delete_without_delete_scope() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (s, _creator, reader, target) = Box::pin(delete_scoped_record()).await;
+    let key = reader.record_key(&target).unwrap();
+    let reader_protocol = Arc::new(ItemsProtocol::default());
+    *reader_protocol.collections.lock().unwrap() = Some(vec![target.collection.clone()]);
+    reader_protocol.forbids_deletes.store(true, SeqCst);
+    let mut guarded = App::join(
+        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        reader_protocol,
+        World::config(),
+        s.w.approve(&app_keys("guarded"), &["sample-a"]),
+    )
+    .await
+    .unwrap();
+    guarded.receive(None).await.unwrap();
+    // Build a delete signed by `reader`, which holds the write scope (`sample-a`) but not
+    // the collection's `delete_scope` (`sample-delete`).
+    let held = guarded.shared_record(&key).await.unwrap().unwrap();
+    let collection_id = guarded.collection_id(&target.collection.name);
+    let blinded_key = guarded
+        .naming_key()
+        .record_blind(&collection_id, &target.natural_key);
+    let value_sealed = pubky_dispatch_core::sealed::SealedValue::seal(
+        &s.w.alice.scope_key(1, "sample-a"),
+        &s.w.alice.public(),
+        1,
+        "sample-a",
+        &key,
+        b"",
+    )
+    .unwrap();
+    let put = pubky_dispatch_core::ops::RecordPut {
+        key,
+        collection: collection_id,
+        policy: target.collection.policy.clone(),
+        expected_version: held.version,
+        value_sealed,
+        id_inputs: pubky_dispatch_core::ops::IdInputs { blinded_key },
+    };
+    let seq =
+        s.w.dispatch
+            .chain_unchecked(
+                &app_keys("phone"),
+                Some(reader.app_id()),
+                OpKind::RecordPut(put.clone()),
+            )
+            .unwrap();
+    // First serve the unauthorized delete without a proof on the record view: no rollback
+    // alarm, and the held copy stays intact.
+    let (chained_op, item_hash) = s
+        .w
+        .dispatch
+        .lock()
+        .items
+        .iter()
+        .find_map(|stored| match stored {
+            crate::testing::Item::Chain {
+                seq: at,
+                item,
+                stub,
+                ..
+            } if *at == seq => {
+                let env = pubky_dispatch_core::chain::ChainEnvelope::parse(&stub.envelope).unwrap();
+                Some((item.clone(), env.item_hash))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let reader_cert =
+        s.w.dispatch
+            .lock()
+            .apps
+            .get(&reader.app_id())
+            .unwrap()
+            .cert
+            .clone();
+    {
+        let mut dispatch = s.w.dispatch.lock();
+        let stored = dispatch.shared.records.get_mut(&key).unwrap();
+        stored.op = chained_op;
+        stored.cert = reader_cert.map(|c| c.signed().clone());
+        stored.writer = reader.app_id();
+        stored.seq = seq;
+        stored.state.version = RecordVersion {
+            generation: 1,
+            version: seq,
+        };
+        stored.revision = pubky_dispatch_core::shared::ApplicationRef {
+            generation: 1,
+            seq,
+            item_hash,
+        };
+        stored.proof = None;
+    }
+    let unproved = guarded.read_record_fresh(&target).await.unwrap();
+    assert!(
+        matches!(
+            unproved,
+            RecordRead::Kept {
+                reason: KeptReason::Refused,
+                ..
+            }
+        ),
+        "{unproved:?}"
+    );
+    assert_eq!(guarded.alarm(), None);
+    assert_eq!(
+        ids(guarded
+            .shared_record(&key)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .value()),
+        ["original"]
+    );
+    // Now deliver the same unauthorized delete with its verified chain stub: the service
+    // proved a delete without the required delete scope, raising the rollback alarm while
+    // keeping the last verified copy intact.
+    let alarmed = read_chained_record(&s, &mut guarded, seq).await;
+    assert!(
+        matches!(alarmed, Err(AppError::Alarm(Alarm::Rollback { .. }))),
+        "{alarmed:?}"
+    );
+    assert!(matches!(guarded.alarm(), Some(Alarm::Rollback { .. })));
     assert_eq!(
         ids(guarded
             .shared_record(&key)

@@ -287,6 +287,9 @@ impl Policy {
 }
 
 /// The opaque ID of an identity's canonical collection name (Dispatch wire 1.5).
+///
+/// Pass the protocol's canonical name prefixed with its protocol root, as for kinds
+/// (Dispatch spec 1, Dispatch wire 1.5), since the ID depends on the exact UTF-8 bytes.
 pub fn collection_id(identity: &[u8; 32], naming: &NamingKey, name: &str) -> [u8; 32] {
     derive(
         labels::derive::COLLECTION_ID,

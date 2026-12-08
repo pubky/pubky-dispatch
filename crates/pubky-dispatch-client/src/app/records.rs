@@ -1519,6 +1519,9 @@ impl App {
 
     /// The opaque collection ID for a canonical collection name under the app's naming key
     /// (Dispatch wire 1.5).
+    ///
+    /// Pass the protocol's canonical name prefixed with its protocol root, as for kinds
+    /// (Dispatch spec 1, Dispatch wire 1.5), since the ID depends on the exact UTF-8 bytes.
     pub fn collection_id(&self, name: &str) -> [u8; 32] {
         pubky_dispatch_core::ident::collection_id(
             &self.state.meta.identity,
@@ -3665,15 +3668,6 @@ impl App {
                 None => Refused::Ignored,
             }));
         }
-        if put.value_sealed.looks_like_delete() && self.protocols.delete_forbidden(&collection.name)
-        {
-            return Ok(Err(match proven {
-                Some(_) => Refused::Misbehaviour(
-                    "protocol forbids deleting records in this collection".into(),
-                ),
-                None => Refused::Ignored,
-            }));
-        }
         // A proved new create means the service let the held live record go
         // (Dispatch spec 10.3.1). The writer's grant cannot excuse that application.
         if let Some((write, placement)) = &checked
@@ -3820,6 +3814,21 @@ impl App {
         if unheld && evidence.cert.is_none() && time.is_some() {
             return Ok(Err(Refused::Unheld(collection)));
         }
+        let delete_forbidden = put.value_sealed.looks_like_delete()
+            && self.protocols.delete_forbidden(&collection.name);
+        // On a delete-forbidden collection, a proved delete by a writer whose certificates in
+        // force do not grant the write and delete scopes the policy requires (when the reader
+        // holds all such certificates) is service misbehaviour (Dispatch spec 10.3).
+        if delete_forbidden
+            && !unheld
+            && proven.is_some()
+            && !uniform_own
+            && !holds_write_role(&cert, put, time)
+        {
+            return Ok(Err(Refused::Misbehaviour(
+                "Dispatch spec 10.3: proved delete without the required delete scope".into(),
+            )));
+        }
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
             if unheld {
                 return unnamed();
@@ -3877,6 +3886,14 @@ impl App {
         // take.
         if checked.is_none() {
             return Ok(Err(Refused::Ignored));
+        }
+        // The service obeyed Dispatch spec 10.3 (or the delete is unproved), so refuse the
+        // delete under the protocol's rule without raising the rollback alarm, keeping the
+        // held copy and following the refused write's version (Dispatch spec 8.2, 10.3).
+        if delete_forbidden {
+            return invalid(
+                "Dispatch spec 10.3: protocol forbids deleting records in this collection",
+            );
         }
         // Step 7: the content.
         let content = match put
