@@ -867,9 +867,8 @@ pub struct App {
     reload: bool,
     /// Whether this run resolved the base its next record builds on after a load (Dispatch
     /// spec 4.2, "The base after a load"; `STATE.md`, "The base after a load"): false after
-    /// a load until a directory answer is taken and classified, and a kept record, if any,
-    /// delivered or merged ([`App::read_base_after_load`]). A join holds the newest record,
-    /// and a restore has its own first read.
+    /// a load until a directory answer is taken, cause or not ([`App::read_base_after_load`]).
+    /// A join holds the newest record, and a restore has its own first read.
     base_read: bool,
     /// A failed or interrupted save may have left memory and the store out of sync.
     save_needs_reload: bool,

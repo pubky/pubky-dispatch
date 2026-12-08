@@ -622,7 +622,7 @@ impl App {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             // After a restore nothing of the backup's is published before the first read;
-            // after a load, the base is read first, so a conflict heals in this call.
+            // after a load, the base is read first (Dispatch spec 4.2, "The base after a load").
             self.record_base_known()?;
             self.read_base_after_load().await?;
             // The copy is read whatever the last check.
@@ -901,6 +901,20 @@ impl App {
             .into());
         }
         self.base_after_load_taken().await
+    }
+
+    /// Whether a read has work on the app's record that waits for the base after a load
+    /// (Dispatch spec 4.2, "The base after a load"): a kept record to send, or a renewal to
+    /// take, kept or listed and not taken yet. Without it a read makes no directory read:
+    /// none of its steps signs the record or takes a renewal while the base is due.
+    pub(super) fn own_record_work_due(&self) -> bool {
+        self.state.pending_record.is_some()
+            || self.kept_renewal().is_some()
+            || self
+                .state
+                .own_doc
+                .listed_cert(&self.state.meta.app_id)
+                .is_some_and(|listed| listed != self.state.cert.hash())
     }
 
     /// The step of [`App::read_base_after_load`] once a directory answer was taken: the base

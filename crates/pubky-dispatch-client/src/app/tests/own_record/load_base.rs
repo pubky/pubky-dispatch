@@ -274,7 +274,8 @@ async fn test_own_record_load_that_resumes_a_restores_first_read_keeps_the_resto
 #[tokio::test]
 async fn test_own_record_load_signing_before_the_read_is_refused() {
     // Every path that signs a record of the app passes the same gate: before the base after
-    // the load is read, a signing that skipped the read is refused.
+    // the load is read, a signing that skipped the read is refused, also after a read that
+    // had no work on the record and so read no base.
     let w = World::new();
     let store = Arc::new(MemoryStore::new());
     let app = joined(&w, &store).await;
@@ -289,9 +290,13 @@ async fn test_own_record_load_signing_before_the_read_is_refused() {
         matches!(&refused, Err(AppError::Refused(Refusal::NotNow(how))) if how.contains("since the load")),
         "{refused:?}"
     );
+    // A read with no work on the record leaves the base unread: still refused.
     app.receive(None).await.unwrap();
     let body = crate::app::next_body::NextBody::held(&app.state).unwrap();
-    assert!(app.sign_record_at(body, &expiries, updated_at + 1).is_ok());
+    assert!(app.sign_record_at(body, &expiries, updated_at + 1).is_err());
+    app.read_base_after_load().await.unwrap();
+    let body = crate::app::next_body::NextBody::held(&app.state).unwrap();
+    assert!(app.sign_record_at(body, &expiries, updated_at + 2).is_ok());
 }
 
 #[tokio::test]
@@ -814,4 +819,27 @@ async fn test_own_record_load_settle_cut_by_a_store_failure_leaves_the_read_due(
         matches!(&refused, Err(AppError::Refused(Refusal::NotNow(_)))),
         "{refused:?}"
     );
+}
+
+#[tokio::test]
+async fn test_own_record_load_first_read_with_nothing_kept_reads_no_directory() {
+    // A load with nothing kept and no renewal to take: its first read reads the feed only,
+    // as before the base after a load was read, and a directory that can't be reached
+    // doesn't stop it. The first change then reads the base.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let app = joined(&w, &store).await;
+    let id = app.app_id();
+    drop(app);
+    let mut app = loaded(&w, &store, id).await;
+    directory_unreachable(&w);
+    w.clock.advance_ms(1_000);
+    let read = app.receive(None).await;
+    assert!(read.is_ok(), "{read:?}");
+    assert!(app.load_read_due());
+    w.clock.advance_ms(1_000);
+    let failed = app
+        .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+        .await;
+    assert!(matches!(&failed, Err(AppError::Transport(_))), "{failed:?}");
 }

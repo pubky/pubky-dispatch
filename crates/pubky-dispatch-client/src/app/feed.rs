@@ -543,9 +543,11 @@ impl App {
         }
         // After a restore the first read reads the record the Dispatch holds, with the
         // restore's key check, and each read reads it again while it was left unread
-        // (`App::settle_base`). After a load, the first read resolves the base the next
-        // record builds on (`App::read_base_after_load`).
-        if self.load_read_due() && !self.restore_base_unsettled() {
+        // (`App::settle_base`). After a load, a read resolves the base the next record
+        // builds on only when it has work on that record (`App::own_record_work_due`):
+        // otherwise its feed takes other devices' records in order, and the first
+        // operation on the record reads it (`App::read_base_after_load`).
+        if self.load_read_due() && !self.restore_base_unsettled() && self.own_record_work_due() {
             match Box::pin(self.read_base_after_load()).await {
                 Ok(()) => {}
                 Err(AppError::Refused(super::Refusal::NotNow(_)))
@@ -737,7 +739,6 @@ impl App {
             let calls_held = self.owed_known == Some(true);
             calls_held || self.tell_deny_gap_if_owed().await?
         };
-
         // A call a protocol failed again holds that protocol, and counts as a read held for
         // the host's notice; a deny list change or gap, or a call every protocol is held
         // at, stops the read.
