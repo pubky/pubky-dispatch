@@ -449,8 +449,9 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
 | `rheld/<protocol>` | the unsigned record edit of a registered protocol held aside at a load or restore: the member asked or its removal, the expiry policy asked, and whether a renewal was asked. One key a protocol, so each is read, written and cleared alone, and each is written once: a load's hold writes only what it newly holds. No signing code reads it: the protocol reads its entry (`App::held_record_edit`), submits it again with the ordinary setter, and clears it (`App::clear_held_record_edit`), the only call that deletes it; a later unsigned edit of the same protocol held aside replaces it, and a protocol isn't retired while it has one. Written by a load, from `rmem`, with `RecordEditsHeld` in the same commit for the entries the store didn't hold already; an edit of a protocol not registered at that load is kept under its key, untold. Written by every restore, from the backup's unsigned edits and, in place, the store's own over them, with one `RecordEditsHeld` in the same commit for all it holds, in place of those the store kept. Read and carried only as fits now: entries of registered protocols that decode and that one record takes. One that doesn't is skipped by a load, a backup and a restore, never their error; its own read fails with `InvalidData`, and its clearing deletes the key undecoded. A restore counts the entries it leaves behind, the store's and its `rmem`'s, in `RestoreLeftBehind`. Carried by a backup as unsigned edits (Dispatch spec 4.2) | |
 | `mchgo` | the member changes the read after a load took out of the feed's order (`OwedMemberChanges`): the record taken and the protocols owed its change, one name a protocol, written in the commit that takes the record and told at that record's feed item or at the feed's end ("The base after a load"); a retirement drops its protocol's name, a backup carries no row, and a restore drops it | |
 | `rhelda` | the accepted kinds an unsigned edit asked, held aside as `rheld/` holds a member's: read as those a registered protocol owns (`App::held_accepts`), cleared by `App::clear_held_accepts`, told and carried with the members | |
-| `rbase` | after a restore, or at the read after a load ("The base after a load"), why a read didn't take the record the Dispatch holds for the app as the base the next record builds on (`RecordBaseCause`): its entry doesn't verify, or the record is under a renewal the app refused or under another certificate. Written with `RecordBaseUnread` when the cause is new or changes, deleted once a read takes a base, and only then: the user's go-ahead over an entry that doesn't verify (`App::build_on_held_record`) passes the gates in memory, for the generation it was given at, and leaves the row. While it is present, every change of the record and every publication is refused (`Refusal::NotNow`), no renewal is taken but one built over a record under a later certificate with the app's keys, and each read reads the directory again. A load with the row present and no `RecordBaseUnread` pending tells it again, so a go-ahead lost with a reload is asked again. Kept apart from `restore`, which reconciliation's end removes; not carried by a backup: every restore reads its base anew | |
-| `duty/<id>` | a duty event (`AppEvent::is_duty`) with its remaining protocol recipients, written in the commit of the change it reports, until the host acknowledges it (`App::ack_events` or exact `App::ack_event_with`); one per entry stored for good, kept batch or `attempt` dropped, kept batch refused for good, outbox message given up, outbox record job given up (`RecordJobDropped`) or stopped at a delete it wasn't queued against (`RecordJobStopped`), protocol call whose local writes were over the bound (`LocalWritesRefused`), record write whose mark was over its bound (`RecordUncheckable`), record a view first showed divergent (`RecordDivergent`, in the commit that writes `rcdiv/<key>`, kept after the mark is removed), recovery notice raised or cleared (`RecoveryRequired`, `RecoveryNoticeCleared`), what a restore left behind (`RestoreLeftBehind`), unsigned record edits held aside at a load or restore (`RecordEditsHeld`, for the protocols it names), a base left unread after a restore or a load (`RecordBaseUnread`, in the commit that writes `rbase` with a new cause), a member change the read after a load took, owed until its protocol may be told (`MemberChanged`, in the commit that removes its name from `mchgo`), restored lists not yet verified or left out of a backup, in the restore's commit and in a provider loss's (`ListsUnverified`), entry waiting for sender standing, a key or admission that was dropped past the shared bounds or failed a recipient check when tried again (`StoredEntryDropped`, with its exact message identity, waiting reason, original observed receipt and stable notice ID, without payload or any claim that another copy/effect is absent), released entry that ran as a duplicate (`ReleasedDuplicate`), or account taken as erased (`AccountGone`, in the commit that writes `gone`, and removed unacknowledged in the commit that takes the account back). Only acknowledgements remove them, apart from that: nothing bounds them for a host that never acknowledges | |
+| `rbase` | after a restore, or at the read after a load ("The base after a load"), why a read didn't take the record the Dispatch holds for the app as the base the next record builds on (`RecordBaseCause`): its entry doesn't verify, or the record is under a renewal the app refused or under another certificate. Written with `RecordBaseUnread` when the cause is new or changes, or, for `EntryUnverified`, when a read shows an entry that doesn't verify other than the one held (`rbasee`); deleted once a read takes a base, and only then: the user's go-ahead over an entry that doesn't verify (`App::build_on_held_record`) passes the gates in memory, for the generation it was given at and the entry it was given over, and leaves the row. While it is present, every change of the record and every publication is refused (`Refusal::NotNow`), no renewal is taken but one built over a record under a later certificate with the app's keys, and each read reads the directory again. A load with the row present and no `RecordBaseUnread` of its cause pending (with `rbasee`, none but the event it names) tells it again, so a go-ahead lost with a reload is asked again. Kept apart from `restore`, which reconciliation's end removes; not carried by a backup: every restore reads its base anew | |
+| `rbasee` | beside `rbase` holding `EntryUnverified` only (`BaseEntry`): the entry that doesn't verify a read left the base unread over, as a digest of its content as the directory answer carried it (a local comparison key, never sent), and the counter of the newest `RecordBaseUnread` told for it. Written in the commit of every `RecordBaseUnread` told for that entry (`App::settle_base`, `App::go_ahead_lost`), and deleted in the commit that deletes `rbase` or changes its cause. A go-ahead answers that event alone and holds for that entry alone: `App::build_on_held_record` refuses any other event's ID, and a read that shows another entry that doesn't verify ends it. A load reads it only beside `rbase` holding `EntryUnverified`, and ignores it elsewhere. Absent in a store written before it was kept: then no go-ahead is taken until a read tells the entry with a new event. Not carried by a backup; a restore clears it with the rest of the store | |
+| `duty/<id>` | a duty event (`AppEvent::is_duty`) with its remaining protocol recipients, written in the commit of the change it reports, until the host acknowledges it (`App::ack_events` or exact `App::ack_event_with`); one per entry stored for good, kept batch or `attempt` dropped, kept batch refused for good, outbox message given up, outbox record job given up (`RecordJobDropped`) or stopped at a delete it wasn't queued against (`RecordJobStopped`), protocol call whose local writes were over the bound (`LocalWritesRefused`), record write whose mark was over its bound (`RecordUncheckable`), record a view first showed divergent (`RecordDivergent`, in the commit that writes `rcdiv/<key>`, kept after the mark is removed), recovery notice raised or cleared (`RecoveryRequired`, `RecoveryNoticeCleared`), what a restore left behind (`RestoreLeftBehind`), unsigned record edits held aside at a load or restore (`RecordEditsHeld`, for the protocols it names), a base left unread after a restore or a load (`RecordBaseUnread`, in the commit that writes `rbase` with a new cause, or `rbasee` with another entry that doesn't verify), a member change the read after a load took, owed until its protocol may be told (`MemberChanged`, in the commit that removes its name from `mchgo`), restored lists not yet verified or left out of a backup, in the restore's commit and in a provider loss's (`ListsUnverified`), entry waiting for sender standing, a key or admission that was dropped past the shared bounds or failed a recipient check when tried again (`StoredEntryDropped`, with its exact message identity, waiting reason, original observed receipt and stable notice ID, without payload or any claim that another copy/effect is absent), released entry that ran as a duplicate (`ReleasedDuplicate`), or account taken as erased (`AccountGone`, in the commit that writes `gone`, and removed unacknowledged in the commit that takes the account back). Only acknowledgements remove them, apart from that: nothing bounds them for a host that never acknowledges | |
 | `dutyn` | the counter the next duty event takes; it only goes up in one store, and a restore in place keeps it | |
 | `dutye` | the store's event epoch, random, chosen once when the store starts empty (the first join, or a restore onto a store without one); every duty event ID carries it with its counter | |
 
@@ -467,8 +468,10 @@ Deleting the keys on a leave removes `keys`, `naming`, `naming-part`, `rk/`, `sc
 
 After a restore, the base a record of the app builds on is read from the Dispatch (Dispatch
 spec 4.2). Its state is: the cause the base is unread for (`rbase`: none,
-`EntryUnverified`, `CertificateRefused` or `OtherCertificate`), the user's go-ahead (in
-memory, `GoAhead`: none, given, or lost with its cause not told again yet), the
+`EntryUnverified`, `CertificateRefused` or `OtherCertificate`), with `EntryUnverified` the
+entry that doesn't verify and the newest event told for it (`rbasee`; none in a store
+written before it was kept), the user's go-ahead (in memory, `GoAhead`: none, given at a
+generation over an entry, or lost with its cause not told again yet), the
 `RecordBaseUnread` events
 retained and the cause each names, and a record pending delivery under a certificate. P is
 the certificate the app presents, L the one its newest `identity.json` lists, S the one
@@ -506,13 +509,18 @@ The other inputs:
 |---|---|---|
 | a read that changes the cause to another | that cause | `RecordBaseUnread` for it |
 | a read that settles the base | no cause | nothing |
-| a read that leaves the cause, with no go-ahead lost | unchanged | nothing |
-| the go-ahead, `EntryUnverified` | go-ahead given | nothing |
+| a read that leaves the cause, with no go-ahead lost, and for `EntryUnverified` the entry held | unchanged | nothing |
+| a read that leaves the cause `EntryUnverified` over an entry other than the one held, or with none held | the cause unchanged; that entry held, with the event that tells it | `RecordBaseUnread` for it |
+| the go-ahead, `EntryUnverified`, naming the newest event told for the entry held | go-ahead given, at the generation followed, over that entry | nothing |
+| the go-ahead, `EntryUnverified`, naming another event of the store | unchanged (`Refusal::NotNow`: show the newest event and ask again) | nothing |
+| the go-ahead, `EntryUnverified`, no entry held (a store written before `rbasee`) | unchanged (`Refusal::NotNow`: read first, then answer the event it tells) | nothing |
+| the go-ahead, `EntryUnverified`, an entry held, naming an event of another store | unchanged (`Refusal::Usage`) | nothing |
 | the go-ahead, another cause | unchanged (`Refusal::Usage`) | nothing |
-| an acknowledgement of one event, or of all | those events go | nothing |
+| an acknowledgement of one event, or of all | those events go; the ID of the event told for the entry held still answers it | nothing |
 | a restore | no cause, no go-ahead; a fresh restore retains no event of it, and a restore in place keeps none of the store's | at its first read |
 
-The go-ahead is `Given` at a generation, and the gates pass it only at that generation;
+The go-ahead is `Given` at a generation over an entry, and the gates pass it only at that
+generation and while the entry held is that one;
 `Lost` closes them and names, once a commit tells it, the event that tells it. Ending one
 given arms a rebuild at once (`App::go_ahead_ends`), before anything that can be cut short.
 
@@ -521,9 +529,11 @@ The places the go-ahead is dropped, each a row:
 | Input | Next state | Told |
 |---|---|---|
 | a read whose entry verifies, or that shows no entry, before it takes anything the answer brings | go-ahead lost, then the cause the read settles, and no go-ahead once that commits | `RecordBaseUnread` for the cause it settles, even unchanged; nothing when the base settles |
-| a read whose entry doesn't verify | go-ahead kept | nothing |
-| a load | no go-ahead | `RecordBaseUnread` for the cause held, unless an event of exactly that cause is retained, which the load hands to the host |
-| the state rebuilt from the store without a load, as after a failed or unknown commit, with a go-ahead given or lost | go-ahead lost, kept lost across a rebuild that fails part way, and none once the event commits | `RecordBaseUnread` for the cause held, whatever events are retained |
+| a read whose entry doesn't verify, the one the go-ahead was given over | go-ahead kept | nothing |
+| a read whose entry doesn't verify, other than the one the go-ahead was given over | go-ahead lost, then that entry held, and no go-ahead once its event commits | `RecordBaseUnread` for `EntryUnverified`, with that entry: the user is asked again |
+| the receive key read (`App::own_directory_key`), unless it shows the entry the go-ahead was given over | go-ahead lost, rebuild due; it settles nothing, so the entry held stays | `RecordBaseUnread` for the cause held, at the next call's rebuild, for the entry held; the next read that takes the entry tells it again when it is another |
+| a load | no go-ahead | `RecordBaseUnread` for the cause held, unless the event told for the entry held is retained or, with no entry held, an event of exactly that cause, which the load hands to the host; a new event is the one the entry held then names |
+| the state rebuilt from the store without a load, as after a failed or unknown commit, with a go-ahead given or lost | go-ahead lost, kept lost across a rebuild that fails part way, and none once the event commits | `RecordBaseUnread` for the cause held, whatever events are retained; the entry held, if any, then names it |
 | the same, with no go-ahead | unchanged | as at a load |
 | a rebuild that fails or is interrupted before the event is kept, as when its read of the kept events fails | rebuild still due, go-ahead still lost | at the next call's rebuild: the rebuild is due until the cause is kept, and a commit arms it before it awaits |
 | the commit that tells it applied, its answer lost (`Unknown`) or its call dropped | go-ahead lost, naming that event; rebuild due | nothing more: the rebuild finds that event retained |
@@ -531,11 +541,15 @@ The places the go-ahead is dropped, each a row:
 
 The gates: signing is closed while the restore's key check is outstanding, while a cause
 is held that the go-ahead doesn't pass, or while L is a renewal the app refused; sending is
-closed for the last two. The gates pass only a go-ahead given at the generation followed:
-one lost closes them at once, before the event that tells it commits. A load and a rebuild
+closed for the last two. The gates pass only a go-ahead given at the generation followed
+and over the entry held: one lost closes them at once, before the event that tells it
+commits. A load and a rebuild
 tell it through `App::go_ahead_lost`; a generation followed ends it through
 `App::go_ahead_ends`, and the rebuild that arms tells it; a read ends it through
-`App::answer_ends_go_ahead`, and its settle tells the cause.
+`App::answer_ends_go_ahead`, unless it shows the entry the go-ahead was given over, and its
+settle tells the cause (the receive key read settles nothing: the rebuild tells it). The
+entry held (`rbasee`) commits with every event told for it, so a go-ahead names the entry
+through the event it answers (`App::build_on_held_record`).
 Three invariants hold, each tested over every row of these tables: while a gate is closed
 for a cause, an unacknowledged event of exactly that cause is retained or is told at the
 next load or rebuild; after every row that drops the go-ahead, the gate stays closed for
@@ -569,9 +583,9 @@ and classified, whichever step read it:
 
 An answer that names a change at the Dispatch (`Listed::NotCurrentHere`) resolves nothing.
 Three reads of the own directory take no answer for the entry and resolve nothing: the
-receive key read (`App::own_directory_key`), and the looks at the record shown
-(`dispatch_holds` at a conflict, `shown_record` for a renewal), which run only once the base
-is resolved.
+receive key read (`App::own_directory_key`), which only ends a go-ahead given over another
+entry ("The restored base"), and the looks at the record shown (`dispatch_holds` at a
+conflict, `shown_record` for a renewal), which run only once the base is resolved.
 
 The answer is taken as after a restore, deciding once at its start whether it settles the
 base (`settling` in `App::take_directory_cert`): `take_published_base` takes a later record
@@ -664,10 +678,12 @@ there, or failed, leaves. "Due" is a rebuild the next call runs, which tells the
 | Path | Awaits | Dropped or failed there |
 |---|---|---|
 | `App::ready_local`'s rebuild | keeping observations, reading the state, queueing the kept duties, `go_ahead_lost`'s read of the kept events and its commit | due: `reload` is cleared only after `go_ahead_lost` returns, and the go-ahead is lost from before the first await and set again on the state read |
-| `App::go_ahead_lost`'s commit | the store's write | applied: the go-ahead names the event, and the rebuild finds it; not applied: due |
+| `App::go_ahead_lost`'s commit | the store's write | applied: the go-ahead names the event, the entry held (`rbasee`) names it too, in the same commit, and the rebuild finds it; not applied: due |
 | `App::load` | `go_ahead_lost` | no app; the next load runs it again |
 | a directory answer whose entry verifies or is gone (`take_directory_cert`) | taking a newer own document, the published base, the listed certificate, `settle_base`'s commit | the go-ahead ended and due from before the first await; `settle_base` names its event before its commit |
-| a directory answer whose entry doesn't verify | the same | the go-ahead kept, nothing to tell |
+| a directory answer whose entry doesn't verify, the one the go-ahead was given over | the same | the go-ahead kept, nothing to tell |
+| a directory answer whose entry doesn't verify, another one | the same | as for an entry that verifies; `rbasee` commits with the event that tells the new entry, so applied, the entry and its event are kept together; not applied, the rebuild tells the entry still held with a new event, and the next read tells the new one |
+| the receive key read (`App::own_directory_key`), unless it shows the entry the go-ahead was given over | taking a newer own document | the go-ahead ended and due from before the first await; the rebuild tells the entry held |
 | a move's switch (`switch_over`) or a loss | the kept writes and lists, then `commit_followed_generation`'s commit | the go-ahead ended and due from before the generation changes in memory |
 | `App::build_on_held_record` | `ready_local` | nothing given yet |
 | any commit | the store's write | `reload` armed before it awaits |
