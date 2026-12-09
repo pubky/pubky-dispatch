@@ -690,6 +690,16 @@ impl App {
             if let OpKind::RecordPut(put) = kind {
                 pubky_dispatch_core::ops::check_permanent(put, self.state.meta.generation)
                     .map_err(|refused| Refusal::Usage(refused.reason))?;
+                if put.value_sealed.looks_like_delete()
+                    && self
+                        .collection_of(put)
+                        .is_some_and(|c| self.protocols.delete_forbidden(&c.name))
+                {
+                    return Err(Refusal::Usage(
+                        "protocol forbids deleting records in this collection".into(),
+                    )
+                    .into());
+                }
                 if !put.allows_writer(&self.state.cert) {
                     return Err(Refusal::Usage(
                         "Dispatch wire 6.2: the certificate lacks authority for this record write"

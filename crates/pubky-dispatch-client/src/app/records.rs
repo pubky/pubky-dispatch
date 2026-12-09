@@ -1517,6 +1517,19 @@ impl App {
     // ---------------------------------------------------------------------------------
     // Keys and local reads
 
+    /// The opaque collection ID for a canonical collection name under the app's naming key
+    /// (Dispatch wire 1.5).
+    ///
+    /// Pass the protocol's canonical name prefixed with its protocol root, as for kinds
+    /// (Dispatch spec 1, Dispatch wire 1.5), since the ID depends on the exact UTF-8 bytes.
+    pub fn collection_id(&self, name: &str) -> [u8; 32] {
+        pubky_dispatch_core::ident::collection_id(
+            &self.state.meta.identity,
+            &self.state.naming,
+            name,
+        )
+    }
+
     /// The record key of `target`, from the naming key and the collection's policy (Dispatch
     /// spec 13.3).
     ///
@@ -3801,6 +3814,47 @@ impl App {
         if unheld && evidence.cert.is_none() && time.is_some() {
             return Ok(Err(Refused::Unheld(collection)));
         }
+        let delete_forbidden = put.value_sealed.looks_like_delete()
+            && self.protocols.delete_forbidden(&collection.name);
+        // On a delete-forbidden collection, a proved delete by a writer whose certificates in
+        // force do not grant the write and delete scopes the policy requires (when the reader
+        // holds all such certificates) is service misbehaviour (Dispatch spec 10.3).
+        // Keep a removed writer's legitimate pre-removal delete (which may fail standing only
+        // due to a backdated `distrust_from`) and a newer certificate not yet in the held
+        // `identity.json` out of this alarm.
+        let excused_by_standing = |c: &AppCert| {
+            if !holds_write_role(c, put, time) || time.is_some_and(|t| c.expired_at(t)) {
+                return false;
+            }
+            match self.state.own_doc.standing(&writer, &c.hash()) {
+                Standing::Removed {
+                    distrust_from,
+                    until,
+                } => time.is_some_and(|t| t > distrust_from && until.is_none_or(|end| t < end)),
+                Standing::None => self
+                    .state
+                    .own_doc
+                    .listed_cert(&writer)
+                    .and_then(|listed| certs.known.iter().find(|k| k.hash() == listed))
+                    .is_none_or(|listed| c.issued_at() > listed.issued_at()),
+                Standing::Listed | Standing::RenewedOpen | Standing::RenewedClosed { .. } => false,
+            }
+        };
+        if delete_forbidden
+            && !unheld
+            && proven.is_some()
+            && !uniform_own
+            && !counts
+            && !certs
+                .view
+                .iter()
+                .chain(&certs.known)
+                .any(excused_by_standing)
+        {
+            return Ok(Err(Refused::Misbehaviour(
+                "Dispatch spec 10.3: proved delete without the required delete scope".into(),
+            )));
+        }
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
             if unheld {
                 return unnamed();
@@ -3858,6 +3912,14 @@ impl App {
         // take.
         if checked.is_none() {
             return Ok(Err(Refused::Ignored));
+        }
+        // The service obeyed Dispatch spec 10.3 (or the delete is unproved), so refuse the
+        // delete under the protocol's rule without raising the rollback alarm, keeping the
+        // held copy and following the refused write's version (Dispatch spec 8.2, 10.3).
+        if delete_forbidden {
+            return invalid(
+                "Dispatch spec 10.3: protocol forbids deleting records in this collection",
+            );
         }
         // Step 7: the content.
         let content = match put
@@ -5184,6 +5246,12 @@ impl App {
     ) -> Result<(Vec<Condition>, OpKind), AppError> {
         self.refuse_when_stopped()?;
         self.may_write_own()?;
+        if value.is_none() && self.protocols.delete_forbidden(&collection.name) {
+            return Err(Refusal::Usage(
+                "protocol forbids deleting records in this collection".into(),
+            )
+            .into());
+        }
         refuse_non_json(value)?;
         let epoch = self.state.own_doc.data_epoch();
         if self

@@ -86,6 +86,8 @@ struct Seen {
     disposition: Option<SenderDisposition>,
     /// The condition the context named on `inbox`, in the record modes.
     condition: Option<Condition>,
+    reconcile_mode: bool,
+    chain_gap: bool,
 }
 
 type DeliveryCheck =
@@ -241,6 +243,8 @@ impl Protocol for ApiProtocol {
             invite_code_hash: message.receipt.invite_code_hash,
             disposition: cx.sender_disposition(&message.sender).ok(),
             condition: None,
+            reconcile_mode: cx.reconcile_mode(),
+            chain_gap: cx.chain_gap(),
         };
         {
             let mut reject = self.reject.lock().unwrap();
@@ -10164,4 +10168,83 @@ fn test_receive_runs_on_a_one_mebibyte_stack() {
             assert!(!protocol.seen().is_empty());
         });
     }
+}
+
+#[tokio::test]
+async fn test_delivery_view_derives_opaque_collection_id_and_record_key() {
+    let w = World::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut app = join(&w, &protocol, "wallet").await;
+    let target = inbox();
+    let expected_cid = app.collection_id(&target.collection.name);
+    let expected_key = app.record_key(&target).unwrap();
+    let expected_blind = app
+        .naming_key()
+        .record_blind(&expected_cid, &target.natural_key);
+    let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checked_cb = Arc::clone(&checked);
+    let target_cb = target.clone();
+    *protocol.delivery_check.lock().unwrap() = Some(Arc::new(move |delivery| {
+        assert_eq!(
+            delivery.collection_id(&target_cb.collection.name),
+            expected_cid
+        );
+        assert_eq!(
+            delivery.record_blind(&expected_cid, &target_cb.natural_key),
+            expected_blind
+        );
+        assert_eq!(delivery.record_key(&target_cb).unwrap(), expected_key);
+        checked_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(true)
+    }));
+    app.send(OutgoingMessage::new(
+        w.bob.public(),
+        "sample.note",
+        json!({ "text": "hi" }).as_object().unwrap().clone(),
+    ))
+    .await
+    .unwrap();
+    assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn test_receive_context_reports_reconcile_mode_and_chain_gap() {
+    let w = World::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut app = join(&w, &protocol, "wallet").await;
+
+    // Normal state: neither reconcile_mode nor chain_gap is set.
+    assert!(!app.reconcile_mode());
+    assert!(!app.chain_gap());
+    w.note(app.app_id(), "normal");
+    app.receive(None).await.unwrap();
+    let first = protocol.seen().pop().unwrap();
+    assert!(!first.reconcile_mode);
+    assert!(!first.chain_gap);
+
+    // Chain gap without restore: both reconcile_mode and chain_gap are true.
+    app.state.chain.as_mut().unwrap().gap = Some((1, 2));
+    assert!(app.reconcile_mode());
+    assert!(app.chain_gap());
+    w.note(app.app_id(), "with-gap");
+    app.receive(None).await.unwrap();
+    let with_gap = protocol.seen().pop().unwrap();
+    assert!(with_gap.reconcile_mode);
+    assert!(with_gap.chain_gap);
+
+    // Restore reconcile mode without a chain gap: reconcile_mode is true, chain_gap is false.
+    app.state.chain.as_mut().unwrap().gap = None;
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut restored = App::restore(w.env_on(store), protocol.clone(), config(), &backup)
+        .await
+        .unwrap();
+    assert!(restored.reconcile_mode());
+    assert!(!restored.chain_gap());
+    w.note(restored.app_id(), "restored");
+    restored.receive(None).await.unwrap();
+    let after_restore = protocol.seen().pop().unwrap();
+    assert!(after_restore.reconcile_mode);
+    assert!(!after_restore.chain_gap);
 }

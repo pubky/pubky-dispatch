@@ -397,6 +397,9 @@ impl<'a> RestoreContext<'a> {
     }
 
     /// The collection ID for a canonical name under the authenticated naming key (Dispatch wire 1.5).
+    ///
+    /// Pass the protocol's canonical name prefixed with its protocol root, as for kinds
+    /// (Dispatch spec 1, Dispatch wire 1.5), since the ID depends on the exact UTF-8 bytes.
     pub fn collection_id(&self, name: &str) -> [u8; 32] {
         pubky_dispatch_core::ident::collection_id(&self.identity, self.naming, name)
     }
@@ -404,6 +407,16 @@ impl<'a> RestoreContext<'a> {
     /// The record blind for a natural key in this collection (Dispatch wire 1.5).
     pub fn record_blind(&self, collection: &[u8; 32], natural_key: &[u8]) -> [u8; 32] {
         self.naming.record_blind(collection, natural_key)
+    }
+
+    /// Derive the physical record key of `target` under the authenticated naming key
+    /// (Dispatch spec 13.3).
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::InvalidData`] for a policy whose write scopes aren't sorted and unique.
+    pub fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32], AppError> {
+        target.key_with(&self.identity, self.naming)
     }
 
     /// `blind(input)` under the backup's naming key (Dispatch wire 1.5), as
@@ -486,6 +499,18 @@ impl<'a> ReceiveContext<'a> {
         self.state.service_time.map(|time| time.highest_ms)
     }
 
+    /// Whether the app is in reconcile mode: after a restore, or with continuity unverified
+    /// (Dispatch spec 8.3, 12.4), as [`super::App::reconcile_mode`].
+    pub fn reconcile_mode(&self) -> bool {
+        self.state.restore.as_ref().is_some_and(|r| r.reconcile) || self.chain_gap()
+    }
+
+    /// Whether the app's verified chain currently has a continuity gap (Dispatch spec 8.3), as
+    /// [`super::App::chain_gap`].
+    pub fn chain_gap(&self) -> bool {
+        self.state.chain.as_ref().is_some_and(|c| c.gap.is_some())
+    }
+
     /// Compare two feed positions in feed order, `None` where the app can't tell, as
     /// [`super::App::received_order`] does.
     pub fn received_order(
@@ -516,6 +541,19 @@ impl<'a> ReceiveContext<'a> {
             None => Ok(None),
             Some(bytes) => decode(&bytes).map(Some),
         }
+    }
+
+    /// The opaque collection ID for a canonical collection name under the app's naming key
+    /// (Dispatch wire 1.5).
+    ///
+    /// Pass the protocol's canonical name prefixed with its protocol root, as for kinds
+    /// (Dispatch spec 1, Dispatch wire 1.5), since the ID depends on the exact UTF-8 bytes.
+    pub fn collection_id(&self, name: &str) -> [u8; 32] {
+        pubky_dispatch_core::ident::collection_id(
+            &self.state.meta.identity,
+            &self.state.naming,
+            name,
+        )
     }
 
     /// The record key of `target`, from the naming key and the collection's policy (Dispatch
@@ -840,6 +878,12 @@ impl<'a> ReceiveContext<'a> {
     ) -> Result<[u8; 32], AppError> {
         self.room()?;
         super::records::refuse_foreign_collection(self.protocols, self.name, member)?;
+        if value.is_none() && self.protocols.delete_forbidden(&member.name) {
+            return Err(Refusal::Usage(
+                "protocol forbids deleting records in this collection".into(),
+            )
+            .into());
+        }
         super::records::refuse_non_json(value)?;
         if let Some(value) = value {
             let seen = self.record_seen(&key)?;
