@@ -5969,7 +5969,7 @@ async fn test_kept_batch_unstamped_after_a_crash_was_never_sent() {
 // -------------------------------------------------------------------------------------
 // The page's commit: effects and calls at the bound, and entries stored after them
 
-/// The sample protocol, whose note `fill` writes local values at the bound, `huge…` writes
+/// The sample protocol, whose note `fill` writes local values at the bound, `huge...` writes
 /// more than the bound (stored and passed), and whose missed-entries call answers with
 /// `missed` bytes of local writes, after failing `missed_fails` times.
 #[derive(Default)]

@@ -491,7 +491,7 @@ impl Protocol for ItemsProtocol {
         {
             return Some("sample: a forbidden item".to_owned());
         }
-        let pad = "é".repeat(*self.pad.lock().unwrap());
+        let pad = "\u{e9}".repeat(*self.pad.lock().unwrap());
         ids(seen)
             .iter()
             .any(|id| !held.contains(id))

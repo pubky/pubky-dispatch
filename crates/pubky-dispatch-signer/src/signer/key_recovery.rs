@@ -720,7 +720,7 @@ impl Signer {
                     .observe_account()
                     .await?;
                 // A zero mark can also answer not hosted. Only a later completed erasure
-                // of the selected lifetime ends its pending retry (Dispatch account binding 2–3).
+                // of the selected lifetime ends its pending retry (Dispatch account binding 2-3).
                 let ended = current.body().store_id == observed.body().store_id
                     && current.body().erased_at > observed.body().erased_at
                     && current.body().erased_at >= observed.body().created;
