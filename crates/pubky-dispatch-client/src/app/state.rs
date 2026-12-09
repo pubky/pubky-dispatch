@@ -100,10 +100,7 @@ pub(crate) mod key {
     /// The accepted kinds an unsigned edit asked, held aside as the members are.
     pub(crate) const RECORD_HELD_ACCEPTS: &str = "rhelda";
     pub(crate) const RECORD_BASE: &str = "rbase";
-    /// The entry that doesn't verify a read left the base unread over, with the event that
-    /// told it (`rbasee`, [`super::BaseEntry`]): kept only beside `rbase` holding
-    /// `EntryUnverified`, written in the commit of every event told for that entry, and
-    /// deleted in the commit that deletes `rbase` or changes its cause.
+    /// The entry that doesn't verify the base is unread over ([`super::BaseEntry`]).
     pub(crate) const RECORD_BASE_ENTRY: &str = "rbasee";
     /// The protocols a member change the read after a load took is owed to, told in feed
     /// order once each can be (`renewal.rs`, `App::tell_owed_member_changes`).
@@ -704,6 +701,11 @@ pub(crate) struct RestoreState {
 /// unread over ([`super::events::RecordBaseCause::EntryUnverified`]), and the newest
 /// [`super::events::AppEvent::RecordBaseUnread`] told for it. The user's go-ahead answers
 /// that event, and holds for that entry only (Dispatch spec 4.2, 12.4).
+///
+/// Kept only beside `rbase` holding `EntryUnverified`: written in the commit of every event
+/// told for that entry, and deleted in the commit that deletes `rbase` or changes its cause.
+/// A load reads it only beside `EntryUnverified` and ignores it elsewhere. A store written
+/// before it was kept has none: no go-ahead is taken then until a read tells the entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BaseEntry {
     /// The entry's digest: a local comparison key, never sent.

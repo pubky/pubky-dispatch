@@ -30,10 +30,10 @@ use pubky_dispatch_core::sig::SignedDoc;
 use super::chain::ChainView;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
-use super::renewal::OwnDirectory;
 use super::state::{Device, HeldKey, KnownKid, RegStatus, Registration, Rotation, Tx, key};
 use super::{App, AppError, DeviceKeys, HeldKeyOut, UserConfirmed};
 use crate::client::Batch;
+use crate::client::answers::OwnDirectory;
 use crate::error::ClientError;
 
 /// What [`App::own_directory_key`] read from the own directory.

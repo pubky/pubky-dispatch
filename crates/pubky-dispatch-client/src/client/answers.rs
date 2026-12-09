@@ -6,8 +6,6 @@
 //! item's proof, stay signed documents here; documents of the account's own identity that
 //! the client can check alone are verified into the core's types.
 
-use std::collections::BTreeMap;
-
 use pubky_dispatch_core::admission::PeerEntry;
 use pubky_dispatch_core::chain::{ItemType, SignedHead, Stub, TransitionProof};
 use pubky_dispatch_core::claims::ClaimView;
@@ -707,33 +705,36 @@ pub struct Directory {
 }
 
 /// What identifies the content of a directory entry: [`Obj::digest`] of the entry as the
-/// answer carried it. Two reads that show the same content give the same digest.
+/// answer carried it. The parse is strict JSON, with no member name twice and integers only
+/// (Dispatch wire 1.1), so two reads that show the same content give the same digest
+/// whatever its spacing, member order or escapes, and other content another.
 pub(crate) type EntryDigest = [u8; 32];
 
-/// The entries a directory left out of `apps` ([`Directory::skipped`]), each App ID with
-/// the [`EntryDigest`] of the entry that didn't verify.
-#[derive(Debug)]
-pub(crate) struct SkippedEntries(BTreeMap<[u8; 16], EntryDigest>);
-
-impl SkippedEntries {
-    /// The digest of the entry of `app_id` that didn't verify; `None` when the directory has
-    /// no entry of it or its entry verified.
-    pub(crate) fn get(&self, app_id: &[u8; 16]) -> Option<EntryDigest> {
-        self.0.get(app_id).copied()
-    }
+/// An answer of the app's own directory (Dispatch wire 7.4.10), with the signed head it
+/// must carry (Dispatch wire 7.1).
+pub(crate) struct OwnDirectory {
+    /// The directory.
+    pub(crate) directory: Directory,
+    /// The signed head the answer carried (Dispatch wire 7.1).
+    pub(crate) head: SignedHead,
+    /// The [`EntryDigest`] of the app's own entry when it is there and doesn't verify:
+    /// what tells one such entry from another.
+    pub(crate) unverified: Option<EntryDigest>,
 }
 
 impl Directory {
-    /// Read a directory, with the digest of each entry left out. One that names an App ID
-    /// twice is refused whole (Dispatch wire 7.4.10 "Each App ID once").
-    pub(crate) fn read_with_skipped(
+    /// Read a directory. One that names an App ID twice is refused whole (Dispatch wire
+    /// 7.4.10 "Each App ID once"). With `digest_of`, also the [`EntryDigest`] of that App
+    /// ID's entry when it is there and doesn't verify; with `None`, no digest is computed.
+    pub(crate) fn read(
         o: Obj<'_>,
         account: &[u8; 32],
-    ) -> Result<(Self, SkippedEntries), ClientError> {
+        digest_of: Option<[u8; 16]>,
+    ) -> Result<(Self, Option<EntryDigest>), ClientError> {
         let identity = IdentityDoc::verify(&o.doc("identity")?, account)?;
         let mut apps: Vec<DirectoryApp> = Vec::new();
         let mut skipped: Vec<[u8; 16]> = Vec::new();
-        let mut digests = BTreeMap::new();
+        let mut digest = None;
         let mut seen = std::collections::HashSet::new();
         for a in o.required_objects("apps")? {
             // An entry without an App ID that reads can't be named; it is left out.
@@ -749,7 +750,9 @@ impl Directory {
                 Ok(app) => apps.push(app),
                 Err(_) => {
                     skipped.push(app_id);
-                    digests.insert(app_id, a.digest()?);
+                    if digest_of == Some(app_id) {
+                        digest = Some(a.digest()?);
+                    }
                 }
             }
         }
@@ -761,7 +764,7 @@ impl Directory {
             apps_version: o.u64("apps_version")?,
             known_version: o.opt_u64("known_version")?,
         };
-        Ok((directory, SkippedEntries(digests)))
+        Ok((directory, digest))
     }
 
     /// One app of the directory, its record verified for `account` and its receive key
@@ -1307,10 +1310,7 @@ mod tests {
     use pubky_dispatch_core::chain::{ChainTip, ZERO_HASH};
     use pubky_dispatch_core::enc::zbase32_encode;
     use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
-    use pubky_dispatch_core::records::{
-        AppCert, AppCertBody, AppRecordBody, DEFAULT_CERT_LIFETIME_MS, IdentityBody,
-        IdentityPolicy, Inbox,
-    };
+    use pubky_dispatch_core::records::{AppRecordBody, IdentityBody, IdentityPolicy, Inbox};
     use pubky_dispatch_core::time::rfc3339;
 
     const ACCOUNT_SECRET: [u8; 32] = [1; 32];
@@ -1647,10 +1647,10 @@ mod tests {
             "directory_version": 1, "apps_version": 1
         });
         requires(&directory, "/apps", |value| {
-            let (directory, skipped) =
-                Directory::read_with_skipped(Obj::of(value, "directory")?, &account())?;
+            let (directory, digest) =
+                Directory::read(Obj::of(value, "directory")?, &account(), Some([3; 16]))?;
             assert_eq!(directory.skipped, [[3; 16]]);
-            assert!(skipped.get(&[3; 16]).is_some());
+            assert!(digest.is_some());
             Ok(())
         });
     }
@@ -1659,17 +1659,11 @@ mod tests {
     fn verifying_record() -> ([u8; 16], Value) {
         let identity = IdentityKey::from_secret(ACCOUNT_SECRET);
         let keys = AppKeys::from_secrets([8; 32], [9; 32]);
-        let cert = AppCert::issue(
+        let cert = crate::testing::issue_cert(
             &identity,
-            AppCertBody::new(
-                account(),
-                keys.signing_public(),
-                keys.bundle_public(),
-                vec!["tasks".into()],
-                &[],
-                AT,
-                AT + DEFAULT_CERT_LIFETIME_MS,
-            ),
+            &keys,
+            &crate::testing::AppSpec::new(&["tasks"]),
+            AT,
         )
         .unwrap();
         let record = AppRecord::sign(&keys, AppRecordBody::new(&cert, Vec::new(), AT)).unwrap();
@@ -1679,20 +1673,21 @@ mod tests {
         )
     }
 
-    /// Read a directory from the exact text of its `apps` entries.
-    fn read_entries(apps: &str) -> (Directory, SkippedEntries) {
+    /// Read a directory from the exact text of its `apps` entries, with the digest of the
+    /// entry of `digest_of`.
+    fn read_entries(apps: &str, digest_of: Option<[u8; 16]>) -> (Directory, Option<EntryDigest>) {
         let text = format!(
             r#"{{"identity":{},"apps":[{apps}],"directory_version":1,"apps_version":1}}"#,
             identity_value()
         );
         let value: Value = pubky_dispatch_core::json::parse_json(text.as_bytes()).unwrap();
-        Directory::read_with_skipped(Obj::of(&value, "directory").unwrap(), &account()).unwrap()
+        Directory::read(Obj::of(&value, "directory").unwrap(), &account(), digest_of).unwrap()
     }
 
     /// The digest of the one entry, of App ID `[3; 16]`, of the directory whose `apps`
     /// is `apps`.
     fn skipped_digest(apps: &str) -> EntryDigest {
-        read_entries(apps).1.get(&[3; 16]).unwrap()
+        read_entries(apps, Some([3; 16])).1.unwrap()
     }
 
     #[test]
@@ -1707,6 +1702,10 @@ mod tests {
             r#"{{ "record": {{ "sig": "AA", "body": "e\u0033\u0030" }}, "app_id": "{id}" }}"#
         );
         assert_eq!(skipped_digest(&reordered), digest);
+        // No digest is computed when none is asked for.
+        let (directory, none) = read_entries(&entry, None);
+        assert_eq!(directory.skipped, [[3; 16]]);
+        assert_eq!(none, None);
     }
 
     #[test]
@@ -1724,7 +1723,7 @@ mod tests {
         let id = zbase32_encode(&app_id);
         let with_key = |key: &str| {
             let apps = format!(r#"{{"app_id":"{id}","record":{record},"receive_key":{key}}}"#);
-            read_entries(&apps).1.get(&app_id).unwrap()
+            read_entries(&apps, Some(app_id)).1.unwrap()
         };
         assert_ne!(
             with_key(r#"{"body":"e30","sig":"AA"}"#),
@@ -1732,11 +1731,13 @@ mod tests {
             "another receive key record"
         );
         // An entry that verifies has no digest.
-        let (directory, skipped) =
-            read_entries(&format!(r#"{{"app_id":"{id}","record":{record}}}"#));
+        let (directory, digest) = read_entries(
+            &format!(r#"{{"app_id":"{id}","record":{record}}}"#),
+            Some(app_id),
+        );
         assert_eq!(directory.apps.len(), 1);
         assert!(directory.skipped.is_empty());
-        assert_eq!(skipped.get(&app_id), None);
+        assert_eq!(digest, None);
     }
 
     #[test]

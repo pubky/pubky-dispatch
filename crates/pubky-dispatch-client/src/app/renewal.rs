@@ -13,7 +13,6 @@
 
 use std::collections::BTreeMap;
 
-use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind};
 use pubky_dispatch_core::records::{
@@ -28,10 +27,10 @@ use super::events::{AppEvent, Duty, RecordBaseCause};
 use super::next_body::{CertBody, NextBody};
 use super::own_record::{RecordExpiries, RecordExpiry};
 use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMembers};
-use super::state::{BaseEntry, PendingRecord, Tx, key};
+use super::state::{PendingRecord, Tx, key};
 use super::{App, AppError, GoAhead, Publication};
 use crate::client::Batch;
-use crate::client::answers::{Directory, EntryDigest};
+use crate::client::answers::{EntryDigest, OwnDirectory};
 use crate::error::ClientError;
 
 /// The signed renewal and the feed position at which its widening belongs. Its
@@ -1166,17 +1165,13 @@ impl App {
     /// A directory can carry the newer identity-signed document that its head sends us
     /// to (Dispatch wire 7.1, 7.4.10). Both certificate readers stop at that document.
     pub(super) async fn read_own_directory(&mut self) -> Result<OwnDirectory, AppError> {
-        let result = self.client.own_directory().await;
+        let result = self.client.own_directory(self.state.meta.app_id).await;
         let later = Box::pin(self.observe_own_answer()).await?;
-        let (directory, skipped, head) = self.take_answer(result, true).await?;
-        if later.is_some_and(|generation| directory.identity.generation() != generation) {
+        let own = self.take_answer(result, true).await?;
+        if later.is_some_and(|generation| own.directory.identity.generation() != generation) {
             return Err(Self::later_generation_answer());
         }
-        Ok(OwnDirectory {
-            directory,
-            head,
-            unverified: skipped.get(&self.state.meta.app_id),
-        })
+        Ok(own)
     }
 
     /// Take a directory answer for the app's own entry: the newer own `identity.json` it
@@ -1368,22 +1363,20 @@ impl App {
         match cause {
             Some(cause) => {
                 tx.put(key::RECORD_BASE, &cause)?;
-                let told = self.keep_duty_numbered(&mut tx, Duty::RecordBaseUnread { cause })?;
+                // The entry, in the commit of the event told for it: a go-ahead answers that
+                // event alone.
+                let (told, kept) = self.tell_base_unread(&mut tx, cause, unverified)?;
+                entry = kept;
                 if lost {
                     // Should this commit apply but answer otherwise, the rebuild finds it.
                     self.state.go_ahead = GoAhead::Lost { told: Some(told) };
                 }
-                // The entry, in the commit of the event told for it: a go-ahead answers that
-                // event alone.
-                if cause == RecordBaseCause::EntryUnverified {
-                    entry = unverified.map(|digest| BaseEntry { digest, told });
-                }
             }
             None => tx.delete(key::RECORD_BASE)?,
         }
-        match &entry {
-            Some(entry) => tx.put(key::RECORD_BASE_ENTRY, entry)?,
-            None => tx.delete(key::RECORD_BASE_ENTRY)?,
+        // Any other cause, or a base settled: no entry is kept.
+        if entry.is_none() {
+            tx.delete(key::RECORD_BASE_ENTRY)?;
         }
         self.commit(tx).await?;
         self.state.base_unread = cause;
@@ -1441,17 +1434,6 @@ enum Held {
     Conflict(u64),
     /// Another record, one ahead of the clock tolerance, or none.
     Other,
-}
-
-/// An answer of the app's own directory ([`App::read_own_directory`]).
-pub(crate) struct OwnDirectory {
-    /// The directory.
-    pub(crate) directory: Directory,
-    /// The signed head the answer carried (Dispatch wire 7.1).
-    pub(crate) head: SignedHead,
-    /// The [`EntryDigest`] of the app's own entry when it is there and doesn't verify:
-    /// what tells one such entry from another.
-    pub(crate) unverified: Option<EntryDigest>,
 }
 
 /// What [`App::take_listed_cert`] found.

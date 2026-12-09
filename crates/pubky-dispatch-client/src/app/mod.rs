@@ -770,6 +770,21 @@ pub(crate) enum GoAhead {
     },
 }
 
+impl GoAhead {
+    /// Whether this is a go-ahead given at `generation` over `entry`: only
+    /// [`GoAhead::Given`] with that generation and that very entry. No entry (`None`) is
+    /// never covered.
+    pub(crate) fn covers(&self, generation: u64, entry: Option<EntryDigest>) -> bool {
+        match self {
+            GoAhead::Given {
+                generation: given_at,
+                entry: given_over,
+            } => *given_at == generation && entry == Some(*given_over),
+            GoAhead::None | GoAhead::Lost { .. } => false,
+        }
+    }
+}
+
 /// The app's state in memory, as the store holds it.
 #[derive(Clone, Debug)]
 pub(crate) struct AppState {
@@ -824,10 +839,7 @@ pub(crate) struct AppState {
     /// The renewed certificate the app refused (`cert/refused`), as stored: kept here so the
     /// gates where a record is signed or sent read it. One that doesn't read names nothing.
     pub(crate) cert_refused: Option<String>,
-    /// With `base_unread` at [`RecordBaseCause::EntryUnverified`], the entry a read left the
-    /// base unread over and the event told for it (`rbasee`); `None` for any other cause,
-    /// and for a store written before it was kept, where no go-ahead is taken until a read
-    /// tells the entry.
+    /// The entry that doesn't verify the base is unread over (`rbasee`, [`BaseEntry`]).
     pub(crate) base_entry: Option<BaseEntry>,
     /// The user's go-ahead to build on the record held over an entry that didn't verify
     /// ([`App::build_on_held_record`]), bound to that entry. In memory only; every place

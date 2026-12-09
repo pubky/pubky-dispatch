@@ -42,12 +42,9 @@ impl<'a> Obj<'a> {
             .ok_or_else(|| ClientError::InvalidResponse(format!("{what} isn't a JSON object")))
     }
 
-    /// The `hash` of the object's content: the object as parsed, encoded again with its
-    /// members sorted by name. A local key that tells whether two answers carried the same
-    /// content; never sent or signed, and never a document hash, which covers the exact
-    /// bytes (Dispatch wire 1.1 "Exact bytes"). The parse is strict JSON, with no member
-    /// name twice and integers only (Dispatch wire 1.1), so the same content gives the same
-    /// key whatever its spacing, member order or escapes, and other content another.
+    /// The `hash` of the object as parsed, encoded again with its members sorted by name: a
+    /// local comparison key, never sent or signed, and never a document hash, which covers
+    /// the exact bytes (Dispatch wire 1.1 "Exact bytes").
     pub(crate) fn digest(&self) -> Result<[u8; 32], ClientError> {
         serde_json::to_vec(self.map)
             .map(|bytes| hash(&bytes))

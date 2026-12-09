@@ -811,12 +811,10 @@ impl App {
     /// at the generation the app follows, over the entry held (`rbasee`). `rbase` stays until
     /// a read settles it.
     pub(super) fn base_unread_now(&self) -> Option<RecordBaseCause> {
-        let passes = self.state.base_entry.map(|entry| GoAhead::Given {
-            generation: self.state.meta.generation,
-            entry: entry.digest,
-        });
+        let held = self.state.base_entry.map(|entry| entry.digest);
+        let passes = self.state.go_ahead.covers(self.state.meta.generation, held);
         match self.state.base_unread {
-            Some(RecordBaseCause::EntryUnverified) if passes == Some(self.state.go_ahead) => None,
+            Some(RecordBaseCause::EntryUnverified) if passes => None,
             cause => cause,
         }
     }
@@ -993,12 +991,8 @@ impl App {
         });
         if !told {
             let mut tx = self.tx()?;
-            let n =
-                self.keep_duty_numbered(&mut tx, super::events::Duty::RecordBaseUnread { cause })?;
-            let entry = entry.map(|entry| BaseEntry { told: n, ..entry });
-            if let Some(entry) = &entry {
-                tx.put(key::RECORD_BASE_ENTRY, entry)?;
-            }
+            let (n, entry) =
+                self.tell_base_unread(&mut tx, cause, entry.map(|entry| entry.digest))?;
             if self.state.go_ahead != GoAhead::None {
                 self.state.go_ahead = GoAhead::Lost { told: Some(n) };
             }
@@ -1007,6 +1001,29 @@ impl App {
         }
         self.state.go_ahead = GoAhead::None;
         Ok(())
+    }
+
+    /// Tell the base unread for `cause` in `tx` ([`AppEvent::RecordBaseUnread`]), and with
+    /// [`RecordBaseCause::EntryUnverified`] and the entry's digest, keep that entry beside
+    /// it in the same commit (`rbasee`, [`BaseEntry`]): no event for an entry that doesn't
+    /// verify is told without what names that entry, so a go-ahead answers it alone.
+    /// Returns the event's ID counter and the entry kept, which the caller sets in memory
+    /// once the commit is done.
+    pub(super) fn tell_base_unread(
+        &mut self,
+        tx: &mut Tx,
+        cause: RecordBaseCause,
+        unverified: Option<EntryDigest>,
+    ) -> Result<(u64, Option<BaseEntry>), AppError> {
+        let told = self.keep_duty_numbered(tx, super::events::Duty::RecordBaseUnread { cause })?;
+        let entry = match (cause, unverified) {
+            (RecordBaseCause::EntryUnverified, Some(digest)) => Some(BaseEntry { digest, told }),
+            _ => None,
+        };
+        if let Some(entry) = &entry {
+            tx.put(key::RECORD_BASE_ENTRY, entry)?;
+        }
+        Ok((told, entry))
     }
 
     /// End a go-ahead given, at once, before anything that could be cut short: the gates
@@ -1026,9 +1043,11 @@ impl App {
     /// the answer's own); one verifying, absent or another that doesn't verify ends it, and
     /// the settle that follows tells it ([`App::settle_base`], Dispatch spec 4.2).
     pub(super) fn answer_ends_go_ahead(&mut self, unverified: Option<EntryDigest>) {
-        match self.state.go_ahead {
-            GoAhead::Given { entry, .. } if unverified == Some(entry) => {}
-            _ => self.go_ahead_ends(),
+        // A go-ahead given is at the generation the app follows: it ends before that
+        // generation changes in memory, so comparing it here changes nothing.
+        let generation = self.state.meta.generation;
+        if !self.state.go_ahead.covers(generation, unverified) {
+            self.go_ahead_ends();
         }
     }
 

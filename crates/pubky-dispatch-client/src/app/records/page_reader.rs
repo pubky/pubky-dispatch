@@ -5,9 +5,9 @@ use pubky_dispatch_core::ops::{OpKind, Position, SignedOp};
 use serde::{Deserialize, Serialize};
 
 use super::{FeedPosition, ListProgress, position, serde_b64};
-use crate::app::renewal::{Listed, OwnDirectory};
+use crate::app::renewal::Listed;
 use crate::app::{App, AppError};
-use crate::client::answers::{FeedItem, FeedQuery};
+use crate::client::answers::{FeedItem, FeedQuery, OwnDirectory};
 
 pub(super) const READER_RENEWAL: &str = "record_reader_renewal";
 

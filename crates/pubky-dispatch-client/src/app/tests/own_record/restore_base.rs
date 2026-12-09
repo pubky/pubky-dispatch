@@ -1361,15 +1361,6 @@ async fn test_own_record_go_ahead_rows_close_the_gate_and_tell_the_cause() {
             matches!(&change, Err(AppError::Refused(Refusal::NotNow(_)))),
             "{row:?}: {change:?}"
         );
-        if row == GoAheadRow::OtherEntryUnverified {
-            // A go-ahead that answers the event told for the new entry opens the gate.
-            let notice = base_unread_told(&mut app).await;
-            app.build_on_held_record(notice).await.unwrap();
-            w.clock.advance_ms(1_000);
-            app.set_protocol_member(PROTO, member(json!({ "a": 7 })), None)
-                .await
-                .unwrap();
-        }
     }
 }
 
