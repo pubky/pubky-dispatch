@@ -1485,6 +1485,84 @@ async fn test_own_record_go_ahead_over_a_store_without_its_entry_waits_for_a_rea
 }
 
 #[tokio::test]
+async fn test_own_record_load_drops_an_entry_identity_that_does_not_decode() {
+    // `rbase` holds `EntryUnverified` and `rbasee` is there but doesn't read (a damaged
+    // row). The load goes on as for a store without it: no go-ahead is taken, for the
+    // retained event's ID either, until a read tells the entry with a new event and writes
+    // `rbasee` again.
+    let w = World::new();
+    let (app, backup) = backed_up(&w).await;
+    let id = app.app_id();
+    drop(app);
+    unverifiable_entry(&w, id);
+    let store = Arc::new(MemoryStore::new());
+    let mut restored = App::restore(
+        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        publishing(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    let retained = base_unread_told(&mut restored).await;
+    let mut bytes = restored
+        .reader()
+        .get_raw(key::RECORD_BASE_ENTRY.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    bytes.truncate(bytes.len() - 2);
+    let mut tx = restored.tx().unwrap();
+    tx.put_raw(key::RECORD_BASE_ENTRY, bytes).unwrap();
+    restored.commit(tx).await.unwrap();
+    assert!(matches!(
+        restored
+            .reader()
+            .get::<BaseEntry>(key::RECORD_BASE_ENTRY)
+            .await,
+        Err(AppError::Store(StoreError::Corrupt))
+    ));
+    drop(restored);
+
+    let puts = w.app_puts();
+    let mut app = w
+        .load_publishing_on(Arc::clone(&store) as Arc<dyn StateStore>, id)
+        .await;
+    assert_eq!(
+        app.state.base_unread,
+        Some(RecordBaseCause::EntryUnverified)
+    );
+    assert_eq!(app.state.base_entry, None);
+    assert_eq!(base_unread_told(&mut app).await, retained);
+    not_now(
+        app.build_on_held_record(retained).await,
+        "read (receive) first",
+    );
+    let change = member(json!({ "a": 2 }));
+    not_now(
+        app.set_protocol_member(PROTO, change.clone(), None).await,
+        "build_on_held_record",
+    );
+    assert_eq!(w.app_puts(), puts);
+
+    w.clock.advance_ms(1_000);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(causes(report.events), [RecordBaseCause::EntryUnverified]);
+    let told = base_unread_told(&mut app).await;
+    assert!(told.counter() > retained.counter());
+    let (cause, entry) = stored_base(&app).await;
+    assert_eq!(cause, Some(RecordBaseCause::EntryUnverified));
+    assert_eq!(entry.map(|entry| entry.told), Some(told.counter()));
+    assert_eq!(entry, app.state.base_entry);
+    app.build_on_held_record(told).await.unwrap();
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(PROTO, change, None).await.unwrap();
+    assert_eq!(w.app_puts(), puts + 1);
+    assert_eq!(w.held(id).as_ref(), Some(app.record()));
+}
+
+#[tokio::test]
 async fn test_own_record_base_entry_goes_with_its_cause() {
     // `rbasee` is kept only beside `rbase` holding `EntryUnverified`: a cause that changes
     // deletes it, and so does a base settled. A load reads it only beside that cause, and

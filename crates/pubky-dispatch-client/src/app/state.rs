@@ -705,7 +705,8 @@ pub(crate) struct RestoreState {
 /// Kept only beside `rbase` holding `EntryUnverified`: written in the commit of every event
 /// told for that entry, and deleted in the commit that deletes `rbase` or changes its cause.
 /// A load reads it only beside `EntryUnverified` and ignores it elsewhere. A store written
-/// before it was kept has none: no go-ahead is taken then until a read tells the entry.
+/// before it was kept has none: no go-ahead is taken then until a read tells the entry. A
+/// load takes one that doesn't read as none, and that read writes it again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BaseEntry {
     /// The entry's digest: a local comparison key, never sent.

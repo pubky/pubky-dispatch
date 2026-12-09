@@ -1653,7 +1653,16 @@ impl App {
         let base_unread: Option<RecordBaseCause> = reader.get(key::RECORD_BASE).await?;
         // Read only beside the cause it is kept for: anywhere else it is ignored, not corrupt.
         let base_entry = match base_unread {
-            Some(RecordBaseCause::EntryUnverified) => reader.get(key::RECORD_BASE_ENTRY).await?,
+            // Audit: of the base's rows, this one alone may be dropped when it doesn't read.
+            // It is a local comparison key the next read of the entry writes again; with none
+            // held, the go-ahead is refused until that read tells a new event, so a row that
+            // doesn't read fails closed. A store that fails the read still fails the load.
+            Some(RecordBaseCause::EntryUnverified) => {
+                match reader.get_raw(key::RECORD_BASE_ENTRY.as_bytes()).await? {
+                    Some(bytes) => state::decode::<BaseEntry>(&bytes).ok(),
+                    None => None,
+                }
+            }
             _ => None,
         };
         Ok(AppState {
