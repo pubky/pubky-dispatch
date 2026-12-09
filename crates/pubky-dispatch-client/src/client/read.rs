@@ -2,7 +2,7 @@
 //! type. Errors name the member and never quote its value.
 
 use pubky_dispatch_core::chain::SignedHead;
-use pubky_dispatch_core::enc::{app_id_decode, pubky_key, unb64, unb64_array};
+use pubky_dispatch_core::enc::{app_id_decode, hash, pubky_key, unb64, unb64_array};
 use pubky_dispatch_core::json::parse_json;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::time::parse_rfc3339;
@@ -40,6 +40,19 @@ impl<'a> Obj<'a> {
             .as_object()
             .map(|map| Self { map, what })
             .ok_or_else(|| ClientError::InvalidResponse(format!("{what} isn't a JSON object")))
+    }
+
+    /// The `hash` of the object as parsed, encoded again with its members sorted by name: a
+    /// local comparison key, never sent or signed, and never a document hash, which covers
+    /// the exact bytes (Dispatch wire 1.1 "Exact bytes"). The sorting relies on
+    /// `serde_json::Map` being ordered by name, which holds while no crate in the build
+    /// turns on `serde_json`'s `preserve_order` feature; with it on, the same members in
+    /// another order give another digest, so a reordered entry counts as another entry and
+    /// the user is asked again.
+    pub(crate) fn digest(&self) -> Result<[u8; 32], ClientError> {
+        serde_json::to_vec(self.map)
+            .map(|bytes| hash(&bytes))
+            .map_err(|_| ClientError::InvalidResponse(format!("{} doesn't encode", self.what)))
     }
 
     /// A member that is present and not `null`.

@@ -10148,7 +10148,8 @@ async fn test_loss_after_a_restore_waits_on_an_entry_that_does_not_verify() {
             .count()
     };
     assert_eq!(unread(restored.unacknowledged_events().await.unwrap()), 1);
-    restored.build_on_held_record().await.unwrap();
+    let told = base_unread_told(&mut restored).await;
+    restored.build_on_held_record(told).await.unwrap();
     drop(restored);
     let mut restored = App::load(
         router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
@@ -10166,8 +10167,8 @@ async fn test_loss_after_a_restore_waits_on_an_entry_that_does_not_verify() {
     assert_eq!(unread(restored.unacknowledged_events().await.unwrap()), 1);
     // The same call goes on from there: the next read sends the registration. The scripted
     // service itself can't apply it over the entry this test broke; what is shown is that
-    // the request goes.
-    restored.build_on_held_record().await.unwrap();
+    // the request goes. The event still pending names the entry the read shows.
+    restored.build_on_held_record(told).await.unwrap();
     w.clock.advance_ms(1_000);
     let ops = |router: &Router| {
         router
@@ -10998,6 +10999,7 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
         restored.state.base_unread,
         Some(crate::app::RecordBaseCause::EntryUnverified)
     );
+    let told = base_unread_told(&mut restored).await;
     let last = restored
         .unacknowledged_events()
         .await
@@ -11007,7 +11009,7 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
         .max_by_key(|id| id.counter())
         .unwrap();
     restored.ack_events(last).await.unwrap();
-    restored.build_on_held_record().await.unwrap();
+    restored.build_on_held_record(told).await.unwrap();
     restored.take_events();
 
     w.clock.advance_ms(1_000);

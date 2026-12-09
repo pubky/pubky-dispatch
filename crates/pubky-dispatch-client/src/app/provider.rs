@@ -1629,7 +1629,7 @@ impl App {
                     if error.code() == Some(ErrorCode::NotCurrent)
                         && self.client.latest_server_time().is_none() =>
                 {
-                    Box::pin(self.settle_base(None, false)).await?;
+                    Box::pin(self.settle_base(None, None)).await?;
                 }
                 Err(error) => return Err(error),
             }

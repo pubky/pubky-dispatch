@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::{FeedPosition, ListProgress, position, serde_b64};
 use crate::app::renewal::Listed;
 use crate::app::{App, AppError};
-use crate::client::answers::{Directory, FeedItem, FeedQuery};
+use crate::client::answers::{FeedItem, FeedQuery, OwnDirectory};
 
 pub(super) const READER_RENEWAL: &str = "record_reader_renewal";
 
@@ -38,7 +38,7 @@ impl App {
         page: Option<SignedHead>,
         progress: &ListProgress,
         upload: Option<FeedPosition>,
-    ) -> Result<Option<(Directory, SignedHead)>, AppError> {
+    ) -> Result<Option<OwnDirectory>, AppError> {
         let service = self.state.meta.service_key;
         let cert = self.state.cert.hash();
         // Opening a returned write can refresh the app's identity. Its new
@@ -56,10 +56,11 @@ impl App {
         {
             return Ok(None);
         }
-        let (directory, head) = self.read_own_directory().await.inspect_err(|_| {
+        let own = self.read_own_directory().await.inspect_err(|_| {
             self.record_page_reader = None;
             self.last_collection_read = None;
         })?;
+        let (directory, head) = (&own.directory, own.head);
         let me = self.app_id();
         if same_reader
             && head.generation == self.state.meta.generation
@@ -83,7 +84,7 @@ impl App {
         }
         self.record_page_reader = None;
         self.last_collection_read = None;
-        Ok(Some((directory, head)))
+        Ok(Some(own))
     }
 
     /// An empty enumeration has no record page to qualify its ending. Its
@@ -114,8 +115,8 @@ impl App {
         progress: &ListProgress,
         upload: Option<FeedPosition>,
     ) -> Result<bool, AppError> {
-        if let Some(directory) = self.unconfirmed_page_reader(None, progress, upload).await? {
-            Box::pin(self.follow_page_reader(directory)).await?;
+        if let Some(own) = self.unconfirmed_page_reader(None, progress, upload).await? {
+            Box::pin(self.follow_page_reader(own)).await?;
             return Ok(false);
         }
         Ok(true)
@@ -124,16 +125,10 @@ impl App {
     /// Acquire only the listed account-signed certificate, even when every
     /// protocol is held before its listing. Its normal ordered feed still owes
     /// all entries, including any messages before the renewal.
-    pub(super) async fn follow_page_reader(
-        &mut self,
-        (directory, head): (Directory, SignedHead),
-    ) -> Result<(), AppError> {
+    pub(super) async fn follow_page_reader(&mut self, own: OwnDirectory) -> Result<(), AppError> {
         let me = self.app_id();
-        let listed = directory.identity.listed_cert(&me);
-        if matches!(
-            self.take_directory_cert(directory, head).await?,
-            Listed::NotCurrentHere
-        ) {
+        let listed = own.directory.identity.listed_cert(&me);
+        if matches!(self.take_directory_cert(own).await?, Listed::NotCurrentHere) {
             return Ok(());
         }
         let Some(cert) = listed.filter(|hash| {

@@ -13,7 +13,6 @@
 
 use std::collections::BTreeMap;
 
-use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind};
 use pubky_dispatch_core::records::{
@@ -31,7 +30,7 @@ use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMember
 use super::state::{PendingRecord, Tx, key};
 use super::{App, AppError, GoAhead, Publication};
 use crate::client::Batch;
-use crate::client::answers::Directory;
+use crate::client::answers::{EntryDigest, OwnDirectory};
 use crate::error::ClientError;
 
 /// The signed renewal and the feed position at which its widening belongs. Its
@@ -1158,21 +1157,21 @@ impl App {
     ) -> crate::transport::BoxFuture<'_, Result<Listed, AppError>> {
         // Boxed, as `App::receive_inner` says: a read awaits it after a restore.
         Box::pin(async move {
-            let (directory, head) = self.read_own_directory().await?;
-            self.take_directory_cert(directory, head).await
+            let own = self.read_own_directory().await?;
+            self.take_directory_cert(own).await
         })
     }
 
     /// A directory can carry the newer identity-signed document that its head sends us
     /// to (Dispatch wire 7.1, 7.4.10). Both certificate readers stop at that document.
-    pub(super) async fn read_own_directory(&mut self) -> Result<(Directory, SignedHead), AppError> {
-        let result = self.client.own_directory().await;
+    pub(super) async fn read_own_directory(&mut self) -> Result<OwnDirectory, AppError> {
+        let result = self.client.own_directory(self.state.meta.app_id).await;
         let later = Box::pin(self.observe_own_answer()).await?;
-        let (directory, head) = self.take_answer(result, true).await?;
-        if later.is_some_and(|generation| directory.identity.generation() != generation) {
+        let own = self.take_answer(result, true).await?;
+        if later.is_some_and(|generation| own.directory.identity.generation() != generation) {
             return Err(Self::later_generation_answer());
         }
-        Ok((directory, head))
+        Ok(own)
     }
 
     /// Take a directory answer for the app's own entry: the newer own `identity.json` it
@@ -1183,10 +1182,9 @@ impl App {
     /// base after a load"). One that names a change at the Dispatch resolves nothing.
     pub(super) async fn take_directory_cert(
         &mut self,
-        directory: Directory,
-        head: SignedHead,
+        own: OwnDirectory,
     ) -> Result<Listed, AppError> {
-        let listed = self.take_directory_entry(directory, head).await?;
+        let listed = self.take_directory_entry(own).await?;
         if !matches!(listed, Listed::NotCurrentHere) {
             Box::pin(self.base_after_load_taken()).await?;
         }
@@ -1195,14 +1193,17 @@ impl App {
 
     async fn take_directory_entry(
         &mut self,
-        directory: Directory,
-        head: SignedHead,
+        OwnDirectory {
+            directory,
+            head,
+            unverified,
+        }: OwnDirectory,
     ) -> Result<Listed, AppError> {
         let me = self.state.meta.app_id;
         // Whether this answer settles the base, decided before anything it brings is taken.
         let settling = self.base_unsettled();
         // Before anything the answer brings is taken.
-        self.answer_ends_go_ahead(directory.skipped.contains(&me));
+        self.answer_ends_go_ahead(unverified);
         let at = (head.generation == directory.identity.generation())
             .then_some((head.generation, head.seq));
         if directory.identity.version() > self.state.own_doc.version() {
@@ -1221,14 +1222,13 @@ impl App {
             // The directory's document did not advance the held identity.
             return Err(Self::later_generation_answer());
         }
-        let skipped = directory.skipped.contains(&me);
         let Some(entry) = directory.apps.into_iter().find(|app| app.app_id == me) else {
             // No entry of the app: the held record is the base. One there that doesn't
             // verify leaves it unread, and shows no key.
-            Box::pin(self.settle_base_if(None, skipped, settling)).await?;
-            return Ok(match skipped {
-                true => Listed::Unverified,
-                false => Listed::NoEntry,
+            Box::pin(self.settle_base_if(None, unverified, settling)).await?;
+            return Ok(match unverified {
+                Some(_) => Listed::Unverified,
+                None => Listed::NoEntry,
             });
         };
         // Boxed: a record held across the steps below would widen every read's future.
@@ -1240,7 +1240,7 @@ impl App {
         }
         Box::pin(self.take_entry_cert(&shown, at)).await?;
         // What the answer settles of the base, once any renewal its record carries is taken.
-        Box::pin(self.settle_base_if(Some(&shown), false, settling)).await?;
+        Box::pin(self.settle_base_if(Some(&shown), None, settling)).await?;
         Ok(Listed::Key(key))
     }
 
@@ -1317,18 +1317,20 @@ impl App {
     /// answer has no entry of the app, the held record being the base, or a record that
     /// carries the certificate the app presents, its own or an earlier one, compared with
     /// the held one already ([`App::take_published_base`]). It isn't for an entry that
-    /// doesn't verify (`skipped`), for a record under a renewal the app refused, or for
-    /// one under any other certificate: the cause is kept (`rbase`) and told once
-    /// ([`AppEvent::RecordBaseUnread`]), in one commit, and no change of the record is
-    /// signed or sent until an answer settles it ([`App::record_base_known`]). A cause that
-    /// changes is told again; a base settled removes it.
+    /// doesn't verify (`unverified`, its [`EntryDigest`]), for a record under a renewal the
+    /// app refused, or for one under any other certificate: the cause is kept (`rbase`) and
+    /// told once ([`AppEvent::RecordBaseUnread`]), in one commit, and no change of the
+    /// record is signed or sent until an answer settles it ([`App::record_base_known`]). A
+    /// cause that changes is told again, and so is an entry that doesn't verify other than
+    /// the one held (`rbasee`, kept in the commit of the event told for it); a base settled
+    /// removes both.
     pub(super) async fn settle_base(
         &mut self,
         shown: Option<&AppRecord>,
-        skipped: bool,
+        unverified: Option<EntryDigest>,
     ) -> Result<(), AppError> {
         let unsettled = self.base_unsettled();
-        self.settle_base_if(shown, skipped, unsettled).await
+        self.settle_base_if(shown, unverified, unsettled).await
     }
 
     /// [`App::settle_base`] with whether the base is to be settled decided by the caller,
@@ -1336,27 +1338,35 @@ impl App {
     async fn settle_base_if(
         &mut self,
         shown: Option<&AppRecord>,
-        skipped: bool,
+        unverified: Option<EntryDigest>,
         unsettled: bool,
     ) -> Result<(), AppError> {
         if !unsettled {
             return Ok(());
         }
         let protocols = &self.protocols;
-        let cause = base_cause(&self.state.cert, shown, skipped, |cert| {
+        let cause = base_cause(&self.state.cert, shown, unverified.is_some(), |cert| {
             protocols.certificate_refusal(cert).is_some()
         });
-        self.answer_ends_go_ahead(skipped);
+        self.answer_ends_go_ahead(unverified);
         // A go-ahead this answer ended is told with the cause it settles, even unchanged.
         let lost = matches!(self.state.go_ahead, GoAhead::Lost { .. });
-        if cause == self.state.base_unread && !lost {
+        // An entry that doesn't verify is told again when it isn't the one held, none held
+        // included: the user answers for one entry (Dispatch spec 4.2).
+        let same_entry = cause != Some(RecordBaseCause::EntryUnverified)
+            || self.state.base_entry.map(|entry| entry.digest) == unverified;
+        if cause == self.state.base_unread && !lost && same_entry {
             return Ok(());
         }
         let mut tx = self.tx()?;
+        let mut entry = None;
         match cause {
             Some(cause) => {
                 tx.put(key::RECORD_BASE, &cause)?;
-                let told = self.keep_duty_numbered(&mut tx, Duty::RecordBaseUnread { cause })?;
+                // The entry, in the commit of the event told for it: a go-ahead answers that
+                // event alone.
+                let (told, kept) = self.tell_base_unread(&mut tx, cause, unverified)?;
+                entry = kept;
                 if lost {
                     // Should this commit apply but answer otherwise, the rebuild finds it.
                     self.state.go_ahead = GoAhead::Lost { told: Some(told) };
@@ -1364,8 +1374,13 @@ impl App {
             }
             None => tx.delete(key::RECORD_BASE)?,
         }
+        // Any other cause, or a base settled: no entry is kept.
+        if entry.is_none() {
+            tx.delete(key::RECORD_BASE_ENTRY)?;
+        }
         self.commit(tx).await?;
         self.state.base_unread = cause;
+        self.state.base_entry = entry;
         if lost {
             self.state.go_ahead = GoAhead::None;
         }

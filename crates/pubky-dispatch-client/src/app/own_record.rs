@@ -47,11 +47,12 @@ use serde_json::{Map, Value};
 
 use std::collections::BTreeMap;
 
-use super::events::{AppEvent, RecordBaseCause};
+use super::events::{AppEvent, EventId, RecordBaseCause};
 use super::next_body::NextBody;
 use super::record_members::{PendingPolicy, RecordEdits};
-use super::state::{PendingRecord, Tx, key};
+use super::state::{BaseEntry, PendingRecord, Tx, key};
 use super::{App, AppError, GoAhead, Refusal};
+use crate::client::answers::EntryDigest;
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
 
@@ -806,18 +807,14 @@ impl App {
     }
 
     /// The base left unread as the gates see it: an entry that doesn't verify is passed
-    /// while the user's go-ahead for it holds, in memory ([`App::build_on_held_record`]).
-    /// `rbase` stays until a read settles it.
+    /// while the user's go-ahead for it holds, in memory ([`App::build_on_held_record`]): given
+    /// at the generation the app follows, over the entry held (`rbasee`). `rbase` stays until
+    /// a read settles it.
     pub(super) fn base_unread_now(&self) -> Option<RecordBaseCause> {
+        let held = self.state.base_entry.map(|entry| entry.digest);
+        let passes = self.state.go_ahead.covers(self.state.meta.generation, held);
         match self.state.base_unread {
-            Some(RecordBaseCause::EntryUnverified)
-                if self.state.go_ahead
-                    == (GoAhead::Given {
-                        generation: self.state.meta.generation,
-                    }) =>
-            {
-                None
-            }
+            Some(RecordBaseCause::EntryUnverified) if passes => None,
             cause => cause,
         }
     }
@@ -969,8 +966,10 @@ impl App {
     /// whatever earlier events of its cause are retained, since the user answered one of
     /// them, unless the event an earlier commit told it with is retained (that commit
     /// applied). With none, the cause held is told again unless an event of it is
-    /// retained, which a load hands to the host. Called before a rebuild ends, so a failed
-    /// or dropped call leaves the rebuild due.
+    /// retained, which a load hands to the host; with an entry held (`rbasee`), only the
+    /// event told for that entry counts, and a new one is kept with the entry in its commit,
+    /// so a go-ahead answers it alone. Called before a rebuild ends, so a failed or dropped
+    /// call leaves the rebuild due.
     pub(super) async fn go_ahead_lost(&mut self) -> Result<(), AppError> {
         if let GoAhead::Given { .. } = self.state.go_ahead {
             self.state.go_ahead = GoAhead::Lost { told: None };
@@ -980,8 +979,11 @@ impl App {
             self.state.go_ahead = GoAhead::None;
             return Ok(());
         };
+        let entry = self.state.base_entry;
         let told = kept.iter().any(|event| match (event, self.state.go_ahead) {
-            (AppEvent::RecordBaseUnread { cause: kept, .. }, GoAhead::None) => *kept == cause,
+            (AppEvent::RecordBaseUnread { id, cause: kept }, GoAhead::None) => {
+                *kept == cause && entry.is_none_or(|entry| entry.told == id.counter())
+            }
             (AppEvent::RecordBaseUnread { id, cause: kept }, GoAhead::Lost { told: Some(n) }) => {
                 *kept == cause && id.counter() == n
             }
@@ -989,15 +991,39 @@ impl App {
         });
         if !told {
             let mut tx = self.tx()?;
-            let n =
-                self.keep_duty_numbered(&mut tx, super::events::Duty::RecordBaseUnread { cause })?;
+            let (n, entry) =
+                self.tell_base_unread(&mut tx, cause, entry.map(|entry| entry.digest))?;
             if self.state.go_ahead != GoAhead::None {
                 self.state.go_ahead = GoAhead::Lost { told: Some(n) };
             }
             self.commit(tx).await?;
+            self.state.base_entry = entry;
         }
         self.state.go_ahead = GoAhead::None;
         Ok(())
+    }
+
+    /// Tell the base unread for `cause` in `tx` ([`AppEvent::RecordBaseUnread`]), and with
+    /// [`RecordBaseCause::EntryUnverified`] and the entry's digest, keep that entry beside
+    /// it in the same commit (`rbasee`, [`BaseEntry`]): no event for an entry that doesn't
+    /// verify is told without what names that entry, so a go-ahead answers it alone.
+    /// Returns the event's ID counter and the entry kept, which the caller sets in memory
+    /// once the commit is done.
+    pub(super) fn tell_base_unread(
+        &mut self,
+        tx: &mut Tx,
+        cause: RecordBaseCause,
+        unverified: Option<EntryDigest>,
+    ) -> Result<(u64, Option<BaseEntry>), AppError> {
+        let told = self.keep_duty_numbered(tx, super::events::Duty::RecordBaseUnread { cause })?;
+        let entry = match (cause, unverified) {
+            (RecordBaseCause::EntryUnverified, Some(digest)) => Some(BaseEntry { digest, told }),
+            _ => None,
+        };
+        if let Some(entry) = &entry {
+            tx.put(key::RECORD_BASE_ENTRY, entry)?;
+        }
+        Ok((told, entry))
     }
 
     /// End a go-ahead given, at once, before anything that could be cut short: the gates
@@ -1012,12 +1038,15 @@ impl App {
         }
     }
 
-    /// An answer that reads the app's entry, verifying or absent, ends the go-ahead, which
-    /// was for an entry that didn't verify ([`App::go_ahead_ends`]); the settle that follows
-    /// tells it ([`App::settle_base`]). An entry that still doesn't verify (`skipped`) keeps
-    /// it.
-    pub(super) fn answer_ends_go_ahead(&mut self, skipped: bool) {
-        if !skipped {
+    /// An answer that reads the app's entry ends the go-ahead ([`App::go_ahead_ends`]) unless
+    /// it shows the very entry that doesn't verify the go-ahead was given over (`unverified`,
+    /// the answer's own); one verifying, absent or another that doesn't verify ends it, and
+    /// the settle that follows tells it ([`App::settle_base`], Dispatch spec 4.2).
+    pub(super) fn answer_ends_go_ahead(&mut self, unverified: Option<EntryDigest>) {
+        // A go-ahead given is at the generation the app follows: it ends before that
+        // generation changes in memory, so comparing it here changes nothing.
+        let generation = self.state.meta.generation;
+        if !self.state.go_ahead.covers(generation, unverified) {
             self.go_ahead_ends();
         }
     }
@@ -1026,17 +1055,32 @@ impl App {
     /// app's entry at the Dispatch not verifying ([`RecordBaseCause::EntryUnverified`]): the
     /// next change of the record builds on the held one, and its `app.put` replaces that
     /// entry. The user's decision, never the app's: an entry this build can't read may hold
-    /// a record that another build of the app signed later, which that change replaces.
-    /// The go-ahead is kept in memory only, for the generation it is given at: `rbase`
-    /// stays until a read settles it, and after a reload the base is unread again, told
-    /// again, and the user is asked again. Nothing changes when no base is unread.
+    /// a record that another build of the app signed later, which that change replaces
+    /// (Dispatch spec 4.2, 12.4). Call it only once the user answered the event: `told` is
+    /// the ID of the newest [`AppEvent::RecordBaseUnread`] the host showed the user, which
+    /// names the entry it was told for. Acknowledging that event doesn't end its ID.
+    ///
+    /// The go-ahead holds for that entry only, and is kept in memory only, for the
+    /// generation it is given at: `rbase` stays until a read settles it. A read that shows
+    /// another entry that doesn't verify, or another cause, ends it and tells the cause
+    /// again with a new event; the earlier event's ID is then refused. A load or a rebuild
+    /// never restores the go-ahead: the gates stay closed until the host calls again. It
+    /// tells a new event, and refuses the earlier ID, only when that event was acknowledged
+    /// before it, or, for a rebuild, after a go-ahead given or lost in this process.
+    /// Otherwise the event retained is handed to the host again among its pending events,
+    /// and this call with the same ID is taken. So the app doesn't force a new question
+    /// after a restart while the event isn't acknowledged: a host that wants its user asked
+    /// after every restart asks before it calls. Nothing changes when no base is unread.
     ///
     /// # Errors
     ///
     /// [`Refusal::NotNow`] before the first read after a restore, with no base left unread
-    /// yet; [`Refusal::Usage`] when the base is unread for another cause, naming what goes on from it; a stopped app or
-    /// a store failure.
-    pub async fn build_on_held_record(&mut self) -> Result<(), AppError> {
+    /// yet; while no read told the entry since the store was written by a build that didn't
+    /// keep it (read first, then answer the event it tells); and for an event other than
+    /// the newest told for the entry held (show that newest event and ask the user again).
+    /// [`Refusal::Usage`] when the base is unread for another cause, naming what goes on
+    /// from it, or for an ID of another store; a stopped app or a store failure.
+    pub async fn build_on_held_record(&mut self, told: EventId) -> Result<(), AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         match self.state.base_unread {
@@ -1044,10 +1088,30 @@ impl App {
             None => self.record_base_known(),
             // Also before the restore's own check, which waits behind a registration at a
             // service a provider change took the app to, where the entry was read.
-            // In memory only: `rbase` stays until a read settles it, and a reload asks again.
+            // In memory only: `rbase` stays until a read settles it, and a reload ends it.
             Some(RecordBaseCause::EntryUnverified) => {
+                // A store from before the entry was kept: no event names one yet.
+                let Some(entry) = self.state.base_entry else {
+                    return Err(Refusal::NotNow(
+                        "no event names the app's entry at the Dispatch that doesn't verify \
+                         yet: read (receive) first, then answer the event it tells"
+                            .into(),
+                    )
+                    .into());
+                };
+                self.check_event_store(told, "no go-ahead taken")?;
+                if told.counter() != entry.told {
+                    return Err(Refusal::NotNow(
+                        "the event answered isn't the newest told of the app's entry at the \
+                         Dispatch: show the newest RecordBaseUnread, ask the user again, and \
+                         pass its ID"
+                            .into(),
+                    )
+                    .into());
+                }
                 self.state.go_ahead = GoAhead::Given {
                     generation: self.state.meta.generation,
+                    entry: entry.digest,
                 };
                 Ok(())
             }

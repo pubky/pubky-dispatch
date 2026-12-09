@@ -175,10 +175,11 @@ use serde::{Deserialize, Serialize};
 
 use self::chain::ChainView;
 use self::state::{
-    BundleState, CachedDoc, Cursor, Device, HeldEntry, HeldKey, JoinStep, KnownKid, LeaveState,
-    Meta, ParkedEntry, PendingEffect, PendingRecord, Processed, Reader, Registration,
+    BaseEntry, BundleState, CachedDoc, Cursor, Device, HeldEntry, HeldKey, JoinStep, KnownKid,
+    LeaveState, Meta, ParkedEntry, PendingEffect, PendingRecord, Processed, Reader, Registration,
     RestorePending, RestoreState, RetryEntry, Rotation, ServiceTime, Tx, key,
 };
+use crate::client::answers::EntryDigest;
 use crate::client::{Batch, Credentials, DispatchClient, Submitted};
 use crate::clock::{AppClock, Clock, ClockSample};
 use crate::error::{ClientError, StoreError};
@@ -744,17 +745,21 @@ fn restore_build_error(error: AppError) -> Result<Restorable, AppError> {
 }
 
 /// The user's go-ahead for an entry that didn't verify, in memory (`STATE.md`, "The
-/// restored base").
+/// restored base"): the answer to one [`AppEvent::RecordBaseUnread`] about one entry
+/// (Dispatch spec 4.2, 12.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum GoAhead {
     /// None given, or one ended and its cause told again.
     #[default]
     None,
-    /// Given at `generation`: the gates pass an entry that doesn't verify while the app
-    /// follows that generation.
+    /// Given at `generation` over `entry`: the gates pass an entry that doesn't verify while
+    /// the app follows that generation and the entry held ([`AppState::base_entry`]) is that
+    /// one. A read that shows another entry ends it.
     Given {
         /// The generation it was given at.
         generation: u64,
+        /// The entry it was given over.
+        entry: EntryDigest,
     },
     /// Ended, its cause not known to be told again yet: the gates are closed and a rebuild
     /// is due. `told` is the duty event a commit that may have applied tells it with, which
@@ -763,6 +768,21 @@ pub(crate) enum GoAhead {
         /// That event's ID counter.
         told: Option<u64>,
     },
+}
+
+impl GoAhead {
+    /// Whether this is a go-ahead given at `generation` over `entry`: only
+    /// [`GoAhead::Given`] with that generation and that very entry. No entry (`None`) is
+    /// never covered.
+    pub(crate) fn covers(&self, generation: u64, entry: Option<EntryDigest>) -> bool {
+        match self {
+            GoAhead::Given {
+                generation: given_at,
+                entry: given_over,
+            } => *given_at == generation && entry == Some(*given_over),
+            GoAhead::None | GoAhead::Lost { .. } => false,
+        }
+    }
 }
 
 /// The app's state in memory, as the store holds it.
@@ -819,9 +839,12 @@ pub(crate) struct AppState {
     /// The renewed certificate the app refused (`cert/refused`), as stored: kept here so the
     /// gates where a record is signed or sent read it. One that doesn't read names nothing.
     pub(crate) cert_refused: Option<String>,
+    /// The entry that doesn't verify the base is unread over (`rbasee`, [`BaseEntry`]).
+    pub(crate) base_entry: Option<BaseEntry>,
     /// The user's go-ahead to build on the record held over an entry that didn't verify
-    /// ([`App::build_on_held_record`]). In memory only; every place that drops it is a row
-    /// of `STATE.md`, "The restored base", and tells the cause held again.
+    /// ([`App::build_on_held_record`]), bound to that entry. In memory only; every place
+    /// that drops it is a row of `STATE.md`, "The restored base", and tells the cause held
+    /// again.
     pub(crate) go_ahead: GoAhead,
     /// The last restore's check of the cursor the service holds (`hcur`).
     pub(crate) restore_cursor: Option<held_cursor::RestoreCursor>,
@@ -1295,6 +1318,7 @@ impl App {
                 restore: None,
                 base_unread: None,
                 cert_refused: None,
+                base_entry: None,
                 go_ahead: GoAhead::None,
                 restore_cursor: None,
                 leave: None,
@@ -1626,6 +1650,21 @@ impl App {
         let next_stored_id = next_stored_id(reader.get::<u64>(key::STORED_NEXT).await?, &parked);
         let health = health::ServiceHealth::read(reader, meta.generation).await?;
         let display_read = display::load(reader, &meta, health.display_id).await?;
+        let base_unread: Option<RecordBaseCause> = reader.get(key::RECORD_BASE).await?;
+        // Read only beside the cause it is kept for: anywhere else it is ignored, not corrupt.
+        let base_entry = match base_unread {
+            // Audit: of the base's rows, this one alone may be dropped when it doesn't read.
+            // It is a local comparison key the next read of the entry writes again; with none
+            // held, the go-ahead is refused until that read tells a new event, so a row that
+            // doesn't read fails closed. A store that fails the read still fails the load.
+            Some(RecordBaseCause::EntryUnverified) => {
+                match reader.get_raw(key::RECORD_BASE_ENTRY.as_bytes()).await? {
+                    Some(bytes) => state::decode::<BaseEntry>(&bytes).ok(),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
         Ok(AppState {
             keys,
             cert,
@@ -1662,11 +1701,12 @@ impl App {
             accepted: reader.get(key::ACCEPTED_RECORD).await?,
             alarm: reader.get(key::ALARM).await?,
             restore: reader.get(key::RESTORE).await?,
-            base_unread: reader.get(key::RECORD_BASE).await?,
+            base_unread,
             cert_refused: match reader.get_raw(key::CERT_REFUSED.as_bytes()).await? {
                 Some(bytes) => state::decode(&bytes).ok(),
                 None => None,
             },
+            base_entry,
             go_ahead: GoAhead::None,
             restore_cursor: reader.get(key::RESTORE_CURSOR).await?,
             leave,
@@ -3195,6 +3235,7 @@ impl App {
                 }),
                 base_unread: None,
                 cert_refused: cert_refused.clone(),
+                base_entry: None,
                 go_ahead: GoAhead::None,
                 // Checked at the first page after the restore, against the backup's
                 // committed position (Dispatch spec 12.4 "The held cursor").
@@ -4359,7 +4400,7 @@ impl App {
     pub async fn ack_events(&mut self, up_to: EventId) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            self.check_event_store(up_to)?;
+            self.check_event_store(up_to, "nothing acknowledged")?;
             // Only what the host was handed: a kept event it never took stays.
             let through = up_to.counter().min(self.duty_handed);
             let kept = self.reader().scan_numbers(key::DUTY_PREFIX).await?;
@@ -4449,7 +4490,7 @@ impl App {
     ) -> Result<(), AppError> {
         self.ready_local().await?;
         self.check_registered(protocol)?;
-        self.check_event_store(id)?;
+        self.check_event_store(id, "nothing acknowledged")?;
         let at = key::duty(id.counter());
         let mut kept: events::KeptDuty = self.reader().get(&at).await?.ok_or_else(|| {
             AppError::from(Refusal::Usage(
@@ -4490,12 +4531,11 @@ impl App {
         Ok(())
     }
 
-    fn check_event_store(&self, id: EventId) -> Result<(), AppError> {
+    /// [`Refusal::Usage`] for an ID of another store, saying `what` the call then left
+    /// undone.
+    fn check_event_store(&self, id: EventId, what: &str) -> Result<(), AppError> {
         if id.epoch() != self.state.duty_epoch.epoch {
-            return Err(Refusal::Usage(
-                "an event ID of another store: nothing acknowledged".into(),
-            )
-            .into());
+            return Err(Refusal::Usage(format!("an event ID of another store: {what}")).into());
         }
         Ok(())
     }

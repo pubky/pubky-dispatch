@@ -15,7 +15,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use super::answers::{
     AllowList, AppendAnswer, AppsAnswer, ClaimAnswer, ConnectAnswer, ConnectList, Directory,
-    FeedPage, FeedQuery, HandoverStored, KeysAnswer, ObservedAllowList, PeersAnswer,
+    FeedPage, FeedQuery, HandoverStored, KeysAnswer, ObservedAllowList, OwnDirectory, PeersAnswer,
     PublicIdentity, PushAnswer, PushSetting, RecordAnswer, RecordPage, RecoveryUpload,
     SharedRecordView, StoredHandover, UploadAnswer, WriteAnswer,
 };
@@ -639,38 +639,44 @@ impl DispatchClient {
     ///
     /// As every call; [`ClientError::Core`] for a document that doesn't verify.
     pub async fn directory(&self, invite_code: Option<&str>) -> Result<Directory, ClientError> {
-        self.directory_with_head(invite_code)
-            .await
+        let checked = self.directory_answer(invite_code).await?;
+        let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.10: a directory")?;
+        Directory::read(Obj::of(&value, what)?, &self.account(), None)
             .map(|(directory, _)| directory)
     }
 
     /// The service must attach its signed head for an authenticated own app (Dispatch wire 7.1).
-    pub(crate) async fn own_directory(&self) -> Result<(Directory, SignedHead), ClientError> {
-        let (directory, head) = self.directory_with_head(None).await?;
-        Ok((directory, own_head(head, "a directory")?))
+    /// With the digest of the entry of `app_id`, the app's own, when it doesn't verify.
+    pub(crate) async fn own_directory(
+        &self,
+        app_id: [u8; 16],
+    ) -> Result<OwnDirectory, ClientError> {
+        let checked = self.directory_answer(None).await?;
+        let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.10: a directory")?;
+        let (directory, unverified) =
+            Directory::read(Obj::of(&value, what)?, &self.account(), Some(app_id))?;
+        Ok(OwnDirectory {
+            directory,
+            head: own_head(checked.head, "a directory")?,
+            unverified,
+        })
     }
 
-    async fn directory_with_head(
+    async fn directory_answer(
         &self,
         invite_code: Option<&str>,
-    ) -> Result<(Directory, Option<SignedHead>), ClientError> {
-        let checked = self
-            .call(
-                "GET",
-                &self.path("directory"),
-                Vec::new(),
-                Body::Empty,
-                Auth {
-                    invite_code,
-                    ..Auth::new(TimeoutClass::Bulk)
-                },
-            )
-            .await?;
-        let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.10: a directory")?;
-        Ok((
-            Directory::read(Obj::of(&value, what)?, &self.account())?,
-            checked.head,
-        ))
+    ) -> Result<CheckedResponse, ClientError> {
+        self.call(
+            "GET",
+            &self.path("directory"),
+            Vec::new(),
+            Body::Empty,
+            Auth {
+                invite_code,
+                ..Auth::new(TimeoutClass::Bulk)
+            },
+        )
+        .await
     }
 
     /// `GET /v1/{id}/apps/{app_id}/keys` for the calling app (Dispatch wire 7.4.11).
