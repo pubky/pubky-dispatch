@@ -31,7 +31,7 @@ use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMember
 use super::state::{PendingRecord, Tx, key};
 use super::{App, AppError, GoAhead, Publication};
 use crate::client::Batch;
-use crate::client::answers::Directory;
+use crate::client::answers::{Directory, EntryDigest};
 use crate::error::ClientError;
 
 /// The signed renewal and the feed position at which its widening belongs. Its
@@ -1158,21 +1158,25 @@ impl App {
     ) -> crate::transport::BoxFuture<'_, Result<Listed, AppError>> {
         // Boxed, as `App::receive_inner` says: a read awaits it after a restore.
         Box::pin(async move {
-            let (directory, head) = self.read_own_directory().await?;
-            self.take_directory_cert(directory, head).await
+            let own = self.read_own_directory().await?;
+            self.take_directory_cert(own).await
         })
     }
 
     /// A directory can carry the newer identity-signed document that its head sends us
     /// to (Dispatch wire 7.1, 7.4.10). Both certificate readers stop at that document.
-    pub(super) async fn read_own_directory(&mut self) -> Result<(Directory, SignedHead), AppError> {
+    pub(super) async fn read_own_directory(&mut self) -> Result<OwnDirectory, AppError> {
         let result = self.client.own_directory().await;
         let later = Box::pin(self.observe_own_answer()).await?;
-        let (directory, head) = self.take_answer(result, true).await?;
+        let (directory, skipped, head) = self.take_answer(result, true).await?;
         if later.is_some_and(|generation| directory.identity.generation() != generation) {
             return Err(Self::later_generation_answer());
         }
-        Ok((directory, head))
+        Ok(OwnDirectory {
+            directory,
+            head,
+            unverified: skipped.get(&self.state.meta.app_id),
+        })
     }
 
     /// Take a directory answer for the app's own entry: the newer own `identity.json` it
@@ -1183,10 +1187,9 @@ impl App {
     /// base after a load"). One that names a change at the Dispatch resolves nothing.
     pub(super) async fn take_directory_cert(
         &mut self,
-        directory: Directory,
-        head: SignedHead,
+        own: OwnDirectory,
     ) -> Result<Listed, AppError> {
-        let listed = self.take_directory_entry(directory, head).await?;
+        let listed = self.take_directory_entry(own).await?;
         if !matches!(listed, Listed::NotCurrentHere) {
             Box::pin(self.base_after_load_taken()).await?;
         }
@@ -1195,14 +1198,17 @@ impl App {
 
     async fn take_directory_entry(
         &mut self,
-        directory: Directory,
-        head: SignedHead,
+        OwnDirectory {
+            directory,
+            head,
+            unverified,
+        }: OwnDirectory,
     ) -> Result<Listed, AppError> {
         let me = self.state.meta.app_id;
         // Whether this answer settles the base, decided before anything it brings is taken.
         let settling = self.base_unsettled();
         // Before anything the answer brings is taken.
-        self.answer_ends_go_ahead(directory.skipped.contains(&me));
+        self.answer_ends_go_ahead(unverified.is_some());
         let at = (head.generation == directory.identity.generation())
             .then_some((head.generation, head.seq));
         if directory.identity.version() > self.state.own_doc.version() {
@@ -1221,7 +1227,7 @@ impl App {
             // The directory's document did not advance the held identity.
             return Err(Self::later_generation_answer());
         }
-        let skipped = directory.skipped.contains(&me);
+        let skipped = unverified.is_some();
         let Some(entry) = directory.apps.into_iter().find(|app| app.app_id == me) else {
             // No entry of the app: the held record is the base. One there that doesn't
             // verify leaves it unread, and shows no key.
@@ -1419,6 +1425,17 @@ enum Held {
     Conflict(u64),
     /// Another record, one ahead of the clock tolerance, or none.
     Other,
+}
+
+/// An answer of the app's own directory ([`App::read_own_directory`]).
+pub(crate) struct OwnDirectory {
+    /// The directory.
+    pub(crate) directory: Directory,
+    /// The signed head the answer carried (Dispatch wire 7.1).
+    pub(crate) head: SignedHead,
+    /// The [`EntryDigest`] of the app's own entry when it is there and doesn't verify:
+    /// what tells one such entry from another.
+    pub(crate) unverified: Option<EntryDigest>,
 }
 
 /// What [`App::take_listed_cert`] found.

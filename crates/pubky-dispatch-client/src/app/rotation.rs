@@ -30,6 +30,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 use super::chain::ChainView;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
+use super::renewal::OwnDirectory;
 use super::state::{Device, HeldKey, KnownKid, RegStatus, Registration, Rotation, Tx, key};
 use super::{App, AppError, DeviceKeys, HeldKeyOut, UserConfirmed};
 use crate::client::Batch;
@@ -409,9 +410,13 @@ impl App {
     /// `identity.json` the answer carries as [`App::take_directory_cert`] does (Dispatch
     /// spec 12.5 step 4, Dispatch wire 7.4.10).
     pub(crate) async fn own_directory_key(&mut self) -> Result<DirectoryKey, AppError> {
-        let (directory, head) = self.read_own_directory().await?;
+        let OwnDirectory {
+            directory,
+            head,
+            unverified,
+        } = self.read_own_directory().await?;
         let me = self.state.meta.app_id;
-        self.answer_ends_go_ahead(directory.skipped.contains(&me));
+        self.answer_ends_go_ahead(unverified.is_some());
         let at = (head.generation == directory.identity.generation())
             .then_some((head.generation, head.seq));
         if directory.identity.version() > self.state.own_doc.version() {

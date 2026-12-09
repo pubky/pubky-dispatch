@@ -17,7 +17,7 @@ use super::answers::{
     AllowList, AppendAnswer, AppsAnswer, ClaimAnswer, ConnectAnswer, ConnectList, Directory,
     FeedPage, FeedQuery, HandoverStored, KeysAnswer, ObservedAllowList, PeersAnswer,
     PublicIdentity, PushAnswer, PushSetting, RecordAnswer, RecordPage, RecoveryUpload,
-    SharedRecordView, StoredHandover, UploadAnswer, WriteAnswer,
+    SharedRecordView, SkippedEntries, StoredHandover, UploadAnswer, WriteAnswer,
 };
 use super::read::{self, Obj};
 use super::{
@@ -641,19 +641,22 @@ impl DispatchClient {
     pub async fn directory(&self, invite_code: Option<&str>) -> Result<Directory, ClientError> {
         self.directory_with_head(invite_code)
             .await
-            .map(|(directory, _)| directory)
+            .map(|(directory, _, _)| directory)
     }
 
     /// The service must attach its signed head for an authenticated own app (Dispatch wire 7.1).
-    pub(crate) async fn own_directory(&self) -> Result<(Directory, SignedHead), ClientError> {
-        let (directory, head) = self.directory_with_head(None).await?;
-        Ok((directory, own_head(head, "a directory")?))
+    /// With the digest of each entry that doesn't verify.
+    pub(crate) async fn own_directory(
+        &self,
+    ) -> Result<(Directory, SkippedEntries, SignedHead), ClientError> {
+        let (directory, skipped, head) = self.directory_with_head(None).await?;
+        Ok((directory, skipped, own_head(head, "a directory")?))
     }
 
     async fn directory_with_head(
         &self,
         invite_code: Option<&str>,
-    ) -> Result<(Directory, Option<SignedHead>), ClientError> {
+    ) -> Result<(Directory, SkippedEntries, Option<SignedHead>), ClientError> {
         let checked = self
             .call(
                 "GET",
@@ -667,10 +670,9 @@ impl DispatchClient {
             )
             .await?;
         let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.10: a directory")?;
-        Ok((
-            Directory::read(Obj::of(&value, what)?, &self.account())?,
-            checked.head,
-        ))
+        let (directory, skipped) =
+            Directory::read_with_skipped(Obj::of(&value, what)?, &self.account())?;
+        Ok((directory, skipped, checked.head))
     }
 
     /// `GET /v1/{id}/apps/{app_id}/keys` for the calling app (Dispatch wire 7.4.11).
