@@ -10083,21 +10083,6 @@ async fn test_loss_after_a_restore_takes_the_listed_certificate_before_registeri
     assert!(next.app(&me).receive_n.is_some());
 }
 
-/// The ID of the newest `RecordBaseUnread` the app told: the event the host shows the user,
-/// which a go-ahead answers. Taken before the host acknowledges it.
-async fn base_unread_told(app: &mut App) -> crate::app::EventId {
-    app.unacknowledged_events()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|e| match e {
-            AppEvent::RecordBaseUnread { id, .. } => Some(id),
-            _ => None,
-        })
-        .max_by_key(crate::app::EventId::counter)
-        .unwrap()
-}
-
 #[tokio::test]
 async fn test_loss_after_a_restore_waits_on_an_entry_that_does_not_verify() {
     // At the next service the app's entry doesn't verify: the restored app registers

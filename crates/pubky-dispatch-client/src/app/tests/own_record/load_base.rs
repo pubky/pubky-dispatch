@@ -143,7 +143,7 @@ async fn test_own_record_load_with_an_entry_that_does_not_verify_waits_for_the_g
         })
         .collect();
     assert_eq!(told, [RecordBaseCause::EntryUnverified]);
-    let told = super::restore_base::base_unread_told(&mut app).await;
+    let told = base_unread_told(&mut app).await;
     app.build_on_held_record(told).await.unwrap();
     w.clock.advance_ms(1_000);
     app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)

@@ -34,21 +34,6 @@ async fn told(app: &mut App) -> Vec<RecordBaseCause> {
         .collect()
 }
 
-/// The ID of the newest `RecordBaseUnread` the app told: the event the host shows the user,
-/// which a go-ahead answers. Taken before the host acknowledges it.
-pub(super) async fn base_unread_told(app: &mut App) -> EventId {
-    app.unacknowledged_events()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|e| match e {
-            AppEvent::RecordBaseUnread { id, .. } => Some(id),
-            _ => None,
-        })
-        .max_by_key(EventId::counter)
-        .unwrap()
-}
-
 /// The causes of the `RecordBaseUnread` events handed to the host since the last call.
 fn handed(app: &mut App) -> Vec<RecordBaseCause> {
     causes(app.take_events())
