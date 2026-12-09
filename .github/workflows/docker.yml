@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -37,6 +37,8 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/pubky/pubky-dispatch
+          flavor: |
+            latest=false
           tags: |
             type=raw,value=${{ steps.commit.outputs.sha }}
             type=ref,event=tag
