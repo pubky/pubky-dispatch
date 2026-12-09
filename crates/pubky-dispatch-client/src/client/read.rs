@@ -44,7 +44,11 @@ impl<'a> Obj<'a> {
 
     /// The `hash` of the object as parsed, encoded again with its members sorted by name: a
     /// local comparison key, never sent or signed, and never a document hash, which covers
-    /// the exact bytes (Dispatch wire 1.1 "Exact bytes").
+    /// the exact bytes (Dispatch wire 1.1 "Exact bytes"). The sorting relies on
+    /// `serde_json::Map` being ordered by name, which holds while no crate in the build
+    /// turns on `serde_json`'s `preserve_order` feature; with it on, the same members in
+    /// another order give another digest, so a reordered entry counts as another entry and
+    /// the user is asked again.
     pub(crate) fn digest(&self) -> Result<[u8; 32], ClientError> {
         serde_json::to_vec(self.map)
             .map(|bytes| hash(&bytes))

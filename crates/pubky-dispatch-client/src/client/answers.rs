@@ -707,7 +707,13 @@ pub struct Directory {
 /// What identifies the content of a directory entry: [`Obj::digest`] of the entry as the
 /// answer carried it. The parse is strict JSON, with no member name twice and integers only
 /// (Dispatch wire 1.1), so two reads that show the same content give the same digest
-/// whatever its spacing, member order or escapes, and other content another.
+/// whatever its spacing, member order or escapes, and other content another. Member order
+/// drops out only while no crate in the build turns on `serde_json`'s `preserve_order`
+/// feature ([`Obj::digest`]); with it on, the only effect is that a reordered entry counts
+/// as another entry and the user is asked again. The digest identifies the entry as the
+/// answer carried it, so a change of representation, such as a `null` member against a
+/// missing one, which the reader takes alike, counts as another entry and asks the user
+/// again.
 pub(crate) type EntryDigest = [u8; 32];
 
 /// An answer of the app's own directory (Dispatch wire 7.4.10), with the signed head it

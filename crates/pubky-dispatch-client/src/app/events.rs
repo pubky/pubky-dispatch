@@ -629,9 +629,14 @@ pub enum AppEvent {
     /// installation holds: the host shows the event and, once the user agrees, passes its
     /// `id` to [`super::App::build_on_held_record`]. The go-ahead holds for the entry this
     /// event was told for (Dispatch spec 4.2, 12.4). A duty event, for every protocol, told
-    /// again when the cause changes, when a read shows another entry that doesn't verify,
-    /// and when a go-ahead is lost (a reload, another generation): each newer event replaces
-    /// the one the user answered, whose ID is then refused.
+    /// again with a new event when the cause changes, when a read shows another entry that
+    /// doesn't verify, at a load or a rebuild after a failed store write once this event is
+    /// acknowledged, and at a rebuild after a go-ahead given or lost in this process (as at
+    /// another generation): each newer event replaces the one before, whose ID is then
+    /// refused. A load never restores a go-ahead, but while this event isn't acknowledged
+    /// it tells no new one: it hands this event to the host again, and its `id` still
+    /// answers it. A host that wants its user asked after every restart asks before it
+    /// passes the `id`.
     #[non_exhaustive]
     RecordBaseUnread {
         /// The duty event's ID.

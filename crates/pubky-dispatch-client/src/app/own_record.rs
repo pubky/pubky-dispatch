@@ -1062,9 +1062,15 @@ impl App {
     ///
     /// The go-ahead holds for that entry only, and is kept in memory only, for the
     /// generation it is given at: `rbase` stays until a read settles it. A read that shows
-    /// another entry that doesn't verify ends it and tells the cause again with a new event,
-    /// and after a reload the base is unread again, told again, and the user is asked
-    /// again; the earlier event's ID is then refused. Nothing changes when no base is unread.
+    /// another entry that doesn't verify, or another cause, ends it and tells the cause
+    /// again with a new event; the earlier event's ID is then refused. A load or a rebuild
+    /// never restores the go-ahead: the gates stay closed until the host calls again. It
+    /// tells a new event, and refuses the earlier ID, only when that event was acknowledged
+    /// before it, or, for a rebuild, after a go-ahead given or lost in this process.
+    /// Otherwise the event retained is handed to the host again among its pending events,
+    /// and this call with the same ID is taken. So the app doesn't force a new question
+    /// after a restart while the event isn't acknowledged: a host that wants its user asked
+    /// after every restart asks before it calls. Nothing changes when no base is unread.
     ///
     /// # Errors
     ///
@@ -1082,7 +1088,7 @@ impl App {
             None => self.record_base_known(),
             // Also before the restore's own check, which waits behind a registration at a
             // service a provider change took the app to, where the entry was read.
-            // In memory only: `rbase` stays until a read settles it, and a reload asks again.
+            // In memory only: `rbase` stays until a read settles it, and a reload ends it.
             Some(RecordBaseCause::EntryUnverified) => {
                 // A store from before the entry was kept: no event names one yet.
                 let Some(entry) = self.state.base_entry else {
