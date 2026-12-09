@@ -416,7 +416,7 @@ impl App {
             unverified,
         } = self.read_own_directory().await?;
         let me = self.state.meta.app_id;
-        self.answer_ends_go_ahead(unverified.is_some());
+        self.answer_ends_go_ahead(unverified);
         let at = (head.generation == directory.identity.generation())
             .then_some((head.generation, head.seq));
         if directory.identity.version() > self.state.own_doc.version() {

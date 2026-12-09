@@ -3,8 +3,8 @@
 //! that doesn't verify, the user goes on from the record held (Dispatch spec 4.2).
 
 use super::*;
-use crate::app::RecordBaseCause;
-use crate::app::state::key;
+use crate::app::state::{BaseEntry, key};
+use crate::app::{EventId, RecordBaseCause};
 use crate::error::StoreError;
 use pubky_dispatch_core::records::AppCert;
 
@@ -32,6 +32,21 @@ async fn told(app: &mut App) -> Vec<RecordBaseCause> {
             _ => None,
         })
         .collect()
+}
+
+/// The ID of the newest `RecordBaseUnread` the app told: the event the host shows the user,
+/// which a go-ahead answers. Taken before the host acknowledges it.
+pub(super) async fn base_unread_told(app: &mut App) -> EventId {
+    app.unacknowledged_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e {
+            AppEvent::RecordBaseUnread { id, .. } => Some(id),
+            _ => None,
+        })
+        .max_by_key(EventId::counter)
+        .unwrap()
 }
 
 /// The causes of the `RecordBaseUnread` events handed to the host since the last call.
@@ -71,6 +86,22 @@ fn unverifiable_entry(w: &World, id: [u8; 16]) -> Option<SignedDoc> {
     std::mem::replace(&mut app.receive_key, record)
 }
 
+/// The Dispatch's entry of `id` shows another receive key record that doesn't verify: an
+/// entry that doesn't verify, other than [`unverifiable_entry`]'s.
+fn other_unverifiable_entry(w: &World, id: [u8; 16]) {
+    let other = record_under(&other_keys_cert(w, &["sample-a"]));
+    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = Some(other.signed().clone());
+}
+
+/// What the store holds of the base left unread: `rbase` and `rbasee`.
+async fn stored_base(app: &App) -> (Option<RecordBaseCause>, Option<BaseEntry>) {
+    let reader = app.reader();
+    (
+        reader.get(key::RECORD_BASE).await.unwrap(),
+        reader.get(key::RECORD_BASE_ENTRY).await.unwrap(),
+    )
+}
+
 #[tokio::test]
 async fn test_own_record_restore_over_an_entry_that_does_not_verify_leaves_the_base_unread() {
     let w = World::new();
@@ -107,7 +138,8 @@ async fn test_own_record_restore_over_an_entry_that_does_not_verify_leaves_the_b
     assert_eq!(told(&mut restored).await.len(), 1);
     assert_eq!(w.app_puts(), puts);
     // The user goes on from the record held: the change replaces the entry.
-    restored.build_on_held_record().await.unwrap();
+    let notice = base_unread_told(&mut restored).await;
+    restored.build_on_held_record(notice).await.unwrap();
     w.clock.advance_ms(1_000);
     restored
         .set_protocol_member(PROTO, change.clone(), None)
@@ -197,7 +229,8 @@ async fn test_own_record_restore_under_a_refused_renewal_leaves_the_base_unread(
             .await,
         "renewed certificate the app refused",
     );
-    usage(restored.build_on_held_record().await);
+    let notice = base_unread_told(&mut restored).await;
+    usage(restored.build_on_held_record(notice).await);
     assert_eq!(w.app_puts(), puts);
     assert_eq!(w.held(id), Some(other.signed().clone()));
 
@@ -337,7 +370,8 @@ async fn test_own_record_restore_over_a_record_under_another_certificate_leaves_
             .await,
         "doesn't present",
     );
-    usage(restored.build_on_held_record().await);
+    let notice = base_unread_told(&mut restored).await;
+    usage(restored.build_on_held_record(notice).await);
     assert_eq!(w.app_puts(), puts);
 
     // The Dispatch shows the app's own record again: the base is read.
@@ -394,7 +428,8 @@ async fn test_own_record_base_left_unread_takes_no_renewal() {
     );
     assert_eq!(restored.cert().hash(), old.hash());
     assert_eq!(w.app_puts(), puts);
-    restored.build_on_held_record().await.unwrap();
+    let notice = base_unread_told(&mut restored).await;
+    restored.build_on_held_record(notice).await.unwrap();
     w.clock.advance_ms(1_000);
     restored.receive(None).await.unwrap();
     assert_eq!(restored.cert().hash(), renewed.hash());
@@ -694,6 +729,7 @@ async fn test_own_record_go_ahead_lost_with_a_reload_is_asked_again() {
     .await
     .unwrap();
     restored.receive(None).await.unwrap();
+    let notice = base_unread_told(&mut restored).await;
     let events = restored.unacknowledged_events().await.unwrap();
     let last = events
         .iter()
@@ -701,7 +737,7 @@ async fn test_own_record_go_ahead_lost_with_a_reload_is_asked_again() {
         .max_by_key(|id| id.counter())
         .unwrap();
     restored.ack_events(last).await.unwrap();
-    restored.build_on_held_record().await.unwrap();
+    restored.build_on_held_record(notice).await.unwrap();
     drop(restored);
 
     let mut restored = w
@@ -718,7 +754,8 @@ async fn test_own_record_go_ahead_lost_with_a_reload_is_asked_again() {
         told(&mut restored).await,
         [RecordBaseCause::EntryUnverified]
     );
-    restored.build_on_held_record().await.unwrap();
+    let again = base_unread_told(&mut restored).await;
+    restored.build_on_held_record(again).await.unwrap();
     w.clock.advance_ms(1_000);
     restored
         .set_protocol_member(PROTO, change.clone(), None)
@@ -890,14 +927,31 @@ async fn test_own_record_restored_base_rows_tell_the_cause_held_at_each_load() {
                 let to = app.protocols.names();
                 let mut tx = app.tx().unwrap();
                 tx.put(key::RECORD_BASE, &cause).unwrap();
+                let mut kept_of_cause = None;
                 for kept in retained {
                     let duty = Duty::RecordBaseUnread { cause: *kept };
-                    app.keep_duty_for(&mut tx, to.clone(), duty).unwrap();
+                    let n = app
+                        .keep_duty_for_numbered(&mut tx, to.clone(), duty)
+                        .unwrap();
+                    if *kept == cause {
+                        kept_of_cause = Some(n);
+                    }
+                }
+                // The event told for the entry: the retained one of the cause, or else the next
+                // counter, which no retained event has.
+                let entry = BaseEntry {
+                    digest: [7; 32],
+                    told: kept_of_cause.unwrap_or(app.state.next_duty),
+                };
+                if go_ahead {
+                    tx.put(key::RECORD_BASE_ENTRY, &entry).unwrap();
                 }
                 app.commit(tx).await.unwrap();
                 app.state.base_unread = Some(cause);
                 if go_ahead {
-                    app.build_on_held_record().await.unwrap();
+                    app.state.base_entry = Some(entry);
+                    let id = EventId::new(app.state.duty_epoch.epoch, entry.told);
+                    app.build_on_held_record(id).await.unwrap();
                 }
                 let row = format!(
                     "{cause:?}, retained {retained:?}, go-ahead {go_ahead}, rebuild {rebuild}"
@@ -981,7 +1035,8 @@ async fn test_own_record_go_ahead_after_a_cause_change_and_an_exact_acknowledgem
         .ack_event_with(PROTO, unverified, &[])
         .await
         .unwrap();
-    restored.build_on_held_record().await.unwrap();
+    // Acknowledged, the event still names the entry while no newer one is told.
+    restored.build_on_held_record(unverified).await.unwrap();
     drop(restored);
     let mut restored = w
         .load_publishing_on(Arc::clone(&store) as Arc<dyn StateStore>, id)
@@ -997,6 +1052,13 @@ async fn test_own_record_go_ahead_after_a_cause_change_and_an_exact_acknowledgem
             .await,
         "build_on_held_record",
     );
+    // The load told a new event: the one acknowledged before it is refused, the new one
+    // opens the gate.
+    not_now(restored.build_on_held_record(unverified).await, "newest");
+    let again = base_unread_told(&mut restored).await;
+    assert!(again.counter() > unverified.counter());
+    restored.build_on_held_record(again).await.unwrap();
+    assert_eq!(restored.base_unread_now(), None);
 }
 
 #[tokio::test]
@@ -1061,6 +1123,7 @@ async fn test_own_record_go_ahead_lost_with_a_failed_commit_is_told_again() {
     .await
     .unwrap();
     restored.receive(None).await.unwrap();
+    let notice = base_unread_told(&mut restored).await;
     let events = restored.unacknowledged_events().await.unwrap();
     let last = events
         .iter()
@@ -1068,7 +1131,7 @@ async fn test_own_record_go_ahead_lost_with_a_failed_commit_is_told_again() {
         .max_by_key(|id| id.counter())
         .unwrap();
     restored.ack_events(last).await.unwrap();
-    restored.build_on_held_record().await.unwrap();
+    restored.build_on_held_record(notice).await.unwrap();
     // The go-ahead passes the gate.
     w.clock.advance_ms(1_000);
     restored
@@ -1111,6 +1174,7 @@ async fn restored_with_go_ahead(
     .await
     .unwrap();
     restored.receive(None).await.unwrap();
+    let notice = base_unread_told(&mut restored).await;
     if let Some(last) = restored
         .unacknowledged_events()
         .await
@@ -1121,7 +1185,7 @@ async fn restored_with_go_ahead(
     {
         restored.ack_events(last).await.unwrap();
     }
-    restored.build_on_held_record().await.unwrap();
+    restored.build_on_held_record(notice).await.unwrap();
     restored.take_events();
     (restored, key)
 }
@@ -1146,6 +1210,7 @@ enum GoAheadRow {
     EntryVerifiesUnderOtherKeys,
     NoEntryThenUnverified,
     AnswerDroppedBeforeItsSettle,
+    OtherEntryUnverified,
     EntryStillUnverified,
 }
 
@@ -1166,6 +1231,7 @@ async fn test_own_record_go_ahead_rows_close_the_gate_and_tell_the_cause() {
         GoAheadRow::EntryVerifiesUnderOtherKeys,
         GoAheadRow::NoEntryThenUnverified,
         GoAheadRow::AnswerDroppedBeforeItsSettle,
+        GoAheadRow::OtherEntryUnverified,
         GoAheadRow::EntryStillUnverified,
     ] {
         let w = World::new();
@@ -1259,7 +1325,19 @@ async fn test_own_record_go_ahead_rows_close_the_gate_and_tell_the_cause() {
             // An answer whose entry verifies, the call dropped after it ended the go-ahead
             // and before its settle.
             GoAheadRow::AnswerDroppedBeforeItsSettle => {
-                app.answer_ends_go_ahead(false);
+                app.answer_ends_go_ahead(None);
+                app
+            }
+            // Another entry that doesn't verify: the go-ahead was for the one before, and the
+            // read tells the cause again for this one.
+            GoAheadRow::OtherEntryUnverified => {
+                other_unverifiable_entry(&w, id);
+                let report = app.receive(None).await.unwrap();
+                assert_eq!(
+                    causes(report.events),
+                    [RecordBaseCause::EntryUnverified],
+                    "{row:?}"
+                );
                 app
             }
             GoAheadRow::EntryStillUnverified => {
@@ -1269,7 +1347,9 @@ async fn test_own_record_go_ahead_rows_close_the_gate_and_tell_the_cause() {
         };
         let told_in_row = matches!(
             row,
-            GoAheadRow::EntryVerifiesUnderOtherKeys | GoAheadRow::NoEntryThenUnverified
+            GoAheadRow::EntryVerifiesUnderOtherKeys
+                | GoAheadRow::NoEntryThenUnverified
+                | GoAheadRow::OtherEntryUnverified
         );
         let change = app
             .set_protocol_member(PROTO, member(json!({ "a": 7 })), None)
@@ -1282,6 +1362,8 @@ async fn test_own_record_go_ahead_rows_close_the_gate_and_tell_the_cause() {
                 matches!(app.state.go_ahead, GoAhead::Given { .. }),
                 "{row:?}"
             );
+            // The same entry tells nothing again.
+            assert_eq!(handed, [], "{row:?}");
             continue;
         }
         assert_eq!(app.state.go_ahead, GoAhead::None, "{row:?}");
@@ -1294,6 +1376,295 @@ async fn test_own_record_go_ahead_rows_close_the_gate_and_tell_the_cause() {
             matches!(&change, Err(AppError::Refused(Refusal::NotNow(_)))),
             "{row:?}: {change:?}"
         );
+        if row == GoAheadRow::OtherEntryUnverified {
+            // A go-ahead that answers the event told for the new entry opens the gate.
+            let notice = base_unread_told(&mut app).await;
+            app.build_on_held_record(notice).await.unwrap();
+            w.clock.advance_ms(1_000);
+            app.set_protocol_member(PROTO, member(json!({ "a": 7 })), None)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_own_record_go_ahead_ends_at_another_entry_that_does_not_verify() {
+    // The user went on over one entry that doesn't verify. A read then shows another entry
+    // that doesn't verify either: the go-ahead was for the first, so it ends, the cause is
+    // told again with a new event, and only a go-ahead that answers that event opens the
+    // gate. The first event's ID, and an ID of another store, are refused (Dispatch spec
+    // 4.2, 12.4).
+    use crate::app::GoAhead;
+    let w = World::new();
+    let (app, backup) = backed_up(&w).await;
+    let id = app.app_id();
+    drop(app);
+    unverifiable_entry(&w, id);
+    let mut restored = restored_publishing(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    let first = base_unread_told(&mut restored).await;
+    restored.build_on_held_record(first).await.unwrap();
+    let puts = w.app_puts();
+
+    other_unverifiable_entry(&w, id);
+    w.clock.advance_ms(1_000);
+    let report = restored.receive(None).await.unwrap();
+    assert_eq!(causes(report.events), [RecordBaseCause::EntryUnverified]);
+    let change = member(json!({ "a": 2 }));
+    not_now(
+        restored
+            .set_protocol_member(PROTO, change.clone(), None)
+            .await,
+        "build_on_held_record",
+    );
+    assert_eq!(restored.state.go_ahead, GoAhead::None);
+    not_now(restored.build_on_held_record(first).await, "newest");
+    let epoch = restored.state.duty_epoch.epoch.map(|byte| !byte);
+    usage(
+        restored
+            .build_on_held_record(EventId::new(epoch, first.counter()))
+            .await,
+    );
+    not_now(
+        restored
+            .set_protocol_member(PROTO, change.clone(), None)
+            .await,
+        "build_on_held_record",
+    );
+    assert_eq!(w.app_puts(), puts);
+
+    let second = base_unread_told(&mut restored).await;
+    assert!(second.counter() > first.counter());
+    restored.build_on_held_record(second).await.unwrap();
+    w.clock.advance_ms(1_000);
+    restored
+        .set_protocol_member(PROTO, change.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(w.app_puts(), puts + 1);
+    assert_eq!(w.held(id).as_ref(), Some(restored.record()));
+}
+
+#[tokio::test]
+async fn test_own_record_go_ahead_over_a_store_without_its_entry_waits_for_a_read() {
+    // A store written before the entry was kept: `rbase` holds `EntryUnverified` and an
+    // event of it is retained, but there is no `rbasee`. It loads, and no go-ahead is taken,
+    // for that event's ID either, until a read tells the entry with a new event.
+    let w = World::new();
+    let (app, backup) = backed_up(&w).await;
+    let id = app.app_id();
+    drop(app);
+    unverifiable_entry(&w, id);
+    let store = Arc::new(MemoryStore::new());
+    let mut restored = App::restore(
+        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        publishing(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    let retained = base_unread_told(&mut restored).await;
+    let mut tx = restored.tx().unwrap();
+    tx.delete(key::RECORD_BASE_ENTRY).unwrap();
+    restored.commit(tx).await.unwrap();
+    drop(restored);
+
+    let mut app = w
+        .load_publishing_on(Arc::clone(&store) as Arc<dyn StateStore>, id)
+        .await;
+    assert_eq!(
+        app.state.base_unread,
+        Some(RecordBaseCause::EntryUnverified)
+    );
+    assert_eq!(app.state.base_entry, None);
+    // The retained event stands for the cause: the load tells nothing more.
+    assert_eq!(base_unread_told(&mut app).await, retained);
+    not_now(
+        app.build_on_held_record(retained).await,
+        "read (receive) first",
+    );
+    let change = member(json!({ "a": 2 }));
+    not_now(
+        app.set_protocol_member(PROTO, change.clone(), None).await,
+        "build_on_held_record",
+    );
+
+    w.clock.advance_ms(1_000);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(causes(report.events), [RecordBaseCause::EntryUnverified]);
+    let told = base_unread_told(&mut app).await;
+    assert!(told.counter() > retained.counter());
+    let (cause, entry) = stored_base(&app).await;
+    assert_eq!(cause, Some(RecordBaseCause::EntryUnverified));
+    assert_eq!(entry.map(|entry| entry.told), Some(told.counter()));
+    assert_eq!(entry, app.state.base_entry);
+    not_now(app.build_on_held_record(retained).await, "newest");
+    app.build_on_held_record(told).await.unwrap();
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(PROTO, change, None).await.unwrap();
+    assert_eq!(w.held(id).as_ref(), Some(app.record()));
+}
+
+#[tokio::test]
+async fn test_own_record_base_entry_goes_with_its_cause() {
+    // `rbasee` is kept only beside `rbase` holding `EntryUnverified`: a cause that changes
+    // deletes it, and so does a base settled. A load reads it only beside that cause, and
+    // ignores it elsewhere, even when it doesn't read.
+    let w = World::new();
+    let (app, backup) = backed_up(&w).await;
+    let id = app.app_id();
+    drop(app);
+    let shown = w.held(id);
+    let receive_key = unverifiable_entry(&w, id);
+    let store = Arc::new(MemoryStore::new());
+    let mut restored = App::restore(
+        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        publishing(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    let (cause, entry) = stored_base(&restored).await;
+    assert_eq!(cause, Some(RecordBaseCause::EntryUnverified));
+    assert!(entry.is_some());
+    assert_eq!(entry, restored.state.base_entry);
+
+    // The cause changes: a record under another certificate.
+    let other = other_keys_cert(&w, &["sample-a"]);
+    {
+        let mut dispatch = w.dispatch.lock();
+        let entry = dispatch.apps.get_mut(&id).unwrap();
+        entry.receive_key = receive_key.clone();
+        entry.record = Some(record_under(&other).signed().clone());
+    }
+    w.clock.advance_ms(1_000);
+    restored.receive(None).await.unwrap();
+    assert_eq!(
+        stored_base(&restored).await,
+        (Some(RecordBaseCause::OtherCertificate), None)
+    );
+    assert_eq!(restored.state.base_entry, None);
+
+    // An entry that doesn't verify again, then one that verifies: the base settles.
+    w.dispatch.lock().apps.get_mut(&id).unwrap().record = shown;
+    unverifiable_entry(&w, id);
+    w.clock.advance_ms(1_000);
+    restored.receive(None).await.unwrap();
+    assert!(stored_base(&restored).await.1.is_some());
+    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = receive_key;
+    w.clock.advance_ms(1_000);
+    restored.receive(None).await.unwrap();
+    assert_eq!(stored_base(&restored).await, (None, None));
+    assert_eq!(restored.state.base_entry, None);
+
+    let mut tx = restored.tx().unwrap();
+    tx.put_raw(key::RECORD_BASE_ENTRY, vec![7, 7]).unwrap();
+    restored.commit(tx).await.unwrap();
+    drop(restored);
+    let app = w
+        .load_publishing_on(Arc::clone(&store) as Arc<dyn StateStore>, id)
+        .await;
+    assert_eq!(app.state.base_unread, None);
+    assert_eq!(app.state.base_entry, None);
+}
+
+#[tokio::test]
+async fn test_own_record_receive_key_read_of_another_entry_ends_the_go_ahead() {
+    // The receive-key read (`own_directory_key`) never settles the base. One that shows
+    // another entry that doesn't verify ends the go-ahead given over the first: the rebuild
+    // tells the cause again for the entry held, and the next read that takes the entry
+    // tells the new one, whose event alone a go-ahead then answers.
+    use crate::app::GoAhead;
+    let w = World::new();
+    let store = fault_store();
+    let (mut app, _) = restored_with_go_ahead(&w, &store).await;
+    let id = app.app_id();
+    let held = app.state.base_entry.unwrap();
+    other_unverifiable_entry(&w, id);
+    app.own_directory_key().await.unwrap();
+    assert_eq!(app.state.go_ahead, GoAhead::Lost { told: None });
+    let change = member(json!({ "a": 2 }));
+    not_now(
+        app.set_protocol_member(PROTO, change.clone(), None).await,
+        "build_on_held_record",
+    );
+    assert!(handed(&mut app).contains(&RecordBaseCause::EntryUnverified));
+    let rebuilt = base_unread_told(&mut app).await;
+    assert_eq!(
+        app.state.base_entry,
+        Some(BaseEntry {
+            told: rebuilt.counter(),
+            ..held
+        })
+    );
+
+    w.clock.advance_ms(1_000);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(causes(report.events), [RecordBaseCause::EntryUnverified]);
+    let entry = app.state.base_entry.unwrap();
+    assert_ne!(entry.digest, held.digest);
+    let newest = base_unread_told(&mut app).await;
+    assert_eq!(entry.told, newest.counter());
+    not_now(app.build_on_held_record(rebuilt).await, "newest");
+    app.build_on_held_record(newest).await.unwrap();
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(PROTO, change, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_own_record_entry_told_by_a_failed_or_unknown_commit_stays_with_its_event() {
+    // The commit that tells another entry that doesn't verify fails, or applies with its
+    // answer lost: `rbase`, `rbasee` and the event `rbasee` names go together or not at
+    // all, so after the rebuild the entry held is the one its newest event was told for.
+    for unknown in [false, true] {
+        let row = format!("unknown {unknown}");
+        let w = World::new();
+        let store = fault_store();
+        let (mut app, _) = restored_with_go_ahead(&w, &store).await;
+        let id = app.app_id();
+        let held = app.state.base_entry.unwrap();
+        other_unverifiable_entry(&w, id);
+        match unknown {
+            false => store.fail_put_once(key::RECORD_BASE.as_bytes()),
+            true => store.apply_put_once_as_unknown(key::RECORD_BASE.as_bytes()),
+        }
+        w.clock.advance_ms(1_000);
+        let read = app.receive(None).await;
+        assert!(matches!(&read, Err(AppError::Store(_))), "{row}: {read:?}");
+
+        // The rebuild: nothing more told after a commit that applied.
+        let newest = base_unread_told(&mut app).await;
+        let (cause, entry) = stored_base(&app).await;
+        let entry = entry.unwrap();
+        assert_eq!(cause, Some(RecordBaseCause::EntryUnverified), "{row}");
+        assert_eq!(entry.told, newest.counter(), "{row}");
+        assert_eq!(app.state.base_entry, Some(entry), "{row}");
+        assert_eq!(entry.digest != held.digest, unknown, "{row}");
+        if unknown {
+            assert_eq!(
+                told(&mut app).await,
+                [RecordBaseCause::EntryUnverified],
+                "{row}"
+            );
+        }
+
+        // The next read tells the entry it shows, if not told yet; its event opens the gate.
+        w.clock.advance_ms(1_000);
+        app.receive(None).await.unwrap();
+        let newest = base_unread_told(&mut app).await;
+        let entry = app.state.base_entry.unwrap();
+        assert_ne!(entry.digest, held.digest, "{row}");
+        assert_eq!(entry.told, newest.counter(), "{row}");
+        app.build_on_held_record(newest).await.unwrap();
+        w.clock.advance_ms(1_000);
+        app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+            .await
+            .unwrap();
     }
 }
 
@@ -1326,7 +1697,8 @@ async fn test_own_record_go_ahead_lost_while_its_rebuild_fails_is_told_again() {
                 .await
                 .unwrap();
                 restored.receive(None).await.unwrap();
-                restored.build_on_held_record().await.unwrap();
+                let notice = base_unread_told(&mut restored).await;
+                restored.build_on_held_record(notice).await.unwrap();
                 restored.take_events();
                 (restored, key)
             };
@@ -1466,7 +1838,7 @@ async fn test_own_record_go_ahead_after_the_cause_returns_is_told_again_at_a_reb
         .max_by_key(|id| id.counter())
         .unwrap();
     restored.ack_event_with(PROTO, newest, &[]).await.unwrap();
-    restored.build_on_held_record().await.unwrap();
+    restored.build_on_held_record(newest).await.unwrap();
     restored.take_events();
     restored.reload = true;
     not_now(
@@ -1516,7 +1888,8 @@ async fn test_own_record_go_ahead_ends_before_a_verifying_answer_takes_a_kept_re
         Some(renewed.hash())
     );
     assert_eq!(restored.cert().hash(), old.hash());
-    restored.build_on_held_record().await.unwrap();
+    let notice = base_unread_told(&mut restored).await;
+    restored.build_on_held_record(notice).await.unwrap();
     restored.take_events();
     w.clock.advance_ms(1_000);
     let other = other_keys_cert(&w, &["sample-a"]);

@@ -626,8 +626,12 @@ pub enum AppEvent {
     /// service the app follows included, and no renewal is taken but over a record under a
     /// later certificate with the app's keys; each read looks again. With
     /// [`RecordBaseCause::EntryUnverified`] the user may instead go on from the record this
-    /// installation holds ([`super::App::build_on_held_record`]). A duty event, for every
-    /// protocol, told again only when the cause changes.
+    /// installation holds: the host shows the event and, once the user agrees, passes its
+    /// `id` to [`super::App::build_on_held_record`]. The go-ahead holds for the entry this
+    /// event was told for (Dispatch spec 4.2, 12.4). A duty event, for every protocol, told
+    /// again when the cause changes, when a read shows another entry that doesn't verify,
+    /// and when a go-ahead is lost (a reload, another generation): each newer event replaces
+    /// the one the user answered, whose ID is then refused.
     #[non_exhaustive]
     RecordBaseUnread {
         /// The duty event's ID.
@@ -1335,7 +1339,10 @@ pub enum RecordBaseCause {
     /// key record (Dispatch spec 8.1): the read couldn't tell what it holds, nor whether the
     /// restored receive key is current. Each read looks again. If it never verifies, the
     /// user may go on from the record this installation holds
-    /// ([`super::App::build_on_held_record`]): the next change then replaces that entry.
+    /// ([`super::App::build_on_held_record`], with the ID of the event that told it): the
+    /// next change then replaces that entry. The go-ahead is for that entry alone: a read
+    /// that shows another entry that doesn't verify ends it, the cause is told again, and
+    /// the user is asked again (Dispatch spec 4.2, 12.4).
     EntryUnverified,
     /// The record is under a renewal of the certificate the app presents, with its keys,
     /// that the protocols refuse, judged at each read ([`AppEvent::CertificateRefused`]): a

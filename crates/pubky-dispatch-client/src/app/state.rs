@@ -27,6 +27,7 @@ use serde_json::Value;
 use super::error::AppError;
 use super::events::{AppEvent, ParkReason};
 use super::protocol::{EntryReceipt, LocalWrite};
+use crate::client::answers::EntryDigest;
 use crate::error::StoreError;
 use crate::store::{StoreHandle, Write, WriteBatch};
 
@@ -99,6 +100,11 @@ pub(crate) mod key {
     /// The accepted kinds an unsigned edit asked, held aside as the members are.
     pub(crate) const RECORD_HELD_ACCEPTS: &str = "rhelda";
     pub(crate) const RECORD_BASE: &str = "rbase";
+    /// The entry that doesn't verify a read left the base unread over, with the event that
+    /// told it (`rbasee`, [`super::BaseEntry`]): kept only beside `rbase` holding
+    /// `EntryUnverified`, written in the commit of every event told for that entry, and
+    /// deleted in the commit that deletes `rbase` or changes its cause.
+    pub(crate) const RECORD_BASE_ENTRY: &str = "rbasee";
     /// The protocols a member change the read after a load took is owed to, told in feed
     /// order once each can be (`renewal.rs`, `App::tell_owed_member_changes`).
     pub(crate) const MEMBER_CHANGES_OWED: &str = "mchgo";
@@ -692,6 +698,19 @@ pub(crate) struct RestoreState {
     /// Whether the key check found the restored receive key the current one, set with
     /// `key_checked`; `None` before it.
     pub(crate) key_current: Option<bool>,
+}
+
+/// `rbasee`: the app's entry at the Dispatch that doesn't verify, which a read left the base
+/// unread over ([`super::events::RecordBaseCause::EntryUnverified`]), and the newest
+/// [`super::events::AppEvent::RecordBaseUnread`] told for it. The user's go-ahead answers
+/// that event, and holds for that entry only (Dispatch spec 4.2, 12.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BaseEntry {
+    /// The entry's digest: a local comparison key, never sent.
+    #[serde(with = "serde_b64")]
+    pub(crate) digest: EntryDigest,
+    /// The ID counter of the event told for it.
+    pub(crate) told: u64,
 }
 
 /// `leave`: a leave in progress or done (Dispatch spec 12.3). Each call's mode decides how
