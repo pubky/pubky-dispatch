@@ -363,12 +363,13 @@ mod tests {
             limiter.record(None, caller(&format!("app-{app}")), T0);
         }
         limiter.record(source(2), caller("app-0"), T0);
-        limiter.record(source(2), caller("overflow"), T0);
+        limiter.record(source(3), caller("overflow"), T0);
 
         assert_eq!(limiter.per_claimed.len(), 256);
         assert_eq!(limiter.claimed(&caller("app-0"), T0), 2);
         assert_eq!(limiter.claimed(&caller("overflow"), T0), 0);
         assert_eq!(limiter.check(source(2), T0), Err(60));
+        assert_eq!(limiter.check(source(3), T0), Err(60));
     }
 
     #[test]
