@@ -845,6 +845,63 @@ fn check_records(
                 .push(proof);
         }
     }
+    // A divergent part carries no certificate: use the verified record in the writer's app
+    // part, and date the write only with evidence bound to that signed operation.
+    for (key, uploads) in &g.divergent {
+        for upload in uploads {
+            let fail =
+                |why: &str| conflict(format!("Dispatch wire 10.5: a divergent record.put: {why}"));
+            let named = SignedOp::peek(upload)
+                .map_err(|e| fail(&format!("its operation doesn't read: {}", e.reason)))?;
+            let writer = named
+                .body()
+                .app_id
+                .ok_or_else(|| fail("its operation has no app writer"))?;
+            let cert = apps
+                .iter()
+                .find(|a| a.part.app_id == writer)
+                .and_then(|a| a.record.as_ref())
+                .map(|rec| rec.cert().clone())
+                .ok_or_else(|| fail("no certificate in the writer's app part"))?;
+            let not_its_writers = |why: &str| {
+                bad_signature(format!(
+                    "Dispatch wire 10.5: a divergent record.put isn't its writer's: {why}"
+                ))
+            };
+            let op =
+                SignedOp::verify_with_cert(upload, &cert, &identity).map_err(|e| match e.code {
+                    ErrorCode::BadSignature => {
+                        not_its_writers("it doesn't verify with its writer's certificate")
+                    }
+                    _ => fail(&format!("its operation doesn't verify: {}", e.reason)),
+                })?;
+            let OpKind::RecordPut(put) = &op.body().kind else {
+                return Err(fail("its operation isn't a record.put"));
+            };
+            if op.body().generation > m.generation {
+                return Err(fail("its operation is of a later generation"));
+            }
+            crate::ops::check_permanent(put, op.body().generation).map_err(|r| fail(&r.reason))?;
+            if !put.allows_writer(&cert) {
+                return Err(fail(
+                    "the writer's certificate lacks the required record scope",
+                ));
+            }
+            let item = op.item_hash().map_err(doc_refusal)?;
+            let date = uploaded_record_time(
+                &op,
+                facts,
+                floor,
+                None,
+                receipts.get(&(*key, item)).map_or(&[], Vec::as_slice),
+            )?;
+            if !record_grant_holds(doc, &writer, &cert, put.policy.has_operation_scopes(), date) {
+                return Err(fail(
+                    "the writer's certificate was not in force at the write",
+                ));
+            }
+        }
+    }
     let lost = |generation: u64| {
         doc.body()
             .recovery_from
@@ -999,17 +1056,7 @@ fn check_records(
             proof.as_ref(),
             receipts.get(&(r.key, item)).map_or(&[], Vec::as_slice),
         )?;
-        if scoped
-            && date.is_some_and(|at| match doc.standing(&r.writer, &cert.hash()) {
-                removed @ crate::records::Standing::Removed { .. } => {
-                    !cert.valid_at(at) || !removed.counts_for_write_at(at)
-                }
-                crate::records::Standing::Listed
-                | crate::records::Standing::RenewedOpen
-                | crate::records::Standing::RenewedClosed { .. }
-                | crate::records::Standing::None => !cert.granted_at(at, &doc.body().renewed),
-            })
-        {
+        if !record_grant_holds(doc, &r.writer, &cert, scoped, date) {
             return Err(fail(
                 "the writer's certificate was not in force at the write",
             ));
@@ -1033,6 +1080,27 @@ fn check_records(
     Ok(out)
 }
 
+/// Whether the writer's certificate grant covers an operation-specific write when its date is
+/// authenticated (Dispatch wire 6.2, 7.4.14, 10.5). An undated write still needs its scopes.
+fn record_grant_holds(
+    doc: &IdentityDoc,
+    writer: &[u8; 16],
+    cert: &AppCert,
+    scoped: bool,
+    date: Option<u64>,
+) -> bool {
+    !scoped
+        || date.is_none_or(|at| match doc.standing(writer, &cert.hash()) {
+            removed @ crate::records::Standing::Removed { .. } => {
+                cert.valid_at(at) && removed.counts_for_write_at(at)
+            }
+            crate::records::Standing::Listed
+            | crate::records::Standing::RenewedOpen
+            | crate::records::Standing::RenewedClosed { .. }
+            | crate::records::Standing::None => cert.granted_at(at, &doc.body().renewed),
+        })
+}
+
 /// The original write's time across the import and the evidence uploaded before
 /// activation (Dispatch wire 10.5). The later upload transition never dates its contents.
 fn proved_record_time(
@@ -1044,7 +1112,7 @@ fn proved_record_time(
     receipt: Option<&TransitionProof>,
     uploaded: &[&TransitionProof],
 ) -> std::result::Result<Option<u64>, Refusal> {
-    let mut time = facts
+    let time = facts
         .at
         .get(&record.version)
         .filter(|c| {
@@ -1054,6 +1122,18 @@ fn proved_record_time(
         })
         .map(|c| c.envelope.server_time)
         .or_else(|| receipt.map(|p| p.envelope().server_time));
+    uploaded_record_time(op, facts, floor, time, uploaded)
+}
+
+/// The time established by uploaded evidence of one signed operation, with every receipt bound
+/// to that operation and to the imported chain (Dispatch wire 10.5).
+fn uploaded_record_time(
+    op: &SignedOp,
+    facts: &ChainFacts<'_>,
+    floor: u64,
+    mut time: Option<u64>,
+    uploaded: &[&TransitionProof],
+) -> std::result::Result<Option<u64>, Refusal> {
     for proof in uploaded {
         proof
             .check_binds(op)
