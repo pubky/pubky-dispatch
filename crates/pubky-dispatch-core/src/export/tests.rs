@@ -2284,8 +2284,8 @@ fn test_activation_divergent_checks_removed_writer_cutoff() {
     }
 }
 
-fn run_divergent_with_original_stub(expired: bool) -> Result<Import, Refusal> {
-    let (old, current) = scoped_source_and_write();
+fn run_divergent_with_original_stub(expired: bool, base: RecordVersion) -> Result<Import, Refusal> {
+    let (old, current) = scoped_source_and_write_with_base(base);
     let key = SigningKey::from_bytes(&[15; 32]);
     let f = generation_two(
         old.clone(),
@@ -2339,12 +2339,53 @@ fn run_divergent_with_original_stub(expired: bool) -> Result<Import, Refusal> {
 
 #[test]
 fn test_activation_divergent_uses_original_chain_date() {
-    run_divergent_with_original_stub(false).unwrap();
+    run_divergent_with_original_stub(false, RecordVersion::NONE).unwrap();
     refused(
-        run_divergent_with_original_stub(true),
+        run_divergent_with_original_stub(true, RecordVersion::NONE),
         ErrorCode::Conflict,
         "not in force at the write",
     );
+}
+
+#[test]
+fn test_activation_divergent_chain_evidence_is_above_signed_base() {
+    for base in [4, 5] {
+        refused(
+            run_divergent_with_original_stub(false, RecordVersion::new(1, base)),
+            ErrorCode::Conflict,
+            "above the signed base",
+        );
+    }
+    run_divergent_with_original_stub(false, RecordVersion::new(1, 3)).unwrap();
+    run_divergent_with_original_stub(false, RecordVersion::new(1, 1)).unwrap();
+}
+
+fn run_divergent_receipt_with_base(base: RecordVersion) -> Result<Import, Refusal> {
+    let (source, current) = scoped_source_and_write_with_base(base);
+    let mut f = generation_two(
+        source,
+        vec![ServiceKeyEntry {
+            generation: 1,
+            key: old_key().verifying_key().to_bytes(),
+        }],
+        |_| {},
+    );
+    f.uploads.proofs = vec![record_upload(&f)];
+    let parts = divergent_parts(&f, &current);
+    f.run_with(&parts)
+}
+
+#[test]
+fn test_activation_divergent_receipt_evidence_is_above_signed_base() {
+    for base in [4, 5] {
+        refused(
+            run_divergent_receipt_with_base(RecordVersion::new(1, base)),
+            ErrorCode::Conflict,
+            "above the signed base",
+        );
+    }
+    run_divergent_receipt_with_base(RecordVersion::new(1, 3)).unwrap();
+    run_divergent_receipt_with_base(RecordVersion::new(1, 1)).unwrap();
 }
 
 fn removed_divergent(source: Fixture, distrust_from: u64, until: Option<u64>) -> Fixture {
@@ -2726,7 +2767,12 @@ fn scoped_source() -> Fixture {
 }
 
 fn scoped_source_and_write() -> (Fixture, SignedOp) {
-    let put = record_at_policy(Policy::new(SCOPE, &[SCOPE]).with_create_scope(SCOPE));
+    scoped_source_and_write_with_base(RecordVersion::NONE)
+}
+
+fn scoped_source_and_write_with_base(base: RecordVersion) -> (Fixture, SignedOp) {
+    let mut put = record_at_policy(Policy::new(SCOPE, &[SCOPE]).with_create_scope(SCOPE));
+    put.expected_version = base;
     let write = op(OpKind::RecordPut(put.clone()), batch(11, 1));
     (fixture_of(&app(), &app(), put), write)
 }
