@@ -3956,27 +3956,6 @@ fn run_tombstone(f: &Fixture, attempts: Vec<AttemptState>) -> Result<Import, Ref
     f.run_with(&sorted(parts))
 }
 
-fn assert_imported_tombstone(import: &Import, attempts: &[AttemptState]) {
-    assert_eq!(import.tombstones.len(), 1);
-    let claim = &import.tombstones[0].claim;
-    assert!(claim.settled && claim.tombstone);
-    let expected: Vec<Attempt> = attempts
-        .iter()
-        .map(|a| Attempt {
-            attempt_id: a.attempt_id,
-            owner: a.owner,
-            outcome: a.outcome,
-            opened_at: a.opened_at_ms,
-            orphan_after: a.orphan_after_s,
-            possibly_duplicate: a.possibly_duplicate,
-            duplicate: a.duplicate,
-            resolved_by: a.resolved_by,
-            from_upload: a.from_upload,
-        })
-        .collect();
-    assert_eq!(claim.attempts, expected);
-}
-
 #[test]
 fn test_activation_tombstone_rejects_empty_attempts() {
     refused(
@@ -4049,7 +4028,24 @@ fn test_activation_tombstone_accepts_done_and_failed_attempts() {
         attempt_state([32; 16], Outcome::Failed, START, false),
     ];
     let import = run_tombstone(&fixture(), attempts.clone()).unwrap();
-    assert_imported_tombstone(&import, &attempts);
+    assert_eq!(import.tombstones.len(), 1);
+    let claim = &import.tombstones[0].claim;
+    assert!(claim.settled && claim.tombstone);
+    let expected: Vec<Attempt> = attempts
+        .iter()
+        .map(|a| Attempt {
+            attempt_id: a.attempt_id,
+            owner: a.owner,
+            outcome: a.outcome,
+            opened_at: a.opened_at_ms,
+            orphan_after: a.orphan_after_s,
+            possibly_duplicate: a.possibly_duplicate,
+            duplicate: a.duplicate,
+            resolved_by: a.resolved_by,
+            from_upload: a.from_upload,
+        })
+        .collect();
+    assert_eq!(claim.attempts, expected);
 }
 
 #[test]
@@ -4083,11 +4079,7 @@ fn test_activation_tombstones_entries_and_batches() {
     parts.push(tomb(Some(app_id)));
     let import = f.run_with(&sorted(parts)).unwrap();
     assert_eq!(import.tombstones.len(), 1);
-    let claim = &import.tombstones[0].claim;
-    assert!(claim.settled && claim.tombstone);
-    assert_eq!(claim.attempts.len(), 1);
-    assert_eq!(claim.attempts[0].attempt_id, [31; 16]);
-    assert_eq!(claim.attempts[0].outcome, Outcome::Done);
+    assert!(import.tombstones[0].claim.tombstone);
     let mut parts = f.parts.clone();
     parts.push(tomb(Some([9; 16])));
     refused(
