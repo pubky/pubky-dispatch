@@ -1981,11 +1981,9 @@ fn test_activation_divergent_requires_record_scope() {
 #[test]
 fn test_activation_divergent_retains_valid_write() {
     let f = fixture();
-    let valid = op(OpKind::RecordPut(record_put()), batch(13, 1));
-    let OpKind::RecordPut(put) = &valid.body().kind else {
-        unreachable!()
-    };
+    let put = record_put();
     let key = put.key;
+    let valid = op(OpKind::RecordPut(put), batch(13, 1));
     let upload = valid.signed().clone();
     let parts = divergent_parts(&f, &valid);
     let import = f.run_with(&parts).unwrap();
@@ -2089,7 +2087,7 @@ fn test_activation_divergent_receipts_bind_and_agree_on_date() {
     };
     let other = op(OpKind::RecordPut(put.clone()), batch(13, 1));
     let mut parts = divergent_parts(&f, &other);
-    expire_divergent_grant(&f, &mut parts);
+    expire_divergent_grant(&mut parts);
     record_mut(&mut parts).cert = Some(f.cert.signed().clone());
     f.uploads.proofs = vec![record_upload(&f)];
     f.run_with(&parts).unwrap();
@@ -2183,7 +2181,7 @@ fn test_activation_divergent_checks_scoped_grant_expiry_and_renewal() {
     let (source, current) = scoped_source_and_write();
     let mut f = generation_two(source, vec![service_key()], |_| {});
     let mut parts = divergent_parts(&f, &current);
-    expire_divergent_grant(&f, &mut parts);
+    expire_divergent_grant(&mut parts);
     record_mut(&mut parts).cert = Some(f.cert.signed().clone());
     f.uploads.proofs = vec![record_upload(&f)];
     refused(
@@ -2560,16 +2558,16 @@ fn test_rule_import_at_checkpoint_undated() {
     );
 }
 
-fn expire_record_grant(parts: &mut [Part]) {
+fn expire_record_grant(parts: &mut [Part]) -> AppCert {
     let mut grant = cert_of(&app()).body().clone();
     grant.expires_at = START + 2_000;
-    record_mut(parts).cert = Some(AppCert::issue(&identity(), grant).unwrap().signed().clone());
+    let grant = AppCert::issue(&identity(), grant).unwrap();
+    record_mut(parts).cert = Some(grant.signed().clone());
+    grant
 }
 
-fn expire_divergent_grant(f: &Fixture, parts: &mut [Part]) {
-    expire_record_grant(parts);
-    let signed = record_mut(parts).cert.clone().unwrap();
-    let grant = AppCert::verify(&signed, &f.id).unwrap();
+fn expire_divergent_grant(parts: &mut [Part]) {
+    let grant = expire_record_grant(parts);
     app_mut(parts).record = Some(
         AppRecord::sign(&app(), AppRecordBody::new(&grant, Vec::new(), START))
             .unwrap()
@@ -2631,18 +2629,12 @@ fn test_rule_import_after_checkpoint_dated_only_by_original_stub() {
 fn test_rule_import_behind_checkpoint_dated_only_by_uploaded_receipt() {
     let mut f = lost_scoped_import(scoped_source());
     let key = SigningKey::from_bytes(&[15; 32]);
-    let parts = f.with(|p| expire_record_grant(p));
+    let parts = f.with(|p| {
+        expire_record_grant(p);
+    });
     // The original write is seq 4, behind checkpoint 6. No part receipt or original stub.
     assert_eq!(f.run_signed(&key, &parts).unwrap().records.len(), 1);
-    f.uploads.proofs.push(UploadedProof {
-        app_id: app().app_id_bytes(),
-        proof: TransitionProof::verify(
-            &f.record_proof,
-            &old_key().verifying_key().to_bytes(),
-            &f.id,
-        )
-        .unwrap(),
-    });
+    f.uploads.proofs.push(record_upload(&f));
     assert_eq!(f.run_signed(&key, &f.parts).unwrap().records.len(), 1);
     refused(
         f.run_signed(&key, &parts),
