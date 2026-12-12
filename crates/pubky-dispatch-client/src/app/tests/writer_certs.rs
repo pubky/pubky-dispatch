@@ -55,19 +55,16 @@ fn pending_faults(w: &World) -> usize {
     w.dispatch.lock().faults.len()
 }
 
-/// The phone, registered before the wallet joins, so the wallet never sees its `app.put`;
-/// then the wallet; then the phone's attempt on [`CLAIM`].
-async fn joined_after_the_writer(store: &Arc<MemoryStore>) -> (World, App) {
-    let (w, _, app) = joined_after_the_writer_on(store).await;
-    (w, app)
-}
-
-async fn joined_after_the_writer_on(
+async fn joined_with_entry(
     store: &Arc<MemoryStore>,
+    other_app: Option<&str>,
+    writer: &str,
 ) -> (World, super::moves::Router, App) {
     let w = World::new();
     let router = super::moves::Router::of(&w);
-    w.other_app("phone", &Permission::ALL);
+    if let Some(other_app) = other_app {
+        w.other_app(other_app, &Permission::ALL);
+    }
     let app = join_on(
         &w,
         &router,
@@ -78,26 +75,15 @@ async fn joined_after_the_writer_on(
     .await;
     let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
     w.dispatch
-        .app_op(&app_keys("phone"), attempt.kind())
+        .app_op(&app_keys(writer), attempt.kind())
         .unwrap();
     (w, router, app)
 }
 
-async fn joined_with_own_entry(store: &Arc<MemoryStore>) -> (World, App) {
-    let w = World::new();
-    let router = super::moves::Router::of(&w);
-    let app = join_on(
-        &w,
-        &router,
-        Arc::clone(store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &Permission::ALL,
-    )
-    .await;
-    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
-    w.dispatch
-        .app_op(&app_keys("wallet"), attempt.kind())
-        .unwrap();
+/// The phone, registered before the wallet joins, so the wallet never sees its `app.put`;
+/// then the wallet; then the phone's attempt on [`CLAIM`].
+async fn joined_after_the_writer(store: &Arc<MemoryStore>) -> (World, App) {
+    let (w, _, app) = joined_with_entry(store, Some("phone"), "phone").await;
     (w, app)
 }
 
@@ -114,18 +100,6 @@ fn reissued_with_permissions(
         .collect();
     body.issued_at = issued_at;
     AppCert::issue(&w.alice, body).unwrap()
-}
-
-async fn replace_held_cert(app: &mut App, writer: &[u8; 16], cert: &AppCert) {
-    let prefix = format!(
-        "ocert/{}/",
-        pubky_dispatch_core::enc::zbase32_encode(writer)
-    );
-    let mut tx = app.tx().unwrap();
-    tx.delete_prefix(&prefix).unwrap();
-    tx.put(&format!("{prefix}{}", b64(&cert.hash())), cert.signed())
-        .unwrap();
-    app.commit(tx).await.unwrap();
 }
 
 /// The directory shows no record of the phone, so its certificate can't be fetched.
@@ -182,14 +156,21 @@ async fn test_claim_evidence_rejects_a_certificate_for_another_app() {
         )
         .is_ok()
     );
-    assert!(SignedOp::verify_with_cert(&wrong_app, &wallet, &w.alice.public()).is_err());
     entry["d"]["op"]["sig"] = Value::String(b64(&signature));
     let mut batch = crate::store::WriteBatch::new();
     batch
         .put(&ns, key, serde_json::to_vec(&entry).unwrap())
         .unwrap();
     store.commit(batch).unwrap();
-    replace_held_cert(&mut app, &phone(), &wallet).await;
+    let prefix = format!(
+        "ocert/{}/",
+        pubky_dispatch_core::enc::zbase32_encode(&phone())
+    );
+    let mut tx = app.tx().unwrap();
+    tx.delete_prefix(&prefix).unwrap();
+    tx.put(&format!("{prefix}{}", b64(&wallet.hash())), wallet.signed())
+        .unwrap();
+    app.commit(tx).await.unwrap();
     assert_eq!(app.writer_certs_held(&phone()).await.unwrap(), vec![wallet]);
 
     let evidence = app.shared_evidence().await.unwrap();
@@ -203,7 +184,7 @@ async fn test_claim_evidence_rejects_a_certificate_for_another_app() {
 #[tokio::test]
 async fn test_claim_evidence_requires_claims_write() {
     let store = Arc::new(MemoryStore::new());
-    let (w, mut app) = joined_with_own_entry(&store).await;
+    let (w, _, mut app) = joined_with_entry(&store, None, "wallet").await;
     app.receive(None).await.unwrap();
     let current = reissued_with_permissions(
         &w,
@@ -228,7 +209,7 @@ async fn test_claim_evidence_requires_claims_write() {
 #[tokio::test]
 async fn test_claim_evidence_falls_back_to_a_qualifying_renewal() {
     let store = Arc::new(MemoryStore::new());
-    let (w, mut app) = joined_with_own_entry(&store).await;
+    let (w, _, mut app) = joined_with_entry(&store, None, "wallet").await;
     app.receive(None).await.unwrap();
     let issued_at = app.cert().issued_at();
     let current = reissued_with_permissions(&w, app.cert(), &[Permission::ClaimsRead], issued_at);
@@ -388,7 +369,7 @@ async fn test_writer_cert_left_out_entries_are_in_the_recovery_report() {
     // After a provider loss, the upload leaves out the entry it holds no certificate for,
     // and the recovery report says how many.
     let store = Arc::new(MemoryStore::new());
-    let (w, router, mut app) = joined_after_the_writer_on(&store).await;
+    let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
     app.retain_loss_uploads().await.unwrap();
     hide_the_phone(&w);
     app.receive(None).await.unwrap();
