@@ -2626,6 +2626,46 @@ fn test_activation_records() {
 }
 
 #[test]
+fn test_activation_current_inline_and_full_chain_require_above_base() {
+    let run = |f: &Fixture, inline: bool| {
+        if inline {
+            let parts = f.with(|parts| {
+                let op = chain_mut(parts, 4).doc.clone();
+                record_mut(parts).op = op;
+            });
+            f.run_with(&parts)
+        } else {
+            f.run()
+        }
+    };
+    for inline in [false, true] {
+        for base in [4, 5] {
+            let (f, _) = scoped_source_and_write_with_base(RecordVersion::new(1, base));
+            refused(
+                run(&f, inline),
+                ErrorCode::Conflict,
+                "above the signed base",
+            );
+        }
+        let (f, _) = scoped_source_and_write_with_base(RecordVersion::new(1, 3));
+        run(&f, inline).unwrap();
+    }
+}
+
+#[test]
+fn test_activation_current_attached_proof_requires_above_base() {
+    let (f, _) = scoped_source_and_write_with_base(RecordVersion::new(1, 4));
+    let parts = f.with(|parts| {
+        expire_record_grant(parts);
+    });
+    refused(
+        f.run_with(&parts),
+        ErrorCode::Conflict,
+        "above the signed base",
+    );
+}
+
+#[test]
 fn test_activation_records_require_the_original_operation_scopes() {
     let update = RecordVersion::new(1, 1);
     for (base, create, write, delete_scope, delete, accepted) in [
@@ -2866,7 +2906,14 @@ fn expire_divergent_grant(parts: &mut [Part]) {
 }
 
 fn import_with_original_stub(expired: bool) -> Result<Import, Refusal> {
-    let old = scoped_source();
+    import_with_original_stub_at_base(expired, RecordVersion::NONE)
+}
+
+fn import_with_original_stub_at_base(
+    expired: bool,
+    base: RecordVersion,
+) -> Result<Import, Refusal> {
+    let (old, _) = scoped_source_and_write_with_base(base);
     let f = lost_scoped_import(old.clone());
     let key = SigningKey::from_bytes(&[15; 32]);
     let mut parts = f.parts.clone();
@@ -2912,6 +2959,16 @@ fn test_rule_import_after_checkpoint_dated_only_by_original_stub() {
         ErrorCode::Conflict,
         "not in force at the write",
     );
+}
+
+#[test]
+fn test_activation_current_retained_stub_requires_above_base() {
+    refused(
+        import_with_original_stub_at_base(true, RecordVersion::new(1, 4)),
+        ErrorCode::Conflict,
+        "above the signed base",
+    );
+    import_with_original_stub_at_base(false, RecordVersion::new(1, 3)).unwrap();
 }
 
 #[test]

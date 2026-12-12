@@ -812,9 +812,10 @@ fn check_records(
     let m = cx.manifest.body();
     let identity = m.identity;
     let invalid_address = || conflict("Dispatch wire 10.5: a shared record has an invalid address");
-    let mut divergent_writers = Vec::with_capacity(g.divergent.len());
+    let mut divergent_ops = Vec::with_capacity(g.divergent.len());
+    let mut wanted_stubs = HashSet::new();
     for (key, uploads) in &g.divergent {
-        let mut writers = Vec::with_capacity(uploads.len());
+        let mut ops = Vec::with_capacity(uploads.len());
         for upload in uploads {
             let op = SignedOp::peek(upload).map_err(|_| invalid_address())?;
             let OpKind::RecordPut(put) = &op.body().kind else {
@@ -823,27 +824,32 @@ fn check_records(
             if put.key != *key || put.check_address().is_err() {
                 return Err(invalid_address());
             }
-            writers.push(op.body().app_id);
+            let item = op.item_hash().map_err(|_| invalid_address())?;
+            let lookup = (item, op.body().generation, op.body().batch);
+            wanted_stubs.insert(lookup);
+            ops.push((op.body().app_id, lookup));
         }
-        divergent_writers.push(writers);
+        divergent_ops.push(ops);
     }
     // Every `record.put` the chain parts hold with its document, by key: its `seq`s. When
     // divergent writes exist, index operation stubs by the identity of their signed operation.
     let mut puts: HashMap<[u8; 32], Vec<u64>> = HashMap::new();
     let mut operation_stubs = HashMap::new();
     for chained in facts.at.values() {
-        if !g.divergent.is_empty()
-            && chained.envelope.item_type == ItemType::Op
+        if chained.envelope.item_type == ItemType::Op
             && let Some(batch) = chained.envelope.batch
         {
-            operation_stubs
-                .entry((
-                    chained.envelope.item_hash,
-                    chained.envelope.generation,
-                    batch,
-                ))
-                .or_insert_with(Vec::new)
-                .push(chained);
+            let lookup = (
+                chained.envelope.item_hash,
+                chained.envelope.generation,
+                batch,
+            );
+            if wanted_stubs.contains(&lookup) {
+                operation_stubs
+                    .entry(lookup)
+                    .or_insert_with(Vec::new)
+                    .push(chained);
+            }
         }
         if let Some(op) = chained.op()?
             && let OpKind::RecordPut(put) = &op.body().kind
@@ -875,8 +881,8 @@ fn check_records(
     let mut grants = HashMap::new();
     // A divergent part carries no certificate: use the verified record in the writer's app
     // part, and date the write only with evidence bound to that signed operation.
-    for ((key, uploads), writers) in g.divergent.iter().zip(divergent_writers) {
-        for (upload, writer) in uploads.iter().zip(writers) {
+    for ((key, uploads), ops) in g.divergent.iter().zip(divergent_ops) {
+        for (upload, (writer, lookup)) in uploads.iter().zip(ops) {
             let fail =
                 |why: &str| conflict(format!("Dispatch wire 10.5: a divergent record.put: {why}"));
             let writer = writer.ok_or_else(|| fail("its operation has no app writer"))?;
@@ -915,10 +921,8 @@ fn check_records(
                     "the writer's certificate lacks the required record scope",
                 ));
             }
-            let item = op.item_hash().map_err(doc_refusal)?;
-            let stubs: &[&Chained<'_>] = operation_stubs
-                .get(&(item, op.body().generation, op.body().batch))
-                .map_or(&[], Vec::as_slice);
+            let item = lookup.0;
+            let stubs: &[&Chained<'_>] = operation_stubs.get(&lookup).map_or(&[], Vec::as_slice);
             let date = divergent_record_time(
                 &op,
                 put.expected_version,
@@ -1023,6 +1027,9 @@ fn check_records(
             || generation > m.generation
         {
             return Err(fail("a member isn't its operation's"));
+        }
+        if RecordVersion::new(r.generation, r.version) <= put.expected_version {
+            return Err(fail("its version is not above the signed base"));
         }
         let key_puts = puts.get(&r.key).map(Vec::as_slice).unwrap_or_default();
         if r.from_upload {
@@ -1194,6 +1201,15 @@ fn proved_record_time(
             "Dispatch wire 10.5: a shared record's operation isn't a record.put",
         ));
     };
+    if let Some(receipt) = receipt
+        && crate::recovery::proved_version(receipt, op.body().generation, put.expected_version)
+            .is_none()
+    {
+        return Err(conflict(format!(
+            "Dispatch wire 10.5: record.proof at seq {} is not above the signed base",
+            receipt.envelope().seq
+        )));
+    }
     let time = facts
         .at
         .get(&record.version)
