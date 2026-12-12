@@ -824,7 +824,11 @@ fn check_records(
             if put.key != *key || put.check_address().is_err() {
                 return Err(invalid_address());
             }
-            let item = op.item_hash().map_err(|_| invalid_address())?;
+            let item = op.item_hash().map_err(|_| {
+                bad_signature(
+                    "Dispatch wire 10.5: a divergent record.put isn't its writer's: its signature doesn't decode",
+                )
+            })?;
             let lookup = (item, op.body().generation, op.body().batch);
             wanted_stubs.insert(lookup);
             ops.push((op.body().app_id, lookup));

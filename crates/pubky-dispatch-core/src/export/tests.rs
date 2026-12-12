@@ -1984,6 +1984,30 @@ fn test_activation_divergent_rejects_zeroed_signature() {
 }
 
 #[test]
+fn test_activation_divergent_rejects_non_base64_signature() {
+    let f = divergent_fixture();
+    let mut forged = op(OpKind::RecordPut(record_put()), batch(13, 1))
+        .signed()
+        .clone();
+    forged.sig = "not-base64!".into();
+    let forged = SignedOp::peek(&forged).unwrap();
+    let parts = divergent_parts(&f, &forged);
+    refused(f.run_with(&parts), ErrorCode::BadSignature, "divergent");
+}
+
+#[test]
+fn test_activation_divergent_rejects_wrong_length_signature() {
+    let f = divergent_fixture();
+    let mut forged = op(OpKind::RecordPut(record_put()), batch(13, 1))
+        .signed()
+        .clone();
+    forged.sig = b64(&[0; 63]);
+    let forged = SignedOp::peek(&forged).unwrap();
+    let parts = divergent_parts(&f, &forged);
+    refused(f.run_with(&parts), ErrorCode::BadSignature, "divergent");
+}
+
+#[test]
 fn test_activation_divergent_rejects_impersonated_writer() {
     let f = divergent_fixture();
     let impersonated = op_by(&other_app(), OpKind::RecordPut(record_put()), batch(13, 1));
