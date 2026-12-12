@@ -70,14 +70,13 @@ impl<K: Eq + Hash> MinuteWindows<K> {
         *count
     }
 
-    fn hit_capped(&self, key: K, cap: usize, now_ms: u64) -> u32 {
+    fn hit_capped(&self, key: K, cap: usize, now_ms: u64) {
         let mut window = self.at(now_ms);
         if window.counts.len() >= cap && !window.counts.contains_key(&key) {
-            return 0;
+            return;
         }
         let count = window.counts.entry(key).or_insert(0);
         *count = count.saturating_add(1);
-        *count
     }
 
     /// Take one of `limit` for `key` in the current minute, or refuse with the seconds to
