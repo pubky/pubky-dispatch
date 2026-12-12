@@ -1191,16 +1191,17 @@ impl App {
                 omit(entry);
                 continue;
             };
-            // Only a certificate whose key verifies the entry: a Dispatch that forged an
-            // entry in a writer's name gets nothing uploaded for it.
-            let verifies = |cert: &AppCert| {
-                SignedOp::verify(&entry.op, &cert.signing_key(), &identity, Some(&writer)).is_ok()
+            // Only a certificate with claims.write that verifies the entry for this identity
+            // and writer can authorize its upload (Dispatch wire 7.4.14).
+            let qualifies = |cert: &AppCert| {
+                cert.has_permission(Permission::ClaimsWrite)
+                    && SignedOp::verify_with_cert(&entry.op, cert, &identity).is_ok()
             };
             let cert = self
                 .writer_certs_held(&writer)
                 .await?
                 .into_iter()
-                .find(|cert| verifies(cert));
+                .find(|cert| qualifies(cert));
             match cert {
                 Some(cert) => ops.push(KeptOp {
                     op: entry.op,

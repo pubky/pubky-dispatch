@@ -6,8 +6,12 @@ use std::sync::Arc;
 
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::labels;
+use pubky_dispatch_core::ops::SignedOp;
 use pubky_dispatch_core::records::{AppCert, AppRecord, RemovedApp};
 use pubky_dispatch_core::scopes::Permission;
+use pubky_dispatch_core::sig::SignedDoc;
+use pubky_dispatch_core::signing::Signs;
 use serde_json::Value;
 
 use super::moves::{ATTEMPT, CLAIM, join_on};
@@ -79,6 +83,51 @@ async fn joined_after_the_writer_on(
     (w, router, app)
 }
 
+async fn joined_with_own_entry(store: &Arc<MemoryStore>) -> (World, App) {
+    let w = World::new();
+    let router = super::moves::Router::of(&w);
+    let app = join_on(
+        &w,
+        &router,
+        Arc::clone(store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    w.dispatch
+        .app_op(&app_keys("wallet"), attempt.kind())
+        .unwrap();
+    (w, app)
+}
+
+fn reissued_with_permissions(
+    w: &World,
+    cert: &AppCert,
+    permissions: &[Permission],
+    issued_at: u64,
+) -> AppCert {
+    let mut body = cert.body().clone();
+    body.permissions = permissions
+        .iter()
+        .map(|permission| permission.as_str().to_owned())
+        .collect();
+    body.issued_at = issued_at;
+    AppCert::issue(&w.alice, body).unwrap()
+}
+
+async fn replace_held_cert(app: &mut App, writer: &[u8; 16], cert: &AppCert) {
+    let prefix = format!(
+        "ocert/{}/",
+        pubky_dispatch_core::enc::zbase32_encode(writer)
+    );
+    let mut tx = app.tx().unwrap();
+    tx.delete_prefix(&prefix).unwrap();
+    tx.put(&format!("{prefix}{}", b64(&cert.hash())), cert.signed())
+        .unwrap();
+    app.commit(tx).await.unwrap();
+}
+
 /// The directory shows no record of the phone, so its certificate can't be fetched.
 fn hide_the_phone(w: &World) {
     w.dispatch.lock().apps.get_mut(&phone()).unwrap().record = None;
@@ -98,6 +147,111 @@ async fn test_writer_cert_of_a_kept_entry_is_fetched_and_the_entry_uploadable() 
     let evidence = app.shared_evidence().await.unwrap();
     assert_eq!(evidence.claim_entries_left_out, 0);
     assert_eq!(evidence.ops.len(), 1, "{evidence:?}");
+}
+
+#[tokio::test]
+async fn test_claim_evidence_rejects_a_certificate_for_another_app() {
+    // A phone operation signed by the wallet key verifies by key alone, but not with the
+    // wallet's certificate bound to its App ID (Dispatch wire 7.4.14).
+    let store = Arc::new(MemoryStore::new());
+    let (w, mut app) = joined_after_the_writer(&store).await;
+    app.receive(None).await.unwrap();
+    let ns = crate::store::client_namespace(&app.app_id());
+    let (key, value) = store
+        .scan(&ns, b"clent/", None, 10)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the kept entry");
+    let mut entry: Value = serde_json::from_slice(&value).unwrap();
+    let signed: SignedDoc = serde_json::from_value(entry["d"]["op"].clone()).unwrap();
+    let body = signed.body_bytes().unwrap();
+    let signature = Signs::sign_fields(
+        &app_keys("wallet"),
+        labels::sig::OP,
+        &[&w.alice.public(), &body],
+    );
+    let wrong_app = SignedDoc::from_parts(&body, &signature);
+    let wallet = app.cert().clone();
+    assert!(
+        SignedOp::verify(
+            &wrong_app,
+            &app_keys("wallet").signing_public(),
+            &w.alice.public(),
+            Some(&phone()),
+        )
+        .is_ok()
+    );
+    assert!(SignedOp::verify_with_cert(&wrong_app, &wallet, &w.alice.public()).is_err());
+    entry["d"]["op"]["sig"] = Value::String(b64(&signature));
+    let mut batch = crate::store::WriteBatch::new();
+    batch
+        .put(&ns, key, serde_json::to_vec(&entry).unwrap())
+        .unwrap();
+    store.commit(batch).unwrap();
+    replace_held_cert(&mut app, &phone(), &wallet).await;
+    assert_eq!(app.writer_certs_held(&phone()).await.unwrap(), vec![wallet]);
+
+    let evidence = app.shared_evidence().await.unwrap();
+    assert_eq!(
+        (evidence.ops.len(), evidence.claim_entries_left_out),
+        (0, 1),
+        "{evidence:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_claim_evidence_requires_claims_write() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, mut app) = joined_with_own_entry(&store).await;
+    app.receive(None).await.unwrap();
+    let current = reissued_with_permissions(
+        &w,
+        app.cert(),
+        &[Permission::ClaimsRead],
+        app.cert().issued_at(),
+    );
+    app.state.cert = current.clone();
+    assert_eq!(
+        app.writer_certs_held(&app.app_id()).await.unwrap(),
+        vec![current]
+    );
+
+    let evidence = app.shared_evidence().await.unwrap();
+    assert_eq!(
+        (evidence.ops.len(), evidence.claim_entries_left_out),
+        (0, 1),
+        "{evidence:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_claim_evidence_falls_back_to_a_qualifying_renewal() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, mut app) = joined_with_own_entry(&store).await;
+    app.receive(None).await.unwrap();
+    let issued_at = app.cert().issued_at();
+    let current = reissued_with_permissions(&w, app.cert(), &[Permission::ClaimsRead], issued_at);
+    let renewal = reissued_with_permissions(
+        &w,
+        app.cert(),
+        &[Permission::ClaimsRead, Permission::ClaimsWrite],
+        issued_at + 1,
+    );
+    app.state.cert = current.clone();
+    app.state.renewal = Some(crate::app::renewal::KeptRenewal {
+        cert: renewal.clone(),
+        at: (1, 0),
+    });
+    assert_eq!(
+        app.writer_certs_held(&app.app_id()).await.unwrap(),
+        vec![current, renewal.clone()]
+    );
+
+    let evidence = app.shared_evidence().await.unwrap();
+    assert_eq!(evidence.claim_entries_left_out, 0);
+    assert_eq!(evidence.ops.len(), 1, "{evidence:?}");
+    assert_eq!(evidence.ops[0].cert, *renewal.signed());
 }
 
 #[tokio::test]
