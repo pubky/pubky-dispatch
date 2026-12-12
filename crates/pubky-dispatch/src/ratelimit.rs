@@ -70,6 +70,16 @@ impl<K: Eq + Hash> MinuteWindows<K> {
         *count
     }
 
+    fn hit_capped(&self, key: K, cap: usize, now_ms: u64) -> u32 {
+        let mut window = self.at(now_ms);
+        if window.counts.len() >= cap && !window.counts.contains_key(&key) {
+            return 0;
+        }
+        let count = window.counts.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+
     /// Take one of `limit` for `key` in the current minute, or refuse with the seconds to
     /// the next window; a refusal doesn't count.
     pub fn take(&self, key: K, limit: u32, now_ms: u64) -> Result<(), u64> {
@@ -207,6 +217,9 @@ impl<K: Eq + Hash> KeyedWindows<K> {
 /// claimed. Counted for monitoring only.
 pub type ClaimedCaller = (String, String, Option<String>);
 
+/// The bounded monitoring sample of claimed callers; per-source enforcement is separate.
+const CLAIMED_CALLER_CAP: usize = 256;
+
 /// The failed-authentication limit (Dispatch wire 7.2, 9.4).
 ///
 /// Every answer `401` counts against the request's network source, at all accounts
@@ -250,7 +263,8 @@ impl FailedAuthentications {
         if let Some(source) = source {
             self.per_source.hit(source, base_ms);
         }
-        self.per_claimed.hit(caller, base_ms);
+        self.per_claimed
+            .hit_capped(caller, CLAIMED_CALLER_CAP, base_ms);
         metrics::counter!("pubky_dispatch_failed_authentications_total").increment(1);
     }
 
@@ -341,6 +355,21 @@ mod tests {
         assert_eq!(limiter.check(source(200), T0), Ok(()));
         limiter.forget_account("account");
         assert_eq!(limiter.claimed(&caller("victim"), T0), 0);
+    }
+
+    #[test]
+    fn test_failed_authentications_claimed_caller_cap_keeps_source_limits() {
+        let limiter = FailedAuthentications::new(1);
+        for app in 0..256 {
+            limiter.record(None, caller(&format!("app-{app}")), T0);
+        }
+        limiter.record(source(2), caller("app-0"), T0);
+        limiter.record(source(2), caller("overflow"), T0);
+
+        assert_eq!(limiter.per_claimed.len(), 256);
+        assert_eq!(limiter.claimed(&caller("app-0"), T0), 2);
+        assert_eq!(limiter.claimed(&caller("overflow"), T0), 0);
+        assert_eq!(limiter.check(source(2), T0), Err(60));
     }
 
     #[test]
