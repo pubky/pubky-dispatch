@@ -8348,6 +8348,247 @@ async fn test_kept_batch_of_an_earlier_generation_past_the_window_is_dropped_at_
     }
 }
 
+async fn begin_reconcile_during_carry(app: &mut App) {
+    app.state.restore = Some(crate::app::state::RestoreState {
+        reconcile: true,
+        ..Default::default()
+    });
+    let restore = app.state.restore.clone().unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::state::key::RESTORE, &restore).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(app.may_attempt(false).is_err());
+}
+
+async fn carried_attempt_reconcile(carry: crate::app::provider::Carry, reconcile: bool) {
+    use crate::app::provider::Carry;
+
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch.fail_next(match carry {
+        Carry::ReadToEnd => Fault::Unanswered {
+            path: "ops".into(),
+            after: 0,
+        },
+        Carry::ResendFirst => Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        },
+        Carry::AfterLoss => unreachable!("not a move carry"),
+    });
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    assert!(
+        app.submit_batch(kept_peer_batch(carol).op(attempt.kind()))
+            .await
+            .is_err()
+    );
+    let (id, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    assert_eq!(pending.kept_ms.is_none(), carry == Carry::ResendFirst);
+    let next = match carry {
+        Carry::ReadToEnd => {
+            let n_key = next_key();
+            w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+            let next = w.dispatch.import_into(n_key.to_bytes());
+            router.add(NEXT, &next);
+            next
+        }
+        Carry::ResendFirst => change_key(&w, &router),
+        Carry::AfterLoss => unreachable!("not a move carry"),
+    };
+    if carry == Carry::ReadToEnd {
+        assert!(app.receive(None).await.unwrap().stopped);
+        assert_eq!(
+            app.follow_provider().await.unwrap(),
+            ProviderStatus::AwaitingMove { next_generation: 2 }
+        );
+        let n_key = next_key();
+        publish_at(
+            &w,
+            &next,
+            Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+            2,
+            None,
+        );
+    }
+    if reconcile {
+        begin_reconcile_during_carry(&mut app).await;
+    }
+    assert_eq!(app.may_attempt(false).is_err(), reconcile);
+    app.take_events();
+
+    let mut events = Vec::new();
+    if reconcile {
+        // Apply the switch's commit, then answer it as unknown before this read can resume.
+        drop(app);
+        let fault = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
+        fault.apply_put_once_as_unknown(crate::app::provider::keys::MOVE.as_bytes());
+        let mut app = App::load(
+            router.env(&w, fault as Arc<dyn StateStore>),
+            w.protocol.clone(),
+            World::config(),
+            app_keys("wallet").app_id_bytes(),
+        )
+        .await
+        .unwrap();
+        assert!(app.receive(None).await.is_err());
+        events.extend(app.take_events());
+        drop(app);
+        let mut app = w_load(&w, &router).await;
+        assert_eq!(app.cursor().generation, 2, "{carry:?}: carry not committed");
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        let mut current = false;
+        for _ in 0..6 {
+            current = app.follow_provider().await.unwrap() == ProviderStatus::Current;
+            events.extend(app.take_events());
+            if current {
+                break;
+            }
+        }
+        assert!(current, "{carry:?}: provider follow did not finish");
+        app.resume_batches().await.unwrap();
+
+        let applied = next.applied();
+        let attempts = applied
+            .iter()
+            .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+            .count();
+        let siblings = applied
+            .iter()
+            .filter(|op| {
+                op.body().generation == 2
+                    && matches!(op.body().kind, OpKind::AllowPut { pubky, .. } if pubky == carol)
+            })
+            .count();
+        assert_eq!(attempts, 0, "{carry:?}: reconcile created an attempt");
+        assert_eq!(siblings, 0, "{carry:?}: its sibling was carried without it");
+        assert!(!has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchSignedAgain { .. }
+        )));
+        dropped_with_its_attempt(&mut app).await;
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Dropped {
+                reason: crate::app::KeptBatchDrop::Unsent,
+                ..
+            })
+        ));
+    } else {
+        let report = app.receive(None).await.unwrap();
+        events.extend(report.events);
+        app.resume_batches().await.unwrap();
+        let applied = next.applied();
+        assert_eq!(
+            applied
+                .iter()
+                .filter(|op| {
+                    op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_))
+                })
+                .count(),
+            1,
+            "{carry:?}: the control did not carry its attempt"
+        );
+        assert_eq!(
+            applied
+                .iter()
+                .filter(|op| {
+                    op.body().generation == 2
+                        && matches!(op.body().kind, OpKind::AllowPut { pubky, .. } if pubky == carol)
+                })
+                .count(),
+            1,
+            "{carry:?}: the control did not carry its sibling"
+        );
+        assert!(has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchSignedAgain { batch_id, .. } if *batch_id == id
+        )));
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_read_to_end_carry_does_not_create_attempt() {
+    for reconcile in [true, false] {
+        carried_attempt_reconcile(crate::app::provider::Carry::ReadToEnd, reconcile).await;
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_never_sent_resend_first_carry_does_not_create_attempt() {
+    for reconcile in [true, false] {
+        carried_attempt_reconcile(crate::app::provider::Carry::ResendFirst, reconcile).await;
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_read_to_end_carry_settles_applied_attempt_batch() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    let id = app
+        .submit_batch(kept_peer_batch(carol).op(attempt.kind()))
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    begin_reconcile_during_carry(&mut app).await;
+    app.take_events();
+
+    let report = app.receive(None).await.unwrap();
+    assert!(has(&report.events, |event| matches!(
+        event,
+        AppEvent::KeptBatchApplied { batch_id } if *batch_id == id
+    )));
+    assert!(!has(&report.events, |event| matches!(
+        event,
+        AppEvent::KeptBatchSignedAgain { .. }
+            | AppEvent::KeptBatchDropped { .. }
+            | AppEvent::AttemptDropped { .. }
+    )));
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    assert!(app.admits(&carol).await.unwrap());
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.resume_batches().await.unwrap();
+    assert!(next.applied().iter().all(|op| {
+        op.body().generation != 2
+            || !matches!(op.body().kind, OpKind::Claim(_) | OpKind::AllowPut { .. })
+    }));
+}
+
 #[tokio::test]
 async fn test_reconcile_stale_generation_resend_does_not_create_attempt() {
     for reconcile in [true, false] {
