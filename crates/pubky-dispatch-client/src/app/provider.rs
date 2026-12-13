@@ -1455,8 +1455,9 @@ impl App {
     ///   operations are signed again for the new generation, their bytes under a new wire
     ///   batch ID, and stay kept under the ID the batch was first kept under (`kept.rs`),
     ///   sent with the next write. In reconcile mode one holding an `attempt` instead goes
-    ///   unsent, reported with its attempts. After a loss, one holding an `attempt` goes
-    ///   instead: no automatic attempt is made on an obligation from before the loss
+    ///   without re-signing, uncertain when a sent batch is hidden by a continuity gap and
+    ///   unsent otherwise, reported with its attempts. After a loss, one holding an `attempt`
+    ///   goes instead: no automatic attempt is made on an obligation from before the loss
     ///   (Dispatch spec 12.6 step 5).
     /// - **With [`Carry::ResendFirst`],** a kept batch or effect the chain doesn't show
     ///   applied stays as it is, to be sent again unchanged, and its answer decides (Dispatch
@@ -1522,12 +1523,16 @@ impl App {
                 self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
                 continue;
             }
-            if !attempts_in(&kept).is_empty() && self.may_attempt(false).is_err() {
-                let unsent = super::batch::PendingBatch {
-                    kept_ms: None,
+            if !attempts_in(&kept).is_empty() && self.reconcile_mode() {
+                let dropped = super::batch::PendingBatch {
+                    kept_ms: if carry == Carry::ReadToEnd && self.chain_gap() {
+                        pending.kept_ms
+                    } else {
+                        None
+                    },
                     ..pending.clone()
                 };
-                self.kept_batch_dropped(&id, &unsent, &kept, tx).await?;
+                self.kept_batch_dropped(&id, &dropped, &kept, tx).await?;
                 continue;
             }
             let signed = self.sign_ops(ops, None)?;
