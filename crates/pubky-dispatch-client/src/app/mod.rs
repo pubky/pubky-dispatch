@@ -3049,8 +3049,12 @@ impl App {
                 .map(|(doc, _)| doc)
                 .filter(|doc| doc.version() > own_doc.version())
                 .unwrap_or(&own_doc);
-            let (local_deletions, local_holds) = if let Some(reader) = previous {
-                (deletion::load(reader).await?, put_back::load(reader).await?)
+            let (local_deletions, local_holds, local_receipts) = if let Some(reader) = previous {
+                (
+                    deletion::load(reader).await?,
+                    put_back::load(reader).await?,
+                    deletion::load_receipts(reader).await?,
+                )
             } else {
                 Default::default()
             };
@@ -3068,7 +3072,7 @@ impl App {
             .for_app(meta.app_id);
             let (mut deletions, mut skipped) =
                 deletion::restore(local_deletions, &backup.deletions, &protocols, &grants)?;
-            let deletion_receipts = deletion::layer_receipts(&backup.layers, &mut deletions)?;
+            let mut deletion_receipts = deletion::layer_receipts(&backup.layers, &mut deletions)?;
             let previous_health = if installation.is_some_and(|live| {
                 live.generation == meta.generation
                     && live.service_key == meta.service_key
@@ -3079,7 +3083,7 @@ impl App {
                 health::ServiceHealth::default()
             };
             let (put_backs, skipped_holds) = put_back::restore(
-                previous.map(|reader| (reader, local_holds)),
+                previous.map(|reader| (reader, local_holds, &local_receipts)),
                 &backup.put_backs,
                 &protocols,
                 &backup.meta,
@@ -3088,6 +3092,15 @@ impl App {
                 &layers,
             )
             .await?;
+            for (id, local) in &skipped_holds.receipts {
+                if let Some(carried) = deletion_receipts.get(id)
+                    && state::encode(carried)? != state::encode(local)?
+                {
+                    return Err(corrupt());
+                }
+                deletion_receipts.insert(*id, local.clone());
+            }
+            deletions.retain(|id, _| !skipped_holds.receipts.contains_key(id));
             // A layer's receipt settles the observation. Its prepared replacement
             // may still be owed even when that preparation wrote a receipt.
             skipped.retain(|id| !deletion_receipts.contains_key(id));

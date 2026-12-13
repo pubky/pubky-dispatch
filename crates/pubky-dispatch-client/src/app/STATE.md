@@ -183,7 +183,12 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   survives an older owner layer and the owner can save its evidence again. A
   compatible applied write, owner release, loss of write scope, departure, provider
   loss, or a move or key change in place past the delete's generation retires the
-  applicable hold. No hold of an earlier generation is kept: one first seen after the change
+  applicable hold. An in-place restore coalesces identical layer and local release
+  receipts and refuses conflicting ones. A backed-up hold with a matching local receipt
+  but no local hold or pending observation stays
+  released. If a later write retired that receipt, the retained end of its sent
+  replacement confirms the release and the restore writes the receipt again without
+  reviving a completed duty. No hold of an earlier generation is kept: one first seen after the change
   ends at its observation, one met by a try ends there, and one still waiting for its first
   observation is left for it and ends at the owner's answer. A restore keeps such a hold
   only to end it so: it protects no position and waits for no cursor. A second delete of the key

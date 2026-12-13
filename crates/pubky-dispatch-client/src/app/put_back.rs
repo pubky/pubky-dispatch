@@ -254,7 +254,9 @@ pub(super) async fn load(reader: &Reader) -> Result<Holds, AppError> {
 #[derive(Default)]
 pub(super) struct SkippedHolds {
     pub(super) ids: BTreeSet<Id>,
+    pub(super) receipts: super::deletion::Receipts,
     sent: BTreeMap<[u8; 16], RecordHold>,
+    released: BTreeMap<Id, RecordHold>,
 }
 
 impl SkippedHolds {
@@ -269,12 +271,19 @@ impl SkippedHolds {
         }
         Ok(())
     }
+
+    fn release_candidate(&mut self, hold: RecordHold) -> Result<(), AppError> {
+        if sent_batch(&hold)?.is_some() {
+            self.released.insert(hold.observation.id(), hold);
+        }
+        Ok(())
+    }
 }
 
 /// An in-place restore keeps the work the installation accepted after the backup as
 /// well as the backup's. The next verified page reconciles its service cursor.
 pub(super) async fn restore(
-    previous: Option<(&Reader, Holds)>,
+    previous: Option<(&Reader, Holds, &super::deletion::Receipts)>,
     backed_up: &[RecordHold],
     protocols: &ProtocolSet,
     meta: &super::state::Meta,
@@ -298,20 +307,23 @@ pub(super) async fn restore(
             return Err(super::corrupt());
         }
     }
-    if let Some((reader, local_holds)) = previous {
+    if let Some((reader, local_holds, local_receipts)) = previous {
         let lost = super::identity::held_copy(reader, &meta.identity)
             .await?
             .and_then(|(doc, _)| doc.body().recovery_from);
         let cursor: Option<super::state::Cursor> = reader.get(super::key::CURSOR).await?;
-        for deletion in backed_up.iter().map(|h| &h.observation) {
+        for hold in backed_up {
+            let deletion = &hold.observation;
             // A local unanswered observation precedes a prepared replacement in the backup.
             // A completed release or a provider loss, by contrast, ends the old hold.
             let passed = cursor
                 .is_some_and(|c| c.generation >= deletion.generation && c.seq >= deletion.seq);
+            let absent = !local_holds.contains_key(&deletion.id())
+                && !reader.exists(&deletion.store_key()).await?;
             if lost.is_some_and(|g| deletion.generation <= g)
-                || (!local_holds.contains_key(&deletion.id())
-                    && !reader.exists(&deletion.store_key()).await?
-                    && (passed
+                || (absent
+                    && (local_receipts.contains_key(&deletion.id())
+                        || passed
                         || records::HeldRecord::registered(
                             reader.get(&records::record_key_of(&deletion.key)).await?,
                             &deletion.key,
@@ -323,7 +335,12 @@ pub(super) async fn restore(
                         .and_then(|r| r.delete_base())
                             == Some(deletion.delete)))
             {
+                if absent && let Some(receipt) = local_receipts.get(&deletion.id()) {
+                    skipped.receipts.insert(deletion.id(), receipt.clone());
+                }
                 holds.remove(&deletion.id());
+            } else if absent && holds.contains_key(&deletion.id()) {
+                skipped.release_candidate(hold.clone())?;
             }
         }
         for (key, mut hold) in local_holds {
@@ -417,6 +434,19 @@ impl App {
                 continue;
             }
             self.displace_publication(&mut hold, None, tx).await?;
+        }
+        for (key, hold) in skipped.released {
+            let Some(id) = sent_batch(&hold)? else {
+                continue;
+            };
+            let cursor = hold.cursor_generation.map(|g| (g, hold.observation.seq));
+            if self
+                .restore_replacement_end(previous, &id, cursor, tx)
+                .await?
+            {
+                self.state.put_backs.remove(&key);
+                self.keep_ended_receipt(&hold.observation, tx)?;
+            }
         }
         Ok(())
     }

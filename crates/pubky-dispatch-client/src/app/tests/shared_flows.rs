@@ -20603,6 +20603,208 @@ async fn test_record_put_back_later_observe_survives_a_fresh_layered_restore() {
     assert_released_put_back_survives_a_fresh_layered_restore(false).await;
 }
 
+async fn assert_released_put_back_survives_an_older_in_place_restore(explicit_release: bool) {
+    use crate::app::{KeptBatchDrop, KeptBatchStatus};
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (s, mut reader, target, _, key, batch_id) = replacement_sent(vec![Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    }])
+    .await;
+    let hold = replacement_at(&reader, &key).unwrap().clone();
+    let observation = hold.observation.clone();
+    let id = observation.id();
+    ack_all(&mut reader).await;
+    reader
+        .protocol_commit(
+            "sample",
+            &[LocalWrite::Put {
+                key: b"unrelated".to_vec(),
+                value: b"preserved".to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    let older = reader.backup_layered().await.unwrap();
+    s.protocol.publish_records.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
+    if explicit_release {
+        reader
+            .release_put_back(
+                &key,
+                observation.delete.version,
+                &observation.delete.item_hash,
+            )
+            .await
+            .unwrap();
+    } else {
+        reader.try_put_back(hold).await.unwrap();
+    }
+    assert!(replacement_at(&reader, &key).is_none());
+    assert!(reader.state.deletion_receipts.contains_key(&id));
+    assert!(matches!(
+        reader.kept_batch(batch_id).await.unwrap(),
+        Some(KeptBatchStatus::Dropped {
+            reason: KeptBatchDrop::Uncertain,
+            ..
+        })
+    ));
+
+    let mut writer = s.join("desktop").await;
+    writer.read_record(&target).await.unwrap();
+    writer.delete_record(&target, vec![]).await.unwrap();
+    reader.read_record_fresh(&target).await.unwrap();
+    assert!(!reader.state.deletion_receipts.contains_key(&id));
+    assert!(reader.cursor().seq < observation.seq);
+    let delete_base = reader
+        .held_record(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .delete_base()
+        .unwrap();
+    assert_ne!(delete_base, observation.delete);
+    assert!(
+        !reader
+            .reader()
+            .exists(&observation.store_key())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !reader
+            .kept_batches()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(pending, _)| *pending == batch_id)
+    );
+
+    ack_all(&mut reader).await;
+    drop(reader);
+
+    let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
+        .await
+        .unwrap();
+    let hold_recreated = replacement_at(&restored, &key).is_some();
+    let release_preserved = restored.state.deletion_receipts.contains_key(&id);
+    restored.read_record_fresh(&target).await.unwrap();
+    let base_preserved = restored
+        .held_record(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .delete_base()
+        == Some(delete_base);
+    let other_preserved = restored
+        .protocol_get("sample", b"unrelated")
+        .await
+        .unwrap()
+        .as_deref()
+        == Some(b"preserved".as_slice());
+    let outcome_preserved = matches!(
+        restored.kept_batch(batch_id).await.unwrap(),
+        Some(KeptBatchStatus::Dropped {
+            reason: KeptBatchDrop::Uncertain,
+            ..
+        })
+    );
+
+    writer
+        .put_record(&target, &value(&["different"]), vec![])
+        .await
+        .unwrap();
+    s.protocol.observe_deletes.store(false, SeqCst);
+    s.protocol.publish_records.store(true, SeqCst);
+    let requests = s.router.log().len();
+    restored.refresh_identity().await.unwrap();
+    let events = read_put_back_events(&mut restored, 4).await;
+    let posts = s.router.log()[requests..]
+        .iter()
+        .filter(|line| line.starts_with("POST ") && line.ends_with("/ops"))
+        .count();
+    let duties = restored.unacknowledged_events_for("sample").await.unwrap();
+    assert_eq!(
+        (hold_recreated, waits_count(&duties, &key), posts),
+        (false, 0, 0),
+        "{events:?}"
+    );
+    assert!(release_preserved && base_preserved && other_preserved && outcome_preserved);
+}
+
+#[tokio::test]
+async fn test_record_put_back_explicit_release_survives_an_older_in_place_restore() {
+    assert_released_put_back_survives_an_older_in_place_restore(true).await;
+}
+
+#[tokio::test]
+async fn test_record_put_back_later_observe_survives_an_older_in_place_restore() {
+    assert_released_put_back_survives_an_older_in_place_restore(false).await;
+}
+
+#[tokio::test]
+async fn test_record_put_back_in_place_restore_coalesces_only_identical_receipts() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let s = Setup::new();
+    s.protocol.prepare_with_receipt.store(true, SeqCst);
+    let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
+    let key = reader.record_key(&target).unwrap();
+    read_on(&mut reader).await;
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.publish_records.store(true, SeqCst);
+    s.w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    let _ = reader.receive(None).await;
+    assert!(reader.state.deletion_receipts.len() == 1);
+    let observation = replacement_at(&reader, &key).unwrap().observation.clone();
+    ack_all(&mut reader).await;
+    let older = reader.backup_layered().await.unwrap();
+    s.protocol.publish_records.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
+    reader
+        .release_put_back(
+            &key,
+            observation.delete.version,
+            &observation.delete.item_hash,
+        )
+        .await
+        .unwrap();
+    drop(reader);
+    let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
+        .await
+        .unwrap();
+    assert_eq!(restored.state.deletion_receipts.len(), 1);
+    let receipt_key = restored
+        .state
+        .deletion_receipts
+        .values()
+        .next()
+        .unwrap()
+        .store_key();
+    let raw = restored
+        .reader()
+        .get_raw(receipt_key.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut conflicting: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    conflicting["d"]["owner"] = json!("other");
+    let mut tx = restored.tx().unwrap();
+    tx.put_raw(&receipt_key, serde_json::to_vec(&conflicting).unwrap())
+        .unwrap();
+    restored.commit(tx).await.unwrap();
+    drop(restored);
+    assert!(
+        App::restore(s.env(), s.protocol.clone(), World::config(), &older)
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn test_record_put_back_leave_releases_the_protocol_with_its_notice() {
     let s = Setup::new();
