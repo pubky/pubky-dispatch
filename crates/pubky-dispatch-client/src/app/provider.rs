@@ -1451,14 +1451,14 @@ impl App {
     /// before the caller starts this lifecycle transaction.
     /// - **`pending/effect`:** still unanswered, it goes after a loss and its entry is read
     ///   again; an attempt in it is never signed again.
-    /// - **`opq/<batch_id>`:** applied, what it settles commits and it goes; otherwise its
-    ///   operations are signed again for the new generation, their bytes under a new wire
-    ///   batch ID, and stay kept under the ID the batch was first kept under (`kept.rs`),
-    ///   sent with the next write. In reconcile mode one holding an `attempt` instead goes
-    ///   without re-signing, uncertain when a sent batch is hidden by a continuity gap and
-    ///   unsent otherwise, reported with its attempts. After a loss, one holding an `attempt`
-    ///   goes instead: no automatic attempt is made on an obligation from before the loss
-    ///   (Dispatch spec 12.6 step 5).
+    /// - **`opq/<batch_id>`:** applied, what it settles commits and it goes. A sent batch past
+    ///   its answer window is dropped uncertain; otherwise its operations are signed again for
+    ///   the new generation, their bytes under a new wire batch ID, and stay kept under the ID
+    ///   the batch was first kept under (`kept.rs`), sent with the next write. In reconcile mode
+    ///   one holding an `attempt` instead goes without re-signing, uncertain when its original
+    ///   send leaves its outcome unknown and unsent when proven not applied, reported with its
+    ///   attempts. After a loss, one holding an `attempt` goes instead: no automatic attempt is
+    ///   made on an obligation from before the loss (Dispatch spec 12.6 step 5).
     /// - **With [`Carry::ResendFirst`],** a kept batch or effect the chain doesn't show
     ///   applied stays as it is, to be sent again unchanged, and its answer decides (Dispatch
     ///   spec 12.5 "Kept batches"). One kept longer than the service holds batch IDs, 30
@@ -1505,12 +1505,14 @@ impl App {
             // A batch never sent has no answer to wait for: it is signed again for the new
             // generation, and sent as a first send, its old bytes never resent.
             let never_sent = pending.kept_ms.is_none();
+            if !never_sent && !answer_decides(pending.kept_ms) {
+                self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
+                continue;
+            }
             // A displaced record replacement only needs its original answer. A lost
             // provider's missing proof cannot establish that it refused the write.
             if (resend_first || pending.record_deletion.is_some()) && !never_sent {
-                if pending.record_deletion.is_some() && carry == Carry::AfterLoss
-                    || !answer_decides(pending.kept_ms)
-                {
+                if pending.record_deletion.is_some() && carry == Carry::AfterLoss {
                     self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
                 }
                 continue;
