@@ -391,11 +391,20 @@ impl App {
     /// shared-state scan (Dispatch spec 12.5 step 3, 12.6 step 3).
     async fn retained_evidence(
         &self,
-        details: Option<&mut inventory::LossInventoryDetails>,
+        mut details: Option<&mut inventory::LossInventoryDetails>,
+        collect_records: bool,
         cache: &mut WriterCertCache,
     ) -> Result<SharedEvidence, AppError> {
         let reader = self.reader();
-        let shared = self.shared_evidence_with_details(details).await?;
+        let shared = if collect_records {
+            self.shared_evidence_with_details(details.as_deref_mut())
+                .await?
+        } else {
+            self.shared_evidence_with_details(None).await?
+        };
+        if !collect_records && let Some(details) = details {
+            self.claim_evidence_items(Some(details)).await?;
+        }
         let mut ops: Vec<_> = reader
             .scan::<KeptOp>("ev/op/")
             .await?
@@ -450,7 +459,7 @@ impl App {
         service_key: Option<&[u8; 32]>,
     ) -> Result<Vec<SignedDoc>, AppError> {
         let mut proofs = self
-            .retained_evidence(None, &mut WriterCertCache::default())
+            .retained_evidence(None, false, &mut WriterCertCache::default())
             .await?
             .proofs;
         if let Some(key) = service_key {
@@ -1057,7 +1066,7 @@ impl App {
         let mut details = inventory::LossInventoryDetails::default();
         let mut cache = WriterCertCache::default();
         let evidence = self
-            .retained_evidence(Some(&mut details), &mut cache)
+            .retained_evidence(Some(&mut details), retain, &mut cache)
             .await?;
         for item in &mut checkpoints {
             item.after = self.checkpoint_hash(&item.protocol, &item.key).await?;

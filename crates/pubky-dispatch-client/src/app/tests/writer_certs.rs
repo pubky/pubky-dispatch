@@ -716,6 +716,166 @@ async fn test_claim_evidence_unqualified_duplicate_is_omitted_once() {
 }
 
 #[tokio::test]
+async fn test_claim_evidence_backup_restore_preserves_the_historical_certificate() {
+    for layered in [false, true] {
+        let store = Arc::new(MemoryStore::new());
+        let (w, router, mut app) = joined_without_entry(&store).await;
+        let old = app.cert().clone();
+        w.clock.advance_ms(1_000);
+        let reduced = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
+        adopt_replacement(&w, &mut app, &old, &reduced).await;
+        let backup = if layered {
+            app.backup_layered().await.unwrap()
+        } else {
+            app.backup().await.unwrap()
+        };
+        drop(app);
+        let restored_store = Arc::new(MemoryStore::new());
+        let mut restored = App::restore(
+            router.env(&w, Arc::clone(&restored_store) as Arc<dyn StateStore>),
+            w.protocol.clone(),
+            World::config(),
+            &backup,
+        )
+        .await
+        .unwrap();
+        inject_claim_as(&w, &restored, &old);
+        restored.receive(None).await.unwrap();
+        restored.retain_loss_uploads().await.unwrap();
+
+        let app = follow_loss_at_next(restored, &w, &router, &restored_store).await;
+        let info = app.recovery_info().await.unwrap().unwrap();
+        assert_eq!(info.claim_entries_left_out, 0, "layered={layered}");
+        assert_eq!(info.loss.unverified, 0, "layered={layered}");
+        let seen = app.loss_uploads(2).await.unwrap();
+        assert_eq!(seen.len(), 1);
+        let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+        assert!(details.omitted.is_empty());
+        assert_eq!(input.claims.len(), 1);
+        assert_eq!(input.claims[0].cert, *old.signed(), "layered={layered}");
+    }
+}
+
+#[tokio::test]
+async fn test_claim_evidence_restore_keeps_the_newer_live_certificate() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_without_entry(&store).await;
+    let old = app.cert().clone();
+    w.clock.advance_ms(1_000);
+    let first = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
+    adopt_replacement(&w, &mut app, &old, &first).await;
+    let older_backup = app.backup().await.unwrap();
+    w.clock.advance_ms(1_000);
+    let qualifying =
+        reissued_with_permissions(&w, &old, old.permissions(), old.issued_at() + 2_000);
+    adopt_replacement(&w, &mut app, &first, &qualifying).await;
+    w.clock.advance_ms(1_000);
+    let reduced = reissued_without_claims_write(&w, &qualifying, qualifying.issued_at() + 1_000);
+    adopt_replacement(&w, &mut app, &qualifying, &reduced).await;
+    let held = app.writer_certs_held(&app.app_id()).await.unwrap();
+    assert!(held.contains(&qualifying));
+    assert!(!held.contains(&old));
+    let mut restored = App::restore(
+        router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        &older_backup,
+    )
+    .await
+    .unwrap();
+    inject_claim_as(&w, &restored, &qualifying);
+    restored.receive(None).await.unwrap();
+    restored.retain_loss_uploads().await.unwrap();
+
+    let app = follow_loss_at_next(restored, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+    assert_eq!(input.claims[0].cert, *qualifying.signed());
+}
+
+#[tokio::test]
+async fn test_claim_evidence_host_only_unqualified_without_proof_is_counted_without_details() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let old = app.cert().clone();
+    let held = app
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .next()
+        .unwrap();
+    clear_claim_evidence(&mut app).await;
+    w.clock.advance_ms(1_000);
+    let reduced = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::state::key::CERT, reduced.signed())
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.cert = reduced.clone();
+    app.keep_evidence(vec![Evidence::Op {
+        op: held.op,
+        cert: reduced.signed().clone(),
+        proof: None,
+    }])
+    .await
+    .unwrap();
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 1);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(input.claims.is_empty());
+    assert!(details.omitted.is_empty());
+}
+
+#[tokio::test]
+async fn test_claim_evidence_rescued_omission_without_an_inventory() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
+    app.receive(None).await.unwrap();
+    let held = app
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .next()
+        .unwrap();
+    let prefix = format!(
+        "ocert/{}/",
+        pubky_dispatch_core::enc::zbase32_encode(&phone())
+    );
+    let mut tx = app.tx().unwrap();
+    tx.delete_prefix(&prefix).unwrap();
+    app.commit(tx).await.unwrap();
+    app.keep_evidence(vec![Evidence::Op {
+        op: held.op,
+        cert: held.cert,
+        proof: held.proof,
+    }])
+    .await
+    .unwrap();
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    assert_eq!(info.loss.unverified, 0);
+}
+
+#[tokio::test]
 async fn test_writer_cert_directory_read_that_fails_for_now_keeps_the_mark() {
     // A directory read the Dispatch may answer later keeps the mark due, and the feed's read
     // still succeeds; the next read fetches the certificate.

@@ -41,7 +41,7 @@ use super::{App, AppError};
 /// (`clcert/<app_id>`), with the version of the own `identity.json` it was last looked for
 /// at, 0 before the first look.
 const WRITER_PREFIX: &str = "clcert/";
-const REPLACED_CERT: &str = "cert/evidence";
+pub(crate) const REPLACED_CERT: &str = "cert/evidence";
 
 /// Certificate reads and identity-signature checks reused by one evidence build.
 #[derive(Default)]
