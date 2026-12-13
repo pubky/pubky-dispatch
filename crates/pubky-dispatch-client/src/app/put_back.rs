@@ -947,6 +947,7 @@ impl App {
                 Ok(Some(PutBack::Observe { .. })) => {
                     self.displace_publication(&mut hold, Some(current), &mut tx)
                         .await?;
+                    self.keep_ended_receipt(&hold.observation, &mut tx)?;
                     self.forget_put_back(&id, &mut tx)?;
                 }
                 Ok(Some(PutBack::Write { value, .. }))
@@ -1121,6 +1122,7 @@ impl App {
         }
         let mut hold = hold;
         self.displace_publication(&mut hold, None, &mut tx).await?;
+        self.keep_ended_receipt(&hold.observation, &mut tx)?;
         self.forget_put_back(&id, &mut tx)?;
         self.commit(tx).await
     }

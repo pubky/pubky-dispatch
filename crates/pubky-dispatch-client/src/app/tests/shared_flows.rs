@@ -61,6 +61,7 @@ pub(crate) struct ItemsProtocol {
     successor_calls: std::sync::atomic::AtomicUsize,
     end_mark_at_delete: std::sync::atomic::AtomicBool,
     hold_deletes: std::sync::atomic::AtomicBool,
+    hold_deletes_without_value: std::sync::atomic::AtomicBool,
     /// Whether a delete held for its replacement keeps a receipt of the observation too.
     prepare_with_receipt: std::sync::atomic::AtomicBool,
     pending_publication: Mutex<Option<RecordVersion>>,
@@ -387,7 +388,9 @@ impl Protocol for ItemsProtocol {
                 observed: vec![],
             }));
         }
-        if self.hold_deletes.load(SeqCst) && deletion.exact_value.is_some() {
+        if (self.hold_deletes.load(SeqCst) && deletion.exact_value.is_some())
+            || self.hold_deletes_without_value.load(SeqCst)
+        {
             let observed = if self.prepare_with_receipt.load(SeqCst) {
                 vec![LocalWrite::Put {
                     key: b"prepared".to_vec(),
@@ -20521,6 +20524,83 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
     .await
     .unwrap();
     assert!(replacement_at(&restored, &key).is_none());
+}
+
+async fn assert_released_put_back_survives_a_fresh_layered_restore(explicit_release: bool) {
+    use crate::app::{KeptBatchDrop, KeptBatchStatus};
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (s, mut reader, _, _, key, batch_id) = replacement_sent(vec![Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    }])
+    .await;
+    let delete = replacement_at(&reader, &key).unwrap().observation.delete;
+    let id = replacement_at(&reader, &key).unwrap().observation.id();
+    ack_all(&mut reader).await;
+    s.protocol.publish_records.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
+    if explicit_release {
+        reader
+            .release_put_back(&key, delete.version, &delete.item_hash)
+            .await
+            .unwrap();
+    } else {
+        let hold = replacement_at(&reader, &key).unwrap().clone();
+        reader.try_put_back(hold).await.unwrap();
+    }
+    assert!(replacement_at(&reader, &key).is_none());
+    assert!(matches!(
+        reader.kept_batch(batch_id).await.unwrap(),
+        Some(KeptBatchStatus::Dropped {
+            reason: KeptBatchDrop::Uncertain,
+            ..
+        })
+    ));
+    let backup = reader.backup_layered().await.unwrap();
+    assert!(backup.cursor.seq < delete.version.version);
+    let mut restored = App::restore(
+        s.env_on(Arc::new(MemoryStore::new())),
+        s.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    s.protocol.hold_deletes.store(true, SeqCst);
+    s.protocol.hold_deletes_without_value.store(true, SeqCst);
+    s.protocol.observe_deletes.store(false, SeqCst);
+    let requests = s.router.log().len();
+    restored.refresh_identity().await.unwrap();
+    for _ in 0..4 {
+        restored.receive(None).await.unwrap();
+    }
+    let events = restored.unacknowledged_events_for("sample").await.unwrap();
+    assert_eq!(
+        (
+            replacement_at(&restored, &key).is_some(),
+            waits_count(&events, &key)
+        ),
+        (false, 0),
+        "{events:?}"
+    );
+    assert!(restored.state.deletion_receipts.contains_key(&id));
+    assert!(restored.cursor().seq >= delete.version.version);
+    assert!(
+        !s.router.log()[requests..]
+            .iter()
+            .any(|line| line.starts_with("POST ") && line.ends_with("/ops"))
+    );
+}
+
+#[tokio::test]
+async fn test_record_put_back_explicit_release_survives_a_fresh_layered_restore() {
+    assert_released_put_back_survives_a_fresh_layered_restore(true).await;
+}
+
+#[tokio::test]
+async fn test_record_put_back_later_observe_survives_a_fresh_layered_restore() {
+    assert_released_put_back_survives_a_fresh_layered_restore(false).await;
 }
 
 #[tokio::test]
