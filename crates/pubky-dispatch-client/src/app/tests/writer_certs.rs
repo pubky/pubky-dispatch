@@ -7,8 +7,8 @@ use std::sync::Arc;
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::labels;
-use pubky_dispatch_core::ops::SignedOp;
-use pubky_dispatch_core::records::{AppCert, AppRecord, RemovedApp};
+use pubky_dispatch_core::ops::{OpKind, SignedOp};
+use pubky_dispatch_core::records::{AppCert, AppRecord, ListedApp, RemovedApp, RenewedCert};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::signing::Signs;
@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::moves::{ATTEMPT, CLAIM, join_on};
 use super::*;
-use crate::app::ClaimOp;
+use crate::app::{AppEvent, ClaimOp, Evidence, OpBatch};
 use crate::testing::Fault;
 
 fn phone() -> [u8; 16] {
@@ -102,6 +102,93 @@ fn reissued_with_permissions(
     AppCert::issue(&w.alice, body).unwrap()
 }
 
+fn reissued_without_claims_write(w: &World, cert: &AppCert, issued_at: u64) -> AppCert {
+    let permissions: Vec<_> = cert
+        .permissions()
+        .iter()
+        .copied()
+        .filter(|permission| *permission != Permission::ClaimsWrite)
+        .collect();
+    reissued_with_permissions(w, cert, &permissions, issued_at)
+}
+
+fn list_replacement(w: &World, app: &App, old: &AppCert, replacement: &AppCert) {
+    let me = app.app_id();
+    w.next_doc(|body| {
+        body.apps.retain(|entry| entry.app_id != me);
+        body.apps.push(ListedApp {
+            app_id: me,
+            cert: replacement.hash(),
+        });
+        body.renewed.push(RenewedCert {
+            app_id: me,
+            cert: old.hash(),
+            until: None,
+        });
+    });
+}
+
+async fn adopt_replacement(w: &World, app: &mut App, old: &AppCert, replacement: &AppCert) {
+    w.dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: app.app_id(),
+            cert: replacement.signed().clone(),
+        })
+        .unwrap();
+    app.receive(None).await.unwrap();
+    assert_eq!(app.kept_renewal(), Some(replacement));
+    list_replacement(w, app, old, replacement);
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cert(), replacement);
+}
+
+async fn keep_pending_renewal(app: &mut App, renewal: AppCert) {
+    let kept = crate::app::renewal::KeptRenewal {
+        cert: renewal,
+        at: (1, 0),
+    };
+    let mut tx = app.tx().unwrap();
+    kept.keep(&mut tx).unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.renewal = Some(kept);
+}
+
+async fn follow_loss_at_next(
+    app: App,
+    w: &World,
+    router: &super::moves::Router,
+    store: &Arc<MemoryStore>,
+) -> App {
+    drop(app);
+    let n_key = super::moves::next_key();
+    let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
+        .unwrap();
+    router.add(super::moves::NEXT, &next);
+    super::moves::publish_at(
+        w,
+        &next,
+        pubky_dispatch_core::records::Inbox::new(
+            super::moves::NEXT,
+            n_key.verifying_key().to_bytes(),
+        ),
+        2,
+        Some(1),
+    );
+    w.dispatch.lock().not_hosted_unpinned = true;
+    let mut app = App::load(
+        router.env(w, Arc::clone(store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        app_keys("wallet").app_id_bytes(),
+    )
+    .await
+    .unwrap();
+    app.refresh_identity().await.unwrap();
+    let report = app.receive(None).await.unwrap();
+    assert!(!report.stopped, "{:?}", report.events);
+    app
+}
+
 /// The directory shows no record of the phone, so its certificate can't be fetched.
 fn hide_the_phone(w: &World) {
     w.dispatch.lock().apps.get_mut(&phone()).unwrap().record = None;
@@ -184,55 +271,209 @@ async fn test_claim_evidence_rejects_a_certificate_for_another_app() {
 #[tokio::test]
 async fn test_claim_evidence_requires_claims_write() {
     let store = Arc::new(MemoryStore::new());
-    let (w, _, mut app) = joined_with_entry(&store, None, "wallet").await;
+    let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
+    app.retain_loss_uploads().await.unwrap();
     app.receive(None).await.unwrap();
-    let current = reissued_with_permissions(
-        &w,
-        app.cert(),
-        &[Permission::ClaimsRead],
-        app.cert().issued_at(),
+    let held = app.writer_certs_held(&phone()).await.unwrap().remove(0);
+    let current = reissued_with_permissions(&w, &held, &[Permission::ClaimsRead], held.issued_at());
+    let prefix = format!(
+        "ocert/{}/",
+        pubky_dispatch_core::enc::zbase32_encode(&phone())
     );
-    app.state.cert = current.clone();
+    let mut tx = app.tx().unwrap();
+    tx.delete_prefix(&prefix).unwrap();
+    tx.put(
+        &format!("{prefix}{}", b64(&current.hash())),
+        current.signed(),
+    )
+    .unwrap();
+    app.commit(tx).await.unwrap();
     assert_eq!(
-        app.writer_certs_held(&app.app_id()).await.unwrap(),
+        app.writer_certs_held(&phone()).await.unwrap(),
         vec![current]
     );
 
-    let evidence = app.shared_evidence().await.unwrap();
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert_eq!(info.claim_entries_left_out, 1);
+    assert!(input.claims.is_empty());
+    assert_eq!(details.omitted.len(), 1);
     assert_eq!(
-        (evidence.ops.len(), evidence.claim_entries_left_out),
-        (0, 1),
-        "{evidence:?}"
+        SignedOp::peek(&details.omitted[0].op)
+            .unwrap()
+            .body()
+            .app_id,
+        Some(phone())
     );
 }
 
 #[tokio::test]
 async fn test_claim_evidence_falls_back_to_a_qualifying_renewal() {
     let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let old = app.cert().clone();
+    w.clock.advance_ms(1_000);
+    let current = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
+    adopt_replacement(&w, &mut app, &old, &current).await;
+    let renewal = reissued_with_permissions(&w, &old, old.permissions(), old.issued_at());
+    keep_pending_renewal(&mut app, renewal.clone()).await;
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+    assert_eq!(input.claims[0].cert, *renewal.signed());
+}
+
+#[tokio::test]
+async fn test_claim_evidence_replaces_an_unqualified_retained_duplicate() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let old = app.cert().clone();
+    let held = app
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .next()
+        .unwrap();
+    let proof = held.proof.clone().unwrap();
+    w.clock.advance_ms(1_000);
+    let current = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
+    adopt_replacement(&w, &mut app, &old, &current).await;
+    app.keep_evidence(vec![Evidence::Op {
+        op: held.op,
+        cert: current.signed().clone(),
+        proof: None,
+    }])
+    .await
+    .unwrap();
+    let renewal = reissued_with_permissions(&w, &old, old.permissions(), old.issued_at());
+    keep_pending_renewal(&mut app, renewal.clone()).await;
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+    assert_eq!(input.claims[0].cert, *renewal.signed());
+    assert_eq!(input.claims[0].proof, Some(proof.clone()));
+    assert!(input.proofs.contains(&proof));
+}
+
+#[tokio::test]
+async fn test_claim_evidence_lost_answer_settles_after_permission_reduction() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, _, mut app) = joined_with_entry(&store, None, "wallet").await;
+    let lost_claim = [99; 32];
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let batch = OpBatch::new()
+        .op(ClaimOp::attempt(lost_claim, 0, ATTEMPT, 3600, None).kind())
+        .first_send_before(w.clock.now_ms() + 60_000)
+        .obligation_deadline(lost_claim, crate::app::ObligationDeadline::NoDeadline);
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    app.read_claim(&lost_claim).await.unwrap();
+    let current = reissued_without_claims_write(&w, app.cert(), app.cert().issued_at());
+    app.state.cert = current;
+    let evidence = app.shared_evidence().await.unwrap();
+    assert!(
+        evidence.ops.iter().any(|kept| {
+            kept.proof.is_some()
+                && SignedOp::peek(&kept.op).is_ok_and(|op| {
+                    matches!(&op.body().kind, OpKind::Claim(fields) if fields.claim_key == lost_claim)
+                })
+        }),
+        "{evidence:?}"
+    );
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
+
+    let report = app.receive(None).await.unwrap();
+    assert!(
+        report.events.iter().any(|event| matches!(
+            event,
+            AppEvent::KeptBatchApplied { batch_id } if *batch_id == id
+        )),
+        "{:?}",
+        report.events
+    );
+    assert!(app.kept_batches().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_claim_evidence_retained_proof_survives_permission_reduction() {
+    let store = Arc::new(MemoryStore::new());
     let (w, _, mut app) = joined_with_entry(&store, None, "wallet").await;
     app.receive(None).await.unwrap();
-    let issued_at = app.cert().issued_at();
-    let current = reissued_with_permissions(&w, app.cert(), &[Permission::ClaimsRead], issued_at);
-    let renewal = reissued_with_permissions(
-        &w,
-        app.cert(),
-        &[Permission::ClaimsRead, Permission::ClaimsWrite],
-        issued_at + 1,
-    );
+    let held = app
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .next()
+        .unwrap();
+    let proof = held.proof.unwrap();
+    let current = reissued_without_claims_write(&w, app.cert(), app.cert().issued_at());
     app.state.cert = current.clone();
-    app.state.renewal = Some(crate::app::renewal::KeptRenewal {
-        cert: renewal.clone(),
-        at: (1, 0),
-    });
-    assert_eq!(
-        app.writer_certs_held(&app.app_id()).await.unwrap(),
-        vec![current, renewal.clone()]
-    );
 
     let evidence = app.shared_evidence().await.unwrap();
     assert_eq!(evidence.claim_entries_left_out, 0);
     assert_eq!(evidence.ops.len(), 1, "{evidence:?}");
-    assert_eq!(evidence.ops[0].cert, *renewal.signed());
+    assert_eq!(evidence.ops[0].cert, *current.signed());
+    assert!(app.kept_proofs(None).await.unwrap().contains(&proof));
+}
+
+#[tokio::test]
+async fn test_claim_evidence_retains_the_pre_reduction_certificate() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let old = app.cert().clone();
+    w.clock.advance_ms(1_000);
+    let reduced = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
+    adopt_replacement(&w, &mut app, &old, &reduced).await;
+    assert!(
+        app.writer_certs_held(&app.app_id())
+            .await
+            .unwrap()
+            .contains(&old)
+    );
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+    assert_eq!(input.claims[0].cert, *old.signed());
 }
 
 #[tokio::test]

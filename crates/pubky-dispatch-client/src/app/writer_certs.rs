@@ -29,6 +29,7 @@
 use pubky_dispatch_core::enc::{b64, unb64_array};
 use pubky_dispatch_core::ops::SignedOp;
 use pubky_dispatch_core::records::{AppCert, IdentityDoc, Standing};
+use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::state::Tx;
@@ -38,9 +39,17 @@ use super::{App, AppError};
 /// (`clcert/<app_id>`), with the version of the own `identity.json` it was last looked for
 /// at, 0 before the first look.
 const WRITER_PREFIX: &str = "clcert/";
+const REPLACED_CERT: &str = "cert/evidence";
 
 fn writer_key(app_id: &[u8; 16]) -> String {
     format!("{WRITER_PREFIX}{}", b64(app_id))
+}
+
+fn cert_prefix(app_id: &[u8; 16]) -> String {
+    format!(
+        "ocert/{}/",
+        pubky_dispatch_core::enc::zbase32_encode(app_id)
+    )
 }
 
 /// Whether the own `identity.json` gives the certificate a standing that dates writes: the
@@ -84,23 +93,49 @@ impl App {
         &self,
         writer: &[u8; 16],
     ) -> Result<Vec<AppCert>, AppError> {
+        let identity = self.state.meta.identity;
         if *writer == self.state.meta.app_id {
             let mut certs = vec![self.state.cert.clone()];
             certs.extend(self.kept_renewal().cloned());
+            if let Some(signed) = self.reader().get::<SignedDoc>(REPLACED_CERT).await?
+                && let Ok(cert) = AppCert::verify(&signed, &identity)
+            {
+                certs.push(cert);
+            }
             return Ok(certs);
         }
-        let prefix = format!(
-            "ocert/{}/",
-            pubky_dispatch_core::enc::zbase32_encode(writer)
-        );
-        let identity = self.state.meta.identity;
         Ok(self
             .reader()
-            .scan::<SignedDoc>(&prefix)
+            .scan::<SignedDoc>(&cert_prefix(writer))
             .await?
             .into_iter()
             .filter_map(|(_, signed)| AppCert::verify(&signed, &identity).ok())
             .collect())
+    }
+
+    /// Keep at most one replaced certificate of this app while its own claim evidence can
+    /// still need it. The next replacement prunes an earlier one once no such evidence stays.
+    pub(crate) async fn retain_replaced_own_cert(&self, tx: &mut Tx) -> Result<(), AppError> {
+        let writer = self.state.meta.app_id;
+        let retained = if self.has_claim_evidence_from(&writer).await? {
+            if self.state.cert.has_permission(Permission::ClaimsWrite) {
+                Some(self.state.cert.clone())
+            } else {
+                self.reader()
+                    .get::<SignedDoc>(REPLACED_CERT)
+                    .await?
+                    .and_then(|signed| AppCert::verify(&signed, &self.state.meta.identity).ok())
+                    .filter(|cert| cert.has_permission(Permission::ClaimsWrite))
+            }
+        } else {
+            None
+        };
+        if let Some(cert) = retained {
+            tx.put(REPLACED_CERT, cert.signed())?;
+        } else {
+            tx.delete(REPLACED_CERT)?;
+        }
+        Ok(())
     }
 
     /// At the end of a read: when a marked writer is due, read the own directory once and

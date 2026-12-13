@@ -274,6 +274,10 @@ fn corrupt() -> AppError {
     AppError::Store(StoreError::Corrupt)
 }
 
+fn holds_claims_write(cert: &SignedDoc, identity: &[u8; 32]) -> bool {
+    AppCert::verify(cert, identity).is_ok_and(|cert| cert.has_permission(Permission::ClaimsWrite))
+}
+
 impl App {
     // ---------------------------------------------------------------------------------
     // Evidence
@@ -351,6 +355,30 @@ impl App {
         .await
     }
 
+    /// The certificate a provider-loss upload may carry for this claim entry, including a
+    /// qualifying same-key certificate later than the one ordinary evidence selection took.
+    async fn loss_claim_cert(
+        &self,
+        op: &SignedDoc,
+        presented: &SignedDoc,
+    ) -> Result<Option<SignedDoc>, AppError> {
+        let identity = self.state.meta.identity;
+        if holds_claims_write(presented, &identity) {
+            return Ok(Some(presented.clone()));
+        }
+        let Some(writer) = SignedOp::peek(op).ok().and_then(|op| op.body().app_id) else {
+            return Ok(None);
+        };
+        for cert in self.writer_certs_held(&writer).await? {
+            if cert.has_permission(Permission::ClaimsWrite)
+                && SignedOp::verify_with_cert(op, &cert, &identity).is_ok()
+            {
+                return Ok(Some(cert.signed().clone()));
+            }
+        }
+        Ok(None)
+    }
+
     /// All retained evidence for the upload, including the omissions counted in the same
     /// shared-state scan (Dispatch spec 12.5 step 3, 12.6 step 3).
     async fn retained_evidence(
@@ -381,8 +409,18 @@ impl App {
                 proofs.push(proof.clone());
             }
         }
+        let identity = self.state.meta.identity;
         for item in shared.ops {
-            if !ops.iter().any(|kept| kept.op == item.op) {
+            if let Some(kept) = ops.iter_mut().find(|kept| kept.op == item.op) {
+                let qualifying_claim =
+                    SignedOp::peek(&item.op).is_ok_and(|op| {
+                        matches!(op.body().kind, OpKind::Claim(_))
+                            && !holds_claims_write(&kept.cert, &identity)
+                    }) && self.loss_claim_cert(&item.op, &item.cert).await?.is_some();
+                if qualifying_claim {
+                    *kept = item;
+                }
+            } else {
                 ops.push(item);
             }
         }
@@ -1011,21 +1049,34 @@ impl App {
         let SharedEvidence {
             ops,
             proofs,
-            claim_entries_left_out: left_out,
+            claim_entries_left_out: mut left_out,
         } = evidence;
         let mut records = Vec::new();
         let mut claims = Vec::new();
         for kept in ops {
             let op = SignedOp::peek(&kept.op).map_err(|_| corrupt())?;
-            let upload = UploadedOp {
-                op: kept.op,
-                cert: kept.cert,
-                proof: kept.proof,
-            };
             if matches!(op.body().kind, OpKind::Claim(_)) {
-                claims.push(upload);
+                // A provider-loss destination accepts claim entries only with claims.write.
+                if let Some(cert) = self.loss_claim_cert(&kept.op, &kept.cert).await? {
+                    claims.push(UploadedOp {
+                        op: kept.op,
+                        cert,
+                        proof: kept.proof,
+                    });
+                } else {
+                    left_out = left_out.saturating_add(1);
+                    if retain && let Some(proof) = kept.proof {
+                        details
+                            .omitted
+                            .push(inventory::OmittedClaimEntry { op: kept.op, proof });
+                    }
+                }
             } else {
-                records.push(upload);
+                records.push(UploadedOp {
+                    op: kept.op,
+                    cert: kept.cert,
+                    proof: kept.proof,
+                });
             }
         }
         let heads: Vec<SignedHead> = match &loss.newest_head {

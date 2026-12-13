@@ -1163,6 +1163,30 @@ impl App {
         Ok(Some(doubt))
     }
 
+    /// Whether any ordinary or host-retained claim evidence names `writer`.
+    pub(crate) async fn has_claim_evidence_from(
+        &self,
+        writer: &[u8; 16],
+    ) -> Result<bool, AppError> {
+        let names_writer = |op: &SignedDoc| {
+            SignedOp::peek(op).is_ok_and(|op| {
+                op.body().app_id.as_ref() == Some(writer)
+                    && matches!(op.body().kind, OpKind::Claim(_))
+            })
+        };
+        for (_, entry) in self.reader().scan::<KeptEntry>(ENTRY_PREFIX).await? {
+            if names_writer(&entry.op) {
+                return Ok(true);
+            }
+        }
+        for (_, kept) in self.reader().scan::<KeptOp>("ev/op/").await? {
+            if names_writer(&kept.op) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The claim entries the app keeps, each with a certificate of its writer that verifies
     /// it, and the SETTLED and tombstone proofs: evidence for the uploads of a move or a
     /// recovery (Dispatch spec 6.3, 12.5, 12.6); and how many entries it keeps without one,
@@ -1191,17 +1215,15 @@ impl App {
                 omit(entry);
                 continue;
             };
-            // Only a certificate with claims.write that verifies the entry for this identity
-            // and writer can authorize its upload (Dispatch wire 7.4.14).
-            let qualifies = |cert: &AppCert| {
-                cert.has_permission(Permission::ClaimsWrite)
-                    && SignedOp::verify_with_cert(&entry.op, cert, &identity).is_ok()
-            };
+            // Only a certificate that verifies the entry for this identity and writer:
+            // a Dispatch that forged an entry in a writer's name gets nothing uploaded for it.
+            let verifies =
+                |cert: &AppCert| SignedOp::verify_with_cert(&entry.op, cert, &identity).is_ok();
             let cert = self
                 .writer_certs_held(&writer)
                 .await?
                 .into_iter()
-                .find(|cert| qualifies(cert));
+                .find(|cert| verifies(cert));
             match cert {
                 Some(cert) => ops.push(KeptOp {
                     op: entry.op,
