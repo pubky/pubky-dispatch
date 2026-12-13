@@ -1782,9 +1782,10 @@ impl App {
     /// stale_generation` shows it never applied: its operations are signed again for the
     /// generation followed, their bytes under a new wire batch ID while the batch stays kept
     /// under its first one (`kept.rs`), and sent, but only while the answer can
-    /// tell: one kept longer than the service holds batch IDs is dropped instead, and
-    /// reported with each `attempt` in it. Another refusal for good drops it; any other
-    /// failure keeps it, and is the caller's error.
+    /// tell and the app may make any attempt in it. In reconcile mode an attempt-containing
+    /// batch is instead dropped unsent and reported with its attempts. One kept longer than
+    /// the service holds batch IDs is dropped instead, and reported with each `attempt` in it.
+    /// Another refusal for good drops it; any other failure keeps it, and is the caller's error.
     pub(crate) fn resend_earlier<'a>(
         &'a mut self,
         id: &'a [u8; 16],
@@ -1830,6 +1831,17 @@ impl App {
                     return self
                         .kept_batch_refused(id, pending, ErrorCode::StaleGeneration)
                         .await;
+                }
+                if !super::provider::attempts_in(batch).is_empty()
+                    && self.may_attempt(false).is_err()
+                {
+                    let unsent = PendingBatch {
+                        kept_ms: None,
+                        ..pending.clone()
+                    };
+                    let mut tx = self.tx()?;
+                    self.kept_batch_dropped(id, &unsent, batch, &mut tx).await?;
+                    return self.commit(tx).await;
                 }
                 let ops = batch
                     .ops()

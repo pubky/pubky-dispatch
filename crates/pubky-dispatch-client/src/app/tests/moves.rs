@@ -8349,6 +8349,78 @@ async fn test_kept_batch_of_an_earlier_generation_past_the_window_is_dropped_at_
 }
 
 #[tokio::test]
+async fn test_reconcile_stale_generation_resend_does_not_create_attempt() {
+    for reconcile in [true, false] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join_on(
+            &w,
+            &router,
+            Arc::clone(&w.store) as Arc<dyn StateStore>,
+            w.protocol.clone(),
+            &Permission::ALL,
+        )
+        .await;
+        let (id, pending, batch) = kept_attempt_batch(&w, &mut app).await;
+        let changed = change_key(&w, &router);
+        let mut followed = false;
+        for after in 0..6 {
+            changed.fail_next(Fault::Unreachable {
+                path: "ops".into(),
+                after,
+            });
+            let _ = app.receive(None).await;
+            changed.lock().faults.clear();
+            if app.cursor().generation == 2 && app.kept_batches().await.unwrap().len() == 1 {
+                followed = true;
+                break;
+            }
+        }
+        assert!(followed);
+        app.ready_local().await.unwrap();
+        app.state.restore = reconcile.then(|| crate::app::state::RestoreState {
+            reconcile: true,
+            ..Default::default()
+        });
+        assert!(!app.chain_gap(), "the control has no continuity gap");
+        assert_eq!(app.may_attempt(false).is_err(), reconcile);
+        app.take_events();
+
+        app.resend_earlier(&id, &pending, &batch).await.unwrap();
+        let attempts = changed
+            .applied()
+            .iter()
+            .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+            .count();
+        let events = app.take_events();
+        if reconcile {
+            assert_eq!(
+                attempts, 0,
+                "reconcile created a current-generation attempt"
+            );
+            assert!(!has(&events, |event| matches!(
+                event,
+                AppEvent::KeptBatchSignedAgain { .. }
+            )));
+            dropped_with_its_attempt(&mut app).await;
+            assert!(matches!(
+                app.kept_batch(id).await.unwrap(),
+                Some(crate::app::KeptBatchStatus::Dropped {
+                    reason: crate::app::KeptBatchDrop::Unsent,
+                    ..
+                })
+            ));
+        } else {
+            assert_eq!(attempts, 1, "the no-gap control did not reach re-signing");
+            assert!(has(&events, |event| matches!(
+                event,
+                AppEvent::KeptBatchSignedAgain { .. }
+            )));
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_key_change_signs_a_batch_never_sent_again_without_resending_it() {
     let w = World::new();
     let router = Router::of(&w);
