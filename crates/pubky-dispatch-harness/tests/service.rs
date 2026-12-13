@@ -44,11 +44,17 @@ async fn wait_drained(transport: &ServiceTransport) {
 }
 
 async fn wait_erasure_attempt(
+    running: &pubky_dispatch_harness::service::AdmissionPause,
     pause: &pubky_dispatch::service::RequestPause,
     erasing: &mut tokio::task::JoinHandle<Result<(), ClientError>>,
 ) {
     tokio::select! {
-        result = erasing => panic!("erasure ended before its attempt pause: {result:?}"),
+        result = &mut *erasing => panic!("erasure ended before reaching the router: {result:?}"),
+        _ = wait_for("erasure request task to start", running.reached()) => {}
+    }
+    running.release();
+    tokio::select! {
+        result = &mut *erasing => panic!("erasure ended before its attempt pause: {result:?}"),
         _ = wait_for("erasure attempt pause", pause.reached()) => {}
     }
 }
@@ -124,20 +130,18 @@ async fn enrolled_client(
     clock: Arc<TestClock>,
     identity: &IdentityKey,
 ) -> (Arc<DispatchClient>, u64) {
-    let client = Arc::new(
-        DispatchClient::new(
-            ORIGIN,
-            identity.public(),
-            Credentials::Signer {
-                identity: identity.public(),
-                key: Arc::new(IdentityKey::from_secret(identity.secret_bytes())),
-            },
-            None,
-            dispatch.transport(),
-            clock,
-        )
-        .expect("a client"),
-    );
+    let client = DispatchClient::new(
+        ORIGIN,
+        identity.public(),
+        Credentials::Signer {
+            identity: identity.public(),
+            key: Arc::new(IdentityKey::from_secret(identity.secret_bytes())),
+        },
+        None,
+        dispatch.transport(),
+        clock,
+    )
+    .expect("a client");
     let observation = client.observe_account().await.expect("an observation");
     let enrollment = Enrollment::sign(
         identity,
@@ -155,6 +159,11 @@ async fn enrolled_client(
     )
     .expect("an enrollment");
     let answer = client.enroll(&enrollment).await.expect("enrolled");
+    let client = Arc::new(
+        client
+            .with_account_created(answer.created)
+            .expect("the account creation binding"),
+    );
     (client, answer.created)
 }
 
@@ -431,9 +440,7 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
         let client = client.clone();
         async move { client.erase(Some(created), None).await }
     });
-    wait_for("erasure request task to start", running.reached()).await;
-    running.release();
-    wait_erasure_attempt(&pause, &mut erasing).await;
+    wait_erasure_attempt(&running, &pause, &mut erasing).await;
 
     let restarting = tokio::spawn(async move {
         let mut dispatch = dispatch;
@@ -502,9 +509,7 @@ async fn test_service_close_drains_detached_erasure_before_dropping_the_database
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
     let running = transport.pause_next_request();
     let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
-    wait_for("erasure request task to start", running.reached()).await;
-    running.release();
-    wait_erasure_attempt(&pause, &mut erasing).await;
+    wait_erasure_attempt(&running, &pause, &mut erasing).await;
 
     let name = dispatch.database_name().to_owned();
     let cleanup = transport.pause_next_cleanup();
@@ -612,9 +617,7 @@ async fn test_service_close_after_cancelled_restart_resumes_drain() {
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
     let running = transport.pause_next_request();
     let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
-    wait_for("erasure request task to start", running.reached()).await;
-    running.release();
-    wait_erasure_attempt(&pause, &mut erasing).await;
+    wait_erasure_attempt(&running, &pause, &mut erasing).await;
 
     let mut restarting = Box::pin(dispatch.restart());
     tokio::select! {
@@ -678,9 +681,7 @@ async fn test_service_drop_with_retained_transport_drains_before_cleanup() {
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
     let running = transport.pause_next_request();
     let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
-    wait_for("erasure request task to start", running.reached()).await;
-    running.release();
-    wait_erasure_attempt(&pause, &mut erasing).await;
+    wait_erasure_attempt(&running, &pause, &mut erasing).await;
 
     let name = dispatch.database_name().to_owned();
     let cleanup = transport.pause_next_cleanup();
