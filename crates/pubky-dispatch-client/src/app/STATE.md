@@ -189,9 +189,12 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   but not this tombstone. An in-place restore coalesces identical layer and local
   release receipts and refuses conflicting ones. A backed-up hold with a matching
   local receipt or tombstone but no local hold or pending observation stays released,
-  and its receipt is restored without reviving a completed duty. Tombstones belong
-  only to that installation and deletion ID and are not carried into a fresh restore.
-  Kept batch ends supply settlement and cursor evidence, never release evidence.
+  and its receipt is restored without reviving a completed duty. An exact local
+  receipt keeps its own generation and sequence; only a tombstone without one
+  synthesizes a receipt from the backed-up hold. Every same-installation restore
+  preserves these tombstones, including a restore of a hold-free backup. Tombstones
+  belong only to that installation and deletion ID and are not carried into a fresh
+  restore. Kept batch ends supply settlement and cursor evidence, never release evidence.
   No hold of an earlier generation is kept: one first seen after the change
   ends at its observation, one met by a try ends there, and one still waiting for its first
   observation is left for it and ends at the owner's answer. A restore keeps such a hold

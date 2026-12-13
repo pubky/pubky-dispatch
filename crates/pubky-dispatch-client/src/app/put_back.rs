@@ -312,8 +312,12 @@ pub(super) async fn restore(
         let cursor: Option<super::state::Cursor> = reader.get(super::key::CURSOR).await?;
         for hold in backed_up {
             let deletion = &hold.observation;
+            if lost.is_some_and(|g| deletion.generation <= g) {
+                holds.remove(&deletion.id());
+                continue;
+            }
             // A local unanswered observation precedes a prepared replacement in the backup.
-            // A completed release or a provider loss, by contrast, ends the old hold.
+            // A completed release, by contrast, ends the old hold.
             let passed = cursor
                 .is_some_and(|c| c.generation >= deletion.generation && c.seq >= deletion.seq);
             let absent = !local_holds.contains_key(&deletion.id())
@@ -331,21 +335,20 @@ pub(super) async fn restore(
             } else {
                 (None, None)
             };
-            if lost.is_some_and(|g| deletion.generation <= g)
-                || (absent
-                    && (released.is_some()
-                        || receipt.is_some()
-                        || passed
-                        || records::HeldRecord::registered(
-                            reader.get(&records::record_key_of(&deletion.key)).await?,
-                            &deletion.key,
-                            &meta.identity,
-                            grants.naming,
-                            protocols,
-                            None,
-                        )?
-                        .and_then(|r| r.delete_base())
-                            == Some(deletion.delete)))
+            if absent
+                && (released.is_some()
+                    || receipt.is_some()
+                    || passed
+                    || records::HeldRecord::registered(
+                        reader.get(&records::record_key_of(&deletion.key)).await?,
+                        &deletion.key,
+                        &meta.identity,
+                        grants.naming,
+                        protocols,
+                        None,
+                    )?
+                    .and_then(|r| r.delete_base())
+                        == Some(deletion.delete))
             {
                 if let Some(receipt) = receipt {
                     skipped.receipts.insert(deletion.id(), receipt);
@@ -414,7 +417,7 @@ fn waits(error: &AppError) -> bool {
 impl App {
     pub(super) async fn end_skipped_publications(
         &mut self,
-        skipped: SkippedHolds,
+        mut skipped: SkippedHolds,
         previous: Option<&Reader>,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
@@ -457,7 +460,16 @@ impl App {
                     .await?;
             }
             self.state.put_backs.remove(&key);
-            self.keep_ended_receipt(&hold.observation, tx)?;
+            if let Some(receipt) = skipped.receipts.remove(&key) {
+                tx.put(&receipt.store_key(), &receipt)?;
+                let receipts = tx
+                    .renewal
+                    .as_mut()
+                    .map_or(&mut self.state.deletion_receipts, |r| &mut r.receipts);
+                receipts.insert(key, receipt);
+            } else {
+                self.keep_ended_receipt(&hold.observation, tx)?;
+            }
             if tombstone {
                 tx.put(&released_key(&hold.observation), &())?;
             }

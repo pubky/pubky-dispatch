@@ -3098,9 +3098,15 @@ impl App {
             deletions.retain(|id, _| !skipped_holds.receipts.contains_key(id));
             // A layer's receipt settles the observation. Its prepared replacement
             // may still be owed even when that preparation wrote a receipt.
-            skipped.retain(|id| !deletion_receipts.contains_key(id));
+            skipped.retain(|id| {
+                !deletion_receipts.contains_key(id) && !skipped_holds.receipts.contains_key(id)
+            });
             skipped.extend(&skipped_holds.ids);
-            skipped.retain(|id| !deletions.contains_key(id) && !put_backs.contains_key(id));
+            skipped.retain(|id| {
+                !deletions.contains_key(id)
+                    && !put_backs.contains_key(id)
+                    && !skipped_holds.receipts.contains_key(id)
+            });
             let mut carried = Self::kept_for_protocol(&old, &protocols)
                 .await?
                 .unwrap_or_default();
@@ -3523,13 +3529,18 @@ impl App {
             let mut marks = seen_marks::Installed::default();
             let mut tx = Tx::new(&app.ns);
             let built: Result<(), AppError> = async {
-                // In place, the delivery state stays: what the world saw of a message is
-                // no state a backup takes back (Dispatch spec 12.4). Onto any other store it
-                // goes with the rest. Both wipes are the same writes but the last, so a
-                // backup whose own check fits, built onto an empty store, fits in place.
-                tx.delete_all_but(&send::KEPT_IN_PLACE)?;
+                // In place, the delivery state and put-back release tombstones stay: what
+                // the world saw and what the owner ended is no state a backup takes back
+                // (Dispatch spec 12.4). Onto any other store both go with the rest. Both
+                // wipes are the same writes but the last, so a backup whose own check fits,
+                // built onto an empty store, fits in place.
+                let kept: Vec<_> = send::KEPT_IN_PLACE
+                    .into_iter()
+                    .chain([put_back::RELEASED_PREFIX])
+                    .collect();
+                tx.delete_all_but(&kept)?;
                 if !same_installation {
-                    tx.delete_prefixes(&send::KEPT_IN_PLACE)?;
+                    tx.delete_prefixes(&kept)?;
                 }
                 // The certificate refused goes with its carried duty event, so a read that
                 // finds it again refuses it with no second event; the store's own, newer in
