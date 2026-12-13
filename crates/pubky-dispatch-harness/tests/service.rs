@@ -43,6 +43,16 @@ async fn wait_drained(transport: &ServiceTransport) {
     }
 }
 
+async fn wait_erasure_attempt(
+    pause: &pubky_dispatch::service::RequestPause,
+    erasing: &mut tokio::task::JoinHandle<Result<(), ClientError>>,
+) {
+    tokio::select! {
+        result = erasing => panic!("erasure ended before its attempt pause: {result:?}"),
+        _ = wait_for("erasure attempt pause", pause.reached()) => {}
+    }
+}
+
 /// A service with no account, or `None` when no test database is configured.
 async fn dispatch(clock: Arc<TestClock>) -> Option<RealDispatch> {
     RealDispatch::start(ORIGIN, clock, [1; 32], Limits::default())
@@ -318,7 +328,7 @@ async fn test_service_restart_drains_admission_before_restarting() {
         let transport = transport.clone();
         async move { transport.send(missing_route()).await }
     });
-    wait_for("pause to be reached", pause.reached()).await;
+    wait_for("admission pause", pause.reached()).await;
 
     let restarting = tokio::spawn(async move {
         let mut dispatch = dispatch;
@@ -374,7 +384,7 @@ async fn test_service_close_drains_admission_before_dropping_the_database() {
         let transport = transport.clone();
         async move { transport.send(missing_route()).await }
     });
-    wait_for("pause to be reached", pause.reached()).await;
+    wait_for("admission pause", pause.reached()).await;
 
     let name = dispatch.database_name().to_owned();
     let closing = tokio::spawn(async move { dispatch.close().await });
@@ -416,11 +426,14 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
     let transport = dispatch.transport();
     let key_dir = dispatch.key_directory().expect("a key directory");
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
-    let erasing = tokio::spawn({
+    let running = transport.pause_next_request();
+    let mut erasing = tokio::spawn({
         let client = client.clone();
         async move { client.erase(Some(created), None).await }
     });
-    wait_for("pause to be reached", pause.reached()).await;
+    wait_for("erasure request task to start", running.reached()).await;
+    running.release();
+    wait_erasure_attempt(&pause, &mut erasing).await;
 
     let restarting = tokio::spawn(async move {
         let mut dispatch = dispatch;
@@ -487,8 +500,11 @@ async fn test_service_close_drains_detached_erasure_before_dropping_the_database
     let service = transport.service_weak().await.expect("a service");
     let key_dir = dispatch.key_directory().expect("a key directory");
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
-    let erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
-    wait_for("pause to be reached", pause.reached()).await;
+    let running = transport.pause_next_request();
+    let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
+    wait_for("erasure request task to start", running.reached()).await;
+    running.release();
+    wait_erasure_attempt(&pause, &mut erasing).await;
 
     let name = dispatch.database_name().to_owned();
     let cleanup = transport.pause_next_cleanup();
@@ -540,7 +556,7 @@ async fn test_service_cancel_before_stop_lock_preserves_generation() {
         let transport = transport.clone();
         async move { transport.send(missing_route()).await }
     });
-    wait_for("pause to be reached", pause.reached()).await;
+    wait_for("admission pause", pause.reached()).await;
 
     let mut restarting = Box::pin(dispatch.restart());
     tokio::select! {
@@ -594,8 +610,11 @@ async fn test_service_close_after_cancelled_restart_resumes_drain() {
     let transport = dispatch.transport();
     let key_dir = dispatch.key_directory().expect("a key directory");
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
-    let erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
-    wait_for("pause to be reached", pause.reached()).await;
+    let running = transport.pause_next_request();
+    let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
+    wait_for("erasure request task to start", running.reached()).await;
+    running.release();
+    wait_erasure_attempt(&pause, &mut erasing).await;
 
     let mut restarting = Box::pin(dispatch.restart());
     tokio::select! {
@@ -657,8 +676,11 @@ async fn test_service_drop_with_retained_transport_drains_before_cleanup() {
     let service = transport.service_weak().await.expect("a service");
     let key_dir = dispatch.key_directory().expect("a key directory");
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
-    let erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
-    wait_for("pause to be reached", pause.reached()).await;
+    let running = transport.pause_next_request();
+    let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
+    wait_for("erasure request task to start", running.reached()).await;
+    running.release();
+    wait_erasure_attempt(&pause, &mut erasing).await;
 
     let name = dispatch.database_name().to_owned();
     let cleanup = transport.pause_next_cleanup();
@@ -737,7 +759,7 @@ async fn test_service_cancel_after_database_take_restores_ownership() {
     let mut restarting = Box::pin(dispatch.restart());
     tokio::select! {
         result = &mut restarting => panic!("restart crossed the post-take pause: {result:?}"),
-        _ = wait_for("pause to be reached", pause.reached()) => {}
+        _ = wait_for("database ownership pause", pause.reached()) => {}
     }
     drop(restarting);
 
@@ -785,7 +807,7 @@ async fn test_service_cancelled_listener_shutdown_resumes_handle() {
     let mut restarting = Box::pin(dispatch.restart());
     tokio::select! {
         result = &mut restarting => panic!("restart crossed the listener pause: {result:?}"),
-        _ = wait_for("pause to be reached", pause.reached()) => {}
+        _ = wait_for("listener shutdown pause", pause.reached()) => {}
     }
     drop(restarting);
 
@@ -795,7 +817,7 @@ async fn test_service_cancelled_listener_shutdown_resumes_handle() {
     let mut restarting = Box::pin(dispatch.restart());
     tokio::select! {
         result = &mut restarting => panic!("retry skipped the retained listener: {result:?}"),
-        _ = wait_for("pause to be reached", pause.reached()) => {}
+        _ = wait_for("listener shutdown pause", pause.reached()) => {}
     }
     pause.release();
     wait_for("listener retry", restarting)
