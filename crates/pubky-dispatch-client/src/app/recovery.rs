@@ -391,20 +391,14 @@ impl App {
     /// shared-state scan (Dispatch spec 12.5 step 3, 12.6 step 3).
     async fn retained_evidence(
         &self,
-        mut details: Option<&mut inventory::LossInventoryDetails>,
+        details: Option<&mut inventory::LossInventoryDetails>,
         collect_records: bool,
         cache: &mut WriterCertCache,
     ) -> Result<SharedEvidence, AppError> {
         let reader = self.reader();
-        let shared = if collect_records {
-            self.shared_evidence_with_details(details.as_deref_mut())
-                .await?
-        } else {
-            self.shared_evidence_with_details(None).await?
-        };
-        if !collect_records && let Some(details) = details {
-            self.claim_evidence_items(Some(details)).await?;
-        }
+        let shared = self
+            .shared_evidence_with_details(collect_records, true, details)
+            .await?;
         let mut ops: Vec<_> = reader
             .scan::<KeptOp>("ev/op/")
             .await?
@@ -441,6 +435,8 @@ impl App {
                         .is_some();
                 if qualifying_claim {
                     *kept = item;
+                } else if kept.proof.is_none() && item.proof.is_some() {
+                    kept.proof = item.proof;
                 }
             } else {
                 ops.push(item);
