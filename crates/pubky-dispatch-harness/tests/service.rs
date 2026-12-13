@@ -4,9 +4,11 @@
 // Helpers of tests fail the test on any error.
 #![allow(clippy::expect_used, clippy::panic)]
 
+use std::path::Path;
 use std::sync::Arc;
 
 use pubky_dispatch::limits::Limits;
+use pubky_dispatch::marks::{MarkRead, MarkView};
 use pubky_dispatch::store::testing::TEST_DATABASE_URL_ENV;
 use pubky_dispatch_client::TransportError;
 use pubky_dispatch_client::client::{Credentials, DispatchClient};
@@ -65,6 +67,28 @@ fn expect_client_stopped(error: ClientError) {
         ClientError::Transport(error) => expect_stopped(error),
         other => panic!("the request ended with {other:?}"),
     }
+}
+
+fn assert_keys_exist(key_dir: &Path) {
+    assert!(
+        key_dir.join("service-key").exists(),
+        "the service key is gone"
+    );
+}
+
+fn assert_erasure_completed(key_dir: &Path, identity: &IdentityKey) {
+    let marks = MarkView::open(key_dir).expect("a mark view");
+    assert!(
+        marks
+            .erasure(&identity.id())
+            .expect("the erasure record")
+            .is_some(),
+        "the detached erasure did not finish"
+    );
+    let mark = marks
+        .read(&identity.id())
+        .expect("the erasure attempt ended");
+    assert!(matches!(mark, MarkRead::Missing | MarkRead::Mark(_)));
 }
 
 async fn enrolled_client(
@@ -340,6 +364,7 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
     let identity = IdentityKey::from_secret([7; 32]);
     let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
     let transport = dispatch.transport();
+    let key_dir = dispatch.key_directory().expect("a key directory");
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
     let erasing = tokio::spawn({
         let client = client.clone();
@@ -364,9 +389,11 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
         .await
         .expect_err("admission closed before the drain");
     assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
+    assert_keys_exist(&key_dir);
     pause.release();
     transport.drained().await;
     assert!(transport.has_drained());
+    assert_erasure_completed(&key_dir, &identity);
 
     let error = erasing
         .await
@@ -375,6 +402,7 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
     expect_client_stopped(error);
     let (dispatch, restarted) = restarting.await.expect("the restart task");
     restarted.expect("restarted");
+    assert!(transport.has_drained(), "drained stays latched");
 
     let read = client
         .sign_request(
@@ -389,6 +417,7 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
     let answer = transport.send(read).await.expect("an answer");
     assert_eq!((answer.status, code(&answer).as_str()), (404, "not_found"));
     dispatch.close().await.expect("closed");
+    assert!(!key_dir.exists(), "the key directory was left behind");
 }
 
 /// Close waits for detached service work even after the request task is terminal.
@@ -401,19 +430,27 @@ async fn test_service_close_drains_detached_erasure_before_dropping_the_database
     let identity = IdentityKey::from_secret([7; 32]);
     let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
     let transport = dispatch.transport();
+    let key_dir = dispatch.key_directory().expect("a key directory");
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
     let erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
     pause.reached().await;
 
     let name = dispatch.database_name().to_owned();
+    let cleanup = transport.pause_next_cleanup();
     let closing = tokio::spawn(async move { dispatch.close().await });
     transport.draining().await;
     tokio::task::yield_now().await;
     assert!(!closing.is_finished(), "close crossed the detached erasure");
     assert!(!transport.has_drained(), "the erasure is still paused");
+    assert_keys_exist(&key_dir);
     pause.release();
     transport.drained().await;
     assert!(transport.has_drained());
+    cleanup.reached().await;
+    assert_keys_exist(&key_dir);
+    assert_erasure_completed(&key_dir, &identity);
+    assert!(database_exists(&name).await, "{name} was dropped early");
+    cleanup.release();
 
     let error = erasing
         .await
@@ -422,6 +459,7 @@ async fn test_service_close_drains_detached_erasure_before_dropping_the_database
     expect_client_stopped(error);
     closing.await.expect("the close task").expect("closed");
     assert!(!database_exists(&name).await, "{name} was left behind");
+    assert!(!key_dir.exists(), "the key directory was left behind");
 
     let error = transport
         .send(missing_route())
@@ -449,8 +487,17 @@ async fn test_service_cancel_before_stop_lock_preserves_generation() {
         result = &mut restarting => panic!("restart finished while admission was paused: {result:?}"),
         _ = transport.stop_pending() => {}
     }
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        transport.send(missing_route()),
+    )
+    .await;
     drop(restarting);
     pause.release();
+    let error = refused
+        .expect("request B waited for request A's lifecycle lock")
+        .expect_err("admission closed before stop took the lock");
+    assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
 
     let restarting = tokio::spawn(async move {
         let mut dispatch = dispatch;
@@ -480,6 +527,7 @@ async fn test_service_close_after_cancelled_restart_resumes_drain() {
     let identity = IdentityKey::from_secret([7; 32]);
     let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
     let transport = dispatch.transport();
+    let key_dir = dispatch.key_directory().expect("a key directory");
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
     let erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
     pause.reached().await;
@@ -493,6 +541,7 @@ async fn test_service_close_after_cancelled_restart_resumes_drain() {
     drop(restarting);
 
     let name = dispatch.database_name().to_owned();
+    let cleanup = transport.pause_next_cleanup();
     let closing = tokio::spawn(async move { dispatch.close().await });
     let error = transport
         .send(missing_route())
@@ -500,9 +549,17 @@ async fn test_service_close_after_cancelled_restart_resumes_drain() {
         .expect_err("admission stayed closed");
     assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
     assert!(!transport.has_drained(), "the erasure is still paused");
+    assert!(!closing.is_finished(), "close crossed the paused erasure");
+    assert!(database_exists(&name).await, "{name} was dropped early");
+    assert_keys_exist(&key_dir);
     pause.release();
     transport.drained().await;
     assert!(transport.has_drained());
+    cleanup.reached().await;
+    assert_keys_exist(&key_dir);
+    assert_erasure_completed(&key_dir, &identity);
+    assert!(database_exists(&name).await, "{name} was dropped early");
+    cleanup.release();
 
     let error = erasing
         .await
@@ -511,6 +568,7 @@ async fn test_service_close_after_cancelled_restart_resumes_drain() {
     expect_client_stopped(error);
     closing.await.expect("the close task").expect("closed");
     assert!(!database_exists(&name).await, "{name} was left behind");
+    assert!(!key_dir.exists(), "the key directory was left behind");
 }
 
 /// Drop drains on its own runtime, retaining its database and keys while a transport remains.
@@ -523,11 +581,13 @@ async fn test_service_drop_with_retained_transport_drains_before_cleanup() {
     let identity = IdentityKey::from_secret([7; 32]);
     let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
     let transport = dispatch.transport();
+    let key_dir = dispatch.key_directory().expect("a key directory");
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
     let erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
     pause.reached().await;
 
     let name = dispatch.database_name().to_owned();
+    let cleanup = transport.pause_next_cleanup();
     drop(dispatch);
     transport.draining().await;
     assert!(!transport.has_drained(), "the erasure is still paused");
@@ -537,9 +597,15 @@ async fn test_service_drop_with_retained_transport_drains_before_cleanup() {
         .await
         .expect_err("drop closed admission");
     assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
+    assert_keys_exist(&key_dir);
     pause.release();
     transport.drained().await;
     assert!(transport.has_drained());
+    cleanup.reached().await;
+    assert_keys_exist(&key_dir);
+    assert_erasure_completed(&key_dir, &identity);
+    assert!(database_exists(&name).await, "{name} was dropped early");
+    cleanup.release();
 
     let error = erasing
         .await
@@ -548,6 +614,75 @@ async fn test_service_drop_with_retained_transport_drains_before_cleanup() {
     expect_client_stopped(error);
     transport.closed().await;
     assert!(!database_exists(&name).await, "{name} was left behind");
+    assert!(!key_dir.exists(), "the key directory was left behind");
+}
+
+/// A restart error restores the database it took instead of dropping it.
+#[tokio::test]
+async fn test_service_restart_error_restores_database_ownership() {
+    let Some(mut dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
+        return;
+    };
+    let name = dispatch.database_name().to_owned();
+    let key_dir = dispatch.key_directory().expect("a key directory");
+    dispatch.fail_next_restart();
+    dispatch.restart().await.expect_err("the injected failure");
+    assert_eq!(dispatch.database_name(), name);
+    assert!(database_exists(&name).await, "{name} was dropped");
+    assert_keys_exist(&key_dir);
+
+    dispatch.restart().await.expect("restarted");
+    assert!(database_exists(&name).await, "{name} was dropped");
+    dispatch.close().await.expect("closed");
+}
+
+/// Cancelling after the database take restores it before the dispatch can be used again.
+#[tokio::test]
+async fn test_service_cancel_after_database_take_restores_ownership() {
+    let Some(mut dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
+        return;
+    };
+    let transport = dispatch.transport();
+    let name = dispatch.database_name().to_owned();
+    let key_dir = dispatch.key_directory().expect("a key directory");
+    let pause = transport.pause_next_stopped();
+    let mut restarting = Box::pin(dispatch.restart());
+    tokio::select! {
+        result = &mut restarting => panic!("restart crossed the post-take pause: {result:?}"),
+        _ = pause.reached() => {}
+    }
+    drop(restarting);
+
+    assert_eq!(dispatch.database_name(), name);
+    assert!(database_exists(&name).await, "{name} was dropped");
+    assert_keys_exist(&key_dir);
+    dispatch.restart().await.expect("restarted");
+    assert!(database_exists(&name).await, "{name} was dropped");
+    dispatch.close().await.expect("closed");
+}
+
+/// Cancelling final cleanup resumes it and still signals its retained transport.
+#[tokio::test]
+async fn test_service_cancelled_close_finishes_cleanup_and_signals() {
+    let Some(dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
+        return;
+    };
+    let transport = dispatch.transport();
+    let name = dispatch.database_name().to_owned();
+    let key_dir = dispatch.key_directory().expect("a key directory");
+    let cleanup = transport.pause_next_cleanup();
+    let mut closing = Box::pin(dispatch.close());
+    tokio::select! {
+        result = &mut closing => panic!("close crossed the cleanup pause: {result:?}"),
+        _ = cleanup.reached() => {}
+    }
+    drop(closing);
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), transport.closed())
+        .await
+        .expect("cancelled cleanup did not finish");
+    assert!(!database_exists(&name).await, "{name} was left behind");
+    assert!(!key_dir.exists(), "the key directory was left behind");
 }
 
 /// Whether the test server holds a database named `name`.

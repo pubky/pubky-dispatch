@@ -6,7 +6,7 @@
 //! order (Dispatch wire 7.1 to 7.4). No socket is opened.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -82,7 +82,7 @@ pub fn database_configured() -> Result<bool, HarnessError> {
     Ok(false)
 }
 
-/// A pause between a transport taking its router and starting the request's task.
+/// A deterministic pause in a service transport's lifecycle.
 #[derive(Clone, Debug, Default)]
 pub struct AdmissionPause {
     reached: Arc<tokio::sync::Notify>,
@@ -111,7 +111,7 @@ struct Lifecycle {
     router: Option<axum::Router>,
     service: Option<Arc<Service>>,
     running: Vec<RunningRequest>,
-    drain: Option<Shared<DrainFuture<'static, ()>>>,
+    drain: Option<Shared<DrainFuture<'static, Option<Arc<Service>>>>>,
 }
 
 struct RunningRequest {
@@ -136,6 +136,8 @@ pub struct ServiceTransport {
     accepting: AtomicBool,
     lifecycle: tokio::sync::Mutex<Lifecycle>,
     admission_pause: Mutex<Option<AdmissionPause>>,
+    stopped_pause: Mutex<Option<AdmissionPause>>,
+    cleanup_pause: Mutex<Option<AdmissionPause>>,
     stop_pending: tokio::sync::watch::Sender<bool>,
     draining: tokio::sync::watch::Sender<bool>,
     drained: tokio::sync::watch::Sender<bool>,
@@ -172,6 +174,8 @@ impl ServiceTransport {
                 drain: None,
             }),
             admission_pause: Mutex::default(),
+            stopped_pause: Mutex::default(),
+            cleanup_pause: Mutex::default(),
             stop_pending: tokio::sync::watch::channel(false).0,
             draining: tokio::sync::watch::channel(false).0,
             drained: tokio::sync::watch::channel(false).0,
@@ -188,6 +192,20 @@ impl ServiceTransport {
     pub fn pause_next_admission(&self) -> AdmissionPause {
         let pause = AdmissionPause::default();
         *lock(&self.admission_pause) = Some(pause.clone());
+        pause
+    }
+
+    /// Pause the next restart after it takes ownership of its databases.
+    pub fn pause_next_stopped(&self) -> AdmissionPause {
+        let pause = AdmissionPause::default();
+        *lock(&self.stopped_pause) = Some(pause.clone());
+        pause
+    }
+
+    /// Pause the next cleanup after its drain and before its listener or resources are dropped.
+    pub fn pause_next_cleanup(&self) -> AdmissionPause {
+        let pause = AdmissionPause::default();
+        *lock(&self.cleanup_pause) = Some(pause.clone());
         pause
     }
 
@@ -252,16 +270,10 @@ impl ServiceTransport {
                 }
                 let completions = join_all(running.into_iter().map(|request| request.done));
                 let draining = self.draining.clone();
-                let drained = self.drained.clone();
                 let drain = async move {
                     let _ = completions.await;
                     draining.send_replace(true);
-                    if let Some(service) = service {
-                        while service.admitted_work() != 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                        }
-                    }
-                    drained.send_replace(true);
+                    service
                 }
                 .boxed()
                 .shared();
@@ -270,7 +282,13 @@ impl ServiceTransport {
             }
         };
         drop(lifecycle);
-        drain.await;
+        let service = drain.await;
+        if let Some(service) = service {
+            while service.admitted_work() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+        self.drained.send_replace(true);
     }
 
     /// `service` serves from now on, in place of the one stopped.
@@ -283,7 +301,6 @@ impl ServiceTransport {
         lifecycle.drain = None;
         self.stop_pending.send_replace(false);
         self.draining.send_replace(false);
-        self.drained.send_replace(false);
         self.accepting.store(true, Ordering::Release);
     }
 
@@ -307,6 +324,12 @@ impl ServiceTransport {
             builder = builder.header(name.as_str(), value.as_str());
         }
         let request = builder.body(Body::from(request.body)).map_err(invalid)?;
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(TransportError::Connect(format!(
+                "the service at {} is stopped",
+                self.origin
+            )));
+        }
         let mut lifecycle = self.lifecycle.lock().await;
         if !self.accepting.load(Ordering::Acquire) {
             return Err(TransportError::Connect(format!(
@@ -386,6 +409,8 @@ impl Transport for ServiceTransport {
     }
 }
 
+type OriginalDatabase = (String, TestDatabase);
+
 /// A service at one origin, on its own test database, with the keys and the clock a test
 /// gives it.
 pub struct RealDispatch {
@@ -393,7 +418,7 @@ pub struct RealDispatch {
     /// The test database, until it is dropped.
     database: Option<TestDatabase>,
     /// The original database while a disposable copy serves without one account.
-    original_database: Option<(String, TestDatabase)>,
+    original_database: Option<OriginalDatabase>,
     time: Arc<TrustedTime>,
     clock: Arc<SharedClock>,
     transport: Arc<ServiceTransport>,
@@ -407,11 +432,59 @@ pub struct RealDispatch {
     service_secret: [u8; 32],
     limits: Limits,
     key_dir: Option<tempfile::TempDir>,
+    fail_serve: AtomicBool,
 }
 
 impl std::fmt::Debug for RealDispatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "RealDispatch({}, {})", self.origin, self.database_name())
+    }
+}
+
+struct Stopped<'a> {
+    dispatch: &'a mut RealDispatch,
+    database: Option<TestDatabase>,
+    original: Option<OriginalDatabase>,
+}
+
+impl<'a> Stopped<'a> {
+    fn new(dispatch: &'a mut RealDispatch) -> Result<Self, HarnessError> {
+        let database = dispatch
+            .database
+            .take()
+            .ok_or_else(|| setup("the service's database is dropped"))?;
+        let original = dispatch.original_database.take();
+        Ok(Self {
+            dispatch,
+            database: Some(database),
+            original,
+        })
+    }
+
+    fn parts(
+        &mut self,
+    ) -> Result<(&mut TestDatabase, &mut Option<OriginalDatabase>), HarnessError> {
+        let original = &mut self.original;
+        let database = self
+            .database
+            .as_mut()
+            .ok_or_else(|| setup("the service's database is dropped"))?;
+        Ok((database, original))
+    }
+
+    async fn serve_again(self) -> Result<(), HarnessError> {
+        let database = self
+            .database
+            .as_ref()
+            .ok_or_else(|| setup("the service's database is dropped"))?;
+        self.dispatch.serve_again(database).await
+    }
+}
+
+impl Drop for Stopped<'_> {
+    fn drop(&mut self) {
+        self.dispatch.database = self.database.take();
+        self.dispatch.original_database = self.original.take();
     }
 }
 
@@ -502,6 +575,7 @@ impl RealDispatch {
             service_secret,
             limits,
             key_dir: Some(key_dir),
+            fail_serve: AtomicBool::new(false),
         };
         dispatch.sample_time();
         Ok(Some(dispatch))
@@ -513,20 +587,27 @@ impl RealDispatch {
     /// them, and reads them anew. Every request meanwhile fails to connect.
     async fn while_stopped<T>(
         &mut self,
-        change: impl AsyncFnOnce(&mut TestDatabase, &Path) -> Result<T, HarnessError>,
+        change: impl AsyncFnOnce(
+            &mut TestDatabase,
+            &mut Option<OriginalDatabase>,
+            &Path,
+        ) -> Result<T, HarnessError>,
     ) -> Result<T, HarnessError> {
         self.transport.stop().await;
-        let mut database = self
-            .database
-            .take()
-            .ok_or_else(|| setup("the service's database is dropped"))?;
-        if let Some(listening) = self.listening.take() {
+        let mut stopped = Stopped::new(self)?;
+        let pause = lock(&stopped.dispatch.transport.stopped_pause).take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
+        if let Some(listening) = stopped.dispatch.listening.take() {
             listening.abort();
             // Its end, aborted or not, is all this waits for.
             let _ = listening.await;
         }
-        let changed = change(&mut database, self.key_path()?).await;
-        self.serve_again(database).await?;
+        let key_dir = stopped.dispatch.key_path()?.to_path_buf();
+        let (database, original) = stopped.parts()?;
+        let changed = change(database, original, &key_dir).await;
+        stopped.serve_again().await?;
         changed
     }
 
@@ -536,12 +617,17 @@ impl RealDispatch {
     ///
     /// When the service can't be started again.
     pub async fn restart(&mut self) -> Result<(), HarnessError> {
-        self.while_stopped(async |_, _| Ok(())).await
+        self.while_stopped(async |_, _, _| Ok(())).await
+    }
+
+    /// Fail the next restart before it opens a replacement service.
+    pub fn fail_next_restart(&self) {
+        self.fail_serve.store(true, Ordering::Release);
     }
 
     #[cfg(test)]
     pub(crate) async fn snapshot_database(&mut self) -> Result<TestDatabase, HarnessError> {
-        self.while_stopped(async |db, _| {
+        self.while_stopped(async |db, _, _| {
             db.snapshot(&pubky_dispatch::store::testing::test_config())
                 .await
                 .map_err(setup)
@@ -554,17 +640,20 @@ impl RealDispatch {
         &mut self,
         backup: TestDatabase,
     ) -> Result<(), HarnessError> {
-        self.while_stopped(async |db, _| {
+        self.while_stopped(async |db, _, _| {
             let later = std::mem::replace(db, backup);
             later.drop_database().await.map_err(setup)
         })
         .await
     }
 
-    async fn serve_again(&mut self, database: TestDatabase) -> Result<(), HarnessError> {
+    async fn serve_again(&mut self, database: &TestDatabase) -> Result<(), HarnessError> {
+        if self.fail_serve.swap(false, Ordering::AcqRel) {
+            return Err(setup("the injected restart failure"));
+        }
         let service = open_service(
             &self.origin,
-            &database,
+            database,
             self.key_path()?,
             self.service_secret,
             self.time.clone(),
@@ -574,7 +663,6 @@ impl RealDispatch {
         self.listening = Some(listening);
         self.changes = changes;
         self.erasure_faults = service.erasure_faults();
-        self.database = Some(database);
         self.transport.serve(service).await;
         Ok(())
     }
@@ -612,7 +700,7 @@ impl RealDispatch {
     ///
     /// When the identity has no mark, or the service can't be started again.
     pub async fn restore_behind_mark(&mut self, identity: &str) -> Result<(), HarnessError> {
-        self.while_stopped(async |_, key_dir| {
+        self.while_stopped(async |_, _, key_dir| {
             let marks = MarkStore::open(key_dir).map_err(setup)?;
             let mark = Self::mark_of(&marks, identity).await?;
             let past = MarkTarget {
@@ -645,7 +733,7 @@ impl RealDispatch {
     ///
     /// When the identity has no mark, or the service can't be started again.
     pub async fn fork_mark(&mut self, identity: &str) -> Result<(), HarnessError> {
-        self.while_stopped(async |_, key_dir| {
+        self.while_stopped(async |_, _, key_dir| {
             let marks = MarkStore::open(key_dir).map_err(setup)?;
             let mark = Self::mark_of(&marks, identity).await?;
             let mut other = MarkTarget {
@@ -672,7 +760,7 @@ impl RealDispatch {
     ///
     /// When the mark can't be deleted, or the service can't be started again.
     pub async fn lose_mark(&mut self, identity: &str) -> Result<(), HarnessError> {
-        self.while_stopped(async |_, key_dir| {
+        self.while_stopped(async |_, _, key_dir| {
             let marks = MarkStore::open(key_dir).map_err(setup)?;
             marks.delete(identity).await.map_err(setup)
         })
@@ -690,7 +778,7 @@ impl RealDispatch {
     /// When the database has no such account, or the service can't be started again.
     pub async fn lose_account(&mut self, identity: &str) -> Result<(), HarnessError> {
         let now_ms = self.clock.now_ms();
-        self.while_stopped(async |database, _| {
+        self.while_stopped(async |database, _, _| {
             Self::remove_stored_account(database, identity, now_ms).await
         })
         .await
@@ -725,25 +813,21 @@ impl RealDispatch {
         } else if !missing {
             return Ok(());
         }
-        let mut original = self.original_database.take();
         let now = self.clock.now_ms();
-        let result = self
-            .while_stopped(async |database, _| {
-                if let Some((_, healthy)) = original.take() {
-                    let temporary = std::mem::replace(database, healthy);
-                    return temporary.drop_database().await.map_err(setup);
-                }
-                let temporary = database
-                    .snapshot(&pubky_dispatch::store::testing::test_config())
-                    .await
-                    .map_err(setup)?;
-                Self::remove_stored_account(&temporary, identity, now).await?;
-                original = Some((identity.to_owned(), std::mem::replace(database, temporary)));
-                Ok(())
-            })
-            .await;
-        self.original_database = original;
-        result
+        self.while_stopped(async |database, original, _| {
+            if let Some((_, healthy)) = original.take() {
+                let temporary = std::mem::replace(database, healthy);
+                return temporary.drop_database().await.map_err(setup);
+            }
+            let temporary = database
+                .snapshot(&pubky_dispatch::store::testing::test_config())
+                .await
+                .map_err(setup)?;
+            Self::remove_stored_account(&temporary, identity, now).await?;
+            *original = Some((identity.to_owned(), std::mem::replace(database, temporary)));
+            Ok(())
+        })
+        .await
     }
 
     /// `identity`'s record at `key` is dropped from the database, while the service is
@@ -758,7 +842,7 @@ impl RealDispatch {
         identity: &str,
         key: &[u8; 32],
     ) -> Result<(), HarnessError> {
-        self.while_stopped(async |database, _| {
+        self.while_stopped(async |database, _, _| {
             if database.drop_record(identity, key).await.map_err(setup)? {
                 Ok(())
             } else {
@@ -777,7 +861,7 @@ impl RealDispatch {
     /// When the step refuses or fails, or the service can't be started again.
     pub async fn retire(&mut self, identity: &str, generation: u64) -> Result<(), HarnessError> {
         let origin = self.origin.clone();
-        self.while_stopped(async |database, key_dir| {
+        self.while_stopped(async |database, _, key_dir| {
             let options = RetireOptions {
                 database: database.options().clone(),
                 key_dir: key_dir.to_path_buf(),
@@ -788,6 +872,13 @@ impl RealDispatch {
             retire::run(&options).await.map(|_| ()).map_err(setup)
         })
         .await
+    }
+
+    /// The service's temporary key directory, while the dispatch holds it.
+    pub fn key_directory(&self) -> Option<PathBuf> {
+        self.key_dir
+            .as_ref()
+            .map(|key_dir| key_dir.path().to_path_buf())
     }
 
     fn key_path(&self) -> Result<&Path, HarnessError> {
@@ -873,25 +964,31 @@ impl RealDispatch {
     pub async fn close(mut self) -> Result<(), HarnessError> {
         // No request outlives the service into a database that is gone.
         self.transport.stop().await;
-        let parts = self.cleanup_parts();
-        finish_close(&self.transport, parts).await
+        let mut parts = self.cleanup_parts();
+        finish_close(&mut parts).await
     }
 
     fn cleanup_parts(&mut self) -> CleanupParts {
         CleanupParts {
+            transport: self.transport.clone(),
             database: self.database.take(),
             original_database: self.original_database.take(),
             listening: self.listening.take(),
             key_dir: self.key_dir.take(),
+            active: false,
+            complete: false,
         }
     }
 }
 
 struct CleanupParts {
+    transport: Arc<ServiceTransport>,
     database: Option<TestDatabase>,
-    original_database: Option<(String, TestDatabase)>,
+    original_database: Option<OriginalDatabase>,
     listening: Option<tokio::task::JoinHandle<()>>,
     key_dir: Option<tempfile::TempDir>,
+    active: bool,
+    complete: bool,
 }
 
 impl CleanupParts {
@@ -903,45 +1000,94 @@ impl CleanupParts {
     }
 }
 
-async fn finish_close(
-    transport: &ServiceTransport,
-    parts: CleanupParts,
-) -> Result<(), HarnessError> {
-    if let Some(listening) = parts.listening {
+async fn finish_close(parts: &mut CleanupParts) -> Result<(), HarnessError> {
+    parts.active = true;
+    let pause = lock(&parts.transport.cleanup_pause).take();
+    if let Some(pause) = pause {
+        pause.wait().await;
+    }
+    if let Some(listening) = parts.listening.take() {
         listening.abort();
         // Its end, aborted or not, is all this waits for.
         let _ = listening.await;
     }
-    let database = match parts.database {
+    let database = match parts.database.take() {
         Some(database) => database
             .drop_database()
             .await
             .map_err(|error| HarnessError::Setup(error.to_string())),
         None => Ok(()),
     };
-    let original = match parts.original_database {
+    let original = match parts.original_database.take() {
         Some((_, database)) => database
             .drop_database()
             .await
             .map_err(|error| HarnessError::Setup(error.to_string())),
         None => Ok(()),
     };
-    drop(parts.key_dir);
-    transport.closed.send_replace(true);
+    drop(parts.key_dir.take());
+    parts.transport.closed.send_replace(true);
+    parts.complete = true;
     database.and(original)
+}
+
+impl Drop for CleanupParts {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        if !self.active {
+            self.complete = true;
+            return;
+        }
+        self.complete = true;
+        let mut parts = CleanupParts {
+            transport: self.transport.clone(),
+            database: self.database.take(),
+            original_database: self.original_database.take(),
+            listening: self.listening.take(),
+            key_dir: self.key_dir.take(),
+            active: true,
+            complete: false,
+        };
+        if parts.is_empty() {
+            parts.transport.closed.send_replace(true);
+            parts.complete = true;
+            return;
+        }
+        let _ = std::thread::spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(async {
+                    if let Err(error) = finish_close(&mut parts).await {
+                        eprintln!("a cancelled service cleanup failed: {error}");
+                    }
+                }),
+                Err(error) => {
+                    eprintln!("a cancelled service cleanup runtime failed: {error}");
+                    let transport = parts.transport.clone();
+                    parts.complete = true;
+                    drop(parts);
+                    transport.closed.send_replace(true);
+                }
+            }
+        });
+    }
 }
 
 impl Drop for RealDispatch {
     fn drop(&mut self) {
         self.transport.accepting.store(false, Ordering::Release);
-        let parts = self.cleanup_parts();
+        let mut parts = self.cleanup_parts();
         if parts.is_empty() {
             return;
         }
         let transport = self.transport.clone();
         let cleanup = async move {
             transport.stop().await;
-            if let Err(error) = finish_close(&transport, parts).await {
+            if let Err(error) = finish_close(&mut parts).await {
                 eprintln!("a dropped service wasn't cleaned up: {error}");
             }
         };
