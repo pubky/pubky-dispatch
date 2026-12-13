@@ -3099,13 +3099,16 @@ impl App {
             // A layer's receipt settles the observation. Its prepared replacement
             // may still be owed even when that preparation wrote a receipt.
             skipped.retain(|id| {
-                !deletion_receipts.contains_key(id) && !skipped_holds.receipts.contains_key(id)
+                !deletion_receipts.contains_key(id)
+                    && !skipped_holds.receipts.contains_key(id)
+                    && !skipped_holds.released.contains_key(id)
             });
             skipped.extend(&skipped_holds.ids);
             skipped.retain(|id| {
                 !deletions.contains_key(id)
                     && !put_backs.contains_key(id)
                     && !skipped_holds.receipts.contains_key(id)
+                    && !skipped_holds.released.contains_key(id)
             });
             let mut carried = Self::kept_for_protocol(&old, &protocols)
                 .await?

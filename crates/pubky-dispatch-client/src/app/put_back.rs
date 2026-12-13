@@ -261,7 +261,7 @@ pub(super) struct SkippedHolds {
     pub(super) ids: BTreeSet<Id>,
     pub(super) receipts: super::deletion::Receipts,
     sent: BTreeMap<[u8; 16], RecordHold>,
-    released: BTreeMap<Id, (RecordHold, bool)>,
+    pub(super) released: BTreeMap<Id, (RecordHold, bool)>,
 }
 
 impl SkippedHolds {
@@ -327,7 +327,9 @@ pub(super) async fn restore(
                 let receipt_key = deletion.key_in(super::deletion::RECEIPTS);
                 let receipt = reader.get::<super::deletion::Receipt>(&receipt_key).await?;
                 if let Some(receipt) = &receipt
-                    && (receipt.store_key() != receipt_key || receipt.owner != deletion.owner)
+                    && (!receipt.valid()
+                        || receipt.store_key() != receipt_key
+                        || receipt.owner != deletion.owner)
                 {
                     return Err(super::corrupt());
                 }

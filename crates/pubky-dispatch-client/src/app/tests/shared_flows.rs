@@ -20991,6 +20991,138 @@ async fn test_record_put_back_local_release_does_not_count_as_left_behind() {
 }
 
 #[tokio::test]
+async fn test_record_put_back_in_place_restore_refuses_invalid_local_receipts() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    for (field, invalid) in [("seq", json!(0)), ("read_scope", json!("not a scope"))] {
+        let s = Setup::new();
+        let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
+        let key = reader.record_key(&target).unwrap();
+        read_on(&mut reader).await;
+        ack_all(&mut reader).await;
+        let older = reader.backup_layered().await.unwrap();
+        let observation = replacement_at(&reader, &key).unwrap().observation.clone();
+        s.protocol.hold_deletes.store(false, SeqCst);
+        s.protocol.observe_deletes.store(true, SeqCst);
+        reader
+            .release_put_back(
+                &key,
+                observation.delete.version,
+                &observation.delete.item_hash,
+            )
+            .await
+            .unwrap();
+        let receipt_key = observation.key_in(super::super::deletion::RECEIPTS);
+        let raw = reader
+            .reader()
+            .get_raw(receipt_key.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut malformed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        malformed["d"][field] = invalid.clone();
+        let mut tx = reader.tx().unwrap();
+        tx.put_raw(&receipt_key, serde_json::to_vec(&malformed).unwrap())
+            .unwrap();
+        reader.commit(tx).await.unwrap();
+        drop(reader);
+        assert!(
+            App::restore(s.env(), s.protocol.clone(), World::config(), &older)
+                .await
+                .is_err(),
+            "accepted {field}={invalid}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_record_put_back_tombstone_only_release_does_not_count_as_left_behind() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (s, writer, mut reader, mut older) = Box::pin(scoped_deletion_backup(true)).await;
+    let observation = older.put_backs[0].observation.clone();
+    let id = observation.id();
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
+    reader
+        .release_put_back(
+            &id.0,
+            observation.delete.version,
+            &observation.delete.item_hash,
+        )
+        .await
+        .unwrap();
+    let removed = remove_app(&s, writer.app_id());
+    reader.refresh_identity().await.unwrap();
+    older.own_doc = removed.signed().clone();
+    for layer in &mut older.layers {
+        layer.deletions.clear();
+    }
+    let mut tx = reader.tx().unwrap();
+    reader
+        .retire_deletion_receipts(id.0, None, &mut tx)
+        .unwrap();
+    reader.commit(tx).await.unwrap();
+    assert!(!reader.state.deletion_receipts.contains_key(&id));
+    ack_all(&mut reader).await;
+    drop(reader);
+    let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
+        .await
+        .unwrap();
+    let events = restored.take_events();
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        AppEvent::RestoreLeftBehind { owed_calls, .. } if *owed_calls > 0
+    )));
+    assert!(restored.state.deletion_receipts.contains_key(&id));
+}
+
+#[tokio::test]
+async fn test_record_put_back_leave_deletes_only_its_own_release_tombstones() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let s = Setup::new();
+    let (writer, mut reader, target, _) = delete_for_put_back(&s).await;
+    let key = reader.record_key(&target).unwrap();
+    read_on(&mut reader).await;
+    let observation = replacement_at(&reader, &key).unwrap().observation.clone();
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
+    reader
+        .release_put_back(
+            &key,
+            observation.delete.version,
+            &observation.delete.item_hash,
+        )
+        .await
+        .unwrap();
+    let tombstone_key = observation.key_in(super::super::put_back::RELEASED_PREFIX);
+    assert!(reader.reader().exists(&tombstone_key).await.unwrap());
+    let other = writer.app_id();
+    assert_eq!(
+        reader
+            .leave(crate::app::LeaveMode::Immediate(
+                crate::app::UserConfirmed::new()
+            ))
+            .await
+            .unwrap(),
+        crate::app::LeaveReport::Done
+    );
+    assert!(
+        reader
+            .reader()
+            .scan_raw(super::super::put_back::RELEASED_PREFIX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(writer);
+    App::load(s.env(), s.protocol.clone(), World::config(), other)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn test_record_put_back_in_place_restore_requires_durable_release_evidence() {
     use std::sync::atomic::Ordering::SeqCst;
 

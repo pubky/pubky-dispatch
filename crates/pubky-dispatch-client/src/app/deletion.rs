@@ -471,7 +471,7 @@ impl Receipt {
         )
     }
 
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.seq != 0
             && !self.delete.version.is_none()
             && pubky_dispatch_core::scopes::is_scope(&self.read_scope)
