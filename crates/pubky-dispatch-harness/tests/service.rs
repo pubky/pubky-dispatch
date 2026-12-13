@@ -37,7 +37,7 @@ fn request(method: &str, origin: &str, path: &str, body: Vec<u8>) -> Request {
         path_and_query: path.into(),
         headers: Vec::new(),
         body,
-        timeout: pubky_dispatch_client::transport::TimeoutClass::Bulk,
+        timeout: TimeoutClass::Bulk,
     }
 }
 
@@ -119,9 +119,7 @@ async fn test_service_transport_takes_the_services_own_path() {
     };
 
     // No such route: the `404` signed with the service key (Dispatch wire 7.3 step 1).
-    let answer = ask("GET", ORIGIN, "/v1/someone/nowhere", Vec::new())
-        .await
-        .expect("an answer");
+    let answer = transport.send(missing_route()).await.expect("an answer");
     assert_eq!((answer.status, code(&answer).as_str()), (404, "not_found"));
     assert!(answer.header(header::SERVICE_SIGNATURE).is_some());
     assert_eq!(
@@ -151,9 +149,7 @@ async fn test_service_transport_takes_the_services_own_path() {
     // time with the clock's.
     clock.advance_ms(2 * 24 * 3_600_000);
     dispatch.sample_time();
-    let answer = ask("GET", ORIGIN, "/v1/someone/nowhere", Vec::new())
-        .await
-        .expect("an answer");
+    let answer = transport.send(missing_route()).await.expect("an answer");
     assert_eq!(
         answer.header(header::SERVER_TIME),
         Some("2026-01-03T00:00:00.000Z")
@@ -277,7 +273,10 @@ async fn test_service_restart_drains_admission_before_restarting() {
         (dispatch, restarted)
     });
     tokio::task::yield_now().await;
-    let pending = !restarting.is_finished();
+    assert!(
+        !restarting.is_finished(),
+        "restart crossed a request admitted before it"
+    );
     pause.release();
 
     let error = asking
@@ -287,7 +286,6 @@ async fn test_service_restart_drains_admission_before_restarting() {
     expect_stopped(error);
     let (dispatch, restarted) = restarting.await.expect("the restart task");
     restarted.expect("restarted");
-    assert!(pending, "restart crossed a request admitted before it");
 
     let answer = transport.send(missing_route()).await.expect("an answer");
     assert_eq!((answer.status, code(&answer).as_str()), (404, "not_found"));
@@ -311,7 +309,10 @@ async fn test_service_close_drains_admission_before_dropping_the_database() {
     let name = dispatch.database_name().to_owned();
     let closing = tokio::spawn(async move { dispatch.close().await });
     tokio::task::yield_now().await;
-    let pending = !closing.is_finished();
+    assert!(
+        !closing.is_finished(),
+        "close crossed a request admitted before it"
+    );
     pause.release();
 
     let error = asking
@@ -320,7 +321,6 @@ async fn test_service_close_drains_admission_before_dropping_the_database() {
         .expect_err("the old generation stopped");
     expect_stopped(error);
     closing.await.expect("the close task").expect("closed");
-    assert!(pending, "close crossed a request admitted before it");
     assert!(!database_exists(&name).await, "{name} was left behind");
 
     let error = transport
@@ -354,7 +354,10 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
     });
     transport.draining().await;
     tokio::task::yield_now().await;
-    let pending = !restarting.is_finished();
+    assert!(
+        !restarting.is_finished(),
+        "restart crossed the detached erasure"
+    );
     pause.release();
 
     let error = erasing
@@ -364,7 +367,6 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
     expect_client_stopped(error);
     let (dispatch, restarted) = restarting.await.expect("the restart task");
     restarted.expect("restarted");
-    assert!(pending, "restart crossed the detached erasure");
 
     let read = client
         .sign_request(
@@ -399,7 +401,7 @@ async fn test_service_close_drains_detached_erasure_before_dropping_the_database
     let closing = tokio::spawn(async move { dispatch.close().await });
     transport.draining().await;
     tokio::task::yield_now().await;
-    let pending = !closing.is_finished();
+    assert!(!closing.is_finished(), "close crossed the detached erasure");
     pause.release();
 
     let error = erasing
@@ -408,7 +410,6 @@ async fn test_service_close_drains_detached_erasure_before_dropping_the_database
         .expect_err("the old generation stopped");
     expect_client_stopped(error);
     closing.await.expect("the close task").expect("closed");
-    assert!(pending, "close crossed the detached erasure");
     assert!(!database_exists(&name).await, "{name} was left behind");
 
     let error = transport
