@@ -7,11 +7,13 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Request as HttpRequest, header};
+use futures_util::future::{BoxFuture as DrainFuture, FutureExt, Shared, join_all};
 use pubky_dispatch::changes::{ChangeHub, ChangeListener};
 use pubky_dispatch::http::source::ProxyConfig;
 use pubky_dispatch::keys::FileKeyStore;
@@ -108,16 +110,36 @@ impl AdmissionPause {
 struct Lifecycle {
     router: Option<axum::Router>,
     service: Option<Arc<Service>>,
-    running: Vec<tokio::task::AbortHandle>,
+    running: Vec<RunningRequest>,
+    drain: Option<Shared<DrainFuture<'static, ()>>>,
+}
+
+struct RunningRequest {
+    abort: tokio::task::AbortHandle,
+    done: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct RequestCompletion(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for RequestCompletion {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            let _ = done.send(());
+        }
+    }
 }
 
 /// A [`Transport`] to a service in this process; while the service is stopped, every
 /// request to it fails to connect.
 pub struct ServiceTransport {
     origin: String,
+    accepting: AtomicBool,
     lifecycle: tokio::sync::Mutex<Lifecycle>,
     admission_pause: Mutex<Option<AdmissionPause>>,
-    draining: tokio::sync::Notify,
+    stop_pending: tokio::sync::watch::Sender<bool>,
+    draining: tokio::sync::watch::Sender<bool>,
+    drained: tokio::sync::watch::Sender<bool>,
+    closed: tokio::sync::watch::Sender<bool>,
 }
 
 /// A request the service runs on its own task, ended where it stands when its caller drops
@@ -142,13 +164,18 @@ impl ServiceTransport {
         let service = Arc::new(service);
         Self {
             origin: origin.to_owned(),
+            accepting: AtomicBool::new(true),
             lifecycle: tokio::sync::Mutex::new(Lifecycle {
                 router: Some(Self::router_of(service.clone())),
                 service: Some(service),
                 running: Vec::new(),
+                drain: None,
             }),
             admission_pause: Mutex::default(),
-            draining: tokio::sync::Notify::new(),
+            stop_pending: tokio::sync::watch::channel(false).0,
+            draining: tokio::sync::watch::channel(false).0,
+            drained: tokio::sync::watch::channel(false).0,
+            closed: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -174,38 +201,90 @@ impl ServiceTransport {
         Ok(service.pause_next_erase_attempt())
     }
 
+    async fn wait(signal: &tokio::sync::watch::Sender<bool>) {
+        let mut signaled = signal.subscribe();
+        while !*signaled.borrow_and_update() {
+            let _ = signaled.changed().await;
+        }
+    }
+
+    /// Wait until a stop is about to acquire the lifecycle lock.
+    pub async fn stop_pending(&self) {
+        Self::wait(&self.stop_pending).await;
+    }
+
     /// Wait until stopping has ended every request task and starts waiting for detached work.
     pub async fn draining(&self) {
-        self.draining.notified().await;
+        Self::wait(&self.draining).await;
+    }
+
+    /// Wait until the old generation's detached work has ended too.
+    pub async fn drained(&self) {
+        Self::wait(&self.drained).await;
+    }
+
+    /// Whether the old generation's detached work has ended.
+    pub fn has_drained(&self) -> bool {
+        *self.drained.borrow()
+    }
+
+    /// Wait until a closed or dropped dispatch has dropped its databases and key directory.
+    pub async fn closed(&self) {
+        Self::wait(&self.closed).await;
     }
 
     /// The service stops: its requests end where they stand, detached work ends, and then the
     /// transport drops it, with its key store and mark store, as a process that ends.
     async fn stop(&self) {
+        self.accepting.store(false, Ordering::Release);
+        self.stop_pending.send_replace(true);
         let mut lifecycle = self.lifecycle.lock().await;
-        lifecycle.router = None;
-        let service = lifecycle.service.take();
-        let running = std::mem::take(&mut lifecycle.running);
-        for request in &running {
-            request.abort();
-        }
-        while running.iter().any(|request| !request.is_finished()) {
-            tokio::task::yield_now().await;
-        }
-        self.draining.notify_one();
-        if let Some(service) = service {
-            while service.admitted_work() != 0 {
-                tokio::task::yield_now().await;
+        let drain = match &lifecycle.drain {
+            Some(drain) => drain.clone(),
+            None => {
+                lifecycle.router = None;
+                self.draining.send_replace(false);
+                self.drained.send_replace(false);
+                let service = lifecycle.service.take();
+                let running = std::mem::take(&mut lifecycle.running);
+                for request in &running {
+                    request.abort.abort();
+                }
+                let completions = join_all(running.into_iter().map(|request| request.done));
+                let draining = self.draining.clone();
+                let drained = self.drained.clone();
+                let drain = async move {
+                    let _ = completions.await;
+                    draining.send_replace(true);
+                    if let Some(service) = service {
+                        while service.admitted_work() != 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    }
+                    drained.send_replace(true);
+                }
+                .boxed()
+                .shared();
+                lifecycle.drain = Some(drain.clone());
+                drain
             }
-        }
+        };
+        drop(lifecycle);
+        drain.await;
     }
 
     /// `service` serves from now on, in place of the one stopped.
     async fn serve(&self, service: Service) {
+        self.stop().await;
         let service = Arc::new(service);
         let mut lifecycle = self.lifecycle.lock().await;
         lifecycle.router = Some(Self::router_of(service.clone()));
         lifecycle.service = Some(service);
+        lifecycle.drain = None;
+        self.stop_pending.send_replace(false);
+        self.draining.send_replace(false);
+        self.drained.send_replace(false);
+        self.accepting.store(true, Ordering::Release);
     }
 
     async fn carry(
@@ -229,6 +308,12 @@ impl ServiceTransport {
         }
         let request = builder.body(Body::from(request.body)).map_err(invalid)?;
         let mut lifecycle = self.lifecycle.lock().await;
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err(TransportError::Connect(format!(
+                "the service at {} is stopped",
+                self.origin
+            )));
+        }
         let router = lifecycle.router.clone().ok_or_else(|| {
             TransportError::Connect(format!("the service at {} is stopped", self.origin))
         })?;
@@ -243,7 +328,9 @@ impl ServiceTransport {
         // caller that stops polling doesn't hold the service's work up part-way, holding an
         // identity's lock or a database transaction. A caller that drops its request ends
         // that work at its next wait, as a client that hangs up does.
+        let (complete, done) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
+            let _complete = RequestCompletion(Some(complete));
             let answer = match router.oneshot(request).await {
                 Ok(answer) => answer,
                 Err(never) => match never {},
@@ -265,8 +352,13 @@ impl ServiceTransport {
                 body: body.to_vec(),
             })
         });
-        lifecycle.running.retain(|request| !request.is_finished());
-        lifecycle.running.push(task.abort_handle());
+        lifecycle
+            .running
+            .retain(|request| !request.abort.is_finished());
+        lifecycle.running.push(RunningRequest {
+            abort: task.abort_handle(),
+            done,
+        });
         drop(lifecycle);
         let mut running = Running(task);
         match (&mut running.0).await {
@@ -314,7 +406,7 @@ pub struct RealDispatch {
     /// The seed of the service key, for a key store opened again on the key directory.
     service_secret: [u8; 32],
     limits: Limits,
-    key_dir: tempfile::TempDir,
+    key_dir: Option<tempfile::TempDir>,
 }
 
 impl std::fmt::Debug for RealDispatch {
@@ -409,7 +501,7 @@ impl RealDispatch {
             changes,
             service_secret,
             limits,
-            key_dir,
+            key_dir: Some(key_dir),
         };
         dispatch.sample_time();
         Ok(Some(dispatch))
@@ -423,20 +515,18 @@ impl RealDispatch {
         &mut self,
         change: impl AsyncFnOnce(&mut TestDatabase, &Path) -> Result<T, HarnessError>,
     ) -> Result<T, HarnessError> {
+        self.transport.stop().await;
         let mut database = self
             .database
             .take()
             .ok_or_else(|| setup("the service's database is dropped"))?;
-        self.transport.stop().await;
         if let Some(listening) = self.listening.take() {
             listening.abort();
             // Its end, aborted or not, is all this waits for.
             let _ = listening.await;
         }
-        let changed = change(&mut database, self.key_dir.path()).await;
-        let started = self.serve_again(&database).await;
-        self.database = Some(database);
-        started?;
+        let changed = change(&mut database, self.key_path()?).await;
+        self.serve_again(database).await?;
         changed
     }
 
@@ -471,11 +561,11 @@ impl RealDispatch {
         .await
     }
 
-    async fn serve_again(&mut self, database: &TestDatabase) -> Result<(), HarnessError> {
+    async fn serve_again(&mut self, database: TestDatabase) -> Result<(), HarnessError> {
         let service = open_service(
             &self.origin,
-            database,
-            self.key_dir.path(),
+            &database,
+            self.key_path()?,
             self.service_secret,
             self.time.clone(),
             self.limits.clone(),
@@ -484,6 +574,7 @@ impl RealDispatch {
         self.listening = Some(listening);
         self.changes = changes;
         self.erasure_faults = service.erasure_faults();
+        self.database = Some(database);
         self.transport.serve(service).await;
         Ok(())
     }
@@ -699,6 +790,13 @@ impl RealDispatch {
         .await
     }
 
+    fn key_path(&self) -> Result<&Path, HarnessError> {
+        self.key_dir
+            .as_ref()
+            .map(tempfile::TempDir::path)
+            .ok_or_else(|| setup("the service's key directory is dropped"))
+    }
+
     /// The origin it serves.
     pub fn origin(&self) -> &str {
         &self.origin
@@ -745,7 +843,7 @@ impl RealDispatch {
         Ok(open_service(
             &self.origin,
             database,
-            self.key_dir.path(),
+            self.key_path()?,
             self.service_secret,
             self.time.clone(),
             self.limits.clone(),
@@ -775,29 +873,86 @@ impl RealDispatch {
     pub async fn close(mut self) -> Result<(), HarnessError> {
         // No request outlives the service into a database that is gone.
         self.transport.stop().await;
-        // The listener goes before the database: left running, it would try to connect to a
-        // database that is gone.
-        if let Some(listening) = self.listening.take() {
-            listening.abort();
-            // Its end, aborted or not, is all this waits for.
-            let _ = listening.await;
-        }
-        match self.database.take() {
-            Some(database) => database
-                .drop_database()
-                .await
-                .map_err(|error| HarnessError::Setup(error.to_string())),
-            None => Ok(()),
+        let parts = self.cleanup_parts();
+        finish_close(&self.transport, parts).await
+    }
+
+    fn cleanup_parts(&mut self) -> CleanupParts {
+        CleanupParts {
+            database: self.database.take(),
+            original_database: self.original_database.take(),
+            listening: self.listening.take(),
+            key_dir: self.key_dir.take(),
         }
     }
 }
 
+struct CleanupParts {
+    database: Option<TestDatabase>,
+    original_database: Option<(String, TestDatabase)>,
+    listening: Option<tokio::task::JoinHandle<()>>,
+    key_dir: Option<tempfile::TempDir>,
+}
+
+impl CleanupParts {
+    fn is_empty(&self) -> bool {
+        self.database.is_none()
+            && self.original_database.is_none()
+            && self.listening.is_none()
+            && self.key_dir.is_none()
+    }
+}
+
+async fn finish_close(
+    transport: &ServiceTransport,
+    parts: CleanupParts,
+) -> Result<(), HarnessError> {
+    if let Some(listening) = parts.listening {
+        listening.abort();
+        // Its end, aborted or not, is all this waits for.
+        let _ = listening.await;
+    }
+    let database = match parts.database {
+        Some(database) => database
+            .drop_database()
+            .await
+            .map_err(|error| HarnessError::Setup(error.to_string())),
+        None => Ok(()),
+    };
+    let original = match parts.original_database {
+        Some((_, database)) => database
+            .drop_database()
+            .await
+            .map_err(|error| HarnessError::Setup(error.to_string())),
+        None => Ok(()),
+    };
+    drop(parts.key_dir);
+    transport.closed.send_replace(true);
+    database.and(original)
+}
+
 impl Drop for RealDispatch {
     fn drop(&mut self) {
-        // A Dispatch dropped without `close`, as when its test panics: the listener stops
-        // with it.
-        if let Some(listening) = self.listening.take() {
-            listening.abort();
+        self.transport.accepting.store(false, Ordering::Release);
+        let parts = self.cleanup_parts();
+        if parts.is_empty() {
+            return;
         }
+        let transport = self.transport.clone();
+        let cleanup = async move {
+            transport.stop().await;
+            if let Err(error) = finish_close(&transport, parts).await {
+                eprintln!("a dropped service wasn't cleaned up: {error}");
+            }
+        };
+        let _ = std::thread::spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime.block_on(cleanup),
+                Err(error) => eprintln!("a dropped service's cleanup runtime failed: {error}"),
+            }
+        });
     }
 }
