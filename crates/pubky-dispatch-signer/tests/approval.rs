@@ -632,6 +632,95 @@ async fn test_approval_of_a_listed_app_with_its_keys_renews_its_certificate() {
 }
 
 #[tokio::test]
+async fn test_completed_renewal_approval_replay_requires_new_consent() {
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let renewal = App::with_keys(app.keys, &["notes"], None, [10; 32]);
+    let review = signer.review(&renewal.request, &renewal.auth).unwrap();
+    let consent: pubky_dispatch_signer::ApprovalConsent =
+        serde_json::from_slice(&serde_json::to_vec(&review.consent()).unwrap()).unwrap();
+    let review = consent
+        .apply_to(signer.review(&renewal.request, &renewal.auth).unwrap())
+        .unwrap();
+    let issued = signer.approve(review.clone()).await.unwrap();
+    let document = signer.identity_doc().unwrap().unwrap();
+    let certificates = signer.certificates().unwrap();
+
+    let repeated = signer.approve(review.clone()).await.unwrap();
+    assert_eq!(repeated, issued);
+    assert_eq!(
+        signer.identity_doc().unwrap().unwrap().signed(),
+        document.signed()
+    );
+    assert_eq!(signer.certificates().unwrap(), certificates);
+    assert_eq!(
+        signer.approved(&issued.request).unwrap(),
+        Some(issued.clone())
+    );
+
+    signer.claim_delivered(&issued.request).await.unwrap();
+    assert!(signer.approved(&issued.request).unwrap().is_none());
+    let completed = signer.identity_doc().unwrap().unwrap();
+    let certificate = completed.listed_cert(&id).unwrap();
+    assert_eq!(
+        signer.approve(review).await.unwrap_err(),
+        Refusal::ApprovalChanged.into()
+    );
+    let after_replay = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(after_replay.signed(), completed.signed());
+    assert_eq!(after_replay.listed_cert(&id), Some(certificate));
+    assert_eq!(signer.certificates().unwrap(), certificates);
+    assert!(signer.approved(&issued.request).unwrap().is_none());
+
+    let fresh = signer.review(&renewal.request, &renewal.auth).unwrap();
+    assert_eq!(
+        consent.apply_to(fresh.clone()).unwrap_err(),
+        Refusal::ApprovalChanged.into()
+    );
+    let mut legacy = serde_json::to_value(&consent).unwrap();
+    legacy.as_object_mut().unwrap().remove("listed_cert");
+    let legacy: pubky_dispatch_signer::ApprovalConsent = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        legacy.apply_to(fresh).unwrap_err(),
+        Refusal::ApprovalChanged.into()
+    );
+    assert_eq!(
+        signer.identity_doc().unwrap().unwrap().signed(),
+        completed.signed()
+    );
+    assert_eq!(signer.certificates().unwrap(), certificates);
+    assert!(signer.approved(&issued.request).unwrap().is_none());
+
+    let fresh = signer.review(&renewal.request, &renewal.auth).unwrap();
+    let renewed = signer.approve(fresh).await.unwrap();
+    let current = signer.identity_doc().unwrap().unwrap();
+    let current_certificate = current.listed_cert(&id).unwrap();
+    assert_ne!(current_certificate, certificate);
+    assert_eq!(renewed.request, issued.request);
+    assert_ne!(renewed.claim, issued.claim);
+    assert_eq!(
+        signer.approved(&issued.request).unwrap(),
+        Some(renewed.clone())
+    );
+    let claim = ApprovalClaim::from_plaintext(&renewed.claim).unwrap();
+    let json = claim.verify(&world.key.public(), &renewal.auth).unwrap();
+    let request = AppRequest::verify(&renewal.request).unwrap();
+    let read = Approval::read(
+        json,
+        &request,
+        &world.key.public(),
+        &renewal.keys.bundle_secret(),
+        &|scope: &str| scope == "notes",
+    )
+    .unwrap();
+    assert_eq!(read.cert.hash(), current_certificate);
+    assert_eq!(read.identity.signed(), current.signed());
+}
+
+#[tokio::test]
 async fn test_approval_renewing_a_listed_app_holds_its_claim_until_published() {
     // The renewing version couldn't be published: the claim was committed with it, and is
     // released only once a later run has published it, as for every approval.
