@@ -20484,6 +20484,7 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
     let key = reader.record_key(&target).unwrap();
     let before = reader.backup().await.unwrap();
     read_on(&mut reader).await;
+    ack_all(&mut reader).await;
     let held = reader.backup().await.unwrap();
     let mut restored = Box::pin(App::restore(
         s.env(),
@@ -20494,7 +20495,9 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
     .await
     .unwrap();
     assert!(replacement_at(&restored, &key).is_some());
-    let delete = replacement_at(&restored, &key).unwrap().observation.delete;
+    let observation = replacement_at(&restored, &key).unwrap().observation.clone();
+    let id = observation.id();
+    let delete = observation.delete;
     restored.refresh_identity().await.unwrap();
     read_on(&mut restored).await;
     assert!(
@@ -20515,7 +20518,8 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
         .unwrap();
     restored.refresh_identity().await.unwrap();
     read_on(&mut restored).await;
-    let restored = Box::pin(App::restore(
+    ack_all(&mut restored).await;
+    let mut restored = Box::pin(App::restore(
         s.env(),
         s.protocol.clone(),
         World::config(),
@@ -20524,6 +20528,17 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
     .await
     .unwrap();
     assert!(replacement_at(&restored, &key).is_none());
+    assert!(restored.state.deletion_receipts.contains_key(&id));
+    let requests = s.router.log().len();
+    restored.refresh_identity().await.unwrap();
+    read_put_back_events(&mut restored, 4).await;
+    let duties = restored.unacknowledged_events_for("sample").await.unwrap();
+    assert_eq!(waits_count(&duties, &key), 0, "{duties:?}");
+    assert!(
+        !s.router.log()[requests..]
+            .iter()
+            .any(|line| line.starts_with("POST ") && line.ends_with("/ops"))
+    );
 }
 
 async fn assert_released_put_back_survives_a_fresh_layered_restore(explicit_release: bool) {
@@ -20603,16 +20618,46 @@ async fn test_record_put_back_later_observe_survives_a_fresh_layered_restore() {
     assert_released_put_back_survives_a_fresh_layered_restore(false).await;
 }
 
-async fn assert_released_put_back_survives_an_older_in_place_restore(explicit_release: bool) {
+#[derive(Clone, Copy)]
+enum OlderRelease {
+    Sent,
+    Prepared,
+    SignedUnsent,
+}
+
+async fn assert_released_put_back_survives_an_older_in_place_restore(
+    setup: OlderRelease,
+    explicit_release: bool,
+) {
     use crate::app::{KeptBatchDrop, KeptBatchStatus};
     use std::sync::atomic::Ordering::SeqCst;
 
-    let (s, mut reader, target, _, key, batch_id) = replacement_sent(vec![Fault::Unanswered {
-        path: "ops".into(),
-        after: 0,
-    }])
-    .await;
-    let hold = replacement_at(&reader, &key).unwrap().clone();
+    let (s, reader, target, key, batch_id) = match setup {
+        OlderRelease::Prepared => {
+            let s = Setup::new();
+            let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
+            let key = reader.record_key(&target).unwrap();
+            read_on(&mut reader).await;
+            (s, reader, target, key, None)
+        }
+        OlderRelease::Sent | OlderRelease::SignedUnsent => {
+            let (s, reader, target, _, key, batch_id) = replacement_sent(vec![Fault::Unanswered {
+                path: "ops".into(),
+                after: 0,
+            }])
+            .await;
+            (s, reader, target, key, Some(batch_id))
+        }
+    };
+    let mut reader = reader;
+    let mut hold = replacement_at(&reader, &key).unwrap().clone();
+    if matches!(setup, OlderRelease::SignedUnsent) {
+        hold.pending.as_mut().unwrap().kept_ms = None;
+        hold.cursor_generation = None;
+        let mut tx = reader.tx().unwrap();
+        reader.keep_put_back(hold.clone(), &mut tx).unwrap();
+        reader.commit(tx).await.unwrap();
+    }
     let observation = hold.observation.clone();
     let id = observation.id();
     ack_all(&mut reader).await;
@@ -20627,6 +20672,7 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(explicit_re
         .await
         .unwrap();
     let older = reader.backup_layered().await.unwrap();
+    s.protocol.hold_deletes.store(false, SeqCst);
     s.protocol.publish_records.store(false, SeqCst);
     s.protocol.observe_deletes.store(true, SeqCst);
     if explicit_release {
@@ -20643,13 +20689,17 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(explicit_re
     }
     assert!(replacement_at(&reader, &key).is_none());
     assert!(reader.state.deletion_receipts.contains_key(&id));
-    assert!(matches!(
-        reader.kept_batch(batch_id).await.unwrap(),
-        Some(KeptBatchStatus::Dropped {
-            reason: KeptBatchDrop::Uncertain,
-            ..
-        })
-    ));
+    if let Some(batch_id) = batch_id
+        && matches!(setup, OlderRelease::Sent)
+    {
+        assert!(matches!(
+            reader.kept_batch(batch_id).await.unwrap(),
+            Some(KeptBatchStatus::Dropped {
+                reason: KeptBatchDrop::Uncertain,
+                ..
+            })
+        ));
+    }
 
     let mut writer = s.join("desktop").await;
     writer.read_record(&target).await.unwrap();
@@ -20672,14 +20722,7 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(explicit_re
             .await
             .unwrap()
     );
-    assert!(
-        !reader
-            .kept_batches()
-            .await
-            .unwrap()
-            .iter()
-            .any(|(pending, _)| *pending == batch_id)
-    );
+    assert!(reader.kept_batches().await.unwrap().is_empty());
 
     ack_all(&mut reader).await;
     drop(reader);
@@ -20703,13 +20746,16 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(explicit_re
         .unwrap()
         .as_deref()
         == Some(b"preserved".as_slice());
-    let outcome_preserved = matches!(
-        restored.kept_batch(batch_id).await.unwrap(),
-        Some(KeptBatchStatus::Dropped {
-            reason: KeptBatchDrop::Uncertain,
-            ..
-        })
-    );
+    let outcome_preserved = match batch_id {
+        Some(batch_id) if matches!(setup, OlderRelease::Sent) => matches!(
+            restored.kept_batch(batch_id).await.unwrap(),
+            Some(KeptBatchStatus::Dropped {
+                reason: KeptBatchDrop::Uncertain,
+                ..
+            })
+        ),
+        _ => true,
+    };
 
     writer
         .put_record(&target, &value(&["different"]), vec![])
@@ -20735,12 +20781,104 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(explicit_re
 
 #[tokio::test]
 async fn test_record_put_back_explicit_release_survives_an_older_in_place_restore() {
-    assert_released_put_back_survives_an_older_in_place_restore(true).await;
+    assert_released_put_back_survives_an_older_in_place_restore(OlderRelease::Sent, true).await;
 }
 
 #[tokio::test]
 async fn test_record_put_back_later_observe_survives_an_older_in_place_restore() {
-    assert_released_put_back_survives_an_older_in_place_restore(false).await;
+    assert_released_put_back_survives_an_older_in_place_restore(OlderRelease::Sent, false).await;
+}
+
+#[tokio::test]
+async fn test_record_put_back_prepare_release_survives_an_older_in_place_restore() {
+    assert_released_put_back_survives_an_older_in_place_restore(OlderRelease::Prepared, true).await;
+}
+
+#[tokio::test]
+async fn test_record_put_back_signed_unsent_release_survives_an_older_in_place_restore() {
+    assert_released_put_back_survives_an_older_in_place_restore(OlderRelease::SignedUnsent, true)
+        .await;
+}
+
+#[tokio::test]
+async fn test_record_put_back_in_place_restore_requires_durable_release_evidence() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (s, mut reader, target, _, key, batch_id) = replacement_sent(vec![Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    }])
+    .await;
+    let observation = replacement_at(&reader, &key).unwrap().observation.clone();
+    let id = observation.id();
+    ack_all(&mut reader).await;
+    let older = reader.backup_layered().await.unwrap();
+    s.protocol.publish_records.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
+    reader
+        .release_put_back(
+            &key,
+            observation.delete.version,
+            &observation.delete.item_hash,
+        )
+        .await
+        .unwrap();
+    let mut writer = s.join("desktop").await;
+    writer.read_record(&target).await.unwrap();
+    writer.delete_record(&target, vec![]).await.unwrap();
+    reader.read_record_fresh(&target).await.unwrap();
+    assert!(!reader.state.deletion_receipts.contains_key(&id));
+    let mut tx = reader.tx().unwrap();
+    tx.delete(&format!("kb/{}", pubky_dispatch_core::enc::b64(&batch_id)))
+        .unwrap();
+    tx.delete(&observation.key_in(super::super::put_back::RELEASED_PREFIX))
+        .unwrap();
+    reader.commit(tx).await.unwrap();
+    drop(reader);
+
+    let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
+        .await
+        .unwrap();
+    assert!(replacement_at(&restored, &key).is_some());
+    assert!(!restored.state.deletion_receipts.contains_key(&id));
+    assert!(
+        !restored
+            .reader()
+            .exists(&observation.key_in(super::super::put_back::RELEASED_PREFIX))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn test_record_put_back_in_place_restore_uses_exact_receipt_reads() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let s = Setup::new();
+    let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
+    let key = reader.record_key(&target).unwrap();
+    read_on(&mut reader).await;
+    ack_all(&mut reader).await;
+    let older = reader.backup_layered().await.unwrap();
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
+    let delete = replacement_at(&reader, &key).unwrap().observation.delete;
+    reader
+        .release_put_back(&key, delete.version, &delete.item_hash)
+        .await
+        .unwrap();
+    let empty = reader.backup_layered().await.unwrap();
+    assert!(empty.put_backs.is_empty());
+    drop(reader);
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    store.fail_scan(b"delack/", 0);
+    for backup in [&older, &empty] {
+        let mut env = s.env();
+        env.store = StoreHandle::inline(store.clone());
+        App::restore(env, s.protocol.clone(), World::config(), backup)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

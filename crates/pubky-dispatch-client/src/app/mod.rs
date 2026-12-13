@@ -3049,12 +3049,8 @@ impl App {
                 .map(|(doc, _)| doc)
                 .filter(|doc| doc.version() > own_doc.version())
                 .unwrap_or(&own_doc);
-            let (local_deletions, local_holds, local_receipts) = if let Some(reader) = previous {
-                (
-                    deletion::load(reader).await?,
-                    put_back::load(reader).await?,
-                    deletion::load_receipts(reader).await?,
-                )
+            let (local_deletions, local_holds) = if let Some(reader) = previous {
+                (deletion::load(reader).await?, put_back::load(reader).await?)
             } else {
                 Default::default()
             };
@@ -3072,7 +3068,7 @@ impl App {
             .for_app(meta.app_id);
             let (mut deletions, mut skipped) =
                 deletion::restore(local_deletions, &backup.deletions, &protocols, &grants)?;
-            let mut deletion_receipts = deletion::layer_receipts(&backup.layers, &mut deletions)?;
+            let deletion_receipts = deletion::layer_receipts(&backup.layers, &mut deletions)?;
             let previous_health = if installation.is_some_and(|live| {
                 live.generation == meta.generation
                     && live.service_key == meta.service_key
@@ -3083,7 +3079,7 @@ impl App {
                 health::ServiceHealth::default()
             };
             let (put_backs, skipped_holds) = put_back::restore(
-                previous.map(|reader| (reader, local_holds, &local_receipts)),
+                previous.map(|reader| (reader, local_holds)),
                 &backup.put_backs,
                 &protocols,
                 &backup.meta,
@@ -3098,7 +3094,6 @@ impl App {
                 {
                     return Err(corrupt());
                 }
-                deletion_receipts.insert(*id, local.clone());
             }
             deletions.retain(|id, _| !skipped_holds.receipts.contains_key(id));
             // A layer's receipt settles the observation. Its prepared replacement
@@ -5147,6 +5142,7 @@ impl App {
         tx.delete_prefixes(&["rk/", "scope/", "parked/", "pending/", "p/"])?;
         order::clear_on_leave(&mut tx)?;
         deletion::clear_on_leave(&mut tx)?;
+        tx.delete_prefix(put_back::RELEASED_PREFIX)?;
         records::clear_on_leave(&mut tx)?;
         recovery::inventory::clear_on_leave(&mut tx)?;
         recovery::lists::clear_on_leave(&mut tx)?;
