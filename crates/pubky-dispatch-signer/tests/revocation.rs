@@ -170,6 +170,53 @@ async fn test_revocation_takes_an_earlier_distrust_from_and_never_a_later_one() 
 }
 
 #[tokio::test]
+async fn test_revocation_retry_keeps_earliest_distrust_from() {
+    let t0 = START_MS + DAY_MS / 2;
+    let t1 = START_MS + 2 * DAY_MS;
+    for (retry, expected) in [(None, t0), (Some(t1), t0), (Some(START_MS), START_MS)] {
+        let world = World::new();
+        let (mut signer, _) = world.enrolled().await;
+        let app = App::new(&["notes"], None, [9; 32]);
+        world.approve(&mut signer, &app).await;
+        let id = app.keys.app_id_bytes();
+        world.clock.advance_ms(DAY_MS);
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/revoke".into(),
+            after: 0,
+        });
+        signer.revoke(id, Some(t0), confirmed()).await.unwrap_err();
+        let pending = signer
+            .apps()
+            .unwrap()
+            .into_iter()
+            .find(|app| app.app_id == id)
+            .unwrap();
+        assert_eq!(pending.distrust_from, Some(t0));
+
+        let removing = signer.revoke(id, retry, confirmed()).await.unwrap();
+        let local = signer
+            .apps()
+            .unwrap()
+            .into_iter()
+            .find(|app| app.app_id == id)
+            .unwrap();
+        assert_eq!(local.distrust_from, Some(expected));
+        assert_eq!(
+            removing.body().removed,
+            [RemovedApp {
+                app_id: id,
+                distrust_from: expected,
+            }]
+        );
+        assert_eq!(
+            signer.identity_doc().unwrap().unwrap().signed(),
+            removing.signed()
+        );
+        assert_eq!(world.published().unwrap().signed(), removing.signed());
+    }
+}
+
+#[tokio::test]
 async fn test_revocation_keeps_the_app_id_before_the_dispatch_answers() {
     // The Dispatch can't be reached: the revocation is kept, so the App ID is refused already,
     // and the next run sends it.

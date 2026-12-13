@@ -132,6 +132,10 @@ impl Signer {
             held.and_then(|r| r.revoked_at),
             held.is_some_and(|r| r.taken),
         );
+        let distrust_from = match (held.and_then(|r| r.distrust_from), distrust_from) {
+            (Some(earlier), Some(retry)) => Some(earlier.min(retry)),
+            (earlier, retry) => earlier.or(retry),
+        };
         state.revoking.retain(|r| r.app_id != app_id);
         state.revoking.push(Revoking {
             app_id,
