@@ -476,18 +476,16 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
     restarted.expect("restarted");
     assert!(transport.has_drained(), "drained stays latched");
 
-    let read = client
-        .sign_request(
-            "GET",
-            &format!("/v1/{}/account", identity.id()),
-            Vec::new(),
-            None,
-            TimeoutClass::Bulk,
-        )
-        .expect("a signed read")
-        .request;
+    // Discovery refuses an erased account; the public identity read confirms it is not hosted.
+    let read = request(
+        "GET",
+        ORIGIN,
+        &format!("/v1/{}/identity", identity.id()),
+        Vec::new(),
+    );
     let answer = transport.send(read).await.expect("an answer");
     assert_eq!((answer.status, code(&answer).as_str()), (404, "not_found"));
+    assert!(answer.header(header::SERVICE_SIGNATURE).is_some());
     wait_for("dispatch close", dispatch.close())
         .await
         .expect("closed");
