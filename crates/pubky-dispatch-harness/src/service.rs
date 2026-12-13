@@ -136,6 +136,7 @@ pub struct ServiceTransport {
     accepting: AtomicBool,
     lifecycle: tokio::sync::Mutex<Lifecycle>,
     admission_pause: Mutex<Option<AdmissionPause>>,
+    request_pause: Mutex<Option<AdmissionPause>>,
     stopped_pause: Mutex<Option<AdmissionPause>>,
     cleanup_pause: Mutex<Option<AdmissionPause>>,
     listener_pause: Mutex<Option<AdmissionPause>>,
@@ -175,6 +176,7 @@ impl ServiceTransport {
                 drain: None,
             }),
             admission_pause: Mutex::default(),
+            request_pause: Mutex::default(),
             stopped_pause: Mutex::default(),
             cleanup_pause: Mutex::default(),
             listener_pause: Mutex::default(),
@@ -194,6 +196,13 @@ impl ServiceTransport {
     pub fn pause_next_admission(&self) -> AdmissionPause {
         let pause = AdmissionPause::default();
         *lock(&self.admission_pause) = Some(pause.clone());
+        pause
+    }
+
+    /// Pause the next request task before it enters the service router.
+    pub fn pause_next_request(&self) -> AdmissionPause {
+        let pause = AdmissionPause::default();
+        *lock(&self.request_pause) = Some(pause.clone());
         pause
     }
 
@@ -236,6 +245,13 @@ impl ServiceTransport {
             .service
             .as_ref()
             .map(Arc::downgrade)
+    }
+
+    /// The old service's admitted work once its request drain has completed.
+    pub async fn admitted_work(&self) -> Option<usize> {
+        let drain = self.lifecycle.lock().await.drain.clone();
+        let service = drain?.now_or_never()?;
+        service.map(|service| service.admitted_work())
     }
 
     async fn wait(signal: &tokio::sync::watch::Sender<bool>) {
@@ -374,9 +390,13 @@ impl ServiceTransport {
         // caller that stops polling doesn't hold the service's work up part-way, holding an
         // identity's lock or a database transaction. A caller that drops its request ends
         // that work at its next wait, as a client that hangs up does.
+        let request_pause = lock(&self.request_pause).take();
         let (complete, done) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let _complete = RequestCompletion(Some(complete));
+            if let Some(pause) = request_pause {
+                pause.wait().await;
+            }
             let answer = match router.oneshot(request).await {
                 Ok(answer) => answer,
                 Err(never) => match never {},
