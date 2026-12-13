@@ -25,6 +25,7 @@ use pubky_dispatch_core::{
         AppCert, AppCertBody, AppRecord, AppRecordBody, MAX_CERT_BODY_BYTES,
         MAX_RECEIVE_KEY_BODY_BYTES, ReceiveKeyBody, ReceiveKeyRecord,
     },
+    scopes::Permission,
     sig::SignedDoc,
 };
 use serde_json::Value;
@@ -1715,12 +1716,33 @@ async fn register_phone(replay: &Replay) {
 }
 
 /// The wallet's renewal expiring at `expires_ms`, stored by the signer with a key bundle
-/// part, then listed by version 4 of alice's `identity.json` with the earlier certificate
-/// renewed and still open (its closing pending).
-async fn renew_wallet_open(replay: &Replay, expires_ms: u64) {
+/// part, then listed by the next version of alice's current `identity.json` with the earlier
+/// certificate renewed and still open (its closing pending). The renewal retains `claims.read`
+/// only when `claims_read` is true.
+async fn renew_wallet_open(replay: &Replay, expires_ms: u64, claims_read: bool) {
     let (app_keys, old) = wallet_keys(replay).await;
+    let previous = {
+        let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+            .await
+            .expect("conn");
+        let bytes: Vec<u8> = sqlx::query_scalar("SELECT identity_doc FROM accounts WHERE id = $1")
+            .bind(alice_id())
+            .fetch_one(&mut conn)
+            .await
+            .expect("identity document");
+        conn.close().await.expect("close");
+        let signed: SignedDoc = serde_json::from_slice(&bytes).expect("signed document");
+        pubky_dispatch_core::records::IdentityDoc::verify(&signed, &alice_key())
+            .expect("current identity document")
+    };
     let alice = IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]));
     let issued = ms(AT) - 1_000;
+    let permissions: Vec<_> = old
+        .permissions()
+        .iter()
+        .copied()
+        .filter(|permission| claims_read || *permission != Permission::ClaimsRead)
+        .collect();
     let renewed = AppCert::issue(
         &alice,
         AppCertBody::new(
@@ -1728,7 +1750,7 @@ async fn renew_wallet_open(replay: &Replay, expires_ms: u64) {
             app_keys.signing_public(),
             app_keys.bundle_public(),
             old.scopes().to_vec(),
-            old.permissions(),
+            &permissions,
             issued,
             expires_ms,
         ),
@@ -1741,7 +1763,7 @@ async fn renew_wallet_open(replay: &Replay, expires_ms: u64) {
         &alice,
         &alice_key(),
         None,
-        1,
+        previous.generation(),
         [81; 16],
         vec![
             (
@@ -1771,10 +1793,8 @@ async fn renew_wallet_open(replay: &Replay, expires_ms: u64) {
     );
     let (status, body, _) = answer_of(replay.service.handle(request).await);
     assert_eq!(status, 200, "{body}");
-    let v3 = document("alice identity.json");
-    let mut doc: pubky_dispatch_core::records::IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("body");
-    doc.version = 4;
+    let mut doc = previous.body().clone();
+    doc.version += 1;
     let wallet = renewed.app_id();
     if let Some(entry) = doc.apps.iter_mut().find(|entry| entry.app_id == wallet) {
         entry.cert = renewed.hash();
@@ -1784,13 +1804,13 @@ async fn renew_wallet_open(replay: &Replay, expires_ms: u64) {
         cert: old.hash(),
         until: None,
     });
-    let v4 = pubky_dispatch_core::records::IdentityDoc::sign(&alice, doc)
+    let next = pubky_dispatch_core::records::IdentityDoc::sign(&alice, doc)
         .expect("sign")
         .signed()
         .clone();
     let delivery = pubky_dispatch_core::http::IdentityDelivery {
-        identity: v4,
-        prev: Some(v3.doc_hash().expect("hash")),
+        identity: next,
+        prev: Some(previous.hash()),
     }
     .to_json();
     let request = signer_request(
@@ -1897,7 +1917,7 @@ async fn test_claims_served_judges_the_certificate_authentication_uses() {
     wallet_attempt(&replay).await;
     // A shorter renewal, listed, its closing pending: the earlier certificate is still
     // open and unexpired when the renewal expires.
-    renew_wallet_open(&replay, ms(AT) + 30 * 86_400_000).await;
+    renew_wallet_open(&replay, ms(AT) + 30 * 86_400_000, true).await;
     let lapsed = pubky_dispatch_core::time::rfc3339(ms(AT) + 40 * 86_400_000);
     set_time(&replay.clock, &lapsed);
     // The owner is refused: it is checked against the listed renewal, which has expired.
@@ -1934,7 +1954,7 @@ async fn test_claims_served_through_a_longer_renewal_past_the_earlier_expiry() {
     wallet_attempt(&replay).await;
     // A renewal that outlives the earlier certificate (2026-12-01), listed, the earlier
     // one still open.
-    renew_wallet_open(&replay, ms("2027-06-01T00:00:00.000Z")).await;
+    renew_wallet_open(&replay, ms("2027-06-01T00:00:00.000Z"), true).await;
     let after = "2026-12-15T00:00:00.000Z";
     set_time(&replay.clock, after);
     // The owner is served through the renewal: the attempt isn't orphaned, and another
@@ -2432,6 +2452,147 @@ async fn test_claims_tombstone_read_after_its_entries_lost_their_documents() {
     let items = wallet_feed(&replay, AT).await;
     assert_eq!(shown_as(&items, attempt), "stub");
     assert_eq!(shown_as(&items, done), "stub");
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_claims_read_after_same_seq_replacement_is_temporary_failure() {
+    // Recover in place to generation 2 while the generation 1 read is paused. The new
+    // generation's sequence restarts, then produces a replacement at the same key, entry count
+    // and last entry seq; it must not complete the old read with the original view and head.
+    let Some(replay) = registered(Limits::default(), false).await else {
+        return;
+    };
+    let id = alice_id();
+    let original = wallet_batch(94, 1, vec![claim(ClaimType::Attempt, 0, None)]);
+    let (status, body, original_head) =
+        post_app_with_head(&replay, "wallet", &original, None, AT).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["head"]["generation"], 1);
+    let original_seq = head_seq(&body);
+    let original_head = original_head.expect("the original claim head");
+    assert_eq!(claim_entry_rows(&replay).await, 1);
+
+    let pause = replay.service.pause_next_release();
+    let request = claim_read_request(AT);
+    let sent = Sent::of(&request);
+    let mut reading = Box::pin(replay.service.handle(request));
+    tokio::select! {
+        answer = &mut reading => panic!("read finished before recovery: {}", answer.status),
+        () = pause.reached() => {}
+    }
+    let identity = IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]));
+    let previous = document("alice identity.json");
+    let previous = pubky_dispatch_core::records::IdentityDoc::verify(&previous, &identity.public())
+        .expect("the generation 1 identity document");
+    let mut recovered = previous.body().clone();
+    recovered.version += 1;
+    recovered.generation += 1;
+    recovered.inbox.service_key = service_public(&replay);
+    recovered.recovery_from = Some(previous.generation());
+    let recovered = pubky_dispatch_core::records::IdentityDoc::sign(&identity, recovered)
+        .expect("sign the recovery");
+    let delivery = pubky_dispatch_core::http::IdentityDelivery {
+        identity: recovered.signed().clone(),
+        prev: Some(previous.hash()),
+    }
+    .to_json();
+    let answer = replay
+        .service
+        .handle(signer_request(
+            "PUT",
+            &format!("/v1/{id}/identity"),
+            delivery,
+            ms(AT),
+        ))
+        .await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let (recovered_tip, recovered_last_seq) = chain_position(&replay).await;
+    assert_eq!(previous.generation(), 1);
+    assert_eq!(
+        (
+            recovered_tip.generation,
+            recovered_tip.seq,
+            recovered_last_seq
+        ),
+        (2, 2, 2),
+        "recovery starts generation 2 with a fresh sequence"
+    );
+
+    // Generation 2's recovery and identity delivery took seqs 1 and 2. Re-registering the
+    // wallet takes seqs 3 and 4, so its replacement claim takes the original claim's seq 5.
+    let registration = wallet_batch(
+        95,
+        2,
+        ops_at(&vectors("chain.json"), &[3, 4])
+            .into_iter()
+            .map(|op| (Vec::new(), op.body().kind.clone()))
+            .collect(),
+    );
+    let (status, body) = post_app(&replay, "wallet", &registration, None, AT).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(head_seq(&body), 4);
+
+    let replacement = wallet_batch(
+        96,
+        2,
+        vec![(
+            Vec::new(),
+            OpKind::Claim(ClaimFields {
+                claim_key: vec![7; 32],
+                kind: ClaimType::Attempt,
+                expected_step: 0,
+                attempt_id: vec![9; 16],
+                orphan_after: Some(60),
+                deadline: None,
+                basis: None,
+                evidence_ref: None,
+            }),
+        )],
+    );
+    let (status, body, replacement_head) =
+        post_app_with_head(&replay, "wallet", &replacement, None, AT).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["head"]["generation"], 2);
+    assert_eq!(head_seq(&body), original_seq, "the same last entry seq");
+    assert_ne!(replacement_head.expect("replacement head"), original_head);
+    assert_eq!(claim_entry_rows(&replay).await, 1, "the same entry count");
+    let (status, replacement_view) = read_claim(&replay, AT).await;
+    assert_eq!(status, 200, "{replacement_view}");
+    assert_eq!(
+        replacement_view["claim"]["attempts"][0]["attempt_id"],
+        pubky_dispatch_core::enc::b64(&[9; 16]),
+        "{replacement_view}"
+    );
+    assert_eq!(
+        replacement_view["entries"][0]["seq"], original_seq,
+        "{replacement_view}"
+    );
+
+    // The reader has since renewed without claims.read. That later change must not turn the
+    // already-committed read into a mixed claim answer.
+    renew_wallet_open(&replay, ms("2027-06-01T00:00:00.000Z"), false).await;
+    pause.release();
+    let answer = reading.await;
+    assert!(signed_with(&answer, &service_public(&replay), &sent));
+    let (status, refusal, head) = answer_of(answer);
+    assert_eq!(
+        (status, refusal["code"].as_str()),
+        (503, Some("unavailable")),
+        "the original view and head must not carry replacement entries: {refusal}"
+    );
+    assert_eq!(head.expect("the committed read head"), original_head);
+    let (status, body) = read_claim(&replay, AT).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("permission_missing")),
+        "the renewed reader has no claims.read: {body}"
+    );
     replay.db.drop_database().await.expect("drop");
 }
 

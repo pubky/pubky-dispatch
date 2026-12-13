@@ -657,7 +657,7 @@ impl Store {
     }
 
     /// The first `steps` entries of claim `claim_key` at account `id`, by step, read without
-    /// the account's lock (Dispatch wire 7.4.8): entries never change once written.
+    /// the account's lock or an account-generation check (Dispatch wire 7.4.8).
     pub async fn claim_entries_before(
         &self,
         id: &str,
@@ -665,6 +665,19 @@ impl Store {
         steps: u64,
     ) -> Result<Vec<StoredClaimEntry>, StoreError> {
         ops::claim_entries_before(&self.pool, id, claim_key, steps).await
+    }
+
+    /// The first `steps` entries of claim `claim_key` at account `id` and `generation`, by step,
+    /// read without the account's lock (Dispatch wire 7.4.8). `None` when the account no longer
+    /// has that generation.
+    pub async fn claim_entries_before_at_generation(
+        &self,
+        id: &str,
+        claim_key: &[u8; 32],
+        steps: u64,
+        generation: u64,
+    ) -> Result<Option<Vec<StoredClaimEntry>>, StoreError> {
+        ops::claim_entries_before_at_generation(&self.pool, id, claim_key, steps, generation).await
     }
 
     /// Read a feed page of account `id` from one snapshot, without the account's lock

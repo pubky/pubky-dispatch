@@ -19,6 +19,8 @@ use crate::{
 #[derive(Debug)]
 pub(super) struct ClaimRead {
     account: String,
+    /// The account's generation when its view and head were committed.
+    generation: u64,
     claim_key: [u8; 32],
     view: serde_json::Value,
     /// The claim's step, 0 for a tombstone: its entries are before it.
@@ -26,8 +28,8 @@ pub(super) struct ClaimRead {
     /// How many entries it holds: one at each step, except on a claim rebuilt from uploads,
     /// whose upload changes are no entries (Dispatch wire 7.4.8).
     entries: u64,
-    /// The `seq` of its last entry, which only this claim holds: entries read after the
-    /// lock are this claim's, not those of one made again at its key since.
+    /// The `seq` of its last entry, which only this claim holds within its generation: entries
+    /// read after the lock are this claim's, not those of one made again at its key since.
     last_seq: Option<u64>,
 }
 
@@ -38,8 +40,8 @@ fn temporary() -> ApiError {
 impl Service {
     /// `GET /v1/{id}/claims/{claim_key}`, from an own app holding `claims.read` (Dispatch wire
     /// 7.4.8): the claim view at the service time, under the lock. Its entries, none for a
-    /// tombstone, are read once the lock is gone ([`ClaimRead`]): entries never change once
-    /// written, so the first `step` of them are the claim's at this read.
+    /// tombstone, are read once the lock is gone ([`ClaimRead`]), at the account generation
+    /// captured under the lock.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn get_claim(
         &self,
@@ -93,6 +95,7 @@ impl Service {
         Ok(AccountOutcome::page(
             PageRead::Claim(ClaimRead {
                 account: txn.head().id.clone(),
+                generation: txn.head().generation,
                 claim_key,
                 view,
                 steps,
@@ -108,14 +111,20 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// `503 unavailable` if they can't be read, or the claim lost them since, as a
-    /// deletion would.
+    /// `503 unavailable` if they can't be read, the account's generation changed, or the claim
+    /// lost entries since, as a deletion would.
     pub(super) async fn claim_body(&self, read: &ClaimRead) -> Result<Vec<u8>, ApiError> {
         let entries = self
             .store
-            .claim_entries_before(&read.account, &read.claim_key, read.steps)
+            .claim_entries_before_at_generation(
+                &read.account,
+                &read.claim_key,
+                read.steps,
+                read.generation,
+            )
             .await
-            .map_err(|e| store_error(&e))?;
+            .map_err(|e| store_error(&e))?
+            .ok_or_else(temporary)?;
         // The claim lost entries since, or another claim took its key: a temporary failure,
         // never a view with entries of another claim.
         if u64::try_from(entries.len()).ok() != Some(read.entries)

@@ -1462,6 +1462,49 @@ pub(super) async fn claim_entries_before(
         .collect()
 }
 
+/// The first `steps` entries of a claim at one account generation, by step (Dispatch wire 7.4.8).
+/// `None` when the account no longer has that generation.
+pub(super) async fn claim_entries_before_at_generation(
+    pool: &sqlx::PgPool,
+    id: &str,
+    claim_key: &[u8; 32],
+    steps: u64,
+    generation: u64,
+) -> Result<Option<Vec<StoredClaimEntry>>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT e.step, e.seq, e.op, e.proof FROM accounts a \
+         LEFT JOIN claim_entries e ON e.account_id = a.id \
+         AND e.claim_key = $2 AND e.step < $3 \
+         WHERE a.id = $1 AND a.generation = $4 ORDER BY e.step",
+    )
+    .bind(id)
+    .bind(claim_key.as_slice())
+    .bind(to_db(steps, "steps")?)
+    .bind(to_db(generation, "generation")?)
+    .fetch_all(pool)
+    .await
+    .map_err(db)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in &rows {
+        // A matching claim with no entries, such as a tombstone, produces one null row.
+        let Some(step) = row.try_get::<Option<i64>, _>("step")? else {
+            continue;
+        };
+        let op: Vec<u8> = row.try_get("op")?;
+        let proof: Vec<u8> = row.try_get("proof")?;
+        entries.push(StoredClaimEntry {
+            step: from_db(step, "step")?,
+            seq: from_db(row.try_get("seq")?, "seq")?,
+            op: decode_doc(&op, "claim entry")?,
+            proof: decode_doc(&proof, "claim entry proof")?,
+        });
+    }
+    Ok(Some(entries))
+}
+
 /// An `apps` row as a [`StoredApp`].
 fn app_of(row: &sqlx::postgres::PgRow) -> Result<StoredApp, StoreError> {
     let app_id: Vec<u8> = row.try_get("app_id")?;
