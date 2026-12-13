@@ -37,6 +37,7 @@ use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::records::KeptOp;
 use super::state::{Tx, key};
+use super::writer_certs::WriterCertCache;
 use super::{App, AppError};
 use crate::client::answers::{ChainItem, ClaimAnswer};
 use crate::error::ClientError;
@@ -1163,30 +1164,6 @@ impl App {
         Ok(Some(doubt))
     }
 
-    /// Whether any ordinary or host-retained claim evidence names `writer`.
-    pub(crate) async fn has_claim_evidence_from(
-        &self,
-        writer: &[u8; 16],
-    ) -> Result<bool, AppError> {
-        let names_writer = |op: &SignedDoc| {
-            SignedOp::peek(op).is_ok_and(|op| {
-                op.body().app_id.as_ref() == Some(writer)
-                    && matches!(op.body().kind, OpKind::Claim(_))
-            })
-        };
-        for (_, entry) in self.reader().scan::<KeptEntry>(ENTRY_PREFIX).await? {
-            if names_writer(&entry.op) {
-                return Ok(true);
-            }
-        }
-        for (_, kept) in self.reader().scan::<KeptOp>("ev/op/").await? {
-            if names_writer(&kept.op) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// The claim entries the app keeps, each with a certificate of its writer that verifies
     /// it, and the SETTLED and tombstone proofs: evidence for the uploads of a move or a
     /// recovery (Dispatch spec 6.3, 12.5, 12.6); and how many entries it keeps without one,
@@ -1196,6 +1173,7 @@ impl App {
         mut details: Option<&mut super::LossInventoryDetails>,
     ) -> Result<(Vec<KeptOp>, Vec<SignedDoc>, u64), AppError> {
         let identity = self.state.meta.identity;
+        let mut cache = WriterCertCache::default();
         let mut ops = Vec::new();
         let mut left_out = 0u64;
         let mut omit = |entry: KeptEntry| {
@@ -1219,11 +1197,18 @@ impl App {
             // a Dispatch that forged an entry in a writer's name gets nothing uploaded for it.
             let verifies =
                 |cert: &AppCert| SignedOp::verify_with_cert(&entry.op, cert, &identity).is_ok();
-            let cert = self
-                .writer_certs_held(&writer)
-                .await?
+            let cert = match self
+                .current_writer_certs(&writer)
                 .into_iter()
-                .find(|cert| verifies(cert));
+                .find(|cert| verifies(cert))
+            {
+                Some(cert) => Some(cert),
+                None => self
+                    .writer_certs_held_cached(&writer, &mut cache)
+                    .await?
+                    .into_iter()
+                    .find(|cert| verifies(cert)),
+            };
             match cert {
                 Some(cert) => ops.push(KeptOp {
                     op: entry.op,

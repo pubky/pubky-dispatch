@@ -32,7 +32,7 @@ pub(super) mod inventory;
 pub(super) mod lists;
 mod roster;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::chain::{
@@ -57,6 +57,7 @@ use super::events::{AppEvent, Duty, KeptRefusal};
 use super::identity::REVALIDATION_MS;
 use super::protocol::{LocalWrite, MAX_LOSS_REPLY_PEERS, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use super::state::{Cursor, HeldKey, KnownKid, RestoreState, key};
+use super::writer_certs::WriterCertCache;
 use super::{App, KeptOp, SharedEvidence};
 use crate::client::Batch;
 use crate::client::answers::{FeedItem, FeedQuery, RecoveryUpload, UploadedOp};
@@ -274,8 +275,9 @@ fn corrupt() -> AppError {
     AppError::Store(StoreError::Corrupt)
 }
 
-fn holds_claims_write(cert: &SignedDoc, identity: &[u8; 32]) -> bool {
-    AppCert::verify(cert, identity).is_ok_and(|cert| cert.has_permission(Permission::ClaimsWrite))
+fn claim_cert_qualifies(op: &SignedDoc, cert: &AppCert, identity: &[u8; 32]) -> bool {
+    cert.has_permission(Permission::ClaimsWrite)
+        && SignedOp::verify_with_cert(op, cert, identity).is_ok()
 }
 
 impl App {
@@ -361,18 +363,24 @@ impl App {
         &self,
         op: &SignedDoc,
         presented: &SignedDoc,
+        cache: &mut WriterCertCache,
     ) -> Result<Option<SignedDoc>, AppError> {
         let identity = self.state.meta.identity;
-        if holds_claims_write(presented, &identity) {
-            return Ok(Some(presented.clone()));
+        if let Some(cert) = self.verify_writer_cert(presented, cache)
+            && claim_cert_qualifies(op, &cert, &identity)
+        {
+            return Ok(Some(cert.signed().clone()));
         }
         let Some(writer) = SignedOp::peek(op).ok().and_then(|op| op.body().app_id) else {
             return Ok(None);
         };
-        for cert in self.writer_certs_held(&writer).await? {
-            if cert.has_permission(Permission::ClaimsWrite)
-                && SignedOp::verify_with_cert(op, &cert, &identity).is_ok()
-            {
+        for cert in self.current_writer_certs(&writer) {
+            if claim_cert_qualifies(op, &cert, &identity) {
+                return Ok(Some(cert.signed().clone()));
+            }
+        }
+        for cert in self.writer_certs_held_cached(&writer, cache).await? {
+            if claim_cert_qualifies(op, &cert, &identity) {
                 return Ok(Some(cert.signed().clone()));
             }
         }
@@ -384,6 +392,7 @@ impl App {
     async fn retained_evidence(
         &self,
         details: Option<&mut inventory::LossInventoryDetails>,
+        cache: &mut WriterCertCache,
     ) -> Result<SharedEvidence, AppError> {
         let reader = self.reader();
         let shared = self.shared_evidence_with_details(details).await?;
@@ -412,11 +421,15 @@ impl App {
         let identity = self.state.meta.identity;
         for item in shared.ops {
             if let Some(kept) = ops.iter_mut().find(|kept| kept.op == item.op) {
-                let qualifying_claim =
-                    SignedOp::peek(&item.op).is_ok_and(|op| {
-                        matches!(op.body().kind, OpKind::Claim(_))
-                            && !holds_claims_write(&kept.cert, &identity)
-                    }) && self.loss_claim_cert(&item.op, &item.cert).await?.is_some();
+                let qualifying_claim = SignedOp::peek(&item.op)
+                    .is_ok_and(|op| matches!(op.body().kind, OpKind::Claim(_)))
+                    && self
+                        .verify_writer_cert(&kept.cert, cache)
+                        .is_none_or(|cert| !claim_cert_qualifies(&kept.op, &cert, &identity))
+                    && self
+                        .loss_claim_cert(&item.op, &item.cert, cache)
+                        .await?
+                        .is_some();
                 if qualifying_claim {
                     *kept = item;
                 }
@@ -436,7 +449,10 @@ impl App {
         &self,
         service_key: Option<&[u8; 32]>,
     ) -> Result<Vec<SignedDoc>, AppError> {
-        let mut proofs = self.retained_evidence(None).await?.proofs;
+        let mut proofs = self
+            .retained_evidence(None, &mut WriterCertCache::default())
+            .await?
+            .proofs;
         if let Some(key) = service_key {
             let identity = self.state.meta.identity;
             proofs.retain(|proof| TransitionProof::verify(proof, key, &identity).is_ok());
@@ -1039,8 +1055,9 @@ impl App {
             Vec::new()
         };
         let mut details = inventory::LossInventoryDetails::default();
+        let mut cache = WriterCertCache::default();
         let evidence = self
-            .retained_evidence(retain.then_some(&mut details))
+            .retained_evidence(Some(&mut details), &mut cache)
             .await?;
         for item in &mut checkpoints {
             item.after = self.checkpoint_hash(&item.protocol, &item.key).await?;
@@ -1049,27 +1066,36 @@ impl App {
         let SharedEvidence {
             ops,
             proofs,
-            claim_entries_left_out: mut left_out,
+            claim_entries_left_out: _,
         } = evidence;
+        let mut omitted = BTreeMap::new();
+        for entry in details.omitted.drain(..) {
+            let hash = entry.op.doc_hash().map_err(|_| corrupt())?;
+            omitted.insert(hash, Some(entry));
+        }
+        let mut included = BTreeSet::new();
         let mut records = Vec::new();
         let mut claims = Vec::new();
         for kept in ops {
+            let hash = kept.op.doc_hash().map_err(|_| corrupt())?;
             let op = SignedOp::peek(&kept.op).map_err(|_| corrupt())?;
             if matches!(op.body().kind, OpKind::Claim(_)) {
                 // A provider-loss destination accepts claim entries only with claims.write.
-                if let Some(cert) = self.loss_claim_cert(&kept.op, &kept.cert).await? {
+                if let Some(cert) = self
+                    .loss_claim_cert(&kept.op, &kept.cert, &mut cache)
+                    .await?
+                {
+                    included.insert(hash);
                     claims.push(UploadedOp {
                         op: kept.op,
                         cert,
                         proof: kept.proof,
                     });
                 } else {
-                    left_out = left_out.saturating_add(1);
-                    if retain && let Some(proof) = kept.proof {
-                        details
-                            .omitted
-                            .push(inventory::OmittedClaimEntry { op: kept.op, proof });
-                    }
+                    let omitted_entry = kept
+                        .proof
+                        .map(|proof| inventory::OmittedClaimEntry { op: kept.op, proof });
+                    omitted.entry(hash).or_insert(omitted_entry);
                 }
             } else {
                 records.push(UploadedOp {
@@ -1079,6 +1105,11 @@ impl App {
                 });
             }
         }
+        for hash in included {
+            omitted.remove(&hash);
+        }
+        let left_out = u64::try_from(omitted.len()).unwrap_or(u64::MAX);
+        details.omitted = omitted.into_values().flatten().collect();
         let heads: Vec<SignedHead> = match &loss.newest_head {
             Some(value) => vec![SignedHead::from_value(value).map_err(|_| corrupt())?],
             None => Vec::new(),

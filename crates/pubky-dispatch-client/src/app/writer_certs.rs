@@ -26,6 +26,8 @@
 //!   one by an app removed before the app first saw the entry, can't be uploaded; the
 //!   upload counts it ([`super::SharedEvidence::claim_entries_left_out`]).
 
+use std::collections::BTreeMap;
+
 use pubky_dispatch_core::enc::{b64, unb64_array};
 use pubky_dispatch_core::ops::SignedOp;
 use pubky_dispatch_core::records::{AppCert, IdentityDoc, Standing};
@@ -40,6 +42,14 @@ use super::{App, AppError};
 /// at, 0 before the first look.
 const WRITER_PREFIX: &str = "clcert/";
 const REPLACED_CERT: &str = "cert/evidence";
+
+/// Certificate reads and identity-signature checks reused by one evidence build.
+#[derive(Default)]
+pub(crate) struct WriterCertCache {
+    by_hash: BTreeMap<[u8; 32], Option<AppCert>>,
+    replaced_loaded: bool,
+    replaced: Option<AppCert>,
+}
 
 fn writer_key(app_id: &[u8; 16]) -> String {
     format!("{WRITER_PREFIX}{}", b64(app_id))
@@ -87,48 +97,82 @@ impl App {
         Ok(())
     }
 
+    /// The current and pending certificates when `writer` is this app.
+    pub(crate) fn current_writer_certs(&self, writer: &[u8; 16]) -> Vec<AppCert> {
+        if *writer != self.state.meta.app_id {
+            return Vec::new();
+        }
+        let mut certs = vec![self.state.cert.clone()];
+        certs.extend(self.kept_renewal().cloned());
+        certs
+    }
+
+    /// Verify a certificate once per signed document hash in this evidence build.
+    pub(crate) fn verify_writer_cert(
+        &self,
+        signed: &SignedDoc,
+        cache: &mut WriterCertCache,
+    ) -> Option<AppCert> {
+        let hash = signed.doc_hash().ok()?;
+        if let Some(cert) = cache.by_hash.get(&hash) {
+            return cert.clone();
+        }
+        let cert = AppCert::verify(signed, &self.state.meta.identity).ok();
+        cache.by_hash.insert(hash, cert.clone());
+        cert
+    }
+
     /// The certificates the app holds for its own app `writer`, verified with the
     /// identity's key.
     pub(crate) async fn writer_certs_held(
         &self,
         writer: &[u8; 16],
     ) -> Result<Vec<AppCert>, AppError> {
-        let identity = self.state.meta.identity;
+        self.writer_certs_held_cached(writer, &mut WriterCertCache::default())
+            .await
+    }
+
+    /// [`Self::writer_certs_held`], reusing certificate reads and verification in `cache`.
+    pub(crate) async fn writer_certs_held_cached(
+        &self,
+        writer: &[u8; 16],
+        cache: &mut WriterCertCache,
+    ) -> Result<Vec<AppCert>, AppError> {
+        let mut certs = self.current_writer_certs(writer);
         if *writer == self.state.meta.app_id {
-            let mut certs = vec![self.state.cert.clone()];
-            certs.extend(self.kept_renewal().cloned());
-            if let Some(signed) = self.reader().get::<SignedDoc>(REPLACED_CERT).await?
-                && let Ok(cert) = AppCert::verify(&signed, &identity)
-            {
-                certs.push(cert);
+            if !cache.replaced_loaded {
+                cache.replaced = match self.reader().get::<SignedDoc>(REPLACED_CERT).await? {
+                    Some(signed) => self.verify_writer_cert(&signed, cache),
+                    None => None,
+                };
+                cache.replaced_loaded = true;
             }
+            certs.extend(cache.replaced.clone());
             return Ok(certs);
         }
-        Ok(self
+        for (_, signed) in self
             .reader()
             .scan::<SignedDoc>(&cert_prefix(writer))
             .await?
-            .into_iter()
-            .filter_map(|(_, signed)| AppCert::verify(&signed, &identity).ok())
-            .collect())
+        {
+            if let Some(cert) = self.verify_writer_cert(&signed, cache) {
+                certs.push(cert);
+            }
+        }
+        Ok(certs)
     }
 
-    /// Keep at most one replaced certificate of this app while its own claim evidence can
-    /// still need it. The next replacement prunes an earlier one once no such evidence stays.
+    /// Keep the latest replaced certificate with claims.write in one bounded slot. A reducing
+    /// adoption leaves the previous qualifying certificate available to historical evidence.
     pub(crate) async fn retain_replaced_own_cert(&self, tx: &mut Tx) -> Result<(), AppError> {
-        let writer = self.state.meta.app_id;
-        let retained = if self.has_claim_evidence_from(&writer).await? {
-            if self.state.cert.has_permission(Permission::ClaimsWrite) {
-                Some(self.state.cert.clone())
-            } else {
-                self.reader()
-                    .get::<SignedDoc>(REPLACED_CERT)
-                    .await?
-                    .and_then(|signed| AppCert::verify(&signed, &self.state.meta.identity).ok())
-                    .filter(|cert| cert.has_permission(Permission::ClaimsWrite))
-            }
+        let retained = if self.state.cert.has_permission(Permission::ClaimsWrite) {
+            Some(self.state.cert.clone())
         } else {
-            None
+            self.reader()
+                .get::<SignedDoc>(REPLACED_CERT)
+                .await?
+                .and_then(|signed| AppCert::verify(&signed, &self.state.meta.identity).ok())
+                .filter(|cert| cert.has_permission(Permission::ClaimsWrite))
         };
         if let Some(cert) = retained {
             tx.put(REPLACED_CERT, cert.signed())?;

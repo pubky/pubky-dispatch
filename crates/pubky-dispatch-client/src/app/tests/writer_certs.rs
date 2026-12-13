@@ -87,6 +87,20 @@ async fn joined_after_the_writer(store: &Arc<MemoryStore>) -> (World, App) {
     (w, app)
 }
 
+async fn joined_without_entry(store: &Arc<MemoryStore>) -> (World, super::moves::Router, App) {
+    let w = World::new();
+    let router = super::moves::Router::of(&w);
+    let app = join_on(
+        &w,
+        &router,
+        Arc::clone(store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    (w, router, app)
+}
+
 fn reissued_with_permissions(
     w: &World,
     cert: &AppCert,
@@ -151,6 +165,23 @@ async fn keep_pending_renewal(app: &mut App, renewal: AppCert) {
     kept.keep(&mut tx).unwrap();
     app.commit(tx).await.unwrap();
     app.state.renewal = Some(kept);
+}
+
+async fn clear_claim_evidence(app: &mut App) {
+    let mut tx = app.tx().unwrap();
+    tx.delete_prefix("clent/").unwrap();
+    tx.delete_prefix("claim/").unwrap();
+    app.commit(tx).await.unwrap();
+}
+
+fn inject_claim_as(w: &World, app: &App, cert: &AppCert) {
+    let me = app.app_id();
+    w.dispatch.lock().apps.get_mut(&me).unwrap().cert = Some(cert.clone());
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    w.dispatch
+        .app_op(&app_keys("wallet"), attempt.kind())
+        .unwrap();
+    w.dispatch.lock().apps.get_mut(&me).unwrap().cert = Some(app.cert().clone());
 }
 
 async fn follow_loss_at_next(
@@ -474,6 +505,214 @@ async fn test_claim_evidence_retains_the_pre_reduction_certificate() {
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].cert, *old.signed());
+}
+
+#[tokio::test]
+async fn test_claim_evidence_rejects_a_malformed_retained_signature() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let held = app
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .next()
+        .unwrap();
+    let malformed = SignedDoc::from_parts(&held.op.body_bytes().unwrap(), &[7; 64]);
+    clear_claim_evidence(&mut app).await;
+    app.keep_evidence(vec![Evidence::Op {
+        op: malformed,
+        cert: held.cert,
+        proof: held.proof,
+    }])
+    .await
+    .unwrap();
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 1);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(input.claims.is_empty());
+    assert_eq!(details.omitted.len(), 1);
+}
+
+#[tokio::test]
+async fn test_claim_evidence_adoption_before_later_read_keeps_the_certificate() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_without_entry(&store).await;
+    app.retain_loss_uploads().await.unwrap();
+    let old = app.cert().clone();
+    w.clock.advance_ms(1_000);
+    let reduced = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
+    adopt_replacement(&w, &mut app, &old, &reduced).await;
+    inject_claim_as(&w, &app, &old);
+    app.receive(None).await.unwrap();
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+    assert_eq!(input.claims[0].cert, *old.signed());
+}
+
+#[tokio::test]
+async fn test_claim_evidence_consecutive_reductions_keep_a_qualifying_certificate() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_without_entry(&store).await;
+    app.retain_loss_uploads().await.unwrap();
+    let old = app.cert().clone();
+    w.clock.advance_ms(1_000);
+    let first = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
+    adopt_replacement(&w, &mut app, &old, &first).await;
+    w.clock.advance_ms(1_000);
+    let second = reissued_without_claims_write(&w, &first, first.issued_at() + 1_000);
+    adopt_replacement(&w, &mut app, &first, &second).await;
+    inject_claim_as(&w, &app, &old);
+    app.receive(None).await.unwrap();
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+    assert_eq!(input.claims[0].cert, *old.signed());
+}
+
+#[tokio::test]
+async fn test_claim_evidence_host_only_retained_entry_uses_the_historical_certificate() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let old = app.cert().clone();
+    let held = app
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .next()
+        .unwrap();
+    clear_claim_evidence(&mut app).await;
+    w.clock.advance_ms(1_000);
+    let reduced = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
+    adopt_replacement(&w, &mut app, &old, &reduced).await;
+    app.keep_evidence(vec![Evidence::Op {
+        op: held.op,
+        cert: reduced.signed().clone(),
+        proof: held.proof,
+    }])
+    .await
+    .unwrap();
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+    assert_eq!(input.claims[0].cert, *old.signed());
+}
+
+#[tokio::test]
+async fn test_claim_evidence_rescued_omission_is_not_counted() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let held = app
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .next()
+        .unwrap();
+    let prefix = format!(
+        "ocert/{}/",
+        pubky_dispatch_core::enc::zbase32_encode(&phone())
+    );
+    let mut tx = app.tx().unwrap();
+    tx.delete_prefix(&prefix).unwrap();
+    app.commit(tx).await.unwrap();
+    app.keep_evidence(vec![Evidence::Op {
+        op: held.op,
+        cert: held.cert,
+        proof: held.proof,
+    }])
+    .await
+    .unwrap();
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+}
+
+#[tokio::test]
+async fn test_claim_evidence_unqualified_duplicate_is_omitted_once() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let held = app
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .next()
+        .unwrap();
+    let cert = AppCert::verify(&held.cert, &w.alice.public()).unwrap();
+    let read_only =
+        reissued_with_permissions(&w, &cert, &[Permission::ClaimsRead], cert.issued_at());
+    let prefix = format!(
+        "ocert/{}/",
+        pubky_dispatch_core::enc::zbase32_encode(&phone())
+    );
+    let mut tx = app.tx().unwrap();
+    tx.delete_prefix(&prefix).unwrap();
+    app.commit(tx).await.unwrap();
+    app.keep_evidence(vec![Evidence::Op {
+        op: held.op,
+        cert: read_only.signed().clone(),
+        proof: held.proof,
+    }])
+    .await
+    .unwrap();
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 1);
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(input.claims.is_empty());
+    assert_eq!(details.omitted.len(), 1);
 }
 
 #[tokio::test]
