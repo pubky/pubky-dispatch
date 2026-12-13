@@ -138,6 +138,7 @@ pub struct ServiceTransport {
     admission_pause: Mutex<Option<AdmissionPause>>,
     stopped_pause: Mutex<Option<AdmissionPause>>,
     cleanup_pause: Mutex<Option<AdmissionPause>>,
+    listener_pause: Mutex<Option<AdmissionPause>>,
     stop_pending: tokio::sync::watch::Sender<bool>,
     draining: tokio::sync::watch::Sender<bool>,
     drained: tokio::sync::watch::Sender<bool>,
@@ -176,6 +177,7 @@ impl ServiceTransport {
             admission_pause: Mutex::default(),
             stopped_pause: Mutex::default(),
             cleanup_pause: Mutex::default(),
+            listener_pause: Mutex::default(),
             stop_pending: tokio::sync::watch::channel(false).0,
             draining: tokio::sync::watch::channel(false).0,
             drained: tokio::sync::watch::channel(false).0,
@@ -209,6 +211,13 @@ impl ServiceTransport {
         pause
     }
 
+    /// Pause the next listener shutdown after abort and before awaiting its task.
+    pub fn pause_next_listener(&self) -> AdmissionPause {
+        let pause = AdmissionPause::default();
+        *lock(&self.listener_pause) = Some(pause.clone());
+        pause
+    }
+
     /// Pause the next erasure after its attempt is recorded and before its deletion.
     pub async fn pause_next_erase_attempt(&self) -> Result<RequestPause, HarnessError> {
         let lifecycle = self.lifecycle.lock().await;
@@ -217,6 +226,16 @@ impl ServiceTransport {
             .as_ref()
             .ok_or_else(|| setup("the service is stopped"))?;
         Ok(service.pause_next_erase_attempt())
+    }
+
+    /// A weak reference to the current service, for checking its release after stopping.
+    pub async fn service_weak(&self) -> Option<std::sync::Weak<Service>> {
+        self.lifecycle
+            .lock()
+            .await
+            .service
+            .as_ref()
+            .map(Arc::downgrade)
     }
 
     async fn wait(signal: &tokio::sync::watch::Sender<bool>) {
@@ -254,7 +273,9 @@ impl ServiceTransport {
     /// The service stops: its requests end where they stand, detached work ends, and then the
     /// transport drops it, with its key store and mark store, as a process that ends.
     async fn stop(&self) {
-        self.accepting.store(false, Ordering::Release);
+        if self.accepting.swap(false, Ordering::AcqRel) {
+            self.drained.send_replace(false);
+        }
         self.stop_pending.send_replace(true);
         let mut lifecycle = self.lifecycle.lock().await;
         let drain = match &lifecycle.drain {
@@ -262,7 +283,6 @@ impl ServiceTransport {
             None => {
                 lifecycle.router = None;
                 self.draining.send_replace(false);
-                self.drained.send_replace(false);
                 let service = lifecycle.service.take();
                 let running = std::mem::take(&mut lifecycle.running);
                 for request in &running {
@@ -288,6 +308,9 @@ impl ServiceTransport {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         }
+        let mut lifecycle = self.lifecycle.lock().await;
+        lifecycle.drain = None;
+        drop(lifecycle);
         self.drained.send_replace(true);
     }
 
@@ -520,6 +543,22 @@ async fn listen(
     Ok((listening, changes))
 }
 
+async fn end_listener(
+    transport: &ServiceTransport,
+    listening: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    if let Some(listener) = listening.as_mut() {
+        listener.abort();
+        let pause = lock(&transport.listener_pause).take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
+        // Its end, aborted or not, is all this waits for.
+        let _ = listener.await;
+    }
+    listening.take();
+}
+
 fn setup(error: impl std::fmt::Display) -> HarnessError {
     HarnessError::Setup(error.to_string())
 }
@@ -599,11 +638,7 @@ impl RealDispatch {
         if let Some(pause) = pause {
             pause.wait().await;
         }
-        if let Some(listening) = stopped.dispatch.listening.take() {
-            listening.abort();
-            // Its end, aborted or not, is all this waits for.
-            let _ = listening.await;
-        }
+        end_listener(&stopped.dispatch.transport, &mut stopped.dispatch.listening).await;
         let key_dir = stopped.dispatch.key_path()?.to_path_buf();
         let (database, original) = stopped.parts()?;
         let changed = change(database, original, &key_dir).await;
@@ -1006,11 +1041,7 @@ async fn finish_close(parts: &mut CleanupParts) -> Result<(), HarnessError> {
     if let Some(pause) = pause {
         pause.wait().await;
     }
-    if let Some(listening) = parts.listening.take() {
-        listening.abort();
-        // Its end, aborted or not, is all this waits for.
-        let _ = listening.await;
-    }
+    end_listener(&parts.transport, &mut parts.listening).await;
     let database = match parts.database.take() {
         Some(database) => database
             .drop_database()
