@@ -18,7 +18,7 @@ use pubky_dispatch::keys::FileKeyStore;
 use pubky_dispatch::limits::Limits;
 use pubky_dispatch::marks::{AccountMark, Advance, MarkRead, MarkStore, MarkTarget};
 use pubky_dispatch::retire::{self, RetireOptions};
-use pubky_dispatch::service::Service;
+use pubky_dispatch::service::{RequestPause, Service};
 use pubky_dispatch::store::Store;
 use pubky_dispatch::store::testing::{
     REQUIRE_DB_ENV, TEST_DATABASE_URL_ENV, TestDatabase, test_database,
@@ -80,13 +80,44 @@ pub fn database_configured() -> Result<bool, HarnessError> {
     Ok(false)
 }
 
+/// A pause between a transport taking its router and starting the request's task.
+#[derive(Clone, Debug, Default)]
+pub struct AdmissionPause {
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl AdmissionPause {
+    async fn wait(&self) {
+        self.reached.notify_one();
+        self.release.notified().await;
+    }
+
+    /// Wait until the next request has taken its router.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Let the paused request start its task.
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    router: Option<axum::Router>,
+    service: Option<Arc<Service>>,
+    running: Vec<tokio::task::AbortHandle>,
+}
+
 /// A [`Transport`] to a service in this process; while the service is stopped, every
 /// request to it fails to connect.
 pub struct ServiceTransport {
     origin: String,
-    router: Mutex<Option<axum::Router>>,
-    /// The requests the service is running, each on its own task.
-    running: Mutex<Vec<tokio::task::AbortHandle>>,
+    lifecycle: tokio::sync::Mutex<Lifecycle>,
+    admission_pause: Mutex<Option<AdmissionPause>>,
+    draining: tokio::sync::Notify,
 }
 
 /// A request the service runs on its own task, ended where it stands when its caller drops
@@ -108,35 +139,73 @@ impl std::fmt::Debug for ServiceTransport {
 impl ServiceTransport {
     /// A transport to `service`, which serves `origin`.
     pub fn new(origin: &str, service: Service) -> Self {
+        let service = Arc::new(service);
         Self {
             origin: origin.to_owned(),
-            router: Mutex::new(Some(Self::router_of(service))),
-            running: Mutex::default(),
+            lifecycle: tokio::sync::Mutex::new(Lifecycle {
+                router: Some(Self::router_of(service.clone())),
+                service: Some(service),
+                running: Vec::new(),
+            }),
+            admission_pause: Mutex::default(),
+            draining: tokio::sync::Notify::new(),
         }
     }
 
-    fn router_of(service: Service) -> axum::Router {
-        pubky_dispatch::http::router(Arc::new(service), ProxyConfig::default())
+    fn router_of(service: Arc<Service>) -> axum::Router {
+        pubky_dispatch::http::router(service, ProxyConfig::default())
             .layer(MockConnectInfo(SocketAddr::from(PEER)))
     }
 
-    /// The service stops: the transport drops it, and with it its key store and its mark
-    /// store, as a process that ends. The requests it is running end where they stand.
-    fn stop(&self) {
-        *lock(&self.router) = None;
-        self.end_running();
+    /// Pause the next request after it takes its router and before its task starts.
+    pub fn pause_next_admission(&self) -> AdmissionPause {
+        let pause = AdmissionPause::default();
+        *lock(&self.admission_pause) = Some(pause.clone());
+        pause
     }
 
-    /// End every request the service is running where it stands.
-    fn end_running(&self) {
-        for request in std::mem::take(&mut *lock(&self.running)) {
+    /// Pause the next erasure after its attempt is recorded and before its deletion.
+    pub async fn pause_next_erase_attempt(&self) -> Result<RequestPause, HarnessError> {
+        let lifecycle = self.lifecycle.lock().await;
+        let service = lifecycle
+            .service
+            .as_ref()
+            .ok_or_else(|| setup("the service is stopped"))?;
+        Ok(service.pause_next_erase_attempt())
+    }
+
+    /// Wait until stopping has ended every request task and starts waiting for detached work.
+    pub async fn draining(&self) {
+        self.draining.notified().await;
+    }
+
+    /// The service stops: its requests end where they stand, detached work ends, and then the
+    /// transport drops it, with its key store and mark store, as a process that ends.
+    async fn stop(&self) {
+        let mut lifecycle = self.lifecycle.lock().await;
+        lifecycle.router = None;
+        let service = lifecycle.service.take();
+        let running = std::mem::take(&mut lifecycle.running);
+        for request in &running {
             request.abort();
+        }
+        while running.iter().any(|request| !request.is_finished()) {
+            tokio::task::yield_now().await;
+        }
+        self.draining.notify_one();
+        if let Some(service) = service {
+            while service.admitted_work() != 0 {
+                tokio::task::yield_now().await;
+            }
         }
     }
 
     /// `service` serves from now on, in place of the one stopped.
-    fn serve(&self, service: Service) {
-        *lock(&self.router) = Some(Self::router_of(service));
+    async fn serve(&self, service: Service) {
+        let service = Arc::new(service);
+        let mut lifecycle = self.lifecycle.lock().await;
+        lifecycle.router = Some(Self::router_of(service.clone()));
+        lifecycle.service = Some(service);
     }
 
     async fn carry(
@@ -159,11 +228,16 @@ impl ServiceTransport {
             builder = builder.header(name.as_str(), value.as_str());
         }
         let request = builder.body(Body::from(request.body)).map_err(invalid)?;
-        let router = lock(&self.router).clone().ok_or_else(|| {
+        let mut lifecycle = self.lifecycle.lock().await;
+        let router = lifecycle.router.clone().ok_or_else(|| {
             TransportError::Connect(format!("the service at {} is stopped", self.origin))
         })?;
         if let Some(first) = first {
             first.check()?;
+        }
+        let pause = lock(&self.admission_pause).take();
+        if let Some(pause) = pause {
+            pause.wait().await;
         }
         // The service runs each request on its own task, as a deployed service does: a
         // caller that stops polling doesn't hold the service's work up part-way, holding an
@@ -191,11 +265,9 @@ impl ServiceTransport {
                 body: body.to_vec(),
             })
         });
-        {
-            let mut running = lock(&self.running);
-            running.retain(|request| !request.is_finished());
-            running.push(task.abort_handle());
-        }
+        lifecycle.running.retain(|request| !request.is_finished());
+        lifecycle.running.push(task.abort_handle());
+        drop(lifecycle);
         let mut running = Running(task);
         match (&mut running.0).await {
             Ok(answer) => answer,
@@ -355,7 +427,7 @@ impl RealDispatch {
             .database
             .take()
             .ok_or_else(|| setup("the service's database is dropped"))?;
-        self.transport.stop();
+        self.transport.stop().await;
         if let Some(listening) = self.listening.take() {
             listening.abort();
             // Its end, aborted or not, is all this waits for.
@@ -366,6 +438,15 @@ impl RealDispatch {
         self.database = Some(database);
         started?;
         changed
+    }
+
+    /// Stop and start the service without changing its stored state.
+    ///
+    /// # Errors
+    ///
+    /// When the service can't be started again.
+    pub async fn restart(&mut self) -> Result<(), HarnessError> {
+        self.while_stopped(async |_, _| Ok(())).await
     }
 
     #[cfg(test)]
@@ -403,13 +484,22 @@ impl RealDispatch {
         self.listening = Some(listening);
         self.changes = changes;
         self.erasure_faults = service.erasure_faults();
-        self.transport.serve(service);
+        self.transport.serve(service).await;
         Ok(())
     }
 
     /// Retain a controlled durable erasure outcome after its normal checks.
     pub fn fail_next_erasure(&self, outcome: pubky_dispatch::service::ErasureOutcome) {
         self.erasure_faults.next(outcome);
+    }
+
+    /// Pause the next erasure after its attempt is recorded and before its deletion.
+    ///
+    /// # Errors
+    ///
+    /// When the service is stopped.
+    pub async fn pause_next_erase_attempt(&self) -> Result<RequestPause, HarnessError> {
+        self.transport.pause_next_erase_attempt().await
     }
 
     /// The mark `identity` has, which the change needs.
@@ -684,9 +774,9 @@ impl RealDispatch {
     /// When the server refuses.
     pub async fn close(mut self) -> Result<(), HarnessError> {
         // No request outlives the service into a database that is gone.
-        self.transport.end_running();
-        // The listener goes first: left running, it would try to connect to a database
-        // that is gone.
+        self.transport.stop().await;
+        // The listener goes before the database: left running, it would try to connect to a
+        // database that is gone.
         if let Some(listening) = self.listening.take() {
             listening.abort();
             // Its end, aborted or not, is all this waits for.

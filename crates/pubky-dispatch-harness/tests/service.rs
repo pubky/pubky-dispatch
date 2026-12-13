@@ -9,10 +9,14 @@ use std::sync::Arc;
 use pubky_dispatch::limits::Limits;
 use pubky_dispatch::store::testing::TEST_DATABASE_URL_ENV;
 use pubky_dispatch_client::TransportError;
+use pubky_dispatch_client::client::{Credentials, DispatchClient};
 use pubky_dispatch_client::clock::TestClock;
+use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_client::testing::START_MS;
-use pubky_dispatch_client::transport::{Request, Response, Transport};
+use pubky_dispatch_client::transport::{Request, Response, TimeoutClass, Transport};
 use pubky_dispatch_core::http::header;
+use pubky_dispatch_core::keys::IdentityKey;
+use pubky_dispatch_core::records::{Enrollment, EnrollmentBody, EnrollmentIntent, IdentityPolicy};
 use pubky_dispatch_harness::service::RealDispatch;
 use pubky_dispatch_harness::service_log::ServiceLog;
 use pubky_dispatch_harness::{Backend, HarnessError, run};
@@ -40,6 +44,66 @@ fn request(method: &str, origin: &str, path: &str, body: Vec<u8>) -> Request {
 fn code(answer: &Response) -> String {
     let body: serde_json::Value = serde_json::from_slice(&answer.body).expect("json");
     body["code"].as_str().expect("a code").to_owned()
+}
+
+fn missing_route() -> Request {
+    request("GET", ORIGIN, "/v1/someone/nowhere", Vec::new())
+}
+
+fn expect_stopped(error: TransportError) {
+    match error {
+        TransportError::Other(message) => assert_eq!(
+            message,
+            format!("the service at {ORIGIN} stopped during the request")
+        ),
+        other => panic!("the request ended with {other:?}"),
+    }
+}
+
+fn expect_client_stopped(error: ClientError) {
+    match error {
+        ClientError::Transport(error) => expect_stopped(error),
+        other => panic!("the request ended with {other:?}"),
+    }
+}
+
+async fn enrolled_client(
+    dispatch: &RealDispatch,
+    clock: Arc<TestClock>,
+    identity: &IdentityKey,
+) -> (Arc<DispatchClient>, u64) {
+    let client = Arc::new(
+        DispatchClient::new(
+            ORIGIN,
+            identity.public(),
+            Credentials::Signer {
+                identity: identity.public(),
+                key: Arc::new(IdentityKey::from_secret(identity.secret_bytes())),
+            },
+            None,
+            dispatch.transport(),
+            clock,
+        )
+        .expect("a client"),
+    );
+    let observation = client.observe_account().await.expect("an observation");
+    let enrollment = Enrollment::sign(
+        identity,
+        EnrollmentBody {
+            identity: identity.public(),
+            origin: ORIGIN.into(),
+            nonce: [9; 16],
+            intent: EnrollmentIntent::Create {
+                observation: observation.carried().clone(),
+            },
+            policy: IdentityPolicy::default(),
+            identity_doc: None,
+            revoked_apps: None,
+        },
+    )
+    .expect("an enrollment");
+    let answer = client.enroll(&enrollment).await.expect("enrolled");
+    (client, answer.created)
 }
 
 /// One service, asked four things in turn: one test database for them all.
@@ -191,6 +255,167 @@ async fn test_run_at_the_service_fails_as_the_database_when_it_takes_no_connecti
         };
         assert_eq!(flow, expected);
     }
+}
+
+/// A restart can't take an empty request registry between admission and the task's start.
+#[tokio::test]
+async fn test_service_restart_drains_admission_before_restarting() {
+    let Some(dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
+        return;
+    };
+    let transport = dispatch.transport();
+    let pause = transport.pause_next_admission();
+    let asking = tokio::spawn({
+        let transport = transport.clone();
+        async move { transport.send(missing_route()).await }
+    });
+    pause.reached().await;
+
+    let restarting = tokio::spawn(async move {
+        let mut dispatch = dispatch;
+        let restarted = dispatch.restart().await;
+        (dispatch, restarted)
+    });
+    tokio::task::yield_now().await;
+    let pending = !restarting.is_finished();
+    pause.release();
+
+    let error = asking
+        .await
+        .expect("the request task")
+        .expect_err("the old generation stopped");
+    expect_stopped(error);
+    let (dispatch, restarted) = restarting.await.expect("the restart task");
+    restarted.expect("restarted");
+    assert!(pending, "restart crossed a request admitted before it");
+
+    let answer = transport.send(missing_route()).await.expect("an answer");
+    assert_eq!((answer.status, code(&answer).as_str()), (404, "not_found"));
+    dispatch.close().await.expect("closed");
+}
+
+/// Close ends a request admitted before it, and leaves retained transports disconnected.
+#[tokio::test]
+async fn test_service_close_drains_admission_before_dropping_the_database() {
+    let Some(dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
+        return;
+    };
+    let transport = dispatch.transport();
+    let pause = transport.pause_next_admission();
+    let asking = tokio::spawn({
+        let transport = transport.clone();
+        async move { transport.send(missing_route()).await }
+    });
+    pause.reached().await;
+
+    let name = dispatch.database_name().to_owned();
+    let closing = tokio::spawn(async move { dispatch.close().await });
+    tokio::task::yield_now().await;
+    let pending = !closing.is_finished();
+    pause.release();
+
+    let error = asking
+        .await
+        .expect("the request task")
+        .expect_err("the old generation stopped");
+    expect_stopped(error);
+    closing.await.expect("the close task").expect("closed");
+    assert!(pending, "close crossed a request admitted before it");
+    assert!(!database_exists(&name).await, "{name} was left behind");
+
+    let error = transport
+        .send(missing_route())
+        .await
+        .expect_err("the service is closed");
+    assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
+}
+
+/// A restart waits for the detached deletion after its request's caller has been cut off.
+#[tokio::test]
+async fn test_service_restart_drains_detached_erasure_before_restarting() {
+    let clock = Arc::new(TestClock::new(START_MS));
+    let Some(dispatch) = dispatch(clock.clone()).await else {
+        return;
+    };
+    let identity = IdentityKey::from_secret([7; 32]);
+    let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
+    let transport = dispatch.transport();
+    let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
+    let erasing = tokio::spawn({
+        let client = client.clone();
+        async move { client.erase(Some(created), None).await }
+    });
+    pause.reached().await;
+
+    let restarting = tokio::spawn(async move {
+        let mut dispatch = dispatch;
+        let restarted = dispatch.restart().await;
+        (dispatch, restarted)
+    });
+    transport.draining().await;
+    tokio::task::yield_now().await;
+    let pending = !restarting.is_finished();
+    pause.release();
+
+    let error = erasing
+        .await
+        .expect("the erasure task")
+        .expect_err("the old generation stopped");
+    expect_client_stopped(error);
+    let (dispatch, restarted) = restarting.await.expect("the restart task");
+    restarted.expect("restarted");
+    assert!(pending, "restart crossed the detached erasure");
+
+    let read = client
+        .sign_request(
+            "GET",
+            &format!("/v1/{}/account", identity.id()),
+            Vec::new(),
+            None,
+            TimeoutClass::Bulk,
+        )
+        .expect("a signed read")
+        .request;
+    let answer = transport.send(read).await.expect("an answer");
+    assert_eq!((answer.status, code(&answer).as_str()), (404, "not_found"));
+    dispatch.close().await.expect("closed");
+}
+
+/// Close waits for detached service work even after the request task is terminal.
+#[tokio::test]
+async fn test_service_close_drains_detached_erasure_before_dropping_the_database() {
+    let clock = Arc::new(TestClock::new(START_MS));
+    let Some(dispatch) = dispatch(clock.clone()).await else {
+        return;
+    };
+    let identity = IdentityKey::from_secret([7; 32]);
+    let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
+    let transport = dispatch.transport();
+    let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
+    let erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
+    pause.reached().await;
+
+    let name = dispatch.database_name().to_owned();
+    let closing = tokio::spawn(async move { dispatch.close().await });
+    transport.draining().await;
+    tokio::task::yield_now().await;
+    let pending = !closing.is_finished();
+    pause.release();
+
+    let error = erasing
+        .await
+        .expect("the erasure task")
+        .expect_err("the old generation stopped");
+    expect_client_stopped(error);
+    closing.await.expect("the close task").expect("closed");
+    assert!(pending, "close crossed the detached erasure");
+    assert!(!database_exists(&name).await, "{name} was left behind");
+
+    let error = transport
+        .send(missing_route())
+        .await
+        .expect_err("the service is closed");
+    assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
 }
 
 /// Whether the test server holds a database named `name`.
