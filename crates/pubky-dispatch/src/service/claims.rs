@@ -21,6 +21,8 @@ pub(super) struct ClaimRead {
     account: String,
     /// The account's generation when its view and head were committed.
     generation: u64,
+    /// The account's creation time when its view and head were committed.
+    created_at_ms: u64,
     claim_key: [u8; 32],
     view: serde_json::Value,
     /// The claim's step, 0 for a tombstone: its entries are before it.
@@ -40,8 +42,8 @@ fn temporary() -> ApiError {
 impl Service {
     /// `GET /v1/{id}/claims/{claim_key}`, from an own app holding `claims.read` (Dispatch wire
     /// 7.4.8): the claim view at the service time, under the lock. Its entries, none for a
-    /// tombstone, are read once the lock is gone ([`ClaimRead`]), at the account generation
-    /// captured under the lock.
+    /// tombstone, are read once the lock is gone ([`ClaimRead`]), at the account generation and
+    /// creation time captured under the lock.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn get_claim(
         &self,
@@ -96,6 +98,7 @@ impl Service {
             PageRead::Claim(ClaimRead {
                 account: txn.head().id.clone(),
                 generation: txn.head().generation,
+                created_at_ms: txn.head().created_at_ms,
                 claim_key,
                 view,
                 steps,
@@ -111,7 +114,7 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// `503 unavailable` if they can't be read, the account's generation changed, or the claim
+    /// `503 unavailable` if they can't be read, the account's lifetime changed, or the claim
     /// lost entries since, as a deletion would.
     pub(super) async fn claim_body(&self, read: &ClaimRead) -> Result<Vec<u8>, ApiError> {
         let entries = self
@@ -121,6 +124,7 @@ impl Service {
                 &read.claim_key,
                 read.steps,
                 read.generation,
+                read.created_at_ms,
             )
             .await
             .map_err(|e| store_error(&e))?

@@ -2596,6 +2596,149 @@ async fn test_claims_read_after_same_seq_replacement_is_temporary_failure() {
     replay.db.drop_database().await.expect("drop");
 }
 
+#[tokio::test]
+async fn test_claims_read_after_reenrollment_same_seq_is_temporary_failure() {
+    // Erase and re-enroll while the generation 1 read is paused. The new account lifetime also
+    // uses generation 1, and its replacement has the same key, entry count and last entry seq;
+    // only the account creation time distinguishes it from the committed read.
+    let Some(replay) = registered(Limits::default(), false).await else {
+        return;
+    };
+    let id = alice_id();
+    let original_created = creation_time(&replay, &id).await.expect("original account");
+    let original = wallet_batch(97, 1, vec![claim(ClaimType::Attempt, 0, None)]);
+    let (status, body, original_head) =
+        post_app_with_head(&replay, "wallet", &original, None, AT).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["head"]["generation"], 1);
+    let original_seq = head_seq(&body);
+    assert_eq!(original_seq, 5);
+    let original_head = original_head.expect("the original claim head");
+    let (status, original_view) = read_claim(&replay, AT).await;
+    assert_eq!(status, 200, "{original_view}");
+    assert_eq!(
+        original_view["claim"]["attempts"][0]["attempt_id"],
+        pubky_dispatch_core::enc::b64(&[8; 16]),
+        "a valid read in the original lifetime: {original_view}"
+    );
+
+    let pause = replay.service.pause_next_release();
+    let request = claim_read_request(AT);
+    let sent = Sent::of(&request);
+    let mut reading = Box::pin(replay.service.handle(request));
+    tokio::select! {
+        answer = &mut reading => panic!("read finished before erasure: {}", answer.status),
+        () = pause.reached() => {}
+    }
+
+    let erased_at = ms(AT) + 1_000;
+    replay.clock.set_wall_ms(erased_at);
+    let identity_hash = document("alice identity.json").doc_hash().expect("hash");
+    let answer = replay
+        .service
+        .handle(erasure_of(&replay, &id, Some(&identity_hash), erased_at).await)
+        .await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let enrolled_at = erased_at + 1_000;
+    replay.clock.set_wall_ms(enrolled_at);
+    let enrollment = alice_enrollment_body(
+        &replay,
+        98,
+        None,
+        Some(document("alice identity.json")),
+        enrolled_at,
+    )
+    .await;
+    let answer = replay
+        .service
+        .handle(signer_request(
+            "POST",
+            "/v1/enroll",
+            enrollment,
+            enrolled_at,
+        ))
+        .await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let recreated = creation_time(&replay, &id).await.expect("new account");
+    assert!(recreated > original_created, "a new account lifetime");
+    let later = pubky_dispatch_core::time::rfc3339(enrolled_at);
+
+    // Enrollment carried the identity document, leaving the chain empty. Wallet registration
+    // takes seqs 1 and 2; two unrelated writes put the replacement claim at the original seq 5.
+    let registration = wallet_batch(
+        99,
+        1,
+        ops_at(&vectors("chain.json"), &[3, 4])
+            .into_iter()
+            .map(|op| (Vec::new(), op.body().kind.clone()))
+            .collect(),
+    );
+    let (status, body) = post_app(&replay, "wallet", &registration, None, &later).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(head_seq(&body), 2);
+    let replacement = wallet_batch(
+        100,
+        1,
+        vec![
+            keep_peer(bob()),
+            keep_peer(alice_key()),
+            (
+                Vec::new(),
+                OpKind::Claim(ClaimFields {
+                    claim_key: vec![7; 32],
+                    kind: ClaimType::Attempt,
+                    expected_step: 0,
+                    attempt_id: vec![9; 16],
+                    orphan_after: Some(60),
+                    deadline: None,
+                    basis: None,
+                    evidence_ref: None,
+                }),
+            ),
+        ],
+    );
+    let (status, body, replacement_head) =
+        post_app_with_head(&replay, "wallet", &replacement, None, &later).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["head"]["generation"], 1, "generation is reused");
+    assert_eq!(head_seq(&body), original_seq, "the same last entry seq");
+    assert_ne!(replacement_head.expect("replacement head"), original_head);
+    assert_eq!(claim_entry_rows(&replay).await, 1, "the same entry count");
+    let (status, replacement_view) = read_claim(&replay, &later).await;
+    assert_eq!(status, 200, "{replacement_view}");
+    assert_eq!(
+        replacement_view["claim"]["attempts"][0]["attempt_id"],
+        pubky_dispatch_core::enc::b64(&[9; 16]),
+        "a valid read in the replacement lifetime: {replacement_view}"
+    );
+    assert_eq!(
+        replacement_view["entries"][0]["seq"], original_seq,
+        "{replacement_view}"
+    );
+
+    pause.release();
+    let answer = reading.await;
+    assert!(signed_with(&answer, &service_public(&replay), &sent));
+    let (status, refusal, head) = answer_of(answer);
+    assert_eq!(
+        (status, refusal["code"].as_str()),
+        (503, Some("unavailable")),
+        "the original view and head must not carry re-enrolled entries: {refusal}"
+    );
+    assert_eq!(head.expect("the committed read head"), original_head);
+    replay.db.drop_database().await.expect("drop");
+}
+
 /// A failed claim at `[key; 32]`, pinned to `deadline`, that step 4's bounded batch won't
 /// reach: its stored deletion time cleared, as for a claim past the bound when more fall
 /// due at once. The `seq`s of its two entries.
