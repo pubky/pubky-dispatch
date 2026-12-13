@@ -1012,6 +1012,10 @@ async fn test_claim_evidence_newer_backup_replaces_the_older_live_certificate() 
     let reduced = reissued_without_claims_write(&w, &newer, newer.issued_at() + 1_000);
     adopt_replacement(&w, &mut app, &newer, &reduced).await;
     let backup = app.backup().await.unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::writer_certs::REPLACED_CERT, old.signed())
+        .unwrap();
+    app.commit(tx).await.unwrap();
     drop(app);
 
     let restored = App::restore(
