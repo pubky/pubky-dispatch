@@ -20535,8 +20535,9 @@ async fn assert_released_put_back_survives_a_fresh_layered_restore(explicit_rele
         after: 0,
     }])
     .await;
-    let delete = replacement_at(&reader, &key).unwrap().observation.delete;
-    let id = replacement_at(&reader, &key).unwrap().observation.id();
+    let hold = replacement_at(&reader, &key).unwrap();
+    let delete = hold.observation.delete;
+    let id = hold.observation.id();
     ack_all(&mut reader).await;
     s.protocol.publish_records.store(false, SeqCst);
     s.protocol.observe_deletes.store(true, SeqCst);
@@ -20567,7 +20568,6 @@ async fn assert_released_put_back_survives_a_fresh_layered_restore(explicit_rele
     )
     .await
     .unwrap();
-    s.protocol.hold_deletes.store(true, SeqCst);
     s.protocol.hold_deletes_without_value.store(true, SeqCst);
     s.protocol.observe_deletes.store(false, SeqCst);
     let requests = s.router.log().len();
