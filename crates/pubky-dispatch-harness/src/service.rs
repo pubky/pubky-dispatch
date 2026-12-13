@@ -1110,7 +1110,9 @@ impl Drop for CleanupParts {
 
 impl Drop for RealDispatch {
     fn drop(&mut self) {
-        self.transport.accepting.store(false, Ordering::Release);
+        if self.transport.accepting.swap(false, Ordering::AcqRel) {
+            self.transport.drained.send_replace(false);
+        }
         let mut parts = self.cleanup_parts();
         if parts.is_empty() {
             return;

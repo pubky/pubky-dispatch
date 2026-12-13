@@ -594,12 +594,15 @@ async fn test_service_close_after_cancelled_restart_resumes_drain() {
 #[tokio::test]
 async fn test_service_drop_with_retained_transport_drains_before_cleanup() {
     let clock = Arc::new(TestClock::new(START_MS));
-    let Some(dispatch) = dispatch(clock.clone()).await else {
+    let Some(mut dispatch) = dispatch(clock.clone()).await else {
         return;
     };
     let identity = IdentityKey::from_secret([7; 32]);
     let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
     let transport = dispatch.transport();
+    dispatch.restart().await.expect("the first restart");
+    transport.drained().await;
+    assert!(transport.has_drained());
     let service = transport.service_weak().await.expect("a service");
     let key_dir = dispatch.key_directory().expect("a key directory");
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
@@ -610,7 +613,18 @@ async fn test_service_drop_with_retained_transport_drains_before_cleanup() {
     let cleanup = transport.pause_next_cleanup();
     drop(dispatch);
     transport.draining().await;
-    assert!(!transport.has_drained(), "the erasure is still paused");
+    let latched = transport.has_drained();
+    let drained = transport.drained();
+    tokio::pin!(drained);
+    let completed_early = tokio::select! {
+        _ = &mut drained => true,
+        _ = tokio::task::yield_now() => false,
+    };
+    assert!(!latched, "drop left the restarted generation drained");
+    assert!(
+        !completed_early,
+        "drop drained before the erasure was released"
+    );
     assert!(database_exists(&name).await, "{name} was dropped early");
     let error = transport
         .send(missing_route())
@@ -724,7 +738,14 @@ async fn test_service_cancelled_listener_shutdown_resumes_handle() {
 
     assert_eq!(dispatch.database_name(), name);
     assert!(database_exists(&name).await, "{name} was dropped");
-    dispatch.restart().await.expect("the listener was awaited");
+    let pause = transport.pause_next_listener();
+    let mut restarting = Box::pin(dispatch.restart());
+    tokio::select! {
+        result = &mut restarting => panic!("retry skipped the retained listener: {result:?}"),
+        _ = pause.reached() => {}
+    }
+    pause.release();
+    restarting.await.expect("the listener was awaited");
     dispatch.close().await.expect("closed");
 }
 
