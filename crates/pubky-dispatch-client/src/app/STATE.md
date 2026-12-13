@@ -316,8 +316,8 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   restore undoes or repeats either; an `out/`, `sent/` or `sentt/` record that doesn't read, sits under
   another message's key or disagrees with its message's outbox record is deleted; an
   `outgone/` mark whose time doesn't read is written again. A store deletes by prefix, so
-  the wipe that leaves those four prefixes is every other prefix spelled out, about 130 KiB
-  of deletes (`Tx::delete_all_but`). Every restore pays them, a fresh one deleting the four
+  the wipe that leaves those five prefixes is every other prefix spelled out, about 200 KiB
+  of deletes (`Tx::delete_all_but`). Every restore pays them, a fresh one deleting the five
   as well, so a backup that passes its own check fits in place when the store adds nothing;
   what the store adds (its holds, a restore hold per newly held message, the
   `MessagesHeldAtRestore` duty events naming them, its duty events and owed

@@ -356,6 +356,9 @@ pub(super) async fn restore(
                     skipped.receipts.insert(deletion.id(), receipt);
                 }
                 if released.is_some() || skipped.receipts.contains_key(&deletion.id()) {
+                    if let Some(id) = sent_batch(hold)? {
+                        skipped.sent.remove(&id);
+                    }
                     skipped
                         .released
                         .insert(deletion.id(), (hold.clone(), released.is_some()));
@@ -455,25 +458,26 @@ impl App {
             }
             self.displace_publication(&mut hold, None, tx).await?;
         }
-        for (key, (hold, tombstone)) in skipped.released {
+        for (key, (hold, _)) in skipped.released {
             if let Some(id) = sent_batch(&hold)? {
                 let cursor = hold.cursor_generation.map(|g| (g, hold.observation.seq));
                 self.restore_replacement_end(previous, &id, cursor, tx)
                     .await?;
             }
             self.state.put_backs.remove(&key);
+            let has_receipt = tx
+                .renewal
+                .as_ref()
+                .map_or(&self.state.deletion_receipts, |r| &r.receipts)
+                .contains_key(&key);
             if let Some(receipt) = skipped.receipts.remove(&key) {
-                tx.put(&receipt.store_key(), &receipt)?;
                 let receipts = tx
                     .renewal
                     .as_mut()
                     .map_or(&mut self.state.deletion_receipts, |r| &mut r.receipts);
                 receipts.insert(key, receipt);
-            } else {
+            } else if !has_receipt {
                 self.keep_ended_receipt(&hold.observation, tx)?;
-            }
-            if tombstone {
-                tx.put(&released_key(&hold.observation), &())?;
             }
         }
         Ok(())
@@ -1143,7 +1147,7 @@ impl App {
         Ok(())
     }
 
-    fn keep_authorized_release(
+    pub(super) fn keep_authorized_release(
         &mut self,
         observed: &Observation,
         tx: &mut Tx,

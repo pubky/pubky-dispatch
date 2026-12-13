@@ -3095,7 +3095,9 @@ impl App {
                     return Err(corrupt());
                 }
             }
-            deletions.retain(|id, _| !skipped_holds.receipts.contains_key(id));
+            deletions.retain(|id, _| {
+                !skipped_holds.receipts.contains_key(id) && !skipped_holds.released.contains_key(id)
+            });
             // A layer's receipt settles the observation. Its prepared replacement
             // may still be owed even when that preparation wrote a receipt.
             skipped.retain(|id| {

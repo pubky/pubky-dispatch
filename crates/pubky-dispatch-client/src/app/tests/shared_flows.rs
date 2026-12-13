@@ -14115,6 +14115,89 @@ async fn test_record_deletion_disqualified_hold_preserves_its_sent_replacement()
     }
 }
 
+async fn assert_released_skipped_replacement_end_is_restored_once(expired: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (s, writer, mut reader, _) = Box::pin(scoped_deletion_backup(true)).await;
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.publish_records.store(true, SeqCst);
+    s.w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    s.w.dispatch.fail_next(Fault::Unreachable {
+        path: "feed".into(),
+        after: 0,
+    });
+    let _ = reader.receive(None).await;
+    ack_all(&mut reader).await;
+    let older = reader.backup_layered().await.unwrap();
+    let observation = older.put_backs[0].observation.clone();
+    let pending = older.put_backs[0].pending.as_ref().unwrap();
+    let batch_id = crate::client::Batch::from_body(pending.body.clone())
+        .unwrap()
+        .id()
+        .unwrap();
+    s.protocol.publish_records.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
+    reader
+        .release_put_back(
+            &observation.key,
+            observation.delete.version,
+            &observation.delete.item_hash,
+        )
+        .await
+        .unwrap();
+    remove_app(&s, writer.app_id());
+    reader.refresh_identity().await.unwrap();
+    if expired {
+        s.w.clock.advance_ms(31 * DAY_MS);
+        reader.prune_kept_ends().await.unwrap();
+        assert_eq!(reader.kept_batch(batch_id).await.unwrap(), None);
+    }
+    drop(reader);
+
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    if !expired {
+        store.fail_duplicate_put_once(
+            format!("kb/{}", pubky_dispatch_core::enc::b64(&batch_id)).as_bytes(),
+        );
+    }
+    let mut restored = App::restore(s.env_on(store), s.protocol.clone(), World::config(), &older)
+        .await
+        .unwrap();
+    let drops = restored
+        .unacknowledged_events_for("sample")
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            matches!(event, AppEvent::KeptBatchDropped { batch_id: id, .. } if *id == batch_id)
+        })
+        .count();
+    assert_eq!(drops, 1);
+    let status = restored.kept_batch(batch_id).await.unwrap();
+    if expired {
+        assert_eq!(status, None);
+    } else {
+        assert!(matches!(
+            status,
+            Some(crate::app::KeptBatchStatus::Dropped {
+                reason: crate::app::KeptBatchDrop::Uncertain,
+                ..
+            })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn test_record_put_back_released_skipped_hold_restores_retained_end_once() {
+    assert_released_skipped_replacement_end_is_restored_once(false).await;
+}
+
+#[tokio::test]
+async fn test_record_put_back_released_skipped_hold_restores_expired_end_once() {
+    assert_released_skipped_replacement_end_is_restored_once(true).await;
+}
+
 #[tokio::test]
 async fn test_record_deletion_restore_leaves_distrusted_work_behind() {
     for hold in [false, true] {
@@ -20618,6 +20701,26 @@ async fn test_record_put_back_later_observe_survives_a_fresh_layered_restore() {
     assert_released_put_back_survives_a_fresh_layered_restore(false).await;
 }
 
+#[tokio::test]
+async fn test_record_put_back_first_observe_writes_no_release_tombstone() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let s = Setup::new();
+    let (_writer, mut reader, _, _) = delete_for_put_back(&s).await;
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
+    read_on(&mut reader).await;
+    assert!(reader.state.put_backs.is_empty());
+    assert!(
+        reader
+            .reader()
+            .scan_raw(super::super::put_back::RELEASED_PREFIX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[derive(Clone, Copy)]
 enum OlderRelease {
     Sent,
@@ -20685,7 +20788,36 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
             .await
             .unwrap();
     } else {
-        reader.try_put_back(hold).await.unwrap();
+        match setup {
+            OlderRelease::Sent => reader.try_put_back(hold).await.unwrap(),
+            OlderRelease::Prepared => {
+                reader.state.put_backs.get_mut(&id).unwrap().protects = false;
+                reader.state.cursor.seq = observation.seq.saturating_sub(1);
+                let mut tx = reader.tx().unwrap();
+                reader
+                    .saw_put_back_write(
+                        &key,
+                        Some(&id),
+                        observation.revision(),
+                        None,
+                        Some((s.w.clock.now_ms(), observation.written_at_ms)),
+                        &mut tx,
+                    )
+                    .await
+                    .unwrap();
+                reader.commit(tx).await.unwrap();
+            }
+            OlderRelease::SignedUnsent => {
+                hold.observing = true;
+                let mut tx = reader.tx().unwrap();
+                reader.keep_put_back(hold, &mut tx).unwrap();
+                reader.commit(tx).await.unwrap();
+                reader
+                    .retry_deletions(&reader.begin_budget())
+                    .await
+                    .unwrap();
+            }
+        }
     }
     assert!(replacement_at(&reader, &key).is_none());
     assert!(reader.state.deletion_receipts.contains_key(&id));
@@ -20787,6 +20919,18 @@ async fn test_record_put_back_explicit_release_survives_an_older_in_place_restor
 #[tokio::test]
 async fn test_record_put_back_later_observe_survives_an_older_in_place_restore() {
     assert_released_put_back_survives_an_older_in_place_restore(OlderRelease::Sent, false).await;
+}
+
+#[tokio::test]
+async fn test_record_put_back_feed_enriched_prepare_release_survives_an_older_restore() {
+    assert_released_put_back_survives_an_older_in_place_restore(OlderRelease::Prepared, false)
+        .await;
+}
+
+#[tokio::test]
+async fn test_record_put_back_retried_signed_unsent_release_survives_an_older_restore() {
+    assert_released_put_back_survives_an_older_in_place_restore(OlderRelease::SignedUnsent, false)
+        .await;
 }
 
 #[tokio::test]
@@ -21075,6 +21219,88 @@ async fn test_record_put_back_tombstone_only_release_does_not_count_as_left_behi
         AppEvent::RestoreLeftBehind { owed_calls, .. } if *owed_calls > 0
     )));
     assert!(restored.state.deletion_receipts.contains_key(&id));
+}
+
+async fn restore_tombstone_only_hold(
+    contradictory: bool,
+    carried_position: bool,
+) -> (Setup, App, super::super::deletion::Id, Option<(u64, u64)>) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (s, writer, mut reader, mut older) = Box::pin(scoped_deletion_backup(true)).await;
+    let observation = older.put_backs[0].observation.clone();
+    let id = observation.id();
+    if contradictory {
+        older.deletions.push(observation.clone());
+    }
+    let position = if carried_position {
+        let mut position = None;
+        for layer in &mut older.layers {
+            for receipt in &mut layer.deletions {
+                let mut raw = serde_json::to_value(&*receipt).unwrap();
+                let generation = raw["generation"].as_u64().unwrap() + 1;
+                let seq = raw["seq"].as_u64().unwrap() + 2;
+                raw["generation"] = json!(generation);
+                raw["seq"] = json!(seq);
+                position = Some((generation, seq));
+                *receipt = serde_json::from_value(raw).unwrap();
+            }
+        }
+        position
+    } else {
+        for layer in &mut older.layers {
+            layer.deletions.clear();
+        }
+        None
+    };
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
+    reader
+        .release_put_back(
+            &id.0,
+            observation.delete.version,
+            &observation.delete.item_hash,
+        )
+        .await
+        .unwrap();
+    if !contradictory {
+        let removed = remove_app(&s, writer.app_id());
+        reader.refresh_identity().await.unwrap();
+        older.own_doc = removed.signed().clone();
+    }
+    let mut tx = reader.tx().unwrap();
+    reader
+        .retire_deletion_receipts(id.0, None, &mut tx)
+        .unwrap();
+    reader.commit(tx).await.unwrap();
+    assert!(!reader.state.deletion_receipts.contains_key(&id));
+    drop(reader);
+    let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
+        .await
+        .unwrap();
+    (s, restored, id, position)
+}
+
+#[tokio::test]
+async fn test_record_put_back_tombstone_only_release_filters_contradictory_deletion() {
+    let (_s, restored, id, _) = restore_tombstone_only_hold(true, false).await;
+    assert!(!restored.state.deletions.contains_key(&id));
+    assert!(!restored.state.put_backs.contains_key(&id));
+    assert!(restored.state.deletion_receipts.contains_key(&id));
+}
+
+#[tokio::test]
+async fn test_record_put_back_tombstone_only_release_preserves_carried_receipt_position() {
+    let (_s, restored, id, position) = restore_tombstone_only_hold(false, true).await;
+    let position = position.unwrap();
+    let receipt = serde_json::to_value(restored.state.deletion_receipts.get(&id).unwrap()).unwrap();
+    assert_eq!(
+        (
+            receipt["generation"].as_u64().unwrap(),
+            receipt["seq"].as_u64().unwrap()
+        ),
+        position
+    );
 }
 
 #[tokio::test]
