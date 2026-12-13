@@ -332,7 +332,7 @@ async fn test_service_restart_drains_admission_before_restarting() {
     assert!(transport.has_drained());
 
     let pause = transport.pause_next_admission();
-    let running = transport.pause_next_request();
+    let _running = transport.pause_next_request();
     let asking = tokio::spawn({
         let transport = transport.clone();
         async move { transport.send(missing_route()).await }
@@ -354,7 +354,6 @@ async fn test_service_restart_drains_admission_before_restarting() {
     };
     let pending = !restarting.is_finished();
     pause.release();
-    wait_for("request task to start", running.reached()).await;
     assert!(!latched, "the second stop left its predecessor drained");
     assert!(
         !completed_early,
@@ -388,7 +387,7 @@ async fn test_service_close_drains_admission_before_dropping_the_database() {
     };
     let transport = dispatch.transport();
     let pause = transport.pause_next_admission();
-    let running = transport.pause_next_request();
+    let _running = transport.pause_next_request();
     let asking = tokio::spawn({
         let transport = transport.clone();
         async move { transport.send(missing_route()).await }
@@ -397,13 +396,12 @@ async fn test_service_close_drains_admission_before_dropping_the_database() {
 
     let name = dispatch.database_name().to_owned();
     let closing = tokio::spawn(async move { dispatch.close().await });
-    tokio::task::yield_now().await;
+    wait_for("stop to begin", transport.stop_pending()).await;
     assert!(
         !closing.is_finished(),
         "close crossed a request admitted before it"
     );
     pause.release();
-    wait_for("request task to start", running.reached()).await;
 
     let error = wait_for("request task", asking)
         .await
@@ -554,7 +552,7 @@ async fn test_service_cancel_before_stop_lock_preserves_generation() {
     };
     let transport = dispatch.transport();
     let pause = transport.pause_next_admission();
-    let running = transport.pause_next_request();
+    let _running = transport.pause_next_request();
     let asking = tokio::spawn({
         let transport = transport.clone();
         async move { transport.send(missing_route()).await }
@@ -573,7 +571,6 @@ async fn test_service_cancel_before_stop_lock_preserves_generation() {
     .await;
     drop(restarting);
     pause.release();
-    wait_for("request task to start", running.reached()).await;
     let error = refused
         .expect("request B waited for request A's lifecycle lock")
         .expect_err("admission closed before stop took the lock");
@@ -785,7 +782,7 @@ async fn test_service_cancelled_close_finishes_cleanup_and_signals() {
     let mut closing = Box::pin(dispatch.close());
     tokio::select! {
         result = &mut closing => panic!("close crossed the cleanup pause: {result:?}"),
-        _ = cleanup.reached() => {}
+        _ = wait_for("cleanup to start", cleanup.reached()) => {}
     }
     drop(closing);
 
