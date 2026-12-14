@@ -597,18 +597,21 @@ mod tests {
         if std::env::var_os(RUNTIME_CHILD).is_some() {
             let runtime = test_runtime();
             let wait = Duration::from_millis(25);
+            let (started, wait_started) = tokio::sync::oneshot::channel();
+            let _blocking = {
+                let _entered = runtime.enter();
+                tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    loop {
+                        std::thread::park();
+                    }
+                })
+            };
+            runtime
+                .block_on(wait_started)
+                .expect("blocking work started");
             let outcome = runtime.block_on(bounded_shutdown(
-                async {
-                    let (started, wait_started) = tokio::sync::oneshot::channel();
-                    let _blocking = tokio::task::spawn_blocking(move || {
-                        let _ = started.send(());
-                        loop {
-                            std::thread::park();
-                        }
-                    });
-                    wait_started.await.expect("blocking work started");
-                    Ok::<(), Box<dyn std::error::Error>>(())
-                },
+                async { Ok::<(), Box<dyn std::error::Error>>(()) },
                 std::future::ready(()),
                 wait,
             ));
@@ -652,24 +655,32 @@ mod tests {
         let finished = Arc::new(AtomicBool::new(false));
         let blocking_finished = finished.clone();
         let wait = Duration::from_secs(1);
+        let (started, wait_started) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let _blocking = {
+            let _entered = runtime.enter();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                wait_release.recv().expect("release");
+                blocking_finished.store(true, Ordering::Release);
+            })
+        };
+        runtime
+            .block_on(wait_started)
+            .expect("blocking work started");
         let outcome = runtime.block_on(bounded_shutdown(
-            async {
-                let (started, wait_started) = tokio::sync::oneshot::channel();
-                let _blocking = tokio::task::spawn_blocking(move || {
-                    blocking_finished.store(true, Ordering::Release);
-                    let _ = started.send(());
-                });
-                wait_started.await.expect("blocking work finished");
-                Ok::<(), Box<dyn std::error::Error>>(())
-            },
+            async { Ok::<(), Box<dyn std::error::Error>>(()) },
             std::future::ready(()),
             wait,
         ));
         let outcome = require_graceful_shutdown(outcome, wait);
-        assert_eq!(
-            finish_runtime(runtime, outcome.output, outcome.deadline),
-            ExitCode::SUCCESS
-        );
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            release.send(()).expect("release quick work");
+        });
+        let exit = finish_runtime(runtime, outcome.output, outcome.deadline);
+        releaser.join().expect("releaser");
+        assert_eq!(exit, ExitCode::SUCCESS);
         assert!(finished.load(Ordering::Acquire));
     }
 }
