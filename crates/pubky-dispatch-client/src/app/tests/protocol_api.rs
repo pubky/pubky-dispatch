@@ -2120,6 +2120,11 @@ fn presents_code(request: &crate::transport::Request) -> bool {
         .is_some()
 }
 
+/// Whether `request` is an inbox append (Dispatch wire 7.4.3).
+fn is_append(request: &crate::transport::Request) -> bool {
+    request.method == "POST" && request.path_and_query.contains("/inbox")
+}
+
 /// Bob's Dispatch, routed through a transport that records its requests.
 fn record_bob(p: &Pair) -> Arc<crate::transport::MockTransport> {
     let transport = p.bob.dispatch().transport();
@@ -2206,7 +2211,7 @@ async fn test_send_refused_invite_code_resends_the_same_envelope_without_it() {
             .requests()
             .split_off(from)
             .into_iter()
-            .filter(|r| r.method == "POST" && r.path_and_query.contains("/inbox"))
+            .filter(is_append)
             .collect()
     };
     let from = transport.requests().len();
@@ -2329,8 +2334,7 @@ async fn test_send_invite_code_is_kept_when_the_refused_request_carried_none() {
     assert!(p.alice.dispatch().lock().faults.is_empty());
     let sent = transport.requests().split_off(from);
     assert!(
-        sent.iter()
-            .any(|r| r.method == "POST" && r.path_and_query.contains("/inbox")),
+        sent.iter().any(is_append),
         "the append went to the own Dispatch"
     );
     assert!(!sent.iter().any(presents_code));
