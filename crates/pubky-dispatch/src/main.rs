@@ -13,7 +13,7 @@ use pubky_dispatch::{
     limits::fixed,
     retire::{self, RetireOptions},
     service::Service,
-    store::Store,
+    store::{DatabaseConfig, Store},
     telemetry,
     time::{SystemClock, TrustedTime, roughtime::RoughtimeSource},
 };
@@ -170,8 +170,35 @@ fn run(config: Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(serve(config)) {
-        Ok(()) => ExitCode::SUCCESS,
+    let outcome = runtime.block_on(serve(config));
+    let (result, deadline) = match outcome {
+        Ok(outcome) => (outcome.result, outcome.deadline),
+        Err(error) => (Err(error), None),
+    };
+    finish_runtime(runtime, result, deadline)
+}
+
+fn finish_runtime(
+    runtime: tokio::runtime::Runtime,
+    result: Result<(), Box<dyn std::error::Error>>,
+    deadline: Option<ShutdownDeadline>,
+) -> ExitCode {
+    if let Some(deadline) = deadline {
+        let remaining = deadline
+            .at
+            .saturating_duration_since(tokio::time::Instant::now());
+        runtime.shutdown_timeout(remaining);
+        if tokio::time::Instant::now() >= deadline.at {
+            force_shutdown_exit(deadline.wait);
+        }
+    } else {
+        drop(runtime);
+    }
+    match result {
+        Ok(()) => {
+            tracing::info!("pubky-dispatch stopped");
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             tracing::error!(error = %error, "the service stopped");
             ExitCode::FAILURE
@@ -179,9 +206,45 @@ fn run(config: Config) -> ExitCode {
     }
 }
 
-const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(fixed::FEED_MAX_WAIT_S + 5);
+#[derive(Clone, Copy)]
+struct ShutdownDeadline {
+    at: tokio::time::Instant,
+    wait: Duration,
+}
 
-async fn bounded_shutdown<F, S>(shutdown: F, stopped: S, wait: Duration) -> Option<F::Output>
+struct ShutdownOutput<T> {
+    output: T,
+    deadline: Option<ShutdownDeadline>,
+}
+
+struct ServeOutcome {
+    result: Result<(), Box<dyn std::error::Error>>,
+    deadline: Option<ShutdownDeadline>,
+}
+
+fn graceful_shutdown_wait(database: &DatabaseConfig) -> Duration {
+    Duration::from_secs(fixed::FEED_MAX_WAIT_S + 5)
+        + Duration::from_millis(database.lock_timeout_ms).saturating_mul(4)
+        + Duration::from_millis(database.acquire_timeout_ms).saturating_mul(6)
+}
+
+fn force_shutdown_exit(wait: Duration) -> ! {
+    tracing::warn!(?wait, "graceful shutdown timed out; forcing exit");
+    std::process::exit(1);
+}
+
+fn require_graceful_shutdown<T>(outcome: Option<T>, wait: Duration) -> T {
+    match outcome {
+        Some(outcome) => outcome,
+        None => force_shutdown_exit(wait),
+    }
+}
+
+async fn bounded_shutdown<F, S>(
+    shutdown: F,
+    stopped: S,
+    wait: Duration,
+) -> Option<ShutdownOutput<F::Output>>
 where
     F: Future,
     S: Future<Output = ()>,
@@ -190,12 +253,28 @@ where
     tokio::pin!(stopped);
     tokio::select! {
         biased;
-        () = stopped => tokio::time::timeout(wait, shutdown).await.ok(),
-        result = &mut shutdown => Some(result),
+        () = stopped => {
+            let deadline = ShutdownDeadline {
+                at: tokio::time::Instant::now() + wait,
+                wait,
+            };
+            tokio::time::timeout_at(deadline.at, shutdown)
+                .await
+                .ok()
+                .map(|output| ShutdownOutput {
+                    output,
+                    deadline: Some(deadline),
+                })
+        }
+        output = &mut shutdown => Some(ShutdownOutput {
+            output,
+            deadline: None,
+        }),
     }
 }
 
-async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(config: Config) -> Result<ServeOutcome, Box<dyn std::error::Error>> {
+    let shutdown_wait = graceful_shutdown_wait(&config.database);
     let metrics = telemetry::init_metrics()?;
     let time = Arc::new(TrustedTime::new(
         config.trusted_time.clone(),
@@ -327,16 +406,16 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         // too, with the lock confirmed, then the keeper stops, before the pools close.
         shutdown.await;
         store.close().await;
-        tracing::info!("pubky-dispatch stopped");
         Ok(())
     };
-    match bounded_shutdown(serve, stop_notified, GRACEFUL_SHUTDOWN_WAIT).await {
-        Some(result) => result,
-        None => {
-            tracing::warn!(wait = ?GRACEFUL_SHUTDOWN_WAIT, "graceful shutdown timed out; forcing exit");
-            std::process::exit(1);
-        }
-    }
+    let outcome = require_graceful_shutdown(
+        bounded_shutdown(serve, stop_notified, shutdown_wait).await,
+        shutdown_wait,
+    );
+    Ok(ServeOutcome {
+        result: outcome.output,
+        deadline: outcome.deadline,
+    })
 }
 
 /// Resolves on Ctrl-C or, on Unix, SIGTERM.
@@ -371,16 +450,44 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const CLEANUP_CHILD: &str = "PUBKY_DISPATCH_TEST_CLEANUP_TIMEOUT_CHILD";
+    const RUNTIME_CHILD: &str = "PUBKY_DISPATCH_TEST_RUNTIME_TIMEOUT_CHILD";
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    fn run_child(test: &str, marker: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", &format!("tests::{test}")])
+            .env(marker, "1")
+            .output()
+            .expect("child")
+    }
+
+    fn assert_forced_exit(output: std::process::Output) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains("running 1 test"), "{stdout} {stderr}");
+        assert_eq!(output.status.code(), Some(1), "{stdout} {stderr}");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn test_graceful_shutdown_bound_allows_normal_completion() {
-        let result = bounded_shutdown(
+        let outcome = bounded_shutdown(
             async { Ok::<(), &'static str>(()) },
             std::future::pending(),
             Duration::from_millis(10),
         )
-        .await;
-        assert_eq!(result, Some(Ok(())));
+        .await
+        .expect("completed");
+        assert_eq!(outcome.output, Ok(()));
+        assert!(outcome.deadline.is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -391,18 +498,19 @@ mod tests {
             Duration::from_millis(10),
         )
         .await;
-        assert_eq!(result, None);
+        assert!(result.is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_graceful_shutdown_bound_propagates_errors() {
-        let result = bounded_shutdown(
+        let outcome = bounded_shutdown(
             async { Err::<(), _>("inner error") },
             std::future::pending(),
             Duration::from_millis(10),
         )
-        .await;
-        assert_eq!(result, Some(Err("inner error")));
+        .await
+        .expect("completed");
+        assert_eq!(outcome.output, Err("inner error"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -417,6 +525,94 @@ mod tests {
             Duration::from_millis(30),
         )
         .await;
-        assert_eq!(result, None);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_graceful_shutdown_wait_defaults() {
+        assert_eq!(
+            graceful_shutdown_wait(&DatabaseConfig::default()),
+            Duration::from_secs(100)
+        );
+    }
+
+    #[test]
+    fn test_graceful_shutdown_wait_uses_database_timeouts() {
+        let database = DatabaseConfig {
+            lock_timeout_ms: 1_000,
+            acquire_timeout_ms: 2_000,
+            ..DatabaseConfig::default()
+        };
+        assert_eq!(graceful_shutdown_wait(&database), Duration::from_secs(46));
+    }
+
+    #[test]
+    fn test_graceful_shutdown_timeout_exits_nonzero() {
+        if std::env::var_os(CLEANUP_CHILD).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                tokio::time::pause();
+                let wait = Duration::from_millis(10);
+                let outcome =
+                    bounded_shutdown(std::future::pending::<()>(), std::future::ready(()), wait)
+                        .await;
+                require_graceful_shutdown(outcome, wait);
+            });
+            return;
+        }
+        assert_forced_exit(run_child(
+            "test_graceful_shutdown_timeout_exits_nonzero",
+            CLEANUP_CHILD,
+        ));
+    }
+
+    #[test]
+    fn test_runtime_teardown_timeout_exits_nonzero() {
+        if std::env::var_os(RUNTIME_CHILD).is_some() {
+            let runtime = test_runtime();
+            let wait = Duration::from_millis(25);
+            let outcome = runtime.block_on(bounded_shutdown(
+                async {
+                    let _blocking = tokio::task::spawn_blocking(std::thread::park);
+                    Ok::<(), Box<dyn std::error::Error>>(())
+                },
+                std::future::ready(()),
+                wait,
+            ));
+            let outcome = require_graceful_shutdown(outcome, wait);
+            let _ = finish_runtime(runtime, outcome.output, outcome.deadline);
+            return;
+        }
+        assert_forced_exit(run_child(
+            "test_runtime_teardown_timeout_exits_nonzero",
+            RUNTIME_CHILD,
+        ));
+    }
+
+    #[test]
+    fn test_runtime_teardown_allows_quick_blocking_work() {
+        let runtime = test_runtime();
+        let finished = Arc::new(AtomicBool::new(false));
+        let blocking_finished = finished.clone();
+        let wait = Duration::from_secs(1);
+        let outcome = runtime.block_on(bounded_shutdown(
+            async {
+                let _blocking = tokio::task::spawn_blocking(move || {
+                    blocking_finished.store(true, Ordering::Release);
+                });
+                Ok::<(), Box<dyn std::error::Error>>(())
+            },
+            std::future::ready(()),
+            wait,
+        ));
+        let outcome = require_graceful_shutdown(outcome, wait);
+        assert_eq!(
+            finish_runtime(runtime, outcome.output, outcome.deadline),
+            ExitCode::SUCCESS
+        );
+        assert!(finished.load(Ordering::Acquire));
     }
 }

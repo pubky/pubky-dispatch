@@ -558,13 +558,21 @@ mod tests {
             .expect("listener");
         let address = listener.local_addr().expect("address");
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let mut server = tokio::spawn(serve(
-            listener,
-            router(recorder.clone(), ProxyConfig::default()),
-            async move {
-                let _ = shutdown_rx.await;
-            },
-        ));
+        let request_started = Arc::new(tokio::sync::Notify::new());
+        let started = request_started.clone();
+        let router =
+            router(recorder.clone(), ProxyConfig::default()).layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let started = started.clone();
+                    async move {
+                        started.notify_one();
+                        next.run(request).await
+                    }
+                },
+            ));
+        let mut server = tokio::spawn(serve(listener, router, async move {
+            let _ = shutdown_rx.await;
+        }));
 
         let mut client = timeout(
             Duration::from_secs(1),
@@ -579,7 +587,9 @@ mod tests {
             )
             .await
             .expect("headers");
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        timeout(Duration::from_secs(1), request_started.notified())
+            .await
+            .expect("request start");
         shutdown_tx.send(()).expect("shutdown");
 
         assert!(
