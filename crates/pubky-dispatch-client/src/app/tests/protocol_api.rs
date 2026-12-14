@@ -2304,6 +2304,95 @@ async fn test_send_refused_invite_code_resends_the_same_envelope_without_it() {
     );
 }
 
+/// An admitted sender's append that presents a live invite code is answered `append`, and
+/// the request the same try then makes to `retried`, which presents the code too, is
+/// refused `403 not_admitted`, as when the code runs out or expires in between: the code is
+/// dropped there as well, and the next flush sends the message without it (Dispatch spec 11).
+async fn refused_on_the_retry_in_the_try(append: ErrorCode, current: Value, retried: &str) {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let alice = p.alice.identity().public();
+    shop.invite(&alice).await.unwrap();
+    // The first message reads bob's directory and delivers alice's `identity.json`, so the
+    // next try's first request to bob's Dispatch is its append.
+    let (_, delivery) = wallet.send(Pair::note(&p.bob, "one")).await.unwrap();
+    assert!(
+        matches!(delivery, Delivery::Accepted { .. }),
+        "{delivery:?}"
+    );
+    let transport = record_bob(&p);
+    let code = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
+    p.bob.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: append,
+        current,
+    });
+    p.bob.dispatch().fail_next(Fault::Error {
+        path: retried.into(),
+        code: ErrorCode::NotAdmitted,
+        current: json!(null),
+    });
+
+    let from = transport.requests().len();
+    let mut two = Pair::note(&p.bob, "two");
+    two.invite_code = Some(code.code.clone());
+    let (msg_id, delivery) = wallet.send(two).await.unwrap();
+    assert!(queued_with(&delivery, "not_admitted"), "{delivery:?}");
+    assert!(p.bob.dispatch().lock().faults.is_empty());
+    let tried = transport.requests().split_off(from);
+    let [append] = tried
+        .iter()
+        .filter(|r| is_append(r))
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert!(presents_code(append), "the append presented it");
+    let refused = tried.last().unwrap();
+    assert!(
+        refused.path_and_query.contains(retried),
+        "{}",
+        refused.path_and_query
+    );
+    assert!(presents_code(refused), "the retried request presented it");
+    assert_eq!(
+        wallet.outbox_record(&msg_id).await.unwrap().invite_code(),
+        None
+    );
+
+    let from = transport.requests().len();
+    let report = wallet.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![msg_id.clone()], "{report:?}");
+    let later = transport.requests().split_off(from);
+    assert!(later.iter().any(is_append));
+    assert!(
+        !later.iter().any(presents_code),
+        "no later request presents it"
+    );
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 2);
+    assert_eq!(p.bob.dispatch().invite_uses_left(&code.code), Some(1));
+}
+
+/// The directory read of the reseal after `409 stale_key` drops a code it presented and
+/// was refused for (Dispatch spec 11).
+#[tokio::test]
+async fn test_send_reseal_refused_with_invite_code_goes_without_it() {
+    refused_on_the_retry_in_the_try(ErrorCode::StaleKey, json!(null), "/directory").await;
+}
+
+/// The delivery of the own `identity.json` again after `409 identity_needed` drops a code
+/// it presented and was refused for (Dispatch spec 11).
+#[tokio::test]
+async fn test_send_identity_redelivery_refused_with_invite_code_goes_without_it() {
+    refused_on_the_retry_in_the_try(
+        ErrorCode::IdentityNeeded,
+        json!({"version": null}),
+        "/peers",
+    )
+    .await;
+}
+
 /// Answers that say nothing about the code keep it: each leaves the message queued with its
 /// code, and the try then accepted still presents it (Dispatch spec 11).
 #[tokio::test]
