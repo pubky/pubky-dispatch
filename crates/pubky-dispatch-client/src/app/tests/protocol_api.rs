@@ -2113,6 +2113,233 @@ async fn test_scripted_inbox_invitations_reach_both_targets_and_a_restored_walle
     assert!(queued_with(&sent, "not_admitted"), "{sent:?}");
 }
 
+/// Whether `request` presents an invite code (Dispatch wire 7.4.3).
+fn presents_code(request: &crate::transport::Request) -> bool {
+    request
+        .header(pubky_dispatch_core::http::header::INVITE_CODE)
+        .is_some()
+}
+
+/// Bob's Dispatch, routed through a transport that records its requests.
+fn record_bob(p: &Pair) -> Arc<crate::transport::MockTransport> {
+    let transport = p.bob.dispatch().transport();
+    p.router.add(BOB_ORIGIN, transport.clone());
+    transport
+}
+
+/// A stranger whose invite code is used up is refused, and its later tries present no code:
+/// once the recipient admits it, the message goes by ordinary admission, with no invitation
+/// reference (Dispatch spec 11).
+#[tokio::test]
+async fn test_send_refused_invite_code_goes_without_it_once_admitted() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let mut phone = p.join(&p.carol, "phone", &protocol).await;
+    let transport = record_bob(&p);
+    let code = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
+    let mut first = Pair::note(&p.bob, "order");
+    first.invite_code = Some(code.code.clone());
+    let (_, delivery) = wallet.send(first).await.unwrap();
+    assert!(
+        matches!(delivery, Delivery::Accepted { .. }),
+        "{delivery:?}"
+    );
+    assert_eq!(p.bob.dispatch().invite_uses_left(&code.code), Some(0));
+
+    let from = transport.requests().len();
+    let mut late = Pair::note(&p.bob, "late");
+    late.invite_code = Some(code.code.clone());
+    let (msg_id, delivery) = phone.send(late).await.unwrap();
+    assert!(queued_with(&delivery, "not_admitted"), "{delivery:?}");
+    let refused = transport.requests().split_off(from);
+    assert!(
+        refused.last().is_some_and(presents_code),
+        "the refused request presented the code"
+    );
+    assert_eq!(
+        phone.outbox_record(&msg_id).await.unwrap().invite_code(),
+        None
+    );
+
+    let carol = p.carol.identity().public();
+    shop.invite(&carol).await.unwrap();
+    let from = transport.requests().len();
+    let report = phone.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![msg_id.clone()], "{report:?}");
+    assert_eq!(p.bob.dispatch().entries_from(&carol), 1);
+    let later = transport.requests().split_off(from);
+    assert!(!later.is_empty());
+    assert!(
+        !later.iter().any(presents_code),
+        "no later request presents it"
+    );
+    shop.receive(None).await.unwrap();
+    let seen = protocol.seen();
+    let received = seen.iter().find(|s| s.msg_id == msg_id).unwrap();
+    assert_eq!(received.invite_code_hash, None);
+}
+
+/// An admitted sender whose append is refused for a used-up code sends the same envelope
+/// again without the code, and it is accepted (Dispatch spec 11).
+#[tokio::test]
+async fn test_send_refused_invite_code_resends_the_same_envelope_without_it() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let transport = record_bob(&p);
+    let code = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
+    let mut first = Pair::note(&p.bob, "order");
+    first.invite_code = Some(code.code.clone());
+    let (_, delivery) = wallet.send(first).await.unwrap();
+    assert!(
+        matches!(delivery, Delivery::Accepted { .. }),
+        "{delivery:?}"
+    );
+
+    // The reply grant admits alice, but an append that presents a used-up code is refused
+    // (Dispatch spec 7, Redeeming).
+    let appends = |from: usize| -> Vec<crate::transport::Request> {
+        transport
+            .requests()
+            .split_off(from)
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path_and_query.contains("/inbox"))
+            .collect()
+    };
+    let from = transport.requests().len();
+    let mut again = Pair::note(&p.bob, "again");
+    again.invite_code = Some(code.code.clone());
+    let (msg_id, delivery) = wallet.send(again).await.unwrap();
+    assert!(queued_with(&delivery, "not_admitted"), "{delivery:?}");
+    let [refused] = appends(from).try_into().unwrap();
+    assert!(presents_code(&refused));
+    assert_eq!(
+        wallet.outbox_record(&msg_id).await.unwrap().invite_code(),
+        None
+    );
+
+    let from = transport.requests().len();
+    let report = wallet.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![msg_id.clone()], "{report:?}");
+    let [accepted] = appends(from).try_into().unwrap();
+    assert!(!presents_code(&accepted));
+    assert_eq!(accepted.body, refused.body, "the same envelope");
+    assert_eq!(
+        p.bob.dispatch().entries_from(&p.alice.identity().public()),
+        2
+    );
+}
+
+/// Answers that say nothing about the code keep it: each leaves the message queued with its
+/// code, and the try then accepted still presents it (Dispatch spec 11).
+#[tokio::test]
+async fn test_send_invite_code_is_kept_after_other_answers() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let mut phone = p.join(&p.carol, "phone", &protocol).await;
+    let code = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
+    let mut note = Pair::note(&p.bob, "order");
+    note.invite_code = Some(code.code.clone());
+    let msg_id = phone
+        .queue_signed(phone.sign_message(note).unwrap())
+        .await
+        .unwrap();
+    let error = |path: &str, code: ErrorCode| Fault::Error {
+        path: path.into(),
+        code,
+        current: json!(null),
+    };
+    for fault in [
+        error("/peers", ErrorCode::Unavailable),
+        error("/peers", ErrorCode::Staged),
+        error("/peers", ErrorCode::NotCurrent),
+        Fault::Unreachable {
+            path: "/peers".into(),
+            after: 0,
+        },
+        error("/inbox", ErrorCode::Unavailable),
+        error("/inbox", ErrorCode::Moved),
+    ] {
+        let label = format!("{fault:?}");
+        p.bob.dispatch().fail_next(fault);
+        let delivery = phone.flush_message(&msg_id).await.unwrap();
+        assert!(
+            matches!(delivery, Some(Delivery::Queued { .. })),
+            "{label}: {delivery:?}"
+        );
+        assert!(p.bob.dispatch().lock().faults.is_empty(), "{label}");
+        assert_eq!(
+            phone.outbox_record(&msg_id).await.unwrap().invite_code(),
+            Some(code.code.as_str()),
+            "{label}"
+        );
+    }
+    let delivery = phone.flush_message(&msg_id).await.unwrap();
+    assert!(
+        matches!(delivery, Some(Delivery::Accepted { .. })),
+        "{delivery:?}"
+    );
+    assert_eq!(p.bob.dispatch().invite_uses_left(&code.code), Some(0));
+    shop.receive(None).await.unwrap();
+    let seen = protocol.seen();
+    let received = seen.iter().find(|s| s.msg_id == msg_id).unwrap();
+    assert_eq!(received.invite_code_hash, Some(code.code_hash));
+}
+
+/// A `403 not_admitted` to a request that didn't present the code keeps it: no request of a
+/// message to the own identity presents one (Dispatch spec 11).
+#[tokio::test]
+async fn test_send_invite_code_is_kept_when_the_refused_request_carried_none() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let _phone = p.join(&p.alice, "phone", &protocol).await;
+    // Alice's own Dispatch, routed through a transport that records its requests.
+    let transport = p.alice.dispatch().transport();
+    p.router.add(DISPATCH_ORIGIN, transport.clone());
+    let code = wallet
+        .register_invite_code(START + DAY_MS, 1)
+        .await
+        .unwrap();
+    let mut body = Map::new();
+    body.insert("text".into(), json!("to my other app"));
+    let mut notice = OutgoingMessage::new(p.alice.identity().public(), "sample.notice", body);
+    notice.invite_code = Some(code.code.clone());
+    p.alice.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::NotAdmitted,
+        current: json!(null),
+    });
+    let from = transport.requests().len();
+    let (msg_id, delivery) = wallet.send(notice).await.unwrap();
+    assert!(
+        matches!(
+            delivery,
+            Delivery::Queued {
+                undeliverable_reason: Some(crate::app::UndeliverableReason::NotAdmitted),
+                ..
+            }
+        ),
+        "{delivery:?}"
+    );
+    assert!(p.alice.dispatch().lock().faults.is_empty());
+    let sent = transport.requests().split_off(from);
+    assert!(
+        sent.iter()
+            .any(|r| r.method == "POST" && r.path_and_query.contains("/inbox")),
+        "the append went to the own Dispatch"
+    );
+    assert!(!sent.iter().any(presents_code));
+    assert_eq!(
+        wallet.outbox_record(&msg_id).await.unwrap().invite_code(),
+        Some(code.code.as_str())
+    );
+}
+
 #[tokio::test]
 async fn test_peer_removal_precedes_replayed_grants_until_the_feed_catches_up() {
     use pubky_dispatch_core::admission::PeerReason;
