@@ -1236,7 +1236,7 @@ impl App {
         let reason = KeptBatchDrop::Refused {
             code: code.as_str().to_owned(),
         };
-        self.end_dropped_holds(id, pending, &mut tx).await?;
+        self.end_dropped_holds(id, pending, None, &mut tx).await?;
         self.end_kept_batch(id, pending, Ended::Dropped(reason), &mut tx)?;
         let to = self.batch_owners(pending);
         self.keep_duty_for(
@@ -1426,7 +1426,7 @@ impl App {
                         code: code.as_str().to_owned(),
                     };
                     let mut tx = self.tx()?;
-                    self.end_dropped_holds(id, pending, &mut tx).await?;
+                    self.end_dropped_holds(id, pending, None, &mut tx).await?;
                     self.end_kept_batch(id, pending, Ended::Dropped(reason), &mut tx)?;
                     self.commit(tx).await?;
                 }
@@ -1664,16 +1664,23 @@ impl App {
         &self,
         batch_id: &[u8; 16],
         pending: &PendingBatch,
+        retained: Option<&[([u8; 16], PendingBatch)]>,
         tx: &mut super::state::Tx,
     ) -> Result<(), AppError> {
         // A batch that queued no message holds none.
         if pending.queued.is_empty() {
             return Ok(());
         }
-        let others: Vec<PendingBatch> = self
-            .kept_batches()
-            .await?
-            .into_iter()
+        let owned;
+        let retained = match retained {
+            Some(retained) => retained,
+            None => {
+                owned = self.kept_batches().await?;
+                &owned
+            }
+        };
+        let others: Vec<&PendingBatch> = retained
+            .iter()
             .filter(|(id, _)| id != batch_id && tx.pending_state(&pending_key(id)) != Some(false))
             .map(|(_, other)| other)
             .collect();

@@ -8594,6 +8594,437 @@ async fn test_never_sent_carry_ignores_expiry() {
     }
 }
 
+async fn expired_after_loss(attempt: bool) {
+    let store = Arc::new(MemoryStore::new());
+    let lost = lost_world(Arc::clone(&store) as Arc<dyn StateStore>).await;
+    let mut app = load_lost(&lost, Arc::clone(&store) as Arc<dyn StateStore>).await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    lost.next.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    let mut batch = kept_peer_batch(carol);
+    if attempt {
+        batch = batch.op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind());
+    }
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    assert!(app.kept_batches().await.unwrap()[0].1.kept_ms.is_some());
+    lost.w
+        .clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
+    lost.next.lock().faults.clear();
+    let (mut app, events) = follow_loss(&lost, store as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    if attempt {
+        assert!(!has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchSignedAgain { .. }
+        )));
+        dropped_with_its_attempt(&mut app).await;
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Dropped {
+                reason: crate::app::KeptBatchDrop::Uncertain,
+                ..
+            })
+        ));
+        assert_eq!(
+            lost
+                .next
+                .applied()
+                .iter()
+                .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+                .count(),
+            0
+        );
+    } else {
+        assert!(has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchSignedAgain { batch_id, .. } if *batch_id == id
+        )));
+        assert!(!has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchDropped { .. }
+        )));
+        assert_eq!(
+            lost
+                .next
+                .applied()
+                .iter()
+                .filter(|op| {
+                    op.body().generation == 2
+                        && matches!(op.body().kind, OpKind::AllowPut { pubky, .. } if pubky == carol)
+                })
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_expired_after_loss_non_attempt_signs_again() {
+    expired_after_loss(false).await;
+}
+
+#[tokio::test]
+async fn test_expired_after_loss_attempt_drops_uncertain() {
+    expired_after_loss(true).await;
+}
+
+async fn applied_received_attempt(
+    w: &World,
+    app: &mut App,
+) -> (
+    crate::app::state::PendingEffect,
+    pubky_dispatch_core::message::Message,
+    [u8; 16],
+) {
+    let (_, message) = w.note(app.app_id(), "before");
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.receive(None).await.is_err());
+    let mut effect = app.state.pending_effect.clone().unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.delete(crate::app::state::key::PENDING_EFFECT).unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.pending_effect = None;
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(OpKind::AllowPut {
+                    pubky: w.bob.public(),
+                    reason: PeerReason::Reply,
+                })
+                .op(attempt.kind()),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    effect.body = pending.body.clone();
+    effect.kept_ms = pending.kept_ms.unwrap();
+    let wire = crate::client::Batch::from_body(effect.body.clone())
+        .unwrap()
+        .id()
+        .unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.delete(&crate::app::batch::pending_key(&id)).unwrap();
+    tx.delete(crate::app::state::key::PENDING_EFFECT).unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.pending_effect = None;
+    (effect, message, wire)
+}
+
+async fn stage_cooperative_effect(
+    w: &World,
+    router: &Router,
+    app: &mut App,
+    effect: crate::app::state::PendingEffect,
+    wire: [u8; 16],
+    gap: bool,
+) -> Arc<ScriptedDispatch> {
+    if gap {
+        app.set_multi_device(true).await.unwrap();
+        w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            cursor_hold_ms: 0,
+            at_head: true,
+            per_request: 1000,
+        }));
+        for _ in 0..3 {
+            w.dispatch
+                .app_op(&app_keys("wallet"), OpKind::DenyPut { pubky: [9; 32] })
+                .unwrap();
+        }
+        for _ in 0..6 {
+            app.receive(None).await.unwrap();
+            if app.chain_gap() {
+                break;
+            }
+            for _ in 0..3 {
+                w.dispatch
+                    .app_op(&app_keys("wallet"), OpKind::DenyPut { pubky: [9; 32] })
+                    .unwrap();
+            }
+        }
+        assert!(app.chain_gap());
+    } else {
+        w.clock
+            .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
+        w.clock.advance_ms(DAY_MS);
+        w.dispatch
+            .app_op(&app_keys("wallet"), OpKind::DenyPut { pubky: [9; 32] })
+            .unwrap();
+        app.receive(None).await.unwrap();
+        assert!(!app.state.chain.as_ref().unwrap().holds_batch(&wire));
+        assert!(!app.chain_gap());
+    }
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    assert_eq!(
+        app.check_for_move().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::state::key::PENDING_EFFECT, &effect)
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.pending_effect = Some(effect);
+    publish_at(
+        w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    next
+}
+
+#[tokio::test]
+async fn test_expired_cooperative_effect_parks_uncertain_without_rebuild() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let (effect, message, wire) = applied_received_attempt(&w, &mut app).await;
+    let next = stage_cooperative_effect(&w, &router, &mut app, effect.clone(), wire, false).await;
+    let built = w.protocol.received.lock().unwrap().len();
+
+    let mut events = app.receive(None).await.unwrap().events;
+    events.extend(app.receive(None).await.unwrap().events);
+    let seq = effect.seq;
+    assert!(has(&events, |event| matches!(
+        event,
+        AppEvent::Parked { seq: s, reason: ParkReason::Uncertain, .. } if *s == seq
+    )));
+    assert!(has(&events, |event| matches!(
+        event,
+        AppEvent::EffectUncertain { seq: s, attempts, .. }
+            if *s == seq && *attempts == vec![crate::app::ClaimAttempt {
+                claim_key: CLAIM,
+                attempt_id: ATTEMPT,
+            }]
+    )));
+    assert!(!received(&events, seq));
+    assert_eq!(w.protocol.received.lock().unwrap().len(), built);
+    assert_eq!(reply_grants_at(&next), 0);
+    assert_eq!(
+        app.stored_at(seq).map(|stored| stored.reason),
+        Some(ParkReason::Uncertain)
+    );
+    assert!(app.cursor().seq >= seq);
+    assert!(app.state.pending_effect.is_none());
+    assert!(
+        app.reader()
+            .exists(&crate::app::state::key::processed(
+                &effect.sender,
+                &effect.msg_id
+            ))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        next.applied()
+            .iter()
+            .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+            .count(),
+        0
+    );
+    resend_is_a_duplicate(&w, &mut app, &next, &message).await;
+}
+
+#[tokio::test]
+async fn test_chain_gap_cooperative_effect_settles_imported_proof() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let (effect, _message, wire) = applied_received_attempt(&w, &mut app).await;
+    let next = stage_cooperative_effect(&w, &router, &mut app, effect.clone(), wire, true).await;
+    let built = w.protocol.received.lock().unwrap().len();
+
+    let mut events = app.receive(None).await.unwrap().events;
+    events.extend(app.receive(None).await.unwrap().events);
+    assert!(received(&events, effect.seq));
+    assert_eq!(w.protocol.received.lock().unwrap().len(), built);
+    assert_eq!(reply_grants_at(&next), 0);
+    assert!(app.state.pending_effect.is_none());
+    assert!(app.cursor().seq >= effect.seq);
+}
+
+#[tokio::test]
+async fn test_chain_gap_cooperative_effect_stale_generation_rebuilds_once() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    app.set_multi_device(true).await.unwrap();
+    w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        cursor_hold_ms: 0,
+        at_head: true,
+        per_request: 1000,
+    }));
+    for _ in 0..3 {
+        w.dispatch
+            .app_op(&app_keys("wallet"), OpKind::DenyPut { pubky: [9; 32] })
+            .unwrap();
+    }
+    for _ in 0..6 {
+        app.receive(None).await.unwrap();
+        if app.chain_gap() {
+            break;
+        }
+        for _ in 0..3 {
+            w.dispatch
+                .app_op(&app_keys("wallet"), OpKind::DenyPut { pubky: [9; 32] })
+                .unwrap();
+        }
+    }
+    assert!(app.chain_gap());
+    // This entry is beyond the checkpoint and can be built again at the next service.
+    w.note(app.app_id(), "after the gap");
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.receive(None).await.is_err());
+    let effect = app.state.pending_effect.clone().unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.delete(crate::app::state::key::PENDING_EFFECT).unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.pending_effect = None;
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    assert_eq!(
+        app.check_for_move().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::state::key::PENDING_EFFECT, &effect)
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.pending_effect = Some(effect.clone());
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    for _ in 0..6 {
+        if app.follow_provider().await.unwrap() == ProviderStatus::Current {
+            break;
+        }
+    }
+    next.fail_next(Fault::Error {
+        path: "ops".into(),
+        code: ErrorCode::StaleGeneration,
+        current: json!(null),
+    });
+    let built = w.protocol.received.lock().unwrap().len();
+
+    let mut events = app.receive(None).await.unwrap().events;
+    events.extend(app.receive(None).await.unwrap().events);
+    assert!(received(&events, effect.seq));
+    assert_eq!(w.protocol.received.lock().unwrap().len(), built + 1);
+    assert_eq!(reply_grants_at(&next), 1);
+    assert_eq!(
+        next.applied()
+            .iter()
+            .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+            .count(),
+        0
+    );
+    assert!(app.state.pending_effect.is_none());
+}
+
+#[tokio::test]
+async fn test_gap_free_in_window_cooperative_effect_rebuilds_once() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    w.note(app.app_id(), "before");
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.receive(None).await.is_err());
+    let effect = app.state.pending_effect.clone().unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.delete(crate::app::state::key::PENDING_EFFECT).unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.pending_effect = None;
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    assert_eq!(
+        app.check_for_move().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::state::key::PENDING_EFFECT, &effect)
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.pending_effect = Some(effect.clone());
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    let built = w.protocol.received.lock().unwrap().len();
+
+    let mut events = app.receive(None).await.unwrap().events;
+    events.extend(app.receive(None).await.unwrap().events);
+    assert!(received(&events, effect.seq));
+    assert_eq!(w.protocol.received.lock().unwrap().len(), built + 1);
+    assert_eq!(reply_grants_at(&next), 1);
+    assert!(app.state.pending_effect.is_none());
+    assert!(app.cursor().seq >= effect.seq);
+}
+
 async fn applied_attempt_chain(w: &World, app: &mut App) -> ([u8; 16], [u8; 32], [u8; 16]) {
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     w.dispatch

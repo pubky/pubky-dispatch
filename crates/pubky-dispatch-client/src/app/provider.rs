@@ -1449,11 +1449,12 @@ impl App {
     ///
     /// Known-applied received effects complete first in [`App::complete_applied_effect`],
     /// before the caller starts this lifecycle transaction.
-    /// - **`pending/effect`:** still unanswered, it goes after a loss and its entry is read
-    ///   again; an attempt in it is never signed again.
-    /// - **`opq/<batch_id>`:** applied, what it settles commits and it goes. A sent batch past
-    ///   its answer window is dropped uncertain; otherwise its operations are signed again for
-    ///   the new generation, their bytes under a new wire batch ID, and stay kept under the ID
+    /// - **`pending/effect`:** a conclusive, gap-free read to the end rebuilds it; a gap or
+    ///   expired answer keeps it for the ordinary effect resume after the switch. After a loss
+    ///   it goes, and an attempt in it is dropped, never signed again.
+    /// - **`opq/<batch_id>`:** applied, what it settles commits and it goes. Except after a loss,
+    ///   a sent batch past its answer window is dropped uncertain; otherwise its operations are
+    ///   signed again for the new generation, their bytes under a new wire batch ID, and stay kept under the ID
     ///   the batch was first kept under (`kept.rs`), sent with the next write. In reconcile mode
     ///   one holding an `attempt` instead goes without re-signing, uncertain when its original
     ///   send leaves its outcome unknown and unsent when proven not applied, reported with its
@@ -1482,6 +1483,8 @@ impl App {
         // An unknown effect keeps the existing resend/loss behavior (Dispatch spec 12.5, 12.6).
         if let Some(pending) = self.state.pending_effect.clone()
             && !resend_first
+            && (carry != Carry::ReadToEnd
+                || !self.chain_gap() && answer_decides(Some(pending.kept_ms)))
         {
             tx.delete(key::PENDING_EFFECT)?;
             self.state.pending_effect = None;
@@ -1490,7 +1493,8 @@ impl App {
                 self.attempts_dropped(&Batch::from_body(pending.body.clone())?, to, tx)?;
             }
         }
-        for (id, pending) in self.kept_batches().await? {
+        let retained = self.kept_batches().await?;
+        for (id, pending) in &retained {
             let kept = Batch::from_body(pending.body.clone())?;
             // The chain holds the batch ID its bytes carry, which signing it again changed;
             // it stays kept under the ID it was first kept under (`kept.rs`).
@@ -1498,22 +1502,24 @@ impl App {
                 .id()
                 .is_some_and(|wire| self.applied_by_old_service(&wire))
             {
-                self.settle_kept_batch(&id, &pending, lists, tx).await?;
-                events.push(AppEvent::KeptBatchApplied { batch_id: id });
+                self.settle_kept_batch(id, pending, lists, tx).await?;
+                events.push(AppEvent::KeptBatchApplied { batch_id: *id });
                 continue;
             }
             // A batch never sent has no answer to wait for: it is signed again for the new
             // generation, and sent as a first send, its old bytes never resent.
             let never_sent = pending.kept_ms.is_none();
-            if !never_sent && !answer_decides(pending.kept_ms) {
-                self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
+            if carry != Carry::AfterLoss && !never_sent && !answer_decides(pending.kept_ms) {
+                self.kept_batch_dropped_from(id, pending, &kept, Some(&retained), tx)
+                    .await?;
                 continue;
             }
             // A displaced record replacement only needs its original answer. A lost
             // provider's missing proof cannot establish that it refused the write.
             if (resend_first || pending.record_deletion.is_some()) && !never_sent {
                 if pending.record_deletion.is_some() && carry == Carry::AfterLoss {
-                    self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
+                    self.kept_batch_dropped_from(id, pending, &kept, Some(&retained), tx)
+                        .await?;
                 }
                 continue;
             }
@@ -1522,7 +1528,8 @@ impl App {
                 matches!(kind, OpKind::Claim(claim) if claim.kind == ClaimType::Attempt)
             });
             if carry == Carry::AfterLoss && attempts {
-                self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
+                self.kept_batch_dropped_from(id, pending, &kept, Some(&retained), tx)
+                    .await?;
                 continue;
             }
             if !attempts_in(&kept).is_empty() && self.reconcile_mode() {
@@ -1534,7 +1541,8 @@ impl App {
                     },
                     ..pending.clone()
                 };
-                self.kept_batch_dropped(&id, &dropped, &kept, tx).await?;
+                self.kept_batch_dropped_from(id, &dropped, &kept, Some(&retained), tx)
+                    .await?;
                 continue;
             }
             let signed = self.sign_ops(ops, None)?;
@@ -1545,9 +1553,9 @@ impl App {
             let mut renewed = pending.clone();
             renewed.body = signed.body().to_vec();
             renewed.kept_ms = None;
-            Self::keep_signed_again(&id, &renewed, tx)?;
+            Self::keep_signed_again(id, &renewed, tx)?;
             events.push(AppEvent::KeptBatchSignedAgain {
-                batch_id: id,
+                batch_id: *id,
                 wire_batch_id,
             });
         }
@@ -1566,7 +1574,19 @@ impl App {
         batch: &Batch,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        self.end_dropped_holds(id, pending, tx).await?;
+        self.kept_batch_dropped_from(id, pending, batch, None, tx)
+            .await
+    }
+
+    async fn kept_batch_dropped_from(
+        &mut self,
+        id: &[u8; 16],
+        pending: &super::batch::PendingBatch,
+        batch: &Batch,
+        retained: Option<&[([u8; 16], super::batch::PendingBatch)]>,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        self.end_dropped_holds(id, pending, retained, tx).await?;
         let reason = if pending.kept_ms.is_some() {
             KeptBatchDrop::Uncertain
         } else {
