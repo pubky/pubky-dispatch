@@ -183,7 +183,19 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   survives an older owner layer and the owner can save its evidence again. A
   compatible applied write, owner release, loss of write scope, departure, provider
   loss, or a move or key change in place past the delete's generation retires the
-  applicable hold. No hold of an earlier generation is kept: one first seen after the change
+  applicable hold. Every owner-authorized release writes an ended-hold tombstone
+  `holdend/<key>/<generation>/<version>/<item hash>` in the same commit as its
+  deletion receipt and hold removal. A later write can retire the ordinary receipt,
+  but not this tombstone. An in-place restore coalesces identical layer and local
+  release receipts and refuses conflicting ones. A backed-up hold with a matching
+  local receipt or tombstone but no local hold or pending observation stays released,
+  and its receipt is restored without reviving a completed duty. An exact local
+  receipt keeps its own generation and sequence; only a tombstone without one
+  synthesizes a receipt from the backed-up hold. Every same-installation restore
+  preserves these tombstones, including a restore of a hold-free backup. Tombstones
+  belong only to that installation and deletion ID and are not carried into a fresh
+  restore. Kept batch ends supply settlement and cursor evidence, never release evidence.
+  No hold of an earlier generation is kept: one first seen after the change
   ends at its observation, one met by a try ends there, and one still waiting for its first
   observation is left for it and ends at the owner's answer. A restore keeps such a hold
   only to end it so: it protects no position and waits for no cursor. A second delete of the key
@@ -304,8 +316,8 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   restore undoes or repeats either; an `out/`, `sent/` or `sentt/` record that doesn't read, sits under
   another message's key or disagrees with its message's outbox record is deleted; an
   `outgone/` mark whose time doesn't read is written again. A store deletes by prefix, so
-  the wipe that leaves those four prefixes is every other prefix spelled out, about 130 KiB
-  of deletes (`Tx::delete_all_but`). Every restore pays them, a fresh one deleting the four
+  the wipe that leaves those five prefixes is every other prefix spelled out, about 200 KiB
+  of deletes (`Tx::delete_all_but`). Every restore pays them, a fresh one deleting the five
   as well, so a backup that passes its own check fits in place when the store adds nothing;
   what the store adds (its holds, a restore hold per newly held message, the
   `MessagesHeldAtRestore` duty events naming them, its duty events and owed
