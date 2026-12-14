@@ -61,6 +61,13 @@
 //! flush, without another try: plaintext at rest has a firm bound, and a forward jump of
 //! the clock shorter than that still deletes nothing. A failed message
 //! is forgotten, plaintext and all, after the retention of sent messages.
+//!
+//! A try that presented the message's invite code on a request answered `403 not_admitted`
+//! (the delivery of the own `identity.json`, the directory read or the append) drops the
+//! code, in the commit that counts that answer: later tries present none and rely on
+//! ordinary admission, with the same envelope (Dispatch spec 11). A refusal of a request
+//! that didn't present it, such as any request of a message to the own identity, and every
+//! other answer keep it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -867,6 +874,9 @@ pub struct OutgoingMessage {
     /// Whether the Dispatch pushes it (Dispatch spec 5.1 `notify`).
     pub notify: bool,
     /// An invite code that admits the app at the recipient's Dispatch (Dispatch spec 7).
+    /// Tries to another identity present it until its inbox accepts the message, or a
+    /// request that presented it is answered `403 not_admitted`: the queued message then
+    /// presents it no more, and goes only by ordinary admission (Dispatch spec 11).
     pub invite_code: Option<String>,
     /// The shared record write that goes with it.
     pub record: Option<RecordJob>,
@@ -1050,7 +1060,9 @@ pub enum Delivery {
 #[non_exhaustive]
 pub enum UndeliverableReason {
     /// `403 not_admitted`: the recipient doesn't admit the sender, until it adds a kept peer
-    /// or an invite (Dispatch spec 7).
+    /// or an invite (Dispatch spec 7). A message whose invite code a request presented when
+    /// it was answered so presents the code no more: later tries go by ordinary admission
+    /// (Dispatch spec 11).
     NotAdmitted,
     /// `403 not_current`: the sender's own certificate isn't current, until a renewal makes
     /// it current again (Dispatch wire 3.8). Nothing about the recipient.
@@ -1442,6 +1454,12 @@ impl OutboxItem {
     #[cfg(test)]
     pub(crate) fn replay_until_ms(&self) -> Option<u64> {
         self.replay_until_ms
+    }
+
+    /// The invite code the item's tries present, if any.
+    #[cfg(test)]
+    pub(crate) fn invite_code(&self) -> Option<&str> {
+        self.invite_code.as_deref()
     }
 
     /// End the reply grant the delivery owes without writing it
@@ -3850,12 +3868,25 @@ impl App {
         let to = item.to;
         let own = to == self.state.meta.identity;
         let invite = item.invite_code.clone();
+        // Whether this try's requests present the code. Every request whose failure goes
+        // through `failed` goes to the recipient's Dispatch: the delivery of the own
+        // `identity.json`, the directory read or the append. To another identity each of
+        // them carries the code; to the own identity none does (Dispatch wire 7.4.3, 7.4.5,
+        // 7.4.10).
+        let presented = !own && invite.is_some();
         let doc = match self.peer_identity(&to, false).await {
             Ok(doc) => doc,
             Err(error) => return queued_or(error).map(Delivered::Tried),
         };
-        // An answer of the recipient's Dispatch that doesn't verify with the key `doc` names.
-        let failed = |error: AppError| -> Result<Delivered, AppError> {
+        // A failed request of the try. One that presented the code and was answered `403
+        // not_admitted` drops it, as the refusal doesn't say whether the code was at fault
+        // (Dispatch spec 7): `try_item` saves the item with the undeliverable mark in one
+        // commit, and later tries present no code (Dispatch spec 11). An answer of the
+        // recipient's Dispatch that doesn't verify with the key `doc` names is tried again.
+        let failed = |item: &mut OutboxItem, error: AppError| -> Result<Delivered, AppError> {
+            if code_refused(presented, &error) {
+                item.invite_code = None;
+            }
             if is_unverified(&error) {
                 return Ok(Delivered::Unverified {
                     held: Box::new(doc.clone()),
@@ -3874,12 +3905,12 @@ impl App {
                 .deliver_own_identity(&to, invite.as_deref(), false)
                 .await
         {
-            return failed(error);
+            return failed(item, error);
         }
         if item.sealed.is_none()
             && let Err(error) = self.seal(item, invite.as_deref()).await
         {
-            return failed(error);
+            return failed(item, error);
         }
         let mut resealed = 0usize;
         let mut redelivered = false;
@@ -3981,7 +4012,7 @@ impl App {
                         )));
                     }
                     if let Err(error) = self.seal(item, invite.as_deref()).await {
-                        return failed(error);
+                        return failed(item, error);
                     }
                 }
                 Err(AppError::Dispatch(ClientError::Dispatch {
@@ -4002,7 +4033,7 @@ impl App {
                         .deliver_own_identity(&to, invite.as_deref(), true)
                         .await
                     {
-                        return failed(error);
+                        return failed(item, error);
                     }
                 }
                 Err(AppError::Dispatch(ClientError::Dispatch {
@@ -4015,7 +4046,7 @@ impl App {
                     self.mark_directory_stale(&to).await?;
                     return Ok(Delivered::Tried(Tried::Queued("moved".into())));
                 }
-                Err(error) => return failed(error),
+                Err(error) => return failed(item, error),
             }
         }
     }
@@ -4362,7 +4393,8 @@ fn is_local(error: &AppError) -> bool {
 /// `503`, a refusal of the app's rules that may lift). `403 not_admitted` and `403
 /// not_current` stay queued for a bounded time: admission changes when the counterparty adds
 /// a kept peer or an invite (Dispatch spec 7), and a renewal makes a certificate current again
-/// (Dispatch wire 3.8).
+/// (Dispatch wire 3.8). Before mapping a `403 not_admitted` to a request that presented the
+/// message's invite code, the try drops the code ([`code_refused`]).
 fn queued_or(error: AppError) -> Result<Tried, AppError> {
     match &error {
         AppError::Alarm(_) | AppError::Store(_) => Err(error),
@@ -4385,6 +4417,25 @@ fn queued_or(error: AppError) -> Result<Tried, AppError> {
         }
         _ => Ok(Tried::Queued(diagnostic(&error))),
     }
+}
+
+/// Whether a failed request drops the message's invite code from later tries: it
+/// `presented` the code and was answered `403 not_admitted`, which [`queued_or`] keeps
+/// queued. The refusal doesn't say whether the code was at fault, and an append that
+/// presents a code needs a usable one even from an admitted sender (Dispatch spec 7,
+/// Redeeming), so later tries present none and rely on ordinary admission (Dispatch spec
+/// 11). Only a verified answer is a `ClientError::Dispatch`. Every other answer keeps the
+/// code: `503`, `410 moved`, `403 not_current`, a network failure and an answer that
+/// doesn't verify say nothing about it.
+fn code_refused(presented: bool, error: &AppError) -> bool {
+    presented
+        && matches!(
+            error,
+            AppError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::NotAdmitted,
+                ..
+            })
+        )
 }
 
 #[cfg(test)]
@@ -4436,6 +4487,41 @@ mod tests {
             Ok(Tried::Queued(_))
         ));
         assert!(queued_or(AppError::Store(crate::error::StoreError::Unavailable)).is_err());
+    }
+
+    /// Only a `403 not_admitted` to a request that presented the code drops it (Dispatch
+    /// spec 11).
+    #[test]
+    fn test_send_invite_code_is_dropped_only_by_not_admitted_with_it() {
+        let dispatch = |code: ErrorCode| {
+            AppError::Dispatch(ClientError::Dispatch {
+                status: code.status(),
+                code,
+                message: String::new(),
+                current: Value::Null,
+                known_version: None,
+                retry_after: None,
+            })
+        };
+        assert!(code_refused(true, &dispatch(ErrorCode::NotAdmitted)));
+        assert!(!code_refused(false, &dispatch(ErrorCode::NotAdmitted)));
+        for code in [
+            ErrorCode::NotCurrent,
+            ErrorCode::Staged,
+            ErrorCode::Unavailable,
+            ErrorCode::Moved,
+            ErrorCode::RateLimited,
+        ] {
+            assert!(!code_refused(true, &dispatch(code)), "{code:?}");
+        }
+        assert!(!code_refused(
+            true,
+            &AppError::Transport(crate::error::TransportError::Timeout)
+        ));
+        assert!(!code_refused(
+            true,
+            &AppError::Dispatch(ClientError::BadServiceSignature { status: 403 })
+        ));
     }
 
     /// Every kind of failed try keeps its service's or transport's text cut to the bound,
