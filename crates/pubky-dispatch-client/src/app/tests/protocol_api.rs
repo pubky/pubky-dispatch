@@ -2158,17 +2158,34 @@ async fn test_send_refused_invite_code_goes_without_it_once_admitted() {
     late.invite_code = Some(code.code.clone());
     let (msg_id, delivery) = phone.send(late).await.unwrap();
     assert!(queued_with(&delivery, "not_admitted"), "{delivery:?}");
-    let refused = transport.requests().split_off(from);
+    let tried = transport.requests().split_off(from);
+    let carol = p.carol.identity().public();
+    // Connect requests are off, so the stranger's `identity.json` delivery is the refused
+    // request (Dispatch wire 7.4.5), before any directory read or append.
+    let refused = tried.last().unwrap();
+    assert_eq!(refused.method, "PUT");
     assert!(
-        refused.last().is_some_and(presents_code),
-        "the refused request presented the code"
+        refused.path_and_query.contains("/peers"),
+        "{}",
+        refused.path_and_query
     );
+    assert!(
+        presents_code(refused),
+        "the identity.json delivery presented it"
+    );
+    assert!(
+        !tried
+            .iter()
+            .any(|r| r.method == "GET" && r.path_and_query.contains("/directory")),
+        "no directory read was tried"
+    );
+    assert!(!tried.iter().any(is_append), "no append was tried");
+    assert!(p.bob.dispatch().peer_copy(&carol).is_none());
     assert_eq!(
         phone.outbox_record(&msg_id).await.unwrap().invite_code(),
         None
     );
 
-    let carol = p.carol.identity().public();
     shop.invite(&carol).await.unwrap();
     let from = transport.requests().len();
     let report = phone.flush_outbox().await.unwrap();
