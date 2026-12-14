@@ -454,6 +454,8 @@ mod tests {
 
     const CLEANUP_CHILD: &str = "PUBKY_DISPATCH_TEST_CLEANUP_TIMEOUT_CHILD";
     const RUNTIME_CHILD: &str = "PUBKY_DISPATCH_TEST_RUNTIME_TIMEOUT_CHILD";
+    const PARKED_CHILD: &str = "PUBKY_DISPATCH_TEST_PARKED_CHILD";
+    const CHILD_WAIT: Duration = Duration::from_secs(10);
 
     fn test_runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
@@ -462,12 +464,33 @@ mod tests {
             .expect("runtime")
     }
 
+    fn run_child_with_timeout(test: &str, marker: &str, wait: Duration) -> std::process::Output {
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", &format!("tests::{test}")])
+                .env(marker, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("child");
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            if child.try_wait().expect("child status").is_some() {
+                return child.wait_with_output().expect("child output");
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().expect("kill timed-out child");
+                let output = child.wait_with_output().expect("reap timed-out child");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                panic!("child {test} exceeded {wait:?}: {stdout} {stderr}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn run_child(test: &str, marker: &str) -> std::process::Output {
-        std::process::Command::new(std::env::current_exe().expect("test executable"))
-            .args(["--exact", &format!("tests::{test}")])
-            .env(marker, "1")
-            .output()
-            .expect("child")
+        run_child_with_timeout(test, marker, CHILD_WAIT)
     }
 
     fn assert_forced_exit(output: std::process::Output) {
@@ -576,7 +599,14 @@ mod tests {
             let wait = Duration::from_millis(25);
             let outcome = runtime.block_on(bounded_shutdown(
                 async {
-                    let _blocking = tokio::task::spawn_blocking(std::thread::park);
+                    let (started, wait_started) = tokio::sync::oneshot::channel();
+                    let _blocking = tokio::task::spawn_blocking(move || {
+                        let _ = started.send(());
+                        loop {
+                            std::thread::park();
+                        }
+                    });
+                    wait_started.await.expect("blocking work started");
                     Ok::<(), Box<dyn std::error::Error>>(())
                 },
                 std::future::ready(()),
@@ -593,6 +623,30 @@ mod tests {
     }
 
     #[test]
+    fn test_child_wait_deadline_kills_parked_child() {
+        const TEST: &str = "test_child_wait_deadline_kills_parked_child";
+        if std::env::var_os(PARKED_CHILD).is_some() {
+            let mut stderr = std::io::stderr();
+            std::io::Write::write_all(&mut stderr, b"parked child ready\n")
+                .expect("child diagnostic");
+            loop {
+                std::thread::park();
+            }
+        }
+        let failure = std::panic::catch_unwind(|| {
+            let _ = run_child_with_timeout(TEST, PARKED_CHILD, Duration::from_millis(500));
+        })
+        .expect_err("parked child timed out");
+        let message = failure
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| failure.downcast_ref::<&'static str>().copied())
+            .expect("panic message");
+        assert!(message.contains(TEST), "{message}");
+        assert!(message.contains("parked child ready"), "{message}");
+    }
+
+    #[test]
     fn test_runtime_teardown_allows_quick_blocking_work() {
         let runtime = test_runtime();
         let finished = Arc::new(AtomicBool::new(false));
@@ -600,9 +654,12 @@ mod tests {
         let wait = Duration::from_secs(1);
         let outcome = runtime.block_on(bounded_shutdown(
             async {
+                let (started, wait_started) = tokio::sync::oneshot::channel();
                 let _blocking = tokio::task::spawn_blocking(move || {
                     blocking_finished.store(true, Ordering::Release);
+                    let _ = started.send(());
                 });
+                wait_started.await.expect("blocking work finished");
                 Ok::<(), Box<dyn std::error::Error>>(())
             },
             std::future::ready(()),
