@@ -254,9 +254,10 @@ pub fn sign_checkpoint(
 /// never a mix. A write that fails may have landed its rename without the directory sync, so
 /// nothing the store reads from a file counts as written before a directory sync covers it:
 /// a retry that finds its file in place repeats the sync before it reports success, writes
-/// the file again or is refused, and the store syncs its directories when it opens, before it
-/// reads them. Put the directory on a disk that database backups don't cover, and back up
-/// the service key on its own: losing it loses the key every client pinned.
+/// the file again or is refused. The store removes stale temporary files and syncs its
+/// directories when it opens, before it reads the keys. Put the directory on a disk that
+/// database backups don't cover, and back up the service key on its own: losing it loses the
+/// key every client pinned.
 ///
 /// One process at a time may use a directory.
 #[derive(Clone)]
@@ -378,9 +379,13 @@ impl FileKeyStore {
         for dir in DIRS {
             create_private_dir(&disk.root.join(dir))?;
         }
+        disk.remove_stale_temp_files(&disk.root)?;
+        for dir in DIRS {
+            disk.remove_stale_temp_files(&disk.root.join(dir))?;
+        }
         // An earlier process may have landed a rename or a removal and stopped before its
         // directory sync, or failed it: the file is there to read, and a crash could still
-        // undo it. Sync every directory before reading any, so the service key is durable
+        // undo it. Sync every directory before reading any key, so the service key is durable
         // before it is used.
         for dir in DIRS {
             disk.sync_dir(&disk.root.join(dir))?;
@@ -462,6 +467,18 @@ impl Disk {
             #[cfg(test)]
             faults: Arc::default(),
         }
+    }
+
+    /// Remove stale temporary files directly in `dir`, leaving every other entry alone.
+    fn remove_stale_temp_files(&self, dir: &Path) -> Result<(), KeyStoreError> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(is_temp_file) && entry.file_type()?.is_file() {
+                self.remove_file(&entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     /// Sync `dir`, so a rename or a removal in it is durable.
@@ -823,6 +840,69 @@ mod tests {
         assert_eq!(store.current().public_key(), fixed);
         let store = FileKeyStore::open_with_service_seed(dir.path(), [4; 32]).expect("reopen");
         assert_eq!(store.current().public_key(), fixed);
+    }
+
+    #[tokio::test]
+    async fn test_key_store_open_removes_only_stale_temp_files() {
+        let (dir, store) = open();
+        let service_public = store.current().public_key();
+        let id = KeyId::random().expect("id");
+        let push_public = store.generate_as(&id).await.expect("generate").public;
+        let temps = [
+            dir.path().join(".service-key.stale.tmp"),
+            dir.path()
+                .join("keys")
+                .join(format!(".{}.stale.tmp", id.as_str())),
+        ];
+        for temp in &temps {
+            fs::write(temp, b"stale").expect("stale temporary file");
+        }
+        let staged = dir.path().join(".accounts.0123456789abcdef.tmp");
+        fs::create_dir(&staged).expect("mark-store staging directory");
+        let staged_file = staged.join("state");
+        fs::write(&staged_file, b"staged").expect("staged file");
+        let decoy = dir.path().join("keys/.keep");
+        fs::create_dir(&decoy).expect("decoy directory");
+        let nested = decoy.join(".nested.tmp");
+        fs::write(&nested, b"keep").expect("nested decoy");
+        drop(store);
+
+        // The second open is idempotent, and neither open touches keys, decoys or staging dirs.
+        for _ in 0..2 {
+            let store = FileKeyStore::open(dir.path()).expect("reopen");
+            assert_eq!(store.current().public_key(), service_public);
+            assert_eq!(store.public_key(&id).await.expect("push key"), push_public);
+            for temp in &temps {
+                assert!(!temp.exists(), "{temp:?}");
+            }
+            assert_eq!(fs::read(&staged_file).expect("staged file"), b"staged");
+            assert_eq!(fs::read(&nested).expect("nested decoy"), b"keep");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_key_store_open_temp_cleanup_retries_when_directory_sync_fails() {
+        let (dir, store, faults) = open_faulty();
+        let service_public = store.current().public_key();
+        let id = KeyId::random().expect("id");
+        let push_public = store.generate_as(&id).await.expect("generate").public;
+        let temp = dir.path().join(".service-key.stale.tmp");
+        fs::write(&temp, b"stale").expect("stale temporary file");
+        drop(store);
+
+        faults.lock().fail_sync(dir.path(), 1);
+        assert!(matches!(
+            FileKeyStore::open_with_faults(dir.path(), faults.clone()),
+            Err(KeyStoreError::Io(_))
+        ));
+        assert!(!temp.exists());
+        faults.lock().crash();
+        assert!(temp.exists());
+
+        let store = FileKeyStore::open_with_faults(dir.path(), faults).expect("reopen");
+        assert!(!temp.exists());
+        assert_eq!(store.current().public_key(), service_public);
+        assert_eq!(store.public_key(&id).await.expect("push key"), push_public);
     }
 
     #[tokio::test]
