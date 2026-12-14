@@ -162,6 +162,10 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           unset PUBKY_DISPATCH_WRITE_VECTORS
+          if ! git diff --quiet -- spec/vectors || [ -n "$(git ls-files --others --exclude-standard -- spec/vectors)" ]; then
+            echo "this CI regeneration check requires a clean checkout"
+            exit 1
+          fi
           case_name=generation::regenerate_vectors
           cargo test -p pubky-dispatch-core --test vectors --locked -- --ignored --exact "$case_name" | tee "$RUNNER_TEMP/vector-regeneration.log"
           grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/vector-regeneration.log"
