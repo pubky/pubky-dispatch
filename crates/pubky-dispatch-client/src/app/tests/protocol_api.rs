@@ -2186,6 +2186,72 @@ async fn test_send_refused_invite_code_goes_without_it_once_admitted() {
     assert_eq!(received.invite_code_hash, None);
 }
 
+/// Where connect requests are on, a stranger's `identity.json` is taken, and its directory
+/// read with a used-up code is refused: the code is dropped there too, and once the
+/// recipient admits it the message goes by ordinary admission (Dispatch spec 11).
+#[tokio::test]
+async fn test_send_directory_read_refused_with_invite_code_goes_without_it() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let mut phone = p.join(&p.carol, "phone", &protocol).await;
+    p.bob
+        .next_doc(|body| body.policy.connect_requests.enabled = true)
+        .unwrap();
+    let transport = record_bob(&p);
+    let code = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
+    let mut first = Pair::note(&p.bob, "order");
+    first.invite_code = Some(code.code.clone());
+    let (_, delivery) = wallet.send(first).await.unwrap();
+    assert!(
+        matches!(delivery, Delivery::Accepted { .. }),
+        "{delivery:?}"
+    );
+    assert_eq!(p.bob.dispatch().invite_uses_left(&code.code), Some(0));
+
+    let carol = p.carol.identity().public();
+    let from = transport.requests().len();
+    let mut late = Pair::note(&p.bob, "late");
+    late.invite_code = Some(code.code.clone());
+    let (msg_id, delivery) = phone.send(late).await.unwrap();
+    assert!(queued_with(&delivery, "not_admitted"), "{delivery:?}");
+    let tried = transport.requests().split_off(from);
+    assert!(
+        p.bob.dispatch().peer_copy(&carol).is_some(),
+        "the stranger's identity.json was taken"
+    );
+    let refused = tried.last().unwrap();
+    assert_eq!(refused.method, "GET");
+    assert!(
+        refused.path_and_query.contains("/directory"),
+        "{}",
+        refused.path_and_query
+    );
+    assert!(presents_code(refused), "the directory read presented it");
+    assert!(!tried.iter().any(is_append), "no append was tried");
+    assert_eq!(
+        phone.outbox_record(&msg_id).await.unwrap().invite_code(),
+        None
+    );
+
+    shop.invite(&carol).await.unwrap();
+    let from = transport.requests().len();
+    let report = phone.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![msg_id.clone()], "{report:?}");
+    assert_eq!(p.bob.dispatch().entries_from(&carol), 1);
+    let later = transport.requests().split_off(from);
+    assert!(!later.is_empty());
+    assert!(
+        !later.iter().any(presents_code),
+        "no later request presents it"
+    );
+    shop.receive(None).await.unwrap();
+    let seen = protocol.seen();
+    let received = seen.iter().find(|s| s.msg_id == msg_id).unwrap();
+    assert_eq!(received.invite_code_hash, None);
+}
+
 /// An admitted sender whose append is refused for a used-up code sends the same envelope
 /// again without the code, and it is accepted (Dispatch spec 11).
 #[tokio::test]
