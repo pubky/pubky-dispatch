@@ -1,6 +1,6 @@
 //! The `pubky-dispatch` binary: runs the Pubky Dispatch service.
 
-use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use std::{future::Future, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use clap::{Parser, Subcommand};
 use pubky_dispatch::{
@@ -10,6 +10,7 @@ use pubky_dispatch::{
     config::Config,
     http,
     keys::{FileKeyStore, KeyStoreReadiness},
+    limits::fixed,
     retire::{self, RetireOptions},
     service::Service,
     store::Store,
@@ -178,6 +179,22 @@ fn run(config: Config) -> ExitCode {
     }
 }
 
+const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(fixed::FEED_MAX_WAIT_S + 5);
+
+async fn bounded_shutdown<F, S>(shutdown: F, stopped: S, wait: Duration) -> Option<F::Output>
+where
+    F: Future,
+    S: Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
+    tokio::pin!(stopped);
+    tokio::select! {
+        biased;
+        () = stopped => tokio::time::timeout(wait, shutdown).await.ok(),
+        result = &mut shutdown => Some(result),
+    }
+}
+
 async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let metrics = telemetry::init_metrics()?;
     let time = Arc::new(TrustedTime::new(
@@ -297,19 +314,29 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         version = env!("CARGO_PKG_VERSION"),
         "pubky-dispatch started"
     );
-    axum::serve(listener, admin)
-        .with_graceful_shutdown(until_stopped(stopped.clone()))
-        .await?;
-    if let Some(api) = api {
-        api.await??;
+    let stop_notified = until_stopped(stopped.clone());
+    let serve = async move {
+        axum::serve(listener, admin)
+            .with_graceful_shutdown(until_stopped(stopped.clone()))
+            .await?;
+        if let Some(api) = api {
+            api.await??;
+        }
+        drop(stopped);
+        // Both listeners have stopped and their requests have ended: what they started ends
+        // too, with the lock confirmed, then the keeper stops, before the pools close.
+        shutdown.await;
+        store.close().await;
+        tracing::info!("pubky-dispatch stopped");
+        Ok(())
+    };
+    match bounded_shutdown(serve, stop_notified, GRACEFUL_SHUTDOWN_WAIT).await {
+        Some(result) => result,
+        None => {
+            tracing::warn!(wait = ?GRACEFUL_SHUTDOWN_WAIT, "graceful shutdown timed out; forcing exit");
+            std::process::exit(1);
+        }
     }
-    drop(stopped);
-    // Both listeners have stopped and their requests have ended: what they started ends
-    // too, with the lock confirmed, then the keeper stops, before the pools close.
-    shutdown.await;
-    store.close().await;
-    tracing::info!("pubky-dispatch stopped");
-    Ok(())
 }
 
 /// Resolves on Ctrl-C or, on Unix, SIGTERM.
@@ -339,4 +366,57 @@ async fn shutdown_signal() {
         () = terminate => {}
     }
     tracing::info!("shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn test_graceful_shutdown_bound_allows_normal_completion() {
+        let result = bounded_shutdown(
+            async { Ok::<(), &'static str>(()) },
+            std::future::pending(),
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(result, Some(Ok(())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_graceful_shutdown_bound_times_out() {
+        let result = bounded_shutdown(
+            std::future::pending::<Result<(), &'static str>>(),
+            std::future::ready(()),
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_graceful_shutdown_bound_propagates_errors() {
+        let result = bounded_shutdown(
+            async { Err::<(), _>("inner error") },
+            std::future::pending(),
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(result, Some(Err("inner error")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_graceful_shutdown_bound_spans_all_stages() {
+        let result = bounded_shutdown(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok::<(), &'static str>(())
+            },
+            std::future::ready(()),
+            Duration::from_millis(30),
+        )
+        .await;
+        assert_eq!(result, None);
+    }
 }
