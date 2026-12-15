@@ -1,13 +1,16 @@
 //! Optional encrypted SQLite implementation of [`StateStore`] for Pubky Dispatch hosts
 //! (Dispatch spec 3.1).
 //!
-//! Each entry value is sealed with XChaCha20-Poly1305 using a fresh 24-byte random nonce and
-//! associated data binding the format version, namespace, and key. Namespace identifiers are
-//! stored in SQLite and lock filenames as keyed BLAKE3 digests rather than plaintext. Commits run
-//! in single `BEGIN IMMEDIATE` transactions with `PRAGMA journal_mode = WAL`,
-//! `PRAGMA synchronous = FULL`, `PRAGMA secure_delete = ON`, and `PRAGMA temp_store = MEMORY`.
-//! Exclusive namespace ownership uses OS file locks in `<dir>/locks/` without ever replacing live
-//! lock inodes.
+//! Every entry's **key** and **value** are encrypted at rest with XChaCha20-Poly1305 using fresh
+//! 24-byte random nonces and domain-separated BLAKE3 subkeys. Namespace identifiers, SQLite
+//! lookup keys, and lock filenames are stored as keyed BLAKE3 digests rather than plaintext, so
+//! no plaintext namespaces, keys (such as peer or deny-list entries with empty values), or values
+//! appear on disk.
+//!
+//! Commits run in single `BEGIN IMMEDIATE` transactions with `PRAGMA journal_mode = WAL`,
+//! `PRAGMA synchronous = FULL`, `PRAGMA fullfsync = ON`, `PRAGMA checkpoint_fullfsync = ON`,
+//! `PRAGMA secure_delete = ON`, and `PRAGMA temp_store = MEMORY`. Exclusive namespace ownership
+//! uses OS file locks in `<dir>/locks/` without ever replacing live lock inodes.
 //!
 //! # Host responsibilities
 //!
@@ -16,6 +19,13 @@
 //! - Exclude the store directory from device and cloud backups (for example
 //!   `NSURLIsExcludedFromBackupKey` on iOS or `noBackupFilesDir` / `android:allowBackup="false"`
 //!   on Android).
+//! - **iOS App Group containers (`0xdead10cc`):** drop all active `StoreLease` /
+//!   `OwnedStoreHandle` instances (shut down open signers and clients) before app suspension so
+//!   iOS does not terminate the process for holding file locks inside a shared container while
+//!   suspended.
+//! - **iOS static libraries:** bundling `libsqlite3-sys` into a static library linked alongside
+//!   Apple's system `libsqlite3` can cause symbol collisions unless SQLite C symbols are hidden
+//!   in the static archive.
 
 mod crypto;
 mod error;
@@ -26,6 +36,7 @@ use std::fmt;
 use std::fs::DirBuilder;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pubky_dispatch_client::store::{
@@ -35,7 +46,7 @@ use pubky_dispatch_client::store::{
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
 use crate::crypto::DerivedKeys;
-use crate::locks::{BlockingLockGuard, LockTable};
+use crate::locks::{BoundedLockGuard, LockTable};
 
 pub use crate::crypto::{STORE_KEY_BYTES, StoreKey};
 pub use crate::error::SqliteStoreError;
@@ -45,17 +56,24 @@ const LOCKS_DIRNAME: &str = "locks";
 const INIT_LOCK_FILENAME: &str = "init.lock";
 const META_HEADER_KEY: &str = "header";
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS meta (\
     k TEXT PRIMARY KEY,\
     v BLOB NOT NULL\
 );\
-CREATE TABLE IF NOT EXISTS entries (\
+CREATE TABLE IF NOT EXISTS entry_keys (\
     ns BLOB NOT NULL,\
-    k BLOB NOT NULL,\
-    v BLOB NOT NULL,\
-    PRIMARY KEY (ns, k)\
+    kid BLOB NOT NULL,\
+    k_enc BLOB NOT NULL,\
+    PRIMARY KEY (ns, kid)\
+) WITHOUT ROWID;\
+CREATE TABLE IF NOT EXISTS entry_values (\
+    ns BLOB NOT NULL,\
+    kid BLOB NOT NULL,\
+    v_enc BLOB NOT NULL,\
+    PRIMARY KEY (ns, kid)\
 ) WITHOUT ROWID;";
 
 /// Configuration for [`SqliteStore::open_with_config`].
@@ -64,17 +82,21 @@ CREATE TABLE IF NOT EXISTS entries (\
 pub struct SqliteStoreConfig {
     /// How long SQLite waits when another connection holds a write lock (default 5 seconds).
     pub busy_timeout: Duration,
-    /// Whether to run a best-effort `PRAGMA wal_checkpoint(TRUNCATE)` after a commit containing
-    /// `Delete` or `DeletePrefix` so deleted ciphertext is scrubbed from the WAL promptly
-    /// (default `true`).
-    pub checkpoint_on_delete: bool,
+    /// Maximum wait for short-lived store initialization and unowned-commit serialization locks
+    /// before failing with [`StoreError::Unavailable`] (default 5 seconds).
+    pub lock_timeout: Duration,
+    /// Whether to run a tracked `PRAGMA wal_checkpoint(TRUNCATE)` after mutations (deletes and
+    /// overwrites) so superseded ciphertext is scrubbed from the WAL promptly, retrying on later
+    /// commits if a concurrent reader holds a snapshot (default `true`).
+    pub checkpoint_on_mutation: bool,
 }
 
 impl Default for SqliteStoreConfig {
     fn default() -> Self {
         Self {
             busy_timeout: DEFAULT_BUSY_TIMEOUT,
-            checkpoint_on_delete: true,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            checkpoint_on_mutation: true,
         }
     }
 }
@@ -86,6 +108,7 @@ pub struct SqliteStore {
     keys: DerivedKeys,
     locks: Arc<LockTable>,
     config: SqliteStoreConfig,
+    needs_checkpoint: AtomicBool,
 }
 
 impl fmt::Debug for SqliteStore {
@@ -100,8 +123,9 @@ impl SqliteStore {
     /// Open or create an encrypted SQLite store in `dir` protected by `key`.
     ///
     /// On first creation this initializes the SQLite database in WAL mode with
-    /// `synchronous = FULL`, `secure_delete = ON`, and writes an authenticated key-check header.
-    /// On subsequent opens it verifies `key` against that header before returning.
+    /// `synchronous = FULL`, `fullfsync = ON`, `checkpoint_fullfsync = ON`,
+    /// `secure_delete = ON`, and writes an authenticated key-check header. On subsequent opens it
+    /// verifies `key` against that header before returning.
     ///
     /// # Errors
     ///
@@ -127,7 +151,10 @@ impl SqliteStore {
         create_private_dir(&dir)?;
         create_private_dir(&locks_dir)?;
 
-        let _init_guard = BlockingLockGuard::lock(&locks_dir.join(INIT_LOCK_FILENAME))?;
+        let _init_guard = BoundedLockGuard::lock_timeout(
+            &locks_dir.join(INIT_LOCK_FILENAME),
+            config.lock_timeout,
+        )?;
 
         let keys = key.derive();
         let db_path = dir.join(DB_FILENAME);
@@ -185,11 +212,13 @@ impl SqliteStore {
                     keys.verify_header(&blob)?;
                 }
                 None => {
-                    // Reject an existing entries table without a header sentinel.
                     let has_entries: bool = tx
-                        .query_row("SELECT EXISTS(SELECT 1 FROM entries LIMIT 1)", [], |row| {
-                            row.get(0)
-                        })
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM entry_keys LIMIT 1) \
+                             OR EXISTS(SELECT 1 FROM entry_values LIMIT 1)",
+                            [],
+                            |row| row.get(0),
+                        )
                         .map_err(|e| SqliteStoreError::Sqlite(sanitize_sqlite_error(&e)))?;
                     if has_entries {
                         return Err(SqliteStoreError::WrongKeyOrCorrupt);
@@ -206,12 +235,14 @@ impl SqliteStore {
             }
         }
 
+        let lock_timeout = config.lock_timeout;
         Ok(Self {
             dir,
             db_path,
             keys,
-            locks: Arc::new(LockTable::new(locks_dir)),
+            locks: Arc::new(LockTable::new(locks_dir, lock_timeout)),
             config,
+            needs_checkpoint: AtomicBool::new(false),
         })
     }
 
@@ -220,53 +251,86 @@ impl SqliteStore {
         &self.dir
     }
 
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` explicitly, for example during signer hand-over or
+    /// clean shutdown, so deleted or overwritten ciphertext is scrubbed from the WAL.
+    ///
+    /// Returns `Ok(true)` when the WAL was fully checkpointed and truncated (`busy == 0`), or
+    /// `Ok(false)` when a concurrent reader prevented truncation (leaving the internal retry flag
+    /// set for subsequent commits or another `checkpoint()` call).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if SQLite cannot open a connection or execute the checkpoint pragma.
+    pub fn checkpoint(&self) -> Result<bool, StoreError> {
+        let conn = self.connect()?;
+        let (busy, _log, _checkpointed) = run_wal_truncate(&conn)?;
+        let truncated = busy == 0;
+        self.needs_checkpoint.store(!truncated, Ordering::Release);
+        Ok(truncated)
+    }
+
     fn connect(&self) -> Result<Connection, StoreError> {
         open_connection(&self.db_path, self.config.busy_timeout).map_err(map_pre_commit_error)
     }
 
+    fn try_checkpoint_on(&self, conn: &Connection) {
+        match run_wal_truncate(conn) {
+            Ok((0, _, _)) => {
+                self.needs_checkpoint.store(false, Ordering::Release);
+            }
+            _ => {
+                self.needs_checkpoint.store(true, Ordering::Release);
+            }
+        }
+    }
+
     fn apply_batch(&self, batch: WriteBatch) -> Result<(), StoreError> {
-        // Prepare encrypted values before starting the write transaction so a size or
+        // Prepare encrypted keys and values before starting the write transaction so a size or
         // encryption error never touches SQLite.
         enum PreparedWrite {
             Put {
                 ns_id: [u8; 32],
-                key: Vec<u8>,
-                sealed: Vec<u8>,
+                kid: [u8; 32],
+                k_enc: Vec<u8>,
+                v_enc: Vec<u8>,
             },
             Delete {
                 ns_id: [u8; 32],
-                key: Vec<u8>,
+                kid: [u8; 32],
             },
             DeletePrefix {
+                ns: String,
                 ns_id: [u8; 32],
                 prefix: Vec<u8>,
-                upper: Option<Vec<u8>>,
             },
         }
 
-        let mut has_delete = false;
+        let mut needs_scrub = false;
         let mut prepared = Vec::with_capacity(batch.writes().len());
         for write in batch.into_writes() {
             match write {
                 Write::Put { ns, key, value } => {
                     let ns_id = self.keys.namespace_id(&ns);
-                    let sealed = self.keys.seal_value(&ns, &key, &value)?;
-                    prepared.push(PreparedWrite::Put { ns_id, key, sealed });
+                    let kid = self.keys.key_id(&ns, &key);
+                    let k_enc = self.keys.seal_key(&ns_id, &kid, &key)?;
+                    let v_enc = self.keys.seal_value(&ns, &key, &value)?;
+                    prepared.push(PreparedWrite::Put {
+                        ns_id,
+                        kid,
+                        k_enc,
+                        v_enc,
+                    });
                 }
                 Write::Delete { ns, key } => {
-                    has_delete = true;
+                    needs_scrub = true;
                     let ns_id = self.keys.namespace_id(&ns);
-                    prepared.push(PreparedWrite::Delete { ns_id, key });
+                    let kid = self.keys.key_id(&ns, &key);
+                    prepared.push(PreparedWrite::Delete { ns_id, kid });
                 }
                 Write::DeletePrefix { ns, prefix } => {
-                    has_delete = true;
+                    needs_scrub = true;
                     let ns_id = self.keys.namespace_id(&ns);
-                    let upper = prefix_upper_bound(&prefix);
-                    prepared.push(PreparedWrite::DeletePrefix {
-                        ns_id,
-                        prefix,
-                        upper,
-                    });
+                    prepared.push(PreparedWrite::DeletePrefix { ns, ns_id, prefix });
                 }
             }
         }
@@ -278,43 +342,87 @@ impl SqliteStore {
 
         for write in prepared {
             match write {
-                PreparedWrite::Put { ns_id, key, sealed } => {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO entries (ns, k, v) VALUES (?1, ?2, ?3)",
-                        params![ns_id.as_slice(), key, sealed],
-                    )
-                    .map_err(map_pre_commit_error)?;
-                }
-                PreparedWrite::Delete { ns_id, key } => {
-                    tx.execute(
-                        "DELETE FROM entries WHERE ns = ?1 AND k = ?2",
-                        params![ns_id.as_slice(), key],
-                    )
-                    .map_err(map_pre_commit_error)?;
-                }
-                PreparedWrite::DeletePrefix {
+                PreparedWrite::Put {
                     ns_id,
-                    prefix,
-                    upper,
+                    kid,
+                    k_enc,
+                    v_enc,
                 } => {
+                    let existed: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM entry_keys WHERE ns = ?1 AND kid = ?2)",
+                            params![ns_id.as_slice(), kid.as_slice()],
+                            |row| row.get(0),
+                        )
+                        .map_err(map_pre_commit_error)?;
+                    if existed {
+                        needs_scrub = true;
+                    }
+                    tx.execute(
+                        "INSERT OR REPLACE INTO entry_keys (ns, kid, k_enc) VALUES (?1, ?2, ?3)",
+                        params![ns_id.as_slice(), kid.as_slice(), k_enc],
+                    )
+                    .map_err(map_pre_commit_error)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO entry_values (ns, kid, v_enc) VALUES (?1, ?2, ?3)",
+                        params![ns_id.as_slice(), kid.as_slice(), v_enc],
+                    )
+                    .map_err(map_pre_commit_error)?;
+                }
+                PreparedWrite::Delete { ns_id, kid } => {
+                    tx.execute(
+                        "DELETE FROM entry_keys WHERE ns = ?1 AND kid = ?2",
+                        params![ns_id.as_slice(), kid.as_slice()],
+                    )
+                    .map_err(map_pre_commit_error)?;
+                    tx.execute(
+                        "DELETE FROM entry_values WHERE ns = ?1 AND kid = ?2",
+                        params![ns_id.as_slice(), kid.as_slice()],
+                    )
+                    .map_err(map_pre_commit_error)?;
+                }
+                PreparedWrite::DeletePrefix { ns, ns_id, prefix } => {
                     if prefix.is_empty() {
                         tx.execute(
-                            "DELETE FROM entries WHERE ns = ?1",
+                            "DELETE FROM entry_keys WHERE ns = ?1",
                             params![ns_id.as_slice()],
                         )
                         .map_err(map_pre_commit_error)?;
-                    } else if let Some(upper) = upper {
                         tx.execute(
-                            "DELETE FROM entries WHERE ns = ?1 AND k >= ?2 AND k < ?3",
-                            params![ns_id.as_slice(), prefix, upper],
+                            "DELETE FROM entry_values WHERE ns = ?1",
+                            params![ns_id.as_slice()],
                         )
                         .map_err(map_pre_commit_error)?;
                     } else {
-                        tx.execute(
-                            "DELETE FROM entries WHERE ns = ?1 AND k >= ?2",
-                            params![ns_id.as_slice(), prefix],
-                        )
-                        .map_err(map_pre_commit_error)?;
+                        let matching_kids = {
+                            let mut stmt = tx
+                                .prepare("SELECT kid, k_enc FROM entry_keys WHERE ns = ?1")
+                                .map_err(map_pre_commit_error)?;
+                            let iter = stmt
+                                .query_map(params![ns_id.as_slice()], read_kid_and_blob)
+                                .map_err(map_pre_commit_error)?;
+                            let mut kids = Vec::new();
+                            for row in iter {
+                                let (kid, k_enc) = row.map_err(map_pre_commit_error)?;
+                                let plain_key = self.keys.open_key(&ns, &ns_id, &kid, &k_enc)?;
+                                if plain_key.starts_with(&prefix) {
+                                    kids.push(kid);
+                                }
+                            }
+                            kids
+                        };
+                        for kid in matching_kids {
+                            tx.execute(
+                                "DELETE FROM entry_keys WHERE ns = ?1 AND kid = ?2",
+                                params![ns_id.as_slice(), kid.as_slice()],
+                            )
+                            .map_err(map_pre_commit_error)?;
+                            tx.execute(
+                                "DELETE FROM entry_values WHERE ns = ?1 AND kid = ?2",
+                                params![ns_id.as_slice(), kid.as_slice()],
+                            )
+                            .map_err(map_pre_commit_error)?;
+                        }
                     }
                 }
             }
@@ -323,10 +431,10 @@ impl SqliteStore {
         // Once commit is invoked, a failure may or may not have persisted (Guarantee 1).
         tx.commit().map_err(|_| StoreError::Unknown)?;
 
-        if has_delete && self.config.checkpoint_on_delete {
-            // Best-effort WAL truncate so deleted ciphertext leaves the WAL promptly without
-            // failing an already durable commit if a concurrent reader holds an older snapshot.
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        if self.config.checkpoint_on_mutation
+            && (needs_scrub || self.needs_checkpoint.load(Ordering::Acquire))
+        {
+            self.try_checkpoint_on(&conn);
         }
 
         Ok(())
@@ -337,10 +445,11 @@ impl StateStore for SqliteStore {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let conn = self.connect()?;
         let ns_id = self.keys.namespace_id(ns);
+        let kid = self.keys.key_id(ns, key);
         let blob: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT v FROM entries WHERE ns = ?1 AND k = ?2",
-                params![ns_id.as_slice(), key],
+                "SELECT v_enc FROM entry_values WHERE ns = ?1 AND kid = ?2",
+                params![ns_id.as_slice(), kid.as_slice()],
                 |row| row.get(0),
             )
             .optional()
@@ -359,111 +468,50 @@ impl StateStore for SqliteStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        // Use a read transaction so `entry_keys` and `entry_values` see one consistent snapshot.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_pre_commit_error)?;
         let ns_id = self.keys.namespace_id(ns);
-        let upper = prefix_upper_bound(prefix);
-        let limit_i64 = i64::from(limit);
 
-        let mut rows_out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut matches: Vec<(Vec<u8>, [u8; 32])> = {
+            let mut stmt = tx
+                .prepare("SELECT kid, k_enc FROM entry_keys WHERE ns = ?1")
+                .map_err(map_pre_commit_error)?;
+            let iter = stmt
+                .query_map(params![ns_id.as_slice()], read_kid_and_blob)
+                .map_err(map_pre_commit_error)?;
+            let mut found = Vec::new();
+            for row in iter {
+                let (kid, k_enc) = row.map_err(map_pre_commit_error)?;
+                let plain_key = self.keys.open_key(ns, &ns_id, &kid, &k_enc)?;
+                if plain_key.starts_with(prefix)
+                    && after.is_none_or(|cursor| plain_key.as_slice() > cursor)
+                {
+                    found.push((plain_key, kid));
+                }
+            }
+            found
+        };
 
-        match (prefix.is_empty(), upper, after) {
-            (true, _, None) => {
-                let mut stmt = conn
-                    .prepare("SELECT k, v FROM entries WHERE ns = ?1 ORDER BY k ASC LIMIT ?2")
-                    .map_err(map_pre_commit_error)?;
-                let iter = stmt
-                    .query_map(params![ns_id.as_slice(), limit_i64], read_kv_row)
-                    .map_err(map_pre_commit_error)?;
-                for row in iter {
-                    rows_out.push(row.map_err(map_pre_commit_error)?);
-                }
-            }
-            (true, _, Some(after)) => {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT k, v FROM entries WHERE ns = ?1 AND k > ?2 ORDER BY k ASC LIMIT ?3",
-                    )
-                    .map_err(map_pre_commit_error)?;
-                let iter = stmt
-                    .query_map(params![ns_id.as_slice(), after, limit_i64], read_kv_row)
-                    .map_err(map_pre_commit_error)?;
-                for row in iter {
-                    rows_out.push(row.map_err(map_pre_commit_error)?);
-                }
-            }
-            (false, Some(upper), None) => {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT k, v FROM entries WHERE ns = ?1 AND k >= ?2 AND k < ?3 \
-                         ORDER BY k ASC LIMIT ?4",
-                    )
-                    .map_err(map_pre_commit_error)?;
-                let iter = stmt
-                    .query_map(
-                        params![ns_id.as_slice(), prefix, upper, limit_i64],
-                        read_kv_row,
-                    )
-                    .map_err(map_pre_commit_error)?;
-                for row in iter {
-                    rows_out.push(row.map_err(map_pre_commit_error)?);
-                }
-            }
-            (false, Some(upper), Some(after)) => {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT k, v FROM entries WHERE ns = ?1 AND k >= ?2 AND k < ?3 AND k > ?4 \
-                         ORDER BY k ASC LIMIT ?5",
-                    )
-                    .map_err(map_pre_commit_error)?;
-                let iter = stmt
-                    .query_map(
-                        params![ns_id.as_slice(), prefix, upper, after, limit_i64],
-                        read_kv_row,
-                    )
-                    .map_err(map_pre_commit_error)?;
-                for row in iter {
-                    rows_out.push(row.map_err(map_pre_commit_error)?);
-                }
-            }
-            (false, None, None) => {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT k, v FROM entries WHERE ns = ?1 AND k >= ?2 \
-                         ORDER BY k ASC LIMIT ?3",
-                    )
-                    .map_err(map_pre_commit_error)?;
-                let iter = stmt
-                    .query_map(params![ns_id.as_slice(), prefix, limit_i64], read_kv_row)
-                    .map_err(map_pre_commit_error)?;
-                for row in iter {
-                    rows_out.push(row.map_err(map_pre_commit_error)?);
-                }
-            }
-            (false, None, Some(after)) => {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT k, v FROM entries WHERE ns = ?1 AND k >= ?2 AND k > ?3 \
-                         ORDER BY k ASC LIMIT ?4",
-                    )
-                    .map_err(map_pre_commit_error)?;
-                let iter = stmt
-                    .query_map(
-                        params![ns_id.as_slice(), prefix, after, limit_i64],
-                        read_kv_row,
-                    )
-                    .map_err(map_pre_commit_error)?;
-                for row in iter {
-                    rows_out.push(row.map_err(map_pre_commit_error)?);
-                }
-            }
+        matches.sort_by(|a, b| a.0.cmp(&b.0));
+        matches.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+
+        let mut result = Vec::with_capacity(matches.len());
+        let mut val_stmt = tx
+            .prepare("SELECT v_enc FROM entry_values WHERE ns = ?1 AND kid = ?2")
+            .map_err(map_pre_commit_error)?;
+        for (plain_key, kid) in matches {
+            let sealed: Vec<u8> = val_stmt
+                .query_row(params![ns_id.as_slice(), kid.as_slice()], |row| row.get(0))
+                .optional()
+                .map_err(map_pre_commit_error)?
+                .ok_or(StoreError::Corrupt)?;
+            let value = self.keys.open_value(ns, &plain_key, &sealed)?;
+            result.push((plain_key, value));
         }
-
-        let mut decrypted = Vec::with_capacity(rows_out.len());
-        for (key, sealed) in rows_out {
-            let value = self.keys.open_value(ns, &key, &sealed)?;
-            decrypted.push((key, value));
-        }
-        Ok(decrypted)
+        Ok(result)
     }
 
     fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
@@ -520,26 +568,35 @@ fn open_connection(db_path: &Path, busy_timeout: Duration) -> rusqlite::Result<C
     conn.busy_timeout(busy_timeout)?;
     conn.execute_batch(
         "PRAGMA synchronous = FULL;\
+         PRAGMA fullfsync = ON;\
+         PRAGMA checkpoint_fullfsync = ON;\
          PRAGMA secure_delete = ON;\
          PRAGMA temp_store = MEMORY;",
     )?;
     Ok(conn)
 }
 
-fn read_kv_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Vec<u8>, Vec<u8>)> {
-    Ok((row.get(0)?, row.get(1)?))
+fn run_wal_truncate(conn: &Connection) -> Result<(i64, i64, i64), StoreError> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .map_err(map_pre_commit_error)
 }
 
-/// Exclusive upper bound for byte-prefix range scans (`prefix <= k < upper`).
-///
-/// Returns `None` for an empty prefix or a prefix consisting solely of `0xFF` bytes.
-fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
-    let pos = prefix.iter().rposition(|&b| b < u8::MAX)?;
-    let mut upper = prefix[..=pos].to_vec();
-    if let Some(last) = upper.last_mut() {
-        *last = last.saturating_add(1);
-    }
-    Some(upper)
+fn read_kid_and_blob(row: &rusqlite::Row<'_>) -> rusqlite::Result<([u8; 32], Vec<u8>)> {
+    let kid_vec: Vec<u8> = row.get(0)?;
+    let kid: [u8; 32] = kid_vec.try_into().map_err(|bad: Vec<u8>| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Blob,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("expected 32-byte key digest, got {}", bad.len()),
+            )),
+        )
+    })?;
+    let blob: Vec<u8> = row.get(1)?;
+    Ok((kid, blob))
 }
 
 fn check_unowned_batch(batch: &WriteBatch) -> Result<(), StoreError> {
@@ -570,6 +627,10 @@ fn map_pre_commit_error(err: rusqlite::Error) -> StoreError {
             ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => StoreError::Corrupt,
             _ => StoreError::Unavailable,
         },
+        rusqlite::Error::InvalidColumnType(..)
+        | rusqlite::Error::FromSqlConversionFailure(..)
+        | rusqlite::Error::InvalidColumnIndex(..)
+        | rusqlite::Error::InvalidColumnName(..) => StoreError::Corrupt,
         _ => StoreError::Unavailable,
     }
 }

@@ -31,7 +31,6 @@ pubky-dispatch-core = { path = "crates/pubky-dispatch-core" }
 pubky-dispatch-client = { path = "crates/pubky-dispatch-client" }
 pubky-dispatch-signer = { path = "crates/pubky-dispatch-signer" }
 pubky-dispatch = { path = "crates/pubky-dispatch" }
-pubky-dispatch-store-sqlite = { path = "crates/pubky-dispatch-store-sqlite" }
 
 axum = "0.8"
 base64 = "0.22"

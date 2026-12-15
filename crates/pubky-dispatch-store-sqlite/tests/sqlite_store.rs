@@ -1,13 +1,16 @@
 //! Integration and security contract tests for `pubky-dispatch-store-sqlite`.
 
+use std::fs::OpenOptions;
 use std::path::Path;
-use std::process::Command;
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use pubky_dispatch_client::store::{
-    AcquireOutcome, CommitOutcome, StateStore, StoreError, StoreHandle, WriteBatch,
+    AcquireOutcome, CommitOutcome, KeyValue, MAX_BATCH_BYTES, MAX_VALUE_BYTES, StateStore,
+    StoreError, StoreHandle, StoreOwner, WriteBatch,
 };
-use pubky_dispatch_store_sqlite::{SqliteStore, SqliteStoreError, StoreKey};
+use pubky_dispatch_store_sqlite::{SqliteStore, SqliteStoreConfig, SqliteStoreError, StoreKey};
 use rusqlite::{Connection, params};
 
 fn fixed_key(byte: u8) -> StoreKey {
@@ -91,10 +94,8 @@ fn test_sqlite_store_scan_ordering_prefix_after_and_limit() {
     batch.put("ns", vec![0xFF, 0x02], b"ff2").unwrap();
     store.commit(batch).unwrap();
 
-    // Limit 0 returns empty.
     assert!(store.scan("ns", b"", None, 0).unwrap().is_empty());
 
-    // Prefix scan with pagination via `after`.
     let page1 = store.scan("ns", b"p/", None, 2).unwrap();
     assert_eq!(
         page1,
@@ -110,7 +111,7 @@ fn test_sqlite_store_scan_ordering_prefix_after_and_limit() {
     let from_before = store.scan("ns", b"p/", Some(b"a"), 10).unwrap();
     assert_eq!(from_before.len(), 3);
 
-    // All-0xFF prefix scan (no upper bound).
+    // All-0xFF prefix scan.
     let high = store.scan("ns", &[0xFF], None, 10).unwrap();
     assert_eq!(
         high,
@@ -136,42 +137,56 @@ fn test_sqlite_store_reopen_persists_and_wrong_key_fails() {
         store.commit(batch).unwrap();
     }
 
-    // Wrong key is refused at open time.
     let err = SqliteStore::open(dir.path(), fixed_key(8)).unwrap_err();
     assert!(matches!(err, SqliteStoreError::WrongKeyOrCorrupt));
 
-    // Right key reopens and reads back the exact value.
     let reopened = SqliteStore::open(dir.path(), fixed_key(7)).unwrap();
     assert_eq!(reopened.get(ns, b"state").unwrap(), Some(secret.to_vec()));
 }
 
 #[test]
-fn test_sqlite_store_encrypts_values_and_namespaces_on_disk() {
+fn test_sqlite_store_encrypts_keys_values_and_namespaces_on_disk() {
     let dir = tempfile::tempdir().unwrap();
-    let ns = "signer/unique-namespace-marker-xyz";
+    let ns = "client/unique-namespace-marker-xyz";
+    let kept_key = b"lc/kept/peer-pubkey-unique-marker-777";
+    let deny_key = b"lc/deny/blocked-peer-unique-marker-888";
     let secret = b"unique-plaintext-secret-value-abcdef0123456789";
 
     let store = SqliteStore::open(dir.path(), fixed_key(9)).unwrap();
     let mut batch = WriteBatch::new();
-    batch.put(ns, b"state", secret).unwrap();
+    // Empty-valued contact and blocklist keys must not leak their key bytes on disk either.
+    batch.put(ns, kept_key.as_slice(), b"".as_slice()).unwrap();
+    batch.put(ns, deny_key.as_slice(), b"".as_slice()).unwrap();
+    batch
+        .put(ns, b"attempt/secret-attempt-id-999", secret)
+        .unwrap();
     store.commit(batch).unwrap();
 
-    // Neither the plaintext value nor the plaintext namespace string appears in the SQLite
-    // database file, WAL file, or lock filenames.
+    // Verify scan & get round-trip the empty-valued keys cleanly.
+    assert_eq!(store.get(ns, kept_key).unwrap(), Some(Vec::new()));
+    assert_eq!(store.scan(ns, b"lc/", None, 10).unwrap().len(), 2);
+
+    let forbidden: &[&[u8]] = &[
+        secret,
+        ns.as_bytes(),
+        b"peer-pubkey-unique-marker-777",
+        b"blocked-peer-unique-marker-888",
+        b"secret-attempt-id-999",
+        b"lc/kept/",
+        b"lc/deny/",
+    ];
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {
             let bytes = std::fs::read(&path).unwrap();
-            assert!(
-                !contains_subslice(&bytes, secret),
-                "plaintext value leaked in {}",
-                path.display()
-            );
-            assert!(
-                !contains_subslice(&bytes, ns.as_bytes()),
-                "plaintext namespace leaked in {}",
-                path.display()
-            );
+            for needle in forbidden {
+                assert!(
+                    !contains_subslice(&bytes, needle),
+                    "plaintext {:?} leaked in {}",
+                    String::from_utf8_lossy(needle),
+                    path.display()
+                );
+            }
         }
     }
     for entry in std::fs::read_dir(dir.path().join("locks")).unwrap() {
@@ -181,7 +196,7 @@ fn test_sqlite_store_encrypts_values_and_namespaces_on_disk() {
 }
 
 #[test]
-fn test_sqlite_store_tampered_or_transplanted_value_returns_corrupt() {
+fn test_sqlite_store_tampered_or_transplanted_value_and_key_return_corrupt() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path(), fixed_key(11)).unwrap();
 
@@ -191,68 +206,127 @@ fn test_sqlite_store_tampered_or_transplanted_value_returns_corrupt() {
     store.commit(batch).unwrap();
 
     let conn = Connection::open(dir.path().join("store.sqlite")).unwrap();
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut stmt = conn
+            .prepare("SELECT kid, v_enc FROM entry_values ORDER BY kid")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(rows.len(), 2);
 
-    // Transplant valid ciphertext from k1 into k2 -> AAD mismatch must return StoreError::Corrupt.
-    let k1_blob: Vec<u8> = conn
-        .query_row("SELECT v FROM entries WHERE k = ?1", params![b"k1"], |r| {
-            r.get(0)
-        })
-        .unwrap();
+    // Transplant valid value ciphertext from row 0 into row 1 -> AAD mismatch -> Corrupt.
     conn.execute(
-        "UPDATE entries SET v = ?1 WHERE k = ?2",
-        params![k1_blob, b"k2"],
+        "UPDATE entry_values SET v_enc = ?1 WHERE kid = ?2",
+        params![rows[0].1, rows[1].0],
     )
     .unwrap();
-    assert!(matches!(store.get("ns1", b"k2"), Err(StoreError::Corrupt)));
+    let r1 = store.get("ns1", b"k1");
+    let r2 = store.get("ns1", b"k2");
+    assert!(
+        matches!(r1, Err(StoreError::Corrupt)) || matches!(r2, Err(StoreError::Corrupt)),
+        "transplanted value was not rejected"
+    );
 
-    // Bit-flip ciphertext on k1 -> must return StoreError::Corrupt.
-    let mut flipped: Vec<u8> = conn
-        .query_row("SELECT v FROM entries WHERE k = ?1", params![b"k1"], |r| {
-            r.get(0)
-        })
+    // Bit-flip key ciphertext in entry_keys -> scan must return StoreError::Corrupt.
+    let mut bad_key: Vec<u8> = conn
+        .query_row(
+            "SELECT k_enc FROM entry_keys WHERE kid = ?1",
+            params![rows[0].0],
+            |r| r.get(0),
+        )
         .unwrap();
-    let last = flipped.len() - 1;
-    flipped[last] ^= 0x01;
+    let last = bad_key.len() - 1;
+    bad_key[last] ^= 0x01;
     conn.execute(
-        "UPDATE entries SET v = ?1 WHERE k = ?2",
-        params![flipped, b"k1"],
+        "UPDATE entry_keys SET k_enc = ?1 WHERE kid = ?2",
+        params![bad_key, rows[0].0],
     )
     .unwrap();
-    assert!(matches!(store.get("ns1", b"k1"), Err(StoreError::Corrupt)));
+    assert!(matches!(
+        store.scan("ns1", b"", None, 10),
+        Err(StoreError::Corrupt)
+    ));
 }
 
 #[test]
-fn test_sqlite_store_delete_scrubs_ciphertext_from_disk() {
+fn test_sqlite_store_delete_and_overwrite_scrubbing_retries_after_concurrent_reader() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path(), fixed_key(12)).unwrap();
 
     let mut batch = WriteBatch::new();
     batch.put("ns", b"ephemeral", [0xAB; 4096]).unwrap();
+    batch.put("ns", b"state", [0xCD; 4096]).unwrap();
     store.commit(batch).unwrap();
 
     let conn = Connection::open(dir.path().join("store.sqlite")).unwrap();
-    let sealed: Vec<u8> = conn
-        .query_row(
-            "SELECT v FROM entries WHERE k = ?1",
-            params![b"ephemeral"],
-            |r| r.get(0),
-        )
+    let blobs: Vec<Vec<u8>> = {
+        let mut stmt = conn.prepare("SELECT v_enc FROM entry_values").unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let markers: Vec<Vec<u8>> = blobs.iter().map(|b| b[32..96].to_vec()).collect();
+    assert_eq!(markers.len(), 2);
+
+    // Hold a concurrent snapshot reader open while deleting `ephemeral` and overwriting `state`.
+    conn.execute_batch("BEGIN").unwrap();
+    let _: i64 = conn
+        .query_row("SELECT count(*) FROM entry_values", [], |r| r.get(0))
         .unwrap();
-    // Take a 64-byte slice from the ciphertext body to check scrubbing.
-    let marker = &sealed[32..96];
+
+    let mut mutate = WriteBatch::new();
+    mutate.delete("ns", b"ephemeral").unwrap();
+    mutate.put("ns", b"state", [0xEF; 4096]).unwrap();
+    store.commit(mutate).unwrap();
+
+    // While the reader holds its snapshot, explicit checkpoint reports busy (Ok(false)).
+    assert!(!store.checkpoint().unwrap());
+
+    // Release the snapshot reader.
+    conn.execute_batch("COMMIT").unwrap();
     drop(conn);
 
-    let mut del = WriteBatch::new();
-    del.delete("ns", b"ephemeral").unwrap();
-    store.commit(del).unwrap();
+    // A later unrelated put retries the pending WAL truncate automatically.
+    let mut later = WriteBatch::new();
+    later.put("ns", b"unrelated", b"ok").unwrap();
+    store.commit(later).unwrap();
+
+    // Explicit checkpoint also reports clean truncation (Ok(true)).
+    assert!(store.checkpoint().unwrap());
 
     let db_bytes = std::fs::read(dir.path().join("store.sqlite")).unwrap();
-    assert!(!contains_subslice(&db_bytes, marker));
     let wal_path = dir.path().join("store.sqlite-wal");
-    if wal_path.exists() {
-        let wal_bytes = std::fs::read(&wal_path).unwrap();
+    let wal_bytes = if wal_path.exists() {
+        std::fs::read(&wal_path).unwrap()
+    } else {
+        Vec::new()
+    };
+    for marker in &markers {
+        assert!(!contains_subslice(&db_bytes, marker));
         assert!(!contains_subslice(&wal_bytes, marker));
     }
+}
+
+#[test]
+fn test_sqlite_store_size_bounds_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path(), fixed_key(14)).unwrap();
+
+    // WriteBatch itself enforces MAX_VALUE_BYTES and MAX_BATCH_BYTES; verify store handles a
+    // full MAX_VALUE_BYTES entry cleanly and rejects oversized batches if constructed.
+    let max_val = usize::try_from(MAX_VALUE_BYTES).unwrap();
+    let mut batch = WriteBatch::new();
+    assert!(batch.put("ns", b"big", vec![0x11; max_val + 1]).is_err());
+    batch.put("ns", b"big", vec![0x11; max_val]).unwrap();
+    // Adding a second MAX_VALUE_BYTES write exceeds MAX_BATCH_BYTES.
+    assert!(batch.put("ns", b"big2", vec![0x22; max_val]).is_err());
+    store.commit(batch).unwrap();
+    assert_eq!(store.get("ns", b"big").unwrap().unwrap().len(), max_val);
+    let _ = MAX_BATCH_BYTES;
 }
 
 #[tokio::test]
@@ -266,23 +340,97 @@ async fn test_sqlite_store_works_with_store_handle_and_owned_store_handle() {
     batch.put("client/test-app", b"cursor", b"42").unwrap();
     owned.commit(batch).await.unwrap();
 
-    // Competing acquisition on the same namespace is refused while owned.
     let busy = handle.acquire("client/test-app").await;
     assert!(matches!(busy, Err(StoreError::InUse)));
 
-    // Unowned raw commit to the owned namespace is refused with StoreError::InUse.
     let mut raw = WriteBatch::new();
     raw.put("client/test-app", b"cursor", b"99").unwrap();
     assert!(matches!(store.commit(raw), Err(StoreError::InUse)));
     assert_eq!(owned.get(b"cursor").await.unwrap(), Some(b"42".to_vec()));
 
-    // Dropping the owned handle releases the lease so a new owner can acquire and write.
     drop(owned);
     let mut owned2 = handle.acquire("client/test-app").await.unwrap();
     let mut batch2 = WriteBatch::new();
     batch2.put("client/test-app", b"cursor", b"43").unwrap();
     owned2.commit(batch2).await.unwrap();
     assert_eq!(owned2.get(b"cursor").await.unwrap(), Some(b"43".to_vec()));
+}
+
+#[tokio::test]
+async fn test_sqlite_store_commit_if_not_owner_and_foreign_namespace() {
+    struct SpyStore {
+        inner: Arc<SqliteStore>,
+        captured: Arc<Mutex<Vec<StoreOwner>>>,
+    }
+    impl StateStore for SpyStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(ns, key)
+        }
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            self.inner.commit(batch)
+        }
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.captured.lock().unwrap().push(owner);
+            self.inner.acquire(ns, owner)
+        }
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: StoreOwner,
+            batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            self.inner.commit_if(ns, owner, batch)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let inner = Arc::new(SqliteStore::open(dir.path(), fixed_key(16)).unwrap());
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let spy = Arc::new(SpyStore {
+        inner: inner.clone(),
+        captured: captured.clone(),
+    });
+    let handle = StoreHandle::new(spy);
+
+    let owned1 = handle.acquire("ns1").await.unwrap();
+    let owned2 = handle.acquire("ns2").await.unwrap();
+    let (owner1, owner2) = {
+        let list = captured.lock().unwrap();
+        (list[0], list[1])
+    };
+
+    // Wrong owner for ns1 returns CommitOutcome::NotOwner and applies nothing.
+    let mut wrong_batch = WriteBatch::new();
+    wrong_batch.put("ns1", b"k", b"v").unwrap();
+    assert_eq!(
+        inner.commit_if("ns1", owner2, wrong_batch).unwrap(),
+        CommitOutcome::NotOwner
+    );
+    assert_eq!(inner.get("ns1", b"k").unwrap(), None);
+
+    // Foreign namespace batch is rejected before applying anything.
+    let mut foreign = WriteBatch::new();
+    foreign.put("ns2", b"k", b"v").unwrap();
+    assert!(inner.commit_if("ns1", owner1, foreign).is_err());
+
+    // Dropping owned1 makes owner1 stale -> NotOwner.
+    drop(owned1);
+    let mut stale = WriteBatch::new();
+    stale.put("ns1", b"k", b"v").unwrap();
+    assert_eq!(
+        inner.commit_if("ns1", owner1, stale).unwrap(),
+        CommitOutcome::NotOwner
+    );
+    drop(owned2);
 }
 
 #[test]
@@ -293,7 +441,7 @@ fn test_sqlite_store_commits_while_reader_holds_snapshot() {
     let reader = Connection::open(dir.path().join("store.sqlite")).unwrap();
     reader.execute_batch("BEGIN").unwrap();
     let before: i64 = reader
-        .query_row("SELECT count(*) FROM entries", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM entry_values", [], |r| r.get(0))
         .unwrap();
 
     let mut batch = WriteBatch::new();
@@ -301,7 +449,7 @@ fn test_sqlite_store_commits_while_reader_holds_snapshot() {
     store.commit(batch).unwrap();
 
     let during: i64 = reader
-        .query_row("SELECT count(*) FROM entries", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM entry_values", [], |r| r.get(0))
         .unwrap();
     assert_eq!(during, before);
     reader.execute_batch("COMMIT").unwrap();
@@ -309,18 +457,52 @@ fn test_sqlite_store_commits_while_reader_holds_snapshot() {
 }
 
 #[test]
-fn test_sqlite_store_key_and_store_debug_redacted() {
+fn test_sqlite_store_key_as_bytes_and_debug_redacted() {
     let dir = tempfile::tempdir().unwrap();
-    let key = StoreKey::from_bytes([0x5A; 32]);
+    let key = StoreKey::generate().unwrap();
+    let persisted = *key.as_bytes();
     let key_dbg = format!("{key:?}");
     assert_eq!(key_dbg, "StoreKey(..)");
-    assert!(!key_dbg.contains("90"));
-    assert!(!key_dbg.contains("5a"));
 
     let store = SqliteStore::open(dir.path(), key).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put("ns", b"k", b"v").unwrap();
+    store.commit(batch).unwrap();
     let store_dbg = format!("{store:?}");
     assert!(store_dbg.contains("SqliteStore"));
-    assert!(!store_dbg.contains("5a"));
+    drop(store);
+
+    // Reopen using the persisted bytes obtained via `as_bytes()`.
+    let reloaded = SqliteStore::open(dir.path(), StoreKey::from_bytes(persisted)).unwrap();
+    assert_eq!(reloaded.get("ns", b"k").unwrap(), Some(b"v".to_vec()));
+}
+
+#[test]
+fn test_sqlite_store_blocking_lock_respects_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = SqliteStoreConfig::default();
+    cfg.lock_timeout = Duration::from_millis(60);
+    let store = SqliteStore::open_with_config(dir.path(), fixed_key(19), cfg).unwrap();
+
+    // Hold `transaction.lock` externally to simulate a stalled unowned commit.
+    let tx_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.path().join("locks").join("transaction.lock"))
+        .unwrap();
+    tx_lock.lock().unwrap();
+
+    let start = Instant::now();
+    let mut batch = WriteBatch::new();
+    batch.put("ns", b"k", b"v").unwrap();
+    let err = store.commit(batch).unwrap_err();
+    assert!(matches!(err, StoreError::Unavailable));
+    assert!(start.elapsed() >= Duration::from_millis(50));
+    assert!(start.elapsed() < Duration::from_secs(2));
+
+    tx_lock.unlock().unwrap();
 }
 
 #[test]
@@ -338,13 +520,10 @@ fn test_sqlite_store_fences_second_process_and_symlink_alias() {
 
     if let Some(child_dir) = std::env::var_os(CHILD_DIR_ENV) {
         let second = Arc::new(SqliteStore::open(Path::new(&child_dir), fixed_key(21)).unwrap());
-        // Acquiring an owned namespace from a second process must fail with InUse.
         assert!(matches!(make_owner(&second), Err(StoreError::InUse)));
-        // Unowned commit to the owned namespace must also fail with InUse.
         let mut raw = WriteBatch::new();
         raw.put(ns, b"k", b"from-child").unwrap();
         assert!(matches!(second.commit(raw), Err(StoreError::InUse)));
-        // Reads still see the committed value from the parent.
         assert_eq!(second.get(ns, b"k").unwrap(), Some(b"from-parent".to_vec()));
         return;
     }
@@ -391,7 +570,6 @@ fn test_sqlite_store_fences_second_process_and_symlink_alias() {
         String::from_utf8_lossy(&child.stdout)
     );
 
-    // Dropping the parent lease immediately frees the lock for a reopened handle via the alias.
     drop(owned);
     let reopened = Arc::new(SqliteStore::open(&alias_dir, fixed_key(21)).unwrap());
     let mut owned2 = make_owner(&reopened).unwrap();
@@ -406,12 +584,82 @@ fn test_sqlite_store_fences_second_process_and_symlink_alias() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn test_sqlite_store_releases_lock_after_sigkill() {
+    use std::io::{BufRead, BufReader, Write as _};
+
+    const CHILD_SIGKILL_ENV: &str = "PUBKY_DISPATCH_SQLITE_SIGKILL_DIR";
+    let ns = "signer/sigkill-ns";
+
+    if let Some(child_dir) = std::env::var_os(CHILD_SIGKILL_ENV) {
+        let store = Arc::new(SqliteStore::open(Path::new(&child_dir), fixed_key(23)).unwrap());
+        let handle = StoreHandle::new(store);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _owned = rt.block_on(async { handle.acquire(ns).await.unwrap() });
+        println!("LOCKED");
+        std::io::stdout().flush().unwrap();
+        // Hold the lease until killed by parent with SIGKILL.
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let parent = Arc::new(SqliteStore::open(dir.path(), fixed_key(23)).unwrap());
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .env(CHILD_SIGKILL_ENV, dir.path())
+        .args([
+            "--exact",
+            "--nocapture",
+            "test_sqlite_store_releases_lock_after_sigkill",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "child exited before acquiring lock");
+        if line.trim() == "LOCKED" {
+            break;
+        }
+    }
+
+    let handle = StoreHandle::new(parent.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    // While child lives, acquisition is refused with InUse.
+    assert!(matches!(
+        rt.block_on(async { handle.acquire(ns).await }),
+        Err(StoreError::InUse)
+    ));
+
+    // SIGKILL the child and wait for the OS to reap it and release flock.
+    child.kill().unwrap();
+    let _ = child.wait().unwrap();
+
+    let mut owned = rt.block_on(async { handle.acquire(ns).await.unwrap() });
+    rt.block_on(async {
+        let mut batch = WriteBatch::new();
+        batch.put(ns, b"recovered", b"yes").unwrap();
+        owned.commit(batch).await.unwrap();
+    });
+    assert_eq!(parent.get(ns, b"recovered").unwrap(), Some(b"yes".to_vec()));
+}
+
 #[test]
 fn test_sqlite_store_direct_trait_acquire_and_commit_if_edge_cases() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path(), fixed_key(25)).unwrap();
-
-    // Two independent SqliteStore handles on the same directory fence each other via OS flock.
     let second = SqliteStore::open(dir.path(), fixed_key(25)).unwrap();
     let handle1 = StoreHandle::new(Arc::new(store));
     let handle2 = StoreHandle::new(Arc::new(second));
@@ -432,12 +680,6 @@ fn test_sqlite_store_direct_trait_acquire_and_commit_if_edge_cases() {
         let lease2 = handle2.acquire("ns-shared").await.unwrap();
         assert_eq!(lease2.get(b"x").await.unwrap(), Some(b"1".to_vec()));
     });
-
-    // Keep unused import check happy across trait outcomes.
-    let _ = (
-        std::any::type_name::<AcquireOutcome>(),
-        std::any::type_name::<CommitOutcome>(),
-    );
 }
 
 #[test]
@@ -466,7 +708,6 @@ fn test_sqlite_store_rejects_populated_db_without_header() {
     store.commit(batch).unwrap();
     drop(store);
 
-    // Strip the meta header row; reopening must refuse the database as corrupt.
     let conn = Connection::open(dir.path().join("store.sqlite")).unwrap();
     conn.execute("DELETE FROM meta", []).unwrap();
     drop(conn);
