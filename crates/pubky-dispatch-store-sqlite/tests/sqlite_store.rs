@@ -756,3 +756,69 @@ fn test_sqlite_store_concurrent_open_on_fresh_dir() {
     let store = SqliteStore::open(&path, fixed_key(33)).unwrap();
     assert_eq!(store.scan("ns", b"k", None, 10).unwrap().len(), 4);
 }
+
+#[test]
+fn test_sqlite_store_open_existing_does_not_mutate_missing_or_zero_byte_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("absent");
+    assert!(matches!(
+        SqliteStore::open_existing(&missing, fixed_key(40)),
+        Err(SqliteStoreError::NotFound)
+    ));
+    assert!(!missing.exists());
+
+    // A 0-byte store.sqlite left by a crashed first init is reported as NotFound and untouched.
+    let zero_dir = dir.path().join("zero");
+    std::fs::create_dir_all(zero_dir.join("locks")).unwrap();
+    std::fs::write(zero_dir.join("store.sqlite"), b"").unwrap();
+    assert!(matches!(
+        SqliteStore::open_existing(&zero_dir, fixed_key(40)),
+        Err(SqliteStoreError::NotFound)
+    ));
+    assert_eq!(
+        std::fs::metadata(zero_dir.join("store.sqlite"))
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Valid store opens cleanly; wrong key fails with WrongKeyOrCorrupt.
+    let live_dir = dir.path().join("live");
+    let store = SqliteStore::open(&live_dir, fixed_key(40)).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put("ns", b"k", b"v").unwrap();
+    store.commit(batch).unwrap();
+    drop(store);
+
+    let existing = SqliteStore::open_existing(&live_dir, fixed_key(40)).unwrap();
+    assert_eq!(existing.get("ns", b"k").unwrap(), Some(b"v".to_vec()));
+    assert!(matches!(
+        SqliteStore::open_existing(&live_dir, fixed_key(41)),
+        Err(SqliteStoreError::WrongKeyOrCorrupt)
+    ));
+}
+
+#[test]
+fn test_sqlite_store_open_existing_zero_timeout_returns_busy_when_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path(), fixed_key(42)).unwrap();
+    drop(store);
+
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("locks").join("init.lock"))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let mut cfg = SqliteStoreConfig::default();
+    cfg.busy_timeout = Duration::ZERO;
+    cfg.lock_timeout = Duration::ZERO;
+    let start = Instant::now();
+    let res = SqliteStore::open_existing_with_config(dir.path(), fixed_key(42), cfg);
+    assert!(matches!(res, Err(SqliteStoreError::Busy)));
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    lock_file.unlock().unwrap();
+    assert!(SqliteStore::open_existing(dir.path(), fixed_key(42)).is_ok());
+}

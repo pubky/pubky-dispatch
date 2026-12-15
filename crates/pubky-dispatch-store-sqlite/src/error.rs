@@ -16,6 +16,12 @@ pub enum SqliteStoreError {
     /// The store header failed authentication under the supplied key or is malformed.
     #[error("store key does not match the database or header is corrupt")]
     WrongKeyOrCorrupt,
+    /// No initialized store database exists at the requested path.
+    #[error("store database was not found")]
+    NotFound,
+    /// The store initialization lock or SQLite database was busy within the configured timeout.
+    #[error("store is busy")]
+    Busy,
     /// Randomness needed to generate a key or nonce was unavailable.
     #[error("operating system randomness is unavailable")]
     RandomnessUnavailable,

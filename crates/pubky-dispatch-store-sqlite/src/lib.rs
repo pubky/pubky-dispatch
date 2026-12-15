@@ -43,7 +43,7 @@ use pubky_dispatch_client::store::{
     AcquireOutcome, CommitOutcome, KeyValue, MAX_BATCH_BYTES, MAX_VALUE_BYTES, StateStore,
     StoreError, StoreOwner, Write, WriteBatch, check_owned_batch,
 };
-use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::crypto::DerivedKeys;
 use crate::locks::{BoundedLockGuard, LockTable};
@@ -155,12 +155,13 @@ impl SqliteStore {
         let _init_guard = BoundedLockGuard::lock_timeout(
             &locks_dir.join(INIT_LOCK_FILENAME),
             config.lock_timeout,
-        )?;
+        )
+        .map_err(map_open_lock_error)?;
 
         let keys = key.derive();
         let db_path = dir.join(DB_FILENAME);
-        let mut conn = open_connection(&db_path, config.busy_timeout)
-            .map_err(|e| SqliteStoreError::Sqlite(sanitize_sqlite_error(&e)))?;
+        let mut conn =
+            open_connection(&db_path, config.busy_timeout).map_err(map_open_sqlite_error)?;
 
         // Enforce private permissions on the SQLite database file on Unix.
         #[cfg(unix)]
@@ -175,7 +176,7 @@ impl SqliteStore {
 
         let journal_mode: String = conn
             .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-            .map_err(|e| SqliteStoreError::Sqlite(sanitize_sqlite_error(&e)))?;
+            .map_err(map_open_sqlite_error)?;
         if !journal_mode.eq_ignore_ascii_case("wal") {
             return Err(SqliteStoreError::Sqlite(format!(
                 "expected WAL journal mode, got {journal_mode}"
@@ -183,7 +184,7 @@ impl SqliteStore {
         }
 
         conn.execute_batch(SCHEMA_SQL)
-            .map_err(|e| SqliteStoreError::Sqlite(sanitize_sqlite_error(&e)))?;
+            .map_err(map_open_sqlite_error)?;
 
         let existing_header: Option<Vec<u8>> = conn
             .query_row(
@@ -192,14 +193,14 @@ impl SqliteStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| SqliteStoreError::Sqlite(sanitize_sqlite_error(&e)))?;
+            .map_err(map_open_sqlite_error)?;
 
         if let Some(blob) = existing_header {
             keys.verify_header(&blob)?;
         } else {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| SqliteStoreError::Sqlite(sanitize_sqlite_error(&e)))?;
+                .map_err(map_open_sqlite_error)?;
             let existing_header: Option<Vec<u8>> = tx
                 .query_row(
                     "SELECT v FROM meta WHERE k = ?1",
@@ -207,7 +208,7 @@ impl SqliteStore {
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(|e| SqliteStoreError::Sqlite(sanitize_sqlite_error(&e)))?;
+                .map_err(map_open_sqlite_error)?;
             match existing_header {
                 Some(blob) => {
                     keys.verify_header(&blob)?;
@@ -220,7 +221,7 @@ impl SqliteStore {
                             [],
                             |row| row.get(0),
                         )
-                        .map_err(|e| SqliteStoreError::Sqlite(sanitize_sqlite_error(&e)))?;
+                        .map_err(map_open_sqlite_error)?;
                     if has_entries {
                         return Err(SqliteStoreError::WrongKeyOrCorrupt);
                     }
@@ -229,12 +230,122 @@ impl SqliteStore {
                         "INSERT INTO meta (k, v) VALUES (?1, ?2)",
                         params![META_HEADER_KEY, header],
                     )
-                    .map_err(|e| SqliteStoreError::Sqlite(sanitize_sqlite_error(&e)))?;
-                    tx.commit()
-                        .map_err(|e| SqliteStoreError::Sqlite(sanitize_sqlite_error(&e)))?;
+                    .map_err(map_open_sqlite_error)?;
+                    tx.commit().map_err(map_open_sqlite_error)?;
                 }
             }
         }
+
+        let lock_timeout = config.lock_timeout;
+        Ok(Self {
+            dir,
+            db_path,
+            keys,
+            locks: Arc::new(LockTable::new(locks_dir, lock_timeout)),
+            config,
+            needs_checkpoint: AtomicBool::new(false),
+        })
+    }
+
+    /// Open an already-initialized encrypted SQLite store in `dir` without creating
+    /// directories, database files, schemas, or headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteStoreError::NotFound`] if `dir`, its locks directory, or a non-empty
+    /// database file does not exist, [`SqliteStoreError::WrongKeyOrCorrupt`] if the database
+    /// header is missing, corrupt, or does not match `key`, [`SqliteStoreError::Busy`] if the
+    /// store is busy within the configured timeout, or I/O / SQLite errors.
+    pub fn open_existing(dir: impl AsRef<Path>, key: StoreKey) -> Result<Self, SqliteStoreError> {
+        Self::open_existing_with_config(dir, key, SqliteStoreConfig::default())
+    }
+
+    /// Open an already-initialized encrypted SQLite store in `dir` with explicit `config`
+    /// without creating or initializing a missing database.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteStoreError::NotFound`] if no initialized database exists in `dir`,
+    /// [`SqliteStoreError::WrongKeyOrCorrupt`] if the database header is missing, corrupt, or
+    /// does not match `key`, [`SqliteStoreError::Busy`] if the store is busy within `config`'s
+    /// timeouts, or I/O / SQLite errors.
+    pub fn open_existing_with_config(
+        dir: impl AsRef<Path>,
+        key: StoreKey,
+        config: SqliteStoreConfig,
+    ) -> Result<Self, SqliteStoreError> {
+        let dir = dir.as_ref();
+        let dir_meta = match std::fs::metadata(dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SqliteStoreError::NotFound);
+            }
+            Err(err) => return Err(SqliteStoreError::Io(err)),
+        };
+        if !dir_meta.is_dir() {
+            return Err(SqliteStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "store path is not a directory",
+            )));
+        }
+
+        let dir = std::fs::canonicalize(dir)?;
+        let db_path = dir.join(DB_FILENAME);
+        let db_meta = match std::fs::metadata(&db_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SqliteStoreError::NotFound);
+            }
+            Err(err) => return Err(SqliteStoreError::Io(err)),
+        };
+        if !db_meta.is_file() {
+            return Err(SqliteStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "store database path is not a regular file",
+            )));
+        }
+        if db_meta.len() == 0 {
+            return Err(SqliteStoreError::NotFound);
+        }
+
+        let locks_dir = dir.join(LOCKS_DIRNAME);
+        let locks_meta = match std::fs::metadata(&locks_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SqliteStoreError::NotFound);
+            }
+            Err(err) => return Err(SqliteStoreError::Io(err)),
+        };
+        if !locks_meta.is_dir() {
+            return Err(SqliteStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "store locks path is not a directory",
+            )));
+        }
+
+        let _init_guard = BoundedLockGuard::lock_timeout(
+            &locks_dir.join(INIT_LOCK_FILENAME),
+            config.lock_timeout,
+        )
+        .map_err(map_open_lock_error)?;
+
+        let keys = key.derive();
+        let conn = open_existing_connection(&db_path, config.busy_timeout)
+            .map_err(map_open_sqlite_error)?;
+
+        let existing_header: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![META_HEADER_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_open_existing_query_error)?;
+
+        let Some(blob) = existing_header else {
+            return Err(SqliteStoreError::WrongKeyOrCorrupt);
+        };
+        keys.verify_header(&blob)?;
 
         let lock_timeout = config.lock_timeout;
         Ok(Self {
@@ -576,7 +687,32 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 fn open_connection(db_path: &Path, busy_timeout: Duration) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(db_path)?;
+    open_connection_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        busy_timeout,
+    )
+}
+
+fn open_existing_connection(
+    db_path: &Path,
+    busy_timeout: Duration,
+) -> rusqlite::Result<Connection> {
+    open_connection_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        busy_timeout,
+    )
+}
+
+fn open_connection_with_flags(
+    db_path: &Path,
+    flags: OpenFlags,
+    busy_timeout: Duration,
+) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(db_path, flags)?;
     conn.busy_timeout(busy_timeout)?;
     conn.execute_batch(
         "PRAGMA synchronous = FULL;\
@@ -586,6 +722,39 @@ fn open_connection(db_path: &Path, busy_timeout: Duration) -> rusqlite::Result<C
          PRAGMA temp_store = MEMORY;",
     )?;
     Ok(conn)
+}
+
+fn map_open_lock_error(err: std::io::Error) -> SqliteStoreError {
+    if err.kind() == std::io::ErrorKind::TimedOut {
+        SqliteStoreError::Busy
+    } else {
+        SqliteStoreError::Io(err)
+    }
+}
+
+fn map_open_sqlite_error(err: rusqlite::Error) -> SqliteStoreError {
+    match &err {
+        rusqlite::Error::SqliteFailure(inner, _) => match inner.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => SqliteStoreError::Busy,
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => {
+                SqliteStoreError::WrongKeyOrCorrupt
+            }
+            _ => SqliteStoreError::Sqlite(sanitize_sqlite_error(&err)),
+        },
+        _ => SqliteStoreError::Sqlite(sanitize_sqlite_error(&err)),
+    }
+}
+
+fn map_open_existing_query_error(err: rusqlite::Error) -> SqliteStoreError {
+    match &err {
+        rusqlite::Error::SqliteFailure(inner, msg)
+            if inner.code == ErrorCode::Unknown
+                && msg.as_deref().is_some_and(|m| m.contains("no such table")) =>
+        {
+            SqliteStoreError::WrongKeyOrCorrupt
+        }
+        _ => map_open_sqlite_error(err),
+    }
 }
 
 fn run_wal_truncate(conn: &Connection) -> Result<(i64, i64, i64), StoreError> {
