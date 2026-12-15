@@ -31,7 +31,7 @@ mod crypto;
 mod error;
 mod locks;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::fmt;
 use std::fs::DirBuilder;
 use std::path::{Path, PathBuf};
@@ -146,9 +146,10 @@ impl SqliteStore {
         key: StoreKey,
         config: SqliteStoreConfig,
     ) -> Result<Self, SqliteStoreError> {
-        let dir = dir.as_ref().to_path_buf();
+        let dir = dir.as_ref();
+        create_private_dir(dir)?;
+        let dir = std::fs::canonicalize(dir)?;
         let locks_dir = dir.join(LOCKS_DIRNAME);
-        create_private_dir(&dir)?;
         create_private_dir(&locks_dir)?;
 
         let _init_guard = BoundedLockGuard::lock_timeout(
@@ -251,18 +252,20 @@ impl SqliteStore {
         &self.dir
     }
 
-    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` explicitly, for example during signer hand-over or
-    /// clean shutdown, so deleted or overwritten ciphertext is scrubbed from the WAL.
+    /// Run a non-blocking `PRAGMA wal_checkpoint(TRUNCATE)` explicitly, for example during
+    /// signer hand-over or clean shutdown, so deleted or overwritten ciphertext is scrubbed from
+    /// the WAL without stalling on concurrent readers.
     ///
     /// Returns `Ok(true)` when the WAL was fully checkpointed and truncated (`busy == 0`), or
-    /// `Ok(false)` when a concurrent reader prevented truncation (leaving the internal retry flag
-    /// set for subsequent commits or another `checkpoint()` call).
+    /// `Ok(false)` immediately when a concurrent reader prevented truncation (leaving the
+    /// internal retry flag set for subsequent commits or another `checkpoint()` call).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if SQLite cannot open a connection or execute the checkpoint pragma.
     pub fn checkpoint(&self) -> Result<bool, StoreError> {
         let conn = self.connect()?;
+        let _ = conn.busy_timeout(Duration::ZERO);
         let (busy, _log, _checkpointed) = run_wal_truncate(&conn)?;
         let truncated = busy == 0;
         self.needs_checkpoint.store(!truncated, Ordering::Release);
@@ -274,6 +277,9 @@ impl SqliteStore {
     }
 
     fn try_checkpoint_on(&self, conn: &Connection) {
+        // Non-blocking: avoid stalling commits (and holding `transaction.lock`) for `busy_timeout`
+        // when a concurrent reader holds a snapshot; `needs_checkpoint` retries on later commits.
+        let _ = conn.busy_timeout(Duration::ZERO);
         match run_wal_truncate(conn) {
             Ok((0, _, _)) => {
                 self.needs_checkpoint.store(false, Ordering::Release);
@@ -475,28 +481,34 @@ impl StateStore for SqliteStore {
             .map_err(map_pre_commit_error)?;
         let ns_id = self.keys.namespace_id(ns);
 
-        let mut matches: Vec<(Vec<u8>, [u8; 32])> = {
+        let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+        // Keep a bounded max-heap of at most `limit` smallest matching keys so peak memory stays
+        // O(limit) keys rather than buffering the entire namespace.
+        let mut heap: BinaryHeap<(Vec<u8>, [u8; 32])> = BinaryHeap::new();
+        {
             let mut stmt = tx
                 .prepare("SELECT kid, k_enc FROM entry_keys WHERE ns = ?1")
                 .map_err(map_pre_commit_error)?;
             let iter = stmt
                 .query_map(params![ns_id.as_slice()], read_kid_and_blob)
                 .map_err(map_pre_commit_error)?;
-            let mut found = Vec::new();
             for row in iter {
                 let (kid, k_enc) = row.map_err(map_pre_commit_error)?;
                 let plain_key = self.keys.open_key(ns, &ns_id, &kid, &k_enc)?;
                 if plain_key.starts_with(prefix)
                     && after.is_none_or(|cursor| plain_key.as_slice() > cursor)
                 {
-                    found.push((plain_key, kid));
+                    if heap.len() < limit_usize {
+                        heap.push((plain_key, kid));
+                    } else if heap.peek().is_some_and(|max| plain_key < max.0) {
+                        heap.pop();
+                        heap.push((plain_key, kid));
+                    }
                 }
             }
-            found
-        };
+        }
 
-        matches.sort_by(|a, b| a.0.cmp(&b.0));
-        matches.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        let matches = heap.into_sorted_vec();
 
         let mut result = Vec::with_capacity(matches.len());
         let mut val_stmt = tx

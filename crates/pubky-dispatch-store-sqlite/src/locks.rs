@@ -100,7 +100,7 @@ impl Drop for SqliteLease {
             let mut active = table.active.lock();
             if active
                 .get(&self.ns)
-                .is_some_and(|(owner, _)| *owner == self.owner)
+                .is_some_and(|(owner, weak)| *owner == self.owner && weak.strong_count() == 0)
             {
                 active.remove(&self.ns);
             }

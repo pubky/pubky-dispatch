@@ -278,13 +278,20 @@ fn test_sqlite_store_delete_and_overwrite_scrubbing_retries_after_concurrent_rea
         .query_row("SELECT count(*) FROM entry_values", [], |r| r.get(0))
         .unwrap();
 
+    let started = Instant::now();
     let mut mutate = WriteBatch::new();
     mutate.delete("ns", b"ephemeral").unwrap();
     mutate.put("ns", b"state", [0xEF; 4096]).unwrap();
     store.commit(mutate).unwrap();
 
-    // While the reader holds its snapshot, explicit checkpoint reports busy (Ok(false)).
+    // While the reader holds its snapshot, both the commit's post-write checkpoint and explicit
+    // checkpoint() return immediately without stalling for busy_timeout (5 s).
     assert!(!store.checkpoint().unwrap());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "busy checkpoint stalled for {:?}",
+        started.elapsed()
+    );
 
     // Release the snapshot reader.
     conn.execute_batch("COMMIT").unwrap();
@@ -572,6 +579,7 @@ fn test_sqlite_store_fences_second_process_and_symlink_alias() {
 
     drop(owned);
     let reopened = Arc::new(SqliteStore::open(&alias_dir, fixed_key(21)).unwrap());
+    assert_eq!(reopened.directory(), parent.directory());
     let mut owned2 = make_owner(&reopened).unwrap();
     rt.block_on(async {
         let mut batch = WriteBatch::new();
@@ -692,7 +700,10 @@ fn test_sqlite_store_key_validation_and_generate() {
     let k2 = StoreKey::generate().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path(), k1).unwrap();
-    assert_eq!(store.directory(), dir.path());
+    assert_eq!(
+        store.directory(),
+        std::fs::canonicalize(dir.path()).unwrap()
+    );
     assert!(matches!(
         SqliteStore::open(dir.path(), k2),
         Err(SqliteStoreError::WrongKeyOrCorrupt)

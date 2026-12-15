@@ -202,7 +202,14 @@ impl DerivedKeys {
         blob: &[u8],
     ) -> Result<Vec<u8>, StoreError> {
         let min_len = 1 + NONCE_BYTES + TAG_BYTES;
-        if blob.len() < min_len || blob.first() != Some(&FORMAT_VERSION) {
+        let max_len = u64::try_from(min_len)
+            .ok()
+            .and_then(|base| base.checked_add(MAX_BATCH_BYTES));
+        let blob_len = u64::try_from(blob.len()).unwrap_or(u64::MAX);
+        if blob.len() < min_len
+            || max_len.is_some_and(|cap| blob_len > cap)
+            || blob.first() != Some(&FORMAT_VERSION)
+        {
             return Err(StoreError::Corrupt);
         }
         let Some((nonce, ciphertext)) = blob[1..].split_at_checked(NONCE_BYTES) else {
@@ -271,7 +278,14 @@ impl DerivedKeys {
         blob: &[u8],
     ) -> Result<Vec<u8>, StoreError> {
         let min_len = 1 + NONCE_BYTES + TAG_BYTES;
-        if blob.len() < min_len || blob.first() != Some(&FORMAT_VERSION) {
+        let max_len = u64::try_from(min_len)
+            .ok()
+            .and_then(|base| base.checked_add(MAX_VALUE_BYTES));
+        let blob_len = u64::try_from(blob.len()).unwrap_or(u64::MAX);
+        if blob.len() < min_len
+            || max_len.is_some_and(|cap| blob_len > cap)
+            || blob.first() != Some(&FORMAT_VERSION)
+        {
             return Err(StoreError::Corrupt);
         }
         let Some((nonce, ciphertext)) = blob[1..].split_at_checked(NONCE_BYTES) else {
