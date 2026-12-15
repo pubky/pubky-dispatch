@@ -72,10 +72,13 @@ four additional entry points so hosts do not have to implement `HostStore` thems
 - `checkpointSqliteStore(storeDir, storeKeyVault)`
 
 Records and namespace locks stay inside Rust; no decrypted store value crosses the FFI boundary.
-The host supplies `storeDir` (excluded from device and cloud backups) and a separate `HostVault`
-(`storeKeyVault`) backed by device-bound, non-backed-up storage (iOS Keychain `ThisDeviceOnly` or
-Android Keystore) for the 32-byte store encryption key. On iOS App Group containers, call
-`shutdownSqliteSigners(storeDir)` before app suspension so file locks are released cleanly.
+The host supplies `storeDir` (excluded from device and cloud backups, with no `..` components)
+and a separate `HostVault` (`storeKeyVault`) backed by device-bound, non-backed-up storage (iOS
+Keychain `ThisDeviceOnly` or Android Keystore) for the 32-byte store encryption key. Failures of
+`storeKeyVault` are reported as `SignerFfiError::StoreKey` (distinct from identity
+`SignerFfiError::Key`), and reusing the identity seed in `storeKeyVault` is refused as invalid
+input. On iOS App Group containers, call `shutdownSqliteSigners(storeDir)` before app suspension
+so file locks are released cleanly.
 
 Builds without `sqlite-store` omit `libsqlite3-sys` and export only the `HostStore` API.
 
