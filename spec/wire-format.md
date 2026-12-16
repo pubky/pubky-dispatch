@@ -1254,7 +1254,7 @@ Example (`operations.json` `record.put create`, which `chain.json` applies at `s
 | Field | Type | Req | Constraints |
 |---|---|---|---|
 | `code_hash` | `b64(32)` | yes | `hash(code bytes)` (1.7); registering it again is `409 conflict` |
-| `expires_at` | time | yes | |
+| `expires_at` | time | yes | host policy (short lifetimes advised, spec 7); the service validates timestamp form only and enforces no upper lifetime cap |
 | `max_uses` | int | yes | 1 to the service's `max_invite_uses` (100 by default, 9.2), else `400` (spec 7): a code for one order or counterparty has 1 |
 
 **`invite_code.delete`**: `{ "code_hash": b64(32) }`. Needs `reply.add`. An unknown code is `404`.
