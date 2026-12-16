@@ -2213,3 +2213,212 @@ async fn test_hand_over_take_over_detects_competing_abort_on_homeserver_identity
         }))
     ));
 }
+
+#[tokio::test]
+async fn test_hand_over_take_over_and_old_signer_recover_on_fresh_empty_homeserver() {
+    // Take-over wins while the Homeserver fails every call; neither install can complete its
+    // Homeserver step. Moving the identity to a fresh empty Homeserver lets the winner confirm
+    // its mark against the Dispatch, write and read back its backup, publish, and sign again,
+    // and lets the old signer observe the new backup and delete its key (Dispatch spec 12.8;
+    // wire 3.12, 3.13).
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let store = Arc::new(MemoryStore::new());
+    let vault = empty_vault();
+    let mut new = Signer::receive_hand_over(world.env(store), &s.target, vault)
+        .await
+        .unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    *world.homeserver.down.lock().unwrap() = true;
+
+    assert!(matches!(
+        new.set_record_max_age(Some(60)).await,
+        Err(SignerError::Homeserver(_))
+    ));
+    new.resume().await.unwrap();
+    assert!(new.alerts().contains(&Alert::BackupNotWritten));
+    assert!(matches!(
+        s.old.resume().await,
+        Err(SignerError::Homeserver(_))
+    ));
+    assert!(matches!(
+        s.old.take_back(confirmed()).await,
+        Err(SignerError::Homeserver(_))
+    ));
+
+    // Move the identity to a fresh empty Homeserver.
+    world.homeserver.files.lock().unwrap().clear();
+    *world.homeserver.down.lock().unwrap() = false;
+
+    new.resume().await.unwrap();
+    assert!(!new.alerts().contains(&Alert::BackupNotWritten));
+    assert!(world.homeserver.file(SIGNER_BACKUP_PATH).is_some());
+    assert!(world.homeserver.file(IDENTITY_PATH).is_some());
+    new.set_record_max_age(Some(60)).await.unwrap();
+
+    // Old signer observes the new signer's backup on the fresh Homeserver and deletes its key.
+    assert!(matches!(
+        s.old.resume().await,
+        Err(SignerError::HandedOver { .. })
+    ));
+    assert!(!holds_records(&s.old_store).await);
+}
+
+#[tokio::test]
+async fn test_hand_over_old_signer_takes_back_on_fresh_empty_homeserver_when_successor_lost() {
+    // Take-over wins while the Homeserver fails, then the Homeserver stays down and the new
+    // signer is lost. Moving to a fresh empty Homeserver lets the old signer execute a
+    // confirmed take-back and sign again (Dispatch spec 12.8; wire 3.12, 3.13).
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let store = Arc::new(MemoryStore::new());
+    let vault = empty_vault();
+    let _lost_new = Signer::receive_hand_over(world.env(store), &s.target, vault)
+        .await
+        .unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    *world.homeserver.down.lock().unwrap() = true;
+
+    assert!(matches!(
+        s.old.take_back(confirmed()).await,
+        Err(SignerError::Homeserver(_))
+    ));
+
+    // Move the identity to a fresh empty Homeserver; the lost new signer writes no backup.
+    world.homeserver.files.lock().unwrap().clear();
+    *world.homeserver.down.lock().unwrap() = false;
+
+    let taken = s.old.take_back(confirmed()).await.unwrap();
+    assert_eq!(taken.body().signer, s.old.install_id());
+    assert!(world.homeserver.file(SIGNER_BACKUP_PATH).is_some());
+    assert!(world.homeserver.file(IDENTITY_PATH).is_some());
+    s.old.set_record_max_age(Some(60)).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_hand_over_abort_recovers_on_fresh_empty_homeserver() {
+    // Abort wins while the Homeserver fails every call; the old signer is held by
+    // HandOverBackupUnconfirmed. Moving the identity to a fresh empty Homeserver lets resume
+    // confirm the abort mark against the Dispatch, write and read back its backup, publish,
+    // and sign again (Dispatch spec 12.8; wire 3.12, 3.13).
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+
+    *world.homeserver.down.lock().unwrap() = true;
+    let outcome = s.old.abort_hand_over(confirmed()).await.unwrap();
+    assert!(matches!(outcome, AbortOutcome::Aborted { .. }));
+    assert!(s.old.alerts().contains(&Alert::BackupNotWritten));
+    assert!(matches!(
+        s.old.set_record_max_age(Some(60)).await,
+        Err(SignerError::Homeserver(_))
+    ));
+
+    // Move the identity to a fresh empty Homeserver.
+    world.homeserver.files.lock().unwrap().clear();
+    *world.homeserver.down.lock().unwrap() = false;
+
+    s.old.resume().await.unwrap();
+    assert!(!s.old.alerts().contains(&Alert::BackupNotWritten));
+    assert!(world.homeserver.file(SIGNER_BACKUP_PATH).is_some());
+    assert!(world.homeserver.file(IDENTITY_PATH).is_some());
+    s.old.set_record_max_age(Some(60)).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_hand_over_read_back_other_install_on_different_prev_raises_alarm_and_allows_loss() {
+    // Post-write read-back after a take-over finds another install's verified backup at or
+    // past the mark on a different `prev`. Wire format 3.13 requires raising the signing alarm
+    // (`Alert::Equivocation { source: Source::Backup, .. }`), publishing nothing, keeping the
+    // key, and leaving provider loss open (not setting `managed_by`).
+    use pubky_dispatch_client::testing::{Router, ScriptedDispatch};
+    use pubky_dispatch_core::records::{Limits, SignerBackup, SignerRecords};
+    use pubky_dispatch_signer::Source;
+
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+
+    let old_backup_bytes = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+    let old_backup: SignerBackup = serde_json::from_slice(&old_backup_bytes).unwrap();
+    let created = old_backup.open(&world.key).unwrap().account_created();
+    let hs_identity_before = world.homeserver.file(IDENTITY_PATH);
+
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let store = Arc::new(MemoryStore::new());
+    let vault = empty_vault();
+    let mut new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+        .await
+        .unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+
+    let mark = new.identity_doc().unwrap().unwrap();
+    let mut other_body = mark.body().clone();
+    other_body.version = mark.version() + 2;
+    other_body.signer = [0x99; 16];
+    let other_doc = IdentityDoc::sign(&world.key, other_body).unwrap();
+    let other_records = SignerRecords::new(
+        world.key.clone(),
+        other_doc.clone(),
+        created,
+        &[],
+        std::slice::from_ref(&s.target.cert),
+        Limits::default(),
+        &[],
+        Some([0xee; 32]),
+    )
+    .unwrap();
+    let other_backup =
+        serde_json::to_vec(&SignerBackup::seal(&world.key, &other_records).unwrap()).unwrap();
+
+    let hs = Arc::clone(&world.homeserver);
+    let injected = other_backup.clone();
+    *world.homeserver.after_put.lock().unwrap() = Some((
+        SIGNER_BACKUP_PATH.to_owned(),
+        Box::new(move || {
+            hs.set(SIGNER_BACKUP_PATH, injected);
+        }),
+    ));
+
+    let err = new.resume().await.unwrap_err();
+    assert_eq!(
+        err,
+        SignerError::Alarm(Alert::Equivocation {
+            source: Source::Backup,
+            version: other_doc.version(),
+        })
+    );
+    assert_eq!(new.status(), SignerStatus::Alarm);
+    assert_eq!(world.homeserver.file(IDENTITY_PATH), hs_identity_before);
+    assert!(vault_holds(&vault));
+
+    // Provider loss remains open after the alarm (move to a fresh empty Homeserver and a
+    // replacement Dispatch).
+    drop(new);
+    let new_origin = "https://recovery.example";
+    let replacement = ScriptedDispatch::unenrolled_at(
+        &world.key,
+        [0x5e; 32],
+        Arc::clone(&world.clock),
+        new_origin,
+    );
+    let router = Arc::new(Router::new());
+    router.add_dispatch(new_origin, &replacement);
+    world.homeserver.files.lock().unwrap().clear();
+    let mut env = world.env(store);
+    env.transport = router;
+    let keyring = IdentityKeyring::open(vault).unwrap();
+    let mut reopened = Signer::open(env, keyring).await.unwrap();
+    let recovered = reopened
+        .declare_provider_loss_confirming_records(new_origin, confirmed())
+        .await
+        .unwrap();
+    assert_eq!(recovered.generation(), mark.generation() + 1);
+    assert_eq!(recovered.inbox().url, new_origin);
+}
