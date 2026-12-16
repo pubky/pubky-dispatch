@@ -15,6 +15,8 @@ crate-type = ["lib", "cdylib", "staticlib"]
 [features]
 # The generator binary: only the build that writes the Kotlin and Swift sources needs it.
 bindgen = ["uniffi/cli"]
+# Built-in encrypted SQLite StateStore backed by pubky-dispatch-store-sqlite.
+sqlite-store = ["dep:pubky-dispatch-store-sqlite"]
 # Values the host programs check the redaction with. No production build enables it.
 test-fixtures = ["pubky-dispatch-client/test-support"]
 
@@ -28,6 +30,7 @@ async-trait = "0.1"
 pubky-dispatch-client = { workspace = true, features = ["tokio"] }
 pubky-dispatch-core.workspace = true
 pubky-dispatch-signer.workspace = true
+pubky-dispatch-store-sqlite = { workspace = true, optional = true }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }

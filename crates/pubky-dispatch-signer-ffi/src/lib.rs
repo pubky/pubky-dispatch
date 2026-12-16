@@ -93,6 +93,8 @@ mod runtime;
 mod signer;
 #[cfg(feature = "test-fixtures")]
 mod signer_fixtures;
+#[cfg(feature = "sqlite-store")]
+mod sqlite_store;
 mod status;
 mod store;
 #[cfg(feature = "test-fixtures")]
@@ -122,6 +124,8 @@ pub use renewal::*;
 pub use signer::*;
 #[cfg(feature = "test-fixtures")]
 pub use signer_fixtures::*;
+#[cfg(feature = "sqlite-store")]
+pub use sqlite_store::*;
 pub use status::*;
 pub use store::*;
 #[cfg(feature = "test-fixtures")]
