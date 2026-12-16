@@ -43,6 +43,10 @@ use crate::error::ClientError;
 
 const CLAIM_PREFIX: &str = "claim/";
 const ENTRY_PREFIX: &str = "clent/";
+/// Signed entries of a claim recreated after deletion while this app still keeps earlier
+/// SETTLED evidence (`clrec/<claim_key>/<step>`), kept apart from `clent/` so pruning the
+/// old SETTLED evidence never deletes a live recreated attempt's entries.
+const RECREATED_ENTRY_PREFIX: &str = "clrec/";
 /// A claim the app follows that a read reads again (`clread/<claim_key>`), with when it was
 /// marked, device time: the oldest marks go first.
 const REREAD_PREFIX: &str = "clread/";
@@ -69,6 +73,14 @@ pub(super) fn reread_key(claim_key: &[u8; 32]) -> String {
 
 fn entry_key(claim_key: &[u8; 32], step: u64) -> String {
     format!("{ENTRY_PREFIX}{}/{}", b64(claim_key), key::num(step))
+}
+
+fn recreated_entry_key(claim_key: &[u8; 32], step: u64) -> String {
+    format!(
+        "{RECREATED_ENTRY_PREFIX}{}/{}",
+        b64(claim_key),
+        key::num(step)
+    )
 }
 
 /// The deadline the app computes itself for an obligation, which decides with the claim's
@@ -173,10 +185,33 @@ impl ClaimOp {
     }
 }
 
+/// Live state of a claim recreated after deletion while this app still holds earlier SETTLED
+/// evidence, kept apart so pruning the old evidence never drops the recreated claim's entries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RecreatedClaim {
+    view: Value,
+    #[serde(default)]
+    settled_proof: Option<SignedDoc>,
+    last_entry_ms: Option<u64>,
+    observed_at_ms: Option<u64>,
+    own_deadline: ObligationDeadline,
+}
+
+impl RecreatedClaim {
+    fn view(&self) -> Result<ClaimView, AppError> {
+        Ok(ClaimView::from_value(&self.view)?)
+    }
+
+    fn evidence_time_ms(&self) -> Option<u64> {
+        self.last_entry_ms.or(self.observed_at_ms)
+    }
+}
+
 /// `claim/<claim_key>`: what the app keeps of a claim.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct KeptClaim {
-    /// The newest claim view seen.
+    /// The newest claim view seen (or kept SETTLED view while a recreated claim lives in
+    /// `recreated`).
     view: Value,
     /// The proof that shows the claim SETTLED, the newest one.
     settled_proof: Option<SignedDoc>,
@@ -189,6 +224,10 @@ pub(crate) struct KeptClaim {
     observed_at_ms: Option<u64>,
     /// The deadline the app computes itself.
     own_deadline: ObligationDeadline,
+    /// A recreated claim seen after deletion while this app still keeps earlier SETTLED
+    /// evidence.
+    #[serde(default)]
+    recreated: Option<RecreatedClaim>,
 }
 
 impl KeptClaim {
@@ -200,6 +239,30 @@ impl KeptClaim {
     /// the observation time recorded for an entryless tombstone (Dispatch wire 6.8).
     fn evidence_time_ms(&self) -> Option<u64> {
         self.last_entry_ms.or(self.observed_at_ms)
+    }
+
+    /// Kept SETTLED evidence when this record holds a SETTLED view whose retention bound has
+    /// not yet passed at `now` (or unconditionally when `now` is `None`).
+    pub(crate) fn settled_evidence_if_retained(&self, now: Option<u64>) -> Option<ClaimEvidence> {
+        let view = self.view().ok()?;
+        if view.status != ClaimStatus::Settled {
+            return None;
+        }
+        let keep_until_ms = if finished_or_failed(&view) {
+            keep_until(&view, self.own_deadline, self.evidence_time_ms())
+        } else {
+            None
+        };
+        let active = match (keep_until_ms, now) {
+            (None, _) | (_, None) => true,
+            (Some(until), Some(now)) => now < until,
+        };
+        active.then(|| ClaimEvidence {
+            view,
+            settled_proof: self.settled_proof.clone(),
+            own_deadline: self.own_deadline,
+            keep_until_ms,
+        })
     }
 }
 
@@ -267,6 +330,18 @@ pub enum ClaimLookup {
     /// 6.8). Distinct from [`Self::Absent`], because a recovery upload can later bring the
     /// claim's attempt back.
     DeletedAfterFinish(Box<ClaimEvidence>),
+    /// The Dispatch returned a non-SETTLED claim (recreated after deletion) while this app
+    /// still keeps SETTLED evidence of the claim within its retention bound (Dispatch spec
+    /// 6.3, 10.2; Dispatch wire 6.8). Carries the kept SETTLED evidence beside the fresh view
+    /// so the protocol above sees the obligation done.
+    RecreatedAfterSettled {
+        /// The fresh claim view and entries returned by the service.
+        read: ClaimRead,
+        /// The signed entries and proofs from that same service answer.
+        entries: Vec<crate::client::answers::ClaimEntryItem>,
+        /// The kept SETTLED evidence retained until its own retention bound.
+        evidence: Box<ClaimEvidence>,
+    },
     /// The Dispatch holds nothing for the key and this app keeps no evidence of it.
     Absent,
 }
@@ -275,7 +350,7 @@ impl ClaimLookup {
     /// The live or tombstone claim returned by the service, if present.
     pub fn into_read(self) -> Option<ClaimRead> {
         match self {
-            Self::Found { read, .. } => Some(read),
+            Self::Found { read, .. } | Self::RecreatedAfterSettled { read, .. } => Some(read),
             Self::DeletedAfterFinish(_) | Self::Absent => None,
         }
     }
@@ -285,6 +360,9 @@ impl ClaimLookup {
             Self::Found { read, .. } => super::context::ClaimFetch::Read(read),
             Self::DeletedAfterFinish(evidence) => {
                 super::context::ClaimFetch::DeletedAfterFinish(evidence)
+            }
+            Self::RecreatedAfterSettled { read, evidence, .. } => {
+                super::context::ClaimFetch::RecreatedAfterSettled { read, evidence }
             }
             Self::Absent => super::context::ClaimFetch::Absent,
         }
@@ -328,8 +406,12 @@ pub struct ClaimDoubt {
     /// An entry by an app the own `identity.json` lists as removed, after its
     /// `distrust_from`.
     pub after_distrust: bool,
-    /// The pinned deadline is earlier than the app's own (Dispatch wire 6.8).
+    /// The pinned deadline is earlier than the app's own (Dispatch wire 6.8), including a
+    /// pinned deadline where the app computes none.
     pub early_pin: bool,
+    /// A non-SETTLED claim was recreated for this key while this app still holds SETTLED
+    /// evidence within its retention bound (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+    pub recreated_after_settled: bool,
 }
 
 impl ClaimDoubt {
@@ -341,6 +423,7 @@ impl ClaimDoubt {
             || self.divergent
             || self.after_distrust
             || self.early_pin
+            || self.recreated_after_settled
     }
 }
 
@@ -382,6 +465,20 @@ fn deletable_from(view: &ClaimView, last_entry: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Whether the service may honestly have deleted `view` by `now` (Dispatch spec 6.3, 10.2;
+/// Dispatch wire 6.8): either the deletion time has arrived, or `view` is a finished or
+/// failed claim pinned to "none" whose entries this app never saw (such as a tombstone read
+/// by another app), so the last entry's time isn't known and early deletion can't be proved.
+fn can_have_been_deleted(view: &ClaimView, last_entry_ms: Option<u64>, now: u64) -> bool {
+    if !finished_or_failed(view) {
+        return false;
+    }
+    if pin_of(view) == Some(None) && last_entry_ms.is_none() {
+        return true;
+    }
+    deletable_from(view, last_entry_ms).is_some_and(|from| now >= from)
+}
+
 /// Whether the app holds a claim as finished: SETTLED with every attempt `done` or
 /// `failed`, the state that compacts it (Dispatch wire 6.8 "Tombstones"). A SETTLED claim with
 /// an attempt still open isn't: that attempt's outcome comes as a stub too (Dispatch wire 7.5).
@@ -389,21 +486,35 @@ fn finished(view: &ClaimView) -> bool {
     view.status == ClaimStatus::Settled && finished_or_failed(view)
 }
 
+fn followed_view(view: &ClaimView, last_entry_ms: Option<u64>, now: u64) -> bool {
+    if finished(view) {
+        return false;
+    }
+    let deletable = finished_or_failed(view)
+        .then(|| deletable_from(view, last_entry_ms))
+        .flatten();
+    deletable.is_none_or(|from| now < from)
+}
+
 /// Whether a claim the app holds is one it reads again after its feed showed the stub of an
 /// operation (Dispatch wire 7.5): any claim it doesn't hold as finished, and whose view it can
 /// read, but one whose every attempt failed past the time the service may delete it (Dispatch
-/// wire 6.8 "Failed claims"), which nothing changes any more.
+/// wire 6.8 "Failed claims"), which nothing changes any more. A recreated claim kept beside
+/// earlier SETTLED evidence is followed by its own view too.
 fn followed(kept: &KeptClaim, now: u64) -> bool {
     let Ok(view) = kept.view() else {
         return true;
     };
-    if finished(&view) {
-        return false;
+    if followed_view(&view, kept.last_entry_ms, now) {
+        return true;
     }
-    let deletable = finished_or_failed(&view)
-        .then(|| deletable_from(&view, kept.last_entry_ms))
-        .flatten();
-    deletable.is_none_or(|from| now < from)
+    if let Some(rec) = &kept.recreated {
+        return match rec.view() {
+            Ok(rec_view) => followed_view(&rec_view, rec.last_entry_ms, now),
+            Err(_) => true,
+        };
+    }
+    false
 }
 
 fn finished_or_failed(view: &ClaimView) -> bool {
@@ -540,12 +651,33 @@ impl App {
         .await
     }
 
+    /// Refuse a fresh `attempt` while this app still keeps SETTLED evidence for `claim_key`
+    /// within its retention bound (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+    pub(crate) async fn check_attempt_not_settled(
+        &self,
+        claim_key: &[u8; 32],
+    ) -> Result<(), AppError> {
+        let Some(kept) = self.kept_claim(claim_key).await? else {
+            return Ok(());
+        };
+        if kept
+            .settled_evidence_if_retained(Some(self.service_now()))
+            .is_some()
+        {
+            return Err(Refusal::ClaimAlreadySettled {
+                claim_key: *claim_key,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     /// The outcome of the app's own earlier entry at the step `entry` asked for, when
     /// `error` is the Dispatch's `409 conflict` whose claim shows that step taken by it
-    /// ([`App::write_claim`]): the entry the app keeps at that step (`clent/`) is its own,
-    /// of the same type and attempt, signed by its key and bound by a proof of the service
-    /// key of its generation; for an `attempt`, the claim shows that attempt open, not
-    /// orphaned, current and the app's, and its proof passes the checks of an own attempt
+    /// ([`App::write_claim`]): the entry the app keeps at that step (`clent/` or `clrec/`) is
+    /// its own, of the same type and attempt, signed by its key and bound by a proof of the
+    /// service key of its generation; for an `attempt`, the claim shows that attempt open,
+    /// not orphaned, current and the app's, and its proof passes the checks of an own attempt
     /// (Dispatch wire 6.5 "Binding"); for an outcome, the claim shows the attempt resolved so
     /// by the app. `None` otherwise: the conflict stands.
     async fn repeated_entry(
@@ -561,11 +693,23 @@ impl App {
         {
             return Ok(None);
         }
-        let Some(kept) = self
-            .reader()
-            .get::<KeptEntry>(&entry_key(&entry.claim_key, entry.expected_step))
+        let mut keys = Vec::with_capacity(2);
+        if self
+            .kept_claim(&entry.claim_key)
             .await?
-        else {
+            .is_some_and(|kept| kept.recreated.is_some())
+        {
+            keys.push(recreated_entry_key(&entry.claim_key, entry.expected_step));
+        }
+        keys.push(entry_key(&entry.claim_key, entry.expected_step));
+        let mut kept = None;
+        for key in keys {
+            if let Some(found) = self.reader().get::<KeptEntry>(&key).await? {
+                kept = Some(found);
+                break;
+            }
+        }
+        let Some(kept) = kept else {
             return Ok(None);
         };
         let me = self.state.meta.app_id;
@@ -704,7 +848,10 @@ impl App {
     /// When the Dispatch answers `404` after a finished claim's deletion time while this app
     /// still keeps evidence of it, returns [`ClaimLookup::DeletedAfterFinish`] carrying that
     /// kept evidence (retained until its own retention bound) rather than
-    /// [`ClaimLookup::Absent`].
+    /// [`ClaimLookup::Absent`]. When the Dispatch returns a non-SETTLED claim recreated after
+    /// deletion while this app still keeps SETTLED evidence within its retention bound,
+    /// returns [`ClaimLookup::RecreatedAfterSettled`] carrying that kept evidence beside the
+    /// fresh view.
     ///
     /// # Errors
     ///
@@ -744,50 +891,99 @@ impl App {
             last_entry_ms: None,
             observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
+            recreated: None,
         });
         let held_view = kept.view();
         let held_settled = held_view
             .as_ref()
             .is_ok_and(|v| v.status == ClaimStatus::Settled);
         let step_held = held_view.map_or(0, |v| v.step);
-        // Once this app has seen a claim SETTLED, never let a non-SETTLED view (such as a
-        // recreated FREE claim at step >= step_held) overwrite the kept SETTLED view or bump
-        // its entry/observation timestamps, while still keeping returned entries and writers
+        // Once this app has seen a claim SETTLED, keep any recreated claim's view and entries
+        // apart from the kept SETTLED evidence so pruning the old evidence never drops a live
+        // recreated attempt's entries and the kept SETTLED view/timestamps stay intact
         // (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
-        let preserve_settled = held_settled && read.view.status != ClaimStatus::Settled;
-        if !preserve_settled && read.view.step >= step_held {
-            kept.view = read.view.to_value();
-        }
-        if !preserve_settled && read.entries.is_empty() && kept.observed_at_ms.is_none() {
-            kept.observed_at_ms = Some(self.service_now());
-        }
-        for (entry, item) in read.entries.iter().zip(&answer.entries) {
-            if !preserve_settled {
+        let into_recreated =
+            held_settled && (read.view.status != ClaimStatus::Settled || kept.recreated.is_some());
+        if into_recreated {
+            let mut rec = kept.recreated.take().unwrap_or(RecreatedClaim {
+                view: Value::Null,
+                settled_proof: None,
+                last_entry_ms: None,
+                observed_at_ms: None,
+                own_deadline: ObligationDeadline::NotKnown,
+            });
+            let rec_step_held = rec.view().map_or(0, |v| v.step);
+            if read.view.step >= rec_step_held {
+                rec.view = read.view.to_value();
+            }
+            if read.entries.is_empty() && rec.observed_at_ms.is_none() {
+                rec.observed_at_ms = Some(self.service_now());
+            }
+            for (entry, item) in read.entries.iter().zip(&answer.entries) {
+                rec.last_entry_ms = Some(
+                    rec.last_entry_ms
+                        .map_or(entry.at_ms, |t| t.max(entry.at_ms)),
+                );
+                tx.put(
+                    &recreated_entry_key(claim_key, entry.step),
+                    &KeptEntry {
+                        op: item.op.clone(),
+                        proof: item.proof.clone(),
+                        seq: item.seq,
+                    },
+                )?;
+                self.note_entry_writer(&item.op, &mut tx).await?;
+                let state = TransitionProof::peek(&item.proof)
+                    .ok()
+                    .and_then(|p| ClaimView::from_value(&p.body().state).ok());
+                if state.is_some_and(|s| s.status == ClaimStatus::Settled) {
+                    rec.settled_proof = Some(item.proof.clone());
+                }
+            }
+            kept.recreated = Some(rec);
+        } else {
+            if read.view.step >= step_held {
+                kept.view = read.view.to_value();
+            }
+            if read.entries.is_empty() && kept.observed_at_ms.is_none() {
+                kept.observed_at_ms = Some(self.service_now());
+            }
+            for (entry, item) in read.entries.iter().zip(&answer.entries) {
                 kept.last_entry_ms = Some(
                     kept.last_entry_ms
                         .map_or(entry.at_ms, |t| t.max(entry.at_ms)),
                 );
-            }
-            tx.put(
-                &entry_key(claim_key, entry.step),
-                &KeptEntry {
-                    op: item.op.clone(),
-                    proof: item.proof.clone(),
-                    seq: item.seq,
-                },
-            )?;
-            self.note_entry_writer(&item.op, &mut tx).await?;
-            let state = TransitionProof::peek(&item.proof)
-                .ok()
-                .and_then(|p| ClaimView::from_value(&p.body().state).ok());
-            if state.is_some_and(|s| s.status == ClaimStatus::Settled) {
-                kept.settled_proof = Some(item.proof.clone());
+                tx.put(
+                    &entry_key(claim_key, entry.step),
+                    &KeptEntry {
+                        op: item.op.clone(),
+                        proof: item.proof.clone(),
+                        seq: item.seq,
+                    },
+                )?;
+                self.note_entry_writer(&item.op, &mut tx).await?;
+                let state = TransitionProof::peek(&item.proof)
+                    .ok()
+                    .and_then(|p| ClaimView::from_value(&p.body().state).ok());
+                if state.is_some_and(|s| s.status == ClaimStatus::Settled) {
+                    kept.settled_proof = Some(item.proof.clone());
+                }
             }
         }
         tx.put(&claim_key_of(claim_key), &kept)?;
         // Any read of the claim is the read again a stub asked for (Dispatch wire 7.5).
         tx.delete(&reread_key(claim_key))?;
         self.commit(tx).await?;
+        if held_settled
+            && read.view.status != ClaimStatus::Settled
+            && let Some(evidence) = kept.settled_evidence_if_retained(Some(self.service_now()))
+        {
+            return Ok(ClaimLookup::RecreatedAfterSettled {
+                read,
+                entries: answer.entries,
+                evidence: Box::new(evidence),
+            });
+        }
         Ok(ClaimLookup::Found {
             read,
             entries: answer.entries,
@@ -846,7 +1042,15 @@ impl App {
             }
             let claim_key = unb64_array::<32>(&rest)
                 .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-            let held = |kept: Option<KeptClaim>| kept.map(|kept| (kept.view, kept.settled_proof));
+            let held = |kept: Option<KeptClaim>| {
+                kept.map(|kept| {
+                    (
+                        kept.view,
+                        kept.settled_proof,
+                        kept.recreated.map(|rec| (rec.view, rec.settled_proof)),
+                    )
+                })
+            };
             let before = held(self.kept_claim(&claim_key).await?);
             if before.is_none() {
                 // No longer held: its evidence went.
@@ -964,6 +1168,18 @@ impl App {
                 ));
             }
         }
+        if answer.claim.status == ClaimStatus::Free
+            && let Some(kept) = self.kept_claim(claim_key).await?
+            && let Ok(held_view) = kept.view()
+            && held_view.status == ClaimStatus::Settled
+            && !can_have_been_deleted(&held_view, kept.last_entry_ms, self.service_now())
+        {
+            return Ok(Err(
+                "Dispatch spec 10.2: the Dispatch returned FREE for a SETTLED claim before \
+                 its deletion time"
+                    .into(),
+            ));
+        }
         Ok(Ok(ClaimRead {
             view: answer.claim.clone(),
             entries,
@@ -1008,21 +1224,22 @@ impl App {
         let Ok(view) = kept.view() else {
             return Ok(None);
         };
-        let pin = pin_of(&view);
-        let deletable = if finished_or_failed(&view) {
-            deletable_from(&view, kept.last_entry_ms)
-        } else {
-            None
-        };
         let now = self.service_now();
-        // A finished claim pinned to "none" whose entries this app never saw (for example a
-        // SETTLED tombstone read by a second app): the app does not know the last entry's
-        // time, so a `404` cannot prove an early deletion (Dispatch spec 6.3, 10.2; Dispatch
-        // wire 6.8).
-        let unprovable_no_pin =
-            finished_or_failed(&view) && pin == Some(None) && kept.last_entry_ms.is_none();
-        let honest = deletable.is_some_and(|from| now >= from) || unprovable_no_pin;
-        if !honest {
+        if let Some(rec) = &kept.recreated
+            && let Ok(rec_view) = rec.view()
+            && !can_have_been_deleted(&rec_view, rec.last_entry_ms, now)
+        {
+            return Err(self
+                .raise(Alarm::Rollback {
+                    reason:
+                        "Dispatch spec 6.3: the Dispatch shows nothing for a claim the app holds \
+                             evidence of"
+                            .into(),
+                })
+                .await);
+        }
+        let pin = pin_of(&view);
+        if !can_have_been_deleted(&view, kept.last_entry_ms, now) {
             return Err(self
                 .raise(Alarm::Rollback {
                     reason:
@@ -1076,23 +1293,67 @@ impl App {
             let horizon = service.min(self.now().saturating_add(SERVICE_AHEAD_BOUND_MS));
             let mut tx = self.tx()?;
             let mut dropped = 0u64;
-            for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
+            for (rest, mut kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
                 let Ok(view) = kept.view() else {
                     continue;
                 };
-                if !finished_or_failed(&view) {
-                    continue;
-                }
-                let Some(until) = keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
-                else {
-                    continue;
-                };
-                if until < horizon {
-                    let claim_key = unb64_array::<32>(&rest)
-                        .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-                    tx.delete(&claim_key_of(&claim_key))?;
+                let old_prunable = finished_or_failed(&view)
+                    && keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
+                        .is_some_and(|until| until < horizon);
+                let claim_key = unb64_array::<32>(&rest)
+                    .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+                let rec_prefix = format!("{RECREATED_ENTRY_PREFIX}{}/", b64(&claim_key));
+                if old_prunable {
                     tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(&claim_key)))?;
-                    tx.delete(&reread_key(&claim_key))?;
+                    if let Some(rec) = kept.recreated.take() {
+                        let promoted = KeptClaim {
+                            view: rec.view,
+                            settled_proof: rec.settled_proof,
+                            last_entry_ms: rec.last_entry_ms,
+                            observed_at_ms: rec.observed_at_ms,
+                            own_deadline: rec.own_deadline,
+                            recreated: None,
+                        };
+                        let promoted_prunable = promoted.view().is_ok_and(|rec_view| {
+                            finished_or_failed(&rec_view)
+                                && keep_until(
+                                    &rec_view,
+                                    promoted.own_deadline,
+                                    promoted.evidence_time_ms(),
+                                )
+                                .is_some_and(|until| until < horizon)
+                        });
+                        if promoted_prunable {
+                            tx.delete(&claim_key_of(&claim_key))?;
+                            tx.delete_prefix(&rec_prefix)?;
+                            tx.delete(&reread_key(&claim_key))?;
+                        } else {
+                            for (step_rest, entry) in
+                                self.reader().scan::<KeptEntry>(&rec_prefix).await?
+                            {
+                                tx.put(
+                                    &format!("{ENTRY_PREFIX}{}/{step_rest}", b64(&claim_key)),
+                                    &entry,
+                                )?;
+                            }
+                            tx.delete_prefix(&rec_prefix)?;
+                            tx.put(&claim_key_of(&claim_key), &promoted)?;
+                        }
+                    } else {
+                        tx.delete(&claim_key_of(&claim_key))?;
+                        tx.delete_prefix(&rec_prefix)?;
+                        tx.delete(&reread_key(&claim_key))?;
+                    }
+                    dropped = dropped.saturating_add(1);
+                } else if let Some(rec) = &kept.recreated
+                    && let Ok(rec_view) = rec.view()
+                    && finished_or_failed(&rec_view)
+                    && keep_until(&rec_view, rec.own_deadline, rec.evidence_time_ms())
+                        .is_some_and(|until| until < horizon)
+                {
+                    kept.recreated = None;
+                    tx.put(&claim_key_of(&claim_key), &kept)?;
+                    tx.delete_prefix(&rec_prefix)?;
                     dropped = dropped.saturating_add(1);
                 }
             }
@@ -1118,47 +1379,68 @@ impl App {
         let doc = &self.state.own_doc;
         let current =
             |owner: &[u8; 16]| doc.listed_cert(owner).is_some() && !doc.lists_removed(owner);
-        let mut doubt = ClaimDoubt {
-            next_possibly_duplicate: view.next_possibly_duplicate,
-            divergent: view.divergent,
-            ..ClaimDoubt::default()
-        };
-        for attempt in &view.attempts {
-            match attempt.outcome {
-                Outcome::Unknown => doubt.unknown.push(attempt.attempt_id),
-                Outcome::Open => {
-                    let aged = now
-                        >= attempt
-                            .opened_at
-                            .saturating_add(attempt.orphan_after.saturating_mul(1000));
-                    if attempt.orphaned || aged || !current(&attempt.owner) {
-                        doubt.orphaned.push(attempt.attempt_id);
+        let mut doubt = ClaimDoubt::default();
+        let mut inspect_view = |v: &ClaimView| {
+            doubt.next_possibly_duplicate |= v.next_possibly_duplicate;
+            doubt.divergent |= v.divergent;
+            for attempt in &v.attempts {
+                match attempt.outcome {
+                    Outcome::Unknown => {
+                        if !doubt.unknown.contains(&attempt.attempt_id) {
+                            doubt.unknown.push(attempt.attempt_id);
+                        }
                     }
+                    Outcome::Open => {
+                        let aged = now
+                            >= attempt
+                                .opened_at
+                                .saturating_add(attempt.orphan_after.saturating_mul(1000));
+                        if (attempt.orphaned || aged || !current(&attempt.owner))
+                            && !doubt.orphaned.contains(&attempt.attempt_id)
+                        {
+                            doubt.orphaned.push(attempt.attempt_id);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        let prefix = format!("{ENTRY_PREFIX}{}/", b64(claim_key));
-        for (_, entry) in self.reader().scan::<KeptEntry>(&prefix).await? {
-            let (Ok(op), Ok(proof)) = (
-                SignedOp::peek(&entry.op),
-                TransitionProof::peek(&entry.proof),
-            ) else {
-                continue;
-            };
-            // A claim entry uses only the app's removal cutoff (Dispatch wire 7.4.14).
-            if let Some(writer) = op.body().app_id
-                && let Standing::Removed { distrust_from, .. } = doc.standing(&writer, &[0; 32])
-                && proof.envelope().server_time > distrust_from
+        };
+        inspect_view(&view);
+        if let Some(rec) = &kept.recreated {
+            let rec_view = rec.view()?;
+            inspect_view(&rec_view);
+            if rec_view.status != ClaimStatus::Settled
+                && kept.settled_evidence_if_retained(Some(now)).is_some()
             {
-                doubt.after_distrust = true;
+                doubt.recreated_after_settled = true;
             }
         }
-        if let (Some(Some(pinned)), ObligationDeadline::At(own)) =
-            (pin_of(&view), kept.own_deadline)
-            && pinned < own
-        {
-            doubt.early_pin = true;
+        for base in [ENTRY_PREFIX, RECREATED_ENTRY_PREFIX] {
+            let prefix = format!("{base}{}/", b64(claim_key));
+            for (_, entry) in self.reader().scan::<KeptEntry>(&prefix).await? {
+                let (Ok(op), Ok(proof)) = (
+                    SignedOp::peek(&entry.op),
+                    TransitionProof::peek(&entry.proof),
+                ) else {
+                    continue;
+                };
+                // A claim entry uses only the app's removal cutoff (Dispatch wire 7.4.14).
+                if let Some(writer) = op.body().app_id
+                    && let Standing::Removed { distrust_from, .. } = doc.standing(&writer, &[0; 32])
+                    && proof.envelope().server_time > distrust_from
+                {
+                    doubt.after_distrust = true;
+                }
+            }
+        }
+        match (pin_of(&view), kept.own_deadline) {
+            (Some(Some(pinned)), ObligationDeadline::At(own)) if pinned < own => {
+                doubt.early_pin = true;
+            }
+            (Some(Some(_)), ObligationDeadline::NoDeadline) => {
+                doubt.early_pin = true;
+            }
+            _ => {}
         }
         Ok(Some(doubt))
     }
@@ -1183,40 +1465,45 @@ impl App {
                 });
             }
         };
-        for (_, entry) in self.reader().scan::<KeptEntry>(ENTRY_PREFIX).await? {
-            let Some(writer) = SignedOp::peek(&entry.op)
-                .ok()
-                .and_then(|op| op.body().app_id)
-            else {
-                omit(entry);
-                continue;
-            };
-            // Only a certificate whose key verifies the entry: a Dispatch that forged an
-            // entry in a writer's name gets nothing uploaded for it.
-            let verifies = |cert: &AppCert| {
-                SignedOp::verify(&entry.op, &cert.signing_key(), &identity, Some(&writer)).is_ok()
-            };
-            let cert = self
-                .writer_certs_held(&writer)
-                .await?
-                .into_iter()
-                .find(|cert| verifies(cert));
-            match cert {
-                Some(cert) => ops.push(KeptOp {
-                    op: entry.op,
-                    cert: cert.signed().clone(),
-                    proof: Some(entry.proof),
-                }),
-                None => omit(entry),
+        for prefix in [ENTRY_PREFIX, RECREATED_ENTRY_PREFIX] {
+            for (_, entry) in self.reader().scan::<KeptEntry>(prefix).await? {
+                let Some(writer) = SignedOp::peek(&entry.op)
+                    .ok()
+                    .and_then(|op| op.body().app_id)
+                else {
+                    omit(entry);
+                    continue;
+                };
+                // Only a certificate whose key verifies the entry: a Dispatch that forged an
+                // entry in a writer's name gets nothing uploaded for it.
+                let verifies = |cert: &AppCert| {
+                    SignedOp::verify(&entry.op, &cert.signing_key(), &identity, Some(&writer))
+                        .is_ok()
+                };
+                let cert = self
+                    .writer_certs_held(&writer)
+                    .await?
+                    .into_iter()
+                    .find(|cert| verifies(cert));
+                match cert {
+                    Some(cert) => ops.push(KeptOp {
+                        op: entry.op,
+                        cert: cert.signed().clone(),
+                        proof: Some(entry.proof),
+                    }),
+                    None => omit(entry),
+                }
             }
         }
-        let proofs = self
-            .reader()
-            .scan::<KeptClaim>(CLAIM_PREFIX)
-            .await?
-            .into_iter()
-            .filter_map(|(_, kept)| kept.settled_proof)
-            .collect();
+        let mut proofs = Vec::new();
+        for (_, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
+            if let Some(proof) = kept.settled_proof {
+                proofs.push(proof);
+            }
+            if let Some(proof) = kept.recreated.and_then(|rec| rec.settled_proof) {
+                proofs.push(proof);
+            }
+        }
         Ok((ops, proofs, left_out))
     }
 
@@ -1318,42 +1605,80 @@ impl App {
             last_entry_ms: None,
             observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
+            recreated: None,
         });
-        let held = (kept.view.clone(), kept.settled_proof.clone());
+        let held = (
+            kept.view.clone(),
+            kept.settled_proof.clone(),
+            kept.recreated
+                .as_ref()
+                .map(|rec| (rec.view.clone(), rec.settled_proof.clone())),
+        );
         let held_view = kept.view();
         let held_settled = held_view
             .as_ref()
             .is_ok_and(|v| v.status == ClaimStatus::Settled);
         let held_step = held_view.map_or(0, |v| v.step);
-        // Once this app holds a SETTLED view for the claim, a non-SETTLED entry must not
-        // overwrite the kept SETTLED view or advance `last_entry_ms`, while still recording
-        // the entry, `own_deadline`, and writer (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
-        let preserve_settled = held_settled && view.status != ClaimStatus::Settled;
-        if !preserve_settled && view.step >= held_step {
-            kept.view = view.to_value();
-        }
-        if view.status == ClaimStatus::Settled {
-            kept.settled_proof = Some(proof.signed().clone());
+        // Once this app holds a SETTLED view for the claim, keep any recreated claim's view
+        // and entries apart so pruning the old evidence never drops a live recreated attempt
+        // and the kept SETTLED view/timestamps/deadline stay intact (Dispatch spec 6.3, 10.2;
+        // Dispatch wire 6.8).
+        let into_recreated =
+            held_settled && (view.status != ClaimStatus::Settled || kept.recreated.is_some());
+        let at = proof.envelope().server_time;
+        let kept_entry = KeptEntry {
+            op: op.clone(),
+            proof: proof.signed().clone(),
+            seq: proof.envelope().seq,
+        };
+        if into_recreated {
+            let mut rec = kept.recreated.take().unwrap_or(RecreatedClaim {
+                view: Value::Null,
+                settled_proof: None,
+                last_entry_ms: None,
+                observed_at_ms: None,
+                own_deadline: ObligationDeadline::NotKnown,
+            });
+            let rec_step_held = rec.view().map_or(0, |v| v.step);
+            if view.step >= rec_step_held {
+                rec.view = view.to_value();
+            }
+            if view.status == ClaimStatus::Settled {
+                rec.settled_proof = Some(proof.signed().clone());
+            }
+            rec.last_entry_ms = Some(rec.last_entry_ms.map_or(at, |t| t.max(at)));
+            if let Some(deadline) = deadline {
+                rec.own_deadline = deadline;
+            }
+            kept.recreated = Some(rec);
+            tx.put(
+                &recreated_entry_key(&claim_key, entry.expected_step),
+                &kept_entry,
+            )?;
+        } else {
+            if view.step >= held_step {
+                kept.view = view.to_value();
+            }
+            if view.status == ClaimStatus::Settled {
+                kept.settled_proof = Some(proof.signed().clone());
+            }
+            kept.last_entry_ms = Some(kept.last_entry_ms.map_or(at, |t| t.max(at)));
+            if let Some(deadline) = deadline {
+                kept.own_deadline = deadline;
+            }
+            tx.put(&entry_key(&claim_key, entry.expected_step), &kept_entry)?;
         }
         // Raised when what the app holds changed: an entry it already kept, met again (a
         // kept batch's answer, then its item in the feed), changes nothing.
-        let changed = held != (kept.view.clone(), kept.settled_proof.clone());
-        let at = proof.envelope().server_time;
-        if !preserve_settled {
-            kept.last_entry_ms = Some(kept.last_entry_ms.map_or(at, |t| t.max(at)));
-        }
-        if let Some(deadline) = deadline {
-            kept.own_deadline = deadline;
-        }
+        let changed = held
+            != (
+                kept.view.clone(),
+                kept.settled_proof.clone(),
+                kept.recreated
+                    .as_ref()
+                    .map(|rec| (rec.view.clone(), rec.settled_proof.clone())),
+            );
         tx.put(&claim_key_of(&claim_key), &kept)?;
-        tx.put(
-            &entry_key(&claim_key, entry.expected_step),
-            &KeptEntry {
-                op: op.clone(),
-                proof: proof.signed().clone(),
-                seq: proof.envelope().seq,
-            },
-        )?;
         self.note_entry_writer(op, tx).await?;
         if changed {
             self.events.push(AppEvent::ClaimChanged { claim_key });

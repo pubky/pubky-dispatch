@@ -534,6 +534,9 @@ impl App {
             .collect();
         if !attempts.is_empty() {
             self.may_attempt(false)?;
+            for (_, entry) in &attempts {
+                self.check_attempt_not_settled(&entry.claim_key).await?;
+            }
         }
         // A batch with sealed record writes is kept unsigned too, to be sealed again after
         // `409 stale_epoch` (below).
