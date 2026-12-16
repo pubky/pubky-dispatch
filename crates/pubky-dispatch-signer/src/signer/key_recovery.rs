@@ -800,6 +800,7 @@ impl Signer {
             doc: plan.copy.signed().clone(),
             prev: None,
             published: false,
+            skip_publish: false,
             delivered_at: None,
         });
         // No content is added, and the document still leaves a removal its room (Dispatch spec 19
@@ -1877,6 +1878,7 @@ impl Signer {
                     doc: base.signed().clone(),
                     prev: None,
                     published: false,
+                    skip_publish: false,
                     delivered_at: None,
                 });
                 state.recovery_base = Some(base.signed().clone());

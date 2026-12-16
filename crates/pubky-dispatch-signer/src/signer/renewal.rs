@@ -646,10 +646,15 @@ impl Signer {
     }
 
     /// The apps whose closing delivery the signer owes: open renewals in the newest version
-    /// that were reductions (Dispatch wire 3.8).
+    /// that were reductions, excluding apps already cut off locally whose removal drops open
+    /// renewals directly (Dispatch wire 3.8, spec 12.2).
     pub(super) fn owed(&self) -> Result<Vec<[u8; 16]>> {
         match self.state.newest_doc()? {
-            Some(doc) => self.owed_in(&doc),
+            Some(doc) => Ok(self
+                .owed_in(&doc)?
+                .into_iter()
+                .filter(|app| !self.cut_off(app))
+                .collect()),
             None => Ok(Vec::new()),
         }
     }

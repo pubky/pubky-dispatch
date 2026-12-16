@@ -349,6 +349,7 @@ async fn old_signer_answering(erasure: Option<Response>) -> OldSigner {
         account: Some(service),
         prev: Some(v1.hash()),
         published: true,
+        skip_publish: false,
         delivered_at: Some(VECTOR_START_MS),
     });
     state.signed_through = v3.version();
@@ -529,6 +530,7 @@ async fn old_signer_at(origin: &str) -> OldSigner {
         account: Some(account),
         prev: Some(v1.hash()),
         published: true,
+        skip_publish: false,
         delivered_at: Some(VECTOR_START_MS),
     });
     let env = SignerEnv {

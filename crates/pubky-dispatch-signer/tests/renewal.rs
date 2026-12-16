@@ -28,7 +28,7 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     Alert, CertChange, Protocol, Protocols, RecordsDiscarded, Refusal, RenewalSkip, ScopeDef,
-    Signer, SignerEnv, SignerError, UserConfirmed,
+    Signer, SignerEnv, SignerError, SignerStatus, UserConfirmed,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -3861,5 +3861,248 @@ async fn test_renewal_resumed_after_local_revocation_of_another_app_still_comple
     assert_eq!(
         after_remove.listed_cert(&id_a),
         after_resume.listed_cert(&id_a)
+    );
+}
+
+#[tokio::test]
+async fn test_renewal_lost_reply_then_offline_revoke_recovers_without_publishing_renewal() {
+    // A renewal's PUT /identity succeeds at the Dispatch with its reply lost, then the app is
+    // revoked while the Dispatch is unreachable. Resuming must recognise the Dispatch's copy
+    // as its own delivery (never RecordsBehind), not publish that cut-off renewal version,
+    // raise no RenewalRefused, and let run_due revoke and remove the app cleanly.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [21; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let before_renewal_version = world.dispatch.identity_doc().unwrap().version();
+
+    // Lose the PUT /identity answer so the Dispatch holds v+1 while the signer stays at
+    // DeliverStep::BackupWritten.
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    let renewed_version = world.dispatch.identity_doc().unwrap().version();
+    assert_eq!(renewed_version, before_renewal_version + 1);
+
+    // Revoke while the Dispatch is unreachable so the first revoke fails and stays pending.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(!world.dispatch.app(&id).departed);
+
+    // Resuming accepts v+1 from the Dispatch without entering RecordsBehind and without
+    // publishing the cut-off renewal version to the Homeserver.
+    signer.resume().await.unwrap();
+    assert!(!matches!(
+        signer.status(),
+        SignerStatus::RecordsBehind { .. }
+    ));
+    assert!(refused_renewals(&signer).is_empty());
+    let published_after_resume = world.published().unwrap();
+    assert_eq!(published_after_resume.version(), before_renewal_version);
+
+    // run_due revokes the app at the Dispatch, delivers the removal version, and publishes it.
+    signer.run_due().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert!(world.dispatch.app(&id).departed);
+    assert!(refused_renewals(&signer).is_empty());
+    let final_dispatch = world.dispatch.identity_doc().unwrap();
+    assert!(final_dispatch.listed_cert(&id).is_none());
+    assert!(final_dispatch.version() > renewed_version);
+    let final_published = world.published().unwrap();
+    assert_eq!(final_published.version(), final_dispatch.version());
+    assert!(final_published.listed_cert(&id).is_none());
+}
+
+#[tokio::test]
+async fn test_renewal_lost_reply_then_offline_revoke_with_apps_read_failing_keeps_flow_and_revokes()
+{
+    // Same lost-reply renewal + offline revoke, except GET /apps fails when resuming. The
+    // flow must stay in place, run_due's error path still sends the revocation to the
+    // Dispatch, status never becomes RecordsBehind, and the next run removes the app.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [22; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(!world.dispatch.app(&id).departed);
+
+    // First run_due fails GET /apps during resume's cut-off check; the flow stays in place
+    // so run_due's error path sends POST /apps/{id}/revoke without hitting RecordsBehind.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer.run_due().await.unwrap_err();
+    assert!(world.dispatch.app(&id).departed);
+    assert!(!matches!(
+        signer.status(),
+        SignerStatus::RecordsBehind { .. }
+    ));
+
+    // Next run_due resolves the cut-off delivery and removes the app cleanly.
+    signer.run_due().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_none()
+    );
+    assert!(refused_renewals(&signer).is_empty());
+}
+
+#[tokio::test]
+async fn test_renewal_lost_reply_then_offline_revoke_stops_not_named_on_other_installs_version() {
+    // If another install delivered a newer version by the time the cut-off BackupWritten
+    // delivery resumes, confirm_copy adopts it and stops this install as NotNamed.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [23; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+
+    // Stop at BackupWritten without reaching the Dispatch, then revoke locally while offline.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+
+    // Another install delivers a newer version to the Dispatch.
+    let other_install = [0x99; 16];
+    let current = world.dispatch.identity_doc().unwrap();
+    let mut next_body = current.body().clone();
+    next_body.version += 1;
+    next_body.signer = other_install;
+    let next_doc = IdentityDoc::sign(&world.key, next_body).unwrap();
+    world.dispatch.deliver_identity(&next_doc).unwrap();
+
+    let err = signer.resume().await.unwrap_err();
+    assert!(matches!(
+        err,
+        SignerError::NotNamed { install } if install == other_install
+    ));
+    assert_eq!(
+        signer.status(),
+        SignerStatus::ManagedBy {
+            install: other_install
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_records_behind_with_pending_revocation_restores_in_place_and_removes_app() {
+    // An install whose records fell behind its own newer version while holding a local
+    // pending revocation (at_dispatch: false) recovers by restoring in place from the
+    // Homeserver backup: the pending revocation survives the restore, reaches the Dispatch,
+    // and the app is removed.
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [24; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+
+    // Snapshot the store before advancing to a newer version (simulating restored old records).
+    let old_store = Arc::new(MemoryStore::new());
+    let ns = signer_namespace(&world.key.public());
+    let rows = store.scan(&ns, b"", None, 1000).unwrap();
+    let mut batch = WriteBatch::new();
+    for (k, v) in rows {
+        batch.put(&ns, k, v).unwrap();
+    }
+    old_store.commit(batch).unwrap();
+
+    // Advance the live signer to a newer version (writing its Homeserver backup).
+    signer.set_record_max_age(Some(86_400)).await.unwrap();
+    drop(signer);
+
+    // Open the behind store and revoke `id`: the revocation is kept locally, the signer
+    // sees its own newer version and stops with RecordsBehind before sending the revocation.
+    let mut behind = Signer::open(world.env(old_store), world.keyring())
+        .await
+        .unwrap();
+    let err = behind
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SignerError::Refused(Refusal::RecordsBehind { .. })
+    ));
+    assert!(!world.dispatch.app(&id).departed);
+    assert!(matches!(
+        behind.status(),
+        SignerStatus::RecordsBehind { .. }
+    ));
+    assert!(behind.alerts().iter().any(|a| {
+        matches!(
+            a,
+            Alert::RevocationPending {
+                app_id,
+                at_dispatch: false,
+            } if *app_id == id
+        )
+    }));
+
+    // Restoring in place keeps the pending revocation and lets run_due revoke and remove it.
+    behind
+        .restore(UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    behind.run_due().await.unwrap();
+    assert_eq!(behind.status(), SignerStatus::Signing);
+    assert!(world.dispatch.app(&id).departed);
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_none()
     );
 }
