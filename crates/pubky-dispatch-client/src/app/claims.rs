@@ -242,8 +242,8 @@ impl ClaimSlot {
         keep_until(&view, own, self.evidence_time_ms())
     }
 
-    /// Whether an entry stamped `at` is newer than all this slot has seen of its claim; `None`
-    /// for a read, which shows the claim as it is now.
+    /// Whether an entry stamped `at` is no newer than all this slot has seen of its claim;
+    /// never for `None`, a read, which shows the claim as it is now.
     fn older_than(&self, at: Option<u64>) -> bool {
         let seen = self.last_entry_ms.max(self.observed_at_ms);
         at.is_some_and(|at| seen.is_some_and(|seen| at <= seen))
