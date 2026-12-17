@@ -693,10 +693,24 @@ impl SignerState {
 
     /// Bring each [`Alert::RevocationPending`] that says the Dispatch took the revocation in
     /// line with the Dispatch these records send to now, as after a restore at another
-    /// service or an adopted copy of a later generation.
-    pub(crate) fn note_revocations_not_taken(&mut self) {
+    /// service or an adopted copy of a later generation. Once the Dispatch accepted a version
+    /// that no longer lists the app, the revocation is done: its alerts go (Dispatch spec
+    /// 12.2).
+    pub(crate) fn settle_revocation_alerts(&mut self) {
+        let accepted = self.newest_doc().ok().flatten();
+        let done = |app_id: &[u8; 16]| {
+            accepted
+                .as_ref()
+                .is_some_and(|doc| doc.listed_cert(app_id).is_none())
+        };
         let mut alerts = Vec::with_capacity(self.alerts.len());
         for alert in std::mem::take(&mut self.alerts) {
+            if let Alert::RevocationPending { app_id, .. } | Alert::RevocationUnconfirmed { app_id } =
+                &alert
+                && done(app_id)
+            {
+                continue;
+            }
             let alert = match alert {
                 Alert::RevocationPending {
                     app_id,

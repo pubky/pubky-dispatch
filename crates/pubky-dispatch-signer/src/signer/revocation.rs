@@ -476,11 +476,13 @@ impl Signer {
     ///   it may answer a compromise (Dispatch spec 12.2), and it signs nothing new.
     /// - The version that removes the app is signed only after a read of the Dispatch's copy
     ///   that succeeds.
-    async fn named_for_revoking(&mut self) -> Result<Named> {
+    ///
+    /// Returns the app statuses of that read too, when it succeeded.
+    async fn named_for_revoking(&mut self) -> Result<(Named, Option<Vec<AppStatus>>)> {
         self.check_named()?;
-        let held = match self.read_apps().await {
-            Ok(read) => Some(read.answer.identity),
-            Err(SignerError::Dispatch(_)) => None,
+        let (held, statuses) = match self.read_apps().await {
+            Ok(read) => (Some(read.answer.identity), Some(read.answer.apps)),
+            Err(SignerError::Dispatch(_)) => (None, None),
             Err(error) => return Err(error),
         };
         let in_flow = match &self.flow {
@@ -505,7 +507,7 @@ impl Signer {
         {
             self.judge_backup(&found).await?;
         }
-        Named::check(&self.state)
+        Ok((Named::check(&self.state)?, statuses))
     }
 
     /// Revoke at the Dispatch every app a revocation was asked for that the newest version
@@ -513,23 +515,43 @@ impl Signer {
     /// request and signs nothing new. With that time the removal needs nothing more from the
     /// Dispatch, and a revocation sent again is answered with no proof (Dispatch wire 7.4.12).
     /// One the Dispatch took without a time kept is sent again: the Dispatch's list may show
-    /// the app served still, and nothing else would cut it off.
+    /// the app served still, and nothing else would cut it off. So is one whose app the
+    /// verified `GET /apps` shows current again, or whose status it can't read, as from a
+    /// Dispatch that lost it. Within a run, each goes out once, answered or not (design
+    /// note, section 4.5).
     async fn send_revocations(&mut self) -> Result<Vec<([u8; 16], SignerError)>> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(Vec::new());
         };
-        let pending: Vec<[u8; 16]> = self
+        let sent = self.allowance().revoked;
+        let listed: Vec<[u8; 16]> = self
             .state
             .revoking
             .iter()
-            .filter(|r| !self.state.revocation_taken(&r.app_id) || r.revoked_at.is_none())
             .map(|r| r.app_id)
-            .filter(|app| newest.listed_cert(app).is_some())
+            .filter(|app| newest.listed_cert(app).is_some() && !sent.contains(app))
             .collect();
-        if pending.is_empty() {
+        if listed.is_empty() {
             return Ok(Vec::new());
         }
-        let named = self.named_for_revoking().await?;
+        let (named, statuses) = self.named_for_revoking().await?;
+        let served = |app: &[u8; 16]| {
+            statuses
+                .as_ref()
+                .and_then(|all| all.iter().find(|s| &s.app_id == app))
+                .is_none_or(|s| s.current)
+        };
+        let pending: Vec<[u8; 16]> = listed
+            .into_iter()
+            .filter(|app| {
+                let timed = self
+                    .state
+                    .revoking
+                    .iter()
+                    .any(|r| &r.app_id == app && r.revoked_at.is_some());
+                !(self.state.revocation_taken(app) && timed) || served(app)
+            })
+            .collect();
         // The account and generation the requests go to, kept with each answer it takes.
         let service = self.service()?;
         let to = TakenAt {
@@ -544,6 +566,7 @@ impl Signer {
         let client = self.account_client(&service)?;
         let mut failures = Vec::new();
         for app_id in &pending {
+            self.spend(|run| run.revoked.push(*app_id));
             let answer = match client.revoke(&named, app_id).await {
                 Ok(answer) => answer,
                 Err(error) => {

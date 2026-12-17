@@ -582,6 +582,20 @@ impl Signer {
                     step: DeliverStep::BackupWritten,
                     ..
                 } => {
+                    // A revocation asked for goes to the Dispatch before its app's closing,
+                    // which is owed only to keep the reduction's cutoff: cutting the app off is
+                    // never held back by it (Dispatch spec 12.2 step 1), also when the closing
+                    // was queued before the revocation. One the Dispatch doesn't take stays
+                    // pending.
+                    let closing = crate::state::stored_identity(&doc, &self.state.identity)?;
+                    if self.check_named().is_ok()
+                        && self.owed()?.iter().any(|app| {
+                            closing.listed_cert(app).is_some()
+                                && self.state.revoking.iter().any(|r| &r.app_id == app)
+                        })
+                    {
+                        self.revoke_at_dispatch().await?;
+                    }
                     if self.renewal_doc_cut_off(&doc)? {
                         self.resolve_cut_off_delivery(account, doc, prev).await?;
                     } else {
@@ -1368,7 +1382,7 @@ impl Signer {
                 .alerts
                 .retain(|a| !matches!(a, Alert::FirstEnrollmentHeld { .. }));
         }
-        state.note_revocations_not_taken();
+        state.settle_revocation_alerts();
         state.number_alerts(&self.state);
         if flow.is_none() {
             // A flow that ended without its version delivered leaves no certificate or claim.
@@ -1460,7 +1474,7 @@ impl Signer {
     /// What the call in progress may still do: a full budget when none was taken.
     pub(crate) fn allowance(&self) -> Allowance {
         let run = self.run.lock().unwrap_or_else(PoisonError::into_inner);
-        run.unwrap_or(Allowance::RUN)
+        run.clone().unwrap_or(Allowance::RUN)
     }
 
     /// Spend from the call's budget.
@@ -2889,7 +2903,7 @@ impl Drop for BudgetGuard {
 }
 
 /// What one run, or one call outside a run, may still do (design note, section 4.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Allowance {
     /// Certificates renewed by themselves.
     pub(crate) renewals: usize,
@@ -2899,6 +2913,8 @@ pub(crate) struct Allowance {
     pub(crate) deletions: usize,
     /// Owed deletions checked, or tried.
     pub(crate) checks: usize,
+    /// Apps a `POST /revoke` was sent for, answered or not: one each per run.
+    pub(crate) revoked: Vec<[u8; 16]>,
 }
 
 impl Allowance {
@@ -2908,6 +2924,7 @@ impl Allowance {
         full_bundles: FULL_BUNDLES_PER_RUN,
         deletions: RECORD_DELETIONS_PER_RUN,
         checks: DELETION_CHECKS_PER_RUN,
+        revoked: Vec::new(),
     };
 }
 

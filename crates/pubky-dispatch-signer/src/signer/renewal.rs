@@ -708,15 +708,6 @@ impl Signer {
         if owed.is_empty() || stalled {
             return Ok(false);
         }
-        // A revocation asked for goes to the Dispatch before its app's closing, which is owed
-        // only to keep the reduction's cutoff: cutting the app off is never held back by it
-        // (Dispatch spec 12.2 step 1). One the Dispatch doesn't take stays pending.
-        if owed.iter().any(|app| {
-            self.state.revoking.iter().any(|r| &r.app_id == app)
-                && !self.state.revocation_taken(app)
-        }) {
-            self.revoke_at_dispatch().await?;
-        }
         let Some(newest) = self.state.newest.clone() else {
             return Ok(false);
         };
