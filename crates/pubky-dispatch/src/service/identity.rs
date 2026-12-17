@@ -347,8 +347,9 @@ impl Service {
     /// and the App IDs it keeps for good, which those the enrollments since the generation
     /// began named join (Dispatch wire 3.7). The sequence continues under the new
     /// generation, whose items, proofs and heads are the new key's: the delivery's own, and
-    /// the checkpoint every page carries, signed again at the new generation (Dispatch wire
-    /// 7.4.4). The proofs kept from before stay, signed with the outgoing key, which the
+    /// the checkpoint every page carries, signed again with the new key at the generation of
+    /// its own stub, so an app continuing from it verifies the kept stubs after it (Dispatch
+    /// wire 7.4.4, 10.5). The proofs kept from before stay, signed with the outgoing key, which the
     /// version names for their generations.
     async fn change_key(
         &self,
@@ -383,7 +384,7 @@ impl Service {
         let retained = txn.chain_retention().await.map_err(|e| store_error(&e))?;
         if let Some(kept) = retained.checkpoint {
             let at = pubky_dispatch_core::chain::ChainTip {
-                generation: doc.generation(),
+                generation: kept.generation,
                 seq: kept.seq,
                 chain_hash: kept.chain_hash,
             };

@@ -16,7 +16,7 @@ use pubky_dispatch::limits::Limits;
 use pubky_dispatch::marks::{AccountMark, MarkRead};
 use pubky_dispatch::time::Clock;
 use pubky_dispatch_core::{
-    chain::{ChainTip, SignedHead},
+    chain::{ChainTip, SignedHead, Stub, Verifier},
     http::IdentityDelivery,
     keys::IdentityKey,
     records::{IdentityBody, IdentityDoc, ServiceKeyEntry},
@@ -521,8 +521,8 @@ async fn test_key_change_keeps_the_retained_batch_proofs_of_the_earlier_generati
 #[tokio::test]
 async fn test_key_change_signs_the_kept_checkpoint_again_under_the_new_key() {
     // A page carries the kept checkpoint, which the reader checks with the key it pins
-    // (Dispatch wire 7.4.4): after the change, the new key at the new generation. One is
-    // kept from generation 1, and none is due after the restart.
+    // (Dispatch wire 7.4.4): after the change, the new key, at the generation of its own
+    // stub (wire 10.5). One is kept from generation 1, and none is due after the restart.
     let limits = Limits {
         checkpoint_at_head: true,
         checkpoint_behind: 2,
@@ -533,7 +533,7 @@ async fn test_key_change_signs_the_kept_checkpoint_again_under_the_new_key() {
     };
     let page = feed(&replay, "1:0", &incoming, at).await;
     let checkpoint = SignedHead::from_value(&page["checkpoint"]).expect("a checkpoint");
-    assert_eq!(checkpoint.generation, 2);
+    assert_eq!(checkpoint.generation, 1);
     let seq: i64 = query(
         &replay,
         "SELECT checkpoint_seq FROM chain_retention WHERE account_id = $1",
@@ -863,5 +863,123 @@ async fn test_key_change_removed_key_still_in_use_fails_safely() {
     std::fs::write(&file, seed).expect("restore");
     reopen(&mut replay);
     apps_signed_by(&replay, &outgoing, at).await;
+    replay.db.drop_database().await.expect("drop");
+}
+
+/// Move every app's cursor here to `seq` of generation 1, as `cursor.set`s would.
+async fn cursors_at(replay: &Replay, seq: i64) {
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    sqlx::query("UPDATE apps SET cursor_generation = 1, cursor_seq = $2 WHERE account_id = $1")
+        .bind(alice_id())
+        .bind(seq)
+        .execute(&mut conn)
+        .await
+        .expect("cursors");
+    conn.close().await.expect("close");
+}
+
+/// Verify `page`, read from behind its checkpoint, as an app does that continues from the
+/// checkpoint (Dispatch wire 7.4.4): the checkpoint and the head under `key`, then the core
+/// verifier from the checkpoint over every stub after it, and the end of the feed. The
+/// generations of the stubs verified.
+fn continue_from_checkpoint(page: &Value, key: &[u8; 32]) -> Vec<u64> {
+    let identity = alice_key().public();
+    let checkpoint = SignedHead::from_value(&page["checkpoint"]).expect("a checkpoint");
+    checkpoint
+        .verify(key, &identity)
+        .expect("the checkpoint under the pinned key");
+    let head = SignedHead::from_value(&page["head"]).expect("a head");
+    head.verify(key, &identity)
+        .expect("the head under the pinned key");
+    let mut verifier = Verifier::from_checkpoint(&checkpoint);
+    let mut generations = Vec::new();
+    for item in page["items"].as_array().expect("items") {
+        let Some(stub) = item.get("stub") else {
+            continue;
+        };
+        let stub = Stub::from_value(stub).expect("a stub");
+        if stub.open().expect("an envelope").seq <= checkpoint.seq {
+            continue;
+        }
+        let envelope = verifier
+            .push(&stub)
+            .unwrap_or_else(|error| panic!("the stubs after the checkpoint: {error:?}"));
+        generations.push(envelope.generation);
+    }
+    verifier.head(head).expect("the head on the chain");
+    if page["more"] == json!(false) {
+        verifier.end_of_feed().expect("the end of the feed");
+    }
+    generations
+}
+
+#[tokio::test]
+#[allow(clippy::panic)]
+async fn test_key_change_an_app_behind_the_checkpoint_continues_across_the_change() {
+    // An app behind the checkpoint continues from it, verifying the kept stubs after it under
+    // their own generations: those of generation 1 the change continued, then generation 2's
+    // (Dispatch spec 12.5; wire 7.4.4, 10.5). Both for the checkpoint kept from before the
+    // change, signed again with the new key, and for one signed after it.
+    let limits = Limits {
+        checkpoint_behind: 2,
+        retention_per_request: 8,
+        ..Limits::default()
+    };
+    let Some(mut replay) = replay_with(limits.clone()).await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    cursors_at(&replay, 4).await;
+    feed(&replay, "1:9", &outgoing, at).await;
+    let kept: i64 = query(
+        &replay,
+        "SELECT checkpoint_seq FROM chain_retention WHERE account_id = $1",
+    )
+    .await;
+    assert!(
+        (1..=4).contains(&kept),
+        "a checkpoint of generation 1: {kept}"
+    );
+    let before = held(&replay).await;
+    let incoming = replay.change_service_key(limits);
+    assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
+    let (answer, _) = deliver(
+        &replay,
+        key_change(&before, incoming, Some(outgoing)),
+        before.hash(),
+        at,
+    )
+    .await;
+    ok(&answer);
+    let page = feed(&replay, "1:0", &incoming, at).await;
+    assert_eq!(
+        SignedHead::from_value(&page["checkpoint"])
+            .expect("checkpoint")
+            .seq,
+        u64::try_from(kept).expect("seq"),
+        "the kept checkpoint"
+    );
+    let generations = continue_from_checkpoint(&page, &incoming);
+    assert!(
+        generations.contains(&1) && generations.last() == Some(&2),
+        "{generations:?}"
+    );
+    // A checkpoint signed after the change, at a stub of generation 1.
+    cursors_at(&replay, 8).await;
+    feed(&replay, "2:10", &incoming, at).await;
+    let page = feed(&replay, "1:0", &incoming, at).await;
+    let checkpoint = SignedHead::from_value(&page["checkpoint"]).expect("checkpoint");
+    assert!(
+        i64::try_from(checkpoint.seq).expect("seq") > kept,
+        "a checkpoint signed after the change"
+    );
+    assert_eq!(checkpoint.generation, 1);
+    let generations = continue_from_checkpoint(&page, &incoming);
+    assert!(
+        generations.contains(&1) && generations.last() == Some(&2),
+        "{generations:?}"
+    );
     replay.db.drop_database().await.expect("drop");
 }
