@@ -973,13 +973,16 @@ impl Signer {
     /// Record a signing alarm when the Homeserver signer backup holds another install's
     /// verified document built on the same handed-over `prev` as this install's take-over or
     /// abort (Dispatch spec 12.8; wire 3.12, 3.13): leave the backup untouched, keep the key,
-    /// publish nothing and stop signing.
+    /// publish nothing and stop signing. The conflicting document's `version` counts as spent,
+    /// in the same commit as the alert, so no later version this install signs, a provider
+    /// loss's included, shares a version with it (Dispatch spec 4.3, 12.6 step 1).
     pub(super) async fn handover_conflict_alarm(&mut self, version: u64) -> Result<()> {
         let alert = Alert::Equivocation {
             source: Source::Backup,
             version,
         };
         let mut state = self.state.clone();
+        state.signed_through = state.signed_through.max(version);
         state.alert(alert.clone());
         state.dispatch_unconfirmed = true;
         self.commit(state, self.erasure_kept()).await?;

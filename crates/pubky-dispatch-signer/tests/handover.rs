@@ -2422,3 +2422,195 @@ async fn test_hand_over_read_back_other_install_on_different_prev_raises_alarm_a
     assert_eq!(recovered.generation(), mark.generation() + 1);
     assert_eq!(recovered.inbox().url, new_origin);
 }
+
+/// Another install's verified backup built on `prev`, holding the take-over mark `mark`'s
+/// content at `version`, sealed with `key` for the identity `key` holds.
+fn other_install_backup(
+    key: &IdentityKey,
+    mark: &IdentityDoc,
+    version: u64,
+    created: u64,
+    cert: &AppCert,
+    prev: [u8; 32],
+) -> Vec<u8> {
+    use pubky_dispatch_core::records::{Limits, SignerBackup, SignerRecords};
+
+    let mut body = mark.body().clone();
+    body.identity = key.public();
+    body.version = version;
+    body.signer = [0x99; 16];
+    let doc = IdentityDoc::sign(key, body).unwrap();
+    let records = SignerRecords::new(
+        key.clone(),
+        doc,
+        created,
+        &[],
+        std::slice::from_ref(cert),
+        Limits::default(),
+        &[],
+        Some(prev),
+    )
+    .unwrap();
+    serde_json::to_vec(&SignerBackup::seal(key, &records).unwrap()).unwrap()
+}
+
+/// Hand the identity over with the new signer's first backup write failing, so its take-over
+/// wins and its backup is still owed; then arm the Homeserver to hold `backup` right after the
+/// new signer's next backup write, before its read-back. Returns the new signer, its store and
+/// vault, and its take-over mark.
+async fn take_over_with_backup_swapped_after_write(
+    world: &World,
+    s: &mut Setup,
+    backup: impl FnOnce(&IdentityDoc, u64) -> Vec<u8>,
+) -> (Signer, Arc<MemoryStore>, Arc<Vault>, IdentityDoc) {
+    use pubky_dispatch_core::records::SignerBackup;
+
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    let old_backup: SignerBackup =
+        serde_json::from_slice(&world.homeserver.file(SIGNER_BACKUP_PATH).unwrap()).unwrap();
+    let created = old_backup.open(&world.key).unwrap().account_created();
+
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let store = Arc::new(MemoryStore::new());
+    let vault = empty_vault();
+    let new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+        .await
+        .unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+
+    let mark = new.identity_doc().unwrap().unwrap();
+    let injected = backup(&mark, created);
+    let hs = Arc::clone(&world.homeserver);
+    *world.homeserver.after_put.lock().unwrap() = Some((
+        SIGNER_BACKUP_PATH.to_owned(),
+        Box::new(move || {
+            hs.set(SIGNER_BACKUP_PATH, injected);
+        }),
+    ));
+    (new, store, vault, mark)
+}
+
+/// Reopen the install from `store` and `vault` against a replacement Dispatch on an emptied
+/// Homeserver, and declare a provider loss confirming its records.
+async fn declare_loss_after_alarm(
+    world: &World,
+    store: Arc<MemoryStore>,
+    vault: Arc<Vault>,
+) -> IdentityDoc {
+    use pubky_dispatch_client::testing::{Router, ScriptedDispatch};
+
+    let new_origin = "https://recovery.example";
+    let replacement = ScriptedDispatch::unenrolled_at(
+        &world.key,
+        [0x5e; 32],
+        Arc::clone(&world.clock),
+        new_origin,
+    );
+    let router = Arc::new(Router::new());
+    router.add_dispatch(new_origin, &replacement);
+    world.homeserver.files.lock().unwrap().clear();
+    let mut env = world.env(store);
+    env.transport = router;
+    let keyring = IdentityKeyring::open(vault).unwrap();
+    let mut reopened = Signer::open(env, keyring).await.unwrap();
+    reopened
+        .declare_provider_loss_confirming_records(new_origin, confirmed())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_hand_over_read_back_conflict_at_next_version_is_never_signed_again() {
+    // The read-back finds another install's verified backup at the very next version after
+    // the take-over mark. The alarm counts that version as spent, durably with the alert, so
+    // the provider loss the user then declares signs above it and never a second document at
+    // that version (Dispatch spec 4.3, 12.6 step 1, 12.8; wire 3.13).
+    use pubky_dispatch_signer::Source;
+
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let key = world.key.clone();
+    let cert = s.target.cert.clone();
+    let mut conflict = 0;
+    let (mut new, store, vault, mark) =
+        take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
+            conflict = mark.version() + 1;
+            other_install_backup(&key, mark, conflict, created, &cert, [0xee; 32])
+        })
+        .await;
+    let alarm = SignerError::Alarm(Alert::Equivocation {
+        source: Source::Backup,
+        version: conflict,
+    });
+    assert_eq!(new.resume().await.unwrap_err(), alarm);
+    // A later run leaves the alarm and the backup in place.
+    let _ = new.resume().await;
+    assert_eq!(new.status(), SignerStatus::Alarm);
+    drop(new);
+
+    let recovered = declare_loss_after_alarm(&world, store, vault).await;
+    assert_eq!(recovered.generation(), mark.generation() + 1);
+    assert!(
+        recovered.version() > conflict,
+        "{} at or below the conflicting {conflict}",
+        recovered.version()
+    );
+}
+
+#[tokio::test]
+async fn test_hand_over_read_back_conflict_below_mark_keeps_next_version() {
+    // Another install's backup on the handed-over `prev` below the take-over mark is a
+    // conflicting outcome too (Dispatch wire 3.13): the alarm never lowers the mark, and the
+    // provider loss signs right above it.
+    use pubky_dispatch_signer::Source;
+
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let key = world.key.clone();
+    let cert = s.target.cert.clone();
+    let handed = s.handed.hash();
+    let mut conflict = 0;
+    let (mut new, store, vault, mark) =
+        take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
+            conflict = mark.version() - 1;
+            other_install_backup(&key, mark, conflict, created, &cert, handed)
+        })
+        .await;
+    assert_eq!(
+        new.resume().await.unwrap_err(),
+        SignerError::Alarm(Alert::Equivocation {
+            source: Source::Backup,
+            version: conflict,
+        })
+    );
+    drop(new);
+
+    let recovered = declare_loss_after_alarm(&world, store, vault).await;
+    assert_eq!(recovered.version(), mark.version() + 1);
+}
+
+#[tokio::test]
+async fn test_hand_over_read_back_backup_of_another_identity_moves_no_version() {
+    // A backup sealed and signed by a key other than the identity's, however high its
+    // version, doesn't open: it raises no alarm and spends no version, so nobody without the
+    // identity key can make the signer skip ahead or use up its versions.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let stranger = IdentityKey::from_secret([0x42; 32]);
+    let cert = s.target.cert.clone();
+    let (mut new, _store, _vault, mark) =
+        take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
+            other_install_backup(&stranger, mark, (1 << 53) - 1, created, &cert, [0xee; 32])
+        })
+        .await;
+    new.resume().await.unwrap();
+    assert!(new.alerts().contains(&Alert::BackupNotWritten));
+    // The next run writes over it and confirms; the next version follows the mark.
+    new.resume().await.unwrap();
+    assert!(!new.alerts().contains(&Alert::BackupNotWritten));
+    new.set_record_max_age(Some(60)).await.unwrap();
+    assert_eq!(
+        new.identity_doc().unwrap().unwrap().version(),
+        mark.version() + 1
+    );
+}
