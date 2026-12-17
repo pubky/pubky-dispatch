@@ -471,7 +471,7 @@ impl Receipt {
         )
     }
 
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.seq != 0
             && !self.delete.version.is_none()
             && pubky_dispatch_core::scopes::is_scope(&self.read_scope)
@@ -1044,6 +1044,10 @@ impl App {
         match answer {
             Some(Prepare { .. }) => self.keep_waiting(hold, tx),
             Some(Write { .. }) => self.keep_put_back(hold, tx),
+            Some(Observe { .. }) if self.state.put_backs.contains_key(&observed.id()) => {
+                self.keep_authorized_release(observed, tx)?;
+                self.forget_put_back(&observed.id(), tx)
+            }
             None if self.state.put_backs.contains_key(&observed.id()) => {
                 self.keep_waiting(hold, tx)
             }

@@ -26,7 +26,8 @@ private suspend fun signerFailureFrom(what: String, call: suspend () -> Unit): S
 private fun signerRefusal(failure: SignerFfiException, kind: RefusalKind) =
     failure is SignerFfiException.Refused && failure.kind == kind &&
         listOf(failure.sinceMs, failure.version, failure.toApp, failure.install, failure.stop,
-            failure.measurements, failure.alert, failure.scopes).all { it == null }
+            failure.measurements, failure.alert, failure.scopes, failure.step, failure.reason,
+            failure.path).all { it == null }
 
 private fun signerStoreFailure(failure: SignerFfiException, kind: StoreErrorKind) =
     failure is SignerFfiException.Store && failure.kind == kind && failure.size == null && failure.cap == null

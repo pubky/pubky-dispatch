@@ -96,6 +96,7 @@ mod hosts {
     use crate::{HostHomeserver, runtime};
     use pubky_dispatch_client::{ClientError, StoreError, TransportError};
     use pubky_dispatch_core::http::ErrorCode;
+    use pubky_dispatch_core::records::AppRequestStep;
     use pubky_dispatch_signer::SignerError::Homeserver;
     use pubky_dispatch_signer::{
         Alert, KeyRecoveryStop, RecordsFault, Refusal, SignerError, SignerRecord,
@@ -108,6 +109,10 @@ mod hosts {
         ClockOff,
         /// Hand-over names a target app (Dispatch spec 4.3).
         HandingOver,
+        /// An app request for a new app past the app limit (Dispatch wire 3.9 step 6).
+        AppLimit,
+        /// An app request of an App ID removed for good (Dispatch wire 3.9 step 4).
+        RemovedApp,
         /// The service is behind the newest version seen (Dispatch spec 4.3).
         KeyRecovery,
         /// The local write exceeds its byte cap (Dispatch spec 4.3).
@@ -141,6 +146,8 @@ mod hosts {
         vec![
             ClockOff,
             HandingOver,
+            AppLimit,
+            RemovedApp,
             KeyRecovery,
             StoreTooLarge,
             TransportTooLarge,
@@ -168,6 +175,16 @@ mod hosts {
             }
             .into(),
             HandingOver => Refusal::HandingOver { to_app: [3; 16] }.into(),
+            AppLimit => Refusal::AppRequest {
+                step: AppRequestStep::AppLimit,
+                reason: crate::FIXTURE_TEXT.into(),
+            }
+            .into(),
+            RemovedApp => Refusal::AppRequest {
+                step: AppRequestStep::RemovedApp,
+                reason: crate::FIXTURE_TEXT.into(),
+            }
+            .into(),
             KeyRecovery => Refusal::KeyRecovery(KeyRecoveryStop::ServiceBehind {
                 dispatch_version: 2,
                 seen_version: 4,
