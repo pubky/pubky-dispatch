@@ -3004,3 +3004,153 @@ async fn test_hand_over_after_a_cleared_conflict_is_sealed_above_the_spent_versi
     );
     next.set_record_max_age(Some(60)).await.unwrap();
 }
+
+/// Hand the identity over to a new signer that writes no backup yet, and sign a take-back
+/// whose delivery the Dispatch refuses for good, so its flow ends with the take-back kept and
+/// the Dispatch still at the new signer's first version. Returns the new signer.
+async fn take_back_refused_for_good(world: &World, s: &mut Setup) -> Signer {
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let new = Signer::receive_hand_over(
+        world.env(Arc::new(MemoryStore::new())),
+        &s.target,
+        empty_vault(),
+    )
+    .await
+    .unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/identity".into(),
+        code: ErrorCode::BadRequest,
+        current: json!(null),
+    });
+    s.old.take_back(confirmed()).await.unwrap_err();
+    new
+}
+
+#[tokio::test]
+async fn test_take_back_signed_keeps_the_key_when_proof_follows_on_resume() {
+    // The take-back's delivery ended without landing, and the new signer, alive after all,
+    // writes its backup at its first version. The proof no longer deletes the key: once the
+    // user took the identity back, this install stops as one that isn't named, keeping it
+    // (Dispatch wire 3.12).
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let mut new = take_back_refused_for_good(&world, &mut s).await;
+    new.resume().await.unwrap();
+    assert_eq!(
+        world.backup().identity_doc().body().signer,
+        new.install_id()
+    );
+
+    assert_eq!(
+        s.old.resume().await.unwrap_err(),
+        SignerError::NotNamed {
+            install: new.install_id()
+        }
+    );
+    assert!(vault_holds(&world.vault));
+    assert!(holds_records(&s.old_store).await);
+    assert_eq!(
+        s.old.status(),
+        SignerStatus::ManagedBy {
+            install: new.install_id()
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_take_back_signed_keeps_the_key_when_proof_follows_on_take_back() {
+    // The same, with the user asking for the take-back again: the proof that the new signer
+    // runs ends the take-back, and the key stays.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let mut new = take_back_refused_for_good(&world, &mut s).await;
+    new.resume().await.unwrap();
+
+    assert_eq!(
+        s.old.take_back(confirmed()).await.unwrap_err(),
+        SignerError::NotNamed {
+            install: new.install_id()
+        }
+    );
+    assert!(vault_holds(&world.vault));
+    assert!(holds_records(&s.old_store).await);
+}
+
+#[tokio::test]
+async fn test_take_back_asked_again_after_it_lost_stops_not_named() {
+    // The take-back's flow ended, and the new signer has since delivered its next version.
+    // Asked again, the take-back takes the Dispatch's copy and stops as one that isn't named,
+    // keeping the key, rather than answering that there is nothing to take back.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let mut new = take_back_refused_for_good(&world, &mut s).await;
+    new.resume().await.unwrap();
+    let next = new.set_record_max_age(Some(60)).await.unwrap();
+
+    assert_eq!(
+        s.old.take_back(confirmed()).await.unwrap_err(),
+        SignerError::NotNamed {
+            install: new.install_id()
+        }
+    );
+    assert_eq!(
+        s.old.identity_doc().unwrap().unwrap().signed(),
+        next.signed()
+    );
+    assert!(vault_holds(&world.vault));
+}
+
+#[tokio::test]
+async fn test_abort_hand_over_after_a_signed_take_back_signs_nothing() {
+    // Once a take-back is signed it ends the hand-over: an abort, at the version handed over
+    // plus 2, could be the take-back's own version, so none is signed.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let _new = take_back_refused_for_good(&world, &mut s).await;
+    let sent = world.sent_docs().len();
+
+    assert_eq!(
+        s.old.abort_hand_over(confirmed()).await.unwrap_err(),
+        SignerError::Refused(Refusal::NotHandingOver)
+    );
+    assert_eq!(world.sent_docs().len(), sent);
+    assert!(vault_holds(&world.vault));
+}
+
+#[tokio::test]
+async fn test_hand_over_takes_effect_after_a_reopen_and_deletes_the_key() {
+    // An ordinary hand-over, with no take-back: the old install, read again from its store,
+    // finds the new signer's proof and deletes its key and records.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let mut new = Signer::receive_hand_over(
+        world.env(Arc::new(MemoryStore::new())),
+        &s.target,
+        empty_vault(),
+    )
+    .await
+    .unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    assert!(matches!(
+        s.old.resume().await.unwrap_err(),
+        SignerError::Refused(Refusal::SuccessorUnproven { .. })
+    ));
+    drop(s.old);
+    new.resume().await.unwrap();
+
+    let mut old = Signer::open(world.env(s.old_store.clone()), world.keyring())
+        .await
+        .unwrap();
+    assert_eq!(
+        old.resume().await.unwrap_err(),
+        SignerError::HandedOver {
+            install: new.install_id()
+        }
+    );
+    assert!(!vault_holds(&world.vault));
+    assert!(!holds_records(&s.old_store).await);
+}

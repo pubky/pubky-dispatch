@@ -2525,6 +2525,15 @@ impl Signer {
                 .records_behind(source, version, copy.generation())
                 .await;
         }
+        self.named_elsewhere(&copy).await
+    }
+
+    /// Take `copy`, another install's verified version, as the newest, ending any hand-over and
+    /// flow: this install stops as one that isn't named, keeping its key and records (Dispatch
+    /// spec 4.3; wire 3.12).
+    pub(super) async fn named_elsewhere(&mut self, copy: &IdentityDoc) -> Result<()> {
+        let version = copy.version();
+        let signer = copy.body().signer;
         let mut state = self.state.clone();
         state.handing_over = None;
         state.newest = Some(Newest {

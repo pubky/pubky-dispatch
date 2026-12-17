@@ -254,7 +254,8 @@ pub enum Refusal {
         /// Its cap, in bytes.
         limit: u64,
     },
-    /// No hand-over is in progress to abort.
+    /// No hand-over is in progress to abort, or a take-back was signed for it, which ends it
+    /// instead (Dispatch wire 3.12).
     #[error("refused: no hand-over is in progress")]
     NotHandingOver,
     /// The identity's account at its Dispatch is erased (Dispatch spec 12.7): nothing more is
