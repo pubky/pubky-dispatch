@@ -234,7 +234,13 @@ mod tests {
         assert_eq!(
             trusted(r#""10.1.2.3", "::1", "10.0.0.0/8", "2001:db8::/32", "192.0.2.7/32""#)
                 .expect("trusted"),
-            ["10.1.2.3/32", "::1/128", "10.0.0.0/8", "2001:db8::/32", "192.0.2.7/32"]
+            [
+                "10.1.2.3/32",
+                "::1/128",
+                "10.0.0.0/8",
+                "2001:db8::/32",
+                "192.0.2.7/32"
+            ]
         );
         // What a check-config prints reads back the same.
         let config = Config::from_toml("[server.proxy]\ntrusted = [\"10.1.2.3\", \"::1\"]\n")
