@@ -78,8 +78,11 @@ suspend fun checkApproval() {
                             review.decline(listOf(recordPath))
                             false
                         } catch (failure: SignerFfiException.Refused) {
+                            // The member holds the path; no description of the error or the value shows it.
                             failure.kind == RefusalKind.NOT_DECLINABLE && failure.path?.path == recordPath &&
-                                !failure.message.orEmpty().contains(recordPath)
+                                listOf(failure.message.orEmpty(), failure.toString(), failure.path.toString())
+                                    .none { it.contains(recordPath) } &&
+                                failure.path.toString() == "UndeclinablePath(<redacted>)"
                         }
                         verify(notDeclinable && review.declined().isEmpty(), "app record path is not declinable")
 
@@ -87,8 +90,12 @@ suspend fun checkApproval() {
                             review.decline(listOf(SAMPLE_EXTRA_PATH))
                             false
                         } catch (failure: SignerFfiException.Refused) {
+                            // The member holds the reason; no description of the error or the value shows it.
                             failure.kind == RefusalKind.PROTOCOL_RULE && failure.path == null &&
-                                failure.reason == RefusalReason("sample", "paired sample data requires extra sample data")
+                                failure.reason == RefusalReason("sample", "paired sample data requires extra sample data") &&
+                                listOf(failure.message.orEmpty(), failure.toString(), failure.reason.toString())
+                                    .none { it.contains("requires") } &&
+                                failure.reason.toString() == "RefusalReason(<redacted>)"
                         }
                         verify(protocolRule && review.declined().isEmpty(), "protocol rule refuses declining extra alone")
 

@@ -759,7 +759,6 @@ mod tests {
             let fixture = fixture_sample_app_request(true).unwrap();
             let mut other = fixture.auth_secret.clone();
             other[0] ^= 1;
-            let shown: String = other.iter().map(|byte| format!("{byte:02x}")).collect();
             let Err(error) = signer
                 .review(fixture.request.clone(), fixture.auth.clone(), other)
                 .await
@@ -780,13 +779,13 @@ mod tests {
             else {
                 panic!("expected the auth binding step")
             };
-            assert!(
-                reason.starts_with("invalid: Dispatch wire 3.9 step 2:"),
-                "{reason}"
+            // The exact text, so no encoding of the secret can be in it.
+            assert_eq!(
+                reason,
+                "invalid: Dispatch wire 3.9 step 2: the request doesn't bind the auth request"
             );
-            for text in [reason.clone(), error.to_string(), format!("{error:?}")] {
-                assert!(!text.contains(&shown[..16]), "{text}");
-            }
+            assert_eq!(error.to_string(), "signer refusal: AppRequest");
+            assert_eq!(format!("{error:?}"), "signer refusal: AppRequest");
             // The secret the request binds passes the same check.
             signer
                 .review(fixture.request, fixture.auth, fixture.auth_secret)

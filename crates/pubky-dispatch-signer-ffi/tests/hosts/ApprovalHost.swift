@@ -82,20 +82,43 @@ func checkApproval() async {
             do {
                 try review.decline(paths: [recordPath])
                 check(false, "app record path was declined")
-            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, let path) {
+            } catch let failure as SignerFfiError {
+                guard case .Refused(let kind, _, _, _, _, _, _, _, _, _, _, let path) = failure,
+                      let path else {
+                    check(false, "the record path's refusal names no path")
+                    return
+                }
                 let declined = try review.declined()
-                verify(kind == .notDeclinable && path?.path == recordPath && declined.isEmpty,
+                // The member holds the path; no description of the error or of the value shows it.
+                let shown = [String(describing: failure), String(reflecting: failure),
+                             failure.localizedDescription, String(describing: path),
+                             String(reflecting: path)]
+                verify(kind == .notDeclinable && path.path == recordPath && declined.isEmpty &&
+                       !shown.contains { $0.contains(recordPath) } &&
+                       String(reflecting: path) == "UndeclinablePath(<redacted>)" &&
+                       Mirror(reflecting: path).children.isEmpty,
                        "app record path is not declinable")
             }
 
             do {
                 try review.decline(paths: [sampleExtraPath])
                 check(false, "declining extra alone succeeded")
-            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, let reason, let path) {
+            } catch let failure as SignerFfiError {
+                guard case .Refused(let kind, _, _, _, _, _, _, _, _, _, let reason, let path) = failure,
+                      let reason else {
+                    check(false, "the protocol's refusal gives no reason")
+                    return
+                }
                 let declined = try review.declined()
+                // The member holds the reason; no description of the error or of the value shows it.
+                let shown = [String(describing: failure), String(reflecting: failure),
+                             failure.localizedDescription, String(describing: reason),
+                             String(reflecting: reason)]
                 verify(kind == .protocolRule && path == nil &&
                        reason == RefusalReason(protocol: "sample",
                                                reason: "paired sample data requires extra sample data") &&
+                       !shown.contains { $0.contains("requires") || $0.contains("\"sample\"") } &&
+                       Mirror(reflecting: reason).children.isEmpty &&
                        declined.isEmpty,
                        "protocol rule refuses declining extra alone")
             }

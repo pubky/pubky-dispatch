@@ -255,9 +255,10 @@ pub struct RefusalReason {
     pub reason: String,
 }
 
-/// A path the host asked to decline that the user can't decline. It is the host's own
-/// argument, from the paths the app asked for: a host reads it as data, and the error's
-/// message and description leave it out (Dispatch spec 3.4, Dispatch wire 3.9).
+/// A path the host asked to decline that the user can't decline: the host's own argument as
+/// it passed it, which may be any text, a path the app never asked for included. A host reads
+/// it as data, and the error's message and description leave it out (Dispatch spec 3.4,
+/// Dispatch wire 3.9).
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct UndeclinablePath {
     /// The path (Dispatch spec 3.4).

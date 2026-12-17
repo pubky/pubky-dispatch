@@ -18,8 +18,10 @@ One secret crosses otherwise: the auth request's 32-byte secret, a bytes argumen
 `Signer.review`. It isn't a key of the identity: the host holds it already, in the `pubkyauth`
 URL it parsed, and uses it itself to encrypt the approval's claim to the relay, and a
 `HostSecret` could reach `review` only as an argument, which no export takes. The bindings copy
-it into a buffer that wipes itself and wipe the argument at once; the signer uses it only for its
-hash and wipes its copy with the request it checked.
+it into a buffer that wipes itself and wipe the argument at once. The signer uses it only for its
+hash, but a review it accepts keeps a full copy: the `ReviewedApp` holds it until `approve` uses
+the review or the handle is dropped, also after its signer is shut down, and it is wiped then. A
+refused review keeps none. The host's own array is untouched: the host clears it.
 
 A handle is used only through its own methods, which the bindings guard against a handle the
 host closed. `prepare-bindings.py` refuses generated Kotlin in which an exported object isn't on

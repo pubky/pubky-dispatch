@@ -26,7 +26,7 @@ Signer hosts that save a user's approval across restart keep `AppReview::consent
 
 Kotlin and Swift signer hosts name the return type of `HostVault.add` `VaultAddOutcome`, in place of `VaultAdd`. Replace the name; its cases and their meaning are unchanged.
 
-Kotlin and Swift signer hosts receive three more members in `SignerFfiError.Refused`, after `scopes`: `step` (`AppRequestStepKind`), `reason` (`RefusalReason`) and `path` (`UndeclinablePath`), each absent for a refusal without that fact. Code that builds a `Refused` by position, or matches it by position in Swift, adds the three; code that reads members by name is unchanged.
+Kotlin and Swift signer hosts receive three more members in `Refused` (`SignerFfiException.Refused` in Kotlin, `SignerFfiError.Refused` in Swift), after `scopes`: `step` (`AppRequestStepKind`), `reason` (`RefusalReason`) and `path` (`UndeclinablePath`), each absent for a refusal without that fact. Code that builds a `Refused` by position, or matches it by position in Swift, adds the three; code that reads members by name is unchanged.
 
 Signer hosts clear an alert by its occurrence: `Signer::clear_alert` takes an `AlertOccurrence`, from `Signer::alert_occurrences()`, in place of an `Alert`. Clear the occurrence the user saw. An alert raised again after it was cleared is a new occurrence with a new number, and a kept occurrence never clears it; `alerts()` still lists the alerts for reading. The signer's records number their alerts, so records written before this change are not read.
 
