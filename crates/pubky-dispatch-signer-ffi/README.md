@@ -14,6 +14,15 @@ as it is used. Their transfer copies are freed without a wipe, and so is what th
 code keep on their own stack while they work; so a host keeps the secret in its vault and hands
 it over only at the call.
 
+One secret crosses otherwise: the auth request's 32-byte secret, a bytes argument of
+`Signer.review`. It isn't a key of the identity: the host holds it already, in the `pubkyauth`
+URL it parsed, and uses it itself to encrypt the approval's claim to the relay, and a
+`HostSecret` could reach `review` only as an argument, which no export takes. The bindings copy
+it into a buffer that wipes itself and wipe the argument at once. The signer uses it only for its
+hash, but a review it accepts keeps a full copy: the `ReviewedApp` holds it until `approve` uses
+the review or the handle is dropped, also after its signer is shut down, and it is wiped then. A
+refused review keeps none. The host's own array is untouched: the host clears it.
+
 A handle is used only through its own methods, which the bindings guard against a handle the
 host closed. `prepare-bindings.py` refuses generated Kotlin in which an exported object isn't on
 its list, or in which a listed one is lowered on its way to Rust: as an argument, or inside a

@@ -1254,7 +1254,7 @@ Example (`operations.json` `record.put create`, which `chain.json` applies at `s
 | Field | Type | Req | Constraints |
 |---|---|---|---|
 | `code_hash` | `b64(32)` | yes | `hash(code bytes)` (1.7); registering it again is `409 conflict` |
-| `expires_at` | time | yes | |
+| `expires_at` | time | yes | host policy (short lifetimes advised, spec 7); the service validates timestamp form only and enforces no lower or upper lifetime bound at registration; a code is expired once service time reaches `expires_at` (`now >= expires_at`, matching `AppCert` expiry in 3.1) |
 | `max_uses` | int | yes | 1 to the service's `max_invite_uses` (100 by default, 9.2), else `400` (spec 7): a code for one order or counterparty has 1 |
 
 **`invite_code.delete`**: `{ "code_hash": b64(32) }`. Needs `reply.add`. An unknown code is `404`.
@@ -2139,7 +2139,7 @@ A reply grant carries `written_by`, optional `code_hash`, `at` and optional `las
 
 #### 7.4.10 `GET /v1/{id}/directory`
 
-- **Callers:** own apps, and apps of other identities admitted as in spec 7, while admission is staged after a provider loss one it can't otherwise admit getting `503 staged`, as at the inbox (7.4.14); an invite code admits a read without using it, and reads with one code are rate-limited per code (the reference prototype: 30 a minute, `429 rate_limited` beyond). An app that the service's copy of its identity's `identity.json` lists as removed is admitted only by an invite code, like a stranger (7.2).
+- **Callers:** own apps, and apps of other identities admitted as in spec 7, while admission is staged after a provider loss one it can't otherwise admit getting `503 staged`, as at the inbox (7.4.14); an invite code admits a read without using it, and reads admitted by one code count against that code's rate (`invite_reads_per_min`, 30 a minute by default, shared with `PUT /peers` deliveries admitted by the code; 9.4, `429 rate_limited` beyond). An app that the service's copy of its identity's `identity.json` lists as removed is admitted only by an invite code, like a stranger (7.2).
 - **Answer:**
 
   | Field | Type | Notes |
@@ -2419,7 +2419,7 @@ A stub names no object: its envelope gives the item's type (6.6), not the claim,
 | 409 | `identity_needed` | the service's copy of the sender identity's `identity.json` doesn't list the app; also, as to a stranger, an app that copy lists as removed (7.2) | `{ "version": int \| null }`, the version it holds; `null` for an app the copy lists as removed |
 | 410 | `moved` | the account is frozen | `{ "freeze": signed<Freeze> }` |
 | 413 | `too_large` | an envelope over 64 KiB, a sealed value over its cap, a signed operation over 512 KiB, a chunk over 1 MiB, an export over the import limit | |
-| 429 | `rate_limited` | too many requests from the sender identity or sender app, invite-code directory reads, or batches from the app (Section 9) | body `retry_after` and header `Retry-After` |
+| 429 | `rate_limited` | too many requests from the sender identity or sender app, invite-code directory reads or `PUT /peers` deliveries, or batches from the app (Section 9) | body `retry_after` and header `Retry-After` |
 | 429 | `quota_exceeded` | a quota or a per-kind limit is full (Section 9) | `{ "limit": string }`, the budget that is full (9.3); a recovery upload's refused deny entries add `over`, the number that don't fit (7.4.14) |
 | 503 | `staged` | the account isn't named by its `identity.json` yet, or a recovering account restores its allowlist | |
 | 503 | `unavailable` | a temporary failure; without trusted time, a request whose outcome depends on the service's time (7.3) | |
@@ -2728,6 +2728,7 @@ Spec 6.3. For every kind of state the service keeps, how long it keeps it, which
 | `POST /connect` | connect requests, strangers | `connect_requests`, while `max_pending` requests are pending, to a sender with none (7.4.7) |
 | `POST /ops` | operations, control mutations | `record_keys` (a `record.put` creating a key), `storage` (a `record.put` growing the stored bytes), `claims`, `claim_share`, `attempts` and `open_attempts` (`attempt`), `kept_peers` and `reply_peers` (`allow.put`), `deny` (`deny.put`), `invite_codes` (`invite_code.put`) |
 | `GET /directory` | invite-code reads | never |
+| `PUT /peers` | invite-code reads, strangers | never |
 | `GET /identity` | public reads | never |
 | `POST /recovery/upload` | recovery uploads | `deny`, with `over`, when its new deny entries don't fit (7.4.14) |
 | every other call | never | never |

@@ -5,6 +5,7 @@ use pubky_dispatch_client::store::BatchError;
 use pubky_dispatch_client::{ClientError, StoreError, TransportError};
 use pubky_dispatch_core::chain::ChainError;
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::records::AppRequestStep;
 use pubky_dispatch_signer::{
     Alert, KeyError, KeyRecoveryStop, ProtocolError, RecordsFault, Refusal, SignerError, SizedBody,
 };
@@ -74,6 +75,13 @@ pub enum SignerFfiError {
         alert: Option<AlertKind>,
         /// The scopes no registered protocol owns (Dispatch wire 3.9 step 1).
         scopes: Option<UnownedScopes>,
+        /// The check of an app request that refused it (Dispatch wire 3.9).
+        step: Option<AppRequestStepKind>,
+        /// The rule's own reason, for a scope rule, a protocol's rule or an app request's
+        /// check (Dispatch spec 3.3, 3.4; Dispatch wire 3.9).
+        reason: Option<RefusalReason>,
+        /// The path the user can't decline (Dispatch spec 3.4, Dispatch wire 3.9).
+        path: Option<UndeclinablePath>,
     },
     /// The registered protocol definitions cannot be used (Dispatch spec 3.2).
     #[error("protocols: {kind:?}")]
@@ -237,6 +245,42 @@ impl From<KeyError> for SignerFfiError {
 pub struct UnownedScopes {
     /// The scope names (Dispatch wire 3.1).
     pub names: Vec<String>,
+}
+
+/// The reason a rule gave for a refusal, to show the user: for the Dispatch's scope rule and
+/// an app request's checks, the core's text naming the rule; for a registered protocol's
+/// rule, that protocol's own text, with its name. A protocol's text may quote the scopes or
+/// paths another app chose: a host reads it as data, and the error's message and description
+/// leave it out (Dispatch spec 3.3, 3.4; Dispatch wire 3.9).
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RefusalReason {
+    /// The protocol whose rule refused, or `None` for a rule of the Dispatch's (Dispatch spec
+    /// 3.4).
+    pub protocol: Option<String>,
+    /// The rule's reason, as its code gives it (Dispatch spec 4.3).
+    pub reason: String,
+}
+
+/// A path the host asked to decline that the user can't decline: the host's own argument as
+/// it passed it, which may be any text, a path the app never asked for included. A host reads
+/// it as data, and the error's message and description leave it out (Dispatch spec 3.4,
+/// Dispatch wire 3.9).
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UndeclinablePath {
+    /// The path (Dispatch spec 3.4).
+    pub path: String,
+}
+
+impl std::fmt::Debug for RefusalReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RefusalReason(..)")
+    }
+}
+
+impl std::fmt::Debug for UndeclinablePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UndeclinablePath(..)")
+    }
 }
 
 /// Quantities compared when a signer rule refused an action (Dispatch spec 4.3).
@@ -499,6 +543,29 @@ failure_kinds! {
         SurveyChanged,
         /// The service's copy carries members this signer doesn't read (Dispatch spec 12.8).
         UnknownMembers,
+    }
+}
+
+failure_kinds! {
+    /// The check of an app request that refused it, in the order of Dispatch wire 3.9. What
+    /// to do for each: [signer host guide, 2.5 Adding an app](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#25-adding-an-app-approval).
+    pub enum AppRequestStepKind for AppRequestStep {
+        /// Step 1: the request doesn't verify, or names a scope the signer doesn't know
+        /// (Dispatch wire 3.9).
+        Request,
+        /// Step 2: the request doesn't bind the auth request it travels with (Dispatch wire
+        /// 3.9).
+        AuthBinding,
+        /// Step 3: the capabilities aren't exactly the app's own paths (Dispatch wire 3.9).
+        Capabilities,
+        /// Step 4: the App ID was revoked, departed or removed, for good (Dispatch wire 3.9).
+        RemovedApp,
+        /// Step 5: the App ID is listed, and the request doesn't carry its listed keys
+        /// (Dispatch wire 3.9).
+        ListedKeys,
+        /// Step 6: a new App ID, and the app limit is reached; the request itself is sound
+        /// (Dispatch wire 3.9).
+        AppLimit,
     }
 }
 
@@ -1029,9 +1096,43 @@ impl From<Refusal> for SignerFfiError {
         let mut measurements = None;
         let mut alert = None;
         let mut scopes = None;
+        let mut step = None;
+        let mut reason = None;
+        let mut path = None;
         let kind = RefusalKind::from(&refusal);
+        // Every refusal this build knows is named, those without facts too, so the catch-all
+        // takes only a refusal the signer added after this build, which `RefusalKind` reports
+        // as `Unknown` as well. A refusal added to `RefusalKind` is named here too.
         match refusal {
+            Refusal::Scopes(why) => {
+                reason = Some(RefusalReason {
+                    protocol: None,
+                    reason: why,
+                });
+            }
             Refusal::UnknownScopes { scopes: names } => scopes = Some(UnownedScopes { names }),
+            Refusal::ProtocolRule {
+                protocol,
+                reason: why,
+            } => {
+                reason = Some(RefusalReason {
+                    protocol: Some(protocol),
+                    reason: why,
+                });
+            }
+            Refusal::NotDeclinable { path: refused } => {
+                path = Some(UndeclinablePath { path: refused });
+            }
+            Refusal::AppRequest {
+                step: at,
+                reason: why,
+            } => {
+                step = Some(AppRequestStepKind::from(&at));
+                reason = Some(RefusalReason {
+                    protocol: None,
+                    reason: why,
+                });
+            }
             Refusal::ClaimHeld { alert: held } => alert = held.as_ref().map(AlertKind::from),
             Refusal::RecordsBehind { version: newer } | Refusal::Superseded { version: newer } => {
                 version = Some(newer)
@@ -1068,6 +1169,40 @@ impl From<Refusal> for SignerFfiError {
                     });
                 }
             }
+            Refusal::ApprovalChanged
+            | Refusal::NotListed
+            | Refusal::NotJoined
+            | Refusal::AlreadySetUp
+            | Refusal::CutOff
+            | Refusal::NotHandingOver
+            | Refusal::Erased
+            | Refusal::ErasureRefused
+            | Refusal::NotErasing
+            | Refusal::ErasureUnanswered
+            | Refusal::TakingOver
+            | Refusal::TargetNotCurrent
+            | Refusal::RevocationOwed
+            | Refusal::ClosingOwed
+            | Refusal::StaleHandOver
+            | Refusal::NothingToTakeBack
+            | Refusal::NotTakingOver
+            | Refusal::TakeOverCancelled
+            | Refusal::NoBackup
+            | Refusal::StaleBackup
+            | Refusal::NotRemoved
+            | Refusal::DispatchUnconfirmed
+            | Refusal::HandOverBackupUnconfirmed
+            | Refusal::NoPendingKeyRecovery
+            | Refusal::FirstEnrollmentUnavailable
+            | Refusal::FirstEnrollmentHeld
+            | Refusal::FirstAccountPresent
+            | Refusal::NotSetUp
+            | Refusal::UnreadableBackup
+            | Refusal::FlowInProgress
+            | Refusal::Recovering
+            | Refusal::HomeserverCopyMissing
+            | Refusal::HomeserverCopyUnreadable => {}
+            // The signer's enum is open to new refusals; one this build doesn't know.
             _ => {}
         }
         Self::Refused {
@@ -1080,6 +1215,9 @@ impl From<Refusal> for SignerFfiError {
             measurements,
             alert,
             scopes,
+            step,
+            reason,
+            path,
         }
     }
 }
@@ -1360,6 +1498,9 @@ mod tests {
         measurements: Option<RefusalMeasurements>,
         alert: Option<AlertKind>,
         scopes: Option<UnownedScopes>,
+        step: Option<AppRequestStepKind>,
+        reason: Option<RefusalReason>,
+        path: Option<UndeclinablePath>,
     }
 
     fn check_refusal(source: Refusal, expected: RefusalKind, facts: Facts) {
@@ -1373,6 +1514,9 @@ mod tests {
             measurements,
             alert,
             scopes,
+            step,
+            reason,
+            path,
         } = checked(source.into())
         else {
             panic!("expected a signer refusal")
@@ -1388,6 +1532,9 @@ mod tests {
                 measurements,
                 alert,
                 scopes,
+                step,
+                reason,
+                path,
             },
             facts
         );
@@ -1398,22 +1545,6 @@ mod tests {
         use Refusal as R;
         use RefusalKind as K;
         for (source, kind) in [
-            (R::Scopes(MARK.into()), K::Scopes),
-            (
-                R::ProtocolRule {
-                    protocol: MARK.into(),
-                    reason: MARK.into(),
-                },
-                K::ProtocolRule,
-            ),
-            (R::NotDeclinable { path: MARK.into() }, K::NotDeclinable),
-            (
-                R::AppRequest {
-                    step: pubky_dispatch_core::records::AppRequestStep::AppLimit,
-                    reason: MARK.into(),
-                },
-                K::AppRequest,
-            ),
             (R::ApprovalChanged, K::ApprovalChanged),
             (R::NotListed, K::NotListed),
             (R::NotJoined, K::NotJoined),
@@ -1593,6 +1724,99 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    // A rule's reason, a protocol's name and a path cross as typed fields, never in the
+    // error's text (`checked`).
+    #[test]
+    fn test_error_refused_carries_rule_reasons_and_paths() {
+        use Refusal as R;
+        use RefusalKind as K;
+        let protocol = format!("{MARK}-protocol");
+        check_refusal(
+            R::Scopes(MARK.into()),
+            K::Scopes,
+            Facts {
+                reason: Some(RefusalReason {
+                    protocol: None,
+                    reason: MARK.into(),
+                }),
+                ..Default::default()
+            },
+        );
+        check_refusal(
+            R::ProtocolRule {
+                protocol: protocol.clone(),
+                reason: MARK.into(),
+            },
+            K::ProtocolRule,
+            Facts {
+                reason: Some(RefusalReason {
+                    protocol: Some(protocol),
+                    reason: MARK.into(),
+                }),
+                ..Default::default()
+            },
+        );
+        check_refusal(
+            R::NotDeclinable { path: MARK.into() },
+            K::NotDeclinable,
+            Facts {
+                path: Some(UndeclinablePath { path: MARK.into() }),
+                ..Default::default()
+            },
+        );
+    }
+
+    // Each check of Dispatch wire 3.9 crosses as its own step, with the core's reason.
+    #[test]
+    fn test_error_refused_app_request_names_each_step() {
+        use AppRequestStep as S;
+        use AppRequestStepKind as Kind;
+        for (source, expected) in [
+            (S::Request, Kind::Request),
+            (S::AuthBinding, Kind::AuthBinding),
+            (S::Capabilities, Kind::Capabilities),
+            (S::RemovedApp, Kind::RemovedApp),
+            (S::ListedKeys, Kind::ListedKeys),
+            (S::AppLimit, Kind::AppLimit),
+        ] {
+            check_refusal(
+                Refusal::AppRequest {
+                    step: source,
+                    reason: MARK.into(),
+                },
+                RefusalKind::AppRequest,
+                Facts {
+                    step: Some(expected),
+                    reason: Some(RefusalReason {
+                        protocol: None,
+                        reason: MARK.into(),
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    // The values that hold another app's text describe none of it.
+    #[test]
+    fn test_error_refused_text_values_describe_nothing() {
+        let reason = RefusalReason {
+            protocol: Some(MARK.into()),
+            reason: MARK.into(),
+        };
+        let path = UndeclinablePath { path: MARK.into() };
+        assert_eq!(format!("{reason:?}"), "RefusalReason(..)");
+        assert_eq!(format!("{path:?}"), "UndeclinablePath(..)");
+        let error = checked(
+            Refusal::ProtocolRule {
+                protocol: MARK.into(),
+                reason: MARK.into(),
+            }
+            .into(),
+        );
+        assert_eq!(error.to_string(), "signer refusal: ProtocolRule");
     }
 
     #[test]

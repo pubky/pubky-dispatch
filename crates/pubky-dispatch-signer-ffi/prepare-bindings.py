@@ -15,8 +15,9 @@ import sys
 
 # Values whose fields are public: an identity's public half, and the typed error with the
 # measurements and service facts it carries, which name a failure's class, rule and numbers
-# only. Text another app chose, such as the scopes of `UnownedScopes`, isn't here: its value
-# is redacted, while the host still reads its fields.
+# only. Text another app or a protocol chose, such as the scopes of `UnownedScopes`, the
+# reason of `RefusalReason` and the path of `UndeclinablePath`, isn't here: its value is
+# redacted, while the host still reads its fields.
 PUBLIC = {"PublicIdentity", "SignerFfiException", "RefusalMeasurements", "ServiceDetail"}
 # Every exported object: a handle a secret crosses into, or one that holds the host's own
 # objects. Generated as objects, never described field by field, and used only through its
