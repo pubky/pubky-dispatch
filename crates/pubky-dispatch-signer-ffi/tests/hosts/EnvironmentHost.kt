@@ -60,9 +60,10 @@ private inline fun signerFailure(call: () -> Unit): SignerFfiException {
 private fun bytes(n: Int, value: Int) = ByteArray(n) { value.toByte() }
 
 private fun refusal(kind: RefusalKind, toApp: ByteArray? = null, stop: KeyRecoveryStopKind? = null,
-                    measurements: RefusalMeasurements? = null, scopes: List<String>? = null) =
+                    measurements: RefusalMeasurements? = null, scopes: List<String>? = null,
+                    step: AppRequestStepKind? = null, reason: RefusalReason? = null) =
     SignerFfiException.Refused(kind, null, null, toApp, null, stop, measurements, null,
-        scopes?.let { UnownedScopes(it) })
+        scopes?.let { UnownedScopes(it) }, step, reason, null)
 
 private fun service(kind: ServiceFailure, status: UShort? = null, authenticated: Boolean, code: String? = null,
                     retryAfterS: ULong? = null, retry: RetryKind? = null, transport: TransportFailure? = null,
@@ -74,6 +75,10 @@ private fun service(kind: ServiceFailure, status: UShort? = null, authenticated:
 private fun expected(sample: SampleFailure): SignerFfiException = when (sample) {
     SampleFailure.CLOCK_OFF -> refusal(RefusalKind.CLOCK_OFF, measurements = RefusalMeasurements.ClockOff(5uL, 9uL))
     SampleFailure.HANDING_OVER -> refusal(RefusalKind.HANDING_OVER, toApp = bytes(16, 3))
+    SampleFailure.APP_LIMIT -> refusal(RefusalKind.APP_REQUEST, step = AppRequestStepKind.APP_LIMIT,
+        reason = RefusalReason(null, FIXTURE_TEXT))
+    SampleFailure.REMOVED_APP -> refusal(RefusalKind.APP_REQUEST, step = AppRequestStepKind.REMOVED_APP,
+        reason = RefusalReason(null, FIXTURE_TEXT))
     SampleFailure.KEY_RECOVERY -> refusal(RefusalKind.KEY_RECOVERY, stop = KeyRecoveryStopKind.SERVICE_BEHIND,
         measurements = RefusalMeasurements.ServiceBehind(2uL, 4uL))
     SampleFailure.STORE_TOO_LARGE -> SignerFfiException.Store(StoreErrorKind.TOO_LARGE, 13uL, 12uL)
@@ -95,7 +100,8 @@ private fun expected(sample: SampleFailure): SignerFfiException = when (sample) 
 }
 
 // Kotlin's exceptions compare by identity: compare the variant, every field through the
-// message, and the byte fields by content, which the message prints by identity.
+// message, the byte fields by content, which the message prints by identity, and the text
+// fields, which the message leaves out, by value.
 private fun sameFailure(actual: SignerFfiException, wanted: SignerFfiException): Boolean {
     fun text(failure: SignerFfiException) = failure.message.orEmpty().replace(Regex("""\[B@[0-9a-f]+"""), "[bytes]")
     fun fields(failure: SignerFfiException): List<ByteArray?> = when (failure) {
@@ -104,8 +110,12 @@ private fun sameFailure(actual: SignerFfiException, wanted: SignerFfiException):
         is SignerFfiException.HandedOver -> listOf(failure.install)
         else -> emptyList()
     }
+    fun texts(failure: SignerFfiException): List<Any?> = when (failure) {
+        is SignerFfiException.Refused -> listOf(failure.scopes, failure.reason, failure.path)
+        else -> emptyList()
+    }
     val pairs = fields(actual).zip(fields(wanted))
-    return actual::class == wanted::class && text(actual) == text(wanted) &&
+    return actual::class == wanted::class && text(actual) == text(wanted) && texts(actual) == texts(wanted) &&
         fields(actual).size == fields(wanted).size &&
         pairs.all { (a, b) -> (a == null && b == null) || (a != null && b != null && a.contentEquals(b)) }
 }
@@ -122,14 +132,20 @@ private fun checkSampleFailures() {
 private fun checkScopeTerms() {
     val terms = scopeTerms(listOf("sample-a"))
     require(terms.keyed == listOf("sample-a") && terms.permissions == listOf("claims.read"), "sample authority")
-    for ((scope, wanted) in listOf("sample-b" to refusal(RefusalKind.PROTOCOL_RULE),
-                                   UNOWNED to refusal(RefusalKind.UNKNOWN_SCOPES, scopes = listOf(UNOWNED)))) {
+    val ruleBroken = "invalid: Dispatch wire 3.1: scopes: a scope that isn't a name or name:<sub>"
+    for ((scope, wanted) in listOf(
+        "sample-b" to refusal(RefusalKind.PROTOCOL_RULE,
+            reason = RefusalReason("sample", "sample-b requires sample-a")),
+        "" to refusal(RefusalKind.SCOPES, reason = RefusalReason(null, ruleBroken)),
+        UNOWNED to refusal(RefusalKind.UNKNOWN_SCOPES, scopes = listOf(UNOWNED)))) {
         val failure = signerFailure { scopeTerms(listOf(scope)) }
         require(sameFailure(failure, wanted), "scope refusal for $scope")
         require((failure as SignerFfiException.Refused).scopes == wanted.scopes, "refused scopes")
-        // The field holds the name; the error's text never does.
-        require(!failure.toString().contains("private-label") && !failure.message.orEmpty().contains("private-label"),
-            "a refused scope's name crossed in the error text")
+        // The fields hold the name and the rule's reason; the error's text holds neither.
+        for (hidden in listOf("private-label", "requires", "Dispatch wire 3.1")) {
+            require(!failure.toString().contains(hidden) && !failure.message.orEmpty().contains(hidden),
+                "a refused scope's name or reason crossed in the error text")
+        }
     }
 }
 

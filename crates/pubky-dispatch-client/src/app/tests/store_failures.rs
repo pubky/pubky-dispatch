@@ -1479,9 +1479,12 @@ fn sized_peer(n: u16, kind: u8) -> [u8; 32] {
 async fn nearly_full(w: &World, protocol: &Arc<FlakyProtocol>, kept: u16, denied: u16) -> App {
     use crate::app::admission::{allow_key, deny_key};
     let mut app = join_flaky(w, protocol, "wallet").await;
+    let kept_prefixes: Vec<_> = crate::app::send::KEPT_IN_PLACE
+        .into_iter()
+        .chain([crate::app::put_back::RELEASED_PREFIX])
+        .collect();
     let mut wipe = app.tx().unwrap();
-    wipe.delete_all_but(&crate::app::send::KEPT_IN_PLACE)
-        .unwrap();
+    wipe.delete_all_but(&kept_prefixes).unwrap();
     let part = usize::try_from(MAX_BATCH_BYTES - (100 << 10) - wipe.size()).unwrap() / 4;
     for n in 0..4u8 {
         app.protocol_commit(

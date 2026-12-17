@@ -18,6 +18,11 @@ use super::state::{Reader, Tx};
 use super::{Alarm, App, AppError, Batch, Position, ProtocolSet, PutBack, Refusal};
 
 pub(super) const PREFIX: &str = "hold/";
+pub(super) const RELEASED_PREFIX: &str = "holdend/";
+
+fn released_key(observed: &Observation) -> String {
+    observed.key_in(RELEASED_PREFIX)
+}
 
 /// A collection waiting for publication at an exact signed deletion.
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -254,7 +259,9 @@ pub(super) async fn load(reader: &Reader) -> Result<Holds, AppError> {
 #[derive(Default)]
 pub(super) struct SkippedHolds {
     pub(super) ids: BTreeSet<Id>,
+    pub(super) receipts: super::deletion::Receipts,
     sent: BTreeMap<[u8; 16], RecordHold>,
+    pub(super) released: BTreeMap<Id, (RecordHold, bool)>,
 }
 
 impl SkippedHolds {
@@ -303,26 +310,59 @@ pub(super) async fn restore(
             .await?
             .and_then(|(doc, _)| doc.body().recovery_from);
         let cursor: Option<super::state::Cursor> = reader.get(super::key::CURSOR).await?;
-        for deletion in backed_up.iter().map(|h| &h.observation) {
+        for hold in backed_up {
+            let deletion = &hold.observation;
+            if lost.is_some_and(|g| deletion.generation <= g) {
+                holds.remove(&deletion.id());
+                continue;
+            }
             // A local unanswered observation precedes a prepared replacement in the backup.
-            // A completed release or a provider loss, by contrast, ends the old hold.
+            // A completed release, by contrast, ends the old hold.
             let passed = cursor
                 .is_some_and(|c| c.generation >= deletion.generation && c.seq >= deletion.seq);
-            if lost.is_some_and(|g| deletion.generation <= g)
-                || (!local_holds.contains_key(&deletion.id())
-                    && !reader.exists(&deletion.store_key()).await?
-                    && (passed
-                        || records::HeldRecord::registered(
-                            reader.get(&records::record_key_of(&deletion.key)).await?,
-                            &deletion.key,
-                            &meta.identity,
-                            grants.naming,
-                            protocols,
-                            None,
-                        )?
-                        .and_then(|r| r.delete_base())
-                            == Some(deletion.delete)))
+            let absent = !local_holds.contains_key(&deletion.id())
+                && !reader.exists(&deletion.store_key()).await?;
+            let (released, receipt) = if absent {
+                let released = reader.get::<()>(&released_key(deletion)).await?;
+                let receipt_key = deletion.key_in(super::deletion::RECEIPTS);
+                let receipt = reader.get::<super::deletion::Receipt>(&receipt_key).await?;
+                if let Some(receipt) = &receipt
+                    && (!receipt.valid()
+                        || receipt.store_key() != receipt_key
+                        || receipt.owner != deletion.owner)
+                {
+                    return Err(super::corrupt());
+                }
+                (released, receipt)
+            } else {
+                (None, None)
+            };
+            if absent
+                && (released.is_some()
+                    || receipt.is_some()
+                    || passed
+                    || records::HeldRecord::registered(
+                        reader.get(&records::record_key_of(&deletion.key)).await?,
+                        &deletion.key,
+                        &meta.identity,
+                        grants.naming,
+                        protocols,
+                        None,
+                    )?
+                    .and_then(|r| r.delete_base())
+                        == Some(deletion.delete))
             {
+                if let Some(receipt) = receipt {
+                    skipped.receipts.insert(deletion.id(), receipt);
+                }
+                if released.is_some() || skipped.receipts.contains_key(&deletion.id()) {
+                    if let Some(id) = sent_batch(hold)? {
+                        skipped.sent.remove(&id);
+                    }
+                    skipped
+                        .released
+                        .insert(deletion.id(), (hold.clone(), released.is_some()));
+                }
                 holds.remove(&deletion.id());
             }
         }
@@ -382,7 +422,7 @@ fn waits(error: &AppError) -> bool {
 impl App {
     pub(super) async fn end_skipped_publications(
         &mut self,
-        skipped: SkippedHolds,
+        mut skipped: SkippedHolds,
         previous: Option<&Reader>,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
@@ -417,6 +457,28 @@ impl App {
                 continue;
             }
             self.displace_publication(&mut hold, None, tx).await?;
+        }
+        for (key, (hold, _)) in skipped.released {
+            if let Some(id) = sent_batch(&hold)? {
+                let cursor = hold.cursor_generation.map(|g| (g, hold.observation.seq));
+                self.restore_replacement_end(previous, &id, cursor, tx)
+                    .await?;
+            }
+            self.state.put_backs.remove(&key);
+            let has_receipt = tx
+                .renewal
+                .as_ref()
+                .map_or(&self.state.deletion_receipts, |r| &r.receipts)
+                .contains_key(&key);
+            if let Some(receipt) = skipped.receipts.remove(&key) {
+                let receipts = tx
+                    .renewal
+                    .as_mut()
+                    .map_or(&mut self.state.deletion_receipts, |r| &mut r.receipts);
+                receipts.insert(key, receipt);
+            } else if !has_receipt {
+                self.keep_ended_receipt(&hold.observation, tx)?;
+            }
         }
         Ok(())
     }
@@ -947,6 +1009,7 @@ impl App {
                 Ok(Some(PutBack::Observe { .. })) => {
                     self.displace_publication(&mut hold, Some(current), &mut tx)
                         .await?;
+                    self.keep_authorized_release(&hold.observation, &mut tx)?;
                     self.forget_put_back(&id, &mut tx)?;
                 }
                 Ok(Some(PutBack::Write { value, .. }))
@@ -1084,6 +1147,15 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn keep_authorized_release(
+        &mut self,
+        observed: &Observation,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        tx.put(&released_key(observed), &())?;
+        self.keep_ended_receipt(observed, tx)
+    }
+
     /// Release a record replacement after its protocol was told that the write waits
     /// and the owner agrees it may pass that deletion (Dispatch spec 10.3).
     ///
@@ -1121,6 +1193,7 @@ impl App {
         }
         let mut hold = hold;
         self.displace_publication(&mut hold, None, &mut tx).await?;
+        self.keep_authorized_release(&hold.observation, &mut tx)?;
         self.forget_put_back(&id, &mut tx)?;
         self.commit(tx).await
     }

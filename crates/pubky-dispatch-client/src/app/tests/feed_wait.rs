@@ -2969,3 +2969,54 @@ fn test_send_runs_on_a_small_stack() {
         .expect("the send runs within the stack");
     runtime.block_on(app.receive(None)).unwrap();
 }
+
+#[test]
+fn test_flush_with_a_record_job_runs_on_a_one_mebibyte_stack() {
+    // In a debug build, one flush of the outbox that delivers a queued note and writes its
+    // record job in the same try, on a 1 MiB thread: the app is joined and the note queued
+    // on an ordinary thread, so only the flush runs on the small one. It needed 624 KiB in a
+    // debug build and 144 KiB in a release one, macOS arm64, Rust 1.100.0. An overflow aborts
+    // the whole test binary, before the thread's join can report it.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let s = Setup::new(false);
+    let mut app = runtime.block_on(s.join("wallet"));
+    let target = RecordTarget::new(items(), b"n1");
+    let signed = app
+        .sign_message(note_to_bob(&s, "hello"))
+        .unwrap()
+        .with_record(crate::app::RecordJob {
+            target: target.clone(),
+            tag: b"sent".to_vec(),
+        });
+    let msg_id = runtime.block_on(app.queue_signed(signed)).unwrap();
+    let app = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let mut app = app;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let report = app.flush_outbox().await.unwrap();
+                    assert!(!report.more, "{report:?}");
+                });
+            app
+        })
+        .unwrap()
+        .join()
+        .expect("the flush runs within the stack");
+    assert!(matches!(
+        runtime.block_on(app.delivery(&msg_id)).unwrap(),
+        Some(crate::app::Delivery::Accepted { .. })
+    ));
+    let key = app.record_key(&target).unwrap();
+    assert!(runtime.block_on(app.shared_record(&key)).unwrap().is_some());
+    assert!(
+        runtime.block_on(app.outbox_record(&msg_id)).is_none(),
+        "every job done"
+    );
+}
