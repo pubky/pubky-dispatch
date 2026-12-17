@@ -401,6 +401,7 @@ impl Signer {
         let handed = crate::state::stored_identity(&handing.doc, &self.state.identity)?;
         Ok(source == Source::Dispatch
             && copy.body().signer != self.state.install
+            && copy.generation() >= handed.generation()
             && copy.version() > handed.version()
             && copy.hash() != take_back.prev)
     }
@@ -479,8 +480,14 @@ impl Signer {
             let held = self.service_client()?.apps().await?.identity;
             let copy = held
                 .map(|signed| IdentityDoc::verify(&signed, &self.state.identity))
-                .transpose()?
-                .ok_or(Refusal::NothingToTakeBack)?;
+                .transpose()?;
+            // Judged against the mark as every read of the Dispatch's copy is: an older one, or
+            // none, is a rollback, and another body at the mark equivocation (Dispatch wire 3.3
+            // "Never back").
+            if let Err(alert) = self.judge_copy(copy.as_ref())? {
+                self.alarm(alert).await?;
+            }
+            let copy = copy.ok_or(Refusal::NothingToTakeBack)?;
             let open = copy.version() == handed.version().saturating_add(1)
                 && copy.generation() == handed.generation()
                 && copy.body().signer != self.state.install

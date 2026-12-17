@@ -3208,3 +3208,121 @@ async fn test_hand_over_to_a_refused_target_delivers_no_extra_version() {
         before.signed()
     );
 }
+
+/// The identity moved to a new service by a provider loss (generation 2), handed over there to
+/// the target app, which took over without writing its backup, and the old install's
+/// take-back refused for good: its flow ended with the take-back kept. Returns the old
+/// install and the new service.
+async fn take_back_refused_at_generation_two(
+    world: &World,
+) -> (
+    Signer,
+    Arc<pubky_dispatch_client::testing::ScriptedDispatch>,
+) {
+    use pubky_dispatch_client::testing::{Router, ScriptedDispatch};
+    use pubky_dispatch_core::ops::OpKind;
+    use pubky_dispatch_core::records::{AppRecord, AppRecordBody};
+
+    let origin = "https://recovery.example";
+    let s = setup(world).await;
+    drop(s.old);
+    let service =
+        ScriptedDispatch::unenrolled_at(&world.key, [0x5e; 32], Arc::clone(&world.clock), origin);
+    let router = Arc::new(Router::new());
+    router.add_dispatch(origin, &service);
+    let env = |store: Arc<MemoryStore>| {
+        let mut env = world.env(store);
+        env.transport = router.clone();
+        env
+    };
+    let mut old = Signer::open(env(s.old_store.clone()), world.keyring())
+        .await
+        .unwrap();
+    let recovered = old
+        .declare_provider_loss(origin, confirmed())
+        .await
+        .unwrap();
+    assert_eq!(recovered.generation(), 2);
+    // The target app joins the new service with its record.
+    let record = AppRecord::sign(
+        &s.target.keys,
+        AppRecordBody::new(&s.target.cert, Vec::new(), START_MS),
+    )
+    .unwrap();
+    service
+        .app_op(
+            &s.target.keys,
+            OpKind::AppPut {
+                record: record.signed().clone(),
+            },
+        )
+        .unwrap();
+    old.hand_over_to(s.target.cert.app_id(), confirmed())
+        .await
+        .unwrap();
+
+    let target = ReceivingApp {
+        keys: s.target.keys.clone(),
+        cert: s.target.cert.clone(),
+        origin: origin.to_owned(),
+        service_key: service.service_key(),
+    };
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    drop(
+        Signer::receive_hand_over(env(Arc::new(MemoryStore::new())), &target, empty_vault())
+            .await
+            .unwrap(),
+    );
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    service.fail_next(DispatchFault::Error {
+        path: "/identity".into(),
+        code: ErrorCode::BadRequest,
+        current: json!(null),
+    });
+    old.take_back(confirmed()).await.unwrap_err();
+    (old, service)
+}
+
+#[tokio::test]
+async fn test_take_back_after_a_provider_loss_is_asked_again_and_wins() {
+    // A take-back at generation 2, after a provider loss, whose first delivery was refused:
+    // asked again, it is judged against the mark like any copy, sends the same bytes and wins.
+    let world = World::new();
+    let (mut old, service) = take_back_refused_at_generation_two(&world).await;
+    let back = old.take_back(confirmed()).await.unwrap();
+    assert_eq!(back.generation(), 2);
+    assert_eq!(back.body().signer, old.install_id());
+    assert_eq!(service.identity_doc().unwrap().signed(), back.signed());
+}
+
+#[tokio::test]
+async fn test_take_back_asked_again_raises_the_alarm_for_an_older_generation_copy() {
+    // Asked again, the take-back reads the Dispatch's copy and judges it against the mark as
+    // every read does: a faulty service's copy of an older generation, naming another install
+    // at a higher version, is a rollback. The alarm is raised and the mark stays (Dispatch wire
+    // 3.3 "Never back").
+    use pubky_dispatch_signer::Source;
+
+    let world = World::new();
+    let (mut old, service) = take_back_refused_at_generation_two(&world).await;
+    let mark = old.identity_doc().unwrap().unwrap();
+    let mut body = mark.body().clone();
+    body.generation = 1;
+    body.version = mark.version() + 5;
+    body.signer = [0x99; 16];
+    let older = IdentityDoc::sign(&world.key, body).unwrap();
+    service.deliver_identity(&older).unwrap();
+
+    assert_eq!(
+        old.take_back(confirmed()).await.unwrap_err(),
+        SignerError::Alarm(Alert::Rollback {
+            source: Source::Dispatch,
+            version: Some(older.version()),
+            generation: Some(1),
+            high_water_version: mark.version(),
+        })
+    );
+    let kept = old.identity_doc().unwrap().unwrap();
+    assert_eq!(kept.signed(), mark.signed());
+    assert!(vault_holds(&world.vault));
+}
