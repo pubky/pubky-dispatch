@@ -716,6 +716,28 @@ fn test_recovery_tombstone_needs_every_attempt_final_and_settled() {
 }
 
 #[test]
+fn test_recovery_settled_proof_without_a_done_attempt_rebuilds_no_tombstone() {
+    // A claim is SETTLED only once an attempt is done (Dispatch spec 10.2). A SETTLED view
+    // whose attempts all failed rebuilds no tombstone, so it can't refuse a later attempt on
+    // the obligation for good; an upload's own attempt still creates the claim.
+    let failed = claim_with(vec![attempt_of(1, WALLET, Outcome::Failed)]);
+    let mut view = failed.view(&KEY, NOW - 50, &|_| true);
+    view.status = ClaimStatus::Settled;
+    assert_eq!(tombstone_from_proof(&view, NOW - 50), None);
+    let proof = (view, NOW - 50);
+    let merge = merge_upload_claim(None, Some(&proof), &[], NOW, 64);
+    assert_eq!(merge.claim, None);
+    assert!(!merge.changed);
+    let entries = [up(entry(3, 0, attempt_kind(Some(NOW + 5))), WALLET)];
+    let attempted = merge_upload_claim(None, Some(&proof), &entries, NOW, 64)
+        .claim
+        .unwrap();
+    assert!(!attempted.settled && !attempted.tombstone);
+    assert_eq!(attempted.attempts.len(), 1);
+    assert_eq!(attempted.attempts[0].attempt_id, [3; 16]);
+}
+
+#[test]
 fn test_recovery_claim_attempt_on_a_settled_claim_with_an_open_attempt_isnt_divergent() {
     // SETTLED by A1's evidence with A2 still open: an uploaded attempt can't move it away
     // from SETTLED, so it isn't divergent (Dispatch wire 7.4.14).
