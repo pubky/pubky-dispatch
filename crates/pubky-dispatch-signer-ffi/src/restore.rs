@@ -172,7 +172,8 @@ impl Signer {
     }
 }
 
-#[cfg(all(test, feature = "test-fixtures"))]
+#[cfg(test)]
+#[cfg(feature = "test-fixtures")]
 mod tests {
     use super::*;
     use crate::{
