@@ -160,4 +160,37 @@ mod tests {
             );
         }
     }
+
+    // The rule's reason crosses with the refusal: the core's for the Dispatch's scope rule,
+    // the protocol's own, with its name, for a protocol's rule.
+    #[test]
+    fn test_protocol_refused_scopes_carry_the_rules_reason() {
+        sample().unwrap();
+        for (scope, protocol, reason) in [
+            (
+                "",
+                None,
+                "invalid: Dispatch wire 3.1: scopes: a scope that isn't a name or name:<sub>",
+            ),
+            ("sample-b", Some("sample"), "sample-b requires sample-a"),
+        ] {
+            let Err(SignerFfiError::Refused {
+                reason: Some(given),
+                step: None,
+                path: None,
+                ..
+            }) = scope_terms(vec![scope.into()])
+            else {
+                panic!("expected a rule's reason")
+            };
+            assert_eq!(given.protocol.as_deref(), protocol);
+            assert_eq!(given.reason, reason);
+        }
+        // Scopes that pass every rule carry none.
+        let Err(SignerFfiError::Refused { reason, .. }) = scope_terms(vec!["unknown".into()])
+        else {
+            panic!("expected unknown scopes")
+        };
+        assert_eq!(reason, None);
+    }
 }

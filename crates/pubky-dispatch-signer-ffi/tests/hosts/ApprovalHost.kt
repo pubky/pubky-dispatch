@@ -34,6 +34,20 @@ suspend fun checkApproval() {
                     }
                     verify(shortSecret, "short auth secret is invalid input")
 
+                    val otherSecret = fixture.authSecret.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+                    val authBinding = try {
+                        signer.review(fixture.request, fixture.auth, otherSecret)
+                        false
+                    } catch (failure: SignerFfiException.Refused) {
+                        val reason = failure.reason
+                        failure.kind == RefusalKind.APP_REQUEST && failure.step == AppRequestStepKind.AUTH_BINDING &&
+                            reason != null && reason.protocol == null &&
+                            reason.reason.startsWith("invalid: Dispatch wire 3.9 step 2:") &&
+                            !failure.message.orEmpty().contains("Dispatch wire 3.9") &&
+                            reason.toString() == "RefusalReason(<redacted>)"
+                    }
+                    verify(authBinding, "another auth secret is refused at the auth binding step")
+
                     val shortHash = try {
                         signer.approved(ByteArray(31))
                         false
@@ -64,7 +78,11 @@ suspend fun checkApproval() {
                             review.decline(listOf(recordPath))
                             false
                         } catch (failure: SignerFfiException.Refused) {
-                            failure.kind == RefusalKind.NOT_DECLINABLE
+                            // The member holds the path; no description of the error or the value shows it.
+                            failure.kind == RefusalKind.NOT_DECLINABLE && failure.path?.path == recordPath &&
+                                listOf(failure.message.orEmpty(), failure.toString(), failure.path.toString())
+                                    .none { it.contains(recordPath) } &&
+                                failure.path.toString() == "UndeclinablePath(<redacted>)"
                         }
                         verify(notDeclinable && review.declined().isEmpty(), "app record path is not declinable")
 
@@ -72,7 +90,12 @@ suspend fun checkApproval() {
                             review.decline(listOf(SAMPLE_EXTRA_PATH))
                             false
                         } catch (failure: SignerFfiException.Refused) {
-                            failure.kind == RefusalKind.PROTOCOL_RULE
+                            // The member holds the reason; no description of the error or the value shows it.
+                            failure.kind == RefusalKind.PROTOCOL_RULE && failure.path == null &&
+                                failure.reason == RefusalReason("sample", "paired sample data requires extra sample data") &&
+                                listOf(failure.message.orEmpty(), failure.toString(), failure.reason.toString())
+                                    .none { it.contains("requires") } &&
+                                failure.reason.toString() == "RefusalReason(<redacted>)"
                         }
                         verify(protocolRule && review.declined().isEmpty(), "protocol rule refuses declining extra alone")
 
@@ -152,7 +175,7 @@ suspend fun checkApproval() {
                 }
             }
         }
-        require(completed == 18, "every approval check ran")
+        require(completed == 19, "every approval check ran")
     } finally {
         root.toFile().deleteRecursively()
     }
