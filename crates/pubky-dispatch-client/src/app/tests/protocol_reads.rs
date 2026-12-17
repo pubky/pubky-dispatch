@@ -40,6 +40,9 @@ enum Mode {
     NeedAgain,
     /// Ask for more claims than one entry gets.
     NeedTooMany,
+    /// Put a fresh `attempt` on the obligation's claim in the effect's own operations,
+    /// not through the context.
+    RawAttempt,
 }
 
 /// What one call of the receive step saw.
@@ -154,6 +157,13 @@ impl Protocol for ReadsProtocol {
                 let count = u8::try_from(MAX_CLAIM_READS + 1).unwrap();
                 Outcome::Need((0..count).map(|i| Need::Claim([i; 32])).collect())
             }
+            Mode::RawAttempt => Outcome::Apply(Effect {
+                ops: vec![(
+                    Vec::new(),
+                    ClaimOp::attempt(claim_key, 0, [9; 16], 3600, None).kind(),
+                )],
+                local: Vec::new(),
+            }),
         }
     }
 
@@ -303,6 +313,71 @@ async fn test_receive_need_reads_the_claim_and_settles_it_with_the_cursor() {
     let read = wallet.read_claim(&claim_key).await.unwrap().unwrap();
     assert!(read.view.tombstone);
     assert!(read.entries.is_empty());
+}
+
+#[tokio::test]
+async fn test_receive_claim_entry_in_the_effect_itself_is_refused() {
+    use pubky_dispatch_core::claims::RECONCILIATION_MS;
+    use pubky_dispatch_core::records::DAY_MS;
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::RawAttempt);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    // The wallet settles the obligation, and keeps the evidence past the service's deletion
+    // time, to its own later deadline plus the window.
+    let claim_key = wallet.blind(OBLIGATION);
+    let pinned = START + DAY_MS;
+    let own = ObligationDeadline::At(pinned + 60 * DAY_MS);
+    wallet
+        .write_claim(
+            ClaimOp::attempt(claim_key, 0, ATTEMPT, 3600, Some(pinned)),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+    wallet
+        .write_claim(
+            ClaimOp::done(claim_key, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+    // The service deletes the tombstone on time: the claim is free at the service, and only
+    // the evidence the wallet keeps shows the obligation done.
+    w.clock.set_ms(pinned + RECONCILIATION_MS + MINUTE);
+    assert!(matches!(
+        wallet.read_claim_with_evidence(&claim_key).await.unwrap(),
+        crate::app::ClaimLookup::DeletedAfterFinish(_)
+    ));
+    let applied = claim_gets(&w);
+    // A receive step that puts a fresh attempt in its effect directly, past the checks of
+    // `ReceiveContext::claim`: the effect isn't sent, its entry is stored and passed, and
+    // the protocol told.
+    let (seq, _) = w.note(wallet.app_id(), "receipt");
+    let report = wallet.receive(None).await.unwrap();
+    assert_eq!(
+        claim_gets(&w),
+        applied,
+        "no claim entry reached the Dispatch"
+    );
+    assert!(w.dispatch.claim(&claim_key).is_none());
+    assert_eq!(
+        wallet.stored_at(seq).map(|p| p.reason),
+        Some(ParkReason::LifecycleOperation)
+    );
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::EffectRefused { seq: s, code: None, .. } if *s == seq)),
+        "{:?}",
+        report.events
+    );
+    assert!(wallet.cursor().seq >= seq);
+    // The kept evidence still shows the obligation done.
+    let evidence = wallet.claim_evidence(&claim_key).await.unwrap().unwrap();
+    assert_eq!(evidence.view.status, ClaimStatus::Settled);
 }
 
 #[tokio::test]

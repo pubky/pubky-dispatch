@@ -537,7 +537,9 @@ pub struct Effect {
     /// Signed by the app and sent in one batch with the cursor move, after the context's:
     /// at most 7 in all, the cursor taking the eighth entry (Dispatch wire 6.4). Empty, with
     /// nothing added through the context, when the message has no lasting effect, or another
-    /// own app applied it already: only the cursor moves.
+    /// own app applied it already: only the cursor moves. A claim entry goes through
+    /// [`ReceiveContext::claim`], never here: an effect carrying one is stored and passed
+    /// ([`super::ParkReason::LifecycleOperation`]).
     pub ops: Vec<(Vec<Condition>, OpKind)>,
     /// The protocol's local writes, committed once the batch is answered, with the
     /// processed pair and the cursor.

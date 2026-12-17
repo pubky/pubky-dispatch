@@ -2048,6 +2048,15 @@ impl App {
                 forget,
             } = writes;
             let forget: Vec<String> = forget.into_iter().collect();
+            // A claim entry goes only through `ReceiveContext::claim`, the one path that checks
+            // it before it is signed (the app may attempt, it keeps no SETTLED evidence of the
+            // claim) and keeps its deadline: one the protocol put in its effect directly is
+            // refused below with the lifecycle operations (Dispatch spec 10.2, Dispatch wire
+            // 6.8).
+            let raw_claim = effect
+                .ops
+                .iter()
+                .any(|(_, kind)| matches!(kind, OpKind::Claim(_)));
             if !consume {
                 effect.ops = ops.into_iter().chain(effect.ops).collect();
             }
@@ -2069,11 +2078,12 @@ impl App {
             // carrying one is never sent. Its entry is stored and passed, so the feed goes on,
             // and the protocol told, as for an effect refused for good (Dispatch spec 8.2).
             // Nor is a record of another registered protocol, which the context refuses
-            // already (Dispatch spec 3.3).
+            // already (Dispatch spec 3.3), nor a claim entry not built through the context.
             let foreign = effect.ops.iter().any(|(_, kind)| {
                 matches!(kind, OpKind::RecordPut(put) if self.foreign_put(&owner.name, put).is_some())
             });
             if foreign
+                || raw_claim
                 || super::batch::refuse_lifecycle_ops(effect.ops.iter().map(|(_, kind)| kind))
                     .is_err()
             {
