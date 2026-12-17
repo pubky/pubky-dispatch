@@ -242,7 +242,8 @@ jobs:
             echo "a production sqlite-store build exports the test fixtures"
             exit 1
           fi
-          for sym in createSignerSqlite openSignerSqlite shutdownSqliteSigners checkpointSqliteStore; do
+          for sym in createSignerSqlite openSignerSqlite restoreSignerSqlite restoreSignerOverUnusableSqlite \
+            shutdownSqliteSigners checkpointSqliteStore; do
             grep -q "$sym" "$OUT/production-sqlite/kotlin/pubky/dispatch/signer/pubky_dispatch_signer_ffi.kt"
             grep -q "$sym" "$OUT/production-sqlite/swift/PubkyDispatchSigner.swift"
           done

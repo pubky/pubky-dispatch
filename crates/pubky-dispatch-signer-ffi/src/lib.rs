@@ -99,6 +99,7 @@ mod fixtures;
 mod identity;
 mod protocol;
 mod renewal;
+mod restore;
 mod runtime;
 mod signer;
 #[cfg(feature = "test-fixtures")]
@@ -131,6 +132,7 @@ pub use fixtures::{
 pub use identity::{HostSecret, MAX_SECRET_BYTES, PublicIdentity};
 pub use protocol::*;
 pub use renewal::*;
+pub use restore::*;
 pub use signer::*;
 #[cfg(feature = "test-fixtures")]
 pub use signer_fixtures::*;

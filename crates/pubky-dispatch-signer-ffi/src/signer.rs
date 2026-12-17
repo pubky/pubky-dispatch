@@ -4,7 +4,10 @@ use crate::store::{self, HostStore, StoreFailure, blocking_store, store_id};
 use crate::vault::native_keyring;
 use crate::{HostVault, SignerEnvironment, SignerFfiError, runtime};
 use pubky_dispatch_client::store::{StoreError, StoreHandle};
-use pubky_dispatch_signer::{Signer as NativeSigner, SignerEnv, SignerStatus as NativeStatus};
+use pubky_dispatch_signer::{
+    IdentityKeyring, RecordsDiscarded, RestoreConfirmed, Signer as NativeSigner, SignerEnv,
+    SignerStatus as NativeStatus,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
@@ -511,7 +514,13 @@ impl SignerEnvironment {
         store: Box<dyn HostStore>,
         origin: String,
     ) -> Result<Arc<Signer>, SignerFfiError> {
-        bind_signer(|handle| self.signer_env(handle), store, vault, Some(origin)).await
+        bind_signer(
+            |handle| self.signer_env(handle),
+            store,
+            vault,
+            Opener::Create(origin),
+        )
+        .await
     }
 
     /// The signer whose records the store holds for the identity the vault holds the key of
@@ -521,12 +530,47 @@ impl SignerEnvironment {
         vault: Box<dyn HostVault>,
         store: Box<dyn HostStore>,
     ) -> Result<Arc<Signer>, SignerFfiError> {
-        bind_signer(|handle| self.signer_env(handle), store, vault, None).await
+        bind_signer(|handle| self.signer_env(handle), store, vault, Opener::Open).await
     }
 }
 
-/// The signer whose records the store holds, or a new signer enrolling at `origin`
-/// (Dispatch spec 4.3). `environment` builds the signer's environment around the store.
+/// How a signer is bound to its store: set up, opened, or restored from the signer backup
+/// (Dispatch spec 4.3, 12.8).
+pub(crate) enum Opener {
+    /// A new signer enrolling at the origin ([`NativeSigner::create`]).
+    Create(String),
+    /// The signer whose records the store holds ([`NativeSigner::open`]).
+    Open,
+    /// A signer restored on a store that holds no records for the identity
+    /// ([`NativeSigner::restore_new`]).
+    RestoreNew(RestoreConfirmed),
+    /// A signer restored over records the restore proves unusable
+    /// ([`NativeSigner::restore_over_unusable`]).
+    RestoreOverUnusable(RecordsDiscarded),
+}
+
+impl Opener {
+    /// The native signer, bound to the store `env` holds.
+    pub(crate) async fn bind(
+        self,
+        env: SignerEnv,
+        keyring: IdentityKeyring,
+    ) -> Result<NativeSigner, SignerFfiError> {
+        Ok(match self {
+            Self::Create(origin) => NativeSigner::create(env, keyring, &origin).await?,
+            Self::Open => NativeSigner::open(env, keyring).await?,
+            Self::RestoreNew(confirmed) => {
+                Box::pin(NativeSigner::restore_new(env, keyring, confirmed)).await?
+            }
+            Self::RestoreOverUnusable(confirmed) => {
+                Box::pin(NativeSigner::restore_over_unusable(env, keyring, confirmed)).await?
+            }
+        })
+    }
+}
+
+/// The signer `opener` binds to the store: set up, opened or restored (Dispatch spec 4.3,
+/// 12.8). `environment` builds the signer's environment around the store.
 ///
 /// Before anything a cancel could leave running on its own, on the thread that runs the
 /// export's first poll (the host's, never one of the bindings'), the store's id is read and
@@ -536,7 +580,7 @@ pub(crate) async fn bind_signer(
     environment: impl FnOnce(StoreHandle) -> SignerEnv,
     store: Box<dyn HostStore>,
     vault: Box<dyn HostVault>,
-    origin: Option<String>,
+    opener: Opener,
 ) -> Result<Arc<Signer>, SignerFfiError> {
     // Refused from inside a host callback before the host is asked anything.
     runtime::refuse_reentry()?;
@@ -546,10 +590,10 @@ pub(crate) async fn bind_signer(
     let env = environment(blocking_store(host, Some(notice)));
     let opening = Opening::new(StoreSlot::Host(id), released);
     let stop = opening.stop_asked();
-    runtime::run(open_entry(opening, open_native(env, vault, origin, stop))).await
+    runtime::run(open_entry(opening, open_native(env, vault, opener, stop))).await
 }
 
-/// The native signer, created or opened, as one signer call: counted among the calls, with
+/// The native signer, set up, opened or restored, as one signer call: counted among the calls, with
 /// the vault read on the call's own thread. The environment, and with it the store's handle,
 /// is gone when this has answered a failure.
 ///
@@ -559,7 +603,7 @@ pub(crate) async fn bind_signer(
 async fn open_native(
     env: SignerEnv,
     vault: Box<dyn HostVault>,
-    origin: Option<String>,
+    opener: Opener,
     stop: StopAsked,
 ) -> Result<NativeSigner, SignerFfiError> {
     let waiter = stop.clone();
@@ -567,10 +611,7 @@ async fn open_native(
         async move {
             let keyring =
                 native_keyring(vault).map_err(|failure| stop.or_closed(failure.into()))?;
-            Ok::<_, SignerFfiError>(match origin {
-                Some(origin) => NativeSigner::create(env, keyring, &origin).await?,
-                None => NativeSigner::open(env, keyring).await?,
-            })
+            opener.bind(env, keyring).await
         },
         async move { waiter.asked().await },
     );
