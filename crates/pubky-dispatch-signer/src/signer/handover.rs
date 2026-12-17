@@ -112,14 +112,6 @@ impl Signer {
         {
             return Err(Refusal::RevocationOwed.into());
         }
-        // The new signer signs the version handed over plus 1, and an abort plus 2 (Dispatch
-        // wire 3.12). This install may have spent versions above its newest, as when an alarm
-        // counted another install's version as signed: it first delivers the newest's content
-        // again above them, so neither offset lands on a version already signed (Dispatch spec
-        // 4.3).
-        if self.state.signed_through > newest.version() {
-            self.new_version_closing(|_| {}).await?;
-        }
         let identity = self.state.identity;
         // `ready` checked that the Dispatch holds the newest version, and that this install
         // signed it.
@@ -169,6 +161,20 @@ impl Signer {
                 )))?;
         let account = self.newest_account()?;
         account.check_document(&doc)?;
+        // The new signer signs the version handed over plus 1, and an abort plus 2 (Dispatch
+        // wire 3.12). This install may have spent versions above its newest, as when an alarm
+        // counted another install's version as signed. Once every check above has passed, it
+        // first delivers the newest's content again above them, then hands that version over,
+        // checked again, so neither offset lands on a version already signed (Dispatch spec
+        // 4.3).
+        if self.state.signed_through > doc.version() {
+            let again = self.new_version_closing(|_| {}).await?;
+            // Handed over only once it is the newest, delivered: else the call is made again.
+            if self.state.newest_doc()?.map(|n| n.hash()) != Some(again.hash()) {
+                return Err(Refusal::FlowInProgress.into());
+            }
+            return Box::pin(self.hand_over_to(to_app, confirmed)).await;
+        }
         let limits = account.limits;
         let handover = {
             let key = self.signing_key()?;

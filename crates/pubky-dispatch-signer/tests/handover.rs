@@ -3154,3 +3154,57 @@ async fn test_hand_over_takes_effect_after_a_reopen_and_deletes_the_key() {
     assert!(!vault_holds(&world.vault));
     assert!(!holds_records(&s.old_store).await);
 }
+
+#[tokio::test]
+async fn test_hand_over_to_a_refused_target_delivers_no_extra_version() {
+    // With a spent version above the newest, a hand-over to an app the newest doesn't list is
+    // refused before anything is signed or delivered.
+    use pubky_dispatch_signer::Source;
+
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let key = world.key.clone();
+    let cert = s.target.cert.clone();
+    let mut conflict = 0;
+    let (mut new, _store, _vault, _mark) =
+        take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
+            conflict = mark.version() + 1;
+            other_install_backup(
+                &key,
+                mark,
+                conflict,
+                created,
+                std::slice::from_ref(&cert),
+                [0xee; 32],
+            )
+        })
+        .await;
+    let alert = Alert::Equivocation {
+        source: Source::Backup,
+        version: conflict,
+    };
+    assert_eq!(
+        new.resume().await.unwrap_err(),
+        SignerError::Alarm(alert.clone())
+    );
+    world.homeserver.files.lock().unwrap().clear();
+    let occurrence = new
+        .alert_occurrences()
+        .into_iter()
+        .find(|o| o.alert == alert)
+        .unwrap();
+    new.clear_alert(&occurrence).await.unwrap();
+    new.resume().await.unwrap();
+    let before = new.identity_doc().unwrap().unwrap();
+    let sent = world.sent_docs().len();
+
+    assert_eq!(
+        new.hand_over_to([0x77; 16], confirmed()).await.unwrap_err(),
+        SignerError::Refused(Refusal::NotListed)
+    );
+    assert_eq!(world.sent_docs().len(), sent, "nothing delivered");
+    assert_eq!(
+        new.identity_doc().unwrap().unwrap().signed(),
+        before.signed()
+    );
+}
