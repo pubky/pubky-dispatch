@@ -231,9 +231,11 @@ impl AccountTxn {
     }
 
     /// Join the App IDs held for the next generation to the account's tombstones, dated
-    /// `at_ms`, and hold none any more: a delivery starts the next generation (Dispatch wire
-    /// 3.3, 3.7).
+    /// `at_ms`, withdrawing their invite codes as a removal does, and hold none any more: a
+    /// delivery starts the next generation (Dispatch wire 3.3, 3.7).
     pub async fn join_held_revoked_apps(&mut self, at_ms: u64) -> Result<(), StoreError> {
+        let held = self.held_revoked_apps().await?;
+        self.withdraw_invite_codes(&held).await?;
         let id = self.head().id.clone();
         sqlx::query(
             "INSERT INTO kept_app_ids (account_id, app_id, reason, at_ms) \

@@ -239,7 +239,7 @@ impl Service {
         // ones (Dispatch wire 7.4.10), and entries no longer wait for it (9.1): settled from
         // the state before the removal, then the removal written.
         let release = self.release(trusted);
-        let current = batch::settle_change(txn, held, None, Some(app), time_ms, release)
+        let current = batch::settle_change(txn, held, None, &[app], time_ms, release)
             .await
             .map_err(|e| store_error(&e))?;
         let reason = if matches!(transition, ServiceTransition::Leave { .. }) {

@@ -784,36 +784,141 @@ async fn test_key_change_replaced_write_of_the_earlier_generation_loses_its_docu
     replay.db.drop_database().await.expect("drop");
 }
 
+/// The count `sql` reads with alice's ID and `app` bound.
+async fn count_for(replay: &Replay, sql: &str, app: &[u8; 16]) -> i64 {
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    let count: i64 = sqlx::query_scalar(sql)
+        .bind(alice_id())
+        .bind(app.as_slice())
+        .fetch_one(&mut conn)
+        .await
+        .expect("count");
+    conn.close().await.expect("close");
+    count
+}
+
+/// An invite code the app `writer` wrote, live.
+async fn invite_by(replay: &Replay, writer: &[u8; 16]) {
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    sqlx::query(
+        "INSERT INTO invite_codes (account_id, code_hash, max_uses, writer, expires_at_ms) \
+         VALUES ($1, $2, 3, $3, 9007199254740991)",
+    )
+    .bind(alice_id())
+    .bind([6u8; 32].as_slice())
+    .bind(writer.as_slice())
+    .execute(&mut conn)
+    .await
+    .expect("invite");
+    conn.close().await.expect("close");
+}
+
+const KEPT_REASON: &str = "SELECT count(*) FROM kept_app_ids WHERE account_id = $1 AND app_id = $2 AND reason = 'enrolled'";
+const INVITES: &str = "SELECT count(*) FROM invite_codes WHERE account_id = $1 AND writer = $2";
+const LISTINGS: &str = "SELECT count(*) FROM app_listings WHERE account_id = $1 AND app_id = $2";
+
+/// A served account whose signer enrolls again under the new key naming `name` revoked,
+/// which nothing else revoked, and then delivers the change `change` makes of the document
+/// held, dropping the app. The account's `apps_version` before the change.
+async fn change_revoking(
+    replay: &mut Replay,
+    name: &str,
+    change: impl FnOnce(&mut IdentityBody, [u8; 32], [u8; 32]),
+) -> i64 {
+    let (outgoing, at) = serving(replay).await;
+    let before = held(replay).await;
+    let revoked = app_id_of(name);
+    assert!(before.listed_cert(&revoked).is_some(), "{name} is current");
+    assert_eq!(
+        count_for(
+            replay,
+            "SELECT count(*) FROM kept_app_ids WHERE account_id = $1 AND app_id = $2",
+            &revoked
+        )
+        .await,
+        0,
+        "nothing else revoked {name}"
+    );
+    assert_eq!(
+        count_for(replay, LISTINGS, &revoked).await,
+        1,
+        "its listing"
+    );
+    invite_by(replay, &revoked).await;
+    let incoming = replay.change_service_key(Limits::default());
+    assert_eq!(
+        enroll_alice_again_revoking(replay, 5, Some(vec![revoked]), at).await,
+        incoming
+    );
+    let apps_version: i64 = query(replay, "SELECT apps_version FROM accounts WHERE id = $1").await;
+    let doc = next_version(&before, |body| {
+        change(body, incoming, outgoing);
+        body.apps.retain(|app| app.app_id != revoked);
+    });
+    let (answer, _) = deliver(replay, doc, before.hash(), at).await;
+    ok(&answer);
+    apps_version
+}
+
+fn to_key(body: &mut IdentityBody, incoming: [u8; 32], outgoing: [u8; 32]) {
+    change_to_key(body, incoming, Some(outgoing));
+}
+
 #[tokio::test]
 async fn test_key_change_dropping_an_app_the_enrollment_revoked_moves_apps_version() {
-    // The enrollment names the wallet revoked, and the change drops it: the reachable apps
-    // change with the delivery, so `apps_version` moves (Dispatch wire 3.7, 7.4.10).
+    // The enrollment names the wallet revoked, and the change drops it: it is kept for good
+    // from the delivery, with the enrollment as its reason; the reachable apps change, so
+    // `apps_version` moves; and its invite codes go (Dispatch wire 3.7, 7.4.3, 7.4.10).
     let Some(mut replay) = replay().await else {
         return;
     };
-    let (outgoing, at) = serving(&replay).await;
-    let before = held(&replay).await;
-    let incoming = replay.change_service_key(Limits::default());
     let wallet = app_id_of("wallet");
-    assert_eq!(
-        enroll_alice_again_revoking(&replay, 5, Some(vec![wallet]), at).await,
-        incoming
-    );
-    let apps_version: i64 = query(&replay, "SELECT apps_version FROM accounts WHERE id = $1").await;
-    let change = next_version(&before, |body| {
-        change_to_key(body, incoming, Some(outgoing));
-        body.apps.retain(|app| app.app_id != wallet);
-    });
-    let (answer, _) = deliver(&replay, change, before.hash(), at).await;
-    ok(&answer);
+    let apps_version = change_revoking(&mut replay, "wallet", to_key).await;
     let after: i64 = query(&replay, "SELECT apps_version FROM accounts WHERE id = $1").await;
     assert_eq!(after, apps_version + 1);
-    let kept: i64 = query(
-        &replay,
-        "SELECT count(*) FROM kept_app_ids WHERE account_id = $1",
-    )
+    assert_eq!(count_for(&replay, KEPT_REASON, &wallet).await, 1);
+    assert_eq!(count_for(&replay, INVITES, &wallet).await, 0);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_dropping_an_app_the_enrollment_revoked_purges_it() {
+    // The executor, which owns no attempt, is dropped by the change after the enrollment
+    // named it revoked: listed in neither list and kept for good, it is purged at the
+    // delivery (Dispatch wire 3.7, 9.1).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let executor = app_id_of("executor");
+    change_revoking(&mut replay, "executor", to_key).await;
+    assert_eq!(count_for(&replay, KEPT_REASON, &executor).await, 1);
+    assert_eq!(count_for(&replay, INVITES, &executor).await, 0);
+    assert_eq!(count_for(&replay, LISTINGS, &executor).await, 0, "purged");
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_an_app_the_enrollment_revoked_keeps_its_reason_when_listed_removed() {
+    // The change lists the executor the enrollment revoked in `removed`: it keeps the
+    // enrollment as the reason it is kept, and its invite codes go (Dispatch wire 3.7).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let executor = app_id_of("executor");
+    change_revoking(&mut replay, "executor", |body, incoming, outgoing| {
+        change_to_key(body, incoming, Some(outgoing));
+        body.removed.push(pubky_dispatch_core::records::RemovedApp {
+            app_id: app_id_of("executor"),
+            distrust_from: 0,
+        });
+    })
     .await;
-    assert!(kept > 0, "the wallet kept for good");
+    assert_eq!(count_for(&replay, KEPT_REASON, &executor).await, 1);
+    assert_eq!(count_for(&replay, INVITES, &executor).await, 0);
     replay.db.drop_database().await.expect("drop");
 }
 

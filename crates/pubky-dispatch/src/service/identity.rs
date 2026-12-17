@@ -226,7 +226,7 @@ impl Service {
                 self.chain_recovery(txn, signer, recovery_from, time_ms)
                     .await?;
                 let mut answer = self
-                    .chain_delivery(txn, signer, None, &doc, trusted, time_ms)
+                    .chain_delivery(txn, signer, None, &doc, &[], trusted, time_ms)
                     .await?
                     .into_answer()?;
                 answer.starts_generation = true;
@@ -243,7 +243,7 @@ impl Service {
             }
             Ok(Delivery::New(None)) => {
                 let mut answer = self
-                    .chain_delivery(txn, signer, held, &doc, trusted, time_ms)
+                    .chain_delivery(txn, signer, held, &doc, &[], trusted, time_ms)
                     .await?
                     .into_answer()?;
                 // An account's first document starts its first generation (Dispatch wire 7.3,
@@ -393,17 +393,8 @@ impl Service {
                 .await
                 .map_err(|e| store_error(&e))?;
         }
-        let applied = self
-            .chain_delivery(txn, &current, held, doc, trusted, time_ms)
-            .await?;
-        // The App IDs the enrollments held join the tombstones after the delivery has
-        // settled the apps it drops: an app it drops that the store already kept would
-        // leave the set of reachable apps unchanged to it, and `apps_version` and the shares
-        // with it (Dispatch wire 3.7, 7.4.10).
-        txn.join_held_revoked_apps(time_ms)
+        self.chain_delivery(txn, &current, held, doc, &held_revoked, trusted, time_ms)
             .await
-            .map_err(|e| store_error(&e))?;
-        Ok(applied)
     }
 
     /// A provider loss at this service (Dispatch wire 3.3, 3.7, 7.4.2): `doc`, at the next
@@ -488,7 +479,7 @@ impl Service {
         .map_err(|e| store_error(&e))?;
         self.chain_recovery(txn, signer, recovery_from, time_ms)
             .await?;
-        self.chain_delivery(txn, signer, None, doc, trusted, time_ms)
+        self.chain_delivery(txn, signer, None, doc, &[], trusted, time_ms)
             .await
     }
 
@@ -517,6 +508,7 @@ impl Service {
         signer: &ServiceSigner,
         previous: Option<&IdentityDoc>,
         doc: &IdentityDoc,
+        joining: &[[u8; 16]],
         trusted: bool,
         time_ms: u64,
     ) -> Result<AppliedIdentity, ApiError> {
@@ -551,9 +543,21 @@ impl Service {
         // An app it no longer makes current stops holding entries at once (Dispatch wire
         // 7.4.2, 9.1). Read the old app set before retaining the new document's exclusions.
         let release = self.release(trusted);
-        let current = super::batch::settle_change(txn, previous, Some(doc), None, time_ms, release)
-            .await
-            .map_err(|e| store_error(&e))?;
+        // The App IDs `joining`, those the enrollments held for the generation a key change
+        // in place begins, are kept for good from the delivery: the old app set is read
+        // before they join, so `apps_version` and the shares move for an app they make
+        // unreachable (Dispatch wire 3.7, 7.4.10); they join before the document's own
+        // exclusions, so each keeps the enrollment as its reason, and their invite codes
+        // go as a removal's do; and the purge below sees them.
+        let current =
+            super::batch::settle_change(txn, previous, Some(doc), joining, time_ms, release)
+                .await
+                .map_err(|e| store_error(&e))?;
+        if !joining.is_empty() {
+            txn.join_held_revoked_apps(time_ms)
+                .await
+                .map_err(|e| store_error(&e))?;
+        }
         txn.set_identity(&HeldIdentity {
             doc: doc.signed().clone(),
             proof: Some(proof.clone()),
