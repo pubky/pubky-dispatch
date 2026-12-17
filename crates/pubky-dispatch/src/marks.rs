@@ -1667,8 +1667,10 @@ impl Inner {
         mark: AccountMark,
         recovery: Option<&RecoverySource>,
     ) -> Result<(), MarkStoreError> {
-        // Confirmation and a time-only write preserve the material at the same position.
-        // Across a change of lifetime or count, only newly established evidence applies.
+        // Confirmation, a time-only write and a key-only write (a staged account's mark taking
+        // the current key, [`MarkStore::set_key`]) preserve the material at the same position:
+        // the evidence is of the account's lifetime and position, not of its key. Across a
+        // change of lifetime or count, only newly established evidence applies.
         let previous = self.marks.lock().get(identity).and_then(|held| {
             let MarkRead::Mark(before) = read else {
                 return None;
@@ -1677,7 +1679,6 @@ impl Inner {
                 && before.state_version == mark.state_version
                 && before.state_tag == mark.state_tag
                 && before.created_at_ms == mark.created_at_ms
-                && before.key == mark.key
             {
                 held.recovery.clone()
             } else {
@@ -2645,6 +2646,59 @@ mod tests {
             store.set_key(BOB, OTHER_KEY, 100).await.expect("none"),
             MarkWrite::Unchanged(MarkRead::Missing)
         );
+    }
+
+    #[tokio::test]
+    async fn test_marks_set_key_keeps_the_recovery_evidence() {
+        // A staged account's mark taking the current key keeps the recovery evidence its
+        // creation wrote, which a later recovery reads (account binding 3; Dispatch wire 7.3,
+        // Table 3).
+        let (_dir, store) = open();
+        let identity_key = [3u8; 32];
+        let identity = pubky_dispatch_core::enc::pubky_id(&identity_key);
+        let store_id = store.identity().await.expect("store identity");
+        let source = RecoverySource {
+            store_id,
+            identity: identity_key,
+            generation_floor: 1,
+            prior: None,
+            recovery_only: false,
+            stamped_ms: 0,
+            directory_version: 0,
+            apps_version: 0,
+            had_reachable_apps: false,
+            limits: pubky_dispatch_core::records::Limits::default(),
+            kept: Vec::new(),
+            held: Vec::new(),
+        };
+        let MarkWrite::Written(created) = store
+            .create_anchored(&identity, store_id, KEY, 100, [1; 32], Some(source.clone()))
+            .await
+            .expect("create")
+        else {
+            panic!("created");
+        };
+        let material = |mark: AccountMark| {
+            let store = &store;
+            let identity = &identity;
+            async move {
+                store
+                    .recovery_position(identity, mark)
+                    .await
+                    .expect("position")
+                    .and_then(|position| position.material())
+            }
+        };
+        assert_eq!(material(created).await.as_deref(), Some(&source));
+        let MarkWrite::Written(changed) = store
+            .set_key(&identity, OTHER_KEY, 100)
+            .await
+            .expect("set key")
+        else {
+            panic!("the key changed");
+        };
+        assert_eq!(changed.key, OTHER_KEY);
+        assert_eq!(material(changed).await.as_deref(), Some(&source));
     }
 
     #[tokio::test]
