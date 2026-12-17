@@ -37,6 +37,24 @@ func checkApproval() async {
                 verify(true, "short auth secret is invalid input")
             }
 
+            var otherSecret = fixture.authSecret
+            otherSecret[otherSecret.startIndex] ^= 1
+            do {
+                _ = try await signer.review(request: fixture.request, auth: fixture.auth, authSecret: otherSecret)
+                check(false, "another auth secret was accepted")
+            } catch let failure as SignerFfiError {
+                guard case .Refused(let kind, _, _, _, _, _, _, _, _, let step, let reason, _) = failure,
+                      let reason else {
+                    check(false, "another auth secret gave no refusal reason")
+                    return
+                }
+                verify(kind == .appRequest && step == .authBinding && reason.protocol == nil &&
+                       reason.reason.hasPrefix("invalid: Dispatch wire 3.9 step 2:") &&
+                       !String(describing: failure).contains("Dispatch wire 3.9") &&
+                       String(reflecting: reason) == "RefusalReason(<redacted>)",
+                       "another auth secret is refused at the auth binding step")
+            }
+
             do {
                 _ = try await signer.approved(requestHash: Data(count: 31))
                 check(false, "short request hash was accepted")
@@ -64,18 +82,21 @@ func checkApproval() async {
             do {
                 try review.decline(paths: [recordPath])
                 check(false, "app record path was declined")
-            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _) {
+            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, let path) {
                 let declined = try review.declined()
-                verify(kind == .notDeclinable && declined.isEmpty,
+                verify(kind == .notDeclinable && path?.path == recordPath && declined.isEmpty,
                        "app record path is not declinable")
             }
 
             do {
                 try review.decline(paths: [sampleExtraPath])
                 check(false, "declining extra alone succeeded")
-            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _) {
+            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, let reason, let path) {
                 let declined = try review.declined()
-                verify(kind == .protocolRule && declined.isEmpty,
+                verify(kind == .protocolRule && path == nil &&
+                       reason == RefusalReason(protocol: "sample",
+                                               reason: "paired sample data requires extra sample data") &&
+                       declined.isEmpty,
                        "protocol rule refuses declining extra alone")
             }
 
@@ -89,7 +110,7 @@ func checkApproval() async {
             do {
                 try other.applyConsent(consent: savedConsent)
                 check(false, "mismatched consent was applied")
-            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _) {
+            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _) {
                 let declined = try other.declined()
                 verify(kind == .approvalChanged && declined.isEmpty,
                        "mismatched consent reports approval changed")
@@ -143,7 +164,7 @@ func checkApproval() async {
                 verify(reason == "the signer is closed", "kept review approve is refused as closed")
             }
         }
-        check(completed == 18, "every approval check ran")
+        check(completed == 19, "every approval check ran")
     } catch {
         check(false, "unexpected signer approval failure")
     }

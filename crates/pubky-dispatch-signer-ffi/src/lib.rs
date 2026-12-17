@@ -7,10 +7,10 @@
 //!
 //! Every export follows one rule for secrets, such as the identity's seed:
 //! - a secret crosses the boundary only (a) from the host into Rust, as the bytes of a
-//!   [`HostSecret`] handle or as what a vault callback returns, and (b) from Rust to the
-//!   host, as an argument of the vault callbacks that add a secret or delete the expected
-//!   one. It is never what an export returns, and no event, error, description or log line
-//!   carries it;
+//!   [`HostSecret`] handle or as what a vault callback returns, but for the one exception
+//!   below, and (b) from Rust to the host, as an argument of the vault callbacks that add a
+//!   secret or delete the expected one. It is never what an export returns, and no event,
+//!   error, description or log line carries it;
 //! - it never crosses in a record or an enum the bindings would describe field by field;
 //! - the bindings wipe what they hold of it as soon as it is used: the bytes of a
 //!   [`HostSecret`], which can't be used again, and the bytes a vault's `load` handed
@@ -19,6 +19,14 @@
 //!   host-language array), and what the hash and curve code keep on their own stack while
 //!   they work. A host limits these by keeping the secret in its vault and handing it over
 //!   only at the call;
+//! - the one exception is the auth request's 32-byte secret, which crosses into
+//!   [`Signer::review`] as a bytes argument. It isn't a key of the identity: the host holds
+//!   it already, in the `pubkyauth` URL it parsed, and uses it itself to encrypt the
+//!   approval's claim to the relay. A [`HostSecret`] could reach `review` only as an
+//!   argument, which no export takes. The bindings copy the argument into a buffer that
+//!   wipes itself and wipe the argument at once; the signer uses the secret only for its
+//!   hash, and wipes its copy with the request it checked. Not wiped: the transfer copies,
+//!   as above;
 //! - a handle is used only through its own methods, never passed as an argument to a free
 //!   function or to another object's method: only a method call goes through the bindings'
 //!   guard against a handle the host closed, so a closed handle is refused, not used.

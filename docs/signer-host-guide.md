@@ -131,6 +131,19 @@ A canceled blocking save retains its lease until the worker actually finishes. T
 | A request that renews an app that hasn't joined | `approve` returns `Refusal::NotJoined` | the Dispatch has no record for the app. If its certificate has expired, it can no longer join with it. | while the certificate is valid, have the app join and then ask again. If it expired before the app joined, offer fresh approval with new app keys and a new App ID. | do not retry the same renewing request automatically |
 | The newest version would be too large | `Refusal::IdentityTooLarge` with `SizedBody::Delivery` or `SizedBody::Enrollment` | the body, its conservatively priced size (full `prev`, widest counters, open renewals closed), and its cap. Growing versions must leave at least 16 bytes free in both the delivery and a future move's enrollment; non-growing versions require only removal room in the delivery. | offer to remove an app, or purge a removed entry once no more messages carrying its certificate are expected (2.7) -- neither is blocked by a future move's enrollment -- then retry the change | do not retry while either measured body lacks the required room |
 
+Through the Kotlin and Swift bindings (`pubky-dispatch-signer-ffi`), every error is a `SignerFfiError`: `SignerError::Refused` is `SignerFfiError::Refused`, whose `kind` is the `RefusalKind` named as the `Refusal`, a Dispatch error is `SignerFfiError::Service`, `SignerError::Protocol` is `SignerFfiError::Protocols`, and the other `SignerError`s keep their names. The facts the rows above tell the host to act on are typed members of `Refused`: `step`, the `AppRequestStepKind` of `Refusal::AppRequest`, one value for each check of wire format Section 3.9, so `AppRequestStepKind::AppLimit` (offer to remove an app) and `AppRequestStepKind::RemovedApp` ("this app was removed for good") are told apart from a request that fails its own checks; `reason`, a `RefusalReason` with the rule's `reason` and, for `Refusal::ProtocolRule`, the `protocol` (`None` for `Refusal::Scopes` and `Refusal::AppRequest`); `path`, the `UndeclinablePath` of `Refusal::NotDeclinable`; `scopes`, the `UnownedScopes` of `Refusal::UnknownScopes`; `measurements`, the `RefusalMeasurements` of `Refusal::ClockOff` and `Refusal::IdentityTooLarge`; and `alert`, the `AlertKind` of `Refusal::ClaimHeld`. Show `reason`, `path` and `scopes` as data: the error's message and description leave them out. Besides the errors of the rows above, every call below that reaches the signer answers `SignerFfiError::InvalidInput` with the reason "the signer is closed" after its signer's `shutdown()`, and "a call from inside a host callback" when a host callback started it, and can answer `SignerFfiError::RuntimeUnavailable` (2.2); it waits its turn behind the call the signer is running (2.4). A synchronous call runs on the caller's thread and doesn't reach the signer.
+
+| The signer's call | Through the bindings | What the bindings add |
+|---|---|---|
+| `Signer::review(request, auth)` returns an `AppReview` | `Signer::review(request, auth, auth_secret)` returns a `ReviewedApp` handle: `request` is a `SignedDocView`, `auth` an `AuthRequestInfo` (`client_id`, `client_key`, `caps`), and the auth request's 32-byte secret crosses as the bytes `auth_secret`, wiped after use | `InvalidInput` for an `auth_secret` or a `client_key` that isn't 32 bytes, before the signer is reached |
+| what an `AppReview` shows, `AppReview::request_hash()`, `AppReview::declined()` | `ReviewedApp::summary()` returns an `AppReviewView` (its `grant_paths` are `GrantPathView`s, with `path` and `purpose`); `ReviewedApp::request_hash()`; `ReviewedApp::declined()`. Synchronous | `InvalidInput` with "the review was used already" once `approve` has started |
+| `AppReview::decline(paths)` | `ReviewedApp::decline(paths)`. Synchronous; on a refusal the previous selection stands | `Refused` with `NotDeclinable` and its `path`, or `ProtocolRule` and its `reason`; `InvalidInput` once used |
+| `AppReview::consent()` | `ReviewedApp::consent()` returns the bytes to persist. Synchronous | `InvalidInput` when they can't be encoded, or once used |
+| `ApprovalConsent::apply_to(review)` | `ReviewedApp::apply_consent(consent)`, on a fresh review of the same requests. Synchronous; on a refusal the handle keeps its state | `Refused` with `ApprovalChanged`; `InvalidInput` for saved bytes that no longer read: discard them and show a fresh review; `InvalidInput` once used |
+| `Signer::approve(review)` returns an `ApprovedRequest` | `ReviewedApp::approve()` returns an `ApprovedRequestView` (`request`, `app_id`, `caps`, `claim`). It takes the review once it starts, and the handle doesn't keep its signer open | `InvalidInput` once used, and "the signer is closed" once its signer is shut down or gone |
+| `Signer::approved(&hash)` | `Signer::approved(request_hash)` returns an `ApprovedRequestView`, or none | `InvalidInput` for a hash that isn't 32 bytes |
+| `Signer::claim_delivered(&request)` | `Signer::claim_delivered(request_hash)` | `InvalidInput` for a hash that isn't 32 bytes |
+
 ### 2.6 Renewal and reductions
 
 | The case | How the host learns of it | What the user needs to know | What to do | What not to do |
@@ -149,6 +162,15 @@ A canceled blocking save retains its lease until the worker actually finishes. T
 | A rotation left an app without its new keys | `Alert::RotationSkipped` with the unowned scopes | which protocol support is missing | update the host app, or reduce the app to owned scopes | do not tell the user the app is up to date |
 | A full-bundle request was refused by the Dispatch | `Alert::FullBundleRefused` | the app may lack keys | the app asks again | do not resend from the host |
 
+Through the Kotlin and Swift bindings, with the errors of 2.5's binding note:
+
+| The signer's call | Through the bindings | What the bindings add |
+|---|---|---|
+| `Signer::renew(app_id, CertChange)` | `Signer::renew(app_id, change)` returns the renewing version as an `IdentityDocView`. `change` is a `CertChangeView`: `scopes` left out keeps the certificate's scopes, and `expires_at` (Unix milliseconds) left out sets the certificate lifetime from the new issue time, so a change with both left out renews with the same scopes and a fresh lifetime | `InvalidInput` for an App ID that isn't 16 bytes, before the signer is reached. `Refused` with `Scopes` or `ProtocolRule` carries the rule's `reason`, and with `UnknownScopes` the `scopes` |
+| `Signer::complete_renewals()` | `Signer::complete_renewals()` returns the 16-byte App IDs whose renewal closed | nothing |
+| `Signer::renew_expiring()` | `Signer::renew_expiring()` returns the 16-byte App IDs renewed, at most four (2.14) | nothing |
+| an alert's `RenewalSkip` | `SeenAlert::facts()` gives `AlertFacts::RenewalSkipped`, whose `reason` is a `RenewalSkipFacts`: `UnownedScopes`, `PermissionsChanged` (`held`, `now`) or `ScopesRefused` (`protocol`, `None` for the Dispatch's scope rule, and `reason`) | nothing |
+
 ### 2.7 Revocation
 
 | The case | How the host learns of it | What the user needs to know | What to do | What not to do |
@@ -163,6 +185,15 @@ A canceled blocking save retains its lease until the worker actually finishes. T
 | A removed app's entry is no longer needed | `Signer::purge_removed(app_id)` returns a version | nothing; purging still succeeds when a future move's enrollment lacks room, so it can free room for future growth or moves | purge once no more messages carrying its certificate are expected | do not purge an app not in `removed`: `Refusal::NotRemoved` |
 | A removal drops history or leaves no room for a future move | `Alert::IdentityNearLimit` (`bytes`, `limit`) after `revoke` succeeds | that closed renewal entries of removed apps were dropped for size, or that a future cooperative move needs more room | remove or purge apps when convenient; the removal itself is never refused for a future move's enrollment | do not tell the user the removal failed |
 | A device holding apps is lost | the user says so | the apps it held | revoke each from the signer, with `distrust_from` if it may be misused; revoke its grants at once once the revocation is kept (the first row); approve the replacement as a new app | do not re-approve a revoked App ID |
+
+Through the Kotlin and Swift bindings, with the errors of 2.5's binding note; each App ID is 16 bytes, and another length is `InvalidInput` before the signer is reached:
+
+| The signer's call | Through the bindings | What the bindings add |
+|---|---|---|
+| `Signer::open_attempts(app_id)` | `Signer::open_attempts(app_id)` returns the count | `InvalidInput` for the App ID |
+| `Signer::revoke(app_id, distrust_from, confirmed)` | `Signer::revoke(app_id, distrust_from, confirmation)` returns the version that removes the app as an `IdentityDocView`; `distrust_from` is in Unix milliseconds, and `confirmation` is `UserConfirmation::ShownAndConfirmed`, the host's word that the user saw what it does and confirmed it | `InvalidInput` for the App ID |
+| `Signer::complete_removals()` | `Signer::complete_removals()` returns whether a version was delivered | nothing |
+| `Signer::purge_removed(app_id)` | `Signer::purge_removed(app_id)` returns the version as an `IdentityDocView` | `InvalidInput` for the App ID; `Refused` with `NotRemoved` as in the rows above |
 
 ### 2.8 An app leaving, and removals at the Dispatch
 
@@ -276,6 +307,16 @@ A backup carries the original account creation with its exact identity document.
 | A run met an error | `Signer::run_due` returns an error | the recovery or refusal that needs attention | Handle the error and keep scheduling runs. During hand-over or take-over only `resume` runs. An early resume failure can stop other work. Routine step failures are reported after the remaining eligible steps. See the limits and error cases on `Signer::run_due`. | do not stop scheduling runs |
 | A settings change | `Signer::set_record_max_age` or `Signer::set_connect_requests` returns the version | if a step is pending, the setting has to wait | on `Refusal::FlowInProgress`, read `Signer::status()` and follow that flow's row (2.9, "Another flow is in progress"); retry the setting once the signer is ready. If the records cannot be read or the saved delivery cannot be verified, follow 2.4. | do not change settings during a hand-over, recovery or erasure |
 | `Signer::renew_expiring` renewed four apps | it returns four App IDs | nothing | call it again, until it returns fewer than four: each call renews at most four, the soonest to expire first, so none of them takes long. The bound is the signer's own (the Kotlin and Swift bindings return what it returns). The next periodic run renews the rest too | do not read four as "all renewed" |
+
+Through the Kotlin and Swift bindings, with the errors of 2.5's binding note:
+
+| The signer's call | Through the bindings | What the bindings add |
+|---|---|---|
+| `Signer::run_due()` returns a `RunDue` | `Signer::run_due()` returns a `RunDueView`: `more_due`, true when any bound cut the run short, and the bounds behind it, `renewals_left`, `full_bundles_left`, `deletions_left` and `steps_left` | nothing |
+| `Signer::renew_expiring()`, `Signer::complete_renewals()` | as in 2.6 | as in 2.6 |
+| `Signer::complete_removals()` | as in 2.7 | nothing |
+| `Signer::serve_full_bundles()` | `Signer::serve_full_bundles()` returns the 16-byte App IDs of the apps answered, at most four in one call, the oldest request first; `run_due` answers the rest | nothing |
+| `Signer::set_record_max_age`, `Signer::set_connect_requests` | the calls of the same names, `set_connect_requests` taking a `ConnectRequestsView`, each returning the version as an `IdentityDocView` | `InvalidData` for a record age outside 1 to 2^53 - 1 or a `max_pending` above 2^53 - 1, before anything is signed |
 
 ### 2.15 Alarms
 

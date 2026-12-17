@@ -244,7 +244,8 @@ impl Signer {
     /// confirm (Dispatch spec 12.1 step 1).
     ///
     /// `auth_secret` is the auth request's 32-byte secret; it crosses as bytes rather than in a
-    /// record and is wiped after use. A signer call, which waits its turn behind the call the
+    /// record and is wiped after use, the one exception to the crate's rule for secrets (see
+    /// the crate docs). A signer call, which waits its turn behind the call the
     /// signer is running: never awaited from inside a host callback of this signer
     /// ([signer host guide, 2.4](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#24-the-homeserver-and-the-store)).
     pub async fn review(
@@ -489,8 +490,9 @@ mod tests {
         use crate::environment_fixtures::{SAMPLE_EXTRA_PATH, SAMPLE_PAIRED_PATH};
         use crate::test_host::MemoryHost;
         use crate::{
-            FixtureService, HomeserverFailure, HostHomeserver, HostVault, RefusalKind,
-            SignerStatus, VaultAddOutcome, VaultFailure, fixture_sample_app_request, protocol,
+            AppRequestStepKind, FixtureService, HomeserverFailure, HostHomeserver, HostVault,
+            RefusalKind, RefusalReason, SignerStatus, VaultAddOutcome, VaultFailure,
+            fixture_sample_app_request, protocol,
         };
         use pubky_dispatch_core::records::app_record_path;
         use std::collections::BTreeMap;
@@ -621,24 +623,36 @@ mod tests {
             assert!(summary.declined.is_empty());
             assert_eq!(summary.grant_paths.len(), 2);
 
-            // Declining the app's own record path is refused (`NotDeclinable`).
-            assert!(matches!(
-                review.decline(vec![record_path.clone()]),
-                Err(SignerFfiError::Refused {
-                    kind: RefusalKind::NotDeclinable,
-                    ..
-                })
-            ));
+            // Declining the app's own record path is refused (`NotDeclinable`), naming it.
+            let Err(SignerFfiError::Refused {
+                kind: RefusalKind::NotDeclinable,
+                path: Some(refused),
+                ..
+            }) = review.decline(vec![record_path.clone()])
+            else {
+                panic!("expected the record path refused as not declinable")
+            };
+            assert_eq!(refused.path, record_path);
             assert!(review.declined().unwrap().is_empty());
 
-            // Declining only `extra` while leaving `paired` breaks the protocol rule.
-            assert!(matches!(
-                review.decline(vec![SAMPLE_EXTRA_PATH.into()]),
-                Err(SignerFfiError::Refused {
-                    kind: RefusalKind::ProtocolRule,
-                    ..
-                })
-            ));
+            // Declining only `extra` while leaving `paired` breaks the protocol rule, whose
+            // name and reason cross.
+            let Err(SignerFfiError::Refused {
+                kind: RefusalKind::ProtocolRule,
+                reason: Some(reason),
+                path: None,
+                ..
+            }) = review.decline(vec![SAMPLE_EXTRA_PATH.into()])
+            else {
+                panic!("expected the protocol's rule to refuse")
+            };
+            assert_eq!(
+                reason,
+                RefusalReason {
+                    protocol: Some("sample".into()),
+                    reason: "paired sample data requires extra sample data".into(),
+                }
+            );
             assert!(review.declined().unwrap().is_empty());
 
             // Declining `paired` alone is allowed.
@@ -735,6 +749,49 @@ mod tests {
                 .unwrap();
             assert!(renewal.summary().unwrap().renews);
             signer.shutdown().await.unwrap();
+        }
+
+        // Another 32-byte secret than the one the request binds: refused at step 2 of
+        // Dispatch wire 3.9, with the core's reason, and nothing of the secret in it.
+        #[tokio::test]
+        async fn test_approval_review_names_the_step_that_refused() {
+            let (_service, signer) = enrolled().await;
+            let fixture = fixture_sample_app_request(true).unwrap();
+            let mut other = fixture.auth_secret.clone();
+            other[0] ^= 1;
+            let shown: String = other.iter().map(|byte| format!("{byte:02x}")).collect();
+            let Err(error) = signer
+                .review(fixture.request.clone(), fixture.auth.clone(), other)
+                .await
+            else {
+                panic!("expected another secret refused")
+            };
+            let SignerFfiError::Refused {
+                kind: RefusalKind::AppRequest,
+                step: Some(AppRequestStepKind::AuthBinding),
+                reason:
+                    Some(RefusalReason {
+                        protocol: None,
+                        reason,
+                    }),
+                path: None,
+                ..
+            } = &error
+            else {
+                panic!("expected the auth binding step")
+            };
+            assert!(
+                reason.starts_with("invalid: Dispatch wire 3.9 step 2:"),
+                "{reason}"
+            );
+            for text in [reason.clone(), error.to_string(), format!("{error:?}")] {
+                assert!(!text.contains(&shown[..16]), "{text}");
+            }
+            // The secret the request binds passes the same check.
+            signer
+                .review(fixture.request, fixture.auth, fixture.auth_secret)
+                .await
+                .unwrap();
         }
 
         #[tokio::test]
