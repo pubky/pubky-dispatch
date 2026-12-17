@@ -225,7 +225,7 @@ impl Service {
             goes.last()
                 .filter(|stub| enough && stub.seq > checkpoint)
                 .map(|stub| ChainTip {
-                    generation: head.generation,
+                    generation: stub.generation,
                     seq: stub.seq,
                     chain_hash: stub.chain_hash,
                 })
@@ -243,8 +243,7 @@ impl Service {
             if !self.lock_is_fresh() {
                 return Ok(());
             }
-            let Some(signed) = sign_checkpoint(signer, &head.identity_key, &head.chain_tip(), &at)
-            else {
+            let Some(signed) = sign_checkpoint(signer, &head.identity_key, &head, &at) else {
                 return Ok(());
             };
             txn.keep_checkpoint(&signed).await?;
@@ -289,6 +288,32 @@ mod tests {
 
     fn at(generation: u64, seq: u64) -> Cursor {
         Cursor::At(Position { generation, seq })
+    }
+
+    #[test]
+    fn test_retention_checkpoint_names_its_stubs_generation() {
+        // After a key change in place a kept stub of generation 1 is checkpointed under its
+        // own generation, so an app continuing from the checkpoint verifies the generation-1
+        // stubs after it (Dispatch spec 12.5; wire 10.5); one past the head's tip, or of a
+        // sequence a provider loss ended, is not signed.
+        let signer = ServiceSigner::new(std::sync::Arc::new(
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+        ));
+        let mut continued = head(1, 3);
+        continued.chain = Some((50, [4; 32]));
+        let stub = |generation, seq| ChainTip {
+            generation,
+            seq,
+            chain_hash: [5; 32],
+        };
+        let signed = sign_checkpoint(&signer, &[1; 32], &continued, &stub(1, 40))
+            .expect("a stub of the continued sequence");
+        assert_eq!((signed.generation, signed.seq), (1, 40));
+        assert!(sign_checkpoint(&signer, &[1; 32], &continued, &stub(3, 51)).is_none());
+        let mut lost = head(2, 3);
+        lost.chain = Some((50, [4; 32]));
+        assert!(sign_checkpoint(&signer, &[1; 32], &lost, &stub(1, 40)).is_none());
+        assert!(sign_checkpoint(&signer, &[1; 32], &lost, &stub(2, 40)).is_some());
     }
 
     #[test]

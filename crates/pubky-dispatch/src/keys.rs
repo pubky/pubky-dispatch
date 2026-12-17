@@ -236,18 +236,23 @@ pub fn sign_head(signer: &ServiceSigner, identity: &[u8; 32], tip: &ChainTip) ->
     SignedHead::sign(signer, identity, tip)
 }
 
-/// Sign a checkpoint at `at`, a chain item at or before `head` in its generation, for
-/// `identity` (Dispatch spec 6.5, 8.3; wire 7.4.4): a head at an earlier `seq` of the chain the
-/// account holds, not a state behind its mark. The caller signs one only while the verdict
-/// finds the account's state at or past its mark (Dispatch wire 7.3 step 10). `None` for an
-/// `at` outside `head`'s chain.
+/// Sign a checkpoint at `at`, a chain item at or before `head`'s in its current sequence, for
+/// `identity` (Dispatch spec 6.5, 8.3; wire 7.4.4, 10.5): a head at an earlier `seq` of the
+/// chain the account holds, not a state behind its mark. `at` names the generation its stub
+/// was chained under, which is an earlier one of the sequence for a stub a key change in place
+/// continued (Dispatch spec 12.5), so an app that continues from the checkpoint verifies the
+/// kept stubs after it under their own generations; it is signed with the key the account is
+/// answered with now. The caller signs one only while the verdict finds the account's state
+/// at or past its mark (Dispatch wire 7.3 step 10). `None` for an `at` outside `head`'s chain
+/// or sequence.
 pub fn sign_checkpoint(
     signer: &ServiceSigner,
     identity: &[u8; 32],
-    head: &ChainTip,
+    head: &crate::store::AccountHead,
     at: &ChainTip,
 ) -> Option<SignedHead> {
-    if at.generation != head.generation || at.seq > head.seq {
+    let tip = head.chain_tip();
+    if !head.in_sequence(at.generation) || at.seq > tip.seq {
         return None;
     }
     Some(SignedHead::sign(signer, identity, at))

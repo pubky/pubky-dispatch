@@ -392,7 +392,7 @@ impl Service {
             return None;
         }
         let head = txn.head();
-        sign_checkpoint(signer, &head.identity_key, &head.chain_tip(), at)
+        sign_checkpoint(signer, &head.identity_key, head, at)
     }
 }
 
