@@ -3101,3 +3101,54 @@ async fn test_account_recovery_committed_before_older_mark_write_failure() {
         matches!(MarkStore::open(replay.key_dir()).unwrap().read(&key().id()).await.unwrap(), MarkRead::Mark(mark) if mark.created_at_ms == current && mark.generation == 3)
     );
 }
+
+#[tokio::test]
+async fn test_account_takeover_retried_after_a_key_change_moves_the_mark_to_the_new_key() {
+    // A takeover committed, its answer lost; the operator changes the service key; the same
+    // enrollment again is answered with the new key, which the signer pins. The account
+    // requires recovery activation, and its mark's key signs every later answer there, so
+    // the mark takes the new key too (Dispatch wire 3.7, 7.3 Tables 2 and 3).
+    let Some((mut replay, _, _, marked)) = retained_lifetimes().await else {
+        return;
+    };
+    let observation = discover(&replay, NOW + 4000).await;
+    let enrollment = make_enrollment(
+        EnrollmentIntent::Takeover {
+            created: marked,
+            observation,
+        },
+        112,
+    );
+    drop(
+        replay
+            .service
+            .handle(enrollment_request(&enrollment, NOW + 4000))
+            .await,
+    );
+    let committed = replay
+        .db
+        .store()
+        .lookup(&key().id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        committed.activation,
+        pubky_dispatch_core::records::AccountActivation::Recovery
+    );
+    let incoming = replay.change_service_key(pubky_dispatch::limits::Limits::default());
+    let answer = replay
+        .service
+        .handle(enrollment_request(&enrollment, NOW + 4000))
+        .await;
+    status(&answer, 200);
+    assert_eq!(
+        value(&answer)["service_key"],
+        json!(pubky_dispatch_core::enc::b64(&incoming))
+    );
+    let MarkRead::Mark(mark) = replay.marks.read(&key().id()).await.unwrap() else {
+        panic!("readable mark");
+    };
+    assert_eq!(mark.created_at_ms, committed.created_at_ms);
+    assert_eq!(mark.key, incoming);
+}

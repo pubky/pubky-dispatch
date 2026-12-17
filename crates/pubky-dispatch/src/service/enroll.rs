@@ -79,6 +79,10 @@ struct Enrolled {
     mark_key: Option<[u8; 32]>,
     /// The prior mark whose facts may be carried by a healthy commit.
     prior: Option<Box<AccountMark>>,
+    /// The mark takes the key the answer names, the current one, once the commit is durable:
+    /// at an account that no document naming this service serves, or one that requires
+    /// recovery activation (Dispatch wire 3.7, 7.3 Table 3).
+    takes_key: bool,
 }
 
 impl Service {
@@ -480,6 +484,8 @@ impl Service {
             created: created_at_ms,
             mark_key: None,
             prior: None,
+            // A new account's mark is written with the current key.
+            takes_key: false,
         }))
     }
 
@@ -621,6 +627,15 @@ impl Service {
                 return Err((unavailable(), Some(enrolled.time_ms)));
             }
         }
+        if enrolled.takes_key
+            && let Err(failure) = self
+                .marks
+                .set_key(identity_text, self.current_key(), enrolled.created)
+                .await
+        {
+            tracing::error!(%failure, "a mark taking the current key");
+            return Err((unavailable(), Some(enrolled.time_ms)));
+        }
         Ok(enrolled)
     }
 
@@ -696,27 +711,21 @@ impl Service {
         // The selected SQL creation, read under the lock (Dispatch account binding 1.1).
         let created = binding.created().ok_or_else(unavailable)?;
         let healthy = matches!(judged.judgement.decision.verdict, verdict::Verdict::Healthy);
-        let serving = txn.head().activation == AccountActivation::Recovery
-            || held.as_ref().is_some_and(|doc| {
-                doc.inbox().url == self.origin
-                    && self.keys.signer_for(&doc.inbox().service_key).is_some()
-            });
-        // At a staged account that no document names yet, the mark takes the key the answer
-        // names, the current one, a retry's answer included: the signer pins the key from
-        // it, and the service may have changed its key since the first answer (Dispatch wire
-        // 3.7, 7.3 Table 3).
-        let take_key = async || {
-            if !serving
-                && let Err(failure) = self
-                    .marks
-                    .set_key(identity_text, self.current_key(), created)
-                    .await
-            {
-                tracing::error!(%failure, "a staged account's mark taking the current key");
-                return Err(unavailable());
-            }
-            Ok(())
-        };
+        let recovering = txn.head().activation == AccountActivation::Recovery;
+        let named = held.as_ref().is_some_and(|doc| {
+            doc.inbox().url == self.origin
+                && self.keys.signer_for(&doc.inbox().service_key).is_some()
+        });
+        // An enrollment holds App IDs for the next generation at a serving account, and at
+        // one that requires recovery activation, whose start comes next (Dispatch wire 3.7).
+        let serving = recovering || named;
+        // At a staged account that no document names yet, and at one that requires recovery
+        // activation, the mark takes the key the answer names, the current one, a retry's
+        // answer included: the signer pins the key from it, the service may have changed its
+        // key since the first answer, and the mark's key signs every later answer there
+        // (Dispatch wire 3.7, 7.3 Tables 2 and 3). After the commit: a crash before it leaves
+        // the key, and the retried enrollment takes it.
+        let takes_key = recovering || !named;
         // Read-only receipt recovery precedes freshness and never applies the intent again
         // (Dispatch account binding 3). Missing or evicted receipts prove no non-application.
         let time_ms = if let Some(receipt) = txn
@@ -751,7 +760,6 @@ impl Service {
                     return Err(unavailable());
                 }
             }
-            take_key().await?;
             txn.head().committed_ms(self.run, judged.time_floor_ms())
         } else {
             match enrollment.body().intent {
@@ -778,7 +786,6 @@ impl Service {
             )
             .await
             .map_err(|e| store_error(&e))?;
-            take_key().await?;
             time_ms
         };
         Ok(Enrolled {
@@ -787,6 +794,7 @@ impl Service {
             created,
             mark_key: healthy.then_some(judged.judgement.key),
             prior: judged.mark().filter(|_| healthy).copied().map(Box::new),
+            takes_key,
         })
     }
 }

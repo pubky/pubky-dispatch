@@ -789,13 +789,14 @@ pub async fn enroll_alice_again(replay: &Replay, nonce: u8, at_ms: u64) -> [u8; 
     enroll_alice_again_revoking(replay, nonce, None, at_ms).await
 }
 
-/// [`enroll_alice_again`], naming `revoked_apps`.
-pub async fn enroll_alice_again_revoking(
+/// The body of another enrollment of alice's for her existing account, with `nonce` and
+/// naming `revoked_apps`, at `at_ms`, signed with her key.
+pub async fn alice_enrollment_again(
     replay: &Replay,
     nonce: u8,
     revoked_apps: Option<Vec<[u8; 16]>>,
     at_ms: u64,
-) -> [u8; 32] {
+) -> Vec<u8> {
     use pubky_dispatch_core::records::{Enrollment, EnrollmentBody};
     let http = vectors("http.json");
     let vector = named(&http["requests"], "signer: enrollment");
@@ -814,10 +815,20 @@ pub async fn enroll_alice_again_revoking(
     let keys = vectors("keys.json");
     let key =
         pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
-    let body = Enrollment::sign(&key, fields)
+    Enrollment::sign(&key, fields)
         .expect("enrollment")
         .to_request_json()
-        .expect("request");
+        .expect("request")
+}
+
+/// [`enroll_alice_again`], naming `revoked_apps`.
+pub async fn enroll_alice_again_revoking(
+    replay: &Replay,
+    nonce: u8,
+    revoked_apps: Option<Vec<[u8; 16]>>,
+    at_ms: u64,
+) -> [u8; 32] {
+    let body = alice_enrollment_again(replay, nonce, revoked_apps, at_ms).await;
     let answer = replay
         .service
         .handle(signer_request("POST", "/v1/enroll", body, at_ms))

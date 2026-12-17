@@ -1140,3 +1140,52 @@ async fn test_key_change_an_app_behind_the_checkpoint_continues_across_the_chang
     );
     replay.db.drop_database().await.expect("drop");
 }
+
+#[tokio::test]
+async fn test_key_change_staged_mark_takes_the_new_key_only_once_the_enrollment_commits() {
+    // A staged account's mark takes the key an enrollment answer names after the enrollment
+    // commits: one whose commit fails is answered `503 unavailable` and leaves the mark's
+    // key, which keeps signing the account's answers, and the enrollment sent again takes
+    // it (Dispatch wire 3.7, 7.3 Table 3).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (_, at, outgoing) = enrolled_staged(&replay).await;
+    let incoming = replay.change_service_key(Limits::default());
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_answer() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'answer refused'; END $$; \
+         CREATE CONSTRAINT TRIGGER refuse_answer AFTER INSERT ON enrollment_answers \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_answer()",
+    )
+    .execute(&mut conn)
+    .await
+    .expect("trigger");
+    let body = alice_enrollment_again(&replay, 9, None, at).await;
+    let failed = replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", body.clone(), at))
+        .await;
+    assert_eq!(
+        failed.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&failed.body)
+    );
+    assert_eq!(mark_of(&replay).await.key, outgoing);
+    sqlx::raw_sql("DROP TRIGGER refuse_answer ON enrollment_answers")
+        .execute(&mut conn)
+        .await
+        .expect("drop trigger");
+    conn.close().await.expect("close");
+    let again = replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", body, at))
+        .await;
+    ok(&again);
+    assert_eq!(mark_of(&replay).await.key, incoming);
+    replay.db.drop_database().await.expect("drop");
+}
