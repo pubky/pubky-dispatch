@@ -190,7 +190,9 @@ async fn test_shutdown_deadline_ends_a_stalled_request() {
     let mut answer = Vec::new();
     let mut byte = [0u8; 1];
     while !answer.ends_with(b"\r\n\r\n") {
-        let read = client.read(&mut byte).expect("the service asks for the body");
+        let read = client
+            .read(&mut byte)
+            .expect("the service asks for the body");
         assert_eq!(read, 1, "{}", String::from_utf8_lossy(&answer));
         answer.push(byte[0]);
     }
@@ -250,7 +252,11 @@ async fn test_shutdown_deadline_ends_a_stalled_start() {
         if let Some(status) = running.child.try_wait().expect("status") {
             panic!("the binary exited at start, {status}: {}", running.log());
         }
-        assert!(Instant::now() < until, "startup never waited: {}", running.log());
+        assert!(
+            Instant::now() < until,
+            "startup never waited: {}",
+            running.log()
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
