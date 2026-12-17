@@ -432,6 +432,12 @@ impl Signer {
     /// also when an alarm stops the rest, since it signs nothing new and cutting an app off is
     /// the safe step.
     pub(super) async fn revoke_at_dispatch(&mut self) -> Result<Vec<([u8; 16], SignerError)>> {
+        Box::pin(self.revoke_at_dispatch_steps()).await
+    }
+
+    /// The steps of [`Signer::revoke_at_dispatch`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn revoke_at_dispatch_steps(&mut self) -> Result<Vec<([u8; 16], SignerError)>> {
         // An erasure in progress sends nothing else: revocations pending from before it stay
         // pending, and go out if it ends without erasing (Dispatch spec 12.7 step 5).
         if matches!(self.flow, Some(Flow::Erase { .. })) {
@@ -681,6 +687,12 @@ impl Signer {
     /// Delete the Homeserver record of each app the newest version removed, and ask the
     /// user to revoke its grant (Dispatch spec 12.2 step 4; design note, decision 4).
     pub(super) async fn clean_up_removed(&mut self) -> Result<()> {
+        Box::pin(self.clean_up_removed_steps()).await
+    }
+
+    /// The steps of [`Signer::clean_up_removed`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn clean_up_removed_steps(&mut self) -> Result<()> {
         // Only the signer writes the identity's Homeserver; an install that took over owes
         // these deletions again from its own records.
         if self.check_named().is_err() || self.state.cleanup.is_empty() {

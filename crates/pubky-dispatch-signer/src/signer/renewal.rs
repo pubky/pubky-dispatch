@@ -130,6 +130,18 @@ impl Signer {
         answering: Option<&Answering<'_>>,
         by: RenewedBy,
     ) -> Result<IdentityDoc> {
+        Box::pin(self.renew_listed_steps(app_id, change, answering, by)).await
+    }
+
+    /// The steps of [`Signer::renew_listed`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn renew_listed_steps(
+        &mut self,
+        app_id: [u8; 16],
+        change: CertChange,
+        answering: Option<&Answering<'_>>,
+        by: RenewedBy,
+    ) -> Result<IdentityDoc> {
         // A revoked or departing app gets no new certificate, expiry or key (Dispatch spec 12.2).
         if self.cut_off(&app_id) {
             return Err(Refusal::CutOff.into());
@@ -423,6 +435,23 @@ impl Signer {
     /// 7.4.12).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn commit_batches(
+        &mut self,
+        state: SignerState,
+        newest: &IdentityDoc,
+        statuses: &[AppStatus],
+        alerts: Vec<Alert>,
+        batches: Vec<RenewBatch>,
+        doc: &IdentityDoc,
+        flow: Flow,
+    ) -> Result<()> {
+        Box::pin(self.commit_batches_steps(state, newest, statuses, alerts, batches, doc, flow))
+            .await
+    }
+
+    /// The steps of [`Signer::commit_batches`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_batches_steps(
         &mut self,
         mut state: SignerState,
         newest: &IdentityDoc,
@@ -893,7 +922,7 @@ impl Signer {
         // spends from it too. The guard gives it back when the run ends or is dropped.
         self.left = RunDue::default();
         let _budget = self.budget();
-        self.run_due_steps().await
+        Box::pin(self.run_due_steps()).await
     }
 
     /// The steps of [`Signer::run_due`], within its budget.

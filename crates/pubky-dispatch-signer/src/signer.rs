@@ -382,6 +382,12 @@ impl Signer {
     /// rollback or an equivocation; [`Refusal::RecordsBehind`] when the Dispatch or the
     /// Homeserver holds a newer version this install signed itself.
     pub async fn resume(&mut self) -> Result<()> {
+        Box::pin(self.resume_steps()).await
+    }
+
+    /// The steps of [`Signer::resume`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn resume_steps(&mut self) -> Result<()> {
         // One budget for this call and what it runs, unless a call in progress holds one.
         let _budget = self.budget();
         self.refresh().await?;
@@ -968,6 +974,12 @@ impl Signer {
     /// spec 4.3, Dispatch wire 3.13). So nothing stale is signed, backed up or sent. Returns
     /// the Dispatch's answer that showed its copy, `None` before the first version.
     async fn check_copies(&mut self) -> Result<Option<DispatchRead>> {
+        Box::pin(self.check_copies_steps()).await
+    }
+
+    /// The steps of [`Signer::check_copies`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn check_copies_steps(&mut self) -> Result<Option<DispatchRead>> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(None);
         };
@@ -1038,6 +1050,12 @@ impl Signer {
     /// says; another body at the mark's version is equivocation, kept as it is. Returns
     /// whether it holds `mine` already.
     async fn judge_homeserver(&mut self, mine: &IdentityDoc) -> Result<bool> {
+        Box::pin(self.judge_homeserver_steps(mine)).await
+    }
+
+    /// The steps of [`Signer::judge_homeserver`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn judge_homeserver_steps(&mut self, mine: &IdentityDoc) -> Result<bool> {
         let held = self
             .env
             .homeserver
@@ -1396,11 +1414,13 @@ impl Signer {
     /// Commit `state` and `flow`, and only then take them as the signer's own, so the signer
     /// never acts on anything the store doesn't hold. A commit the store can't tell about
     /// makes the signer read the store again before its next step.
-    pub(crate) async fn commit(
-        &mut self,
-        mut state: SignerState,
-        flow: Option<Flow>,
-    ) -> Result<()> {
+    pub(crate) async fn commit(&mut self, state: SignerState, flow: Option<Flow>) -> Result<()> {
+        Box::pin(self.commit_steps(state, flow)).await
+    }
+
+    /// The steps of [`Signer::commit`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn commit_steps(&mut self, mut state: SignerState, flow: Option<Flow>) -> Result<()> {
         if matches!(self.flow, Some(Flow::Enroll { .. })) && self.flow != flow {
             state
                 .alerts
@@ -1843,6 +1863,18 @@ impl Signer {
         prev: Option<[u8; 32]>,
         backup: Option<SignerBackup>,
     ) -> Result<()> {
+        Box::pin(self.write_backup_steps(account, doc, prev, backup)).await
+    }
+
+    /// The steps of [`Signer::write_backup`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn write_backup_steps(
+        &mut self,
+        account: Service,
+        doc: &SignedDoc,
+        prev: Option<[u8; 32]>,
+        backup: Option<SignerBackup>,
+    ) -> Result<()> {
         self.check_named()?;
         let backup = match backup {
             Some(backup) => backup,
@@ -1900,6 +1932,12 @@ impl Signer {
     /// The Homeserver has no conditional write, so a backup written between this read and
     /// the write can't be told apart: the check narrows the race to that window.
     async fn check_backup_write(&mut self) -> Result<Option<Alert>> {
+        Box::pin(self.check_backup_write_steps()).await
+    }
+
+    /// The steps of [`Signer::check_backup_write`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn check_backup_write_steps(&mut self) -> Result<Option<Alert>> {
         self.check_named()?;
         let found = self
             .env
@@ -2000,6 +2038,12 @@ impl Signer {
     /// /apps` `identity`, Dispatch wire 7.4.12). Any other copy stops the flow, as
     /// [`Signer::judge_copy`] says. Returns the answer, with the device clock when it came.
     async fn dispatch_at_mark(&mut self) -> Result<DispatchRead> {
+        Box::pin(self.dispatch_at_mark_steps()).await
+    }
+
+    /// The steps of [`Signer::dispatch_at_mark`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn dispatch_at_mark_steps(&mut self) -> Result<DispatchRead> {
         let read = self.read_apps().await?;
         self.confirm_copy(read.answer.identity.as_ref()).await?;
         Ok(read)
@@ -2016,6 +2060,12 @@ impl Signer {
     /// Nothing else changes: a `404` with no request in doubt is never an erasure (Dispatch
     /// wire 7.4.16).
     pub(crate) async fn read_apps(&mut self) -> Result<DispatchRead> {
+        Box::pin(self.read_apps_steps()).await
+    }
+
+    /// The steps of [`Signer::read_apps`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn read_apps_steps(&mut self) -> Result<DispatchRead> {
         let read = self.service_client()?.apps_with_head().await;
         // The device clock when the answer came, before the alert's commit below, so a step
         // judging the clock against the answer's time isn't off by that commit.
@@ -2129,6 +2179,12 @@ impl Signer {
     /// install that took over nor a newer version of this install's own (Dispatch spec 4.3,
     /// 12.8; Dispatch wire 3.13). Returns the Dispatch's answer that showed its copy.
     pub(crate) async fn ensure_signer(&mut self) -> Result<DispatchRead> {
+        Box::pin(self.ensure_signer_steps()).await
+    }
+
+    /// The steps of [`Signer::ensure_signer`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn ensure_signer_steps(&mut self) -> Result<DispatchRead> {
         self.check_named()?;
         let read = self.dispatch_at_mark().await?;
         self.check_backup_copy().await?;
@@ -2201,6 +2257,17 @@ impl Signer {
 
     /// Deliver the new version (Dispatch wire 7.4.2) and take the answer.
     async fn deliver(
+        &mut self,
+        account: Service,
+        doc: SignedDoc,
+        prev: Option<[u8; 32]>,
+    ) -> Result<()> {
+        Box::pin(self.deliver_steps(account, doc, prev)).await
+    }
+
+    /// The steps of [`Signer::deliver`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn deliver_steps(
         &mut self,
         account: Service,
         doc: SignedDoc,
@@ -2697,6 +2764,12 @@ impl Signer {
     /// Publish the newest version on the Homeserver once the Dispatch accepted it (Dispatch spec
     /// 4.3: deliver first, publish after).
     async fn publish(&mut self) -> Result<()> {
+        Box::pin(self.publish_steps()).await
+    }
+
+    /// The steps of [`Signer::publish`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn publish_steps(&mut self) -> Result<()> {
         let Some(newest) = self.state.newest.clone() else {
             return Ok(());
         };
