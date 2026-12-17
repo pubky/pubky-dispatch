@@ -70,6 +70,27 @@ secret, the identity stays in the vault, and opening it again gives a working ke
 with `shutdownSigners(store)`, which shuts down every signer the process holds open on that store,
 with or without a handle. A host doesn't cancel these calls. Swift waits for a call's answer.
 
+## Optional built-in SQLite store
+
+Enabling the `sqlite-store` Cargo feature compiles in `pubky-dispatch-store-sqlite` and exports
+four additional entry points so hosts do not have to implement `HostStore` themselves:
+
+- `SignerEnvironment.createSignerSqlite(vault, storeDir, storeKeyVault, origin)`
+- `SignerEnvironment.openSignerSqlite(vault, storeDir, storeKeyVault)`
+- `shutdownSqliteSigners(storeDir)`
+- `checkpointSqliteStore(storeDir, storeKeyVault)`
+
+Records and namespace locks stay inside Rust; no decrypted store value crosses the FFI boundary.
+The host supplies `storeDir` (excluded from device and cloud backups, with no `..` components)
+and a separate `HostVault` (`storeKeyVault`) backed by device-bound, non-backed-up storage (iOS
+Keychain `ThisDeviceOnly` or Android Keystore) for the 32-byte store encryption key. Failures of
+`storeKeyVault` are reported as `SignerFfiError::StoreKey` (distinct from identity
+`SignerFfiError::Key`), and reusing the identity seed in `storeKeyVault` is refused as invalid
+input. On iOS App Group containers, call `shutdownSqliteSigners(storeDir)` before app suspension
+so file locks are released cleanly.
+
+Builds without `sqlite-store` omit `libsqlite3-sys` and export only the `HostStore` API.
+
 ## Generating the bindings
 
 ```sh
@@ -77,6 +98,9 @@ cargo build --release -p pubky-dispatch-signer-ffi --features bindgen --lib --bi
 crates/pubky-dispatch-signer-ffi/generate-bindings.sh \
   target/release/pubky-dispatch-signer-bindgen target/release/libpubky_dispatch_signer_ffi.dylib OUT
 ```
+
+Add `sqlite-store` to `--features` (`--features bindgen,sqlite-store`) to include the built-in
+SQLite store entry points in the generated bindings.
 
 `OUT/kotlin` holds the Kotlin package `pubky.dispatch.signer` and `OUT/swift` the Swift module
 `PubkyDispatchSigner` with its C module map. `tests/hosts` holds a Kotlin and a Swift host program
