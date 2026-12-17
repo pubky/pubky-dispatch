@@ -989,7 +989,7 @@ impl Signer {
             version,
         };
         let mut state = self.state.clone();
-        state.signed_through = state.signed_through.max(version);
+        state.seen_through = state.seen_through.max(version);
         state.handover_conflict = Some(conflicting.hash());
         state.alert(alert.clone());
         state.dispatch_unconfirmed = true;
@@ -1032,7 +1032,7 @@ impl Signer {
                 version: copy.version(),
             };
             let mut state = self.state.clone();
-            state.signed_through = state.signed_through.max(copy.version());
+            state.seen_through = state.seen_through.max(copy.version());
             state.alert(alert.clone());
             state.dispatch_unconfirmed = true;
             self.commit(state, self.erasure_kept()).await?;
@@ -1155,7 +1155,7 @@ impl Signer {
     ) -> Result<IdentityBody> {
         let version = base
             .version()
-            .max(state.signed_through)
+            .max(state.spent_through())
             .checked_add(1)
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the version can't go higher",
@@ -2525,13 +2525,14 @@ impl Signer {
                 .records_behind(source, version, copy.generation())
                 .await;
         }
-        self.named_elsewhere(&copy).await
+        self.named_elsewhere(&copy, 0).await
     }
 
     /// Take `copy`, another install's verified version, as the newest, ending any hand-over and
     /// flow: this install stops as one that isn't named, keeping its key and records (Dispatch
-    /// spec 4.3; wire 3.12).
-    pub(super) async fn named_elsewhere(&mut self, copy: &IdentityDoc) -> Result<()> {
+    /// spec 4.3; wire 3.12). Its version, and `seen`, another version of that install's seen
+    /// with it, count as spent in the same commit.
+    pub(super) async fn named_elsewhere(&mut self, copy: &IdentityDoc, seen: u64) -> Result<()> {
         let version = copy.version();
         let signer = copy.body().signer;
         let mut state = self.state.clone();
@@ -2543,7 +2544,7 @@ impl Signer {
             published: true,
             delivered_at: None,
         });
-        state.signed_through = state.signed_through.max(version);
+        state.seen_through = state.seen_through.max(version).max(seen);
         state.backup_owed = false;
         state.publish_after_backup = false;
         state.handover_outcome = false;
@@ -2604,7 +2605,7 @@ impl Signer {
             ..
         } = alert
         {
-            state.signed_through = state.signed_through.max(version);
+            state.seen_through = state.seen_through.max(version);
         }
         state.alert(alert.clone());
         state.dispatch_unconfirmed = true;

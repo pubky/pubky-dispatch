@@ -3354,13 +3354,18 @@ async fn test_take_back_asked_again_raises_the_alarm_for_an_older_generation_cop
     assert!(vault_holds(&world.vault));
 }
 
-/// The highest version the signer records in `store` count as spent.
-async fn signed_through(store: &Arc<MemoryStore>) -> u64 {
+/// The signer records in `store`, as stored.
+async fn stored_state(store: &Arc<MemoryStore>) -> serde_json::Value {
     let handle = StoreHandle::inline(store.clone());
     let ns = signer_namespace(&IdentityKey::from_secret(SECRET).public());
-    let state: serde_json::Value =
-        serde_json::from_slice(&handle.get(&ns, b"state").await.unwrap().unwrap()).unwrap();
-    state["signed_through"].as_u64().unwrap()
+    serde_json::from_slice(&handle.get(&ns, b"state").await.unwrap().unwrap()).unwrap()
+}
+
+/// The highest version the signer records in `store` count as spent, whoever signed it.
+async fn spent_through(store: &Arc<MemoryStore>) -> u64 {
+    let state = stored_state(store).await;
+    let own = state["signed_through"].as_u64().unwrap();
+    own.max(state["seen_through"].as_u64().unwrap())
 }
 
 /// Hand the identity over to a new signer that wins without writing its backup, and let the
@@ -3392,8 +3397,12 @@ async fn clear_rollback(signer: &mut Signer) {
         .into_iter()
         .find(|o| matches!(o.alert, Alert::Rollback { .. }))
         .unwrap();
-    // The Dispatch is past the version handed over: delivering it again can't land.
-    let _ = signer.clear_alert(&occurrence).await;
+    // The Dispatch is past the version handed over: delivering it again shows the new
+    // signer's version, without its proof.
+    assert!(matches!(
+        signer.clear_alert(&occurrence).await.unwrap_err(),
+        SignerError::Refused(Refusal::SuccessorUnproven { .. })
+    ));
     assert!(
         !signer
             .alert_occurrences()
@@ -3506,7 +3515,7 @@ async fn test_take_back_that_loses_counts_the_successors_backup_version_as_spent
         }
     );
     assert!(vault_holds(&world.vault));
-    assert!(signed_through(&s.old_store).await >= ahead);
+    assert!(spent_through(&s.old_store).await >= ahead);
 }
 
 #[tokio::test]
@@ -3530,7 +3539,7 @@ async fn test_rollback_alarm_counts_an_older_generation_copys_version_as_spent()
         SignerError::Alarm(Alert::Rollback { .. })
     ));
     assert_eq!(old.identity_doc().unwrap().unwrap().signed(), mark.signed());
-    assert!(signed_through(&store).await >= older.version());
+    assert!(spent_through(&store).await >= older.version());
 }
 
 #[tokio::test]
@@ -3545,4 +3554,116 @@ async fn test_hand_over_goes_by_the_read_whose_copy_was_judged() {
     });
     s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
     assert!(matches!(s.old.status(), SignerStatus::HandingOver { .. }));
+}
+
+#[tokio::test]
+async fn test_rollback_alarm_leaves_a_newer_own_backup_showing_the_records_behind() {
+    // An older generation's copy above the mark raises the rollback alarm, and its version
+    // counts as spent. The install's own backup on the Homeserver then holds a newer version
+    // than its records, below that spent one: the records are behind all the same, and that
+    // backup is never written over (Dispatch spec 4.3; wire 3.13).
+    let world = World::new();
+    let (mut old, store, target, service, _router) = moved_to_generation_two(&world).await;
+    let mark = old.identity_doc().unwrap().unwrap();
+    let mut body = mark.body().clone();
+    body.generation = 1;
+    body.version = mark.version() + 5;
+    body.signer = [0x99; 16];
+    let older = IdentityDoc::sign(&world.key, body).unwrap();
+    service.fail_next(DispatchFault::Replace {
+        path: "/apps".into(),
+        member: "identity".into(),
+        value: serde_json::to_value(older.signed()).unwrap(),
+    });
+    assert!(matches!(
+        old.set_record_max_age(Some(60)).await.unwrap_err(),
+        SignerError::Alarm(Alert::Rollback { .. })
+    ));
+    let occurrence = old
+        .alert_occurrences()
+        .into_iter()
+        .find(|o| matches!(o.alert, Alert::Rollback { .. }))
+        .unwrap();
+    old.clear_alert(&occurrence).await.unwrap();
+
+    let own = mark.version() + 1;
+    let backup = install_backup(
+        &world.key,
+        &mark,
+        own,
+        world.backup().account_created(),
+        std::slice::from_ref(&target.cert),
+        mark.hash(),
+        old.install_id(),
+    );
+    world.homeserver.set(SIGNER_BACKUP_PATH, backup.clone());
+    let sent = world.sent_docs().len();
+    assert_eq!(
+        old.set_record_max_age(Some(60)).await.unwrap_err(),
+        SignerError::Refused(Refusal::RecordsBehind { version: own })
+    );
+    assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH).unwrap(), backup);
+    assert_eq!(world.sent_docs().len(), sent);
+    assert!(spent_through(&store).await >= older.version());
+}
+
+#[tokio::test]
+async fn test_take_back_ended_by_the_proof_is_one_commit() {
+    // A signed take-back meets the new signer's backup proof. The proof's version and the end
+    // of the take-back go in one commit: with the store taking only that one, the reopened
+    // install is stopped, keeping its key, and its take-back is never sent again.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let new = take_back_refused_for_good(&world, &mut s).await;
+    let first = world.dispatch.identity_doc().unwrap();
+    let ahead = first.version() + 2;
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        install_backup(
+            &world.key,
+            &first,
+            ahead,
+            world.backup().account_created(),
+            std::slice::from_ref(&s.target.cert),
+            first.hash(),
+            new.install_id(),
+        ),
+    );
+    drop(s.old);
+    let failing = Arc::new(Failing {
+        inner: s.old_store.clone(),
+        left: Mutex::new(Some(1)),
+    });
+    let mut old = Signer::open(world.env(failing.clone()), world.keyring())
+        .await
+        .unwrap();
+    assert_eq!(
+        old.resume().await.unwrap_err(),
+        SignerError::NotNamed {
+            install: new.install_id()
+        }
+    );
+    drop(old);
+
+    // The backup is gone, as after a Homeserver replaced.
+    world.homeserver.files.lock().unwrap().clear();
+    let mut old = Signer::open(world.env(s.old_store.clone()), world.keyring())
+        .await
+        .unwrap();
+    assert_eq!(
+        old.status(),
+        SignerStatus::ManagedBy {
+            install: new.install_id()
+        }
+    );
+    let sent = world.sent_docs().len();
+    assert_eq!(
+        old.take_back(confirmed()).await.unwrap_err(),
+        SignerError::NotNamed {
+            install: new.install_id()
+        }
+    );
+    assert_eq!(world.sent_docs().len(), sent);
+    assert!(vault_holds(&world.vault));
+    assert!(spent_through(&s.old_store).await >= ahead);
 }

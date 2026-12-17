@@ -250,10 +250,14 @@ pub(crate) struct SignerState {
     pub(crate) service: Option<Service>,
     /// The newest version accepted or adopted.
     pub(crate) newest: Option<Newest>,
-    /// The highest version this install committed a signed `identity.json` at, sent or not.
-    /// Every new version is signed above it, so no version is signed twice with two bodies
-    /// (Dispatch spec 4.3, 13.2).
+    /// The highest version of this install's own records: the highest it committed a signed
+    /// `identity.json` at, sent or not, or saw of its own. A newer version of its own elsewhere
+    /// shows these records are behind (Dispatch wire 3.13).
     pub(crate) signed_through: u64,
+    /// The highest version of a verified `identity.json` this install saw and didn't sign or
+    /// adopt as its own: another install's, or a copy it raised an alarm for. Spent all the
+    /// same, it never shows these records behind ([`SignerState::spent_through`]).
+    pub(crate) seen_through: u64,
     /// Every App ID revoked or seen departing, kept for good (Dispatch spec 12.2).
     pub(crate) tombstones: Vec<[u8; 16]>,
     /// The certificates the newest document references, as signed.
@@ -600,6 +604,7 @@ impl SignerState {
             service: None,
             newest: None,
             signed_through: 0,
+            seen_through: 0,
             tombstones: Vec::new(),
             certs: Vec::new(),
             bundle_parts: Vec::new(),
@@ -647,6 +652,12 @@ impl SignerState {
             owes_own_version: false,
             admission_owed: false,
         }
+    }
+
+    /// The spent floor: every new version is signed above it, whichever install signed the
+    /// versions below, so no version is signed twice with two bodies (Dispatch spec 4.3, 13.2).
+    pub(crate) fn spent_through(&self) -> u64 {
+        self.signed_through.max(self.seen_through)
     }
 
     /// This installation has neither selected an account nor spent a document version.

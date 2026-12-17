@@ -168,7 +168,7 @@ impl Signer {
         // first delivers the newest's content again above them, then hands that version over,
         // checked again, so neither offset lands on a version already signed (Dispatch spec
         // 4.3).
-        if self.state.signed_through > doc.version() {
+        if self.state.spent_through() > doc.version() {
             let again = self.new_version_closing(|_| {}).await?;
             // Handed over only once it is the newest, delivered: else the call is made again.
             if self.state.newest_doc()?.map(|n| n.hash()) != Some(again.hash()) {
@@ -417,8 +417,8 @@ impl Signer {
     /// each run ([`Refusal::SuccessorUnproven`]).
     pub(super) async fn succeeded(&mut self, copy: &IdentityDoc) -> Result<()> {
         let install = copy.body().signer;
-        if self.successor_seen(copy).await? {
-            return self.handed_over(copy).await;
+        if let Some(proven) = self.successor_seen(copy).await? {
+            return self.handed_over(copy, proven).await;
         }
         let alert = Alert::ManagedByOtherInstall { install };
         if !self.state.alerts.contains(&alert) {
@@ -430,17 +430,18 @@ impl Signer {
     }
 
     /// The Dispatch's verified `copy` names another install past the version handed over.
-    /// Returns whether the signer backup on the Homeserver proves that install holds the
-    /// identity: it opens with the identity's backup key, verifies, and holds a newer version
-    /// than the one handed over naming it. Seen, the copy's version and the proof's count as
-    /// spent, so nothing this install signs later shares them (Dispatch spec 4.3). A Dispatch
-    /// past the version handed over went neither back nor sideways: once no alarm is held, it
-    /// is confirmed, and a delivery of the version handed over again, which it can only
-    /// refuse, ends, so an alarm the user cleared never holds a take-back back (Dispatch spec
-    /// 12.8).
-    async fn successor_seen(&mut self, copy: &IdentityDoc) -> Result<bool> {
+    /// Returns the version of the proof that install holds the identity, if the signer backup
+    /// on the Homeserver is one: it opens with the identity's backup key, verifies, and holds
+    /// a newer version than the one handed over naming it. That proof ends the hand-over, and
+    /// [`Signer::handed_over`] commits its end, the proof's version spent with it. Without
+    /// it, the copy's version counts as spent, so nothing this install signs later shares it
+    /// (Dispatch spec 4.3). A Dispatch past the version handed over went neither back nor
+    /// sideways: once no alarm is held, it is confirmed, and a delivery of the version handed
+    /// over again, which it can only refuse, ends, so an alarm the user cleared never holds a
+    /// take-back back (Dispatch spec 12.8).
+    async fn successor_seen(&mut self, copy: &IdentityDoc) -> Result<Option<u64>> {
         let Some(handing) = &self.state.handing_over else {
-            return Ok(false);
+            return Ok(None);
         };
         let handed = crate::state::stored_identity(&handing.doc, &self.state.identity)?;
         let found = match self
@@ -459,15 +460,11 @@ impl Signer {
                 doc.version() > handed.version() && doc.body().signer == copy.body().signer
             })
             .map(|doc| doc.version());
-        // With no take-back signed, the proof hands the key over, and the records go with it.
-        if proof.is_some() && handing.take_back.is_none() {
-            return Ok(true);
+        if proof.is_some() {
+            return Ok(proof);
         }
         let mut state = self.state.clone();
-        state.signed_through = state
-            .signed_through
-            .max(copy.version())
-            .max(proof.unwrap_or(0));
+        state.seen_through = state.seen_through.max(copy.version());
         if gate::held_alarm(&state).is_none() {
             state.dispatch_unconfirmed = false;
         }
@@ -479,7 +476,7 @@ impl Signer {
         if state != self.state || flow != self.flow {
             self.commit(state, flow).await?;
         }
-        Ok(proof.is_some())
+        Ok(None)
     }
 
     /// Take the identity back from a new signer that is lost, on the user's confirmation
@@ -527,14 +524,14 @@ impl Signer {
             // The take-back this install signed lost to the new signer's later version: it
             // stops as one that isn't named, keeping the key (Dispatch wire 3.12).
             if self.take_back_lost(&copy, Source::Dispatch)? {
-                self.named_elsewhere(&copy).await?;
+                self.named_elsewhere(&copy, 0).await?;
             }
             if !open {
                 return Err(Refusal::NothingToTakeBack.into());
             }
             let from = copy.body().signer;
-            if self.successor_seen(&copy).await? {
-                self.handed_over(&copy).await?;
+            if let Some(proven) = self.successor_seen(&copy).await? {
+                self.handed_over(&copy, proven).await?;
             }
             let take_back = match handing.take_back.clone().filter(|t| t.prev == copy.hash()) {
                 // Signed already: the same bytes again.
@@ -543,7 +540,7 @@ impl Signer {
                     let mut body = copy.body().clone();
                     body.version = copy
                         .version()
-                        .max(self.state.signed_through)
+                        .max(self.state.spent_through())
                         .checked_add(1)
                         .ok_or(SignerError::Records(RecordsFault::Invariant(
                             "the version can't go higher",
@@ -609,14 +606,16 @@ impl Signer {
     /// install stops as one that isn't named, keeping its key and records, and the user can
     /// restore here (Dispatch wire 3.12 "a take-back that loses leaves it stopped, keeping the
     /// key").
-    async fn handed_over(&mut self, copy: &IdentityDoc) -> Result<()> {
+    ///
+    /// `proven` is the version of that install's backup that proved it, spent with the end.
+    async fn handed_over(&mut self, copy: &IdentityDoc, proven: u64) -> Result<()> {
         if self
             .state
             .handing_over
             .as_ref()
             .is_some_and(|handing| handing.take_back.is_some())
         {
-            return self.named_elsewhere(copy).await;
+            return self.named_elsewhere(copy, proven).await;
         }
         let install = copy.body().signer;
         let mut state = self.state.clone();

@@ -413,13 +413,13 @@ impl Signer {
                 Inbox::new(origin, service_key),
                 IdentityPolicy::default(),
             );
-            body.version = self
-                .state
-                .signed_through
-                .checked_add(1)
-                .ok_or(SignerError::Records(RecordsFault::Invariant(
-                    "the version can't go higher",
-                )))?;
+            body.version =
+                self.state
+                    .spent_through()
+                    .checked_add(1)
+                    .ok_or(SignerError::Records(RecordsFault::Invariant(
+                        "the version can't go higher",
+                    )))?;
             body.generation = generation;
             body.recovery_from = Some(lost);
             return Self::measured_recovery(&self.state, body);
@@ -427,7 +427,7 @@ impl Signer {
         let owed = self.owed_in(base)?;
         let version = base
             .version()
-            .max(self.state.signed_through)
+            .max(self.state.spent_through())
             .checked_add(1)
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the version can't go higher",
