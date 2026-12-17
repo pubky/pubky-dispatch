@@ -2218,10 +2218,10 @@ impl Signer {
     /// it: `PUT /identity` may already have landed at the Dispatch with its answer lost
     /// (Dispatch spec 4.3, 12.2).
     ///
-    /// - If the Dispatch holds `doc` (compared whole), take it as delivered without publishing
-    ///   it so the removal version that follows is the one published, and raise no
-    ///   `RenewalRefused`.
-    /// - If the Dispatch holds the previous version (at mark), drop the delivery as before.
+    /// - If the Dispatch holds `doc` (compared whole), take it as delivered, like any accepted
+    ///   version: it is published and repaired as usual (Dispatch wire 3.3 "Deliver, then
+    ///   publish"), and no `RenewalRefused` is raised.
+    /// - If the Dispatch holds the previous version (at mark), drop the delivery.
     /// - Any other verified copy is judged by [`Signer::confirm_copy`].
     /// - If `GET /apps` fails or the copy does not verify, keep the flow in place.
     async fn resolve_cut_off_delivery(
@@ -2233,7 +2233,7 @@ impl Signer {
         let read = self.read_apps().await?;
         let held = read.answer.identity;
         if held.as_ref() == Some(&doc) {
-            return self.delivered_inner(account, doc, prev, None, true).await;
+            return self.delivered(account, doc, prev, None).await;
         }
         self.confirm_copy(held.as_ref()).await?;
         let mut state = self.state.clone();
@@ -2250,18 +2250,6 @@ impl Signer {
         doc: SignedDoc,
         prev: Option<[u8; 32]>,
         delivered_at: Option<u64>,
-    ) -> Result<()> {
-        self.delivered_inner(account, doc, prev, delivered_at, false)
-            .await
-    }
-
-    async fn delivered_inner(
-        &mut self,
-        account: Service,
-        doc: SignedDoc,
-        prev: Option<[u8; 32]>,
-        delivered_at: Option<u64>,
-        skip_publish: bool,
     ) -> Result<()> {
         let mut state = self.state.clone();
         let delivered = IdentityDoc::verify(&doc, &state.identity)?;
@@ -2345,11 +2333,6 @@ impl Signer {
             .newest
             .as_ref()
             .is_some_and(|n| n.doc == doc && n.published);
-        let skip_publish = skip_publish
-            || state
-                .newest
-                .as_ref()
-                .is_some_and(|n| n.doc == doc && n.skip_publish);
         if !abort_won && !same_doc {
             state.handover_outcome = false;
         }
@@ -2358,7 +2341,6 @@ impl Signer {
             doc,
             prev,
             published,
-            skip_publish,
             delivered_at,
         });
         // The Dispatch took this version, built on the one before: it holds the mark.
@@ -2547,7 +2529,6 @@ impl Signer {
             doc: copy.signed().clone(),
             prev: None,
             published: true,
-            skip_publish: false,
             delivered_at: None,
         });
         state.signed_through = state.signed_through.max(version);
@@ -2637,7 +2618,7 @@ impl Signer {
         let Some(newest) = self.state.newest.clone() else {
             return Ok(false);
         };
-        if !newest.published || newest.skip_publish {
+        if !newest.published {
             return Ok(false);
         }
         let mine = state::stored_identity(&newest.doc, &self.state.identity)?;
@@ -2655,7 +2636,7 @@ impl Signer {
         let Some(newest) = self.state.newest.clone() else {
             return Ok(());
         };
-        if newest.published || newest.skip_publish || self.state.managed_by.is_some() {
+        if newest.published || self.state.managed_by.is_some() {
             return Ok(());
         }
         // A take-over's first version waits for its backup (Dispatch wire 3.12).

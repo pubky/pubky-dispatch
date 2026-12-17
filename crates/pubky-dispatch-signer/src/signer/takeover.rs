@@ -312,7 +312,6 @@ impl Signer {
             doc: handed.signed().clone(),
             prev: None,
             published: true,
-            skip_publish: false,
             delivered_at: None,
         });
         let (body, prev) = take_over_body(&records, self.state.install)?;
@@ -420,7 +419,6 @@ impl Signer {
             doc: delivery.doc,
             prev: Some(delivery.prev),
             published: false,
-            skip_publish: false,
             delivered_at,
         });
         state.dispatch_unconfirmed = false;

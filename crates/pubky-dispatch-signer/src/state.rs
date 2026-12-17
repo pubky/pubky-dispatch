@@ -232,10 +232,6 @@ pub(crate) struct Newest {
     pub(crate) prev: Option<[u8; 32]>,
     /// Whether it is published on the Homeserver.
     pub(crate) published: bool,
-    /// Whether this version must not be published on the Homeserver (for example a cut-off
-    /// renewal delivery whose answer was lost and which the Dispatch already holds; the
-    /// removal version that follows is published instead).
-    pub(crate) skip_publish: bool,
     /// The original service time from the delivery's verified transition proof when available
     /// (Dispatch wire 3.8). A later verified read supplies only a cutoff for an owed reduction.
     pub(crate) delivered_at: Option<u64>,

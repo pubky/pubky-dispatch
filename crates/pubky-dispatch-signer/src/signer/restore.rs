@@ -1047,7 +1047,6 @@ impl Signer {
             doc: doc.signed().clone(),
             prev: view.prev,
             published: false,
-            skip_publish: false,
             delivered_at: None,
         });
         // The version the backup holds goes first when the Dispatch is at the one before.

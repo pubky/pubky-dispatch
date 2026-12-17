@@ -513,8 +513,10 @@ impl Signer {
     }
 
     /// Revoke at the Dispatch every app a revocation was asked for that the newest version
-    /// still lists (Dispatch spec 12.2 step 1). It is a request and signs nothing new; the
-    /// Dispatch answers a revocation sent again with no proof (Dispatch wire 7.4.12).
+    /// still lists and the Dispatch hasn't taken (Dispatch spec 12.2 step 1). It is a request
+    /// and signs nothing new. One the Dispatch took isn't sent again: a revocation sent again
+    /// is answered with no proof (Dispatch wire 7.4.12), and the removal dates it from the
+    /// proof kept or from `GET /apps`.
     async fn send_revocations(&mut self) -> Result<Vec<([u8; 16], SignerError)>> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(Vec::new());
@@ -523,6 +525,7 @@ impl Signer {
             .state
             .revoking
             .iter()
+            .filter(|r| !r.taken)
             .map(|r| r.app_id)
             .filter(|app| newest.listed_cert(app).is_some())
             .collect();
