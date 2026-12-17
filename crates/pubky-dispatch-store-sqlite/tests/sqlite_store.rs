@@ -346,6 +346,17 @@ fn test_sqlite_store_checkpoint_reports_locked_database_as_not_truncated() {
 }
 
 #[test]
+fn test_sqlite_store_checkpoint_does_not_recreate_a_missing_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path(), fixed_key(13)).unwrap();
+    let db_path = dir.path().join("store.sqlite");
+    std::fs::remove_file(&db_path).unwrap();
+
+    assert!(matches!(store.checkpoint(), Err(StoreError::Unavailable)));
+    assert!(!db_path.exists());
+}
+
+#[test]
 fn test_sqlite_store_size_bounds_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path(), fixed_key(14)).unwrap();

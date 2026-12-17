@@ -377,10 +377,11 @@ impl SqliteStore {
     /// Returns [`StoreError`] if SQLite cannot open a connection or execute the checkpoint
     /// pragma for any other reason.
     pub fn checkpoint(&self) -> Result<bool, StoreError> {
-        let attempt = open_connection(&self.db_path, self.config.busy_timeout).and_then(|conn| {
-            conn.busy_timeout(Duration::ZERO)?;
-            run_wal_truncate(&conn)
-        });
+        let attempt =
+            open_existing_connection(&self.db_path, self.config.busy_timeout).and_then(|conn| {
+                conn.busy_timeout(Duration::ZERO)?;
+                run_wal_truncate(&conn)
+            });
         let truncated = match attempt {
             Ok((busy, _log, _checkpointed)) => busy == 0,
             Err(err) if is_busy(&err) => false,
