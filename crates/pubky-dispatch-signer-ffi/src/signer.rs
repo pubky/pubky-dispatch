@@ -581,6 +581,13 @@ impl Opening {
         }
     }
 
+    /// A check the open can make before each step that would take or make something, so
+    /// that it stops once a shutdown asked this signer to close.
+    #[cfg(feature = "sqlite-store")]
+    pub(crate) fn stop_asked(&self) -> StopAsked {
+        StopAsked(self.entry.clone())
+    }
+
     /// What is needed to settle the entry or to open it, once.
     fn take(&mut self) -> Option<(Finish, Released)> {
         Some((self.finish.take()?, self.released.take()?))
@@ -593,6 +600,31 @@ impl Opening {
             faults::settlement(id);
         }
         finish.record(release_outcome(&entry.store_slot, released).await);
+    }
+}
+
+/// Whether a shutdown asked an opening of `slot` to close, for the tests to see it asked.
+#[cfg(all(test, feature = "sqlite-store"))]
+pub(crate) fn close_asked_on(slot: &StoreSlot) -> bool {
+    let open = open_signers();
+    open.get(slot)
+        .into_iter()
+        .flatten()
+        .any(|entry| entry.with(|state| matches!(state, State::Opening { close_asked: true })))
+}
+
+/// Whether a shutdown asked an opening's signer to close (see [`Opening::stop_asked`]).
+#[cfg(feature = "sqlite-store")]
+pub(crate) struct StopAsked(Arc<Entry>);
+
+#[cfg(feature = "sqlite-store")]
+impl StopAsked {
+    /// Answer as on a closed signer once a shutdown asked this one to close.
+    pub(crate) fn check(&self) -> Result<(), SignerFfiError> {
+        let asked = self
+            .0
+            .with(|state| !matches!(state, State::Opening { close_asked: false }));
+        if asked { Err(closed()) } else { Ok(()) }
     }
 }
 
@@ -886,7 +918,8 @@ async fn shutdown_signers_within(
 }
 
 /// Close every open signer registered under `slot` and wait up to `wait` for all of them to
-/// finish closing. Returns `(first_failure, all_closed)`.
+/// finish closing. Returns `(first_failure, all_closed)`; while one is still closing the
+/// answer is [`SignerFfiError::Closing`], whatever another one's close answered.
 pub(crate) async fn close_slot_entries(
     slot: &StoreSlot,
     wait: Duration,
@@ -905,6 +938,9 @@ pub(crate) async fn close_slot_entries(
         if first.is_ok() {
             first = ended;
         }
+    }
+    if !all_closed {
+        first = Err(SignerFfiError::Closing);
     }
     (first, all_closed)
 }
@@ -1368,6 +1404,54 @@ mod tests {
         answer(through_store).await.unwrap();
         assert!(!host.held());
         assert_closed(signer.shutdown().await);
+    }
+
+    #[tokio::test]
+    async fn test_signer_shutdown_answers_closing_while_another_still_closes() {
+        // Two openings of one store: the first fails while the shutdown waits and its
+        // release answers a failure, the second never finishes. The shutdown answers
+        // `Closing`, not the first one's failure, since the second may still hold records.
+        let host = MemoryHost::default();
+        let slot = StoreSlot::Host(host.store_id().unwrap());
+        let (lease, released) = mpsc::unbounded_channel();
+        lease.send(Err(StoreFailure::Unavailable)).unwrap();
+        let fail = Arc::new(Notify::new());
+        let failing = tokio::spawn(open_entry(Opening::new(slot.clone(), released), {
+            let fail = fail.clone();
+            async move {
+                fail.notified().await;
+                Err(closed())
+            }
+        }));
+        let (held, released) = mpsc::unbounded_channel();
+        let stuck = tokio::spawn(open_entry(
+            Opening::new(slot.clone(), released),
+            std::future::pending(),
+        ));
+        until("both openings are in the table", || {
+            stages(&host).len() == 2
+        })
+        .await;
+        let ending = tokio::spawn(shutdown_signers_within(host.boxed(), SETTLE * 2));
+        until("the shutdown asked both to close", || {
+            open_signers()
+                .get(&slot)
+                .into_iter()
+                .flatten()
+                .all(|entry| {
+                    entry.with(|state| matches!(state, State::Opening { close_asked: true }))
+                })
+        })
+        .await;
+        fail.notify_one();
+        let ended = answer(ending).await;
+        assert!(matches!(ended, Err(SignerFfiError::Closing)), "{ended:?}");
+        drop(lease);
+        assert!(failing.await.unwrap().is_err());
+        stuck.abort();
+        let _ = stuck.await;
+        drop(held);
+        until("the stuck opening settled", || stages(&host).is_empty()).await;
     }
 
     #[tokio::test]

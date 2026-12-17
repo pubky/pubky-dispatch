@@ -6,7 +6,9 @@
 //! encryption key in device-bound, non-backed-up storage (separate from the identity key's
 //! [`HostVault`]).
 
-use crate::signer::{Opening, SHUTDOWN_WAIT, StoreSlot, close_slot_entries, closed, open_entry};
+use crate::signer::{
+    Opening, SHUTDOWN_WAIT, StopAsked, StoreSlot, close_slot_entries, closed, open_entry,
+};
 use crate::vault::native_keyring;
 use crate::{
     HostVault, KeyFailure, Signer, SignerEnvironment, SignerFfiError, StoreErrorKind,
@@ -159,6 +161,11 @@ impl SignerEnvironment {
     /// Failures of `store_key_vault` are reported as [`SignerFfiError::StoreKey`], separate
     /// from identity [`SignerFfiError::Key`] failures.
     ///
+    /// Every call for one `store_dir` must use the same store key vault: a caller with
+    /// another, empty vault that races the first initialization can store a key of its own
+    /// that doesn't open the directory's database, and its opens then fail with
+    /// [`SignerFfiError::Store`] (`StoreErrorKind::Corrupt`).
+    ///
     /// The host must exclude `store_dir` from device and cloud backups and keep
     /// `store_key_vault` in device-bound, non-backed-up storage.
     pub async fn create_signer_sqlite(
@@ -212,11 +219,15 @@ impl SignerEnvironment {
 /// container) or after a cancelled `create_signer_sqlite` or `open_signer_sqlite`. Symlink
 /// aliases pointing to the same directory resolve to the same store slot.
 ///
-/// A create, open or checkpoint on `store_dir` that was called before this one and hasn't
-/// opened the store yet never opens it: a create or open answers as on a closed signer, a
-/// checkpoint `false`. A checkpoint already running is waited for. So once this answers
-/// success, nothing called before it opens or locks anything in `store_dir`. Work on other
-/// directories doesn't hold it up.
+/// A create, open or checkpoint on `store_dir` called before this one stops before it opens
+/// the store, and answers as on a closed signer (a checkpoint answers `false`): a create or
+/// open checks right before it generates a store key and right before it opens the store, a
+/// checkpoint right before it opens the store. One that passed its last check when this
+/// began goes on: a create or open may then store a new store key, open the store and, for a
+/// create, commit its first records, and is closed right after; a running checkpoint ends.
+/// This waits for both, so once it answers success, nothing called before it holds or takes
+/// a lock in `store_dir`. While anything in `store_dir` is still closing it answers
+/// [`SignerFfiError::Closing`]. Work on other directories doesn't hold it up.
 #[uniffi::export]
 pub async fn shutdown_sqlite_signers(store_dir: String) -> Result<(), SignerFfiError> {
     runtime::refuse_reentry()?;
@@ -276,6 +287,8 @@ pub async fn checkpoint_sqlite_store(
             if tracked.start(|| ()).is_none() {
                 return Ok(false);
             }
+            #[cfg(test)]
+            tests::hold_started_checkpoint(&slot_dir);
             let store = match SqliteStore::open_existing_with_config(&slot_dir, store_key, cfg) {
                 Ok(store) => store,
                 Err(SqliteStoreError::Busy) => return Ok(false),
@@ -325,6 +338,7 @@ pub(crate) async fn bind_signer_sqlite(
             .start(|| Opening::new(StoreSlot::Sqlite(slot_dir.clone()), released))
             .ok_or_else(closed)?;
         drop(tracked);
+        let stop = opening.stop_asked();
         let store_key_vault = store_key_vault
             .into_inner()
             .ok_or(SignerFfiError::RuntimeUnavailable)?;
@@ -333,7 +347,7 @@ pub(crate) async fn bind_signer_sqlite(
             .ok_or(SignerFfiError::RuntimeUnavailable)?;
         open_entry(
             opening,
-            open_native_sqlite(environment, slot_dir, store_key_vault, vault, origin),
+            open_native_sqlite(environment, slot_dir, store_key_vault, vault, origin, stop),
         )
         .await
     })
@@ -346,18 +360,19 @@ async fn open_native_sqlite(
     store_key_vault: Box<dyn HostVault>,
     vault: Box<dyn HostVault>,
     origin: Option<String>,
+    stop: StopAsked,
 ) -> Result<NativeSigner, SignerFfiError> {
     let opened = runtime::run_call(async move {
         let keyring = native_keyring(vault)?;
         match origin {
             Some(origin) => {
                 validate_origin(&origin)?;
-                if slot_dir.exists() && !slot_dir.is_dir() {
-                    return Err(store_unavailable());
-                }
+                check_store_dir(&slot_dir)?;
                 let db_exists = has_non_empty_db(&slot_dir)?;
-                let store_key = load_or_create_store_key(store_key_vault.as_ref(), db_exists)?;
+                let store_key =
+                    load_or_create_store_key(store_key_vault.as_ref(), db_exists, &stop)?;
                 reject_reused_identity_seed(&store_key, keyring.public_key())?;
+                stop.check()?;
                 // Once `store_key_vault.add` has published a generated key, never delete it on
                 // open failure: another caller may already have initialized `store.sqlite`
                 // under it, and retries safely reuse the stored key.
@@ -368,6 +383,7 @@ async fn open_native_sqlite(
             None => {
                 let store_key = load_store_key(store_key_vault.as_ref())?;
                 reject_reused_identity_seed(&store_key, keyring.public_key())?;
+                stop.check()?;
                 let store = match SqliteStore::open_existing(&slot_dir, store_key) {
                     Ok(store) => store,
                     Err(SqliteStoreError::NotFound) => {
@@ -444,12 +460,17 @@ fn reject_reused_identity_seed(
 /// Resolve `store_dir` to a canonical path suitable for keying open signers, even when the
 /// leaf directory has not been created yet.
 ///
-/// `validate_store_dir` has already rejected `..` components, so collapsing `.` and
-/// canonicalizing the longest existing ancestor matches OS symlink resolution.
+/// `validate_store_dir` has already rejected `..` components. Only components that really
+/// don't exist (their own `symlink_metadata` is `NotFound`) are kept as a not-yet-created
+/// suffix under the canonical existing ancestor. A dangling symlink, or any other failure to
+/// read or resolve a component, is reported, so every caller keys the directory it will
+/// actually open, and nothing is loaded or made for a path that can't be resolved.
 fn canonicalize_for_slot(store_dir: &str) -> Result<PathBuf, SignerFfiError> {
     let path = Path::new(store_dir);
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return Ok(canonical);
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => return Ok(canonical),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(store_unavailable()),
     }
 
     let absolute = if path.is_absolute() {
@@ -476,8 +497,11 @@ fn canonicalize_for_slot(store_dir: &str) -> Result<PathBuf, SignerFfiError> {
     let mut suffix = Vec::new();
     let mut probe = normalized.as_path();
     let canonical_base = loop {
-        if let Ok(canonical) = std::fs::canonicalize(probe) {
-            break canonical;
+        match std::fs::symlink_metadata(probe) {
+            // It exists (a dangling symlink included): it must resolve.
+            Ok(_) => break std::fs::canonicalize(probe).map_err(|_| store_unavailable())?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(store_unavailable()),
         }
         let Some(name) = probe.file_name() else {
             return Err(store_unavailable());
@@ -494,6 +518,16 @@ fn canonicalize_for_slot(store_dir: &str) -> Result<PathBuf, SignerFfiError> {
         result.push(segment);
     }
     Ok(result)
+}
+
+/// Refuse a store directory that exists but isn't a directory, or that can't be read; one
+/// not created yet is fine.
+fn check_store_dir(slot_dir: &Path) -> Result<(), SignerFfiError> {
+    match std::fs::metadata(slot_dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(store_unavailable()),
+    }
 }
 
 /// Convert loaded vault bytes into a [`StoreKey`], wiping `loaded` in place regardless of
@@ -518,6 +552,7 @@ fn load_store_key(vault: &dyn HostVault) -> Result<StoreKey, SignerFfiError> {
 fn load_or_create_store_key(
     vault: &dyn HostVault,
     db_exists: bool,
+    stop: &StopAsked,
 ) -> Result<StoreKey, SignerFfiError> {
     let loaded =
         runtime::in_callback(|| vault.load()).map_err(|_| store_key_error(KeyFailure::Vault))?;
@@ -527,6 +562,7 @@ fn load_or_create_store_key(
     if db_exists {
         return Err(store_key_error(KeyFailure::Missing));
     }
+    stop.check()?;
 
     let key = StoreKey::generate().map_err(map_sqlite_error)?;
     let outcome = runtime::in_callback(|| vault.add(key.as_bytes().to_vec()))
@@ -592,6 +628,31 @@ mod tests {
     use std::time::Instant;
 
     const ORIGIN: &str = "https://dispatch.example";
+
+    /// A checkpoint of one directory the tests hold once it started, before it opens.
+    type StartedGate = (PathBuf, Arc<Notify>, std::sync::mpsc::Receiver<()>);
+    static STARTED_GATE: Mutex<Option<StartedGate>> = Mutex::new(None);
+
+    pub(super) fn hold_started_checkpoint(slot: &Path) {
+        let gate = {
+            let mut gate = STARTED_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+            match gate.as_ref() {
+                Some((dir, _, _)) if dir == slot => gate.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, entered, release)) = gate {
+            entered.notify_one();
+            let _ = release.recv_timeout(Duration::from_secs(30));
+        }
+    }
+
+    fn gate_started_checkpoint(slot: PathBuf) -> (Arc<Notify>, std::sync::mpsc::Sender<()>) {
+        let entered = Arc::new(Notify::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        *STARTED_GATE.lock().unwrap() = Some((slot, Arc::clone(&entered), rx));
+        (entered, tx)
+    }
 
     struct VaultGate {
         entered: Arc<Notify>,
@@ -1226,13 +1287,23 @@ mod tests {
         let _ = creating.await;
 
         let shutting_down = tokio::spawn(shutdown_sqlite_signers(store_dir.clone()));
-        tokio::task::yield_now().await;
+        let slot = StoreSlot::Sqlite(canonicalize_for_slot(&store_dir).unwrap());
+        until("the shutdown asked the open to stop", || {
+            crate::signer::close_asked_on(&slot)
+        })
+        .await;
         release.send(()).unwrap();
         shutting_down.await.unwrap().unwrap();
 
-        // The cancelled open closed cleanly so reopening immediately succeeds (not InUse).
+        // The cancelled create stopped and closed cleanly, so creating again at once
+        // succeeds (not InUse).
         let reopened = env
-            .open_signer_sqlite(id_vault.boxed(), store_dir, key_vault.boxed())
+            .create_signer_sqlite(
+                id_vault.boxed(),
+                store_dir,
+                key_vault.boxed(),
+                ORIGIN.into(),
+            )
             .await
             .unwrap();
         assert_eq!(reopened.status().unwrap(), SignerStatus::Enrolling);
@@ -1372,6 +1443,155 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_running_checkpoint_holds_shutdown_until_it_ends() {
+        let env = test_env();
+        let id_vault = new_identity_vault().await;
+        let key_vault = Arc::new(TestVault::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("running").to_string_lossy().into_owned();
+        env.create_signer_sqlite(
+            id_vault.boxed(),
+            store_dir.clone(),
+            key_vault.boxed(),
+            ORIGIN.into(),
+        )
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+        let slot = std::fs::canonicalize(&store_dir).unwrap();
+
+        // The checkpoint started, its caller is cancelled, and the shutdown waits for it.
+        let (entered, release) = gate_started_checkpoint(slot.clone());
+        let cancelled = tokio::spawn(checkpoint_sqlite_store(
+            store_dir.clone(),
+            key_vault.boxed(),
+        ));
+        entered.notified().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+        let mut shutting = tokio::spawn(shutdown_sqlite_signers(store_dir.clone()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut shutting)
+                .await
+                .is_err(),
+            "the shutdown answered while the checkpoint ran"
+        );
+        assert_eq!(works_on(&slot), vec![(false, true)]);
+        release.send(()).unwrap();
+        shutting.await.unwrap().unwrap();
+        assert!(works_on(&slot).is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_create_stopped_while_its_key_loads_makes_nothing() {
+        let env = test_env();
+        let id_vault = new_identity_vault().await;
+        let key_vault = Arc::new(TestVault::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("stopped-create");
+        let store_dir = dir.to_string_lossy().into_owned();
+        let slot = StoreSlot::Sqlite(canonicalize_for_slot(&store_dir).unwrap());
+
+        let (entered, release) = key_vault.gate_next_load();
+        let creating = tokio::spawn({
+            let env = Arc::clone(&env);
+            let (id_vault, key_vault) = (id_vault.boxed(), key_vault.boxed());
+            let store_dir = store_dir.clone();
+            async move {
+                env.create_signer_sqlite(id_vault, store_dir, key_vault, ORIGIN.into())
+                    .await
+            }
+        });
+        entered.notified().await;
+        let shutting = tokio::spawn(shutdown_sqlite_signers(store_dir.clone()));
+        until("the shutdown asked the create to stop", || {
+            crate::signer::close_asked_on(&slot)
+        })
+        .await;
+        release.send(()).unwrap();
+        assert!(matches!(
+            creating.await.unwrap(),
+            Err(SignerFfiError::InvalidInput { .. })
+        ));
+        shutting.await.unwrap().unwrap();
+
+        // No key was stored and no records were written, and a later create succeeds.
+        assert!(key_vault.held_bytes().is_none());
+        assert!(!dir.join(DB_FILENAME).exists());
+        let signer = env
+            .create_signer_sqlite(
+                id_vault.boxed(),
+                store_dir,
+                key_vault.boxed(),
+                ORIGIN.into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(signer.status().unwrap(), SignerStatus::Enrolling);
+        signer.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_alias_whose_target_appears_later_is_refused_until_then() {
+        let env = test_env();
+        let id_vault = new_identity_vault().await;
+        let key_vault = Arc::new(TestVault::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let alias_str = alias.to_string_lossy().into_owned();
+
+        // While the alias dangles, every call refuses it before any key is loaded or made.
+        let err = env
+            .create_signer_sqlite(
+                id_vault.boxed(),
+                alias_str.clone(),
+                key_vault.boxed(),
+                ORIGIN.into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SignerFfiError::Store {
+                kind: StoreErrorKind::Unavailable,
+                ..
+            }
+        ));
+        assert!(key_vault.held_bytes().is_none());
+        assert!(shutdown_sqlite_signers(alias_str.clone()).await.is_err());
+        assert!(
+            checkpoint_sqlite_store(alias_str.clone(), key_vault.boxed())
+                .await
+                .is_err()
+        );
+
+        // Once the target exists, the alias and the real path key the same directory.
+        std::fs::create_dir(&real).unwrap();
+        let signer = env
+            .create_signer_sqlite(
+                id_vault.boxed(),
+                alias_str.clone(),
+                key_vault.boxed(),
+                ORIGIN.into(),
+            )
+            .await
+            .unwrap();
+        shutdown_sqlite_signers(real.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        assert!(matches!(
+            signer.status(),
+            Err(SignerFfiError::InvalidInput { .. })
+        ));
+        assert!(real.join(DB_FILENAME).exists());
     }
 
     #[tokio::test(flavor = "current_thread")]
