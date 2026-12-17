@@ -1519,9 +1519,7 @@ impl Signer {
                             mark.as_ref(),
                             mark_prev,
                         ) {
-                            return self
-                                .handover_conflict_alarm(found.identity_doc.version())
-                                .await;
+                            return self.handover_conflict_alarm(&found.identity_doc).await;
                         } else {
                             false
                         }

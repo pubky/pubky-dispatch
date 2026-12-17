@@ -301,6 +301,11 @@ pub(crate) struct SignerState {
     /// a conflicting outcome rather than a losing delivery, and its backup must be written and
     /// read back before publication or any further signing.
     pub(crate) handover_outcome: bool,
+    /// The document, by its hash, of the other install's signer backup that proved a conflict
+    /// with that take-over or abort (Dispatch wire 3.13). Each later check that finds the same
+    /// backup raises the same alarm, also once the user cleared the alert: it never counts as
+    /// another install's take-over, which would close the provider loss.
+    pub(crate) handover_conflict: Option<[u8; 32]>,
     /// The hand-over took effect, naming this install as the signer: committed before the key
     /// is deleted, so records a crash leaves behind are deleted on the next open and count as
     /// none for a new set-up (Dispatch spec 12.8).
@@ -612,6 +617,7 @@ impl SignerState {
             handed_over_to: None,
             publish_after_backup: false,
             handover_outcome: false,
+            handover_conflict: None,
             refused_requests: Vec::new(),
             listed_at: Vec::new(),
             alerts: Vec::new(),

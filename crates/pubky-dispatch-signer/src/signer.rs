@@ -954,10 +954,11 @@ impl Signer {
             return Ok(());
         }
         let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
-        if self.state.handover_outcome
-            && found.handover_conflict(&self.state.install, mark.as_ref(), mark_prev)
+        if self.state.handover_conflict == Some(doc.hash())
+            || self.state.handover_outcome
+                && found.handover_conflict(&self.state.install, mark.as_ref(), mark_prev)
         {
-            return self.handover_conflict_alarm(doc.version()).await;
+            return self.handover_conflict_alarm(doc).await;
         }
         if found.taken_over(&self.state.install, mark.as_ref(), mark_prev) {
             return self.managed_by(doc.body().signer).await;
@@ -970,19 +971,26 @@ impl Signer {
         Ok(())
     }
 
-    /// Record a signing alarm when the Homeserver signer backup holds another install's
-    /// verified document built on the same handed-over `prev` as this install's take-over or
-    /// abort (Dispatch spec 12.8; wire 3.12, 3.13): leave the backup untouched, keep the key,
-    /// publish nothing and stop signing. The conflicting document's `version` counts as spent,
-    /// in the same commit as the alert, so no later version this install signs, a provider
-    /// loss's included, shares a version with it (Dispatch spec 4.3, 12.6 step 1).
-    pub(super) async fn handover_conflict_alarm(&mut self, version: u64) -> Result<()> {
+    /// Record a signing alarm when the Homeserver signer backup holds `conflicting`, another
+    /// install's verified document that proves a conflict with this install's take-over or
+    /// abort: one built on the same handed-over `prev`, or one the read-back found at or past
+    /// the mark (Dispatch spec 12.8; wire 3.12, 3.13). Leave the backup untouched, keep the
+    /// key, publish nothing and stop signing. In the same commit as the alert, its version
+    /// counts as spent, so no later version this install signs, a provider loss's included,
+    /// shares a version with it (Dispatch spec 4.3, 12.6 step 1), and the document is kept by
+    /// its hash, so the same backup found again raises the same alarm.
+    pub(super) async fn handover_conflict_alarm(
+        &mut self,
+        conflicting: &IdentityDoc,
+    ) -> Result<()> {
+        let version = conflicting.version();
         let alert = Alert::Equivocation {
             source: Source::Backup,
             version,
         };
         let mut state = self.state.clone();
         state.signed_through = state.signed_through.max(version);
+        state.handover_conflict = Some(conflicting.hash());
         state.alert(alert.clone());
         state.dispatch_unconfirmed = true;
         self.commit(state, self.erasure_kept()).await?;
@@ -2325,6 +2333,7 @@ impl Signer {
             .is_some_and(|n| n.doc == doc && n.published);
         if !abort_won && !same_doc {
             state.handover_outcome = false;
+            state.handover_conflict = None;
         }
         state.newest = Some(Newest {
             account: Some(account),
@@ -2525,6 +2534,7 @@ impl Signer {
         state.backup_owed = false;
         state.publish_after_backup = false;
         state.handover_outcome = false;
+        state.handover_conflict = None;
         state.managed_by = Some(signer);
         state.alert(Alert::ManagedByOtherInstall { install: signer });
         // An erasure in progress ends without erasing, in the same commit (Dispatch spec 12.7).
