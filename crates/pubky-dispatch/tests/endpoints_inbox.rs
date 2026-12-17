@@ -11,18 +11,21 @@
 mod support;
 
 use pubky_dispatch::{
-    http::{DispatchResponse, Handler},
+    http::{DispatchRequest, DispatchResponse, Handler},
     limits::Limits,
 };
 use pubky_dispatch_core::{
     admission::PeerReason,
     chain::ServiceTransition,
-    enc::{b64, unb64},
+    enc::{b64, pubky_id, unb64, zbase32_encode},
     envelope::{Recipient, seal},
+    http::{self as wire_http, RequestHeaders, RequestTarget, header},
     ident::invite_code_hash,
-    keys::AppKeys,
+    keys::{AppKeys, IdentityKey},
     ops::{InviteCodePut, OpKind, OpsRequest, Position, sign_batch},
+    records::{AppCert, AppCertBody, IdentityBody, IdentityDoc, ListedApp},
     sig::SignedDoc,
+    time::rfc3339_seconds,
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
@@ -855,6 +858,314 @@ async fn test_inbox_invitation_follows_each_distinct_delivery() {
     ).bind(alice_id()).fetch_all(&mut conn).await.expect("grant");
     assert_eq!(origins, [first_hash.to_vec()]);
     conn.close().await.expect("close");
+    replay.db.drop_database().await.expect("drop");
+}
+
+const DAY: u64 = 86_400_000;
+
+/// A distinct stranger identity with one app and a certificate valid at `at()`.
+struct Stranger {
+    identity: IdentityKey,
+    secret: [u8; 32],
+    cert: AppCert,
+}
+
+impl Stranger {
+    fn new(seed: u8) -> Self {
+        let identity = IdentityKey::from_secret([seed; 32]);
+        let secret = [seed.wrapping_add(100); 32];
+        let keys = AppKeys::from_secrets(secret, [seed.wrapping_add(150); 32]);
+        let now = ms(&at());
+        let cert = AppCert::issue(
+            &identity,
+            AppCertBody::new(
+                identity.public(),
+                keys.signing_public(),
+                keys.bundle_public(),
+                vec!["tasks_assign".into()],
+                &[],
+                now - DAY,
+                now + 30 * DAY,
+            ),
+        )
+        .expect("cert");
+        Self {
+            identity,
+            secret,
+            cert,
+        }
+    }
+
+    fn pubky(&self) -> [u8; 32] {
+        self.identity.public()
+    }
+
+    fn identity_doc(&self) -> SignedDoc {
+        let bob = doc("bob identity.json");
+        let mut body: IdentityBody =
+            serde_json::from_slice(&bob.body_bytes().expect("body")).expect("body");
+        body.identity = self.pubky();
+        body.version = 1;
+        body.apps = vec![ListedApp {
+            app_id: self.cert.app_id(),
+            cert: self.cert.hash(),
+        }];
+        body.removed.clear();
+        body.renewed.clear();
+        IdentityDoc::sign(&self.identity, body)
+            .expect("sign")
+            .signed()
+            .clone()
+    }
+
+    fn signed_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+        invite_code: Option<&str>,
+    ) -> DispatchRequest {
+        let at_ms = ms(&at());
+        let identity = pubky_id(&self.pubky());
+        let app_id = zbase32_encode(&self.cert.app_id());
+        let timestamp = rfc3339_seconds(at_ms);
+        let compact = self.cert.signed().compact();
+        let signed_headers = RequestHeaders {
+            timestamp: timestamp.clone(),
+            identity: identity.clone(),
+            created: None,
+            app: Some(app_id.clone()),
+            cert: Some(compact.clone()),
+            invite_code: invite_code.map(str::to_string),
+        };
+        let secret = ed25519_dalek::SigningKey::from_bytes(&self.secret);
+        let signature = b64(&wire_http::sign_request(
+            &secret,
+            &RequestTarget {
+                method,
+                path_and_query: path,
+                body: &body,
+                origin: ORIGIN,
+            },
+            &signed_headers,
+        ));
+        let mut headers = vec![
+            (header::IDENTITY, identity.as_str()),
+            (header::APP, app_id.as_str()),
+            (header::CERT, compact.as_str()),
+            (header::TIMESTAMP, timestamp.as_str()),
+            (header::SIGNATURE, signature.as_str()),
+        ];
+        if let Some(code) = invite_code {
+            headers.push((header::INVITE_CODE, code));
+        }
+        request(method, path, &headers, body)
+    }
+
+    async fn deliver_with_code(&self, replay: &Replay, code: &str) {
+        let path = format!("/v1/{}/peers", alice_id());
+        let body = serde_json::to_vec(&self.identity_doc()).expect("body");
+        let answer = replay
+            .service
+            .handle(self.signed_request("PUT", &path, body, Some(code)))
+            .await;
+        assert_eq!(
+            answer.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&answer.body)
+        );
+    }
+
+    async fn directory_with_code(&self, replay: &Replay, code: &str) {
+        let path = format!("/v1/{}/directory", alice_id());
+        let answer = replay
+            .service
+            .handle(self.signed_request("GET", &path, Vec::new(), Some(code)))
+            .await;
+        assert_eq!(
+            answer.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&answer.body)
+        );
+    }
+
+    fn inbox_request(
+        &self,
+        envelope: Vec<u8>,
+        apps_version: i64,
+        code: Option<&str>,
+    ) -> DispatchRequest {
+        let path = format!("/v1/{}/inbox?apps_version={apps_version}", alice_id());
+        self.signed_request("POST", &path, envelope, code)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_inbox_single_use_invite_code_concurrent_race() {
+    // Two distinct strangers racing on the same single-use invite code serialize under the
+    // account lock: exactly one wins 200 and gets the reply grant, while the other is
+    // refused with 403 not_admitted and cannot send afterwards.
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let replay = std::sync::Arc::new(replay);
+    let version = apps_version(&replay).await;
+
+    const ROUNDS: u8 = 8;
+    for round in 0..ROUNDS {
+        let code = b64(&[100 + round; 16]);
+        let code_hash = invite_code_hash(&code).expect("code hash");
+        wallet_op(
+            &replay,
+            OpKind::InviteCodePut(InviteCodePut {
+                code_hash,
+                expires_at: ms(&at()) + 3_600_000,
+                max_uses: 1,
+            }),
+            100 + round,
+            None,
+        )
+        .await;
+
+        let stranger_a = Stranger::new(1 + 2 * round);
+        let stranger_b = Stranger::new(2 + 2 * round);
+        assert_ne!(stranger_a.pubky(), stranger_b.pubky());
+        for stranger in [&stranger_a, &stranger_b] {
+            stranger.deliver_with_code(&replay, &code).await;
+            stranger.directory_with_code(&replay, &code).await;
+        }
+
+        let env_a = to_wallet(1 + 2 * round, false);
+        let env_b = to_wallet(2 + 2 * round, false);
+        let req_a = stranger_a.inbox_request(env_a.clone(), version, Some(&code));
+        let req_b = stranger_b.inbox_request(env_b.clone(), version, Some(&code));
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let task_a = {
+            let replay = std::sync::Arc::clone(&replay);
+            let barrier = std::sync::Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                replay.service.handle(req_a).await
+            })
+        };
+        let task_b = {
+            let replay = std::sync::Arc::clone(&replay);
+            let barrier = std::sync::Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                replay.service.handle(req_b).await
+            })
+        };
+        let (ans_a, ans_b) = tokio::join!(task_a, task_b);
+        let (ans_a, ans_b) = (ans_a.expect("task a"), ans_b.expect("task b"));
+
+        let (winner, winner_env, winner_ans, loser, loser_ans) = match (ans_a.status, ans_b.status)
+        {
+            (200, 403) => (&stranger_a, env_a, ans_a, &stranger_b, ans_b),
+            (403, 200) => (&stranger_b, env_b, ans_b, &stranger_a, ans_a),
+            other => panic!(
+                "round {round}: expected one 200 and one 403, got {other:?} (a={}, b={})",
+                String::from_utf8_lossy(&ans_a.body),
+                String::from_utf8_lossy(&ans_b.body),
+            ),
+        };
+        assert_eq!(code_of(&loser_ans), (403, json!("not_admitted")));
+
+        let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+            .await
+            .expect("conn");
+        let uses: i64 = sqlx::query_scalar(
+            "SELECT uses FROM invite_codes WHERE account_id = $1 AND code_hash = $2",
+        )
+        .bind(alice_id())
+        .bind(code_hash.as_slice())
+        .fetch_one(&mut conn)
+        .await
+        .expect("uses");
+        assert_eq!(uses, 1);
+
+        let entries: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT entry_id, sender, envelope FROM inbox_entries \
+             WHERE account_id = $1 AND invite_code_hash = $2",
+        )
+        .bind(alice_id())
+        .bind(code_hash.as_slice())
+        .fetch_all(&mut conn)
+        .await
+        .expect("entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(b64(&entries[0].0), body(&winner_ans)["entry_id"]);
+        assert_eq!(entries[0].1, winner.pubky());
+        assert_eq!(entries[0].2, winner_env);
+
+        let total_entries: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM inbox_entries WHERE account_id = $1")
+                .bind(alice_id())
+                .fetch_one(&mut conn)
+                .await
+                .expect("total entries");
+        assert_eq!(total_entries, i64::from(round) * 2 + 1);
+
+        let granted: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT pubky FROM peer_admissions \
+             WHERE account_id = $1 AND reply_code_hash = $2 \
+             AND reply_at_ms IS NOT NULL AND reply_writer IS NULL",
+        )
+        .bind(alice_id())
+        .bind(code_hash.as_slice())
+        .fetch_all(&mut conn)
+        .await
+        .expect("granted");
+        assert_eq!(granted, vec![winner.pubky().to_vec()]);
+
+        let total_replies: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM peer_admissions \
+             WHERE account_id = $1 AND reply_at_ms IS NOT NULL",
+        )
+        .bind(alice_id())
+        .fetch_one(&mut conn)
+        .await
+        .expect("total replies");
+        assert_eq!(total_replies, i64::from(round) + 1);
+        conn.close().await.expect("close");
+
+        // Follow-up without the invite code: only the winner has reply admission.
+        let winner_followup = replay
+            .service
+            .handle(winner.inbox_request(to_wallet(50 + 2 * round, false), version, None))
+            .await;
+        assert_eq!(
+            winner_followup.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&winner_followup.body)
+        );
+        let loser_followup = replay
+            .service
+            .handle(loser.inbox_request(to_wallet(51 + 2 * round, false), version, None))
+            .await;
+        assert_eq!(code_of(&loser_followup), (403, json!("not_admitted")));
+
+        // The spent code cannot be reused.
+        let loser_retry = replay
+            .service
+            .handle(loser.inbox_request(to_wallet(100 + 2 * round, false), version, Some(&code)))
+            .await;
+        assert_eq!(code_of(&loser_retry), (403, json!("not_admitted")));
+
+        assert_eq!(
+            sql_value(
+                &replay,
+                "SELECT count(*) FROM inbox_entries WHERE account_id = $1"
+            )
+            .await,
+            i64::from(round + 1) * 2
+        );
+    }
+
+    let replay = std::sync::Arc::try_unwrap(replay).ok().expect("one owner");
     replay.db.drop_database().await.expect("drop");
 }
 
