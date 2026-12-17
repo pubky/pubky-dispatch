@@ -116,6 +116,8 @@ pub struct ReceiveContext<'a> {
     store: &'a dyn StateStore,
     ns: &'a str,
     may_attempt: bool,
+    /// The time the app judges its claim evidence at ([`super::App::evidence_reference`]).
+    evidence_reference: Option<u64>,
     fetched: &'a [([u8; 32], ClaimFetch)],
     /// The local writes of the entries processed before this one in the same read, not yet
     /// committed, qualified ([`super::protocols::qualify`]): every protocol's.
@@ -459,11 +461,18 @@ impl<'a> ReceiveContext<'a> {
             store,
             ns,
             may_attempt,
+            evidence_reference: None,
             fetched,
             pending,
             pending_app,
             writes: ContextWrites::default(),
         }
+    }
+
+    /// The time the app judges its claim evidence at; without it, evidence is kept.
+    pub(crate) fn with_evidence_reference(mut self, reference: Option<u64>) -> Self {
+        self.evidence_reference = reference;
+        self
     }
 
     pub(crate) fn into_writes(self) -> ContextWrites {
@@ -948,10 +957,11 @@ impl<'a> ReceiveContext<'a> {
                 )
                 .into());
             }
+            // Judged with the claim views this read took before this entry, not yet committed.
             let claim_key = op.entry().claim_key;
-            if let Some(kept) = self.get::<KeptClaim>(&claim_key_of(&claim_key))?
-                && kept
-                    .settled_evidence_if_retained(self.highest_service_time())
+            if let Some(bytes) = self.app_get(&claim_key_of(&claim_key))?
+                && decode::<KeptClaim>(&bytes)?
+                    .settled_evidence(Some(deadline), self.evidence_reference)
                     .is_some()
             {
                 return Err(Refusal::ClaimAlreadySettled { claim_key }.into());

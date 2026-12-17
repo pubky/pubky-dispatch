@@ -9082,7 +9082,10 @@ pub(crate) fn upload_beside(dispatch: &ScriptedDispatch) {
     };
     let merge =
         pubky_dispatch_core::recovery::merge_upload_claim(held.as_ref(), None, &[entry], START, 64);
-    assert!(merge.changed && merge.divergent, "{merge:?}");
+    assert!(
+        merge.changed && (held.is_none() || merge.divergent),
+        "{merge:?}"
+    );
     next.shared.claims.insert(CLAIM, merge.claim.unwrap());
 }
 
@@ -9172,6 +9175,52 @@ async fn test_gapped_claim_read_at_a_generation_after_the_loss() {
     app.commit(tx).await.unwrap();
     let read = app.read_claim(&CLAIM).await;
     assert!(read.is_ok(), "the gapped claim is read: {read:?}");
+    assert!(app.alarm().is_none(), "{:?}", app.alarm());
+}
+
+#[tokio::test]
+async fn test_settled_claim_rebuilt_without_its_settling_entry_after_a_loss_is_read() {
+    // After a declared provider loss the Dispatch holds only what was uploaded: a claim the
+    // app holds SETTLED may come back rebuilt from another app's upload alone, its attempt
+    // open. That isn't a rollback (Dispatch spec 12.6).
+    let store = Arc::new(MemoryStore::new());
+    let lost = lost_world_with(
+        Arc::clone(&store) as Arc<dyn StateStore>,
+        &Permission::ALL,
+        false,
+        true,
+    )
+    .await;
+    let (mut app, _) = follow_loss(&lost, store as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    if app.reconcile_mode() {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    }
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+        ClaimOp::done(
+            CLAIM,
+            1,
+            ATTEMPT,
+            pubky_dispatch_core::claims::Basis::Owner,
+            None,
+        )
+        .unwrap(),
+    ] {
+        app.write_claim(op, vec![], ObligationDeadline::NoDeadline)
+            .await
+            .unwrap();
+    }
+    app.read_claim(&CLAIM).await.unwrap().unwrap();
+    lost.next.lock().shared.claims.remove(&CLAIM);
+    upload_beside(&lost.next);
+    // Past the entries the app wrote, which the Dispatch still lists.
+    if let Some(claim) = lost.next.lock().shared.claims.get_mut(&CLAIM) {
+        claim.step = 3;
+    }
+    let read = app.read_claim(&CLAIM).await;
+    assert!(read.is_ok(), "{read:?}");
     assert!(app.alarm().is_none(), "{:?}", app.alarm());
 }
 

@@ -43,6 +43,8 @@ enum Mode {
     /// Put a fresh `attempt` on the obligation's claim in the effect's own operations,
     /// not through the context.
     RawAttempt,
+    /// Open a fresh `attempt` on the obligation's claim through the context.
+    Attempt,
 }
 
 /// What one call of the receive step saw.
@@ -58,6 +60,9 @@ struct ReadsProtocol {
     items: ItemsProtocol,
     mode: Mutex<Mode>,
     seen: Mutex<Vec<Seen>>,
+    /// For each [`Mode::Attempt`] call, whether the context refused the attempt for the
+    /// SETTLED evidence the app keeps.
+    settled_refusals: Mutex<Vec<bool>>,
 }
 
 impl ReadsProtocol {
@@ -66,6 +71,7 @@ impl ReadsProtocol {
             items: ItemsProtocol::default(),
             mode: Mutex::new(mode),
             seen: Mutex::new(Vec::new()),
+            settled_refusals: Mutex::new(Vec::new()),
         })
     }
 
@@ -156,6 +162,20 @@ impl Protocol for ReadsProtocol {
             Mode::NeedTooMany => {
                 let count = u8::try_from(MAX_CLAIM_READS + 1).unwrap();
                 Outcome::Need((0..count).map(|i| Need::Claim([i; 32])).collect())
+            }
+            Mode::Attempt => {
+                let attempt = ClaimOp::attempt(claim_key, 4, [9; 16], 3600, None);
+                let result = cx.claim(attempt, Vec::new(), ObligationDeadline::NoDeadline);
+                self.settled_refusals.lock().unwrap().push(matches!(
+                    result,
+                    Err(AppError::Refused(Refusal::ClaimAlreadySettled { .. }))
+                ));
+                match result {
+                    Ok(()) => Outcome::Apply(Effect::default()),
+                    Err(error) => Outcome::Drop {
+                        reason: error.to_string(),
+                    },
+                }
             }
             Mode::RawAttempt => Outcome::Apply(Effect {
                 ops: vec![(
@@ -378,6 +398,34 @@ async fn test_receive_claim_entry_in_the_effect_itself_is_refused() {
     // The kept evidence still shows the obligation done.
     let evidence = wallet.claim_evidence(&claim_key).await.unwrap().unwrap();
     assert_eq!(evidence.view.status, ClaimStatus::Settled);
+}
+
+#[tokio::test]
+async fn test_receive_attempt_on_a_claim_settled_earlier_in_the_read_is_refused() {
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::Attempt);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    wallet.receive(None).await.unwrap();
+    // The phone settles the obligation by evidence while a second attempt is open, so the
+    // claim isn't compacted, and a note follows: the wallet takes the SETTLED entry in the
+    // same read as the note, not yet committed when the note is received.
+    let claim_key = phone.blind(OBLIGATION);
+    let second = [7; 16];
+    for op in [
+        ClaimOp::attempt(claim_key, 0, ATTEMPT, 3600, None),
+        ClaimOp::failed(claim_key, 1, ATTEMPT),
+        ClaimOp::attempt(claim_key, 2, second, 3600, None),
+        ClaimOp::done(claim_key, 3, ATTEMPT, Basis::Evidence, Some([8; 32])).unwrap(),
+    ] {
+        phone
+            .write_claim(op, vec![], ObligationDeadline::NoDeadline)
+            .await
+            .unwrap();
+    }
+    w.note(wallet.app_id(), "receipt");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(*protocol.settled_refusals.lock().unwrap(), vec![true]);
 }
 
 #[tokio::test]
