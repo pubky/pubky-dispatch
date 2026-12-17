@@ -4162,7 +4162,11 @@ impl App {
                 tx.put(key::RESTORE, restore)?;
             }
             if let Some(chain) = self.state.chain.as_mut() {
-                chain.gap = None;
+                // Reconciliation doesn't prove the missing chain continuous (Dispatch spec
+                // 8.3): a later move still can't tell from it what the gap hid.
+                if chain.gap.take().is_some() {
+                    tx.put(key::GAP_CROSSED, &true)?;
+                }
                 chain.write(&mut tx)?;
             }
             tx.delete(key::RECONCILED)?;

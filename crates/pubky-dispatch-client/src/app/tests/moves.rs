@@ -8360,11 +8360,15 @@ async fn begin_reconcile_during_carry(app: &mut App) {
     assert!(app.may_attempt(false).is_err());
 }
 
+/// `applied`: the old service applied the batch, its answer lost. `end_first`: the
+/// reconciliation a gap started ends before the move is published.
 async fn carried_attempt_reconcile(
     carry: crate::app::provider::Carry,
     reconcile: bool,
     chain_gap: bool,
     past_window: bool,
+    applied: bool,
+    end_first: bool,
 ) {
     use crate::app::provider::Carry;
 
@@ -8380,6 +8384,7 @@ async fn carried_attempt_reconcile(
     .await;
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     w.dispatch.fail_next(match carry {
+        Carry::ReadToEnd if applied => Fault::LoseAnswer { path: "ops".into() },
         Carry::ReadToEnd => Fault::Unanswered {
             path: "ops".into(),
             after: 0,
@@ -8461,90 +8466,92 @@ async fn carried_attempt_reconcile(
     assert_eq!(app.chain_gap(), chain_gap);
     assert_eq!(app.reconcile_mode(), reconcile);
     assert_eq!(app.may_attempt(false).is_err(), reconcile);
+    if end_first {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        assert!(!app.reconcile_mode());
+    }
     app.take_events();
-
-    let mut events = Vec::new();
-    if reconcile {
-        // Apply the switch's commit, then answer it as unknown before this read can resume.
+    if reconcile && !end_first {
+        // Stop right after the switch's commit, which drops nothing: the resume decides.
         drop(app);
         let fault = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
         fault.apply_put_once_as_unknown(crate::app::provider::keys::MOVE.as_bytes());
-        let mut app = App::load(
-            router.env(&w, fault as Arc<dyn StateStore>),
-            w.protocol.clone(),
-            World::config(),
-            app_keys("wallet").app_id_bytes(),
-        )
-        .await
-        .unwrap();
-        assert!(app.receive(None).await.is_err());
-        events.extend(app.take_events());
-        drop(app);
-        let mut app = w_load(&w, &router).await;
+        let env = router.env(&w, fault as Arc<dyn StateStore>);
+        let id_bytes = app_keys("wallet").app_id_bytes();
+        let mut faulted = App::load(env, w.protocol.clone(), World::config(), id_bytes)
+            .await
+            .unwrap();
+        assert!(faulted.receive(None).await.is_err());
+        drop(faulted);
+        app = w_load(&w, &router).await;
         assert_eq!(app.cursor().generation, 2, "{carry:?}: carry not committed");
-        app.end_reconcile(UserConfirmed::new()).await.unwrap();
-        let mut current = false;
-        for _ in 0..6 {
-            current = app.follow_provider().await.unwrap() == ProviderStatus::Current;
-            events.extend(app.take_events());
-            if current {
-                break;
-            }
-        }
-        assert!(current, "{carry:?}: provider follow did not finish");
-        app.resume_batches().await.unwrap();
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Kept { .. })
+        ));
+    }
 
-        let applied = next.applied();
-        let attempts = applied
-            .iter()
-            .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
-            .count();
-        let siblings = applied
+    let mut events = app.receive(None).await.unwrap().events;
+    app.resume_batches().await.unwrap();
+    events.extend(app.take_events());
+    if app.reconcile_mode() {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        app.resume_batches().await.unwrap();
+        events.extend(app.take_events());
+    }
+    let applied_ops = next.applied();
+    let at_next = |claims: bool| {
+        applied_ops
             .iter()
             .filter(|op| {
                 op.body().generation == 2
-                    && matches!(op.body().kind, OpKind::AllowPut { pubky, .. } if pubky == carol)
+                    && match &op.body().kind {
+                        OpKind::Claim(_) => claims,
+                        OpKind::AllowPut { pubky, .. } => !claims && *pubky == carol,
+                        _ => false,
+                    }
             })
-            .count();
-        assert_eq!(attempts, 0, "{carry:?}: reconcile created an attempt");
-        assert_eq!(siblings, 0, "{carry:?}: its sibling was carried without it");
+            .count()
+    };
+    if applied {
+        // Sent again unchanged, the import's `409 conflict` settles it under its first ID.
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Applied { .. })
+        ));
+        assert!(app.admits(&carol).await.unwrap());
+        assert_eq!(
+            (at_next(true), at_next(false)),
+            (0, 0),
+            "{carry:?}: signed again"
+        );
+    } else if reconcile {
+        assert_eq!(at_next(true), 0, "{carry:?}: reconcile created an attempt");
+        assert_eq!(
+            at_next(false),
+            0,
+            "{carry:?}: its sibling was carried without it"
+        );
         assert!(!has(&events, |event| matches!(
             event,
             AppEvent::KeptBatchSignedAgain { .. }
         )));
         dropped_with_its_attempt(&mut app).await;
-        let expected = if carry == Carry::ReadToEnd && chain_gap {
-            crate::app::KeptBatchDrop::Uncertain
-        } else {
-            crate::app::KeptBatchDrop::Unsent
-        };
         assert!(matches!(
             app.kept_batch(id).await.unwrap(),
-            Some(crate::app::KeptBatchStatus::Dropped { reason, .. }) if reason == expected
+            Some(crate::app::KeptBatchStatus::Dropped {
+                reason: crate::app::KeptBatchDrop::Unsent,
+                ..
+            })
         ));
     } else {
-        let report = app.receive(None).await.unwrap();
-        events.extend(report.events);
-        app.resume_batches().await.unwrap();
-        let applied = next.applied();
         assert_eq!(
-            applied
-                .iter()
-                .filter(|op| {
-                    op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_))
-                })
-                .count(),
+            at_next(true),
             1,
             "{carry:?}: the control did not carry its attempt"
         );
         assert_eq!(
-            applied
-                .iter()
-                .filter(|op| {
-                    op.body().generation == 2
-                        && matches!(op.body().kind, OpKind::AllowPut { pubky, .. } if pubky == carol)
-                })
-                .count(),
+            at_next(false),
             1,
             "{carry:?}: the control did not carry its sibling"
         );
@@ -8563,6 +8570,8 @@ async fn test_reconcile_read_to_end_carry_does_not_create_attempt() {
             reconcile,
             false,
             false,
+            false,
+            false,
         )
         .await;
     }
@@ -8574,6 +8583,8 @@ async fn test_reconcile_never_sent_resend_first_carry_does_not_create_attempt() 
         carried_attempt_reconcile(
             crate::app::provider::Carry::ResendFirst,
             reconcile,
+            false,
+            false,
             false,
             false,
         )
@@ -8589,6 +8600,8 @@ async fn test_never_sent_carry_ignores_expiry() {
             reconcile,
             false,
             true,
+            false,
+            false,
         )
         .await;
     }
@@ -9236,6 +9249,75 @@ async fn test_expired_read_to_end_chain_proof_settles_applied() {
     }));
 }
 
+#[tokio::test]
+async fn test_expired_carry_settles_from_shared_proofs() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let cutoff = w.clock.now_ms() + 600_000;
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(cutoff)).kind())
+        .first_send_before(cutoff);
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    // The claim read keeps the original operation and its proof.
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_some());
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let wire = crate::client::Batch::from_body(pending.body.clone())
+        .unwrap()
+        .id()
+        .unwrap();
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    w.dispatch
+        .app_op(&app_keys("wallet"), OpKind::DenyPut { pubky: [9; 32] })
+        .unwrap();
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    // Read to the freeze without the read's resume settling the batch first.
+    let mut tx = app.tx().unwrap();
+    tx.delete(&crate::app::batch::pending_key(&id)).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(app.receive(None).await.unwrap().stopped);
+    let mut tx = app.tx().unwrap();
+    crate::app::batch::put_kept(&mut tx, &id, &pending).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(!app.state.chain.as_ref().unwrap().holds_batch(&wire));
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+
+    app.receive(None).await.unwrap();
+    app.resume_batches().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+}
+
 async fn non_reconcile_hold_carry(display: bool) {
     let w = World::new();
     let router = Router::of(&w);
@@ -9418,8 +9500,13 @@ async fn test_transient_hold_stale_generation_resend_does_not_create_attempt() {
 }
 
 #[tokio::test]
-async fn test_chain_gap_read_to_end_carry_drops_uncertain() {
-    carried_attempt_reconcile(crate::app::provider::Carry::ReadToEnd, true, true, false).await;
+async fn test_chain_gap_read_to_end_carry_resends_unchanged_first() {
+    use crate::app::provider::Carry::ReadToEnd;
+    // Never applied: the resend's `409 stale_generation` shows it, and reconcile drops it.
+    carried_attempt_reconcile(ReadToEnd, true, true, false, false, false).await;
+    // Applied behind the checkpoint: the resend settles it, also once reconciliation ended.
+    carried_attempt_reconcile(ReadToEnd, true, true, false, true, false).await;
+    carried_attempt_reconcile(ReadToEnd, true, true, false, true, true).await;
 }
 
 #[tokio::test]

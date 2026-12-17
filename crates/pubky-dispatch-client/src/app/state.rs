@@ -89,6 +89,9 @@ pub(crate) mod key {
     /// The protocols that ended the reconcile mode under way (`rcd`,
     /// [`super::App::end_reconcile_for`]); the mode ends when the last of them does.
     pub(crate) const RECONCILED: &str = "rcd";
+    /// A reconciliation ended continuity unverified (`gapx`): the chain may still hide
+    /// whether a batch sent before it was applied (Dispatch spec 8.3, 12.5 "Kept batches").
+    pub(crate) const GAP_CROSSED: &str = "gapx";
     /// The expiry each protocol asked of the app's record (`rexp`), by name, `None` for none:
     /// the record's `expires_at` is the earliest.
     pub(crate) const RECORD_EXPIRIES: &str = "rexp";

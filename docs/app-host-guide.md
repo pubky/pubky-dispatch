@@ -299,7 +299,7 @@ Keep the local batch ID returned in `AppError::Kept`. Look it up with `kept_batc
 | `KeptBatchStatus::Applied` | The client has committed the batch's outcome. Use its local effects and stop retrying. |
 | `KeptBatchStatus::Dropped` | The client has discarded this batch with its proposed local writes and queued messages. Read the reason before deciding on replacement work. |
 | `KeptBatchDrop::Refused` | A lasting refusal establishes non-application of the batch. Use the code to correct the request or abandon it. |
-| `KeptBatchDrop::Unsent` | The client discarded the batch before sending. No remote operation from it ran. Consider a new intent only if it is still allowed. |
+| `KeptBatchDrop::Unsent` | The client discarded the batch before sending, or after a resend showed the service never applied it while an attempt in it was not allowed. No remote operation from it ran. Consider a new intent only if it is still allowed. |
 | `KeptBatchDrop::Uncertain` | The earlier send may have succeeded. Examine current records, proofs and claims, and withhold automatic repetitions. |
 | `AppEvent::KeptBatchesWaiting` | A read could not send earlier batches yet (including rate-limit backoff), but could continue its feed work. Leave the queue in place, observe any retry interval and read again. |
 | `AppEvent::KeptBatchApplied` | The client established application of a saved batch and committed what it settles. Look up the original ID and use the result. |

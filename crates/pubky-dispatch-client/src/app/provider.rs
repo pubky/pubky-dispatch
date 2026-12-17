@@ -223,7 +223,8 @@ enum Unknown {
 /// ([`App::carry_kept_writes`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Carry {
-    /// A cooperative move whose old feed the app read to its end: its chain tells.
+    /// A cooperative move whose old feed the app read to its end: its chain tells, unless a
+    /// continuity gap may hide a batch the app sent.
     ReadToEnd,
     /// A move never seen frozen, or a key change in place: kept batches go again unchanged
     /// first (Dispatch spec 12.5 "Kept batches").
@@ -1449,23 +1450,24 @@ impl App {
     ///
     /// Known-applied received effects complete first in [`App::complete_applied_effect`],
     /// before the caller starts this lifecycle transaction.
-    /// - **`pending/effect`:** a conclusive, gap-free read to the end rebuilds it; a gap or
-    ///   expired answer keeps it for the ordinary effect resume after the switch. After a loss
-    ///   it goes, and an attempt in it is dropped, never signed again.
+    /// - **`pending/effect`:** a read to the end whose answer window is still open rebuilds
+    ///   it; an expired one keeps it for the ordinary effect resume after the switch. After a
+    ///   loss it goes, and an attempt in it is dropped, never signed again.
     /// - **`opq/<batch_id>`:** applied, what it settles commits and it goes. Except after a loss,
-    ///   a sent batch past its answer window is dropped uncertain; otherwise its operations are
-    ///   signed again for the new generation, their bytes under a new wire batch ID, and stay kept under the ID
-    ///   the batch was first kept under (`kept.rs`), sent with the next write. In reconcile mode
-    ///   one holding an `attempt` instead goes without re-signing, uncertain when its original
-    ///   send leaves its outcome unknown and unsent when proven not applied, reported with its
-    ///   attempts. After a loss, one holding an `attempt` goes instead: no automatic attempt is
-    ///   made on an obligation from before the loss (Dispatch spec 12.6 step 5).
+    ///   a sent batch past its answer window stays as it is: the ordinary resume settles it
+    ///   from shared evidence or drops it uncertain. Otherwise its operations are signed again
+    ///   for the new generation, their bytes under a new wire batch ID, and stay kept under the
+    ///   ID the batch was first kept under (`kept.rs`), sent with the next write. In reconcile
+    ///   mode one holding an `attempt` stays as it is instead, for the ordinary resume to drop
+    ///   while the app may not attempt (Dispatch spec 12.4). After a loss, one holding an
+    ///   `attempt` goes instead: no automatic attempt is made on an obligation from before the
+    ///   loss (Dispatch spec 12.6 step 5).
     /// - **With [`Carry::ResendFirst`],** a kept batch or effect the chain doesn't show
     ///   applied stays as it is, to be sent again unchanged, and its answer decides (Dispatch
-    ///   spec 12.5 "Kept batches"). One kept longer than the service holds batch IDs, 30
-    ///   days less the clock tolerance, goes instead, reported as dropped. A kept effect
-    ///   stays whatever its age: when the answer can't decide, its entry is stored and
-    ///   passed, never applied again.
+    ///   spec 12.5 "Kept batches"). A kept effect stays whatever its age: when the answer
+    ///   can't decide, its entry is stored and passed, never applied again. A
+    ///   [`Carry::ReadToEnd`] whose chain a continuity gap may have hidden a sent batch from
+    ///   goes so too ([`App::gap_hides_answers`]).
     ///
     /// Returns the informational events to report once `tx` commits; the duty events are
     /// kept in `tx`, and reported by its commit.
@@ -1476,6 +1478,12 @@ impl App {
         lists: &super::list_settlement::OldListWrites,
     ) -> Result<Vec<AppEvent>, AppError> {
         let mut events = Vec::new();
+        let retained = self.kept_batches().await?;
+        let carry = if carry == Carry::ReadToEnd && self.gap_hides_answers(&retained, tx).await? {
+            Carry::ResendFirst
+        } else {
+            carry
+        };
         let resend_first = carry == Carry::ResendFirst;
         let window_now = self.kept_window_now();
         let answer_decides = |kept_ms: Option<u64>| answer_decides(window_now, kept_ms);
@@ -1483,8 +1491,7 @@ impl App {
         // An unknown effect keeps the existing resend/loss behavior (Dispatch spec 12.5, 12.6).
         if let Some(pending) = self.state.pending_effect.clone()
             && !resend_first
-            && (carry != Carry::ReadToEnd
-                || !self.chain_gap() && answer_decides(Some(pending.kept_ms)))
+            && (carry != Carry::ReadToEnd || answer_decides(Some(pending.kept_ms)))
         {
             tx.delete(key::PENDING_EFFECT)?;
             self.state.pending_effect = None;
@@ -1493,7 +1500,6 @@ impl App {
                 self.attempts_dropped(&Batch::from_body(pending.body.clone())?, to, tx)?;
             }
         }
-        let retained = self.kept_batches().await?;
         for (id, pending) in &retained {
             let kept = Batch::from_body(pending.body.clone())?;
             // The chain holds the batch ID its bytes carry, which signing it again changed;
@@ -1509,9 +1515,10 @@ impl App {
             // A batch never sent has no answer to wait for: it is signed again for the new
             // generation, and sent as a first send, its old bytes never resent.
             let never_sent = pending.kept_ms.is_none();
+            // Past its window the chain may have forgotten the batch's ID: it stays as it is,
+            // and the ordinary resume settles it from shared evidence or drops it, one commit
+            // each (Dispatch spec 12.5 "Kept batches").
             if carry != Carry::AfterLoss && !never_sent && !answer_decides(pending.kept_ms) {
-                self.kept_batch_dropped_from(id, pending, &kept, Some(&retained), tx)
-                    .await?;
                 continue;
             }
             // A displaced record replacement only needs its original answer. A lost
@@ -1532,17 +1539,10 @@ impl App {
                     .await?;
                 continue;
             }
-            if !attempts_in(&kept).is_empty() && self.reconcile_mode() {
-                let dropped = super::batch::PendingBatch {
-                    kept_ms: if carry == Carry::ReadToEnd && self.chain_gap() {
-                        pending.kept_ms
-                    } else {
-                        None
-                    },
-                    ..pending.clone()
-                };
-                self.kept_batch_dropped_from(id, &dropped, &kept, Some(&retained), tx)
-                    .await?;
+            // No attempt is signed in reconcile mode (Dispatch spec 12.4): the batch stays as
+            // it is, and the ordinary resume drops it while the app may not attempt, or sends
+            // it as a first send would once it may, one commit each.
+            if attempts && self.reconcile_mode() {
                 continue;
             }
             let signed = self.sign_ops(ops, None)?;
@@ -1618,6 +1618,27 @@ impl App {
             )?;
         }
         Ok(())
+    }
+
+    /// Whether a continuity gap may hide whether the old service applied a batch the app
+    /// sent: its chain continued from a checkpoint, which no reconciliation proves continuous
+    /// (Dispatch spec 8.3), either now or since a reconciliation ended. Kept batches then go
+    /// again unchanged first, as when the old feed wasn't read to its end (Dispatch spec 12.5
+    /// "Kept batches"). With nothing sent kept, no answer is hidden, and the mark goes.
+    async fn gap_hides_answers(
+        &self,
+        retained: &[([u8; 16], super::batch::PendingBatch)],
+        tx: &mut Tx,
+    ) -> Result<bool, AppError> {
+        let sent = self.state.pending_effect.is_some()
+            || retained
+                .iter()
+                .any(|(_, pending)| pending.kept_ms.is_some());
+        if !sent {
+            tx.delete(key::GAP_CROSSED)?;
+            return Ok(false);
+        }
+        Ok(self.chain_gap() || self.reader().exists(key::GAP_CROSSED).await?)
     }
 
     /// Whether the old service's chain, as the app verified it, holds batch `id`.

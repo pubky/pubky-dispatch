@@ -111,7 +111,9 @@ pub enum KeptBatchDrop {
         /// The error code.
         code: String,
     },
-    /// Dropped before it was ever sent: never applied
+    /// Dropped never applied: before it was ever sent, or after a resend's `409
+    /// stale_generation` showed the service never applied it, when the app may not sign
+    /// an `attempt` in it again (Dispatch spec 12.4, 12.5 "Kept batches")
     /// ([`super::AppEvent::KeptBatchDropped`]).
     Unsent,
     /// Dropped after a send whose answer can't tell whether it was applied, such as one
