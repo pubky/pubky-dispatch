@@ -1514,12 +1514,12 @@ impl Signer {
                             &self.state.install,
                             mark.as_ref(),
                             mark_prev,
+                        ) || found.taken_over(
+                            &self.state.install,
+                            mark.as_ref(),
+                            mark_prev,
                         ) {
-                            return self
-                                .handover_conflict_alarm(found.identity_doc.version())
-                                .await;
-                        } else if found.taken_over(&self.state.install, mark.as_ref(), mark_prev) {
-                            return self.managed_by(found.identity_doc.body().signer).await;
+                            return self.handover_conflict_alarm(&found.identity_doc).await;
                         } else {
                             false
                         }
