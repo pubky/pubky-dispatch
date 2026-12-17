@@ -697,13 +697,16 @@ fn reopen(claim: &mut Claim) {
 /// holds nothing for (Dispatch spec 12.6 step 3, Dispatch wire 7.4.14): its attempts, marked
 /// `from_upload`, its deadline, its first attempt's owner as creator and the proof's time
 /// `at` as its last entry. `None` unless the view is SETTLED with every attempt `done` or
-/// `failed`.
+/// `failed` and one of them `done`: a claim is SETTLED only once an attempt is done (Dispatch
+/// spec 10.2), so a view without one would rebuild a tombstone no attempt settled, which
+/// refuses every later attempt on the obligation.
 pub fn tombstone_from_proof(view: &ClaimView, at: u64) -> Option<Claim> {
     let finished = view
         .attempts
         .iter()
         .all(|a| matches!(a.outcome, Outcome::Done | Outcome::Failed));
-    if view.status != ClaimStatus::Settled || view.attempts.is_empty() || !finished {
+    let done = view.attempts.iter().any(|a| a.outcome == Outcome::Done);
+    if view.status != ClaimStatus::Settled || !done || !finished {
         return None;
     }
     let attempts: Vec<Attempt> = view
