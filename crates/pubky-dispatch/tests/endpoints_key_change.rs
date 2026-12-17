@@ -1041,6 +1041,7 @@ async fn cursors_at(replay: &Replay, seq: i64) {
 /// checkpoint (Dispatch wire 7.4.4): the checkpoint and the head under `key`, then the core
 /// verifier from the checkpoint over every stub after it, and the end of the feed. The
 /// generations of the stubs verified.
+#[allow(clippy::panic)]
 fn continue_from_checkpoint(page: &Value, key: &[u8; 32]) -> Vec<u64> {
     let identity = alice_key().public();
     let checkpoint = SignedHead::from_value(&page["checkpoint"]).expect("a checkpoint");

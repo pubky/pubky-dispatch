@@ -54,6 +54,26 @@ pub(super) fn write_answer(proofs: &[&SignedDoc], head: &[u8]) -> Result<Vec<u8>
     Ok(body)
 }
 
+/// A version [`Service::chain_delivery`] takes: `doc`, replacing `previous`, and `joining`, the
+/// App IDs the enrollments held that are kept for good from it, those of a key change in
+/// place's generation (Dispatch wire 3.7), none for every other delivery.
+struct Delivered<'a> {
+    previous: Option<&'a IdentityDoc>,
+    doc: &'a IdentityDoc,
+    joining: &'a [[u8; 16]],
+}
+
+impl<'a> Delivered<'a> {
+    /// `doc`, replacing `previous`, with no App ID joining.
+    fn new(previous: Option<&'a IdentityDoc>, doc: &'a IdentityDoc) -> Self {
+        Self {
+            previous,
+            doc,
+            joining: &[],
+        }
+    }
+}
+
 /// The proof and head produced when a new identity document is chained (Dispatch wire 7.4.2).
 struct AppliedIdentity {
     proof: SignedDoc,
@@ -226,7 +246,7 @@ impl Service {
                 self.chain_recovery(txn, signer, recovery_from, time_ms)
                     .await?;
                 let mut answer = self
-                    .chain_delivery(txn, signer, None, &doc, &[], trusted, time_ms)
+                    .chain_delivery(txn, signer, Delivered::new(None, &doc), trusted, time_ms)
                     .await?
                     .into_answer()?;
                 answer.starts_generation = true;
@@ -256,7 +276,7 @@ impl Service {
             }
             Ok(Delivery::New(None)) => {
                 let mut answer = self
-                    .chain_delivery(txn, signer, held, &doc, &[], trusted, time_ms)
+                    .chain_delivery(txn, signer, Delivered::new(held, &doc), trusted, time_ms)
                     .await?
                     .into_answer()?;
                 // An account's first document starts its first generation (Dispatch wire 7.3,
@@ -406,7 +426,11 @@ impl Service {
                 .await
                 .map_err(|e| store_error(&e))?;
         }
-        self.chain_delivery(txn, &current, held, doc, &held_revoked, trusted, time_ms)
+        let delivered = Delivered {
+            joining: &held_revoked,
+            ..Delivered::new(held, doc)
+        };
+        self.chain_delivery(txn, &current, delivered, trusted, time_ms)
             .await
     }
 
@@ -492,7 +516,7 @@ impl Service {
         .map_err(|e| store_error(&e))?;
         self.chain_recovery(txn, signer, recovery_from, time_ms)
             .await?;
-        self.chain_delivery(txn, signer, None, doc, &[], trusted, time_ms)
+        self.chain_delivery(txn, signer, Delivered::new(None, doc), trusted, time_ms)
             .await
     }
 
@@ -519,12 +543,15 @@ impl Service {
         &self,
         txn: &mut AccountTxn,
         signer: &ServiceSigner,
-        previous: Option<&IdentityDoc>,
-        doc: &IdentityDoc,
-        joining: &[[u8; 16]],
+        delivered: Delivered<'_>,
         trusted: bool,
         time_ms: u64,
     ) -> Result<AppliedIdentity, ApiError> {
+        let Delivered {
+            previous,
+            doc,
+            joining,
+        } = delivered;
         let failure = |_| ApiError::unavailable("7.6: a temporary failure");
         let seq = txn.next_seq().map_err(|e| store_error(&e))?;
         let item_bytes = doc.signed().doc_bytes().map_err(failure)?;
