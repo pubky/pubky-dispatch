@@ -2586,7 +2586,14 @@ async fn test_hand_over_read_back_conflict_stays_an_alarm_until_the_homeserver_i
         let (mut new, store, vault, mark) =
             take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
                 conflict = mark.version() + 2;
-                other_install_backup(&key, mark, conflict, created, &cert, [0xee; 32])
+                other_install_backup(
+                    &key,
+                    mark,
+                    conflict,
+                    created,
+                    std::slice::from_ref(&cert),
+                    [0xee; 32],
+                )
             })
             .await;
         let alert = Alert::Equivocation {
@@ -2646,7 +2653,14 @@ async fn test_hand_over_read_back_conflict_gives_way_to_a_later_take_over() {
     let (mut new, _store, _vault, mark) =
         take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
             created_at = created;
-            other_install_backup(&key, mark, mark.version() + 2, created, &cert, [0xee; 32])
+            other_install_backup(
+                &key,
+                mark,
+                mark.version() + 2,
+                created,
+                std::slice::from_ref(&cert),
+                [0xee; 32],
+            )
         })
         .await;
     new.resume().await.unwrap_err();
@@ -2657,7 +2671,7 @@ async fn test_hand_over_read_back_conflict_gives_way_to_a_later_take_over() {
             &mark,
             mark.version() + 3,
             created_at,
-            &cert,
+            std::slice::from_ref(&cert),
             [0xdd; 32],
         ),
     );
