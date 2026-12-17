@@ -92,6 +92,15 @@ fn unplaced() -> AppError {
     Refusal::NotNow("the old service's list writes cannot yet be ordered".into()).into()
 }
 
+/// Why a list write an import showed applied in an earlier generation waits: a list read of a
+/// later generation covers it (`App::apply_list_change`).
+const READ_OWED: &str = "an earlier generation's list write waits for a newer list read";
+
+/// Whether `error` is the wait a list read of the current generation ends.
+pub(super) fn needs_list_read(error: &AppError) -> bool {
+    matches!(error.unkept(), AppError::Refused(Refusal::NotNow(why)) if why == READ_OWED)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum OldWrite {
     Covered,
@@ -421,7 +430,15 @@ impl App {
             tx.delete(&key.local_key())?;
             return Ok(());
         }
-        let applies = self.after_list_observations(position, full, previous)?;
+        let applies = match self.after_list_observations(position, full, previous) {
+            // Nothing the app holds orders it: a list read of a later generation covers it
+            // above, and `App::receive` makes that read (Dispatch spec 12.5 "Kept batches").
+            Err(_) if matches!(placement, ListPlacement::Generation(g) if g < self.state.meta.generation) =>
+            {
+                return Err(Refusal::NotNow(READ_OWED.into()).into());
+            }
+            result => result?,
+        };
         // A removal seen at the new service is left out of a provider loss's owed list upload
         // even when a complete read already covers it: the read took the lists as they were
         // then, and the upload must not put the entry back. Leaving out only narrows (Dispatch

@@ -6692,6 +6692,49 @@ async fn test_unseen_move_sends_a_kept_batch_again_and_its_conflict_shows_it_app
 }
 
 #[tokio::test]
+async fn test_unseen_move_reads_the_lists_to_settle_an_imported_kept_peer() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let permissions = [Permission::ListsRead, Permission::ListsManage];
+    let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
+    let mut app = join_on(&w, &router, store, w.protocol.clone(), &permissions).await;
+    // The client's own list read leaves a generation-1 position, which an import's answer
+    // can't be ordered against. The host never reads the lists.
+    app.receive(None).await.unwrap();
+    let read = app.list_cutoff().await.unwrap().flatten();
+    assert_eq!(read.map(|position| position.generation), Some(1));
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.submit_batch(kept_peer_batch(carol)).await.is_err());
+    let n_key = next_key();
+    let next = w.dispatch.import_into_at(n_key.to_bytes(), NEXT);
+    router.add(NEXT, &next);
+    let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+    publish_at(&w, &next, inbox, 2, None);
+    app.refresh_identity().await.unwrap();
+    // A list read that fails is the call's error, and nothing is settled.
+    next.fail_next(Fault::Unreachable {
+        path: "allow".into(),
+        after: 0,
+    });
+    let error = app.receive(None).await.unwrap_err();
+    assert!(!matches!(error.unkept(), AppError::Refused(_)), "{error:?}");
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+
+    let report = app.receive(None).await.unwrap();
+    assert!(has(&report.events, |e| matches!(
+        e,
+        AppEvent::KeptBatchApplied { .. }
+    )));
+    assert!(app.kept_batches().await.unwrap().is_empty());
+    let read = app.list_cutoff().await.unwrap().flatten();
+    assert_eq!(read.map(|position| position.generation), Some(2));
+    assert_eq!(allow_ops_for(&next.applied(), carol), 0);
+    assert!(app.admits(&carol).await.unwrap());
+}
+
+#[tokio::test]
 async fn test_unseen_move_after_a_lost_reply_grant_answer_keeps_receiving() {
     // A reply grant applied at the old service, its answer lost, then a move the app never
     // saw frozen: the conflict on resend shows it applied but at no position the app can

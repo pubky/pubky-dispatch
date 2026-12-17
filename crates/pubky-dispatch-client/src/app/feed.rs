@@ -448,6 +448,33 @@ impl App {
                         .await
                 }
             };
+            // A list write an import showed applied in an earlier generation waits for a list
+            // read of a later one, which covers it: an app that may read the lists makes that
+            // read itself, once a call, and goes on; a read that fails is the call's error
+            // (Dispatch spec 12.5 "Kept batches": its effect is read from the current state).
+            let result = match result {
+                Err(error)
+                    if super::list_settlement::needs_list_read(&error)
+                        && self.state.cert.has_permission(Permission::ListsRead) =>
+                {
+                    match self.allow_list().await {
+                        Err(error) => Err(error),
+                        Ok(_) => {
+                            let again = self
+                                .receive_once(None, &budget, &mut admission_declined)
+                                .await;
+                            match self.take_over(again).await {
+                                TakeOver::Done(result) => result,
+                                TakeOver::ReadAgain => {
+                                    self.receive_once(None, &budget, &mut admission_declined)
+                                        .await
+                                }
+                            }
+                        }
+                    }
+                }
+                result => result,
+            };
             // A reopening outside a read is tried whenever it is asked for.
             self.reopen_failures = 0;
             if result.is_err() {
