@@ -1997,6 +1997,76 @@ async fn test_hand_over_waits_for_a_pending_revocation() {
 }
 
 #[tokio::test]
+async fn test_hand_over_waits_for_an_earlier_time_no_version_carries() {
+    // The version removing an app is signed from the time first picked; the user then picks an
+    // earlier one, and the signed version is delivered. The sealed records carry picks only
+    // for listed apps, so no hand-over until a version carries the earlier time; one run signs
+    // it, and the new signer, the Dispatch and the Homeserver hold it (Dispatch spec 12.2;
+    // Dispatch wire 3.12).
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let other = App::with_keys(
+        AppKeys::from_secrets([5; 32], [6; 32]),
+        &["notes"],
+        None,
+        [8; 32],
+    );
+    let other_id = approved(&world, &mut s.old, &other).await.app_id();
+    let day = 86_400_000;
+    world.clock.advance_ms(day);
+    let (first, earlier) = (START_MS + day - 3_600_000, START_MS + day / 2);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    s.old
+        .revoke(other_id, Some(first), confirmed())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        s.old
+            .revoke(other_id, Some(earlier), confirmed())
+            .await
+            .unwrap_err(),
+        Refusal::FlowInProgress.into()
+    );
+    s.old.resume().await.unwrap();
+    let removed_from = |doc: &IdentityDoc| {
+        doc.body()
+            .removed
+            .iter()
+            .find(|r| r.app_id == other_id)
+            .map(|r| r.distrust_from)
+    };
+    assert_eq!(
+        removed_from(&world.dispatch.identity_doc().unwrap()),
+        Some(first)
+    );
+    assert_eq!(
+        s.old
+            .hand_over_to(s.app_id(), confirmed())
+            .await
+            .unwrap_err(),
+        Refusal::RevocationOwed.into()
+    );
+    s.old.run_due().await.unwrap();
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let new = Signer::receive_hand_over(world.env(store), &s.target, empty_vault())
+        .await
+        .unwrap();
+    assert_eq!(
+        removed_from(&new.identity_doc().unwrap().unwrap()),
+        Some(earlier)
+    );
+    assert_eq!(
+        removed_from(&world.dispatch.identity_doc().unwrap()),
+        Some(earlier)
+    );
+    assert_eq!(removed_from(&world.published().unwrap()), Some(earlier));
+}
+
+#[tokio::test]
 async fn test_hand_over_abort_detects_competing_take_over_backup_on_same_prev() {
     // Faulty Dispatch answers 200 to both take-over (v+1) and abort (v+2), both built on the
     // handed-over version v. When the new signer's backup (v+1, prev = hash(v)) is already on

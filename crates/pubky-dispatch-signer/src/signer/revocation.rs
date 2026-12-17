@@ -941,7 +941,7 @@ pub(super) fn remove_from_document(body: &mut IdentityBody, removing: &[RemovedA
 /// time: a revocation asked for again, with an earlier time, once the version removing the
 /// app was signed. The next version takes them: it only ever trusts the app less
 /// (Dispatch spec 12.2).
-fn earlier_picks(state: &SignerState, newest: &IdentityDoc) -> Vec<RemovedApp> {
+pub(super) fn earlier_picks(state: &SignerState, newest: &IdentityDoc) -> Vec<RemovedApp> {
     state
         .revoking
         .iter()
