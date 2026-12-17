@@ -454,15 +454,7 @@ impl App {
         {
             return Ok(());
         }
-        // Lists too large for one commit are tried again a day later, not at every read.
-        // The day is judged on the highest service time verified, which every read's page
-        // moves on: at most one read later than a fresh time would, and no request of its
-        // own.
-        if let Some(at) = reader.get::<u64>(LISTS_TOO_LARGE).await?
-            && self
-                .highest_service_time()
-                .is_none_or(|now| now < at.saturating_add(LISTS_TOO_LARGE_RETRY_MS))
-        {
+        if self.lists_too_large_lately().await? {
             return Ok(());
         }
         let cursor = self.state.cursor;
@@ -470,6 +462,21 @@ impl App {
         self.note_deny_gap(cursor.generation, cursor.seq, &mut tx)
             .await?;
         self.commit(tx).await
+    }
+
+    /// Whether the lists were too large for one commit less than [`LISTS_TOO_LARGE_RETRY_MS`]
+    /// ago: the reads fetch them again a day later, not at every read. The day is judged on
+    /// the highest service time verified, which every read's page moves on: at most one read
+    /// later than a fresh time would, and no request of its own.
+    pub(crate) async fn lists_too_large_lately(&self) -> Result<bool, AppError> {
+        Ok(self
+            .reader()
+            .get::<u64>(LISTS_TOO_LARGE)
+            .await?
+            .is_some_and(|at| {
+                self.highest_service_time()
+                    .is_none_or(|now| now < at.saturating_add(LISTS_TOO_LARGE_RETRY_MS))
+            }))
     }
 
     /// The copy of the lists replaced from `list`, the answer just read, in one commit: too

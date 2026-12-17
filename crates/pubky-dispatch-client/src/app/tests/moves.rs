@@ -6735,6 +6735,187 @@ async fn test_unseen_move_reads_the_lists_to_settle_an_imported_kept_peer() {
 }
 
 #[tokio::test]
+async fn test_unseen_move_list_read_too_large_to_keep_is_not_fetched_at_every_read() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
+    let permissions = [Permission::ListsRead, Permission::ListsManage];
+    let held = Arc::clone(&store) as Arc<dyn StateStore>;
+    let mut app = join_on(&w, &router, held, w.protocol.clone(), &permissions).await;
+    app.receive(None).await.unwrap();
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.submit_batch(kept_peer_batch(carol)).await.is_err());
+    let n_key = next_key();
+    let next = w.dispatch.import_into_at(n_key.to_bytes(), NEXT);
+    router.add(NEXT, &next);
+    let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+    publish_at(&w, &next, inbox, 2, None);
+    app.refresh_identity().await.unwrap();
+    store.refuse_puts_as_too_large(Some(crate::app::admission::LIST_POSITION.as_bytes()));
+    let reads = || {
+        router
+            .log()
+            .iter()
+            .filter(|line| line.starts_with("GET") && line.contains("/allow"))
+            .count()
+    };
+    let error = app.receive(None).await.unwrap_err();
+    assert!(
+        matches!(error.unkept(), AppError::Store(StoreError::TooLarge { .. })),
+        "{error:?}"
+    );
+    let before = reads();
+    for _ in 0..3 {
+        assert!(app.receive(None).await.is_err());
+    }
+    assert_eq!(reads(), before, "{:?}", router.log());
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+}
+
+/// The app denies dave and reads the lists; its keep of carol applies with its answer lost;
+/// then a move the app never saw frozen, to a faulty import that keeps dave and lost his
+/// denial. The app is left in `store` to follow it.
+async fn denied_peer_lost_by_an_unseen_move(
+    store: Arc<dyn StateStore>,
+) -> (World, Router, Arc<ScriptedDispatch>, [u8; 32]) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let permissions = [
+        Permission::ListsRead,
+        Permission::ListsManage,
+        Permission::ReplyAdd,
+    ];
+    let mut app = join_on(&w, &router, store, w.protocol.clone(), &permissions).await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    app.deny(&dave).await.unwrap();
+    app.receive(None).await.unwrap();
+    let read = app.list_cutoff().await.unwrap().flatten();
+    assert_eq!(read.map(|position| position.generation), Some(1));
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.submit_batch(kept_peer_batch(carol)).await.is_err());
+    let n_key = next_key();
+    let next = w.dispatch.import_into_at(n_key.to_bytes(), NEXT);
+    router.add(NEXT, &next);
+    let row = |who: &[u8; 32]| json!({"pubky": pubky_dispatch_core::enc::pubky_id(who), "kept": true, "reply": null});
+    let mut peers = [carol, dave];
+    peers.sort_by_key(pubky_dispatch_core::enc::pubky_id);
+    next.lock().allow = Some(json!({
+        "peers": [row(&peers[0]), row(&peers[1])], "deny": [], "flagged": [], "invite_codes": [],
+    }));
+    let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+    publish_at(&w, &next, inbox, 2, None);
+    app.refresh_identity().await.unwrap();
+    (w, router, next, dave)
+}
+
+fn deny_puts(next: &ScriptedDispatch, pubky: [u8; 32]) -> usize {
+    next.applied()
+        .iter()
+        .filter(|op| matches!(op.body().kind, OpKind::DenyPut { pubky: p } if p == pubky))
+        .count()
+}
+
+#[tokio::test]
+async fn test_unseen_move_compares_the_lists_before_the_read_that_settles_a_list_write() {
+    // The kept batch on carol waits for a list read of generation 2, which would replace the
+    // copy the move compares: the comparison runs first, on the copy from before the move,
+    // so dave's denial goes back and the kept peer the app never saw is shown. Carol, whom
+    // the app's own kept batch writes, is left to that batch (Dispatch spec 12.5 step 4).
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, next, dave) =
+        denied_peer_lost_by_an_unseen_move(Arc::clone(&store) as Arc<dyn StateStore>).await;
+    let mut app = App::load(
+        router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        app_keys("wallet").app_id_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        events.extend(app.receive(None).await.unwrap().events);
+    }
+    assert!(
+        has(&events, |e| matches!(
+            e,
+            AppEvent::ListsDiffer {
+                added: 1,
+                unverified_kept_peers: 1,
+                withdrawn_codes: 0
+            }
+        )),
+        "{events:?}"
+    );
+    assert_eq!(deny_puts(&next, dave), 1);
+    assert!(app.kept_batches().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_unseen_move_list_comparison_survives_a_crash_at_each_commit() {
+    // Stopped at any commit of the reads that follow the move and settle the kept batch,
+    // and started again: dave's denial goes back once.
+    let commits = {
+        let inner = Arc::new(MemoryStore::new());
+        let (w, router, _, _) =
+            denied_peer_lost_by_an_unseen_move(Arc::clone(&inner) as Arc<dyn StateStore>).await;
+        let counting = Arc::new(FaultStore::new(
+            inner as Arc<dyn StateStore>,
+            StoreFault::None,
+        ));
+        let env = router.env(&w, Arc::clone(&counting) as Arc<dyn StateStore>);
+        let id = app_keys("wallet").app_id_bytes();
+        let mut app = App::load(env, w.protocol.clone(), World::config(), id)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            app.receive(None).await.unwrap();
+        }
+        counting.commits()
+    };
+    for stop_after in [false, true] {
+        for n in 1..=commits {
+            let inner = Arc::new(MemoryStore::new());
+            let (w, router, next, dave) =
+                denied_peer_lost_by_an_unseen_move(Arc::clone(&inner) as Arc<dyn StateStore>).await;
+            let fault = Arc::new(FaultStore::new(
+                Arc::clone(&inner) as Arc<dyn StateStore>,
+                if stop_after {
+                    StoreFault::StopAfter(n)
+                } else {
+                    StoreFault::StopBefore(n)
+                },
+            ));
+            let id = app_keys("wallet").app_id_bytes();
+            let env = router.env(&w, Arc::clone(&fault) as Arc<dyn StateStore>);
+            if let Ok(mut app) = App::load(env, w.protocol.clone(), World::config(), id).await {
+                for _ in 0..3 {
+                    let _ = app.receive(None).await;
+                }
+            }
+            let env = router.env(&w, Arc::clone(&inner) as Arc<dyn StateStore>);
+            let mut app = App::load(env, w.protocol.clone(), World::config(), id)
+                .await
+                .unwrap();
+            for _ in 0..3 {
+                app.receive(None)
+                    .await
+                    .unwrap_or_else(|e| panic!("restart after commit {n} ({stop_after}): {e}"));
+            }
+            assert_eq!(deny_puts(&next, dave), 1, "commit {n} ({stop_after})");
+            assert!(app.kept_batches().await.unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_unseen_move_after_a_lost_reply_grant_answer_keeps_receiving() {
     // A reply grant applied at the old service, its answer lost, then a move the app never
     // saw frozen: the conflict on resend shows it applied but at no position the app can

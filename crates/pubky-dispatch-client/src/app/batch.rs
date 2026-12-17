@@ -645,7 +645,7 @@ impl App {
     /// [`App::submit_new`], keeping the batch unsent when batches kept from earlier calls
     /// are ahead of it: `behind` is then the error the call returns around the kept batch
     /// ([`Refusal::KeptBatchesAhead`], or the `410 moved` the oldest kept batch got).
-    async fn submit_new_behind(
+    pub(super) async fn submit_new_behind(
         &mut self,
         batch: OpBatch,
         behind: Option<AppError>,

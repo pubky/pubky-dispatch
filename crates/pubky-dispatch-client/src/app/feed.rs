@@ -450,12 +450,14 @@ impl App {
             };
             // A list write an import showed applied in an earlier generation waits for a list
             // read of a later one, which covers it: an app that may read the lists makes that
-            // read itself, once a call, and goes on; a read that fails is the call's error
-            // (Dispatch spec 12.5 "Kept batches": its effect is read from the current state).
+            // read itself, once a call, and goes on; a read that fails is the call's error,
+            // and lists too large to keep are fetched again only a day later (Dispatch spec
+            // 12.5 "Kept batches": its effect is read from the current state).
             let result = match result {
                 Err(error)
                     if super::list_settlement::needs_list_read(&error)
-                        && self.state.cert.has_permission(Permission::ListsRead) =>
+                        && self.state.cert.has_permission(Permission::ListsRead)
+                        && !self.lists_too_large_lately().await? =>
                 {
                     match self.allow_list().await {
                         Err(error) => Err(error),

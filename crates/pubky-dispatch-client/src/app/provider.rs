@@ -1838,7 +1838,24 @@ impl App {
             return Ok(());
         }
         // Batches kept from an earlier pass go first, so the lists are compared after them.
-        self.resume_batches().await?;
+        // One that waits for a list read of this generation stays kept: the copy is compared
+        // as it was before the move, which that read would replace, without the entries kept
+        // batches still write, which their own answers settle, and what the comparison
+        // writes is kept behind them (Dispatch spec 12.5 step 4, "Kept batches").
+        let waiting = match self.resume_batches().await {
+            Err(error) if super::list_settlement::needs_list_read(&error) => Some(error),
+            result => result.map(|()| None)?,
+        };
+        let mut owed = std::collections::BTreeSet::new();
+        for (_, pending) in self.kept_batches().await? {
+            for (_, kind) in ops_of(&Batch::from_body(pending.body)?) {
+                if let Some((list_key, _)) = super::list_settlement::ListKey::change(&kind) {
+                    owed.insert(list_key.local_key());
+                }
+            }
+        }
+        let kept_owed =
+            |pubky: &[u8; 32]| owed.contains(&super::admission::allow_key(PeerReason::Kept, pubky));
         let result = self.client.allow().await;
         let held = match self.take(result).await {
             Ok(held) => held,
@@ -1852,7 +1869,12 @@ impl App {
         if manage {
             // Deny entries go first: the batches stop at the first refusal, so a kept peer
             // the copy also denies never lands before its deny entry (Dispatch spec 12.5 step 4).
-            for pubky in copy.deny.iter().filter(|p| !held.deny.contains(p)) {
+            let deny_owed = |pubky: &[u8; 32]| owed.contains(&super::admission::deny_key(pubky));
+            for pubky in copy
+                .deny
+                .iter()
+                .filter(|p| !held.deny.contains(p) && !deny_owed(p))
+            {
                 ops.push(OpKind::DenyPut { pubky: *pubky });
                 added = added.saturating_add(1);
             }
@@ -1866,7 +1888,7 @@ impl App {
                 }
             }
             for pubky in &copy.kept {
-                if kept.remove(pubky) || restored.contains(pubky) {
+                if kept.remove(pubky) || restored.contains(pubky) || kept_owed(pubky) {
                     continue;
                 }
                 ops.push(OpKind::AllowPut {
@@ -1875,6 +1897,7 @@ impl App {
                 });
                 added = added.saturating_add(1);
             }
+            kept.retain(|pubky| !kept_owed(pubky));
             unverified = u64::try_from(kept.len()).unwrap_or(u64::MAX);
         }
         let mut withdrawn = 0u64;
@@ -1899,18 +1922,34 @@ impl App {
             unverified_kept_peers: unverified,
             withdrawn_codes: withdrawn,
         });
-        self.submit_ops(ops).await
+        self.submit_ops(ops, waiting).await
     }
 
     /// Send `ops` in batches of at most eight, each signed once and kept before it is
     /// first sent (Dispatch wire 2.1): one whose answer is lost goes again, the same bytes,
-    /// before any later write ([`App::submit_batch`]).
-    pub(crate) async fn submit_ops(&mut self, ops: Vec<OpKind>) -> Result<(), AppError> {
+    /// before any later write ([`App::submit_batch`]). With a kept batch `waiting` for a
+    /// list read, each is kept unsent behind it instead.
+    async fn submit_ops(
+        &mut self,
+        ops: Vec<OpKind>,
+        waiting: Option<AppError>,
+    ) -> Result<(), AppError> {
         for chunk in ops.chunks(MAX_BATCH_ENTRIES) {
             let batch = chunk
                 .iter()
                 .fold(OpBatch::new(), |batch, op| batch.op(op.clone()));
-            self.submit_batch(batch).await?;
+            match &waiting {
+                None => {
+                    self.submit_batch(batch).await?;
+                }
+                Some(error) => match self
+                    .submit_new_behind(batch, Some(error.clone()), None)
+                    .await
+                {
+                    Ok(_) | Err(AppError::Kept { .. }) => {}
+                    Err(error) => return Err(error),
+                },
+            }
         }
         Ok(())
     }
