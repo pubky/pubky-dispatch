@@ -22,6 +22,9 @@ pub struct ChainRetention {
 /// A kept chain stub as the sweep reads it: no document and no envelope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeptStub {
+    /// The generation it was chained under, its envelope's `generation`: an earlier one of
+    /// the current sequence for a stub a key change in place continued (Dispatch spec 12.5).
+    pub generation: u64,
     /// Its `seq`.
     pub seq: u64,
     /// The service time it was chained at, its envelope's `server_time`.
@@ -45,7 +48,7 @@ pub(super) fn decode_checkpoint(bytes: &[u8]) -> Result<SignedHead, StoreError> 
 /// after and the limit as `$1` to `$3`: a range scan of the chain's primary key, which holds
 /// the current sequence only (Dispatch spec 12.5), so it reads `limit` rows whatever
 /// generations wrote them.
-pub const KEPT_STUBS: &str = "SELECT seq, server_time_ms, chain_hash FROM chain_items \
+pub const KEPT_STUBS: &str = "SELECT generation, seq, server_time_ms, chain_hash FROM chain_items \
      WHERE account_id = $1 AND seq > $2 ORDER BY seq LIMIT $3";
 
 impl AccountTxn {
@@ -99,6 +102,7 @@ impl AccountTxn {
             .map(|row| {
                 let hash: Vec<u8> = row.try_get("chain_hash")?;
                 Ok(KeptStub {
+                    generation: from_db(row.try_get("generation")?, "generation")?,
                     seq: from_db(row.try_get("seq")?, "seq")?,
                     server_time_ms: from_db(row.try_get("server_time_ms")?, "server_time_ms")?,
                     chain_hash: hash32(&hash, "chain_hash")?,

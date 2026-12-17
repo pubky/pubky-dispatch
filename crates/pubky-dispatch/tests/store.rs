@@ -2127,3 +2127,50 @@ async fn test_store_stub_hash_at_reads_the_held_stub() {
     }
     fx.finish().await;
 }
+
+#[tokio::test]
+async fn test_store_kept_stubs_name_their_own_generation() {
+    // After a key change in place the chain holds stubs of more than one generation of the
+    // sequence; each kept stub names the generation it was chained under, which a checkpoint
+    // at it carries (Dispatch spec 12.5; wire 10.5).
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    sqlx::query("UPDATE accounts SET generation = 2, last_seq = 3 WHERE id = $1")
+        .bind(ID_A)
+        .execute(&mut conn)
+        .await
+        .expect("continued sequence");
+    for (generation, seq) in [(1i64, 1i64), (1, 2), (2, 3)] {
+        sqlx::query(
+            "INSERT INTO chain_items (account_id, generation, seq, item_type, envelope, \
+             chain_hash, server_time_ms) VALUES ($1, $2, $3, 'op', '\\x7b7d', $4, 0)",
+        )
+        .bind(ID_A)
+        .bind(generation)
+        .bind(seq)
+        .bind([1u8; 32].as_slice())
+        .execute(&mut conn)
+        .await
+        .expect("chain item");
+    }
+    conn.close().await.expect("close");
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    let kept: Vec<(u64, u64)> = txn
+        .kept_stubs(0, 8)
+        .await
+        .expect("kept")
+        .iter()
+        .map(|stub| (stub.generation, stub.seq))
+        .collect();
+    assert_eq!(kept, [(1, 1), (1, 2), (2, 3)]);
+    drop(txn);
+    fx.finish().await;
+}
