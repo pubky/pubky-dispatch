@@ -50,10 +50,11 @@ actor MemoryHomeserver: HostHomeserver {
 }
 
 private func refusal(_ kind: RefusalKind, toApp: Data? = nil, stop: KeyRecoveryStopKind? = nil,
-                     measurements: RefusalMeasurements? = nil, scopes: [String]? = nil) -> SignerFfiError {
+                     measurements: RefusalMeasurements? = nil, scopes: [String]? = nil,
+                     step: AppRequestStepKind? = nil, reason: RefusalReason? = nil) -> SignerFfiError {
     .Refused(kind: kind, sinceMs: nil, version: nil, toApp: toApp, install: nil,
              stop: stop, measurements: measurements, alert: nil,
-             scopes: scopes.map { UnownedScopes(names: $0) })
+             scopes: scopes.map { UnownedScopes(names: $0) }, step: step, reason: reason, path: nil)
 }
 
 private func service(_ kind: ServiceFailure, status: UInt16? = nil, authenticated: Bool,
@@ -69,6 +70,10 @@ private func expected(_ sample: SampleFailure) -> SignerFfiError {
     switch sample {
     case .clockOff: return refusal(.clockOff, measurements: .clockOff(deviceMs: 5, serviceMs: 9))
     case .handingOver: return refusal(.handingOver, toApp: Data(repeating: 3, count: 16))
+    case .appLimit: return refusal(.appRequest, step: .appLimit,
+                                   reason: RefusalReason(protocol: nil, reason: fixtureText))
+    case .removedApp: return refusal(.appRequest, step: .removedApp,
+                                     reason: RefusalReason(protocol: nil, reason: fixtureText))
     case .keyRecovery: return refusal(.keyRecovery, stop: .serviceBehind,
                                       measurements: .serviceBehind(serviceVersion: 2, seenVersion: 4))
     case .storeTooLarge: return .Store(kind: .tooLarge, size: 13, cap: 12)
@@ -109,16 +114,23 @@ private func checkSampleFailures() {
 private func checkScopeTerms() throws {
     let terms = try scopeTerms(scopes: ["sample-a"])
     check(terms.keyed == ["sample-a"] && terms.permissions == ["claims.read"], "sample authority")
-    for (scope, wanted) in [("sample-b", refusal(.protocolRule)),
-                            (unowned, refusal(.unknownScopes, scopes: [unowned]))] {
+    let ruleBroken = "invalid: Dispatch wire 3.1: scopes: a scope that isn't a name or name:<sub>"
+    for (scope, wanted) in [
+        ("sample-b", refusal(.protocolRule,
+                             reason: RefusalReason(protocol: "sample", reason: "sample-b requires sample-a"))),
+        ("", refusal(.scopes, reason: RefusalReason(protocol: nil, reason: ruleBroken))),
+        (unowned, refusal(.unknownScopes, scopes: [unowned])),
+    ] {
         do {
             _ = try scopeTerms(scopes: [scope])
             check(false, "expected a scope refusal")
         } catch let failure as SignerFfiError {
             check(failure == wanted, "scope refusal for \(scope)")
-            // The field holds the name; the error's text never does.
-            check(!texts(failure).contains { $0.contains("private-label") },
-                  "a refused scope's name crossed in the error text")
+            // The fields hold the name and the rule's reason; the error's text holds neither.
+            for hidden in ["private-label", "requires", "Dispatch wire 3.1"] {
+                check(!texts(failure).contains { $0.contains(hidden) },
+                      "a refused scope's name or reason crossed in the error text")
+            }
         }
     }
 }
