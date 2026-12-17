@@ -275,6 +275,28 @@ async fn test_revocation_without_a_time_is_an_error_with_an_alert() {
 }
 
 #[tokio::test]
+async fn test_revocation_without_a_time_is_sent_again_when_the_dispatch_forgets_it() {
+    // The Dispatch answered the revocation without a time, then serves the app again, as when
+    // its database is set back. The next run revokes again, and removes the app at the new
+    // proof's time.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.revoke(id).unwrap();
+    world.dispatch.forget_removal_time(id);
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    world.dispatch.forget_removal(id);
+    assert!(!world.dispatch.app(&id).departed);
+    world.clock.advance_ms(DAY_MS);
+    signer.run_due().await.unwrap();
+    assert!(world.dispatch.app(&id).departed);
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert!(doc.listed_cert(&id).is_none());
+    assert_eq!(doc.body().removed[0].distrust_from, START_MS + DAY_MS);
+}
+
+#[tokio::test]
 async fn test_revocation_goes_out_when_the_backup_cant_be_read() {
     // The Homeserver is down, and the Dispatch's copy is this install's mark: no other install
     // took over there, so the revocation goes out. The removal waits for the Homeserver.
