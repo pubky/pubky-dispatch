@@ -254,12 +254,14 @@ pub fn sign_checkpoint(
 /// never a mix. A write that fails may have landed its rename without the directory sync, so
 /// nothing the store reads from a file counts as written before a directory sync covers it:
 /// a retry that finds its file in place repeats the sync before it reports success, writes
-/// the file again or is refused. The store removes stale temporary files and syncs its
-/// directories when it opens, before it reads the keys. Put the directory on a disk that
-/// database backups don't cover, and back up the service key on its own: losing it loses the
-/// key every client pinned.
+/// the file again or is refused, and the store syncs its directories when it opens, before it
+/// reads them. Put the directory on a disk that database backups don't cover, and back up
+/// the service key on its own: losing it loses the key every client pinned.
 ///
 /// One process at a time may use a directory.
+///
+/// Opening the store first removes the temporary files a crash before their rename left
+/// behind: only those its writer names, for a file it writes in that directory.
 #[derive(Clone)]
 pub struct FileKeyStore {
     inner: Arc<Inner>,
