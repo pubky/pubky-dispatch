@@ -176,6 +176,26 @@ pub(crate) async fn run_call_within<T: Send + 'static>(
     wait: Duration,
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, SignerFfiError> {
+    run_call_within_unless(wait, work, std::future::pending())
+        .await?
+        .ok_or(SignerFfiError::RuntimeUnavailable)
+}
+
+/// [`run_call`], except that while it waits for its place `stop` ending gives the call up
+/// with `None`, having started nothing. Only that wait is raced: work that got its place
+/// runs to its end.
+pub(crate) async fn run_call_unless<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+    stop: impl Future<Output = ()>,
+) -> Result<Option<T>, SignerFfiError> {
+    run_call_within_unless(BLOCKING_START_WAIT, work, stop).await
+}
+
+async fn run_call_within_unless<T: Send + 'static>(
+    wait: Duration,
+    work: impl Future<Output = T> + Send + 'static,
+    stop: impl Future<Output = ()>,
+) -> Result<Option<T>, SignerFfiError> {
     static RUNNING: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     let running = RUNNING
         .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(SIGNER_CALLS)))
@@ -183,8 +203,14 @@ pub(crate) async fn run_call_within<T: Send + 'static>(
     let work = OffWorkers::new(work);
     // One bound for the place and the thread together.
     let until = tokio::time::Instant::now() + wait;
-    let Ok(Ok(running)) = tokio::time::timeout_at(until, running.acquire_owned()).await else {
-        return Err(SignerFfiError::RuntimeUnavailable);
+    let place = tokio::time::timeout_at(until, running.acquire_owned());
+    let running = tokio::select! {
+        biased;
+        () = stop => return Ok(None),
+        place = place => match place {
+            Ok(Ok(running)) => running,
+            _ => return Err(SignerFfiError::RuntimeUnavailable),
+        },
     };
     let Some(work) = work.into_inner() else {
         return Err(SignerFfiError::RuntimeUnavailable);
@@ -198,6 +224,27 @@ pub(crate) async fn run_call_within<T: Send + 'static>(
         runtime.block_on(work)
     })
     .await
+    .map(Some)
+}
+
+/// Run `work`, which must end even when nobody waits for it, on a thread of its own, started
+/// for it alone: it never waits for a place or a blocking thread that other work holds.
+/// From a task on the runtime.
+#[cfg(feature = "sqlite-store")]
+pub(crate) async fn on_thread_of_its_own<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, SignerFfiError> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("pubky-dispatch-signer".into())
+        .stack_size(THREAD_STACK_BYTES)
+        .spawn(move || {
+            let _ = answer.send(own_thread(work));
+        })
+        .map_err(|_| SignerFfiError::RuntimeUnavailable)?;
+    answered
+        .await
+        .map_err(|_| SignerFfiError::RuntimeUnavailable)
 }
 
 /// Held by a test while it takes every place a signer call can run in, so that two such

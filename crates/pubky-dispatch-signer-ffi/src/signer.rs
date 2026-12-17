@@ -213,6 +213,9 @@ struct Entry {
     /// The state's stage, for those who wait for it to change. A call selects on it, so it
     /// sees a close however late it looks.
     stage: watch::Sender<Stage>,
+    /// Set once a shutdown asked the signer to close while it was opening, for an open that
+    /// waits for its place to stop waiting.
+    close_asked: watch::Sender<bool>,
     /// One call at a time, in the order they came. Closed with the move to `Closing`:
     /// every call waiting its turn then answers as on a closed signer, without running.
     turn: Arc<Semaphore>,
@@ -296,6 +299,7 @@ impl Entry {
         self.with(|state| match state {
             State::Opening { close_asked } => {
                 *close_asked = true;
+                self.close_asked.send_replace(true);
                 None
             }
             State::Open { .. } => {
@@ -369,6 +373,7 @@ fn opening(store_slot: StoreSlot) -> Arc<Entry> {
         store_slot,
         state: StdMutex::new(State::Opening { close_asked: false }),
         stage: watch::Sender::new(Stage::Opening),
+        close_asked: watch::Sender::new(false),
         turn: Arc::new(Semaphore::new(1)),
         given_back: Notify::new(),
         #[cfg(test)]
@@ -540,25 +545,34 @@ pub(crate) async fn bind_signer(
     let (notice, released) = mpsc::unbounded_channel();
     let env = environment(blocking_store(host, Some(notice)));
     let opening = Opening::new(StoreSlot::Host(id), released);
-    runtime::run(open_entry(opening, open_native(env, vault, origin))).await
+    let stop = opening.stop_asked();
+    runtime::run(open_entry(opening, open_native(env, vault, origin, stop))).await
 }
 
 /// The native signer, created or opened, as one signer call: counted among the calls, with
 /// the vault read on the call's own thread. The environment, and with it the store's handle,
 /// is gone when this has answered a failure.
+///
+/// While it waits for its place among the calls it stops, having started nothing, once a
+/// shutdown asks this signer to close, so that a shutdown never waits for calls of other
+/// stores; once it has its place it runs to its end.
 async fn open_native(
     env: SignerEnv,
     vault: Box<dyn HostVault>,
     origin: Option<String>,
+    stop: StopAsked,
 ) -> Result<NativeSigner, SignerFfiError> {
-    let opened = runtime::run_call(async move {
-        let keyring = native_keyring(vault)?;
-        Ok::<_, SignerFfiError>(match origin {
-            Some(origin) => NativeSigner::create(env, keyring, &origin).await?,
-            None => NativeSigner::open(env, keyring).await?,
-        })
-    });
-    opened.await?
+    let opened = runtime::run_call_unless(
+        async move {
+            let keyring = native_keyring(vault)?;
+            Ok::<_, SignerFfiError>(match origin {
+                Some(origin) => NativeSigner::create(env, keyring, &origin).await?,
+                None => NativeSigner::open(env, keyring).await?,
+            })
+        },
+        stop.asked(),
+    );
+    opened.await?.ok_or_else(closed)?
 }
 
 /// An entry being opened, until it is open. If it goes before then, for a failure or
@@ -583,7 +597,6 @@ impl Opening {
 
     /// A check the open can make before each step that would take or make something, so
     /// that it stops once a shutdown asked this signer to close.
-    #[cfg(feature = "sqlite-store")]
     pub(crate) fn stop_asked(&self) -> StopAsked {
         StopAsked(self.entry.clone())
     }
@@ -603,6 +616,12 @@ impl Opening {
     }
 }
 
+/// How many entries `slot` has in [`OPEN`], for the tests to see an opening registered.
+#[cfg(all(test, feature = "sqlite-store"))]
+pub(crate) fn open_stages(slot: &StoreSlot) -> usize {
+    open_signers().get(slot).map_or(0, Vec::len)
+}
+
 /// Whether a shutdown asked an opening of `slot` to close, for the tests to see it asked.
 #[cfg(all(test, feature = "sqlite-store"))]
 pub(crate) fn close_asked_on(slot: &StoreSlot) -> bool {
@@ -614,12 +633,19 @@ pub(crate) fn close_asked_on(slot: &StoreSlot) -> bool {
 }
 
 /// Whether a shutdown asked an opening's signer to close (see [`Opening::stop_asked`]).
-#[cfg(feature = "sqlite-store")]
+#[derive(Clone)]
 pub(crate) struct StopAsked(Arc<Entry>);
 
-#[cfg(feature = "sqlite-store")]
 impl StopAsked {
+    /// Ends once a shutdown asked this signer to close, also when it asked before this
+    /// began to wait.
+    pub(crate) async fn asked(&self) {
+        let mut asked = self.0.close_asked.subscribe();
+        let _ = asked.wait_for(|asked| *asked).await;
+    }
+
     /// Answer as on a closed signer once a shutdown asked this one to close.
+    #[cfg(feature = "sqlite-store")]
     pub(crate) fn check(&self) -> Result<(), SignerFfiError> {
         let asked = self
             .0
