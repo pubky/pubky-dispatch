@@ -319,6 +319,33 @@ fn test_sqlite_store_delete_and_overwrite_scrubbing_retries_after_concurrent_rea
 }
 
 #[test]
+fn test_sqlite_store_checkpoint_reports_locked_database_as_not_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path(), fixed_key(13)).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put("ns", b"k", b"v").unwrap();
+    store.commit(batch).unwrap();
+
+    let mut cfg = SqliteStoreConfig::default();
+    cfg.busy_timeout = Duration::ZERO;
+    cfg.lock_timeout = Duration::ZERO;
+    let opened = SqliteStore::open_existing_with_config(dir.path(), fixed_key(13), cfg).unwrap();
+
+    // Another connection takes the database in exclusive locking mode after the open, so the
+    // checkpoint's own connection finds it locked.
+    let holder = Connection::open(dir.path().join("store.sqlite")).unwrap();
+    holder
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; SELECT count(*) FROM meta;")
+        .unwrap();
+    let started = Instant::now();
+    assert!(!opened.checkpoint().unwrap());
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    drop(holder);
+    assert!(opened.checkpoint().unwrap());
+}
+
+#[test]
 fn test_sqlite_store_size_bounds_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path(), fixed_key(14)).unwrap();
