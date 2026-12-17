@@ -1144,7 +1144,6 @@ impl Signer {
         } else {
             Vec::new()
         };
-        let carried = kept.map(|kept| kept.revocations_carried_to(&service, doc.generation()));
         let mut state = self.taken_records(view, answer, service, tombstones, cleanup);
         if let Some(local) = local {
             if let Some(epoch) = local.epoch_through {
@@ -1167,12 +1166,13 @@ impl Signer {
         // The first commit must also tell a restart to finish taking over (Dispatch wire 3.13).
         state.owes_own_version = true;
         // In place, the revocations this install asked for stay as they were, with their
-        // alerts, but one taken at another account or generation is sent again there; those
-        // only the backup names are added. Where both picked a time to distrust
+        // alerts, and with where they were taken: one taken at another account or generation
+        // is sent again ([`SignerState::revocation_taken`]); those only the backup names are
+        // added. Where both picked a time to distrust
         // an app from, the earlier wins: after a compromise it trusts less, and two installs
         // that disagree never trust more than either asked (Dispatch wire 3.12).
         if let Some(kept) = kept {
-            for carried in carried.iter().flatten() {
+            for carried in &kept.revoking {
                 if let Some(rebuilt) = state
                     .revoking
                     .iter_mut()
@@ -1313,7 +1313,7 @@ impl Signer {
                     app_id,
                     distrust_from: picked,
                     revoked_at: None,
-                    taken: false,
+                    taken_at: None,
                 });
                 state.alert(Alert::RevocationPending {
                     app_id,

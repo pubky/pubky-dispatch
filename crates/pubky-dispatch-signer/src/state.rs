@@ -507,8 +507,20 @@ pub(crate) struct Revoking {
     pub(crate) distrust_from: Option<u64>,
     /// The revocation's time, from the proof of the Dispatch's answer (Dispatch wire 7.4.12).
     pub(crate) revoked_at: Option<u64>,
-    /// Whether the Dispatch answered the revocation, so it serves the app no more.
-    pub(crate) taken: bool,
+    /// The account and generation whose Dispatch answered the revocation; `None` until one
+    /// did. Whether it still counts is [`SignerState::revocation_taken`]'s question.
+    pub(crate) taken_at: Option<TakenAt>,
+}
+
+/// The account, by its origin and original creation, and the generation a request went to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TakenAt {
+    /// The Dispatch origin.
+    pub(crate) origin: String,
+    /// The account's original creation.
+    pub(crate) created: u64,
+    /// The generation of the records' newest version when the request was sent.
+    pub(crate) generation: u64,
 }
 
 /// A full-bundle request the Dispatch refused an answer to, by the time the app asked.
@@ -654,32 +666,52 @@ impl SignerState {
         self.service.is_none() && self.newest.is_none() && self.signed_through == 0
     }
 
-    /// The revocations these records asked for, as carried to records served by the account
-    /// `service` at `generation`, as a restore does. A Dispatch having taken one holds only
-    /// for the account these records send revocations to, at their newest version's
-    /// generation: anywhere else it is sent again (Dispatch spec 12.2 step 1, 12.6 step 1).
-    /// Its `revoked_at` and `distrust_from` stay, since they date the removal.
-    pub(crate) fn revocations_carried_to(
-        &self,
-        service: &Service,
-        generation: u64,
-    ) -> Vec<Revoking> {
-        let same_account = self.service.as_ref().is_some_and(|account| {
-            account.origin == service.origin && account.created == service.created
-        });
-        let same = same_account
-            && self.newest.as_ref().is_some_and(|newest| {
-                stored_identity(&newest.doc, &self.identity)
-                    .is_ok_and(|doc| doc.generation() == generation)
-            });
+    /// The account and generation these records send to now: the Dispatch they name and
+    /// their newest version's generation. `None` while they name no Dispatch or version.
+    pub(crate) fn sending_to(&self) -> Option<TakenAt> {
+        let service = self.service.as_ref()?;
+        let newest = self.newest.as_ref()?;
+        let doc = stored_identity(&newest.doc, &self.identity).ok()?;
+        Some(TakenAt {
+            origin: service.origin.clone(),
+            created: service.created,
+            generation: doc.generation(),
+        })
+    }
+
+    /// Whether the Dispatch these records send to now took the revocation of `app_id`, so it
+    /// serves the app no more: one another account or generation took is sent again
+    /// (Dispatch spec 12.2 step 1, 12.6 step 1).
+    pub(crate) fn revocation_taken(&self, app_id: &[u8; 16]) -> bool {
+        let Some(here) = self.sending_to() else {
+            return false;
+        };
         self.revoking
             .iter()
-            .cloned()
-            .map(|mut revoking| {
-                revoking.taken &= same;
-                revoking
-            })
-            .collect()
+            .any(|r| &r.app_id == app_id && r.taken_at.as_ref() == Some(&here))
+    }
+
+    /// Bring each [`Alert::RevocationPending`] that says the Dispatch took the revocation in
+    /// line with the Dispatch these records send to now, as after a restore at another
+    /// service or an adopted copy of a later generation.
+    pub(crate) fn note_revocations_not_taken(&mut self) {
+        let mut alerts = Vec::with_capacity(self.alerts.len());
+        for alert in std::mem::take(&mut self.alerts) {
+            let alert = match alert {
+                Alert::RevocationPending {
+                    app_id,
+                    at_dispatch: true,
+                } if !self.revocation_taken(&app_id) => Alert::RevocationPending {
+                    app_id,
+                    at_dispatch: false,
+                },
+                other => other,
+            };
+            if !alerts.contains(&alert) {
+                alerts.push(alert);
+            }
+        }
+        self.alerts = alerts;
     }
 
     /// The newest document, verified.

@@ -714,7 +714,7 @@ impl Signer {
         let mut state = self.state.clone();
         for app_id in pending {
             if newest.listed_cert(&app_id).is_some() {
-                let at_dispatch = state.revoking.iter().any(|r| r.app_id == app_id && r.taken);
+                let at_dispatch = state.revocation_taken(&app_id);
                 state.alert(Alert::RevocationPending {
                     app_id,
                     at_dispatch,
@@ -754,9 +754,6 @@ impl Signer {
             .iter()
             .any(|r| doc.listed_cert(&r.app_id).is_some());
         state.dispatch_unconfirmed = false;
-        for revoking in &mut state.revoking {
-            revoking.taken = false;
-        }
         state.alerts.retain(|alert| match alert {
             Alert::Rollback {
                 source: Source::Dispatch,

@@ -40,7 +40,7 @@ use super::clients::Named;
 use super::renewal::{Op, keyed, push_parts};
 use crate::alert::Alert;
 use crate::error::{RecordsFault, Refusal, Result, SignerError};
-use crate::state::{Flow, RefusedRequest, RenewBatch, Revoking, SignerState};
+use crate::state::{Flow, RefusedRequest, RenewBatch, Revoking, SignerState, TakenAt};
 
 /// The host's word that it showed the user what a step does and the user confirmed it: a
 /// revocation cuts an app off for good (design note, section 5).
@@ -128,16 +128,16 @@ impl Signer {
             state.tombstones.push(app_id);
         }
         let held = state.revoking.iter().find(|r| r.app_id == app_id);
-        let (revoked_at, taken) = (
+        let (revoked_at, taken_at) = (
             held.and_then(|r| r.revoked_at),
-            held.is_some_and(|r| r.taken),
+            held.and_then(|r| r.taken_at.clone()),
         );
         state.revoking.retain(|r| r.app_id != app_id);
         state.revoking.push(Revoking {
             app_id,
             distrust_from,
             revoked_at,
-            taken,
+            taken_at,
         });
         // During a recovery it is kept for the new service, which is sent it once it takes the
         // recovery's version; nothing goes to the lost one (Dispatch spec 12.6 step 1). Its alert
@@ -164,11 +164,7 @@ impl Signer {
         };
         let own = failures.into_iter().find(|(app, _)| *app == app_id);
         // At the Dispatch only once its answer said so.
-        let at_dispatch = self
-            .state
-            .revoking
-            .iter()
-            .any(|r| r.app_id == app_id && r.taken);
+        let at_dispatch = self.state.revocation_taken(&app_id);
         let mut state = self.state.clone();
         state.alert(Alert::RevocationPending {
             app_id,
@@ -526,7 +522,7 @@ impl Signer {
             .state
             .revoking
             .iter()
-            .filter(|r| !r.taken || r.revoked_at.is_none())
+            .filter(|r| !self.state.revocation_taken(&r.app_id) || r.revoked_at.is_none())
             .map(|r| r.app_id)
             .filter(|app| newest.listed_cert(app).is_some())
             .collect();
@@ -534,7 +530,18 @@ impl Signer {
             return Ok(Vec::new());
         }
         let named = self.named_for_revoking().await?;
-        let client = self.service_client()?;
+        // The account and generation the requests go to, kept with each answer it takes.
+        let service = self.service()?;
+        let to = TakenAt {
+            origin: service.origin.clone(),
+            created: service.created,
+            generation: self
+                .state
+                .newest_doc()?
+                .ok_or(Refusal::NotSetUp)?
+                .generation(),
+        };
+        let client = self.account_client(&service)?;
         let mut failures = Vec::new();
         for app_id in &pending {
             let answer = match client.revoke(&named, app_id).await {
@@ -544,16 +551,11 @@ impl Signer {
                     continue;
                 }
             };
-            if !self
-                .state
-                .revoking
-                .iter()
-                .any(|r| &r.app_id == app_id && r.taken)
-            {
-                let mut state = self.state.clone();
-                for revoking in state.revoking.iter_mut().filter(|r| &r.app_id == app_id) {
-                    revoking.taken = true;
-                }
+            let mut state = self.state.clone();
+            for revoking in state.revoking.iter_mut().filter(|r| &r.app_id == app_id) {
+                revoking.taken_at = Some(to.clone());
+            }
+            if state.revoking != self.state.revoking {
                 self.commit(state, self.flow.clone()).await?;
             }
             // The proof the client verified dates the revocation; one sent again gets none.

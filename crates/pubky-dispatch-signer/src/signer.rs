@@ -1368,6 +1368,7 @@ impl Signer {
                 .alerts
                 .retain(|a| !matches!(a, Alert::FirstEnrollmentHeld { .. }));
         }
+        state.note_revocations_not_taken();
         state.number_alerts(&self.state);
         if flow.is_none() {
             // A flow that ended without its version delivered leaves no certificate or claim.

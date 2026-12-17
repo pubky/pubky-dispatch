@@ -1952,3 +1952,91 @@ async fn test_key_provider_loss_restore_in_place_sends_a_taken_revocation_to_the
     assert_eq!(removed.distrust_from, revoked_at);
     assert!(service.app(&id).revoked_at.unwrap() > revoked_at);
 }
+
+#[tokio::test]
+async fn test_key_provider_loss_at_the_same_service_restore_in_place_sends_a_taken_revocation_again()
+ {
+    // Install A revokes an app and the service takes it, but the run stops before the
+    // removal is signed. The service's database is set back to before the revocation, and
+    // install B declares the provider loss at the same service with the key alone, still
+    // listing the app. A adopts B's version and stops; the user restores in place on A, and
+    // A's removal delivery fails. The revocation was taken at the generation before, so it
+    // is sent again, and the service cuts the app off in that run (Dispatch spec 12.2 step 1,
+    // 12.6 step 1).
+    let world = World::new();
+    let (mut a, store_a) = world.enrolled().await;
+    let (app, _) = joined(&world, &mut a, 62).await;
+    let id = app.keys.app_id_bytes();
+    // `GET /apps`, then `POST /apps/{app_id}/revoke` go through; the read after them fails.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 2,
+    });
+    a.revoke(id, None, confirmed()).await.unwrap_err();
+    assert!(world.dispatch.app(&id).departed);
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_some()
+    );
+    drop(a);
+
+    world.dispatch.forget_removal(id);
+    let store_b = Arc::new(MemoryStore::new());
+    let shown = Signer::survey_provider_loss_with_key(
+        world.env(store_b.clone()),
+        world.keyring(),
+        DISPATCH_ORIGIN,
+    )
+    .await
+    .unwrap();
+    let b = Signer::declare_provider_loss_with_key(
+        world.env(store_b),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap();
+    assert!(
+        b.identity_doc()
+            .unwrap()
+            .unwrap()
+            .listed_cert(&id)
+            .is_some()
+    );
+    assert!(!world.dispatch.app(&id).departed);
+    drop(b);
+
+    let mut a = Signer::open(world.env(store_a), world.keyring())
+        .await
+        .unwrap();
+    assert!(matches!(
+        a.run_due().await.unwrap_err(),
+        SignerError::NotNamed { .. }
+    ));
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 1,
+    });
+    a.restore(confirmed()).await.unwrap();
+    // The alert no longer says the Dispatch took it: the generation it was taken at is gone.
+    let pending = |at_dispatch| Alert::RevocationPending {
+        app_id: id,
+        at_dispatch,
+    };
+    assert!(a.alerts().contains(&pending(false)));
+    assert!(!a.alerts().contains(&pending(true)));
+    a.run_due().await.unwrap_err();
+    assert!(world.dispatch.app(&id).departed);
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_some()
+    );
+}
