@@ -3869,7 +3869,7 @@ async fn test_renewal_lost_reply_then_offline_revoke_recovers_without_publishing
     // A renewal's PUT /identity succeeds at the Dispatch with its reply lost, then the app is
     // revoked while the Dispatch is unreachable. Resuming must recognise the Dispatch's copy
     // as its own delivery (never RecordsBehind), not publish that cut-off renewal version,
-    // raise no RenewalRefused, and let run_due revoke and remove the app cleanly.
+    // raise no RenewalRefused, close the reduction, and let run_due remove the app cleanly.
     let world = World::new();
     let (mut signer, _) = world.enrolled().await;
     let app = App::new(&["notes", "notes_tags"], None, [21; 32]);
@@ -3902,15 +3902,23 @@ async fn test_renewal_lost_reply_then_offline_revoke_recovers_without_publishing
     assert!(!world.dispatch.app(&id).departed);
 
     // Resuming accepts v+1 from the Dispatch without entering RecordsBehind and without
-    // publishing the cut-off renewal version to the Homeserver.
+    // publishing the cut-off renewal version to the Homeserver. The pending revocation goes
+    // to the Dispatch first; the closing the reduction owes follows, delivered and published
+    // (Dispatch wire 3.8), so the removal keeps its cutoff.
     signer.resume().await.unwrap();
     assert!(!matches!(
         signer.status(),
         SignerStatus::RecordsBehind { .. }
     ));
     assert!(refused_renewals(&signer).is_empty());
+    assert!(world.dispatch.app(&id).departed);
     let published_after_resume = world.published().unwrap();
-    assert_eq!(published_after_resume.version(), before_renewal_version);
+    assert_eq!(published_after_resume.version(), renewed_version + 1);
+    assert!(
+        renewals(&published_after_resume, &id)
+            .iter()
+            .all(Option::is_some)
+    );
 
     // run_due revokes the app at the Dispatch, delivers the removal version, and publishes it.
     signer.run_due().await.unwrap();
@@ -4105,4 +4113,122 @@ async fn test_records_behind_with_pending_revocation_restores_in_place_and_remov
             .listed_cert(&id)
             .is_none()
     );
+}
+
+/// The message times around a reduction that a revocation follows before its closing: just
+/// before the renewing delivery, and between it and the revocation.
+fn around_the_reduction(reduced_at: u64) -> (u64, u64) {
+    (reduced_at - 1, reduced_at + 30 * 60_000)
+}
+
+/// Check the removal `doc` of `id` as a recipient does (Dispatch wire 3.8 check 5, 5.1 check
+/// 7): the earlier certificate `old` counts for a message accepted before the reduction and
+/// not for one accepted after it, before the revocation; the reduced `new` one counts for both.
+fn assert_removal_keeps_the_cutoff(
+    doc: &IdentityDoc,
+    id: &[u8; 16],
+    old: &[u8; 32],
+    new: &[u8; 32],
+    reduced_at: u64,
+) {
+    let (before, between) = around_the_reduction(reduced_at);
+    assert!(doc.listed_cert(id).is_none());
+    assert!(doc.lists_removed(id));
+    assert_eq!(renewals(doc, id), [Some(reduced_at + CLOCK_TOLERANCE_MS)]);
+    // The revocation came later: `distrust_from` alone would let the message in between count.
+    let removed = doc.body().removed.iter().find(|r| &r.app_id == id).unwrap();
+    assert!(between + CLOCK_TOLERANCE_MS <= removed.distrust_from);
+    assert!(doc.counts_at(id, old, before));
+    assert!(!doc.counts_at(id, old, between));
+    assert!(doc.counts_at(id, new, before));
+    assert!(doc.counts_at(id, new, between));
+}
+
+#[tokio::test]
+async fn test_renewal_a_revocation_after_a_lost_reducing_answer_keeps_the_cutoff() {
+    // A reduction's renewing answer is lost, and an hour later the app is revoked while the
+    // Dispatch is unreachable, before the closing delivery. The removal drops open renewals
+    // and keeps closed ones (Dispatch wire 3.3), so the closing still comes first, at the
+    // renewing delivery's time (Dispatch wire 3.8): a message the app sent in between under
+    // the earlier certificate is refused, and one from before the reduction still counts.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [25; 32]);
+    let prior = world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let old = prior.listed_cert(&id).unwrap();
+    world.clock.advance_ms(DAY_MS);
+    let reduced_at = world.clock.now_ms();
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    let renewing = world.dispatch.identity_doc().unwrap();
+    let new = renewing.listed_cert(&id).unwrap();
+    assert_eq!(renewals(&renewing, &id), [None]);
+
+    world.clock.advance_ms(3_600_000);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(!world.dispatch.app(&id).departed);
+
+    signer.run_due().await.unwrap();
+    assert!(world.dispatch.app(&id).departed);
+    let removal = world.dispatch.identity_doc().unwrap();
+    assert_removal_keeps_the_cutoff(&removal, &id, &old, &new, reduced_at);
+    assert_eq!(world.published().unwrap().signed(), removal.signed());
+    world.assert_no_version_sent_twice();
+}
+
+#[tokio::test]
+async fn test_renewal_a_revocation_before_an_unsent_closing_keeps_the_cutoff() {
+    // The renewing delivery's answer arrives, but the closing is refused, so the closing stays
+    // owed with no flow in progress. An hour later the user revokes the app: the revocation
+    // reaches the Dispatch at once, and a new closing goes before the removal, so the removal
+    // keeps the reduction's cutoff.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [26; 32]);
+    let prior = world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let old = prior.listed_cert(&id).unwrap();
+    world.clock.advance_ms(DAY_MS);
+    let reduced_at = world.clock.now_ms();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 1,
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    let renewing = world.dispatch.identity_doc().unwrap();
+    let new = renewing.listed_cert(&id).unwrap();
+    world.dispatch.fail_next(refusal("/identity"));
+    signer.resume().await.unwrap_err();
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        renewing.signed()
+    );
+    assert_eq!(renewals(&renewing, &id), [None]);
+
+    world.clock.advance_ms(3_600_000);
+    let removal = signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    assert!(world.dispatch.app(&id).departed);
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        removal.signed()
+    );
+    assert_removal_keeps_the_cutoff(&removal, &id, &old, &new, reduced_at);
+    world.assert_no_version_sent_twice();
 }

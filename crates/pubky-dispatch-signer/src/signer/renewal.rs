@@ -646,15 +646,12 @@ impl Signer {
     }
 
     /// The apps whose closing delivery the signer owes: open renewals in the newest version
-    /// that were reductions, excluding apps already cut off locally whose removal drops open
-    /// renewals directly (Dispatch wire 3.8, spec 12.2).
+    /// that were reductions (Dispatch wire 3.8). An app cut off locally is owed its closing
+    /// too: its removal drops open renewals and keeps closed ones (Dispatch wire 3.3), so
+    /// only the closing keeps the reduction's cutoff once the app is removed.
     pub(super) fn owed(&self) -> Result<Vec<[u8; 16]>> {
         match self.state.newest_doc()? {
-            Some(doc) => Ok(self
-                .owed_in(&doc)?
-                .into_iter()
-                .filter(|app| !self.cut_off(app))
-                .collect()),
+            Some(doc) => self.owed_in(&doc),
             None => Ok(Vec::new()),
         }
     }
@@ -710,6 +707,17 @@ impl Signer {
         }
         if owed.is_empty() || stalled {
             return Ok(false);
+        }
+        // A revocation asked for goes to the Dispatch before its app's closing, which is owed
+        // only to keep the reduction's cutoff: cutting the app off is never held back by it
+        // (Dispatch spec 12.2 step 1). One the Dispatch doesn't take stays pending.
+        if owed.iter().any(|app| {
+            self.state
+                .revoking
+                .iter()
+                .any(|r| &r.app_id == app && !r.taken)
+        }) {
+            self.revoke_at_dispatch().await?;
         }
         let Some(newest) = self.state.newest.clone() else {
             return Ok(false);
