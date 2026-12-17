@@ -217,6 +217,55 @@ async fn test_revocation_retry_keeps_earliest_distrust_from() {
 }
 
 #[tokio::test]
+async fn test_revocation_earlier_retry_after_signing_goes_into_the_next_version() {
+    // The version removing the app is signed with the first time picked, but its delivery
+    // fails. The user then picks an earlier time: the version in flow goes out as signed, and
+    // the next one distrusts the app from the earlier time (Dispatch spec 12.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.clock.advance_ms(DAY_MS);
+    let (first, earlier) = (START_MS + DAY_MS - 3_600_000, START_MS + DAY_MS / 2);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, Some(first), confirmed())
+        .await
+        .unwrap_err();
+    assert!(world.dispatch.app(&id).departed);
+    assert_eq!(
+        signer
+            .revoke(id, Some(earlier), confirmed())
+            .await
+            .unwrap_err(),
+        SignerError::Refused(Refusal::FlowInProgress)
+    );
+    signer.run_due().await.unwrap();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(
+        doc.body().removed,
+        [RemovedApp {
+            app_id: id,
+            distrust_from: earlier,
+        }]
+    );
+    // One rotation only: the removal's.
+    assert_eq!(doc.data_epoch(), 2);
+    assert_eq!(world.published().unwrap().signed(), doc.signed());
+    assert!(world.homeserver.file(&app_record_path(&id)).is_none());
+    // Nothing more is owed.
+    signer.run_due().await.unwrap();
+    assert_eq!(
+        signer.identity_doc().unwrap().unwrap().signed(),
+        doc.signed()
+    );
+    world.assert_no_version_sent_twice();
+}
+
+#[tokio::test]
 async fn test_revocation_keeps_the_app_id_before_the_dispatch_answers() {
     // The Dispatch can't be reached: the revocation is kept, so the App ID is refused already,
     // and the next run sends it.

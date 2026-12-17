@@ -223,8 +223,15 @@ impl Signer {
             self.commit(state, None).await?;
         }
         if found.apps.is_empty() {
+            // An earlier time the user picked once the version removing the app was signed
+            // goes into the next version, after that one (Dispatch spec 12.2).
+            let owed = !earlier_picks(&self.state, &newest).is_empty();
+            if owed {
+                self.removal_version(&newest, &statuses, answered_at, found)
+                    .await?;
+            }
             self.drop_revoked_requests().await?;
-            return Ok((false, failures));
+            return Ok((owed, failures));
         }
         // A rotation goes to the epoch after the newest version's, completing first an
         // epoch a given-up rotation sent keys for (Dispatch spec 3.2, 3.5).
@@ -316,6 +323,7 @@ impl Signer {
         let key = self.signing_key()?;
         // The apps removed get no part, whatever the Dispatch shows of them.
         let cut: Vec<[u8; 16]> = removing.iter().map(|r| r.app_id).collect();
+        let earlier = earlier_picks(&self.state, newest);
         let (ops, mut alerts) = if removing.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -326,6 +334,11 @@ impl Signer {
         let mut before_sizing = 0;
         let next = self.next_version_closing(&key, |body| {
             remove_from_document(body, &removing);
+            for removed in &mut body.removed {
+                if let Some(picked) = earlier.iter().find(|e| e.app_id == removed.app_id) {
+                    removed.distrust_from = removed.distrust_from.min(picked.distrust_from);
+                }
+            }
             body.renewed.retain(|r| held.contains(&r.cert));
             before_sizing = body.renewed.len();
             body.data_epoch = last;
@@ -638,15 +651,17 @@ impl Signer {
         found
     }
 
-    /// Forget the revocations asked for whose app the newest version no longer lists.
+    /// Forget the revocations asked for whose app the newest version no longer lists, but for
+    /// one whose earlier time picked it doesn't carry yet ([`earlier_picks`]).
     async fn drop_revoked_requests(&mut self) -> Result<()> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(());
         };
+        let owed = earlier_picks(&self.state, &newest);
         let mut state = self.state.clone();
-        state
-            .revoking
-            .retain(|r| newest.listed_cert(&r.app_id).is_some());
+        state.revoking.retain(|r| {
+            newest.listed_cert(&r.app_id).is_some() || owed.iter().any(|e| e.app_id == r.app_id)
+        });
         if state.revoking != self.state.revoking {
             self.commit(state, self.flow.clone()).await?;
         }
@@ -699,8 +714,10 @@ impl Signer {
         }
         let tried = done.len().min(allowed);
         self.spend(|run| run.deletions = run.deletions.saturating_sub(tried));
+        let owed = earlier_picks(&self.state, &newest);
         // A deletion that fails stays owed and goes behind the others, so a record that keeps
-        // failing holds back no other app's.
+        // failing holds back no other app's. A revocation whose earlier time picked the newest
+        // version doesn't carry yet stays until a version does.
         for app_id in done.into_iter().take(allowed) {
             let deleted = self
                 .env
@@ -711,7 +728,9 @@ impl Signer {
             let mut state = self.state.clone();
             state.cleanup.retain(|a| *a != app_id);
             if deleted {
-                state.revoking.retain(|r| r.app_id != app_id);
+                if !owed.iter().any(|e| e.app_id == app_id) {
+                    state.revoking.retain(|r| r.app_id != app_id);
+                }
                 state.grant_reminded.retain(|a| *a != app_id);
             } else {
                 state.cleanup.push(app_id);
@@ -916,6 +935,29 @@ pub(super) fn remove_from_document(body: &mut IdentityBody, removing: &[RemovedA
             .retain(|r| r.app_id != removed.app_id || r.until.is_some());
         body.removed.push(*removed);
     }
+}
+
+/// The earlier times the user picked to distrust apps from that `newest` removes from a later
+/// time: a revocation asked for again, with an earlier time, once the version removing the
+/// app was signed. The next version takes them: it only ever trusts the app less
+/// (Dispatch spec 12.2).
+fn earlier_picks(state: &SignerState, newest: &IdentityDoc) -> Vec<RemovedApp> {
+    state
+        .revoking
+        .iter()
+        .filter_map(|r| {
+            let picked = r.distrust_from?;
+            newest
+                .body()
+                .removed
+                .iter()
+                .any(|removed| removed.app_id == r.app_id && picked < removed.distrust_from)
+                .then_some(RemovedApp {
+                    app_id: r.app_id,
+                    distrust_from: picked,
+                })
+        })
+        .collect()
 }
 
 /// The time a Dispatch reports for a removal: the earlier of a revocation and a departure,
