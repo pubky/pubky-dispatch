@@ -323,7 +323,6 @@ impl Signer {
         let key = self.signing_key()?;
         // The apps removed get no part, whatever the Dispatch shows of them.
         let cut: Vec<[u8; 16]> = removing.iter().map(|r| r.app_id).collect();
-        let earlier = earlier_picks(&self.state, newest);
         let (ops, mut alerts) = if removing.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -333,12 +332,9 @@ impl Signer {
         let batches = self.sign_batches(&key, newest.generation(), ops)?;
         let mut before_sizing = 0;
         let next = self.next_version_closing(&key, |body| {
+            // The earlier times picked go in as every version takes them
+            // ([`Signer::apply_earlier_distrust`]).
             remove_from_document(body, &removing);
-            for removed in &mut body.removed {
-                if let Some(picked) = earlier.iter().find(|e| e.app_id == removed.app_id) {
-                    removed.distrust_from = removed.distrust_from.min(picked.distrust_from);
-                }
-            }
             body.renewed.retain(|r| held.contains(&r.cert));
             before_sizing = body.renewed.len();
             body.data_epoch = last;
@@ -413,7 +409,14 @@ impl Signer {
                 apps.push(*app_id);
             }
         }
-        // A held warning keeps its place, its count brought up to date; new ones go last.
+        // A held warning keeps its place, its count brought up to date; new ones go last, and
+        // only for an app still listed: once removed, one the user cleared isn't raised again.
+        let newest = self.state.newest_doc()?;
+        let listed = |app_id: &[u8; 16]| {
+            newest
+                .as_ref()
+                .is_some_and(|n| n.listed_cert(app_id).is_some())
+        };
         let mut state = self.state.clone();
         for app_id in apps {
             let count = open_attempts_of(statuses, &app_id);
@@ -426,10 +429,12 @@ impl Signer {
             });
             match held {
                 Some(open_attempts) => *open_attempts = count,
-                None if count > 0 => state.alert(Alert::RevokedWithOpenAttempts {
-                    app_id,
-                    open_attempts: count,
-                }),
+                None if count > 0 && listed(&app_id) => {
+                    state.alert(Alert::RevokedWithOpenAttempts {
+                        app_id,
+                        open_attempts: count,
+                    })
+                }
                 None => {}
             }
         }

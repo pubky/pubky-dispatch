@@ -410,7 +410,22 @@ fn confirm_rotation(
     expected.version = successor.version();
     expected.data_epoch = epoch;
     let removal = successor.body().removed != predecessor.body().removed;
-    if removal {
+    // A version that only moves removed apps' times earlier, to the times picked, sends no
+    // batch and stays at its epoch (Dispatch spec 12.2).
+    let ids = |doc: &IdentityDoc| {
+        doc.body()
+            .removed
+            .iter()
+            .map(|r| r.app_id)
+            .collect::<Vec<_>>()
+    };
+    let correction = removal && ids(successor) == ids(predecessor);
+    if correction {
+        if !batches.is_empty() || epoch != predecessor.data_epoch() {
+            return Err(Refusal::FlowInProgress.into());
+        }
+        Signer::apply_earlier_distrust(state, &mut expected);
+    } else if removal {
         let found = Signer::removals(state, predecessor, &answer.apps, answer.server_time);
         if found.apps.is_empty() {
             return Err(Refusal::FlowInProgress.into());
@@ -440,7 +455,12 @@ fn confirm_rotation(
     } else if batches.is_empty() || sent != batches.len() {
         return Err(Refusal::FlowInProgress.into());
     }
-    if predecessor.data_epoch().checked_add(1) != Some(epoch)
+    let next_epoch = if correction {
+        Some(predecessor.data_epoch())
+    } else {
+        predecessor.data_epoch().checked_add(1)
+    };
+    if next_epoch != Some(epoch)
         || epoch != state.epoch_through
         || successor.body() != &expected
         || backup

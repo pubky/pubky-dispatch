@@ -266,6 +266,115 @@ async fn test_revocation_earlier_retry_after_signing_goes_into_the_next_version(
 }
 
 #[tokio::test]
+async fn test_revocation_earlier_retry_goes_into_a_settings_version() {
+    // As above, but a setting changes before the next run: the version it signs distrusts the
+    // app from the earlier time already, and so does its backup (Dispatch spec 12.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.clock.advance_ms(DAY_MS);
+    let (first, earlier) = (START_MS + DAY_MS - 3_600_000, START_MS + DAY_MS / 2);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, Some(first), confirmed())
+        .await
+        .unwrap_err();
+    signer
+        .revoke(id, Some(earlier), confirmed())
+        .await
+        .unwrap_err();
+    signer.resume().await.unwrap();
+    signer.set_record_max_age(Some(60)).await.unwrap();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(
+        doc.body().removed,
+        [RemovedApp {
+            app_id: id,
+            distrust_from: earlier,
+        }]
+    );
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        doc.signed()
+    );
+}
+
+#[tokio::test]
+async fn test_revocation_correction_interrupted_restores_over_unusable_records() {
+    // The version that only moves a removed app's time earlier is signed, and the process
+    // stops right after it is stored, before its delivery. Records that lost their account
+    // binding are restored over: the restore checks that version against its predecessor
+    // and delivers it (Dispatch spec 12.2, 12.8).
+    let (earlier, first) = (START_MS + DAY_MS / 2, START_MS + DAY_MS - 3_600_000);
+    let mut stopped_in_flow = false;
+    for n in 1..=8 {
+        let world = World::new();
+        let (mut signer, memory) = world.enrolled().await;
+        let (a, _) = two_joined(&world, &mut signer).await;
+        let id = a.keys.app_id_bytes();
+        world.clock.advance_ms(DAY_MS);
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        });
+        signer
+            .revoke(id, Some(first), confirmed())
+            .await
+            .unwrap_err();
+        signer
+            .revoke(id, Some(earlier), confirmed())
+            .await
+            .unwrap_err();
+        signer.resume().await.unwrap();
+        drop(signer);
+        let kept = memory.clone();
+        let store = Arc::new(FaultStore::new(memory, Fault::StopAfter(n)));
+        let mut signer = Signer::open(world.env(store.clone()), world.keyring())
+            .await
+            .unwrap();
+        let _ = signer.run_due().await;
+        drop(signer);
+        let memory = kept;
+        let ns = signer_namespace(&world.key.public());
+        let Some(flow) = memory.get(&ns, b"flow").unwrap() else {
+            continue;
+        };
+        let flow: Value = serde_json::from_slice(&flow).unwrap();
+        if flow["Renew"]["batches"] != serde_json::json!([]) {
+            continue;
+        }
+        stopped_in_flow = true;
+        edit_record(&memory, &ns, b"state", |s| {
+            s["newest"]["account"] = Value::Null
+        });
+        let restored = Box::pin(Signer::restore_over_unusable(
+            world.env(memory.clone()),
+            world.keyring(),
+            RecordsDiscarded::shown_and_confirmed(),
+        ))
+        .await
+        .unwrap();
+        let doc = restored.identity_doc().unwrap().unwrap();
+        assert_eq!(
+            doc.body().removed,
+            [RemovedApp {
+                app_id: id,
+                distrust_from: earlier,
+            }]
+        );
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().signed(),
+            doc.signed()
+        );
+    }
+    assert!(stopped_in_flow, "no stop left the correction's flow stored");
+}
+
+#[tokio::test]
 async fn test_revocation_keeps_the_app_id_before_the_dispatch_answers() {
     // The Dispatch can't be reached: the revocation is kept, so the App ID is refused already,
     // and the next run sends it.
@@ -2000,6 +2109,47 @@ async fn test_revocation_shows_and_warns_of_the_open_attempts_it_orphans() {
         "{:?}",
         signer.alerts()
     );
+}
+
+#[tokio::test]
+async fn test_revocation_cleared_open_attempts_warning_stays_cleared_while_a_time_is_owed() {
+    // The removal is signed with the first time picked, then the user picks an earlier one,
+    // and clears the warning of the app's open attempts once the removal is delivered. The
+    // run that signs the earlier time doesn't raise that warning again: the app is removed
+    // (Dispatch spec 12.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.open_attempt([1; 32], [1; 16], id).unwrap();
+    world.clock.advance_ms(DAY_MS);
+    let (first, earlier) = (START_MS + DAY_MS - 3_600_000, START_MS + DAY_MS / 2);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, Some(first), confirmed())
+        .await
+        .unwrap_err();
+    signer
+        .revoke(id, Some(earlier), confirmed())
+        .await
+        .unwrap_err();
+    signer.resume().await.unwrap();
+    let warning = Alert::RevokedWithOpenAttempts {
+        app_id: id,
+        open_attempts: 1,
+    };
+    assert!(signer.alerts().contains(&warning), "{:?}", signer.alerts());
+    signer
+        .clear_alert(&occurrence(&signer, &warning))
+        .await
+        .unwrap();
+    signer.run_due().await.unwrap();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(doc.body().removed[0].distrust_from, earlier);
+    assert_eq!(revoked_warnings(&signer), []);
 }
 
 #[tokio::test]

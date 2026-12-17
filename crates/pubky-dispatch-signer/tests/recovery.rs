@@ -3537,6 +3537,13 @@ async fn test_restore_in_place_takes_an_earlier_time_after_another_install_remov
         .unwrap();
     assert_eq!(picked_distrust(&first, id), Some(earlier));
     first.restore(confirmed()).await.unwrap();
+    // The restore's own version carries it already, and so does its backup.
+    let restored = first.identity_doc().unwrap().unwrap();
+    assert_eq!(removed(&restored), Some(earlier));
+    assert_eq!(
+        removed(&world.dispatch.identity_doc().unwrap()),
+        Some(earlier)
+    );
     first.run_due().await.unwrap();
     let held = world.dispatch.identity_doc().unwrap();
     assert_eq!(removed(&held), Some(earlier));
