@@ -289,10 +289,13 @@ struct Inner {
 /// The directories under the store's root.
 const DIRS: [&str; 1] = ["keys"];
 
+/// Whether a file name is one the store writes in a directory ([`KEY_FILES`]).
+type IsKeyFile = fn(&str) -> bool;
+
 /// The files the store writes, by their directory under the store's root (`""` for the root
 /// itself). Opening the store removes the temporary files of these names a crash left behind
 /// ([`temp_file_target`]), and leaves every other entry alone.
-const KEY_FILES: [(&str, fn(&str) -> bool); 2] = [
+const KEY_FILES: [(&str, IsKeyFile); 2] = [
     ("", |name| name == SERVICE_KEY_FILE),
     ("keys", |name| KeyId::parse(name).is_ok()),
 ];
@@ -488,7 +491,7 @@ impl Disk {
     fn remove_stale_temp_files(
         &self,
         dir: &Path,
-        is_key_file: fn(&str) -> bool,
+        is_key_file: IsKeyFile,
     ) -> Result<(), KeyStoreError> {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
