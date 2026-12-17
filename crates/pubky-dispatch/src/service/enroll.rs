@@ -696,6 +696,27 @@ impl Service {
         // The selected SQL creation, read under the lock (Dispatch account binding 1.1).
         let created = binding.created().ok_or_else(unavailable)?;
         let healthy = matches!(judged.judgement.decision.verdict, verdict::Verdict::Healthy);
+        let serving = txn.head().activation == AccountActivation::Recovery
+            || held.as_ref().is_some_and(|doc| {
+                doc.inbox().url == self.origin
+                    && self.keys.signer_for(&doc.inbox().service_key).is_some()
+            });
+        // At a staged account that no document names yet, the mark takes the key the answer
+        // names, the current one, a retry's answer included: the signer pins the key from
+        // it, and the service may have changed its key since the first answer (Dispatch wire
+        // 3.7, 7.3 Table 3).
+        let take_key = async || {
+            if !serving
+                && let Err(failure) = self
+                    .marks
+                    .set_key(identity_text, self.current_key(), created)
+                    .await
+            {
+                tracing::error!(%failure, "a staged account's mark taking the current key");
+                return Err(unavailable());
+            }
+            Ok(())
+        };
         // Read-only receipt recovery precedes freshness and never applies the intent again
         // (Dispatch account binding 3). Missing or evicted receipts prove no non-application.
         let time_ms = if let Some(receipt) = txn
@@ -730,6 +751,7 @@ impl Service {
                     return Err(unavailable());
                 }
             }
+            take_key().await?;
             txn.head().committed_ms(self.run, judged.time_floor_ms())
         } else {
             match enrollment.body().intent {
@@ -740,15 +762,9 @@ impl Service {
             if self.marks.identity().await.map_err(|_| unavailable())? != store_id {
                 return Err(unavailable());
             }
-            let serving = txn.head().activation == AccountActivation::Recovery
-                || held.as_ref().is_some_and(|doc| {
-                    doc.inbox().url == self.origin
-                        && self.keys.signer_for(&doc.inbox().service_key).is_some()
-                });
             // Step 3, under the mark's time floor, which rises first where the stamp passes it
             // (Dispatch wire 7.3, "Trusted time").
             let time_ms = self.stamp_under_lock(txn, base_ms, judged.mark()).await?;
-            let key = self.current_key();
             if serving {
                 txn.hold_revoked_apps(enrollment.revoked_apps())
                     .await
@@ -762,11 +778,7 @@ impl Service {
             )
             .await
             .map_err(|e| store_error(&e))?;
-            if !serving && let Err(failure) = self.marks.set_key(identity_text, key, created).await
-            {
-                tracing::error!(%failure, "a staged account's mark taking the current key");
-                return Err(unavailable());
-            }
+            take_key().await?;
             time_ms
         };
         Ok(Enrolled {

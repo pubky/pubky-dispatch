@@ -231,6 +231,70 @@ async fn test_check_marks_serving_account_is_healthy() {
 }
 
 #[tokio::test]
+async fn test_check_marks_counts_the_accounts_on_each_service_key() {
+    // After a service key change, each account names the outgoing key until it follows,
+    // by its newest identity.json and by its mark (Dispatch spec 12.5; wire 7.3, Table 3);
+    // an account that hasn't followed is still serving and healthy. Every mark counts.
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    serve_alice(&replay).await;
+    create(&replay, "other", true).await;
+    let outgoing = service_public(&replay);
+    // A (0, 0) mark an enrollment left without an account, which reports no line, holds
+    // the key all the same.
+    replay
+        .marks
+        .create_zero("zero", outgoing, T0)
+        .await
+        .expect("mark");
+    let incoming = replay.change_service_key(pubky_dispatch::limits::Limits::default());
+    let uses = |report: &Report| {
+        report
+            .summary
+            .service_keys
+            .iter()
+            .map(|used| (used.key.clone(), used.current, used.documents, used.marks))
+            .collect::<Vec<_>>()
+    };
+    let report = check(&replay, true).await;
+    let line = find(&report.accounts, &alice_id());
+    assert_eq!((line.state, line.serving), (MarkState::Healthy, true));
+    assert_eq!(line.named_key, Some(hex::encode(outgoing)));
+    assert_eq!(line.mark_key, Some(hex::encode(outgoing)));
+    assert_eq!(
+        uses(&report),
+        [
+            (hex::encode(incoming), true, 0, 0),
+            (hex::encode(outgoing), false, 2, 3)
+        ]
+    );
+    assert!(!report.needs_attention());
+
+    // alice follows; the other account hasn't yet.
+    let at = pubky_dispatch::time::Clock::now_ms(&*replay.clock) + 60_000;
+    set_time(&replay.clock, &pubky_dispatch_core::time::rfc3339(at));
+    assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
+    let held = alice_held(&replay).await;
+    deliver_next(&replay, &held, at, |body| {
+        change_to_key(body, incoming, Some(outgoing));
+    })
+    .await;
+    let report = check(&replay, true).await;
+    let line = find(&report.accounts, &alice_id());
+    assert_eq!(line.state, MarkState::Healthy);
+    assert_eq!(line.mark_key, Some(hex::encode(incoming)));
+    assert_eq!(
+        uses(&report),
+        [
+            (hex::encode(incoming), true, 1, 1),
+            (hex::encode(outgoing), false, 1, 2)
+        ]
+    );
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_check_marks_reports_behind_fork_and_mark_lost() {
     let Some(replay) = replay().await else { return };
     serve_alice(&replay).await;
@@ -661,7 +725,9 @@ async fn test_check_marks_summary_and_exit_status() {
             "account": "behind", "hosted": true, "serving": true, "state": "behind",
             "generation": 1, "permanent": false, "retired": [], "head_seq": 1, "mark_seq": 3,
             "head_count": 1, "mark_count": 0, "head_tag": head_tag,
-            "mark_tag": "00000000000000000000000000000000"
+            "mark_tag": "00000000000000000000000000000000",
+            "named_key": hex::encode(service_public(&replay)),
+            "mark_key": hex::encode(service_public(&replay))
         })
     );
     assert_eq!(lines[3]["summary"]["needs_attention"], 3);

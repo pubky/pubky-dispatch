@@ -1,0 +1,867 @@
+//! A service key change, against PostgreSQL (Dispatch spec 12.5; Dispatch wire 3.3, 7.3,
+//! 7.4.2, 7.4.4, 7.4.12): the operator changes the key with the service stopped, accounts that
+//! haven't followed keep working under the key they name, and an account whose signer
+//! enrolls again and delivers the next generation naming the new key continues in place:
+//! its sequence, chain, inbox, kept proofs and mark carry on under the new key.
+//!
+//! Set `PUBKY_DISPATCH_TEST_DATABASE_URL` to run them; see `store::testing`.
+
+// Test helpers fail the test on any error.
+#![allow(clippy::expect_used)]
+
+mod support;
+
+use pubky_dispatch::http::{DispatchResponse, Handler};
+use pubky_dispatch::limits::Limits;
+use pubky_dispatch::marks::{AccountMark, MarkRead};
+use pubky_dispatch::time::Clock;
+use pubky_dispatch_core::{
+    chain::{ChainTip, SignedHead},
+    http::IdentityDelivery,
+    keys::IdentityKey,
+    records::{IdentityBody, IdentityDoc, ServiceKeyEntry},
+    sig::SignedDoc,
+    time::rfc3339,
+};
+use serde_json::{Value, json};
+use sqlx::Connection;
+use support::*;
+
+fn alice_id() -> String {
+    alice(&vectors("keys.json"))["pubky_id"]
+        .as_str()
+        .expect("id")
+        .into()
+}
+
+fn alice_key() -> IdentityKey {
+    IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]))
+}
+
+fn json_of(response: &DispatchResponse) -> Value {
+    serde_json::from_slice(&response.body).expect("json body")
+}
+
+fn ok(response: &DispatchResponse) {
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+}
+
+/// The newest `identity.json` the account holds.
+async fn held(replay: &Replay) -> IdentityDoc {
+    IdentityDoc::verify(&alice_held(replay).await, &alice_key().public()).expect("verify")
+}
+
+async fn query<T>(replay: &Replay, sql: &str) -> T
+where
+    T: for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + Unpin,
+{
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    let value: T = sqlx::query_scalar(sql)
+        .bind(alice_id())
+        .fetch_one(&mut conn)
+        .await
+        .expect("query");
+    conn.close().await.expect("close");
+    value
+}
+
+/// alice's mark.
+#[allow(clippy::panic)]
+async fn mark_of(replay: &Replay) -> AccountMark {
+    match replay
+        .marks
+        .read(&alice_id())
+        .await
+        .expect("the mark store")
+    {
+        MarkRead::Mark(mark) => mark,
+        other => panic!("no mark: {other:?}"),
+    }
+}
+
+/// The account's chain items, as (generation, seq, item type).
+async fn chain(replay: &Replay) -> Vec<(i64, i64, String)> {
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    let rows = sqlx::query_as(
+        "SELECT generation, seq, item_type FROM chain_items WHERE account_id = $1 \
+         ORDER BY seq",
+    )
+    .bind(alice_id())
+    .fetch_all(&mut conn)
+    .await
+    .expect("chain");
+    conn.close().await.expect("close");
+    rows
+}
+
+/// The next generation after `on`, naming `key`, and `outgoing` for `on`'s generation.
+fn key_change(on: &IdentityDoc, key: [u8; 32], outgoing: Option<[u8; 32]>) -> SignedDoc {
+    next_version(on, |body| change_to_key(body, key, outgoing))
+}
+
+/// A version after `on` at its generation, as `change` makes it.
+fn next_version(on: &IdentityDoc, change: impl FnOnce(&mut IdentityBody)) -> SignedDoc {
+    let mut body: IdentityBody = on.body().clone();
+    body.version += 1;
+    change(&mut body);
+    IdentityDoc::sign(&alice_key(), body)
+        .expect("sign")
+        .signed()
+        .clone()
+}
+
+async fn deliver(
+    replay: &Replay,
+    doc: SignedDoc,
+    prev: [u8; 32],
+    at_ms: u64,
+) -> (DispatchResponse, Sent) {
+    deliver_on(replay, doc, Some(prev), at_ms).await
+}
+
+/// [`deliver`], naming `prev`, `None` for an account's first document.
+async fn deliver_on(
+    replay: &Replay,
+    doc: SignedDoc,
+    prev: Option<[u8; 32]>,
+    at_ms: u64,
+) -> (DispatchResponse, Sent) {
+    let created: i64 = query(replay, "SELECT created_at_ms FROM accounts WHERE id = $1").await;
+    let request = signer_request_at_creation(
+        "PUT",
+        &format!("/v1/{}/identity", alice_id()),
+        IdentityDelivery {
+            identity: doc,
+            prev,
+        }
+        .to_json(),
+        at_ms,
+        Some(u64::try_from(created).expect("time")),
+    );
+    let sent = Sent::of(&request);
+    (replay.service.handle(request).await, sent)
+}
+
+/// The signer's `GET /apps`, which must be answered `200` and signed with `key`.
+async fn apps_signed_by(replay: &Replay, key: &[u8; 32], at: u64) -> Value {
+    let request = signer_request("GET", &format!("/v1/{}/apps", alice_id()), Vec::new(), at);
+    let sent = Sent::of(&request);
+    let answer = replay.service.handle(request).await;
+    ok(&answer);
+    assert!(
+        signed_with(&answer, key, &sent),
+        "signed with the account's key"
+    );
+    json_of(&answer)
+}
+
+/// The wallet's feed page after `after`, which must be answered `200` and signed with `key`.
+async fn feed(replay: &Replay, after: &str, key: &[u8; 32], at: u64) -> Value {
+    let keys = vectors("keys.json");
+    let request = app_request(
+        app(&keys, "wallet"),
+        "GET",
+        &format!("/v1/{}/feed?after={after}", alice_id()),
+        Vec::new(),
+        at,
+    );
+    let sent = Sent::of(&request);
+    let answer = replay.service.handle(request).await;
+    ok(&answer);
+    assert!(
+        signed_with(&answer, key, &sent),
+        "signed with the account's key"
+    );
+    json_of(&answer)
+}
+
+/// Refuse, or allow again, the insertion of a chain item for an `identity.json` delivery.
+async fn refuse_identity_items(replay: &Replay, refuse: bool) {
+    let statement = if refuse {
+        "ALTER TABLE chain_items ADD CONSTRAINT refuse_identity_items \
+         CHECK (item_type <> 'identity') NOT VALID"
+    } else {
+        "ALTER TABLE chain_items DROP CONSTRAINT refuse_identity_items"
+    };
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    sqlx::query(statement)
+        .execute(&mut conn)
+        .await
+        .expect("constraint");
+    conn.close().await.expect("close");
+}
+
+/// The wallet's feed read after `after`, waiting up to `wait` seconds, at `at`.
+async fn poll(replay: &Replay, after: &str, wait: u64, at: u64) -> (DispatchResponse, Sent) {
+    let keys = vectors("keys.json");
+    let request = app_request(
+        app(&keys, "wallet"),
+        "GET",
+        &format!("/v1/{}/feed?after={after}&wait={wait}", alice_id()),
+        Vec::new(),
+        at,
+    );
+    let sent = Sent::of(&request);
+    (replay.service.handle(request).await, sent)
+}
+
+fn seqs(page: &Value) -> Vec<u64> {
+    page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|item| item["seq"].as_u64().expect("seq"))
+        .collect()
+}
+
+/// alice serving at generation 1 with the vectors' chain through the phone's revocation:
+/// records, a claim, retained batch proofs and an inbox entry, all of generation 1. The
+/// service key and the time after.
+async fn serving(replay: &Replay) -> ([u8; 32], u64) {
+    replay_chain_through_revoke(replay).await;
+    let at = replay.clock.now_ms() + 60_000;
+    set_time(&replay.clock, &rfc3339(at));
+    (service_public(replay), at)
+}
+
+#[tokio::test]
+async fn test_key_change_continues_the_sequence_under_the_new_key() {
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let chain_before = chain(&replay).await;
+    let page_before = feed(&replay, "1:0", &outgoing, at).await;
+    // Every chain item the wallet reads, of generation 1.
+    assert_eq!(seqs(&page_before), [1, 2, 3, 4, 6, 7, 8, 9]);
+    let last_seq: i64 = query(&replay, "SELECT last_seq FROM accounts WHERE id = $1").await;
+
+    let incoming = replay.change_service_key(Limits::default());
+    assert_ne!(incoming, outgoing);
+    // Not followed yet: the account keeps working under the key it names.
+    apps_signed_by(&replay, &outgoing, at).await;
+    assert_eq!(
+        seqs(&feed(&replay, "1:0", &outgoing, at).await),
+        seqs(&page_before)
+    );
+    assert_eq!(mark_of(&replay).await.key, outgoing);
+
+    // The signer enrolls again, and the answer names the new key.
+    assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
+    let mark_before = mark_of(&replay).await;
+    assert_eq!(mark_before.seq, u64::try_from(last_seq).expect("seq"));
+    let change = key_change(&before, incoming, Some(outgoing));
+    // A failure before the commit, at the delivery's own chain item, changes nothing: the
+    // document, the chain, the generation and the mark stay, and the refusal is the pinned
+    // key's (Dispatch wire 7.4.2).
+    refuse_identity_items(&replay, true).await;
+    let (failed, sent) = deliver(&replay, change.clone(), before.hash(), at).await;
+    refuse_identity_items(&replay, false).await;
+    assert_eq!(failed.status, 503);
+    assert!(signed_with(&failed, &outgoing, &sent));
+    assert_eq!(held(&replay).await.hash(), before.hash());
+    assert_eq!(chain(&replay).await, chain_before);
+    let generation: i64 = query(&replay, "SELECT generation FROM accounts WHERE id = $1").await;
+    assert_eq!(generation, 1);
+    assert_eq!(mark_of(&replay).await, mark_before);
+    let (answer, sent) = deliver(&replay, change.clone(), before.hash(), at).await;
+    ok(&answer);
+    assert!(
+        signed_with(&answer, &incoming, &sent),
+        "the new key's answer"
+    );
+    let head = SignedHead::from_value(&json_of(&answer)["head"]).expect("head");
+    assert_eq!(head.generation, 2);
+    assert_eq!(i64::try_from(head.seq).expect("seq"), last_seq + 1);
+    // The sequence and chain continue; nothing of generation 1 goes.
+    let mut chain_after = chain_before.clone();
+    chain_after.push((2, last_seq + 1, "identity".into()));
+    assert_eq!(chain(&replay).await, chain_after);
+    let row: (i64, i64, Option<i64>) = {
+        let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+            .await
+            .expect("conn");
+        let row = sqlx::query_as(
+            "SELECT generation, sequence_from, recovery_from FROM accounts WHERE id = $1",
+        )
+        .bind(alice_id())
+        .fetch_one(&mut conn)
+        .await
+        .expect("account");
+        conn.close().await.expect("close");
+        row
+    };
+    assert_eq!(row, (2, 1, None));
+    let mark = mark_of(&replay).await;
+    assert_eq!((mark.generation, mark.key), (2, incoming));
+
+    // A lost 200, after a crash between the commit and the mark's move: the same delivery
+    // again gets the same chain and the new key, and the mark moves then.
+    replay.marks.delete(&alice_id()).await.expect("delete");
+    let head = ChainTip {
+        generation: 1,
+        seq: u64::try_from(last_seq).expect("seq"),
+        chain_hash: mark_before.chain_hash,
+    };
+    replay
+        .marks
+        .write_anew(
+            &alice_id(),
+            at_head(head),
+            outgoing,
+            mark_before.created_at_ms,
+        )
+        .await
+        .expect("the mark before the move");
+    let (again, sent) = deliver(&replay, change, before.hash(), at).await;
+    ok(&again);
+    assert!(signed_with(&again, &incoming, &sent));
+    assert_eq!(chain(&replay).await, chain_after);
+    let mark = mark_of(&replay).await;
+    assert_eq!((mark.generation, mark.key), (2, incoming));
+
+    // Every unread entry and chain item of generation 1 reads on in one sequence, from a
+    // position of either generation.
+    let page = feed(&replay, "1:0", &incoming, at).await;
+    let mut expected = seqs(&page_before);
+    expected.push(u64::try_from(last_seq + 1).expect("seq"));
+    assert_eq!(seqs(&page), expected);
+    assert_eq!(
+        seqs(&feed(&replay, "1:4", &incoming, at).await),
+        seqs(&feed(&replay, "2:4", &incoming, at).await)
+    );
+    assert!(
+        seqs(&feed(&replay, "1:4", &incoming, at).await)
+            .iter()
+            .all(|seq| *seq > 4)
+    );
+
+    // The proofs kept from generation 1 name it (Dispatch wire 7.4.12), and a later version
+    // must keep its key.
+    let apps = apps_signed_by(&replay, &incoming, at).await;
+    assert_eq!(apps["proof_generations"], json!([1]));
+    let changed = held(&replay).await;
+    let left_out = next_version(&changed, |body| body.service_keys.clear());
+    let (refused, _) = deliver(&replay, left_out, changed.hash(), at).await;
+    assert_eq!(refused.status, 409);
+    assert_eq!(
+        json_of(&refused)["current"]["proof_generations"],
+        json!([1])
+    );
+    // One generation names one key, and only a provider loss sets `recovery_from`: a later
+    // version of generation 2 can't name the outgoing key, nor declare generation 1 lost to
+    // drop its key (Dispatch wire 3.3).
+    for wrong in [
+        next_version(&changed, |body| body.inbox.service_key = outgoing),
+        next_version(&changed, |body| {
+            body.recovery_from = Some(1);
+            body.service_keys.clear();
+        }),
+    ] {
+        let (refused, _) = deliver(&replay, wrong, changed.hash(), at).await;
+        assert_eq!(
+            (refused.status, json_of(&refused)["code"].clone()),
+            (400, json!("bad_request"))
+        );
+    }
+    let kept = next_version(&changed, |_| {});
+    let (answer, _) = deliver(&replay, kept, changed.hash(), at).await;
+    ok(&answer);
+
+    // A restart serves it under the new key.
+    replay.service = replay.restarted_with(Limits::default());
+    apps_signed_by(&replay, &incoming, at).await;
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_second_change_while_still_on_the_first_key() {
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (first, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let second = replay.change_service_key(Limits::default());
+    let third = replay.change_service_key(Limits::default());
+    assert_ne!(second, third);
+    // Still answered with the key its newest document names.
+    apps_signed_by(&replay, &first, at).await;
+    assert_eq!(enroll_alice_again(&replay, 5, at).await, third);
+    let mark_before = mark_of(&replay).await;
+
+    // The next generation names the current key, and no other the service holds.
+    let (refused, _) = deliver(
+        &replay,
+        key_change(&before, second, Some(first)),
+        before.hash(),
+        at,
+    )
+    .await;
+    assert_ne!(refused.status, 200);
+    // Exactly the next generation.
+    let skipped = next_version(&before, |body| {
+        body.generation += 2;
+        body.inbox.service_key = third;
+        body.service_keys.push(ServiceKeyEntry {
+            generation: 1,
+            key: first,
+        });
+    });
+    let (refused, _) = deliver(&replay, skipped, before.hash(), at).await;
+    assert_ne!(refused.status, 200);
+    assert_eq!(held(&replay).await.hash(), before.hash());
+    assert_eq!(mark_of(&replay).await, mark_before);
+    let generation: i64 = query(&replay, "SELECT generation FROM accounts WHERE id = $1").await;
+    assert_eq!(generation, 1);
+
+    let (answer, sent) = deliver(
+        &replay,
+        key_change(&before, third, Some(first)),
+        before.hash(),
+        at,
+    )
+    .await;
+    ok(&answer);
+    assert!(signed_with(&answer, &third, &sent));
+    apps_signed_by(&replay, &third, at).await;
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_refuses_a_change_that_names_an_unknown_key() {
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let incoming = replay.change_service_key(Limits::default());
+    // A key the service doesn't hold, and a change that leaves out the outgoing key.
+    for change in [
+        key_change(&before, [9; 32], Some(outgoing)),
+        key_change(&before, incoming, None),
+    ] {
+        let (refused, sent) = deliver(&replay, change, before.hash(), at).await;
+        assert_ne!(refused.status, 200);
+        // Refusals are signed with the key the account is pinned to.
+        assert!(signed_with(&refused, &outgoing, &sent));
+    }
+    assert_eq!(held(&replay).await.hash(), before.hash());
+    let generation: i64 = query(&replay, "SELECT generation FROM accounts WHERE id = $1").await;
+    assert_eq!(generation, 1);
+    replay.db.drop_database().await.expect("drop");
+}
+
+/// alice serving under `limits`, then following a service key change after a restart under
+/// `after`: the outgoing and the incoming key, and the time after.
+async fn followed(limits: Limits, after: Limits) -> Option<(Replay, [u8; 32], [u8; 32], u64)> {
+    let mut replay = replay_with(limits).await?;
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let incoming = replay.change_service_key(after);
+    assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
+    let (answer, _) = deliver(
+        &replay,
+        key_change(&before, incoming, Some(outgoing)),
+        before.hash(),
+        at,
+    )
+    .await;
+    ok(&answer);
+    Some((replay, outgoing, incoming, at))
+}
+
+#[tokio::test]
+async fn test_key_change_keeps_the_retained_batch_proofs_of_the_earlier_generation() {
+    // A retained batch proof names its generation's key as a record's or a claim entry's
+    // does (Dispatch wire 3.3 "Service keys", 6.4 step 5), whatever else still names it.
+    let Some((replay, _, _, at)) = followed(Limits::default(), Limits::default()).await else {
+        return;
+    };
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    for table in ["shared_records", "claim_entries"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE account_id = $1"))
+            .bind(alice_id())
+            .execute(&mut conn)
+            .await
+            .expect("delete");
+    }
+    conn.close().await.expect("close");
+    let incoming = service_public(&replay);
+    let apps = apps_signed_by(&replay, &incoming, at).await;
+    assert_eq!(apps["proof_generations"], json!([1]));
+    // Once the batch proofs are dropped, nothing names generation 1.
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    sqlx::query("UPDATE batches SET proofs = NULL WHERE account_id = $1")
+        .bind(alice_id())
+        .execute(&mut conn)
+        .await
+        .expect("drop proofs");
+    conn.close().await.expect("close");
+    let apps = apps_signed_by(&replay, &incoming, at).await;
+    assert!(apps.get("proof_generations").is_none());
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_signs_the_kept_checkpoint_again_under_the_new_key() {
+    // A page carries the kept checkpoint, which the reader checks with the key it pins
+    // (Dispatch wire 7.4.4): after the change, the new key at the new generation. One is
+    // kept from generation 1, and none is due after the restart.
+    let limits = Limits {
+        checkpoint_at_head: true,
+        checkpoint_behind: 2,
+        ..Limits::default()
+    };
+    let Some((replay, outgoing, incoming, at)) = followed(limits, Limits::default()).await else {
+        return;
+    };
+    let page = feed(&replay, "1:0", &incoming, at).await;
+    let checkpoint = SignedHead::from_value(&page["checkpoint"]).expect("a checkpoint");
+    assert_eq!(checkpoint.generation, 2);
+    let seq: i64 = query(
+        &replay,
+        "SELECT checkpoint_seq FROM chain_retention WHERE account_id = $1",
+    )
+    .await;
+    assert_eq!(i64::try_from(checkpoint.seq).expect("seq"), seq);
+    assert!(seq < 10, "the checkpoint of generation 1");
+    let identity = hex32(&alice(&vectors("keys.json"))["public_hex"]);
+    checkpoint
+        .verify(&incoming, &identity)
+        .expect("signed with the new key");
+    assert!(checkpoint.verify(&outgoing, &identity).is_err());
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_recovery_start_names_the_current_key() {
+    // The start a bounded or failing account takes names the key the service's enrollments
+    // answer, not an outgoing key the store keeps for the accounts that haven't followed
+    // (Dispatch wire 3.3, 7.3 Table 2).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let last_seq: i64 = query(&replay, "SELECT last_seq FROM accounts WHERE id = $1").await;
+    let incoming = replay.change_service_key(Limits::default());
+    // The mark ahead of the state: the account is behind it.
+    let created = mark_of(&replay).await.created_at_ms;
+    replay.marks.delete(&alice_id()).await.expect("delete");
+    let ahead = ChainTip {
+        generation: 1,
+        seq: u64::try_from(last_seq + 5).expect("seq"),
+        chain_hash: [3; 32],
+    };
+    replay
+        .marks
+        .write_anew(&alice_id(), at_head(ahead), outgoing, created)
+        .await
+        .expect("the mark ahead");
+    let start = |key| {
+        next_version(&before, |body| {
+            body.generation = 2;
+            body.recovery_from = Some(1);
+            body.inbox.service_key = key;
+        })
+    };
+    let (refused, _) = deliver(&replay, start(outgoing), before.hash(), at).await;
+    assert_eq!(
+        (refused.status, json_of(&refused)["code"].clone()),
+        (400, json!("bad_request"))
+    );
+    assert_eq!(held(&replay).await.hash(), before.hash());
+    let (answer, sent) = deliver(&replay, start(incoming), before.hash(), at).await;
+    ok(&answer);
+    assert!(signed_with(&answer, &incoming, &sent));
+    assert_eq!(mark_of(&replay).await.key, incoming);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_staged_enrollment_retried_after_the_change_takes_the_new_key() {
+    // An account enrolled without a document, its answer lost; the operator changes the key;
+    // the same enrollment again is answered with the new key, which the signer pins, so the
+    // mark takes it too and the first document naming it is answered with it (Dispatch wire
+    // 3.7, 7.3 Table 3).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let http = vectors("http.json");
+    let enrolled = named(
+        &http["responses"],
+        "signer: enrollment answer, signed with the service key",
+    );
+    let time = enrolled["headers"]["dispatch-server-time"]
+        .as_str()
+        .expect("time");
+    set_time(&replay.clock, time);
+    let at = ms(time);
+    let enrollment = fresh_alice_enrollment(&replay, at).await;
+    let body = enrollment.body.to_vec();
+    let outgoing = service_public(&replay);
+    let first = replay.service.handle(enrollment).await;
+    ok(&first);
+    assert_eq!(mark_of(&replay).await.key, outgoing);
+    let incoming = replay.change_service_key(Limits::default());
+    let again = replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", body, at))
+        .await;
+    ok(&again);
+    assert_eq!(
+        json_of(&again)["service_key"],
+        json!(pubky_dispatch_core::enc::b64(&incoming))
+    );
+    assert_eq!(mark_of(&replay).await.key, incoming);
+    let documents = vectors("documents.json");
+    let version_1: SignedDoc = serde_json::from_value(
+        named(
+            &documents["documents"],
+            "alice identity.json, first delivery (version 1)",
+        )["signed"]
+            .clone(),
+    )
+    .expect("version 1");
+    let mut first_doc = IdentityDoc::verify(&version_1, &alice_key().public())
+        .expect("verify")
+        .body()
+        .clone();
+    first_doc.inbox.service_key = incoming;
+    let first_doc = IdentityDoc::sign(&alice_key(), first_doc)
+        .expect("sign")
+        .signed()
+        .clone();
+    let (answer, sent) = deliver_on(&replay, first_doc, None, at).await;
+    ok(&answer);
+    assert!(signed_with(&answer, &incoming, &sent));
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_long_poll_across_the_change_answers_under_the_new_key() {
+    // A read held while the signer's key change is taken answers as the account stands
+    // after it: the new page, under the new key, not `503 staged` (Dispatch wire 7.4.4).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let last_seq: i64 = query(&replay, "SELECT last_seq FROM accounts WHERE id = $1").await;
+    let incoming = replay.change_service_key(Limits::default());
+    assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
+    let (stop, task) = listen(&replay).await;
+    let after = format!("1:{last_seq}");
+    let ((answer, sent), ()) = tokio::join!(poll(&replay, &after, 10, at), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (changed, _) = deliver(
+            &replay,
+            key_change(&before, incoming, Some(outgoing)),
+            before.hash(),
+            at,
+        )
+        .await;
+        ok(&changed);
+    });
+    ok(&answer);
+    assert!(signed_with(&answer, &incoming, &sent));
+    assert_eq!(
+        seqs(&json_of(&answer)),
+        [u64::try_from(last_seq + 1).expect("seq")]
+    );
+    let _ = stop.send(());
+    task.await.expect("listener");
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_long_poll_refused_after_a_recovery_answers_under_the_new_key() {
+    // A provider loss in place during the wait, naming the new key, starts the account
+    // afresh without the app: the refusal, without a head, is signed with the key the
+    // account is answered with after it (Dispatch wire 7.3 Table 2, 7.4.4).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let last_seq: i64 = query(&replay, "SELECT last_seq FROM accounts WHERE id = $1").await;
+    let incoming = replay.change_service_key(Limits::default());
+    assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
+    let (stop, task) = listen(&replay).await;
+    let after = format!("1:{last_seq}");
+    let ((answer, sent), ()) = tokio::join!(poll(&replay, &after, 10, at), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let loss = next_version(&before, |body| {
+            body.generation = 2;
+            body.recovery_from = Some(1);
+            body.inbox.service_key = incoming;
+        });
+        let (recovered, _) = deliver(&replay, loss, before.hash(), at).await;
+        ok(&recovered);
+    });
+    assert_ne!(answer.status, 200);
+    assert!(header_text(&answer, pubky_dispatch_core::http::header::HEAD).is_none());
+    assert!(signed_with(&answer, &incoming, &sent));
+    assert!(!signed_with(&answer, &outgoing, &sent));
+    let _ = stop.send(());
+    task.await.expect("listener");
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_failed_mark_move_is_signed_with_the_pinned_key() {
+    // The change committed, its mark's move failed: `503`, signed with the key the signer
+    // has pinned, which checks every status but the change's `200` (Dispatch wire 7.4.2).
+    // The same delivery again moves the mark and answers under the new key.
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let incoming = replay.change_service_key(Limits::default());
+    assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
+    let change = key_change(&before, incoming, Some(outgoing));
+    let marks_dir = replay.key_dir().join("accounts/marks");
+    std::fs::set_permissions(&marks_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("read-only");
+    let (failed, sent) = deliver(&replay, change.clone(), before.hash(), at).await;
+    std::fs::set_permissions(&marks_dir, std::fs::Permissions::from_mode(0o700)).expect("writable");
+    assert_eq!(failed.status, 503);
+    assert!(signed_with(&failed, &outgoing, &sent));
+    let generation: i64 = query(&replay, "SELECT generation FROM accounts WHERE id = $1").await;
+    assert_eq!(generation, 2, "the commit held");
+    assert_eq!(mark_of(&replay).await.generation, 1);
+    let (answer, sent) = deliver(&replay, change, before.hash(), at).await;
+    ok(&answer);
+    assert!(signed_with(&answer, &incoming, &sent));
+    let mark = mark_of(&replay).await;
+    assert_eq!((mark.generation, mark.key), (2, incoming));
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_replaced_write_of_the_earlier_generation_loses_its_document() {
+    // A write of generation 1 that a write of generation 2 replaces shows as its stub, its
+    // document and proof gone, as within one generation (Dispatch wire 7.5, 9.1).
+    let Some((replay, _, _, at)) = followed(Limits::default(), Limits::default()).await else {
+        return;
+    };
+    assert_eq!(
+        chain_document_kept(&replay, &alice_id(), 8).await,
+        (true, true)
+    );
+    let chain = vectors("chain.json");
+    let delete: SignedDoc =
+        serde_json::from_value(chain["record_delete"]["item"]["item"].clone()).expect("delete");
+    let kind = pubky_dispatch_core::ops::SignedOp::peek(&delete)
+        .expect("op")
+        .body()
+        .kind
+        .clone();
+    let answer = app_batch_in(&replay, "wallet", 50, 2, vec![kind], at).await;
+    ok(&answer);
+    assert_eq!(
+        chain_document_kept(&replay, &alice_id(), 8).await,
+        (false, false)
+    );
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_dropping_an_app_the_enrollment_revoked_moves_apps_version() {
+    // The enrollment names the wallet revoked, and the change drops it: the reachable apps
+    // change with the delivery, so `apps_version` moves (Dispatch wire 3.7, 7.4.10).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let incoming = replay.change_service_key(Limits::default());
+    let wallet = app_id_of("wallet");
+    assert_eq!(
+        enroll_alice_again_revoking(&replay, 5, Some(vec![wallet]), at).await,
+        incoming
+    );
+    let apps_version: i64 = query(&replay, "SELECT apps_version FROM accounts WHERE id = $1").await;
+    let change = next_version(&before, |body| {
+        change_to_key(body, incoming, Some(outgoing));
+        body.apps.retain(|app| app.app_id != wallet);
+    });
+    let (answer, _) = deliver(&replay, change, before.hash(), at).await;
+    ok(&answer);
+    let after: i64 = query(&replay, "SELECT apps_version FROM accounts WHERE id = $1").await;
+    assert_eq!(after, apps_version + 1);
+    let kept: i64 = query(
+        &replay,
+        "SELECT count(*) FROM kept_app_ids WHERE account_id = $1",
+    )
+    .await;
+    assert!(kept > 0, "the wallet kept for good");
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_removed_key_still_in_use_fails_safely() {
+    // An earlier key removed while an account still names it: the store opens, the account
+    // signs nothing and changes nothing, and once the key's file is back it serves on
+    // (Dispatch spec 12.5).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let chain_before = chain(&replay).await;
+    let mark_before = mark_of(&replay).await;
+    let incoming = replay.change_service_key(Limits::default());
+    let file = replay.key_dir().join("earlier").join(hex::encode(outgoing));
+    let seed = std::fs::read(&file).expect("the earlier key");
+    std::fs::remove_file(&file).expect("remove");
+    let reopen = |replay: &mut Replay| {
+        replay.keys = std::sync::Arc::new(
+            pubky_dispatch::keys::FileKeyStore::open(replay.key_dir()).expect("the key store"),
+        );
+        replay.service = replay.restarted_with(Limits::default());
+    };
+    reopen(&mut replay);
+    let request = signer_request("GET", &format!("/v1/{}/apps", alice_id()), Vec::new(), at);
+    let sent = Sent::of(&request);
+    let answer = replay.service.handle(request).await;
+    assert_eq!(
+        (answer.status, json_of(&answer)["code"].clone()),
+        (503, json!("unavailable"))
+    );
+    assert!(!signed_with(&answer, &outgoing, &sent));
+    assert!(header_text(&answer, pubky_dispatch_core::http::header::HEAD).is_none());
+    let (refused, _) = deliver(
+        &replay,
+        key_change(&before, incoming, Some(outgoing)),
+        before.hash(),
+        at,
+    )
+    .await;
+    assert_eq!(refused.status, 503);
+    assert_eq!(held(&replay).await.hash(), before.hash());
+    assert_eq!(chain(&replay).await, chain_before);
+    assert_eq!(mark_of(&replay).await, mark_before);
+    std::fs::write(&file, seed).expect("restore");
+    reopen(&mut replay);
+    apps_signed_by(&replay, &outgoing, at).await;
+    replay.db.drop_database().await.expect("drop");
+}

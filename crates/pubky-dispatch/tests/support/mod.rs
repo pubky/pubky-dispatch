@@ -69,6 +69,17 @@ impl Replay {
         self._key_dir.path()
     }
 
+    /// The operator changes the service key with the service stopped, and starts it again
+    /// on the same database, clock and limits `limits`: the new key's public key.
+    pub fn change_service_key(&mut self, limits: Limits) -> [u8; 32] {
+        let lock = FileKeyStore::lock_dir(self.key_dir()).expect("the key store's lock");
+        let key = FileKeyStore::change_key(self.key_dir(), &lock).expect("the key change");
+        drop(lock);
+        self.keys = Arc::new(FileKeyStore::open(self.key_dir()).expect("the key store"));
+        self.service = self.restarted_with(limits);
+        key
+    }
+
     /// Another service on the same database, keys and clock, with `limits`, as after the
     /// operator changes its configuration.
     pub fn restarted_with(&self, limits: Limits) -> Service {
@@ -772,6 +783,96 @@ pub async fn new_alice_enrollment_intent(
     }
 }
 
+/// alice's signer enrolls again at the account at `at_ms`, with the vectors' enrollment and
+/// nonce `nonce`: the service key the answer names, the service's current one.
+pub async fn enroll_alice_again(replay: &Replay, nonce: u8, at_ms: u64) -> [u8; 32] {
+    enroll_alice_again_revoking(replay, nonce, None, at_ms).await
+}
+
+/// [`enroll_alice_again`], naming `revoked_apps`.
+pub async fn enroll_alice_again_revoking(
+    replay: &Replay,
+    nonce: u8,
+    revoked_apps: Option<Vec<[u8; 16]>>,
+    at_ms: u64,
+) -> [u8; 32] {
+    use pubky_dispatch_core::records::{Enrollment, EnrollmentBody};
+    let http = vectors("http.json");
+    let vector = named(&http["requests"], "signer: enrollment");
+    let body: Value = serde_json::from_slice(
+        &pubky_dispatch_core::enc::unb64(vector["body_b64"].as_str().expect("body")).expect("b64"),
+    )
+    .expect("json");
+    let signed: SignedDoc = serde_json::from_value(body["enrollment"].clone()).expect("signed");
+    let mut fields: EnrollmentBody =
+        serde_json::from_slice(&signed.body_bytes().expect("body")).expect("enrollment body");
+    fields.nonce = [nonce; 16];
+    fields.origin = ORIGIN.into();
+    fields.identity_doc = None;
+    fields.revoked_apps = revoked_apps;
+    fields.intent = new_alice_enrollment_intent(replay, at_ms).await;
+    let keys = vectors("keys.json");
+    let key =
+        pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
+    let body = Enrollment::sign(&key, fields)
+        .expect("enrollment")
+        .to_request_json()
+        .expect("request");
+    let answer = replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", body, at_ms))
+        .await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let answer: Value = serde_json::from_slice(&answer.body).expect("json");
+    pubky_dispatch_core::enc::unb64(answer["service_key"].as_str().expect("service_key"))
+        .expect("b64")
+        .try_into()
+        .expect("32")
+}
+
+/// The newest `identity.json` alice's account holds, read from the database.
+pub async fn alice_held(replay: &Replay) -> SignedDoc {
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    let bytes: Vec<u8> = sqlx::query_scalar("SELECT identity_doc FROM accounts WHERE id = $1")
+        .bind(
+            alice(&vectors("keys.json"))["pubky_id"]
+                .as_str()
+                .expect("id"),
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("doc");
+    sqlx::Connection::close(conn).await.expect("close");
+    serde_json::from_slice(&bytes).expect("signed")
+}
+
+/// A service key change after `body`'s version: the next generation without
+/// `recovery_from`, naming `key`, and `outgoing` for the generation that ends, whose proofs
+/// the account keeps (Dispatch wire 3.3).
+pub fn change_to_key(
+    body: &mut pubky_dispatch_core::records::IdentityBody,
+    key: [u8; 32],
+    outgoing: Option<[u8; 32]>,
+) {
+    if let Some(outgoing) = outgoing {
+        body.service_keys
+            .push(pubky_dispatch_core::records::ServiceKeyEntry {
+                generation: body.generation,
+                key: outgoing,
+            });
+    }
+    body.generation += 1;
+    body.inbox.service_key = key;
+    body.recovery_from = None;
+}
+
 /// Create alice's enrollment from this service's authenticated absence observation.
 pub async fn fresh_alice_enrollment(replay: &Replay, at_ms: u64) -> DispatchRequest {
     use pubky_dispatch_core::records::{AccountAssociation, Enrollment, EnrollmentIntent};
@@ -1354,6 +1455,18 @@ pub async fn app_batch(
     ops: Vec<pubky_dispatch_core::ops::OpKind>,
     at_ms: u64,
 ) -> DispatchResponse {
+    app_batch_in(replay, name, batch, 1, ops, at_ms).await
+}
+
+/// [`app_batch`], signed for `generation`.
+pub async fn app_batch_in(
+    replay: &Replay,
+    name: &str,
+    batch: u8,
+    generation: u64,
+    ops: Vec<pubky_dispatch_core::ops::OpKind>,
+    at_ms: u64,
+) -> DispatchResponse {
     let keys = vectors("keys.json");
     let writer = app(&keys, name);
     let signed = pubky_dispatch_core::ops::sign_batch(
@@ -1363,7 +1476,7 @@ pub async fn app_batch(
         ),
         &hex32(&alice(&keys)["public_hex"]),
         Some(app_id_of(name)),
-        1,
+        generation,
         [batch; 16],
         ops.into_iter().map(|op| (Vec::new(), op)).collect(),
     )
@@ -1611,8 +1724,8 @@ pub async fn app_status(replay: &Replay, name: &str, at_ms: u64) -> Value {
         .clone()
 }
 
-/// Whether account `account`'s chain item at `seq` keeps its document, and its proof
-/// (Dispatch wire 7.5).
+/// Whether account `account`'s chain item at `seq` of its current sequence keeps its
+/// document, and its proof (Dispatch wire 7.5).
 pub async fn chain_document_kept(replay: &Replay, account: &str, seq: u64) -> (bool, bool) {
     use sqlx::Connection;
     let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
@@ -1621,7 +1734,7 @@ pub async fn chain_document_kept(replay: &Replay, account: &str, seq: u64) -> (b
     let kept: (bool, bool) = sqlx::query_as(
         "SELECT item_bytes IS NOT NULL, proof IS NOT NULL FROM chain_items \
          WHERE account_id = $1 AND seq = $2 \
-         AND generation = (SELECT generation FROM accounts WHERE id = $1)",
+         AND generation >= (SELECT sequence_from FROM accounts WHERE id = $1)",
     )
     .bind(account)
     .bind(i64::try_from(seq).expect("seq"))

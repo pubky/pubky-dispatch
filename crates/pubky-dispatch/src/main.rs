@@ -57,6 +57,11 @@ enum Command {
         /// Generation to retire for this identity. Use the generation selected by the account verdict.
         generation: u64,
     },
+    /// Change the service key: make the next key and keep the current one as an earlier
+    /// key, which answers the accounts that still name it. Refused while the service runs
+    /// on the key store; run it again after a failure to finish the change. Prints a JSON
+    /// line with the new key.
+    ChangeServiceKey,
 }
 
 fn main() -> ExitCode {
@@ -90,7 +95,38 @@ fn main() -> ExitCode {
             identity,
             generation,
         } => retire_command(&config, &identity, generation),
+        Command::ChangeServiceKey => change_service_key_command(&config),
         Command::Run => run(config),
+    }
+}
+
+fn change_service_key_command(config: &Config) -> ExitCode {
+    use std::io::Write;
+    let changed = (|| -> Result<[u8; 32], Box<dyn std::error::Error>> {
+        let key_dir = config
+            .keys
+            .path
+            .clone()
+            .ok_or("no key store: set keys.path")?;
+        let lock = FileKeyStore::lock_dir(&key_dir)?;
+        Ok(FileKeyStore::change_key(&key_dir, &lock)?)
+    })();
+    match changed {
+        Ok(key) => {
+            let line = format!(
+                "{}\n",
+                serde_json::json!({ "service_key": hex::encode(key) })
+            );
+            print!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "pubky-dispatch: change-service-key: {error}"
+            );
+            ExitCode::FAILURE
+        }
     }
 }
 

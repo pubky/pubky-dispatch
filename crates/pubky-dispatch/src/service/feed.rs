@@ -172,6 +172,9 @@ pub(super) struct PageRefusal {
     pub(super) head: bool,
     /// The snapshot it was decided from, whose head it carries; `None` for the request's.
     pub(super) snapshot: Option<SnapshotHead>,
+    /// Without a snapshot, the key the verdict judged from the page's snapshot answers
+    /// with; `None` for the request's (Dispatch wire 7.3 Table 2, 7.4.4 "Long-poll").
+    pub(super) key: Option<[u8; 32]>,
     /// The service time to sign at.
     pub(super) time_ms: u64,
 }
@@ -215,6 +218,7 @@ impl FeedStop {
             error,
             head,
             snapshot: None,
+            key: None,
             time_ms,
         }))
     }
@@ -414,14 +418,30 @@ fn doc_json(doc: &pubky_dispatch_core::sig::SignedDoc) -> Vec<u8> {
     serde_json::to_vec(doc).unwrap_or_else(|_| b"{}".to_vec())
 }
 
+/// A check of a service public key.
+type KeyCheck = dyn Fn(&[u8; 32]) -> bool + Send + Sync;
+
+/// Whether the service's key store holds a key, the current one or an earlier one.
+#[derive(Clone)]
+struct HoldsKey(std::sync::Arc<KeyCheck>);
+
+impl std::fmt::Debug for HoldsKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HoldsKey")
+    }
+}
+
 /// Who reads a page.
 #[derive(Debug)]
 enum Reader {
     /// Checked again from each snapshot, as a fresh request (Dispatch wire 7.2).
     Checked {
         identity_key: [u8; 32],
-        /// The key the verdict answers with and the service's origin, for the staged gate.
-        service_public: [u8; 32],
+        /// Whether the store holds a key, and the service's origin, for the staged gate: a
+        /// document names this service when it names the origin and a key the store holds,
+        /// whichever the account is answered with, so a key change in place during a wait
+        /// doesn't stage the account (Dispatch wire 7.3 step 7, Table 2).
+        holds_key: HoldsKey,
         origin: String,
         verified: VerifiedApp,
         time_ms: u64,
@@ -592,7 +612,7 @@ impl PageReader for PageBuilder {
             }
             Reader::Checked {
                 identity_key,
-                service_public,
+                holds_key,
                 origin,
                 verified,
                 time_ms,
@@ -634,7 +654,10 @@ impl PageReader for PageBuilder {
                         // Then the staged gate, step 7 after step 5, as for a new request
                         // (Dispatch wire 7.3): a version delivered during the wait that no
                         // longer names this service ends the page.
-                        if !super::rules::names_this_service(doc.as_ref(), origin, service_public) {
+                        let named = doc.as_ref().is_some_and(|doc| {
+                            doc.inbox().url == *origin && (holds_key.0)(&doc.inbox().service_key)
+                        });
+                        if !named {
                             self.refusal = Some(Stop::Refused(ApiError::new(
                                 ErrorCode::Staged,
                                 "7.3: the account isn't named by its identity.json",
@@ -918,7 +941,7 @@ impl Service {
             // generation a held read woke to (Dispatch wire 7.4.4 "Long-poll").
             Err(FeedStop::Refused(refusal)) if refusal.snapshot.is_none() && !refusal.head => {
                 return self.keyed_error(
-                    &read.key,
+                    refusal.key.as_ref().unwrap_or(&read.key),
                     asked,
                     AnswerTime::Account(refusal.time_ms),
                     &refusal.error,
@@ -1018,7 +1041,9 @@ impl Service {
                         (Some(head), snapshot.signer)
                     }
                     None => {
-                        let Some(signer) = self.signer_of(&read.key) else {
+                        let Some(signer) =
+                            self.signer_of(refusal.key.as_ref().unwrap_or(&read.key))
+                        else {
                             return failed(at);
                         };
                         (if refusal.head { fallback_head } else { None }, signer)
@@ -1075,7 +1100,12 @@ impl Service {
         let mut builder = PageBuilder::with(
             Reader::Checked {
                 identity_key: read.account.identity_key,
-                service_public: read.key,
+                holds_key: {
+                    let keys = self.keys.clone();
+                    HoldsKey(std::sync::Arc::new(move |key| {
+                        keys.signer_for(key).is_some()
+                    }))
+                },
                 origin: self.origin.clone(),
                 verified: read.reader.clone(),
                 time_ms: read.time_ms,
@@ -1187,11 +1217,18 @@ impl Service {
                         identity_key: read.account.identity_key,
                         signer: signer.clone(),
                     }),
+                    key: None,
                     time_ms,
                 })));
             }
             Some(Stop::Unauthenticated(error)) => {
-                return Err(FeedStop::refused(error, false, time_ms));
+                return Err(FeedStop::Refused(Box::new(PageRefusal {
+                    error,
+                    head: false,
+                    snapshot: None,
+                    key: Some(routed.key),
+                    time_ms,
+                })));
             }
             None => {}
         }
@@ -1755,7 +1792,10 @@ mod tests {
         let mut builder = PageBuilder::with(
             Reader::Checked {
                 identity_key: alice.public(),
-                service_public: identity.inbox().service_key,
+                holds_key: {
+                    let named = identity.inbox().service_key;
+                    HoldsKey(std::sync::Arc::new(move |key| *key == named))
+                },
                 origin: identity.inbox().url.clone(),
                 verified: VerifiedApp::reading(app, held.cert().signing_key()),
                 time_ms: 0,

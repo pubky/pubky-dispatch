@@ -52,7 +52,7 @@ use tokio::time::Instant;
 
 use pubky_dispatch_core::records::IdentityDoc;
 
-use super::{Service, rules::names_this_service};
+use super::Service;
 use crate::{
     keys::ServiceSigner,
     store::{HeldRegistration, PUSH_LEASE_MS, PUSH_RETRY_MS, QueuedPush, StoreError},
@@ -338,7 +338,7 @@ impl Service {
     /// `push`'s registration, held while its webhook is signed, if it may be sent: the
     /// registration still names its push key and handle, the key isn't owed deleting, and
     /// the account still serves at this service, its newest `identity.json` naming this
-    /// service's origin and the account's service key (Dispatch wire 3.7). `None` otherwise:
+    /// service's origin and a service key it holds (Dispatch wire 3.7). `None` otherwise:
     /// nothing is sent, and the registration stays as it is.
     async fn sendable(&self, push: &QueuedPush) -> Result<Option<HeldRegistration>, Failure> {
         // Held, so the key can't be owed deleting, and so deleted, until the signature is
@@ -358,8 +358,13 @@ impl Service {
             .identity
             .as_ref()
             .and_then(|doc| IdentityDoc::verify(doc, &held.identity_key).ok());
-        let service_key = self.current_key();
-        if !names_this_service(identity.as_ref(), &self.origin, &service_key) {
+        // The key the account's newest document names may be one the service changed from,
+        // which it keeps for the accounts that haven't followed yet (Dispatch spec 12.5).
+        let serving = identity.as_ref().is_some_and(|doc| {
+            doc.inbox().url == self.origin
+                && self.keys.signer_for(&doc.inbox().service_key).is_some()
+        });
+        if !serving {
             return Ok(None);
         }
         Ok(Some(held))
