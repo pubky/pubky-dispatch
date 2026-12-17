@@ -8073,6 +8073,198 @@ async fn test_claims_unsent_kept_attempt_on_a_claim_held_settled_is_dropped() {
 }
 
 #[tokio::test]
+async fn test_claims_open_attempt_deleted_on_time_is_over_until_its_bound() {
+    let s = Setup::new();
+    let mut writer = s.join("writer").await;
+    let mut phone = s.join("phone").await;
+    let own = ObligationDeadline::NotKnown;
+    let deadline = START + DAY_MS;
+    writer
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(deadline)),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+    // The phone last sees the attempt open; the writer settles it, and the service deletes
+    // the tombstone on time.
+    phone.read_claim(&CLAIM).await.unwrap().unwrap();
+    writer
+        .write_claim(
+            ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+    s.w.clock.set_ms(deadline + RECONCILIATION_MS);
+    assert!(phone.read_claim(&CLAIM).await.unwrap().is_none());
+    assert!(phone.alarm().is_none(), "{:?}", phone.alarm());
+    // Over: its outcome not seen makes it doubtful, nothing in it is orphaned, and a stub
+    // no longer reads it again.
+    let doubt = phone.claim_doubt(&CLAIM).await.unwrap().unwrap();
+    assert!(doubt.outcome_not_seen, "{doubt:?}");
+    assert!(
+        doubt.orphaned.is_empty() && doubt.unknown.is_empty(),
+        "{doubt:?}"
+    );
+    s.w.clock.advance_ms(HOUR);
+    let other = [0x42; 32];
+    attempt_as(&mut writer, other, 0, [0x11; 16]).await;
+    report_as(&mut writer, other, 1, [0x11; 16], true).await;
+    let from = s.log().len();
+    phone.receive(None).await.unwrap();
+    assert_eq!(claim_reads(&s, from), 0);
+    // A claim created again at the key is taken from its first step.
+    let again = [0x0c; 16];
+    let later = s.w.clock.now_ms() + DAY_MS;
+    writer
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, again, 3600, Some(later)),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+    let read = phone.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(read.view.attempt_id, Some(again));
+    assert_eq!(
+        phone.claim_condition(&CLAIM).await.unwrap(),
+        Condition::ClaimStep {
+            claim_key: CLAIM,
+            step: 1
+        }
+    );
+    // Past its bound the mark goes, and the new claim stays.
+    assert_eq!(phone.prune_claim_evidence().await.unwrap(), 1);
+    let doubt = phone.claim_doubt(&CLAIM).await.unwrap().unwrap();
+    assert!(!doubt.outcome_not_seen, "{doubt:?}");
+    let kept = phone.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.view.attempt_id, Some(again));
+}
+
+#[tokio::test]
+async fn test_claims_settled_with_attempt_open_kept_while_it_stays_open() {
+    let s = Setup::new();
+    let pinned = START + DAY_MS;
+    let (mut phone, _) =
+        settled_with_attempt_open_resolved_elsewhere(&s, Some(pinned), START + HOUR).await;
+    // Past the pinned window the service has deleted it, but the phone never saw its last
+    // attempt resolved: the SETTLED evidence still refuses a fresh attempt. A read of
+    // another claim verifies the service time.
+    s.w.clock.set_ms(pinned + RECONCILIATION_MS + HOUR);
+    let mut other = s.join("other").await;
+    assert!(other.read_claim(&CLAIM).await.unwrap().is_none());
+    assert!(phone.read_claim(&[0x77; 32]).await.unwrap().is_none());
+    let error = phone
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, [0x0e; 16], 3600, None),
+            vec![],
+            ObligationDeadline::NotKnown,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AppError::Refused(Refusal::ClaimAlreadySettled { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+/// The reader holds the claim SETTLED with deadline `first`, then a recreated one SETTLED
+/// with the later deadline it returns, both deleted on time since.
+async fn settled_twice(s: &Setup, writer: &mut App, reader: &mut App) -> u64 {
+    let own = ObligationDeadline::NotKnown;
+    let mut deadline = START + HOUR;
+    for (n, attempt) in [[0x0a; 16], [0x0b; 16]].into_iter().enumerate() {
+        if n > 0 {
+            assert!(writer.read_claim(&CLAIM).await.unwrap().is_none());
+            deadline = s.w.clock.now_ms() + DAY_MS;
+        }
+        writer
+            .write_claim(
+                ClaimOp::attempt(CLAIM, 0, attempt, 3600, Some(deadline)),
+                vec![],
+                own,
+            )
+            .await
+            .unwrap();
+        reader.read_claim(&CLAIM).await.unwrap().unwrap();
+        writer
+            .write_claim(
+                ClaimOp::done(CLAIM, 1, attempt, Basis::Owner, None).unwrap(),
+                vec![],
+                own,
+            )
+            .await
+            .unwrap();
+        reader.read_claim(&CLAIM).await.unwrap().unwrap();
+        s.w.clock.set_ms(deadline + RECONCILIATION_MS + HOUR);
+    }
+    assert!(writer.read_claim(&CLAIM).await.unwrap().is_none());
+    deadline
+}
+
+#[tokio::test]
+async fn test_claims_third_claim_at_the_settled_step_keeps_the_second() {
+    let s = Setup::new();
+    let mut writer = s.join("writer").await;
+    let mut reader = s.join("reader").await;
+    let second = settled_twice(&s, &mut writer, &mut reader).await;
+    // A third claim, first seen FREE at the step the second ended at.
+    let third = [0x0c; 16];
+    let deadline = s.w.clock.now_ms() + DAY_MS;
+    let own = ObligationDeadline::NotKnown;
+    writer
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, third, 3600, Some(deadline)),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+    writer
+        .write_claim(ClaimOp::failed(CLAIM, 1, third), vec![], own)
+        .await
+        .unwrap();
+    let read = reader.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!((read.view.status, read.view.step), (ClaimStatus::Free, 2));
+    // The second claim's SETTLED evidence, which lasts longer than the first's, is kept.
+    let kept = reader.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.view.status, ClaimStatus::Settled);
+    assert_eq!(kept.view.deadline, Some(second));
+}
+
+#[tokio::test]
+async fn test_claims_third_claim_entries_in_one_page_are_all_kept() {
+    let s = Setup::new();
+    let mut writer = s.join("writer").await;
+    let mut reader = s.join("reader").await;
+    let second = settled_twice(&s, &mut writer, &mut reader).await;
+    reader.receive(None).await.unwrap();
+    // Three entries of a third claim reach the reader in one feed page.
+    let deadline = s.w.clock.now_ms() + DAY_MS;
+    let own = ObligationDeadline::NotKnown;
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, [0x0c; 16], 3600, Some(deadline)),
+        ClaimOp::failed(CLAIM, 1, [0x0c; 16]),
+        ClaimOp::attempt(CLAIM, 2, [0x0d; 16], 3600, Some(deadline)),
+    ] {
+        writer.write_claim(op, vec![], own).await.unwrap();
+    }
+    reader.receive(None).await.unwrap();
+    // The second claim's evidence takes the first's place once, with its entry, and the
+    // third claim's three entries are all kept.
+    let kept = reader.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.view.deadline, Some(second));
+    let held = reader.shared_evidence().await.unwrap();
+    assert_eq!(held.ops.len() as u64 + held.claim_entries_left_out, 4);
+}
+
+#[tokio::test]
 async fn test_claims_missing_before_its_window_is_a_rollback() {
     let s = Setup::new();
     let (mut app, deadline) = settled(&s).await;

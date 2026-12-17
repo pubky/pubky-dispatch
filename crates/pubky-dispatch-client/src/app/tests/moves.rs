@@ -1438,7 +1438,7 @@ pub(crate) async fn lost_world_beside(
     let me = app.app_id();
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     let dave = IdentityKey::from_secret(seed("dave/identity")).public();
-    let phone = w.other_app("phone", &[Permission::ListsManage]);
+    let phone = w.other_app("phone", &[Permission::ClaimsWrite, Permission::ListsManage]);
     if lists {
         w.dispatch
             .app_op(
@@ -9179,10 +9179,11 @@ async fn test_gapped_claim_read_at_a_generation_after_the_loss() {
 }
 
 #[tokio::test]
-async fn test_settled_claim_rebuilt_without_its_settling_entry_after_a_loss_is_read() {
-    // After a declared provider loss the Dispatch holds only what was uploaded: a claim the
-    // app holds SETTLED may come back rebuilt from another app's upload alone, its attempt
-    // open. That isn't a rollback (Dispatch spec 12.6).
+async fn test_settled_claim_seen_before_a_loss_is_no_rollback_at_the_new_dispatch() {
+    // The wallet holds a claim SETTLED at the old service. After a declared provider loss
+    // the new Dispatch holds only what was uploaded: it shows the claim missing, then opened
+    // by another app's plain attempt. Neither is a rollback, and the evidence still refuses
+    // a fresh attempt (Dispatch spec 12.6; Dispatch wire 6.8).
     let store = Arc::new(MemoryStore::new());
     let lost = lost_world_with(
         Arc::clone(&store) as Arc<dyn StateStore>,
@@ -9191,14 +9192,16 @@ async fn test_settled_claim_rebuilt_without_its_settling_entry_after_a_loss_is_r
         true,
     )
     .await;
-    let (mut app, _) = follow_loss(&lost, store as Arc<dyn StateStore>)
+    lost.w.dispatch.lock().not_hosted_unpinned = false;
+    let mut app = load_loss(&lost, Arc::clone(&store) as Arc<dyn StateStore>)
         .await
         .unwrap();
-    if app.reconcile_mode() {
-        app.end_reconcile(UserConfirmed::new()).await.unwrap();
-    }
+    // Another app settles it; the wallet reads only the tombstone, with no entry to upload.
+    let pinned = lost.w.clock.now_ms() + DAY_MS;
+    let own = ObligationDeadline::At(pinned);
+    let phone = app_keys("phone");
     for op in [
-        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(pinned)),
         ClaimOp::done(
             CLAIM,
             1,
@@ -9208,20 +9211,43 @@ async fn test_settled_claim_rebuilt_without_its_settling_entry_after_a_loss_is_r
         )
         .unwrap(),
     ] {
-        app.write_claim(op, vec![], ObligationDeadline::NoDeadline)
-            .await
-            .unwrap();
+        lost.w.dispatch.app_op(&phone, op.kind()).unwrap();
     }
-    app.read_claim(&CLAIM).await.unwrap().unwrap();
-    lost.next.lock().shared.claims.remove(&CLAIM);
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert!(read.view.tombstone && read.entries.is_empty());
+    assert_eq!(app.state.own_doc.generation(), 1);
+    lost.w.dispatch.lock().not_hosted_unpinned = true;
+    drop(app);
+    let (mut app, _) = follow_loss(&lost, store as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    if app.reconcile_mode() {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    }
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
+    assert!(app.alarm().is_none(), "{:?}", app.alarm());
     upload_beside(&lost.next);
-    // Past the entries the app wrote, which the Dispatch still lists.
     if let Some(claim) = lost.next.lock().shared.claims.get_mut(&CLAIM) {
-        claim.step = 3;
+        claim.rebuilt = false;
     }
     let read = app.read_claim(&CLAIM).await;
     assert!(read.is_ok(), "{read:?}");
     assert!(app.alarm().is_none(), "{:?}", app.alarm());
+    let error = app
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 1, [9; 16], 3600, Some(pinned)),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AppError::Refused(Refusal::ClaimAlreadySettled { .. })
+        ),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]

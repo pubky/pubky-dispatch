@@ -162,7 +162,7 @@ fn pending_get(pending: &[LocalWrite], key: &[u8]) -> Option<Option<Vec<u8>>> {
 
 /// An app key's value after `pending`, the read's writes not yet committed: as
 /// [`pending_get`], for the app's own keys in `ns`.
-fn pending_app_get(pending: &[Write], ns: &str, key: &[u8]) -> Option<Option<Vec<u8>>> {
+pub(super) fn pending_app_get(pending: &[Write], ns: &str, key: &[u8]) -> Option<Option<Vec<u8>>> {
     pending.iter().rev().find_map(|write| match write {
         Write::Put {
             ns: n,
@@ -676,9 +676,11 @@ impl<'a> ReceiveContext<'a> {
     ///
     /// A store failure, or a kept view that doesn't read.
     pub fn claim_view(&self, claim_key: &[u8; 32]) -> Result<Option<ClaimView>, AppError> {
-        self.get::<KeptClaim>(&claim_key_of(claim_key))?
+        Ok(self
+            .get::<KeptClaim>(&claim_key_of(claim_key))?
             .map(|kept| kept.view())
-            .transpose()
+            .transpose()?
+            .flatten())
     }
 
     /// A `claim_step` condition on the step of the claim view the app keeps, 0 when it keeps

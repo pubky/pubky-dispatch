@@ -209,6 +209,13 @@ pub(crate) struct ClaimSlot {
     observed_at_ms: Option<u64>,
     /// The deadline the app computes itself.
     own_deadline: ObligationDeadline,
+    /// The generation whose service showed the view held (Dispatch spec 12.6).
+    generation: u64,
+    /// The verified service time of the `404` that showed the claim deleted while the view
+    /// held still had an attempt `open` or `unknown`, whose outcome the app didn't see:
+    /// the claim is over, kept to its evidence bound (Dispatch wire 6.8).
+    #[serde(default)]
+    deleted_at_ms: Option<u64>,
 }
 
 impl ClaimSlot {
@@ -219,6 +226,8 @@ impl ClaimSlot {
             last_entry_ms: None,
             observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
+            generation: 0,
+            deleted_at_ms: None,
         }
     }
 
@@ -236,9 +245,20 @@ impl ClaimSlot {
         self.last_entry_ms.or(self.observed_at_ms)
     }
 
-    /// Until when the evidence is kept under `own` ([`keep_until`]).
-    fn keep_until_ms(&self, own: ObligationDeadline) -> Option<u64> {
+    /// Whether the claim this slot holds is over: SETTLED, or deleted by the service.
+    fn over(&self) -> bool {
+        self.settled() || self.deleted_at_ms.is_some()
+    }
+
+    /// Until when the app keeps this slot, with `own` the deadline it computes: for good
+    /// (`None`) while an attempt in it may still be resolved, so while one is `open` or
+    /// `unknown` and the service wasn't seen to delete the claim; then to the evidence bound
+    /// ([`keep_until`]; Dispatch wire 6.8 "Pinned deadline and evidence").
+    fn kept_until(&self, own: ObligationDeadline) -> Option<u64> {
         let view = self.view().ok()?;
+        if !finished_or_failed(&view) && self.deleted_at_ms.is_none() {
+            return None;
+        }
         keep_until(&view, own, self.evidence_time_ms())
     }
 
@@ -249,19 +269,18 @@ impl ClaimSlot {
         at.is_some_and(|at| seen.is_some_and(|seen| at <= seen))
     }
 
-    /// Whether the slot's evidence may go at `reference` ([`App::evidence_reference`]):
-    /// every attempt resolved and its bound before it.
+    /// Whether the slot may go at `reference` ([`App::evidence_reference`]).
     fn prunable(&self, reference: u64) -> bool {
-        self.view().is_ok_and(|v| finished_or_failed(&v))
-            && self
-                .keep_until_ms(self.own_deadline)
-                .is_some_and(|until| until < reference)
+        self.kept_until(self.own_deadline)
+            .is_some_and(|until| until < reference)
     }
 
-    /// Take `view` as the newest seen when it isn't behind the one held.
-    fn take_view(&mut self, view: &ClaimView) {
+    /// Take `view`, shown by the service of `generation`, as the newest seen when it isn't
+    /// behind the one held.
+    fn take_view(&mut self, view: &ClaimView, generation: u64) {
         if self.view().map_or(0, |v| v.step) <= view.step {
             self.view = view.to_value();
+            self.generation = generation;
         }
     }
 
@@ -282,17 +301,11 @@ impl ClaimSlot {
     }
 
     fn evidence(&self) -> Result<ClaimEvidence, AppError> {
-        let view = self.view()?;
-        let keep_until_ms = if finished_or_failed(&view) {
-            keep_until(&view, self.own_deadline, self.evidence_time_ms())
-        } else {
-            None
-        };
         Ok(ClaimEvidence {
-            view,
+            view: self.view()?,
             settled_proof: self.settled_proof.clone(),
             own_deadline: self.own_deadline,
-            keep_until_ms,
+            keep_until_ms: self.kept_until(self.own_deadline),
         })
     }
 }
@@ -310,8 +323,14 @@ pub(crate) struct KeptClaim {
 }
 
 impl KeptClaim {
-    pub(crate) fn view(&self) -> Result<ClaimView, AppError> {
-        self.first.view()
+    /// The view of the claim as the service last showed it, the newest one held: `None`
+    /// once the service deleted it and nothing created it again.
+    pub(crate) fn view(&self) -> Result<Option<ClaimView>, AppError> {
+        let current = self.recreated.as_ref().unwrap_or(&self.first);
+        if current.deleted_at_ms.is_some() {
+            return Ok(None);
+        }
+        current.view().map(Some)
     }
 
     fn slot_mut(&mut self, recreated: bool) -> &mut ClaimSlot {
@@ -356,8 +375,7 @@ impl KeptClaim {
                 .unwrap_or(slot.own_deadline);
             let kept = slot.settled()
                 && reference.is_none_or(|reference| {
-                    slot.keep_until_ms(own)
-                        .is_none_or(|until| until >= reference)
+                    slot.kept_until(own).is_none_or(|until| until >= reference)
                 });
             kept.then(|| slot.evidence().ok()).flatten()
         })
@@ -510,6 +528,10 @@ pub struct ClaimDoubt {
     /// A non-SETTLED claim was recreated for this key while this app still holds SETTLED
     /// evidence within its retention bound (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
     pub recreated_after_settled: bool,
+    /// The service deleted the claim while this app last saw an attempt on it `open` or
+    /// `unknown`, so it never saw that attempt's outcome; kept as long as the claim's
+    /// evidence (Dispatch wire 6.8 "Doubtful claims").
+    pub outcome_not_seen: bool,
 }
 
 impl ClaimDoubt {
@@ -522,6 +544,7 @@ impl ClaimDoubt {
             || self.after_distrust
             || self.early_pin
             || self.recreated_after_settled
+            || self.outcome_not_seen
     }
 }
 
@@ -616,10 +639,12 @@ fn followed_view(view: &ClaimView, last_entry_ms: Option<u64>, now: u64) -> bool
 /// wire 6.8 "Failed claims"), which nothing changes any more. A recreated claim kept beside
 /// earlier SETTLED evidence is followed by its own view too.
 fn followed(kept: &KeptClaim, now: u64) -> bool {
-    kept.slots().any(|slot| match slot.view() {
-        Ok(view) => followed_view(&view, slot.last_entry_ms, now),
-        Err(_) => true,
-    })
+    kept.slots()
+        .filter(|slot| slot.deleted_at_ms.is_none())
+        .any(|slot| match slot.view() {
+            Ok(view) => followed_view(&view, slot.last_entry_ms, now),
+            Err(_) => true,
+        })
 }
 
 fn finished_or_failed(view: &ClaimView) -> bool {
@@ -637,6 +662,19 @@ impl App {
         claim_key: &[u8; 32],
     ) -> Result<Option<KeptClaim>, AppError> {
         self.reader().get(&claim_key_of(claim_key)).await
+    }
+
+    /// What the app keeps of a claim, with what `tx` staged for it, such as earlier items of
+    /// a feed page.
+    async fn kept_claim_in(
+        &self,
+        claim_key: &[u8; 32],
+        tx: &Tx,
+    ) -> Result<Option<KeptClaim>, AppError> {
+        match tx.staged(&claim_key_of(claim_key)) {
+            Some(bytes) => bytes.map(|bytes| super::state::decode(&bytes)).transpose(),
+            None => self.kept_claim(claim_key).await,
+        }
     }
 
     /// The evidence the app keeps for `claim_key`.
@@ -977,16 +1015,19 @@ impl App {
             Err(reason) => return Err(self.raise(Alarm::Rollback { reason }).await),
         };
         let mut tx = self.tx()?;
-        let mut kept = self.kept_claim(claim_key).await?.unwrap_or(KeptClaim {
-            first: ClaimSlot::empty(),
-            recreated: None,
-        });
+        let mut kept = self
+            .kept_claim_in(claim_key, &tx)
+            .await?
+            .unwrap_or(KeptClaim {
+                first: ClaimSlot::empty(),
+                recreated: None,
+            });
         let now = self.service_now();
         let recreated = self
             .slot_for(claim_key, &mut kept, &read.view, None, &mut tx)
             .await?;
         let slot = kept.slot_mut(recreated);
-        slot.take_view(&read.view);
+        slot.take_view(&read.view, self.state.own_doc.generation());
         if read.entries.is_empty() && slot.observed_at_ms.is_none() {
             slot.observed_at_ms = Some(now);
         }
@@ -1190,18 +1231,12 @@ impl App {
             ));
         }
         // A claim held SETTLED stays SETTLED until the service may delete it: any other answer
-        // before then is a rollback, but from a service that rebuilt it after a declared
-        // provider loss, which holds only what was uploaded (Dispatch spec 6.3, 10.2, 12.6).
-        let now = self.verified_service_now();
+        // before then is a rollback (Dispatch spec 6.3, 10.2).
         if answer.claim.status != ClaimStatus::Settled
-            && !rebuilt
             && let Some(kept) = self.kept_claim(claim_key).await?
-            && kept.slots().any(|slot| {
-                slot.settled()
-                    && slot
-                        .view()
-                        .is_ok_and(|v| !can_have_been_deleted(&v, slot.last_entry_ms, now))
-            })
+            && kept
+                .slots()
+                .any(|slot| slot.settled() && self.proves_present(slot))
         {
             return Ok(Err(
                 "Dispatch spec 10.2: the Dispatch answered a SETTLED claim not SETTLED before \
@@ -1247,18 +1282,14 @@ impl App {
         &mut self,
         claim_key: &[u8; 32],
     ) -> Result<Option<ClaimEvidence>, AppError> {
-        let Some(kept) = self.kept_claim(claim_key).await? else {
+        let Some(mut kept) = self.kept_claim(claim_key).await? else {
             return Ok(None);
         };
-        let Ok(view) = kept.view() else {
+        let Ok(view) = kept.first.view() else {
             return Ok(None);
         };
-        let now = self.verified_service_now();
         // A rollback only where a view held shows the claim can't have gone yet.
-        if kept.slots().any(|slot| {
-            slot.view()
-                .is_ok_and(|v| !can_have_been_deleted(&v, slot.last_entry_ms, now))
-        }) {
+        if kept.slots().any(|slot| self.proves_present(slot)) {
             return Err(self
                 .raise(Alarm::Rollback {
                     reason:
@@ -1279,7 +1310,49 @@ impl App {
                 claim_key: *claim_key,
             });
         }
+        // Gone honestly: a view still showing an attempt `open` or `unknown` is over, its
+        // outcome not seen, but only on a verified time (Dispatch wire 6.8 "Doubtful claims").
+        if let Some(now) = self.verified_service_now() {
+            let mut marked = false;
+            for slot in std::iter::once(&mut kept.first).chain(kept.recreated.as_mut()) {
+                if slot.deleted_at_ms.is_none()
+                    && slot.view().is_ok_and(|v| !finished_or_failed(&v))
+                    && !self.before_loss(slot)
+                {
+                    slot.deleted_at_ms = Some(now);
+                    marked = true;
+                }
+            }
+            if marked {
+                let mut tx = self.tx()?;
+                tx.put(&claim_key_of(claim_key), &kept)?;
+                self.commit(tx).await?;
+            }
+        }
         kept.first.evidence().map(Some)
+    }
+
+    /// Whether `slot` shows that its claim still exists at the service the app follows, so
+    /// that showing it otherwise is a rollback: the service may not have deleted it yet, by
+    /// its deletion time (Dispatch spec 6.3, 10.2), and it isn't already over, deleted, nor
+    /// from a service that a declared provider loss ended, as the new service holds only
+    /// what was uploaded (Dispatch spec 12.6). Such a view still shows the obligation done.
+    fn proves_present(&self, slot: &ClaimSlot) -> bool {
+        slot.deleted_at_ms.is_none()
+            && !self.before_loss(slot)
+            && slot.view().is_ok_and(|view| {
+                !can_have_been_deleted(&view, slot.last_entry_ms, self.verified_service_now())
+            })
+    }
+
+    /// Whether the view `slot` holds comes from a generation a declared provider loss ended
+    /// (`recovery_from` in the own identity.json; Dispatch spec 12.6).
+    fn before_loss(&self, slot: &ClaimSlot) -> bool {
+        self.state
+            .own_doc
+            .body()
+            .recovery_from
+            .is_some_and(|lost| slot.generation <= lost)
     }
 
     /// The highest service time verified, with no fallback to the device clock.
@@ -1355,7 +1428,7 @@ impl App {
         let Some(kept) = self.kept_claim(claim_key).await? else {
             return Ok(None);
         };
-        let view = kept.view()?;
+        let view = kept.first.view()?;
         let now = self.service_now();
         let doc = &self.state.own_doc;
         let current =
@@ -1386,10 +1459,17 @@ impl App {
                 }
             }
         };
-        inspect_view(&view);
+        // A claim the service deleted while an attempt in it was unresolved is over: its
+        // attempts are no longer orphaned nor `unknown`, but their outcome wasn't seen.
+        for slot in kept.slots() {
+            if slot.deleted_at_ms.is_some() {
+                doubt.outcome_not_seen = true;
+            } else {
+                inspect_view(&slot.view()?);
+            }
+        }
         if let Some(rec) = &kept.recreated {
             let rec_view = rec.view()?;
-            inspect_view(&rec_view);
             if rec_view.status != ClaimStatus::Settled
                 && kept
                     .settled_evidence(None, self.evidence_reference())
@@ -1577,17 +1657,20 @@ impl App {
             return Ok(());
         };
         let claim_key = entry.claim_key;
-        let mut kept = self.kept_claim(&claim_key).await?.unwrap_or(KeptClaim {
-            first: ClaimSlot::empty(),
-            recreated: None,
-        });
+        let mut kept = self
+            .kept_claim_in(&claim_key, tx)
+            .await?
+            .unwrap_or(KeptClaim {
+                first: ClaimSlot::empty(),
+                recreated: None,
+            });
         let held = kept.shown();
         let at = proof.envelope().server_time;
         let recreated = self
             .slot_for(&claim_key, &mut kept, &view, Some(at), tx)
             .await?;
         let slot = kept.slot_mut(recreated);
-        slot.take_view(&view);
+        slot.take_view(&view, proof.envelope().generation);
         slot.take_entry(at, proof.signed());
         if let Some(deadline) = deadline {
             slot.own_deadline = deadline;
@@ -1613,13 +1696,13 @@ impl App {
 
     /// Which view of `kept` a view of its claim goes in, `true` for the recreated one; `at` is
     /// the service time of the entry that shows it, `None` for a read, which shows the claim
-    /// as it is now (Dispatch spec 6.3, 10.2; Dispatch wire 6.8). Until the first view is
-    /// SETTLED, the first. Then an entry no newer than all the first view saw is the first
-    /// claim's, met again, as a replayed answer or a feed behind a read; any other view not
-    /// SETTLED, or any once a recreated claim is held, is the recreated claim's. One behind
-    /// the recreated claim held in step, and newer than all it saw, is a claim created once
-    /// more: the one held retires first, taking the first's place when its SETTLED evidence
-    /// lasts at least as long.
+    /// as it is now (Dispatch spec 6.3, 10.2; Dispatch wire 6.8). Until the first claim held
+    /// is over, SETTLED or deleted, the first; and so is an entry no newer than all the first
+    /// view saw, met again, as a replayed answer or a feed behind a read. Any other view is
+    /// a claim created again: the recreated one, unless it shows the same SETTLED claim. A
+    /// recreated claim held that is over, and newer than all it saw, is replaced: by a view
+    /// behind it in step, or not SETTLED where it is, or any once it was deleted. It retires
+    /// first, taking the first's place when it is kept at least as long.
     async fn slot_for(
         &self,
         claim_key: &[u8; 32],
@@ -1628,16 +1711,21 @@ impl App {
         at: Option<u64>,
         tx: &mut Tx,
     ) -> Result<bool, AppError> {
-        if !kept.first.settled() || kept.first.older_than(at) {
+        if !kept.first.over() || kept.first.older_than(at) {
             return Ok(false);
         }
         let Some(rec) = &kept.recreated else {
-            return Ok(view.status != ClaimStatus::Settled);
+            return Ok(kept.first.deleted_at_ms.is_some() || view.status != ClaimStatus::Settled);
         };
-        if rec.view().is_ok_and(|held| view.step < held.step) && !rec.older_than(at) {
-            let lasts = |slot: &ClaimSlot| slot.keep_until_ms(slot.own_deadline);
-            let promote = rec.settled()
-                && lasts(rec).is_none_or(|r| lasts(&kept.first).is_some_and(|f| r >= f));
+        let replaced = rec.deleted_at_ms.is_some()
+            || rec.view().is_ok_and(|held| {
+                view.step < held.step
+                    || (held.status == ClaimStatus::Settled && view.status != ClaimStatus::Settled)
+            });
+        if replaced && !rec.older_than(at) {
+            let kept_until = |slot: &ClaimSlot| slot.kept_until(slot.own_deadline);
+            let promote = rec.over()
+                && kept_until(rec).is_none_or(|r| kept_until(&kept.first).is_some_and(|f| r >= f));
             self.retire_recreated(claim_key, kept, promote, tx).await?;
         }
         Ok(true)
@@ -1659,8 +1747,10 @@ impl App {
         if promote {
             let first_prefix = entry_prefix(false, claim_key);
             tx.delete_prefix(&first_prefix)?;
-            for (step, entry) in self.reader().scan::<KeptEntry>(&rec_prefix).await? {
-                tx.put(&format!("{first_prefix}{step}"), &entry)?;
+            // With the entries this transaction staged, such as earlier items of a feed page.
+            let held = self.reader().scan_raw(&rec_prefix).await?;
+            for (step, entry) in tx.staged_scan(&rec_prefix, held) {
+                tx.put_raw(&format!("{first_prefix}{step}"), entry)?;
             }
             kept.first = rec;
         }
@@ -1723,6 +1813,8 @@ mod tests {
             last_entry_ms: Some(0),
             observed_at_ms: None,
             own_deadline: own,
+            generation: 1,
+            deleted_at_ms: None,
         }
     }
 
