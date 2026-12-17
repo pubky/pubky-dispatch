@@ -1879,3 +1879,76 @@ async fn test_key_provider_loss_keeps_the_installs_alert_numbers() {
     signer.clear_alert(&first).await.unwrap();
     assert!(signer.alerts().contains(&Alert::BackupMissing));
 }
+
+#[tokio::test]
+async fn test_key_provider_loss_restore_in_place_sends_a_taken_revocation_to_the_new_service() {
+    // Install A revokes an app and the old service takes it, but the version removing it
+    // isn't backed up or delivered. The old service is lost, and install B declares the
+    // provider loss at a new service with the key alone, still listing the app. The user then
+    // restores in place on A, and A's removal delivery fails: the revocation the old service
+    // took is sent to the new service all the same, which cuts the app off there at once
+    // (Dispatch spec 12.2 step 1, 12.6 step 1). The removal is still dated by the old
+    // service's revocation time.
+    let world = World::new();
+    let (mut a, store_a) = world.enrolled().await;
+    let (app, _) = joined(&world, &mut a, 60).await;
+    let id = app.keys.app_id_bytes();
+    // The backup write before the removal's delivery fails, so neither the old service nor
+    // the backup B reads learns of the removal.
+    *world.homeserver.failing_puts.lock().unwrap() = true;
+    a.revoke(id, None, confirmed()).await.unwrap_err();
+    *world.homeserver.failing_puts.lock().unwrap() = false;
+    let revoked_at = world.dispatch.app(&id).revoked_at.unwrap();
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_some()
+    );
+    drop(a);
+
+    world.clock.advance_ms(3_600_000);
+    let (service, router) = picked_service(&world);
+    let store_b = Arc::new(MemoryStore::new());
+    let b = lost_with_key(&world, &store_b, &router, &[]).await.unwrap();
+    assert!(
+        b.identity_doc()
+            .unwrap()
+            .unwrap()
+            .listed_cert(&id)
+            .is_some()
+    );
+    assert!(!service.app(&id).departed);
+    drop(b);
+
+    // A finds B signing, and the user restores in place; its removal delivery fails.
+    let mut a = Signer::open(env_on(&world, &store_a, &router), world.keyring())
+        .await
+        .unwrap();
+    assert!(matches!(
+        a.run_due().await.unwrap_err(),
+        SignerError::NotNamed { .. }
+    ));
+    service.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 1,
+    });
+    let restored = a.restore(confirmed()).await.unwrap();
+    assert_eq!(restored.inbox().url, NEW_ORIGIN);
+    a.run_due().await.unwrap_err();
+    assert!(service.app(&id).departed);
+    assert!(service.identity_doc().unwrap().listed_cert(&id).is_some());
+
+    a.run_due().await.unwrap();
+    let removal = service.identity_doc().unwrap();
+    let removed = removal
+        .body()
+        .removed
+        .iter()
+        .find(|r| r.app_id == id)
+        .unwrap();
+    assert_eq!(removed.distrust_from, revoked_at);
+    assert!(service.app(&id).revoked_at.unwrap() > revoked_at);
+}

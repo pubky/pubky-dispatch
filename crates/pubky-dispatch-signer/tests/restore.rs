@@ -1559,3 +1559,45 @@ async fn test_restore_backup_keeps_the_original_account() {
     assert_eq!(world.dispatch.created(), replacement);
     assert!(world.dispatch.identity_doc().is_none());
 }
+
+#[tokio::test]
+async fn test_restore_in_place_at_the_same_service_doesnt_send_a_taken_revocation_again() {
+    // The Dispatch takes a revocation, then refuses the version removing the app for good,
+    // and the backup on the Homeserver is the one from before. A restore in place lands on
+    // the account and generation that took the revocation, so it isn't sent again; the
+    // removal follows, dated by its time (Dispatch spec 12.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    let before = snapshot(&world);
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/identity".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    let revoked_at = world.dispatch.app(&id).revoked_at.unwrap();
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_some()
+    );
+    world.homeserver.set(SIGNER_BACKUP_PATH, before.1.clone());
+
+    let requests = world.transport.requests().len();
+    signer.restore(confirmed()).await.unwrap();
+    signer.run_due().await.unwrap();
+    world.assert_request_attempts(requests, "POST", "/revoke", 0);
+    let removal = world.dispatch.identity_doc().unwrap();
+    let removed = removal
+        .body()
+        .removed
+        .iter()
+        .find(|r| r.app_id == id)
+        .unwrap();
+    assert_eq!(removed.distrust_from, revoked_at);
+}
