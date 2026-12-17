@@ -8491,7 +8491,15 @@ async fn carried_attempt_reconcile(
         ));
     }
 
-    let mut events = app.receive(None).await.unwrap().events;
+    let mut events = match app.receive(None).await {
+        // The import's answer orders the batch's kept peer only against a list read of a
+        // later generation than the gap's.
+        Err(AppError::Refused(crate::app::Refusal::NotNow(_))) if applied => {
+            app.allow_list().await.unwrap();
+            app.receive(None).await.unwrap().events
+        }
+        result => result.unwrap().events,
+    };
     app.resume_batches().await.unwrap();
     events.extend(app.take_events());
     if app.reconcile_mode() {

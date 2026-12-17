@@ -421,14 +421,7 @@ impl App {
             tx.delete(&key.local_key())?;
             return Ok(());
         }
-        // An imported ID shows the write applied, but not whether before or after a read of
-        // its own generation: only a removal is applied then, so the copy never gains an
-        // entry the service may no longer hold, which the provider change's comparison would
-        // write back (Dispatch spec 12.5 step 4 and "Kept batches"). Nothing waits for an order.
-        let applies = match self.after_list_observations(position, full, previous) {
-            Err(_) if matches!(placement, ListPlacement::Generation(_)) => !present,
-            result => result?,
-        };
+        let applies = self.after_list_observations(position, full, previous)?;
         // A removal seen at the new service is left out of a provider loss's owed list upload
         // even when a complete read already covers it: the read took the lists as they were
         // then, and the upload must not put the entry back. Leaving out only narrows (Dispatch
