@@ -454,8 +454,8 @@ impl Signer {
     /// [`Refusal::NothingToTakeBack`] when there is nothing to take back;
     /// [`SignerError::HandedOver`] when the proof is there after all, and the key is deleted;
     /// [`SignerError::NotNamed`] once it has lost to the new signer's later version, the key
-    /// and records kept ([`Signer::take_back_lost`]); otherwise as [`Signer::resume`], the
-    /// take-back kept and sent again.
+    /// and records kept (Dispatch wire 3.12); otherwise as [`Signer::resume`], the take-back
+    /// kept and sent again.
     pub async fn take_back(&mut self, _confirmed: UserConfirmed) -> Result<IdentityDoc> {
         self.refresh().await?;
         self.check_named()?;
