@@ -1946,6 +1946,7 @@ dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
  "pubky-dispatch-signer",
+ "pubky-dispatch-store-sqlite",
  "serde_json",
  "tempfile",
  "thiserror",

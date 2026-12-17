@@ -161,7 +161,10 @@ impl Service {
             .head(txn, signer)
             .await
             .ok_or_else(|| ApiError::unavailable("7.6: a temporary failure"))?;
-        Ok(Answer::ok(stored.body).with_head(Some(head)))
+        let mut answer = Answer::ok(stored.body).with_head(Some(head));
+        // A successful read returns the identity secret; never cache it.
+        answer.no_store = true;
+        Ok(answer)
     }
 }
 
