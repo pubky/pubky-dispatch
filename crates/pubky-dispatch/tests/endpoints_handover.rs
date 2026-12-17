@@ -326,6 +326,8 @@ async fn test_handover_vectors_store_and_fetch() {
         &store_request(),
         &http_case("responses", "signer: the hand-over stored for the phone"),
     );
+    // Only a successful read returns the sealed secret, so only it is marked `no-store`.
+    assert_eq!(header_text(&stored, "cache-control"), None);
     let expected = http_case(
         "responses",
         "own app: the hand-over the dispatch stores for the phone",
@@ -362,6 +364,7 @@ async fn test_handover_only_the_target_and_the_signer_read_it() {
         let answer = get(&replay, other).await;
         assert_eq!(code_of(&answer), (404, json!("not_found")), "{other}");
         assert!(header_text(&answer, header::HEAD).is_some());
+        assert_eq!(header_text(&answer, "cache-control"), None, "{other}");
     }
     let shop = replay
         .service
