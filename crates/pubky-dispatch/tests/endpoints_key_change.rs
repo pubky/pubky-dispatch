@@ -594,15 +594,9 @@ async fn test_key_change_recovery_start_names_the_current_key() {
     replay.db.drop_database().await.expect("drop");
 }
 
-#[tokio::test]
-async fn test_key_change_staged_enrollment_retried_after_the_change_takes_the_new_key() {
-    // An account enrolled without a document, its answer lost; the operator changes the key;
-    // the same enrollment again is answered with the new key, which the signer pins, so the
-    // mark takes it too and the first document naming it is answered with it (Dispatch wire
-    // 3.7, 7.3 Table 3).
-    let Some(mut replay) = replay().await else {
-        return;
-    };
+/// A fresh enrollment of alice's without a document, answered under the service's key: the
+/// enrollment's body, the time, and the key.
+async fn enrolled_staged(replay: &Replay) -> (Vec<u8>, u64, [u8; 32]) {
     let http = vectors("http.json");
     let enrolled = named(
         &http["responses"],
@@ -613,12 +607,46 @@ async fn test_key_change_staged_enrollment_retried_after_the_change_takes_the_ne
         .expect("time");
     set_time(&replay.clock, time);
     let at = ms(time);
-    let enrollment = fresh_alice_enrollment(&replay, at).await;
+    let enrollment = fresh_alice_enrollment(replay, at).await;
     let body = enrollment.body.to_vec();
-    let outgoing = service_public(&replay);
-    let first = replay.service.handle(enrollment).await;
-    ok(&first);
-    assert_eq!(mark_of(&replay).await.key, outgoing);
+    let key = service_public(replay);
+    ok(&replay.service.handle(enrollment).await);
+    assert_eq!(mark_of(replay).await.key, key);
+    (body, at, key)
+}
+
+/// alice's first document, version 1, naming this service and `key`.
+fn first_document(key: [u8; 32]) -> SignedDoc {
+    let documents = vectors("documents.json");
+    let version_1: SignedDoc = serde_json::from_value(
+        named(
+            &documents["documents"],
+            "alice identity.json, first delivery (version 1)",
+        )["signed"]
+            .clone(),
+    )
+    .expect("version 1");
+    let mut body = IdentityDoc::verify(&version_1, &alice_key().public())
+        .expect("verify")
+        .body()
+        .clone();
+    body.inbox.service_key = key;
+    IdentityDoc::sign(&alice_key(), body)
+        .expect("sign")
+        .signed()
+        .clone()
+}
+
+#[tokio::test]
+async fn test_key_change_staged_enrollment_retried_after_the_change_takes_the_new_key() {
+    // An account enrolled without a document, its answer lost; the operator changes the key;
+    // the same enrollment again is answered with the new key, which the signer pins, so the
+    // mark takes it too and the first document naming it is answered with it (Dispatch wire
+    // 3.7, 7.3 Table 3).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (body, at, _) = enrolled_staged(&replay).await;
     let incoming = replay.change_service_key(Limits::default());
     let again = replay
         .service
@@ -630,25 +658,49 @@ async fn test_key_change_staged_enrollment_retried_after_the_change_takes_the_ne
         json!(pubky_dispatch_core::enc::b64(&incoming))
     );
     assert_eq!(mark_of(&replay).await.key, incoming);
-    let documents = vectors("documents.json");
-    let version_1: SignedDoc = serde_json::from_value(
-        named(
-            &documents["documents"],
-            "alice identity.json, first delivery (version 1)",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 1");
-    let mut first_doc = IdentityDoc::verify(&version_1, &alice_key().public())
-        .expect("verify")
-        .body()
-        .clone();
-    first_doc.inbox.service_key = incoming;
-    let first_doc = IdentityDoc::sign(&alice_key(), first_doc)
-        .expect("sign")
-        .signed()
-        .clone();
-    let (answer, sent) = deliver_on(&replay, first_doc, None, at).await;
+    let (answer, sent) = deliver_on(&replay, first_document(incoming), None, at).await;
+    ok(&answer);
+    assert!(signed_with(&answer, &incoming, &sent));
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_first_document_names_the_staged_accounts_key() {
+    // A staged account is answered with the key in its mark, which its signer pinned: a first
+    // document naming this service and the other key is `400 bad_request`, signed with the
+    // mark's key, and changes nothing, whether the signer hasn't enrolled again since the
+    // change or has (Dispatch wire 3.3, 7.4.1).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (body, at, outgoing) = enrolled_staged(&replay).await;
+    let incoming = replay.change_service_key(Limits::default());
+    let (answer, sent) = deliver_on(&replay, first_document(incoming), None, at).await;
+    assert_eq!(
+        answer.status,
+        400,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert!(signed_with(&answer, &outgoing, &sent));
+    assert_eq!(mark_of(&replay).await.key, outgoing);
+    ok(&replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", body, at))
+        .await);
+    assert_eq!(mark_of(&replay).await.key, incoming);
+    let (answer, sent) = deliver_on(&replay, first_document(outgoing), None, at).await;
+    assert_eq!(
+        answer.status,
+        400,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert!(signed_with(&answer, &incoming, &sent));
+    let held: Option<Vec<u8>> =
+        query(&replay, "SELECT identity_doc FROM accounts WHERE id = $1").await;
+    assert!(held.is_none(), "no document taken");
+    let (answer, sent) = deliver_on(&replay, first_document(incoming), None, at).await;
     ok(&answer);
     assert!(signed_with(&answer, &incoming, &sent));
     replay.db.drop_database().await.expect("drop");

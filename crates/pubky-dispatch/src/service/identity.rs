@@ -232,6 +232,19 @@ impl Service {
                 answer.starts_generation = true;
                 Ok(answer)
             }
+            // A first document naming this service names the key the account is answered with,
+            // the one in its mark, which the signer pinned from its enrollment answer: one
+            // naming another would be taken under one key and served under the other (Dispatch
+            // wire 3.3, 7.4.1). One naming another origin stays staged.
+            Ok(Delivery::New(None))
+                if held.is_none()
+                    && doc.inbox().url == self.origin
+                    && doc.inbox().service_key != service_key =>
+            {
+                Err(ApiError::bad_request(
+                    "3.3: a first document naming this service names the account's key",
+                ))
+            }
             // A first document at another generation than the account's, an account enrolled
             // with a document: not taken without a recovery.
             Ok(Delivery::New(None))
