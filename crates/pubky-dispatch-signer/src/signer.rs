@@ -437,11 +437,11 @@ impl Signer {
                     return Ok(());
                 }
             }
-            // A closing delivery a reduction owes comes before anything else, publication
-            // included: it cuts the earlier certificate off at the Dispatch, and a Homeserver
-            // that refuses writes must not hold it back (Dispatch wire 3.8 "A closing delivery
-            // owed"). Only the backup write comes before it, as before every delivery
-            // (Dispatch wire 3.13).
+            // A closing delivery a reduction owes comes before routine publication and later
+            // changes: it cuts the earlier certificate off at the Dispatch, and once any
+            // hand-over backup confirmation wait above is settled (a compliant hand-over is
+            // never sealed with a closing owed; Dispatch spec 12.8; wire 3.12, 3.13), only the
+            // closing delivery's own backup write comes before it (Dispatch wire 3.8, 3.13).
             if !self.queue_owed_closing().await? {
                 // A restore's backup is written once its delivery has won, before publication,
                 // so a failed publication doesn't hold it back (Dispatch wire 3.13).
@@ -954,10 +954,11 @@ impl Signer {
             return Ok(());
         }
         let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
-        if self.state.handover_outcome
-            && found.handover_conflict(&self.state.install, mark.as_ref(), mark_prev)
+        if self.state.handover_conflict == Some(doc.hash())
+            || self.state.handover_outcome
+                && found.handover_conflict(&self.state.install, mark.as_ref(), mark_prev)
         {
-            return self.handover_conflict_alarm(doc.version()).await;
+            return self.handover_conflict_alarm(doc).await;
         }
         if found.taken_over(&self.state.install, mark.as_ref(), mark_prev) {
             return self.managed_by(doc.body().signer).await;
@@ -970,16 +971,26 @@ impl Signer {
         Ok(())
     }
 
-    /// Record a signing alarm when the Homeserver signer backup holds another install's
-    /// verified document built on the same handed-over `prev` as this install's take-over or
-    /// abort (Dispatch spec 12.8; wire 3.12, 3.13): leave the backup untouched, keep the key,
-    /// publish nothing and stop signing.
-    pub(super) async fn handover_conflict_alarm(&mut self, version: u64) -> Result<()> {
+    /// Record a signing alarm when the Homeserver signer backup holds `conflicting`, another
+    /// install's verified document that proves a conflict with this install's take-over or
+    /// abort: one built on the same handed-over `prev`, or one the read-back found at or past
+    /// the mark (Dispatch spec 12.8; wire 3.12, 3.13). Leave the backup untouched, keep the
+    /// key, publish nothing and stop signing. In the same commit as the alert, its version
+    /// counts as spent, so no later version this install signs, a provider loss's included,
+    /// shares a version with it (Dispatch spec 4.3, 12.6 step 1), and the document is kept by
+    /// its hash, so the same backup found again raises the same alarm.
+    pub(super) async fn handover_conflict_alarm(
+        &mut self,
+        conflicting: &IdentityDoc,
+    ) -> Result<()> {
+        let version = conflicting.version();
         let alert = Alert::Equivocation {
             source: Source::Backup,
             version,
         };
         let mut state = self.state.clone();
+        state.signed_through = state.signed_through.max(version);
+        state.handover_conflict = Some(conflicting.hash());
         state.alert(alert.clone());
         state.dispatch_unconfirmed = true;
         self.commit(state, self.erasure_kept()).await?;
@@ -1190,9 +1201,11 @@ impl Signer {
     }
 
     /// `body` for a provider-loss recovery, judged only by its own two requests: its loss
-    /// enrollment without `identity_doc` against `POST /enroll`'s cap, and its conservatively
-    /// priced delivery leaving removal room against `PUT /identity`'s cap; never by a
-    /// projected cooperative move (Dispatch spec 12.6 step 1; Dispatch wire 3.3, 3.7, 7.1).
+    /// enrollment without `identity_doc` against `POST /enroll`'s cap, and its own
+    /// `PUT /identity` delivery (`prev: None`) against `PUT /identity`'s cap; never by a
+    /// projected cooperative move or reserved removal room (Dispatch spec 12.6 step 1, 19
+    /// question 26; Dispatch wire 3.3, 3.7, 7.1). If the delivered version leaves no removal
+    /// room, [`Signer::delivered`] raises [`Alert::IdentityNearLimit`].
     pub(super) fn measured_recovery(
         state: &SignerState,
         body: IdentityBody,
@@ -1207,7 +1220,17 @@ impl Signer {
             }
             .into());
         }
-        Self::measured(state, body, SizeCheck::LeaveRemovalRoom)
+        if let Some(measure) = delivery_measure(&body, None)?
+            && over_cap(measure.bytes, measure.limit, 0)
+        {
+            return Err(Refusal::IdentityTooLarge {
+                body: measure.body,
+                bytes: u64::try_from(measure.bytes).unwrap_or(u64::MAX),
+                limit: u64::try_from(measure.limit).unwrap_or(u64::MAX),
+            }
+            .into());
+        }
+        Ok(body)
     }
 
     /// The first body over its budget under `check`, with conservative pricing: full `prev`
@@ -2310,6 +2333,7 @@ impl Signer {
             .is_some_and(|n| n.doc == doc && n.published);
         if !abort_won && !same_doc {
             state.handover_outcome = false;
+            state.handover_conflict = None;
         }
         state.newest = Some(Newest {
             account: Some(account),
@@ -2510,6 +2534,7 @@ impl Signer {
         state.backup_owed = false;
         state.publish_after_backup = false;
         state.handover_outcome = false;
+        state.handover_conflict = None;
         state.managed_by = Some(signer);
         state.alert(Alert::ManagedByOtherInstall { install: signer });
         // An erasure in progress ends without erasing, in the same commit (Dispatch spec 12.7).
@@ -3877,18 +3902,35 @@ mod tests {
         assert!(purged.removed.is_empty());
 
         // 10. Provider-loss recovery (measured_recovery): passes at delivery edge with
-        // MoveEnrollment over cap; refuses when loss enrollment itself exceeds 256 KiB; refuses
-        // when recovery delivery exceeds `LeaveRemovalRoom`.
+        // MoveEnrollment over cap and even when a longer origin uses up removal room (leaving
+        // IdentityNearLimit to be raised on delivery); refuses only when its own delivery or
+        // loss enrollment exceeds 256 KiB.
         let mut recovery = at_delivery_edge.clone();
         recovery.generation = 2;
         recovery.recovery_from = Some(1);
-        // Same-length origin passes (delivery fits LeaveRemovalRoom, loss enrollment is tiny).
+        // Same-length origin passes (delivery fits, loss enrollment is tiny).
         Signer::measured_recovery(&state, recovery.clone()).unwrap();
-        // Longer origin pushes delivery past LeaveRemovalRoom -> refused on Delivery.
-        let mut long_recovery = recovery.clone();
-        long_recovery.inbox.url = format!("https://{}.example", "z".repeat(120));
+        // Longer origin crosses LeaveRemovalRoom (no removal room left), yet its own
+        // `PUT /identity` delivery (`prev: None`) still fits 256 KiB -> passes!
+        let mut tighter_recovery = recovery.clone();
+        let mut len = 1usize;
+        loop {
+            tighter_recovery.inbox.url = format!("https://{}.example", "z".repeat(len));
+            if Signer::over_limit(&state, &tighter_recovery, SizeCheck::LeaveRemovalRoom)
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            len += 1;
+            assert!(len < 240, "expected LeaveRemovalRoom to trip below 256 KiB");
+        }
+        Signer::measured_recovery(&state, tighter_recovery).unwrap();
+        // Origin long enough to push its own `PUT /identity` delivery past 256 KiB -> refused.
+        let mut over_own_cap = recovery.clone();
+        over_own_cap.inbox.url = format!("https://{}.example", "z".repeat(len + 200));
         assert!(matches!(
-            Signer::measured_recovery(&state, long_recovery),
+            Signer::measured_recovery(&state, over_own_cap),
             Err(SignerError::Refused(Refusal::IdentityTooLarge {
                 body: SizedBody::Delivery,
                 ..

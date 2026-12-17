@@ -300,8 +300,12 @@ pub(crate) struct SignerState {
     /// 3.12, 3.13): another install's verified backup on the same `prev` at any version proves
     /// a conflicting outcome rather than a losing delivery, and its backup must be written and
     /// read back before publication or any further signing.
-    #[serde(default)]
     pub(crate) handover_outcome: bool,
+    /// The document, by its hash, of the other install's signer backup that proved a conflict
+    /// with that take-over or abort (Dispatch wire 3.13). Each later check that finds the same
+    /// backup raises the same alarm, also once the user cleared the alert: it never counts as
+    /// another install's take-over, which would close the provider loss.
+    pub(crate) handover_conflict: Option<[u8; 32]>,
     /// The hand-over took effect, naming this install as the signer: committed before the key
     /// is deleted, so records a crash leaves behind are deleted on the next open and count as
     /// none for a new set-up (Dispatch spec 12.8).
@@ -613,6 +617,7 @@ impl SignerState {
             handed_over_to: None,
             publish_after_backup: false,
             handover_outcome: false,
+            handover_conflict: None,
             refused_requests: Vec::new(),
             listed_at: Vec::new(),
             alerts: Vec::new(),
@@ -1438,6 +1443,26 @@ mod tests {
         assert_eq!(state.cert_lifetime_ms, DEFAULT_CERT_LIFETIME_MS);
         let read: SignerState = decode(&encode(&state).unwrap(), SignerRecord::State).unwrap();
         assert_eq!(read, state);
+    }
+
+    #[test]
+    fn test_state_missing_handover_outcome_is_refused() {
+        let state = SignerState::new([1; 32], [2; 16]);
+        let mut object: serde_json::Value =
+            serde_json::from_slice(&encode(&state).unwrap()).unwrap();
+        assert!(
+            object
+                .as_object_mut()
+                .unwrap()
+                .remove("handover_outcome")
+                .is_some()
+        );
+        let bytes = serde_json::to_vec(&object).unwrap();
+        let err = decode::<SignerState>(&bytes, SignerRecord::State).unwrap_err();
+        assert!(
+            matches!(err, SignerError::Records(RecordsFault::Undecodable { .. })),
+            "{err:?}"
+        );
     }
 
     #[test]

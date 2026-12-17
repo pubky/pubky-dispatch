@@ -170,10 +170,26 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo test -p pubky-dispatch-client -p pubky-dispatch-core --all-features --locked
       - name: Check vector regeneration
+        env:
+          CARGO_TERM_COLOR: never
         run: |
+          unset PUBKY_DISPATCH_WRITE_VECTORS
+          if ! git diff --quiet -- spec/vectors || [ -n "$(git ls-files --others --exclude-standard -- spec/vectors)" ]; then
+            echo "this CI regeneration check requires a clean checkout"
+            exit 1
+          fi
           case_name=generation::regenerate_vectors
           cargo test -p pubky-dispatch-core --test vectors --locked -- --ignored --exact "$case_name" | tee "$RUNNER_TEMP/vector-regeneration.log"
           grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/vector-regeneration.log"
+          if ! git diff --quiet -- spec/vectors || [ -n "$(git ls-files --others --exclude-standard -- spec/vectors)" ]; then
+            echo "vector regeneration changed spec/vectors"
+            git status --short -- spec/vectors
+            git diff -- spec/vectors
+            while IFS= read -r -d '' file; do
+              git diff --no-index -- /dev/null "$file" || true
+            done < <(git ls-files --others --exclude-standard -z -- spec/vectors)
+            exit 1
+          fi
         shell: bash
       - name: Check the default client store mode
         run: |
