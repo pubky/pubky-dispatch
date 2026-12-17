@@ -2596,6 +2596,16 @@ impl Signer {
     /// progress is kept ([`Signer::erasure_kept`]).
     async fn alarm(&mut self, alert: Alert) -> Result<()> {
         let mut state = self.state.clone();
+        // A rollback's copy verified for the identity, so its version counts as spent even
+        // though it is never adopted, as for an older generation's copy above the mark
+        // (Dispatch spec 4.3).
+        if let Alert::Rollback {
+            version: Some(version),
+            ..
+        } = alert
+        {
+            state.signed_through = state.signed_through.max(version);
+        }
         state.alert(alert.clone());
         state.dispatch_unconfirmed = true;
         // The flow ends, a renewal it carried with it: the user is told it didn't happen
