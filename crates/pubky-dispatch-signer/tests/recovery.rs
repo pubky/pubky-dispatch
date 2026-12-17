@@ -4656,9 +4656,31 @@ async fn test_provider_loss_nearly_full_document_with_longer_origin_succeeds_and
         serde_json::to_vec(full_doc.signed()).unwrap(),
     );
 
-    // Update stored state/backup to hold `full_doc` as newest delivered version.
-    let longer_origin = format!("https://{}.example", "z".repeat(40));
-    assert!(longer_origin.len() > DISPATCH_ORIGIN.len() + 20);
+    // The longest replacement origin whose recovery version still fits its own delivery.
+    let delivery = |doc: &IdentityDoc, prev: Option<[u8; 32]>| {
+        IdentityDelivery {
+            identity: doc.signed().clone(),
+            prev,
+        }
+        .to_json()
+        .len()
+    };
+    let origin = |length: usize| {
+        let labels = vec!["z".repeat(length / 4); 4].join(".");
+        format!("https://{labels}{}.example", "y".repeat(length % 4))
+    };
+    let fits = |length: &usize| {
+        let mut body = full_doc.body().clone();
+        body.version += 1;
+        body.generation += 1;
+        body.recovery_from = Some(full_doc.generation());
+        body.inbox.url = origin(*length);
+        let doc = IdentityDoc::sign(&world.key, body).unwrap();
+        delivery(&doc, None) <= limit
+    };
+    let longest = (40..200).take_while(fits).last().unwrap();
+    assert!(longest < 199, "the origin uses the delivery up");
+    let longer_origin = origin(longest);
     let replacement = ScriptedDispatch::unenrolled_at(
         &world.key,
         [0x5e; 32],
@@ -4690,6 +4712,10 @@ async fn test_provider_loss_nearly_full_document_with_longer_origin_succeeds_and
     let recovered = recovered_signer.identity_doc().unwrap().unwrap();
     assert_eq!(recovered.inbox().url, longer_origin);
     assert_eq!(recovered.generation(), full_doc.generation() + 1);
+    // It fits as delivered, and leaves no removal room: a full `prev` and the 16 bytes of
+    // headroom alone pass the cap.
+    assert!(delivery(&recovered, None) <= limit);
+    assert!(delivery(&recovered, Some([0xff; 32])) + 16 > limit);
     assert!(
         recovered_signer
             .alerts()
