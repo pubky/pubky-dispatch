@@ -517,7 +517,7 @@ impl Signer {
             }
         }
         while let Some(flow) = self.flow.clone() {
-            match flow {
+            match flow.clone() {
                 Flow::Renew {
                     account,
                     batches,
@@ -586,15 +586,16 @@ impl Signer {
                     // which is owed only to keep the reduction's cutoff: cutting the app off is
                     // never held back by it (Dispatch spec 12.2 step 1), also when the closing
                     // was queued before the revocation. One the Dispatch doesn't take stays
-                    // pending.
-                    let closing = crate::state::stored_identity(&doc, &self.state.identity)?;
-                    if self.check_named().is_ok()
-                        && self.owed()?.iter().any(|app| {
-                            closing.listed_cert(app).is_some()
-                                && self.state.revoking.iter().any(|r| &r.app_id == app)
-                        })
-                    {
+                    // pending. An alarm the reads before it raise ends the delivery: nothing
+                    // is sent without its flow.
+                    if self.closes_for_a_revocation(&doc, prev)? {
                         self.revoke_at_dispatch().await?;
+                        if self.flow.as_ref() != Some(&flow) {
+                            if let Some(error) = gate::refusal(&self.state) {
+                                return Err(error);
+                            }
+                            continue;
+                        }
                     }
                     if self.renewal_doc_cut_off(&doc)? {
                         self.resolve_cut_off_delivery(account, doc, prev).await?;
@@ -605,6 +606,29 @@ impl Signer {
             }
         }
         Ok(())
+    }
+
+    /// Whether delivering `doc`, built on `prev`, closes the reduction of an app a revocation
+    /// was asked for: a closing this install signed on its own newest version, sent first or
+    /// again with the same document (Dispatch wire 3.8). A restore's delivery is none until it
+    /// has won and its backup is written: the backup's version and the version on it are
+    /// another install's records until then (Dispatch wire 3.13).
+    fn closes_for_a_revocation(&self, doc: &SignedDoc, prev: Option<[u8; 32]>) -> Result<bool> {
+        let Some(newest) = self.state.newest_doc()? else {
+            return Ok(false);
+        };
+        if self.state.backup_owed
+            || newest.body().signer != self.state.install
+            || prev != Some(newest.hash())
+            || self.check_named().is_err()
+        {
+            return Ok(false);
+        }
+        let closing = crate::state::stored_identity(doc, &self.state.identity)?;
+        Ok(self.owed_in(&newest)?.iter().any(|app| {
+            closing.listed_cert(app).is_some()
+                && self.state.revoking.iter().any(|r| &r.app_id == app)
+        }))
     }
 
     /// The identity.

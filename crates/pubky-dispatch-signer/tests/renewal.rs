@@ -4498,3 +4498,72 @@ async fn test_renewal_a_queued_closing_waits_for_the_revocation() {
         renewing.signed()
     );
 }
+
+/// A reduction of `a` taken and its closing in progress, `a`'s revocation asked for while the
+/// Dispatch couldn't be reached. Returns the signer, `a`'s App ID, and the version before the
+/// reduction and the reduction.
+async fn closing_queued_beside_a_revocation(
+    world: &World,
+) -> (Signer, [u8; 16], IdentityDoc, IdentityDoc) {
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [44; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let before = signer.identity_doc().unwrap().unwrap();
+    world.clock.advance_ms(DAY_MS);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 1,
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    let renewing = world.dispatch.identity_doc().unwrap();
+    world.dispatch.fail_next(unreachable("/apps/"));
+    world.dispatch.fail_next(unreachable("/apps"));
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    (signer, id, before, renewing)
+}
+
+/// Resuming `signer` while the Dispatch holds `copy` raises an alarm before the closing goes
+/// out, and the closing isn't delivered after it.
+async fn assert_closing_held_by_an_alarm(world: &World, signer: &mut Signer, copy: &IdentityDoc) {
+    world.dispatch.deliver_identity(copy).unwrap();
+    let requests = world.transport.requests().len();
+    let error = signer.resume().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SignerError::Alarm(Alert::Rollback { .. } | Alert::Equivocation { .. })
+        ),
+        "{error:?}"
+    );
+    world.assert_request_attempts(requests, "PUT", "/identity", 0);
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        copy.signed()
+    );
+}
+
+#[tokio::test]
+async fn test_renewal_a_rollback_seen_before_the_closing_holds_it_back() {
+    // The Dispatch went back to the version before the reduction: the read before the
+    // revocation raises a rollback alarm, which ends the flow, and the closing isn't sent.
+    let world = World::new();
+    let (mut signer, _, before, _) = closing_queued_beside_a_revocation(&world).await;
+    assert_closing_held_by_an_alarm(&world, &mut signer, &before).await;
+}
+
+#[tokio::test]
+async fn test_renewal_an_equivocation_seen_before_the_closing_holds_it_back() {
+    // The Dispatch holds another body at the reduction's version: the read before the
+    // revocation raises an equivocation alarm, which ends the flow, and the closing isn't
+    // sent.
+    let world = World::new();
+    let (mut signer, _, _, renewing) = closing_queued_beside_a_revocation(&world).await;
+    let mut body = renewing.body().clone();
+    body.record_max_age = Some(3_600);
+    let forked = IdentityDoc::sign(&world.key, body).unwrap();
+    assert_closing_held_by_an_alarm(&world, &mut signer, &forked).await;
+}

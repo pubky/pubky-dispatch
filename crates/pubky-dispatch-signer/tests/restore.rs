@@ -1601,3 +1601,112 @@ async fn test_restore_in_place_at_the_same_service_doesnt_send_a_taken_revocatio
         .unwrap();
     assert_eq!(removed.distrust_from, revoked_at);
 }
+
+/// This install, `a` approved, asks for `a`'s revocation while the Dispatch can't take it;
+/// another install then restores from the backup and reduces `a`, its closing never
+/// delivered. With `reduction_taken`, the Dispatch took the reduction and the backup holds
+/// it; otherwise the backup holds the reduction and the Dispatch the version before it.
+/// Returns this install, reopened, and `a`'s App ID.
+async fn revoking_beside_anothers_open_reduction(
+    world: &World,
+    reduction_taken: bool,
+) -> (Signer, [u8; 16]) {
+    let (mut signer, memory) = world.enrolled().await;
+    let (a, _) = two_joined(world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    drop(signer);
+    let mut other = restored(world).await.unwrap();
+    let before = world.dispatch.identity_doc().unwrap();
+    let reduce = CertChange {
+        scopes: Some(vec!["notes".to_owned()]),
+        expires_at: None,
+    };
+    if reduction_taken {
+        let hs = Arc::clone(&world.homeserver);
+        *world.homeserver.after_put.lock().unwrap() = Some((
+            SIGNER_BACKUP_PATH.to_owned(),
+            Box::new(move || {
+                *hs.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+            }),
+        ));
+    } else {
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        });
+    }
+    other.renew(id, reduce).await.unwrap_err();
+    drop(other);
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let backed_up = world.backup().identity_doc().clone();
+    let at_dispatch = world.dispatch.identity_doc().unwrap();
+    assert_eq!(backed_up.version(), before.version() + 1);
+    if reduction_taken {
+        assert_eq!(at_dispatch.signed(), backed_up.signed());
+    } else {
+        assert_eq!(at_dispatch.signed(), before.signed());
+    }
+    let signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    (signer, id)
+}
+
+#[tokio::test]
+async fn test_restore_over_anothers_open_reduction_beside_a_revocation_finishes() {
+    // The restore signs its own version on the other install's reduction, which closes it.
+    // Before it has won and written its backup, the other install's backup is no take-over:
+    // the restore finishes, and the revocation goes out after it.
+    let world = World::new();
+    let (mut signer, id) = revoking_beside_anothers_open_reduction(&world, true).await;
+    let own = signer.restore(confirmed()).await.unwrap();
+    assert_eq!(own.body().signer, signer.install_id());
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert_eq!(
+        world.backup().identity_doc().body().signer,
+        signer.install_id()
+    );
+    signer.run_due().await.unwrap();
+    assert!(world.dispatch.app(&id).departed);
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert!(
+        !signer
+            .alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::Rollback { .. } | Alert::Equivocation { .. })),
+        "{:?}",
+        signer.alerts()
+    );
+}
+
+#[tokio::test]
+async fn test_restore_delivering_anothers_open_reduction_first_beside_a_revocation_finishes() {
+    // The backup's reduction goes first, the Dispatch at the version before it. That delivery
+    // is no closing: the Dispatch holding its predecessor is no rollback, and the restore
+    // finishes before the revocation goes out.
+    let world = World::new();
+    let (mut signer, id) = revoking_beside_anothers_open_reduction(&world, false).await;
+    let own = signer.restore(confirmed()).await.unwrap();
+    assert_eq!(own.body().signer, signer.install_id());
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert_eq!(
+        world.backup().identity_doc().body().signer,
+        signer.install_id()
+    );
+    signer.run_due().await.unwrap();
+    assert!(world.dispatch.app(&id).departed);
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert!(
+        !signer
+            .alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::Rollback { .. } | Alert::Equivocation { .. })),
+        "{:?}",
+        signer.alerts()
+    );
+}
