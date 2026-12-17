@@ -562,15 +562,17 @@ async fn open_native(
     origin: Option<String>,
     stop: StopAsked,
 ) -> Result<NativeSigner, SignerFfiError> {
+    let waiter = stop.clone();
     let opened = runtime::run_call_unless(
         async move {
-            let keyring = native_keyring(vault)?;
+            let keyring =
+                native_keyring(vault).map_err(|failure| stop.or_closed(failure.into()))?;
             Ok::<_, SignerFfiError>(match origin {
                 Some(origin) => NativeSigner::create(env, keyring, &origin).await?,
                 None => NativeSigner::open(env, keyring).await?,
             })
         },
-        stop.asked(),
+        async move { waiter.asked().await },
     );
     opened.await?.ok_or_else(closed)?
 }
@@ -647,10 +649,22 @@ impl StopAsked {
     /// Answer as on a closed signer once a shutdown asked this one to close.
     #[cfg(feature = "sqlite-store")]
     pub(crate) fn check(&self) -> Result<(), SignerFfiError> {
-        let asked = self
-            .0
-            .with(|state| !matches!(state, State::Opening { close_asked: false }));
-        if asked { Err(closed()) } else { Ok(()) }
+        if self.is_asked() {
+            Err(closed())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A failure of the open before it took anything, such as a vault read: once a shutdown
+    /// asked this signer to close, the shutdown's answer wins, as on a closed signer.
+    pub(crate) fn or_closed(&self, failure: SignerFfiError) -> SignerFfiError {
+        if self.is_asked() { closed() } else { failure }
+    }
+
+    fn is_asked(&self) -> bool {
+        self.0
+            .with(|state| !matches!(state, State::Opening { close_asked: false }))
     }
 }
 

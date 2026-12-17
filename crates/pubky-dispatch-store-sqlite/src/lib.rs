@@ -378,10 +378,10 @@ impl SqliteStore {
     /// pragma for any other reason.
     pub fn checkpoint(&self) -> Result<bool, StoreError> {
         let attempt =
-            open_existing_connection(&self.db_path, self.config.busy_timeout).and_then(|conn| {
-                conn.busy_timeout(Duration::ZERO)?;
-                run_wal_truncate(&conn)
-            });
+            // Zero from the start: the setup pragmas would otherwise wait out the configured
+            // busy timeout on a locked database before the checkpoint answers.
+            open_existing_connection(&self.db_path, Duration::ZERO)
+                .and_then(|conn| run_wal_truncate(&conn));
         let truncated = match attempt {
             Ok((busy, _log, _checkpointed)) => busy == 0,
             Err(err) if is_busy(&err) => false,

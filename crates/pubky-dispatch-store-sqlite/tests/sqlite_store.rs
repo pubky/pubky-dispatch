@@ -340,6 +340,14 @@ fn test_sqlite_store_checkpoint_reports_locked_database_as_not_truncated() {
     let started = Instant::now();
     assert!(!opened.checkpoint().unwrap());
     assert!(started.elapsed() < Duration::from_secs(1));
+    // The default store answers at once too, not after its busy timeout.
+    let started = Instant::now();
+    assert!(!store.checkpoint().unwrap());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the checkpoint waited {:?}",
+        started.elapsed()
+    );
 
     drop(holder);
     assert!(opened.checkpoint().unwrap());

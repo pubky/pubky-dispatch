@@ -181,9 +181,9 @@ pub(crate) async fn run_call_within<T: Send + 'static>(
         .ok_or(SignerFfiError::RuntimeUnavailable)
 }
 
-/// [`run_call`], except that while it waits for its place `stop` ending gives the call up
-/// with `None`, having started nothing. Only that wait is raced: work that got its place
-/// runs to its end.
+/// [`run_call`], except that while it waits for its place or for its thread `stop` ending
+/// gives the call up with `None`, having started nothing; a place it got is freed. Work a
+/// thread took up runs to its end.
 pub(crate) async fn run_call_unless<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
     stop: impl Future<Output = ()>,
@@ -203,10 +203,11 @@ async fn run_call_within_unless<T: Send + 'static>(
     let work = OffWorkers::new(work);
     // One bound for the place and the thread together.
     let until = tokio::time::Instant::now() + wait;
+    tokio::pin!(stop);
     let place = tokio::time::timeout_at(until, running.acquire_owned());
     let running = tokio::select! {
         biased;
-        () = stop => return Ok(None),
+        () = &mut stop => return Ok(None),
         place = place => match place {
             Ok(Ok(running)) => running,
             _ => return Err(SignerFfiError::RuntimeUnavailable),
@@ -219,12 +220,15 @@ async fn run_call_within_unless<T: Send + 'static>(
     // The call's place goes with its thread: it is free again only when the thread is,
     // also when nobody waits for the answer any more.
     let left = until.saturating_duration_since(tokio::time::Instant::now());
-    blocking_within(left, move || {
-        let _running = running;
-        runtime.block_on(work)
-    })
+    blocking_within_unless(
+        left,
+        move || {
+            let _running = running;
+            runtime.block_on(work)
+        },
+        stop,
+    )
     .await
-    .map(Some)
 }
 
 /// Run `work`, which must end even when nobody waits for it, on a thread of its own, started
@@ -287,11 +291,24 @@ async fn blocking_within<T: Send + 'static>(
     wait: Duration,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, SignerFfiError> {
+    blocking_within_unless(wait, work, std::future::pending())
+        .await?
+        .ok_or(SignerFfiError::RuntimeUnavailable)
+}
+
+/// [`blocking_within`], except that `stop` ending before a thread took the work up gives it
+/// up with `None`, as its time running out does with a failure. Work a thread took up runs
+/// to its end either way.
+async fn blocking_within_unless<T: Send + 'static>(
+    wait: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+    stop: impl Future<Output = ()>,
+) -> Result<Option<T>, SignerFfiError> {
     const WAITING: u8 = 0;
     const STARTED: u8 = 1;
     const GIVEN_UP: u8 = 2;
     // Exactly one of the two sides moves the state on: the thread that takes the work up,
-    // or this wait when its time runs out.
+    // or this wait when its time runs out or it is stopped.
     let state = Arc::new(AtomicU8::new(WAITING));
     let claim = |state: &AtomicU8, next| {
         state
@@ -314,15 +331,24 @@ async fn blocking_within<T: Send + 'static>(
             .flatten();
         work.map(|work| own_thread(work))
     });
-    let joined = match tokio::time::timeout(wait, &mut job).await {
+    let ended = tokio::select! {
+        joined = tokio::time::timeout(wait, &mut job) => joined.map_err(|_| false),
+        () = stop => Err(true),
+    };
+    let joined = match ended {
         Ok(joined) => joined,
-        Err(_) if claim(&state, GIVEN_UP) => {
+        Err(was_stopped) if claim(&state, GIVEN_UP) => {
+            // What the work holds, a call's place included, goes with it.
             let given_up = held
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
             let_go(given_up);
-            return Err(SignerFfiError::RuntimeUnavailable);
+            return if was_stopped {
+                Ok(None)
+            } else {
+                Err(SignerFfiError::RuntimeUnavailable)
+            };
         }
         // Taken up, and still with the host.
         Err(_) => job.await,
@@ -330,6 +356,7 @@ async fn blocking_within<T: Send + 'static>(
     joined
         .map_err(stopped)?
         .ok_or(SignerFfiError::RuntimeUnavailable)
+        .map(Some)
 }
 
 thread_local! {
