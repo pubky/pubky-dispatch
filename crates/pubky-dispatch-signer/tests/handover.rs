@@ -2430,7 +2430,7 @@ fn other_install_backup(
     mark: &IdentityDoc,
     version: u64,
     created: u64,
-    cert: &AppCert,
+    certs: &[AppCert],
     prev: [u8; 32],
 ) -> Vec<u8> {
     use pubky_dispatch_core::records::{Limits, SignerBackup, SignerRecords};
@@ -2445,7 +2445,7 @@ fn other_install_backup(
         doc,
         created,
         &[],
-        std::slice::from_ref(cert),
+        certs,
         Limits::default(),
         &[],
         Some(prev),
@@ -2535,7 +2535,14 @@ async fn test_hand_over_read_back_conflict_at_next_version_is_never_signed_again
     let (mut new, store, vault, mark) =
         take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
             conflict = mark.version() + 1;
-            other_install_backup(&key, mark, conflict, created, &cert, [0xee; 32])
+            other_install_backup(
+                &key,
+                mark,
+                conflict,
+                created,
+                std::slice::from_ref(&cert),
+                [0xee; 32],
+            )
         })
         .await;
     let alarm = SignerError::Alarm(Alert::Equivocation {
@@ -2573,7 +2580,14 @@ async fn test_hand_over_read_back_conflict_below_mark_keeps_next_version() {
     let (mut new, store, vault, mark) =
         take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
             conflict = mark.version() - 1;
-            other_install_backup(&key, mark, conflict, created, &cert, handed)
+            other_install_backup(
+                &key,
+                mark,
+                conflict,
+                created,
+                std::slice::from_ref(&cert),
+                handed,
+            )
         })
         .await;
     assert_eq!(
@@ -2600,7 +2614,14 @@ async fn test_hand_over_read_back_backup_of_another_identity_moves_no_version() 
     let cert = s.target.cert.clone();
     let (mut new, _store, _vault, mark) =
         take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
-            other_install_backup(&stranger, mark, (1 << 53) - 1, created, &cert, [0xee; 32])
+            other_install_backup(
+                &stranger,
+                mark,
+                (1 << 53) - 1,
+                created,
+                std::slice::from_ref(&cert),
+                [0xee; 32],
+            )
         })
         .await;
     new.resume().await.unwrap();
@@ -2613,4 +2634,253 @@ async fn test_hand_over_read_back_backup_of_another_identity_moves_no_version() 
         new.identity_doc().unwrap().unwrap().version(),
         mark.version() + 1
     );
+}
+
+#[tokio::test]
+async fn test_hand_over_homeserver_conflict_at_next_version_is_never_signed_again() {
+    // The new signer's take-over (`v + 1`) finds the old signer's abort (`v + 2`) on the
+    // Homeserver's `identity.json` before it publishes. The alarm counts that version as
+    // spent with the alert, so the provider loss the user then declares signs above it and
+    // never a second document at `v + 2` (Dispatch spec 4.3, 12.6 step 1, 12.8; wire 3.13).
+    use pubky_dispatch_core::records::abort_body;
+    use pubky_dispatch_signer::Source;
+
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    let (ab_body, _) = abort_body(&s.handed).unwrap();
+    let ab_doc = IdentityDoc::sign(&world.key, ab_body).unwrap();
+
+    let store = Arc::new(MemoryStore::new());
+    let vault = empty_vault();
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let mut new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+        .await
+        .unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let mark = new.identity_doc().unwrap().unwrap();
+    assert_eq!(ab_doc.version(), mark.version() + 1);
+
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(ab_doc.signed()).unwrap());
+    assert_eq!(
+        new.resume().await.unwrap_err(),
+        SignerError::Alarm(Alert::Equivocation {
+            source: Source::Homeserver,
+            version: ab_doc.version(),
+        })
+    );
+    drop(new);
+
+    let recovered = declare_loss_after_alarm(&world, store, vault).await;
+    assert_eq!(recovered.generation(), mark.generation() + 1);
+    assert!(
+        recovered.version() > ab_doc.version(),
+        "{} at or below the abort's {}",
+        recovered.version(),
+        ab_doc.version()
+    );
+}
+
+/// Hand the identity over to a new signer that writes no backup yet, sign a take-back whose
+/// first send doesn't reach the Dispatch, then let the new signer, still alive, write its
+/// backup and deliver its next version first. Returns the new signer and its vault.
+async fn take_back_raced_by_live_new_signer(world: &World, s: &mut Setup) -> (Signer, Arc<Vault>) {
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let vault = empty_vault();
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let mut new = Signer::receive_hand_over(world.env(store), &s.target, vault.clone())
+        .await
+        .unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    assert!(matches!(
+        s.old.resume().await.unwrap_err(),
+        SignerError::Refused(Refusal::SuccessorUnproven { .. })
+    ));
+
+    // The user confirms the new signer lost; the take-back is signed, its send doesn't
+    // arrive.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    s.old.take_back(confirmed()).await.unwrap_err();
+
+    // The new signer is alive after all: it writes its backup and its next version wins.
+    new.resume().await.unwrap();
+    new.set_record_max_age(Some(60)).await.unwrap();
+    let next = new.identity_doc().unwrap().unwrap();
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        next.signed()
+    );
+    assert_eq!(world.backup().identity_doc().signed(), next.signed());
+    (new, vault)
+}
+
+#[tokio::test]
+async fn test_take_back_that_loses_keeps_the_key_and_stops() {
+    // A take-back that loses to the new signer's next version leaves the old install
+    // stopped, keeping its key and records, even with the new signer's backup there as proof:
+    // the user said the new signer was lost (Dispatch wire 3.12). It signs nothing, and its
+    // take-back is never sent again.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let (new, vault) = take_back_raced_by_live_new_signer(&world, &mut s).await;
+    let new_install = new.install_id();
+
+    assert_eq!(
+        s.old.resume().await.unwrap_err(),
+        SignerError::NotNamed {
+            install: new_install
+        }
+    );
+    assert!(vault_holds(&world.vault), "the old install keeps its key");
+    assert!(holds_records(&s.old_store).await);
+    assert!(vault_holds(&vault));
+    assert_eq!(
+        s.old.status(),
+        SignerStatus::ManagedBy {
+            install: new_install
+        }
+    );
+    assert!(s.old.alerts().contains(&Alert::ManagedByOtherInstall {
+        install: new_install
+    }));
+    let sent = world.sent_docs().len();
+    assert_eq!(
+        s.old.set_record_max_age(Some(120)).await.unwrap_err(),
+        SignerError::NotNamed {
+            install: new_install
+        }
+    );
+    s.old.resume().await.unwrap();
+    assert_eq!(
+        world.sent_docs().len(),
+        sent,
+        "the stopped install sends nothing"
+    );
+    assert!(vault_holds(&world.vault));
+}
+
+#[tokio::test]
+async fn test_take_back_that_loses_keeps_the_key_after_a_reopen() {
+    // The same, read again from the store: the reopened install keeps the key, stays
+    // stopped, and can take the identity over again from the new signer's backup on the
+    // user's word.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let (new, _vault) = take_back_raced_by_live_new_signer(&world, &mut s).await;
+    let new_install = new.install_id();
+    s.old.resume().await.unwrap_err();
+    drop(s.old);
+
+    let mut old = Signer::open(world.env(s.old_store.clone()), world.keyring())
+        .await
+        .unwrap();
+    assert!(vault_holds(&world.vault));
+    assert_eq!(
+        old.status(),
+        SignerStatus::ManagedBy {
+            install: new_install
+        }
+    );
+    old.resume().await.unwrap();
+    assert_eq!(
+        old.set_record_max_age(Some(120)).await.unwrap_err(),
+        SignerError::NotNamed {
+            install: new_install
+        }
+    );
+    assert!(vault_holds(&world.vault));
+
+    // A way forward: restore here on the user's word, above every version either signed.
+    let highest = world
+        .sent_docs()
+        .iter()
+        .map(IdentityDoc::version)
+        .max()
+        .unwrap();
+    let back = old.restore(confirmed()).await.unwrap();
+    assert_eq!(back.body().signer, old.install_id());
+    assert!(back.version() > highest);
+    old.set_record_max_age(Some(120)).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_hand_over_after_a_cleared_conflict_is_sealed_above_the_spent_version() {
+    // The take-over's read-back finds another install's backup at the mark plus 1, and the
+    // alarm counts that version as spent. Once the conflict is gone and the user has cleared
+    // the alarm, the install hands the identity over at once: it first delivers its newest
+    // content above the spent version, so the next signer's first version (the sealed one plus
+    // 1) never lands on it (Dispatch spec 4.3; wire 3.12).
+    use pubky_dispatch_signer::Source;
+
+    let world = World::new();
+    let mut s = setup(&world).await;
+    // A second app, listed before the hand-over, for the next one.
+    let next_app = App::with_keys(
+        AppKeys::from_secrets([5; 32], [6; 32]),
+        &["notes"],
+        None,
+        [10; 32],
+    );
+    let next_cert = approved(&world, &mut s.old, &next_app).await;
+    let key = world.key.clone();
+    let certs = [s.target.cert.clone(), next_cert.clone()];
+    let mut conflict = 0;
+    let (mut new, _store, _vault, mark) =
+        take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
+            conflict = mark.version() + 1;
+            other_install_backup(&key, mark, conflict, created, &certs, [0xee; 32])
+        })
+        .await;
+    let alert = Alert::Equivocation {
+        source: Source::Backup,
+        version: conflict,
+    };
+    assert_eq!(
+        new.resume().await.unwrap_err(),
+        SignerError::Alarm(alert.clone())
+    );
+
+    // The conflicting backup is gone, and the user clears the alarm.
+    world.homeserver.files.lock().unwrap().clear();
+    let occurrence = new
+        .alert_occurrences()
+        .into_iter()
+        .find(|o| o.alert == alert)
+        .unwrap();
+    new.clear_alert(&occurrence).await.unwrap();
+    new.resume().await.unwrap();
+    assert_eq!(
+        new.identity_doc().unwrap().unwrap().version(),
+        mark.version()
+    );
+
+    let next_id = next_cert.app_id();
+    new.hand_over_to(next_id, confirmed()).await.unwrap();
+    let receiving = ReceivingApp {
+        keys: next_app.keys,
+        cert: next_cert,
+        origin: DISPATCH_ORIGIN.to_owned(),
+        service_key: world.dispatch.service_key(),
+    };
+    let mut next = Signer::receive_hand_over(
+        world.env(Arc::new(MemoryStore::new())),
+        &receiving,
+        empty_vault(),
+    )
+    .await
+    .unwrap();
+    let first = next.identity_doc().unwrap().unwrap();
+    assert_eq!(first.body().signer, next.install_id());
+    assert!(
+        first.version() > conflict,
+        "{} at or below the spent {conflict}",
+        first.version()
+    );
+    next.set_record_max_age(Some(60)).await.unwrap();
 }

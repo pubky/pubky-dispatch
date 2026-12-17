@@ -1010,7 +1010,8 @@ impl Signer {
         // For a hand-over's take-over (`v + 1`) or abort (`v + 2`), another install's
         // verified document on the Homeserver at the same generation at or adjacent to the
         // mark (and not the handed-over predecessor itself) proves a conflicting outcome from
-        // a faulty service (Dispatch spec 12.8; wire 3.12, 3.13).
+        // a faulty service (Dispatch spec 12.8; wire 3.12, 3.13). Its version counts as spent
+        // with the alert, so no later version this install signs shares it (Dispatch spec 4.3).
         let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
         if self.state.handover_outcome
             && copy.body().signer != self.state.install
@@ -1023,6 +1024,7 @@ impl Signer {
                 version: copy.version(),
             };
             let mut state = self.state.clone();
+            state.signed_through = state.signed_through.max(copy.version());
             state.alert(alert.clone());
             state.dispatch_unconfirmed = true;
             self.commit(state, self.erasure_kept()).await?;
@@ -2478,11 +2480,13 @@ impl Signer {
     /// version from the Dispatch is the proof that it took the identity only with that install's
     /// backup on the Homeserver ([`Signer::succeeded`]); then the key and the records are
     /// deleted. Any other newer copy stops this install as one that isn't named, keeping the
-    /// key and the hand-over, which it looks at again at each run.
+    /// key and the hand-over, which it looks at again at each run. Once a take-back this
+    /// install signed has lost, the hand-over ends and this install stops as one that isn't
+    /// named, keeping the key whatever proof there is ([`Signer::take_back_lost`]).
     async fn adopt(&mut self, copy: IdentityDoc, source: Source) -> Result<()> {
         let version = copy.version();
         let signer = copy.body().signer;
-        if self.state.handing_over.is_some() {
+        if self.state.handing_over.is_some() && !self.take_back_lost(&copy, source)? {
             if source == Source::Dispatch {
                 if let Some(prev) = self.own_hand_over_delivery(&copy)? {
                     return self

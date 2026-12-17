@@ -56,7 +56,7 @@ use pubky_dispatch_core::records::{
 
 use super::revocation::UserConfirmed;
 use super::{Signer, gate};
-use crate::alert::Alert;
+use crate::alert::{Alert, Source};
 use crate::error::{RecordsFault, Refusal, Result, SignerError};
 use crate::state::{DeliverStep, Flow, HandOverSent, HandingOver, TakeBack};
 
@@ -111,6 +111,14 @@ impl Signer {
             .any(|r| newest.listed_cert(&r.app_id).is_some())
         {
             return Err(Refusal::RevocationOwed.into());
+        }
+        // The new signer signs the version handed over plus 1, and an abort plus 2 (Dispatch
+        // wire 3.12). This install may have spent versions above its newest, as when an alarm
+        // counted another install's version as signed: it first delivers the newest's content
+        // again above them, so neither offset lands on a version already signed (Dispatch spec
+        // 4.3).
+        if self.state.signed_through > newest.version() {
+            self.new_version_closing(|_| {}).await?;
         }
         let identity = self.state.identity;
         // `ready` checked that the Dispatch holds the newest version, and that this install
@@ -365,6 +373,26 @@ impl Signer {
             .map(|t| t.prev))
     }
 
+    /// Whether `copy`, from the Dispatch, shows that a take-back this install signed lost: it
+    /// names another install and isn't the copy the take-back builds on, so the Dispatch took
+    /// another version there first. The user said the new signer was lost, so a take-back that
+    /// loses leaves this install stopped, keeping the key, even once the new signer's backup
+    /// is there (Dispatch wire 3.12 "Take-back"). Both installs then hold the key, and each
+    /// tells the user; this one signs nothing until the user restores here.
+    pub(super) fn take_back_lost(&self, copy: &IdentityDoc, source: Source) -> Result<bool> {
+        let Some(take_back) = self
+            .state
+            .handing_over
+            .as_ref()
+            .and_then(|h| h.take_back.as_ref())
+        else {
+            return Ok(false);
+        };
+        Ok(source == Source::Dispatch
+            && copy.body().signer != self.state.install
+            && copy.hash() != take_back.prev)
+    }
+
     /// The Dispatch's `copy` names another install past the version handed over. The key goes
     /// only on proof that it holds the identity: the signer backup on the Homeserver opens
     /// with the identity's backup key, verifies, and holds a newer version than the one handed
@@ -425,7 +453,9 @@ impl Signer {
     ///
     /// [`Refusal::NothingToTakeBack`] when there is nothing to take back;
     /// [`SignerError::HandedOver`] when the proof is there after all, and the key is deleted;
-    /// otherwise as [`Signer::resume`], the take-back kept and sent again.
+    /// [`SignerError::NotNamed`] once it has lost to the new signer's later version, the key
+    /// and records kept ([`Signer::take_back_lost`]); otherwise as [`Signer::resume`], the
+    /// take-back kept and sent again.
     pub async fn take_back(&mut self, _confirmed: UserConfirmed) -> Result<IdentityDoc> {
         self.refresh().await?;
         self.check_named()?;
