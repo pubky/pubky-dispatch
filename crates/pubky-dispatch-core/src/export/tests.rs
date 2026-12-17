@@ -4049,6 +4049,22 @@ fn test_activation_tombstone_accepts_done_and_failed_attempts() {
 }
 
 #[test]
+fn test_activation_tombstone_accepts_failed_then_done_attempts() {
+    // A failed attempt first and a later one done: the claim settled on the second
+    // (Dispatch spec 10.2, Dispatch wire 6.8).
+    let attempts = vec![
+        attempt_state([31; 16], Outcome::Failed, START, false),
+        attempt_state([32; 16], Outcome::Done, START, false),
+    ];
+    let import = run_tombstone(&fixture(), attempts).unwrap();
+    assert_eq!(import.tombstones.len(), 1);
+    let claim = &import.tombstones[0].claim;
+    assert!(claim.settled && claim.tombstone);
+    let outcomes: Vec<Outcome> = claim.attempts.iter().map(|a| a.outcome).collect();
+    assert_eq!(outcomes, vec![Outcome::Failed, Outcome::Done]);
+}
+
+#[test]
 fn test_activation_tombstones_entries_and_batches() {
     let f = fixture();
     let app_id = app().app_id_bytes();
