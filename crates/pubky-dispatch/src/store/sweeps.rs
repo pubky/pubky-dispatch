@@ -12,6 +12,18 @@ fn app_ids(apps: &[[u8; 16]]) -> Vec<Vec<u8>> {
     apps.iter().map(|app| app.to_vec()).collect()
 }
 
+/// The statement [`AccountTxn::forget_deleted_keys`] runs, with the account ID, the last
+/// `seq` passed and the bound as `$1` to `$3`: a range scan of `shared_records_deleted` by
+/// version, so it reads no more than the keys it forgets and those a divergent upload holds.
+pub const FORGET_DELETED_KEYS: &str = "DELETE FROM shared_records r WHERE r.account_id = $1 \
+     AND r.key IN ( \
+         SELECT s.key FROM shared_records s \
+         WHERE s.account_id = $1 AND s.deleted AND NOT s.from_upload AND s.version <= $2 \
+         AND NOT EXISTS (SELECT 1 FROM divergent_uploads d \
+                         WHERE d.account_id = s.account_id AND d.key = s.key) \
+         ORDER BY s.version LIMIT $3) \
+     RETURNING r.version";
+
 impl AccountTxn {
     /// Whether a deleted key written here is held at all: one lookup in
     /// `shared_records_deleted`, so an account with none pays nothing more
@@ -69,47 +81,33 @@ impl AccountTxn {
     /// 9.1), the oldest deletes first: the record's current write is its delete, written at
     /// this service (one taken from a recovery upload has no chain item here to stand for
     /// it), at or before `through`, the lowest `seq` of the current sequence the key waits
-    /// for, or in a sequence a provider loss ended, which every cursor of the current one has
-    /// passed; and no divergent upload names the key. Within the sequence a delete compares
-    /// by its `seq` alone, whatever generation names it (spec 12.5). The record's row goes,
-    /// so its delete shows as its chain stub and a create at the key starts afresh. A range
-    /// scan of the account's `shared_records_deleted` entries. The number forgotten.
+    /// for; and no divergent upload names the key. A write made here is of the current
+    /// sequence, since a recovery in place empties the records, so its version is a `seq`
+    /// of it, whatever generation names it (spec 12.5). The record's row goes, so its delete
+    /// shows as its chain stub and a create at the key starts afresh. A range scan of the
+    /// account's `shared_records_deleted` entries ([`FORGET_DELETED_KEYS`]). The number
+    /// forgotten.
     pub async fn forget_deleted_keys(
         &mut self,
         through: u64,
         bound: u64,
     ) -> Result<u64, StoreError> {
         let id = self.head().id.clone();
-        let sequence_from = to_db(self.head().sequence_from, "sequence_from")?;
         let through = i64::try_from(through).unwrap_or(i64::MAX);
-        let forgotten: Vec<(i64, i64)> = sqlx::query_as(
-            "DELETE FROM shared_records r WHERE r.account_id = $1 AND r.key IN ( \
-                 SELECT s.key FROM shared_records s \
-                 WHERE s.account_id = $1 AND s.deleted AND NOT s.from_upload \
-                 AND (s.generation < $2 OR s.version <= $3) \
-                 AND NOT EXISTS (SELECT 1 FROM divergent_uploads d \
-                                 WHERE d.account_id = s.account_id AND d.key = s.key) \
-                 ORDER BY s.generation, s.version LIMIT $4) \
-             RETURNING r.generation, r.version",
-        )
-        .bind(&id)
-        .bind(sequence_from)
-        .bind(through)
-        .bind(to_db(bound, "bound")?)
-        .fetch_all(self.conn())
-        .await
-        .map_err(StoreError::from_db)?;
+        let forgotten: Vec<i64> = sqlx::query_scalar(FORGET_DELETED_KEYS)
+            .bind(&id)
+            .bind(through)
+            .bind(to_db(bound, "bound")?)
+            .fetch_all(self.conn())
+            .await
+            .map_err(StoreError::from_db)?;
         // A forgotten delete's item is no record's current write any more, so it shows as its
         // stub to every app and its document goes before the commit (Dispatch wire 7.5), as a
-        // write that replaces a record's current write notes it. One of a generation before
-        // the current sequence has no item in the chain served; one of an earlier generation
-        // a key change in place continued has (Dispatch spec 12.5).
-        let mut stale = Vec::with_capacity(forgotten.len());
-        for (generation, version) in &forgotten {
-            if self.head().in_sequence(from_db(*generation, "generation")?) {
-                stale.push(from_db(*version, "version")?);
-            }
-        }
+        // write that replaces a record's current write notes it.
+        let stale = forgotten
+            .iter()
+            .map(|version| from_db(*version, "version"))
+            .collect::<Result<Vec<u64>, _>>()?;
         self.note_superseded(stale);
         Ok(u64::try_from(forgotten.len()).unwrap_or(u64::MAX))
     }

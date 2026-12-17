@@ -300,31 +300,14 @@ pub(super) async fn read_feed(
     let db_generation = to_db(sequence_from, "sequence_from")?;
     snapshot.current = current_docs(&mut tx, id, db_generation, low, high).await?;
 
-    // Chain items and inbox items, in one sequence by seq: only the entries wrapped to the
-    // reader, so another app's envelopes are never read, the unreadable items every current
-    // app reads, and the reader's own `missed` item (Dispatch wire 7.5). The reader's currency
+    // The window's chain items and inbox items ([`FEED_PAGE_ITEMS`]). The reader's currency
     // is checked for the page as a whole.
-    let mut rows = sqlx::query(
-        "SELECT 'chain' AS kind, seq, item_type, item_bytes, envelope, chain_hash, proof, \
-                only_for, NULL::BYTEA AS entry_id, NULL::BYTEA AS sender, NULL::BYTEA AS cert, \
-                NULL::BIGINT AS accepted_at_ms, NULL::BYTEA[] AS targets, NULL::BYTEA AS invite_code_hash, \
-                NULL::TEXT AS item_kind, NULL::BIGINT AS missed_entries, \
-                NULL::BIGINT AS missed_from_ms, NULL::BIGINT AS missed_until_ms \
-         FROM chain_items WHERE account_id = $1 AND generation >= $2 AND seq > $3 AND seq <= $4 \
-         UNION ALL \
-         SELECT 'entry', seq, NULL, NULL, envelope, NULL, NULL, NULL, entry_id, sender, cert, \
-                accepted_at_ms, targets, invite_code_hash, kind, missed_entries, missed_from_ms, \
-                missed_until_ms \
-         FROM inbox_entries WHERE account_id = $1 AND generation >= $2 AND seq > $3 AND seq <= $4 \
-         AND (kind = 'unreadable' OR $5 = ANY(targets)) \
-         ORDER BY seq",
-    )
-    .bind(id)
-    .bind(db_generation)
-    .bind(low)
-    .bind(high)
-    .bind(reader.as_slice())
-    .fetch(&mut *tx);
+    let mut rows = sqlx::query(FEED_PAGE_ITEMS)
+        .bind(id)
+        .bind(low)
+        .bind(high)
+        .bind(reader.as_slice())
+        .fetch(&mut *tx);
     while let Some(row) = rows.try_next().await.map_err(StoreError::from_db)? {
         let kind: String = row.try_get("kind")?;
         let wants = if kind == "entry" {
@@ -340,6 +323,35 @@ pub(super) async fn read_feed(
     tx.rollback().await.map_err(StoreError::from_db)?;
     Ok(Some(snapshot))
 }
+
+/// The chain items and inbox items a feed page reads, with the account ID, the window's
+/// bounds as a `seq` range (`$2`, `$3`] and the reader's App ID as `$4`, in one sequence by
+/// `seq`: only the entries wrapped to the reader, so another app's envelopes are never read,
+/// the unreadable items every current app reads, and the reader's own `missed` item
+/// (Dispatch wire 7.5). Both tables hold only the account's current sequence, which a key
+/// change in place continues and a recovery in place empties (Dispatch spec 12.5), so each
+/// is a range scan of its primary key that reads the window's rows only.
+pub const FEED_PAGE_ITEMS: &str = "SELECT 'chain' AS kind, seq, item_type, item_bytes, envelope, \
+        chain_hash, proof, only_for, NULL::BYTEA AS entry_id, NULL::BYTEA AS sender, \
+        NULL::BYTEA AS cert, NULL::BIGINT AS accepted_at_ms, NULL::BYTEA[] AS targets, \
+        NULL::BYTEA AS invite_code_hash, NULL::TEXT AS item_kind, \
+        NULL::BIGINT AS missed_entries, NULL::BIGINT AS missed_from_ms, \
+        NULL::BIGINT AS missed_until_ms \
+     FROM chain_items WHERE account_id = $1 AND seq > $2 AND seq <= $3 \
+     UNION ALL \
+     SELECT 'entry', seq, NULL, NULL, envelope, NULL, NULL, NULL, entry_id, sender, cert, \
+        accepted_at_ms, targets, invite_code_hash, kind, missed_entries, missed_from_ms, \
+        missed_until_ms \
+     FROM inbox_entries WHERE account_id = $1 AND seq > $2 AND seq <= $3 \
+     AND (kind = 'unreadable' OR $4 = ANY(targets)) \
+     ORDER BY seq";
+
+/// The records whose current write falls in a feed page's window, with the account ID, the
+/// first generation of the current sequence and the window's bounds as `$1` to `$4`: a range
+/// scan of `shared_records_by_version`. A record an upload brought back from an ended
+/// sequence keeps its generation and is filtered out by it.
+pub const CURRENT_DOCS_IN: &str = "SELECT version, read_scope FROM shared_records \
+     WHERE account_id = $1 AND generation >= $2 AND version > $3 AND version <= $4";
 
 /// The documents current among `seqs` of the sequence that began at `sequence_from`: as
 /// [`current_docs`], for a set of seqs rather than a window, so a few seqs far apart read no
@@ -406,17 +418,14 @@ async fn current_docs(
     high: i64,
 ) -> Result<CurrentDocs, StoreError> {
     let mut current = CurrentDocs::default();
-    for row in sqlx::query(
-        "SELECT version, read_scope FROM shared_records \
-         WHERE account_id = $1 AND generation >= $2 AND version > $3 AND version <= $4",
-    )
-    .bind(id)
-    .bind(sequence_from)
-    .bind(low)
-    .bind(high)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(StoreError::from_db)?
+    for row in sqlx::query(CURRENT_DOCS_IN)
+        .bind(id)
+        .bind(sequence_from)
+        .bind(low)
+        .bind(high)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(StoreError::from_db)?
     {
         current.records.insert(
             from_db(row.try_get("version")?, "version")?,

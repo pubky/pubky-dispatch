@@ -77,7 +77,9 @@ pub use apps::{
 };
 pub use chain::NewChainItem;
 pub use connect::ConnectRequest;
-pub use feed::{AppDocs, CurrentDocs, FeedRow, FeedSnapshot, PageReader};
+pub use feed::{
+    AppDocs, CURRENT_DOCS_IN, CurrentDocs, FEED_PAGE_ITEMS, FeedRow, FeedSnapshot, PageReader,
+};
 pub use handover::StoredHandover;
 pub use identity::HeldIdentity;
 pub use inbox::{InboxItem, InboxUsage, NewEntry, StoredEntry};
@@ -94,8 +96,9 @@ pub use push_queue::{
     PUSH_RETRY_MS, PUSH_WINDOW_MS, QueuedPush,
 };
 pub use recovery::{RECOVERY_KEEPS, Recovery, recovery_clears};
-pub use retention::{ChainRetention, KeptStub};
+pub use retention::{ChainRetention, KEPT_STUBS, KeptStub};
 pub use snapshot::SnapshotRead;
+pub use sweeps::FORGET_DELETED_KEYS;
 
 use crate::admin::{CheckFuture, ReadinessCheck};
 
