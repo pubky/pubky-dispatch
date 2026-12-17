@@ -393,9 +393,44 @@ pub(super) fn check_local_restore(state: &SignerState, has_flow: bool) -> Result
     Ok(())
 }
 
+/// What a version without a certificate renewal does on the backup's version.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rotation {
+    /// It removes apps, with a rotation to the next epoch.
+    Removal,
+    /// It raises the data epoch to the one a rotation sent keys for.
+    EpochCompletion,
+    /// It only moves removed apps' times earlier, to the times picked: no batch, and the same
+    /// epoch (Dispatch spec 12.2).
+    Correction,
+}
+
+impl Rotation {
+    /// What `successor` does on `predecessor`. Every version takes the earlier times picked,
+    /// so an epoch completion can move a removed app's time too: only the removed App IDs and
+    /// the epoch tell the three apart.
+    fn of(predecessor: &IdentityDoc, successor: &IdentityDoc) -> Self {
+        let ids = |doc: &IdentityDoc| {
+            doc.body()
+                .removed
+                .iter()
+                .map(|r| r.app_id)
+                .collect::<Vec<_>>()
+        };
+        if ids(successor) != ids(predecessor) {
+            Self::Removal
+        } else if successor.data_epoch() == predecessor.data_epoch() {
+            Self::Correction
+        } else {
+            Self::EpochCompletion
+        }
+    }
+}
+
 /// Verify a rotation before repairing its predecessor. An epoch completion requires all
-/// batches stored. A removal can still owe the original signed batches to surviving apps
-/// (Dispatch spec 3.2, 3.5, 12.2, 12.3, wire 7.4.12).
+/// batches stored. A removal can still owe the original signed batches to surviving apps.
+/// A correction sends no keys, so only its document is checked (Dispatch spec 3.2, 3.5, 12.2,
+/// 12.3, wire 7.4.12).
 fn confirm_rotation(
     state: &SignerState,
     backup: &BackupView,
@@ -409,59 +444,56 @@ fn confirm_rotation(
     let mut expected = predecessor.body().clone();
     expected.version = successor.version();
     expected.data_epoch = epoch;
-    let removal = successor.body().removed != predecessor.body().removed;
-    // A version that only moves removed apps' times earlier, to the times picked, sends no
-    // batch and stays at its epoch (Dispatch spec 12.2).
-    let ids = |doc: &IdentityDoc| {
-        doc.body()
-            .removed
-            .iter()
-            .map(|r| r.app_id)
-            .collect::<Vec<_>>()
-    };
-    let correction = removal && ids(successor) == ids(predecessor);
-    if correction {
-        if !batches.is_empty() || epoch != predecessor.data_epoch() {
-            return Err(Refusal::FlowInProgress.into());
-        }
-        Signer::apply_earlier_distrust(state, &mut expected);
-    } else if removal {
-        let found = Signer::removals(state, predecessor, &answer.apps, answer.server_time);
-        if found.apps.is_empty() {
-            return Err(Refusal::FlowInProgress.into());
-        }
-        for removed in &found.apps {
-            let id = &removed.app_id;
-            let status = answer.apps.iter().find(|status| &status.app_id == id);
-            if !state.tombstones.contains(id)
-                || !state.cleanup.contains(id)
-                || status.is_none_or(|s| {
-                    (s.revoked_at.is_none() && s.departed_at.is_none())
-                        || s.keys_through.is_some_and(|through| through >= epoch)
-                        || s.bundle_ranges.iter().any(|range| range.last >= epoch)
-                })
-                || state
-                    .bundle_parts
-                    .iter()
-                    .chain(&backup.bundle_parts)
-                    .any(|part| &part.app_id == id && part.last_epoch >= epoch)
-            {
+    let rotation = Rotation::of(predecessor, successor);
+    let removal = rotation == Rotation::Removal;
+    match rotation {
+        Rotation::Correction => {
+            if !batches.is_empty() {
                 return Err(Refusal::FlowInProgress.into());
             }
         }
-        super::revocation::remove_from_document(&mut expected, &found.apps);
-        Signer::apply_earlier_distrust(state, &mut expected);
-        expected = Signer::select_removal_entries(state, expected, predecessor.hash())?;
-    } else if batches.is_empty() || sent != batches.len() {
-        return Err(Refusal::FlowInProgress.into());
+        Rotation::Removal => {
+            let found = Signer::removals(state, predecessor, &answer.apps, answer.server_time);
+            if found.apps.is_empty() {
+                return Err(Refusal::FlowInProgress.into());
+            }
+            for removed in &found.apps {
+                let id = &removed.app_id;
+                let status = answer.apps.iter().find(|status| &status.app_id == id);
+                if !state.tombstones.contains(id)
+                    || !state.cleanup.contains(id)
+                    || status.is_none_or(|s| {
+                        (s.revoked_at.is_none() && s.departed_at.is_none())
+                            || s.keys_through.is_some_and(|through| through >= epoch)
+                            || s.bundle_ranges.iter().any(|range| range.last >= epoch)
+                    })
+                    || state
+                        .bundle_parts
+                        .iter()
+                        .chain(&backup.bundle_parts)
+                        .any(|part| &part.app_id == id && part.last_epoch >= epoch)
+                {
+                    return Err(Refusal::FlowInProgress.into());
+                }
+            }
+            super::revocation::remove_from_document(&mut expected, &found.apps);
+        }
+        Rotation::EpochCompletion => {
+            if batches.is_empty() || sent != batches.len() {
+                return Err(Refusal::FlowInProgress.into());
+            }
+        }
     }
-    let next_epoch = if correction {
+    Signer::apply_earlier_distrust(state, &mut expected);
+    if removal {
+        expected = Signer::select_removal_entries(state, expected, predecessor.hash())?;
+    }
+    let next_epoch = if rotation == Rotation::Correction {
         Some(predecessor.data_epoch())
     } else {
         predecessor.data_epoch().checked_add(1)
     };
     if next_epoch != Some(epoch)
-        || epoch != state.epoch_through
         || successor.body() != &expected
         || backup
             .revoked_apps
@@ -471,6 +503,13 @@ fn confirm_rotation(
             .certs
             .iter()
             .any(|cert| !state.certs.contains(cert.signed()))
+    {
+        return Err(Refusal::FlowInProgress.into());
+    }
+    if rotation == Rotation::Correction {
+        return Ok(());
+    }
+    if epoch != state.epoch_through
         || state
             .bundle_parts
             .iter()
@@ -843,7 +882,14 @@ impl Signer {
             return Err(Refusal::FlowInProgress.into());
         }
         if certificate.is_none() {
-            if newest.prev != view.prev || local.epoch_through != Some(successor.data_epoch()) {
+            // A correction stays at its predecessor's epoch, which a given-up rotation may
+            // have sent keys above; a rotation goes to the epoch kept (Dispatch spec 3.2, 12.2).
+            let epoch = successor.data_epoch();
+            let epoch_kept = match Rotation::of(predecessor, &successor) {
+                Rotation::Correction => local.epoch_through.is_some_and(|through| through >= epoch),
+                Rotation::Removal | Rotation::EpochCompletion => local.epoch_through == Some(epoch),
+            };
+            if newest.prev != view.prev || !epoch_kept {
                 return Err(Refusal::FlowInProgress.into());
             }
             confirm_rotation(state, &view, &successor, batches, *sent, &answer)?;

@@ -3544,6 +3544,7 @@ async fn test_restore_in_place_takes_an_earlier_time_after_another_install_remov
         removed(&world.dispatch.identity_doc().unwrap()),
         Some(earlier)
     );
+    assert_eq!(world.backup().identity_doc().signed(), restored.signed());
     first.run_due().await.unwrap();
     let held = world.dispatch.identity_doc().unwrap();
     assert_eq!(removed(&held), Some(earlier));

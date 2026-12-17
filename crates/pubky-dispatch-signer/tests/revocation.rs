@@ -301,6 +301,7 @@ async fn test_revocation_earlier_retry_goes_into_a_settings_version() {
         world.dispatch.identity_doc().unwrap().signed(),
         doc.signed()
     );
+    assert_eq!(world.backup().identity_doc().signed(), doc.signed());
 }
 
 #[tokio::test]
@@ -2450,4 +2451,264 @@ async fn test_revocation_goes_on_past_a_copy_that_doesnt_verify() {
     assert!(world.dispatch.app(&id).departed);
     assert!(doc.listed_cert(&id).is_none());
     assert!(doc.body().removed.iter().any(|r| r.app_id == id));
+}
+
+/// The earlier time `a` is distrusted from in [`owing_an_earlier_time`], and the later one the
+/// version removing it was signed with.
+const EARLIER: u64 = START_MS + DAY_MS / 2;
+const LATER: u64 = START_MS + DAY_MS - 3_600_000;
+
+/// `a` and `b` approved, then `a` removed in a delivered version distrusting it from
+/// [`LATER`], after the user picked [`EARLIER`]: a version moving the time earlier is owed.
+/// With `renewal_open`, `b`'s certificate was renewed first, and `b` hasn't taken the new one.
+/// Returns the signer, its store, `a`'s App ID and `b`.
+async fn owing_an_earlier_time(
+    world: &World,
+    renewal_open: bool,
+) -> (Signer, Arc<MemoryStore>, [u8; 16], App) {
+    let (mut signer, memory) = world.enrolled().await;
+    let (a, b) = two_joined(world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.clock.advance_ms(DAY_MS);
+    if renewal_open {
+        signer
+            .renew(
+                b.keys.app_id_bytes(),
+                CertChange {
+                    scopes: None,
+                    expires_at: Some(START_MS + 400 * DAY_MS),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, Some(LATER), confirmed())
+        .await
+        .unwrap_err();
+    signer
+        .revoke(id, Some(EARLIER), confirmed())
+        .await
+        .unwrap_err();
+    signer.resume().await.unwrap();
+    (signer, memory, id, b)
+}
+
+/// Gives `b`'s reduction up: the Dispatch refuses its batch, so no version of it is signed,
+/// and its epoch stays ahead of the newest version's (Dispatch spec 3.2).
+async fn give_up_a_reduction(world: &World, signer: &mut Signer, b: &App) {
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/ops".into(),
+        code: pubky_dispatch_core::http::ErrorCode::Conflict,
+        current: Value::Null,
+    });
+    signer
+        .renew(
+            b.keys.app_id_bytes(),
+            CertChange {
+                scopes: Some(vec!["notes_tags".into()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap_err();
+}
+
+/// For each commit in turn, the records `setup` leaves are opened on a store that stops after
+/// it, and `step` runs. Where the stop left a renewal flow whose document, number of batches
+/// and number of them sent `wanted` picks, the records lose their account binding, `meanwhile` happens, and the
+/// restore over them must deliver that flow's version, distrusting `a` from [`EARLIER`]
+/// (Dispatch spec 12.2, 12.8). Returns how many stops were restored.
+async fn restore_each_stop(
+    setup: impl AsyncFn(&World) -> (Arc<MemoryStore>, [u8; 16]),
+    step: impl AsyncFn(&World, &mut Signer),
+    wanted: impl Fn(&IdentityDoc, usize, u64) -> bool,
+    meanwhile: impl Fn(&World),
+) -> usize {
+    let mut restored = 0;
+    for n in 1..=16 {
+        let world = World::new();
+        let (memory, id) = setup(&world).await;
+        let store = Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(n)));
+        let mut signer = Signer::open(world.env(store), world.keyring())
+            .await
+            .unwrap();
+        step(&world, &mut signer).await;
+        drop(signer);
+        let ns = signer_namespace(&world.key.public());
+        let Some(flow) = memory.get(&ns, b"flow").unwrap() else {
+            continue;
+        };
+        let flow: Value = serde_json::from_slice(&flow).unwrap();
+        let (Some(doc), Some(batches)) = (
+            flow["Renew"].get("doc"),
+            flow["Renew"]["batches"].as_array(),
+        ) else {
+            continue;
+        };
+        let signed = serde_json::from_value(doc.clone()).unwrap();
+        let in_flow = IdentityDoc::verify(&signed, &world.key.public()).unwrap();
+        let sent = flow["Renew"]["sent"].as_u64().unwrap();
+        if !wanted(&in_flow, batches.len(), sent) {
+            continue;
+        }
+        edit_record(&memory, &ns, b"state", |s| {
+            s["newest"]["account"] = Value::Null
+        });
+        meanwhile(&world);
+        let signer = Box::pin(Signer::restore_over_unusable(
+            world.env(memory.clone()),
+            world.keyring(),
+            RecordsDiscarded::shown_and_confirmed(),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("stop {n}: {error:?}"));
+        let doc = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(doc.signed(), in_flow.signed(), "stop {n}");
+        assert_eq!(
+            doc.body().removed,
+            [RemovedApp {
+                app_id: id,
+                distrust_from: EARLIER,
+            }]
+        );
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().signed(),
+            doc.signed()
+        );
+        restored += 1;
+    }
+    restored
+}
+
+/// A version that only moves removed apps' times earlier: no batch, and every removed app
+/// distrusted from [`EARLIER`].
+fn a_correction(doc: &IdentityDoc, batches: usize, _: u64) -> bool {
+    batches == 0
+        && doc
+            .body()
+            .removed
+            .iter()
+            .all(|r| r.distrust_from == EARLIER)
+}
+
+#[tokio::test]
+async fn test_revocation_epoch_completion_with_an_earlier_time_interrupted_restores() {
+    // A rotation is given up while an earlier time is owed. The next reduction completes the
+    // given-up epoch first, in a version that carries the earlier time too, and stops after
+    // its batches, before its delivery. The restore over records with no account binding takes that version as
+    // the epoch's completion and delivers it (Dispatch spec 3.2, 12.2, 12.8).
+    let restored = restore_each_stop(
+        async |world| {
+            let (mut signer, memory, id, b) = owing_an_earlier_time(world, false).await;
+            give_up_a_reduction(world, &mut signer, &b).await;
+            let newest = world.dispatch.identity_doc().unwrap();
+            assert_eq!(world.backup().identity_doc().signed(), newest.signed());
+            let ns = signer_namespace(&world.key.public());
+            let state: Value =
+                serde_json::from_slice(&memory.get(&ns, b"state").unwrap().unwrap()).unwrap();
+            assert!(state["epoch_through"].as_u64() > Some(newest.data_epoch()));
+            (memory, id)
+        },
+        async |_, signer| {
+            let b = AppKeys::from_secrets([5; 32], [6; 32]).app_id_bytes();
+            let _ = signer
+                .renew(
+                    b,
+                    CertChange {
+                        scopes: Some(vec!["notes_tags".into()]),
+                        expires_at: None,
+                    },
+                )
+                .await;
+        },
+        |doc, batches, sent| {
+            batches > 0
+                && sent == batches as u64
+                && doc
+                    .body()
+                    .removed
+                    .iter()
+                    .all(|r| r.distrust_from == EARLIER)
+                && doc.body().renewed.is_empty()
+        },
+        |_| {},
+    )
+    .await;
+    assert!(restored > 0, "no stop left the completion's flow stored");
+}
+
+#[tokio::test]
+async fn test_revocation_correction_restores_beside_a_full_bundle_request() {
+    // The correction stops before its delivery, and then a surviving app asks for its full
+    // bundle. The correction sends no keys, so the request doesn't hold its restore back
+    // (Dispatch spec 12.2, 12.8).
+    let restored = restore_each_stop(
+        async |world| {
+            let (_, memory, id, _) = owing_an_earlier_time(world, false).await;
+            (memory, id)
+        },
+        async |_, signer| {
+            let _ = signer.run_due().await;
+        },
+        a_correction,
+        |world| {
+            let b = AppKeys::from_secrets([5; 32], [6; 32]).app_id_bytes();
+            world.dispatch.request_full_bundle(b);
+        },
+    )
+    .await;
+    assert!(restored > 0, "no stop left the correction's flow stored");
+}
+
+#[tokio::test]
+async fn test_revocation_correction_restores_beside_an_open_renewal() {
+    // A surviving app's renewal was delivered before the removal, and the app hasn't taken
+    // its new certificate when the correction stops before its delivery. The correction sends no keys, so the open
+    // renewal doesn't hold its restore back (Dispatch spec 12.2, 12.8).
+    let restored = restore_each_stop(
+        async |world| {
+            let (_, memory, id, _) = owing_an_earlier_time(world, true).await;
+            (memory, id)
+        },
+        async |_, signer| {
+            let _ = signer.run_due().await;
+        },
+        a_correction,
+        |_| {},
+    )
+    .await;
+    assert!(restored > 0, "no stop left the correction's flow stored");
+}
+
+#[tokio::test]
+async fn test_revocation_correction_restores_after_a_given_up_rotation() {
+    // A rotation is given up while an earlier time is owed: the correction is signed at the
+    // newest version's epoch, below the epoch the given-up rotation sent keys for, and stops
+    // before its delivery. The restore takes it as a correction, not a rotation (Dispatch
+    // spec 3.2, 12.2, 12.8).
+    let restored = restore_each_stop(
+        async |world| {
+            let (mut signer, memory, id, b) = owing_an_earlier_time(world, false).await;
+            give_up_a_reduction(world, &mut signer, &b).await;
+            let newest = world.dispatch.identity_doc().unwrap();
+            assert_eq!(world.backup().identity_doc().signed(), newest.signed());
+            let ns = signer_namespace(&world.key.public());
+            let state: Value =
+                serde_json::from_slice(&memory.get(&ns, b"state").unwrap().unwrap()).unwrap();
+            assert!(state["epoch_through"].as_u64() > Some(newest.data_epoch()));
+            (memory, id)
+        },
+        async |_, signer| {
+            let _ = signer.run_due().await;
+        },
+        a_correction,
+        |_| {},
+    )
+    .await;
+    assert!(restored > 0, "no stop left the correction's flow stored");
 }
