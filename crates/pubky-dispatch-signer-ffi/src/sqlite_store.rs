@@ -6,7 +6,7 @@
 //! encryption key in device-bound, non-backed-up storage (separate from the identity key's
 //! [`HostVault`]).
 
-use crate::signer::{Opening, SHUTDOWN_WAIT, StoreSlot, close_slot_entries, open_entry};
+use crate::signer::{Opening, SHUTDOWN_WAIT, StoreSlot, close_slot_entries, closed, open_entry};
 use crate::vault::native_keyring;
 use crate::{
     HostVault, KeyFailure, Signer, SignerEnvironment, SignerFfiError, StoreErrorKind,
@@ -17,8 +17,9 @@ use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::is_origin;
 use pubky_dispatch_signer::{Refusal, Signer as NativeSigner, SignerEnv, SignerError};
 use pubky_dispatch_store_sqlite::{SqliteStore, SqliteStoreConfig, SqliteStoreError, StoreKey};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
@@ -26,18 +27,50 @@ use zeroize::Zeroize;
 
 const DB_FILENAME: &str = "store.sqlite";
 
-/// Tracks in-flight `bind_signer_sqlite` calls whose path canonicalization is running off the
-/// caller's thread, before their [`Opening`] entry is inserted into `OPEN`.
+/// The work on built-in SQLite stores this process has started and that may still open a
+/// store: a create or open until its [`Opening`] is in the process table, and a checkpoint
+/// until it has let its store go (Dispatch spec 3.1).
 ///
-/// [`shutdown_sqlite_signers`] waits for any `PendingResolve` that existed when shutdown began
-/// so a call cancelled immediately after its first poll is still guaranteed to be found and
-/// shut down, without doing synchronous filesystem I/O on the caller's thread.
-struct PendingResolve {
+/// A shutdown of a directory stops, under this table's lock, every such work that hasn't
+/// started on that directory yet (one still resolving its path included, if the path turns
+/// out to be that directory), and waits only for checkpoints already running on it. Work on
+/// other directories never holds it up.
+///
+/// - No wait can deadlock: the lock is never held across an await or a host callback, and is
+///   taken before `OPEN`'s, never after it. A shutdown waits only for its own directory's
+///   signers, as before, and for checkpoints that started, which have already loaded their
+///   key, call the host no more and use zero lock and busy timeouts; every wait ends by
+///   [`SHUTDOWN_WAIT`].
+/// - No cancelled call leaves an entry behind: the [`Tracked`] guard is created on the
+///   caller's thread and moved into the work, which runs on the bindings' runtime whether or
+///   not the caller still waits. It leaves the table when the work ends or is dropped unrun.
+static IN_FLIGHT: StdMutex<BTreeMap<u64, Work>> = StdMutex::new(BTreeMap::new());
+static NEXT_WORK: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Work {
+    /// The canonical store directory, once resolved.
+    slot: Option<PathBuf>,
+    /// Directories whose shutdown began while the path was still being resolved.
+    stop_for: Vec<PathBuf>,
+    /// A shutdown of this work's directory began before the work started on it.
+    stopped: bool,
+    /// Set once the work started on its directory; a shutdown waits for it.
+    started: Option<Arc<Finished>>,
+}
+
+fn in_flight() -> std::sync::MutexGuard<'static, BTreeMap<u64, Work>> {
+    IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Signalled when a started work ends.
+#[derive(Default)]
+struct Finished {
     done: AtomicBool,
     notify: Notify,
 }
 
-impl PendingResolve {
+impl Finished {
     async fn wait_until(&self, until: tokio::time::Instant) -> bool {
         let notified = self.notify.notified();
         tokio::pin!(notified);
@@ -50,36 +83,63 @@ impl PendingResolve {
     }
 }
 
-struct ResolveGuard(Arc<PendingResolve>);
+/// One work's place in [`IN_FLIGHT`], from its start on the caller's thread to its end.
+struct Tracked(u64);
 
-impl Drop for ResolveGuard {
-    fn drop(&mut self) {
-        self.0.done.store(true, Ordering::Release);
-        self.0.notify.notify_waiters();
-        let mut list = RESOLVING.lock().unwrap_or_else(PoisonError::into_inner);
-        list.retain(|item| !Arc::ptr_eq(item, &self.0));
+impl Tracked {
+    fn new() -> Self {
+        let id = NEXT_WORK.fetch_add(1, Ordering::Relaxed);
+        in_flight().insert(id, Work::default());
+        Self(id)
+    }
+
+    /// Record the directory the work resolved to; a shutdown of it that began while the
+    /// path was being resolved stops the work.
+    fn resolved(&self, slot: PathBuf) {
+        if let Some(work) = in_flight().get_mut(&self.0) {
+            work.stopped |= work.stop_for.contains(&slot);
+            work.stop_for.clear();
+            work.slot = Some(slot);
+        }
+    }
+
+    /// Run `start`, the first step that may touch the directory, under the table's lock,
+    /// unless a shutdown of the directory began since this work did: then `None`.
+    fn start<T>(&self, start: impl FnOnce() -> T) -> Option<T> {
+        let mut table = in_flight();
+        let work = table.get_mut(&self.0)?;
+        if work.stopped {
+            return None;
+        }
+        work.started = Some(Arc::default());
+        Some(start())
     }
 }
 
-static RESOLVING: StdMutex<Vec<Arc<PendingResolve>>> = StdMutex::new(Vec::new());
-
-fn begin_resolve() -> ResolveGuard {
-    let pending = Arc::new(PendingResolve {
-        done: AtomicBool::new(false),
-        notify: Notify::new(),
-    });
-    RESOLVING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(Arc::clone(&pending));
-    ResolveGuard(pending)
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        let work = in_flight().remove(&self.0);
+        if let Some(finished) = work.and_then(|work| work.started) {
+            finished.done.store(true, Ordering::Release);
+            finished.notify.notify_waiters();
+        }
+    }
 }
 
-fn snapshot_resolving() -> Vec<Arc<PendingResolve>> {
-    RESOLVING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+/// Stop the work on `slot` that hasn't started on it, and return what has.
+fn stop_in_flight(slot: &Path) -> Vec<Arc<Finished>> {
+    let mut running = Vec::new();
+    for work in in_flight().values_mut() {
+        match &work.slot {
+            None => work.stop_for.push(slot.to_path_buf()),
+            Some(dir) if dir == slot => match &work.started {
+                Some(finished) => running.push(Arc::clone(finished)),
+                None => work.stopped = true,
+            },
+            Some(_) => {}
+        }
+    }
+    running
 }
 
 #[uniffi::export]
@@ -151,22 +211,30 @@ impl SignerEnvironment {
 /// Use this before app suspension (for example to release file locks in an iOS App Group
 /// container) or after a cancelled `create_signer_sqlite` or `open_signer_sqlite`. Symlink
 /// aliases pointing to the same directory resolve to the same store slot.
+///
+/// A create, open or checkpoint on `store_dir` that was called before this one and hasn't
+/// opened the store yet never opens it: a create or open answers as on a closed signer, a
+/// checkpoint `false`. A checkpoint already running is waited for. So once this answers
+/// success, nothing called before it opens or locks anything in `store_dir`. Work on other
+/// directories doesn't hold it up.
 #[uniffi::export]
 pub async fn shutdown_sqlite_signers(store_dir: String) -> Result<(), SignerFfiError> {
     runtime::refuse_reentry()?;
     validate_store_dir(&store_dir)?;
     runtime::run(async move {
-        let pending = snapshot_resolving();
         let until = tokio::time::Instant::now() + SHUTDOWN_WAIT;
         let slot_dir = runtime::blocking(move || canonicalize_for_slot(&store_dir)).await??;
-        for item in pending {
-            if !item.wait_until(until).await {
-                return Err(SignerFfiError::Closing);
-            }
-        }
+        // Stop first: an open that starts after this is stopped, and one that started before
+        // it is already in `OPEN`, where the close below finds it.
+        let running = stop_in_flight(&slot_dir);
         let remaining = until.saturating_duration_since(tokio::time::Instant::now());
         let (first, _all_closed) =
             close_slot_entries(&StoreSlot::Sqlite(slot_dir), remaining).await;
+        for finished in running {
+            if !finished.wait_until(until).await {
+                return Err(SignerFfiError::Closing);
+            }
+        }
         first
     })
     .await
@@ -177,8 +245,9 @@ pub async fn shutdown_sqlite_signers(store_dir: String) -> Result<(), SignerFfiE
 ///
 /// Opens with zero lock and SQLite busy timeouts so it never blocks if another connection is
 /// writing or initializing. Returns `true` when the WAL was fully checkpointed and truncated,
-/// or `false` if the store was busy or a concurrent reader held a snapshot so truncation was
-/// skipped without blocking. Never creates or mutates a missing or 0-byte database file.
+/// or `false` if the store was busy, a concurrent reader held a snapshot so truncation was
+/// skipped without blocking, or [`shutdown_sqlite_signers`] for `store_dir` began before the
+/// store was opened. Never creates or mutates a missing or 0-byte database file.
 #[uniffi::export]
 pub async fn checkpoint_sqlite_store(
     store_dir: String,
@@ -186,26 +255,37 @@ pub async fn checkpoint_sqlite_store(
 ) -> Result<bool, SignerFfiError> {
     runtime::refuse_reentry()?;
     validate_store_dir(&store_dir)?;
+    let tracked = Tracked::new();
     let store_key_vault = runtime::OffWorkers::new(store_key_vault);
     runtime::run(async move {
         runtime::blocking(move || {
+            let tracked = tracked;
             let store_key_vault = store_key_vault
                 .into_inner()
                 .ok_or(SignerFfiError::RuntimeUnavailable)?;
             let slot_dir = canonicalize_for_slot(&store_dir)?;
-            if !has_non_empty_db(&slot_dir) {
+            tracked.resolved(slot_dir.clone());
+            if !has_non_empty_db(&slot_dir)? {
                 return Err(store_unavailable());
             }
             let store_key = load_store_key(store_key_vault.as_ref())?;
             let mut cfg = SqliteStoreConfig::default();
             cfg.busy_timeout = Duration::ZERO;
             cfg.lock_timeout = Duration::ZERO;
+            // A shutdown of the directory that began while the key was loading wins.
+            if tracked.start(|| ()).is_none() {
+                return Ok(false);
+            }
             let store = match SqliteStore::open_existing_with_config(&slot_dir, store_key, cfg) {
                 Ok(store) => store,
                 Err(SqliteStoreError::Busy) => return Ok(false),
                 Err(err) => return Err(map_sqlite_error(err)),
             };
-            store.checkpoint().map_err(SignerFfiError::from)
+            let checkpointed = store.checkpoint().map_err(SignerFfiError::from);
+            // The store goes before the work leaves the table, which a shutdown waits for.
+            drop(store);
+            drop(tracked);
+            checkpointed
         })
         .await?
     })
@@ -214,10 +294,11 @@ pub async fn checkpoint_sqlite_store(
 
 /// Open or create a signer on the built-in SQLite store at `store_dir`.
 ///
-/// Performs only pure in-memory validation and registers a [`ResolveGuard`] on the caller's
+/// Performs only pure in-memory validation and registers a [`Tracked`] work on the caller's
 /// thread (no synchronous filesystem I/O on the caller's thread), then canonicalizes
-/// `store_dir` on a blocking thread and registers [`Opening`] in the process table before
-/// releasing the guard so a cancelled open is always reached by [`shutdown_sqlite_signers`].
+/// `store_dir` on a blocking thread and registers [`Opening`] in the process table under the
+/// in-flight table's lock, unless a shutdown of the directory began first, so a cancelled
+/// open is always reached by [`shutdown_sqlite_signers`].
 pub(crate) async fn bind_signer_sqlite(
     environment: impl FnOnce(StoreHandle) -> SignerEnv + Send + 'static,
     store_dir: String,
@@ -230,7 +311,7 @@ pub(crate) async fn bind_signer_sqlite(
     if let Some(origin) = origin.as_deref() {
         validate_origin(origin)?;
     }
-    let resolve_guard = begin_resolve();
+    let tracked = Tracked::new();
     let store_key_vault = runtime::OffWorkers::new(store_key_vault);
     let vault = runtime::OffWorkers::new(vault);
     runtime::run(async move {
@@ -239,8 +320,11 @@ pub(crate) async fn bind_signer_sqlite(
         // so no asynchronous host release callback is pending after close completes.
         let (_notice, released) = mpsc::unbounded_channel();
         drop(_notice);
-        let opening = Opening::new(StoreSlot::Sqlite(slot_dir.clone()), released);
-        drop(resolve_guard);
+        tracked.resolved(slot_dir.clone());
+        let opening = tracked
+            .start(|| Opening::new(StoreSlot::Sqlite(slot_dir.clone()), released))
+            .ok_or_else(closed)?;
+        drop(tracked);
         let store_key_vault = store_key_vault
             .into_inner()
             .ok_or(SignerFfiError::RuntimeUnavailable)?;
@@ -271,7 +355,7 @@ async fn open_native_sqlite(
                 if slot_dir.exists() && !slot_dir.is_dir() {
                     return Err(store_unavailable());
                 }
-                let db_exists = has_non_empty_db(&slot_dir);
+                let db_exists = has_non_empty_db(&slot_dir)?;
                 let store_key = load_or_create_store_key(store_key_vault.as_ref(), db_exists)?;
                 reject_reused_identity_seed(&store_key, keyring.public_key())?;
                 // Once `store_key_vault.add` has published a generated key, never delete it on
@@ -333,8 +417,16 @@ fn validate_origin(origin: &str) -> Result<(), SignerFfiError> {
     Ok(())
 }
 
-fn has_non_empty_db(slot_dir: &Path) -> bool {
-    std::fs::metadata(slot_dir.join(DB_FILENAME)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+/// Whether `slot_dir` holds a non-empty database file. Only a missing file reads as no
+/// database: any other failure to read it, or a path that isn't a regular file, is reported,
+/// so no store key is ever generated beside a database the check couldn't see.
+fn has_non_empty_db(slot_dir: &Path) -> Result<bool, SignerFfiError> {
+    match std::fs::metadata(slot_dir.join(DB_FILENAME)) {
+        Ok(meta) if meta.is_file() => Ok(meta.len() > 0),
+        Ok(_) => Err(store_unavailable()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(store_unavailable()),
+    }
 }
 
 fn reject_reused_identity_seed(
@@ -1145,6 +1237,191 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.status().unwrap(), SignerStatus::Enrolling);
         reopened.shutdown().await.unwrap();
+    }
+
+    /// Wait until `ready` holds, polling the in-flight table the work on other threads changes.
+    async fn until(what: &str, ready: impl Fn() -> bool) {
+        let seen = tokio::time::timeout(Duration::from_secs(10), async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        seen.await.unwrap_or_else(|_| panic!("never saw: {what}"));
+    }
+
+    fn works_on(dir: &Path) -> Vec<(bool, bool)> {
+        in_flight()
+            .values()
+            .filter(|work| work.slot.as_deref() == Some(dir))
+            .map(|work| (work.stopped, work.started.is_some()))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_shutdown_is_not_held_by_unrelated_work() {
+        let env = test_env();
+        let id_vault = new_identity_vault().await;
+        let key_vault = Arc::new(TestVault::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("held").to_string_lossy().into_owned();
+        let signer = env
+            .create_signer_sqlite(
+                id_vault.boxed(),
+                store_dir.clone(),
+                key_vault.boxed(),
+                ORIGIN.into(),
+            )
+            .await
+            .unwrap();
+
+        // Another call still resolving its path, which may be any directory, doesn't hold up
+        // the shutdown of this one's signers.
+        let unrelated = Tracked::new();
+        let shut = tokio::time::timeout(
+            Duration::from_secs(5),
+            shutdown_sqlite_signers(store_dir.clone()),
+        )
+        .await;
+        drop(unrelated);
+        shut.expect("the shutdown waited for unrelated work")
+            .unwrap();
+        assert!(matches!(
+            signer.status(),
+            Err(SignerFfiError::InvalidInput { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_open_resolved_after_shutdown_began_is_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir = base.join("stopped");
+        let elsewhere = base.join("elsewhere");
+
+        let on_dir = Tracked::new();
+        let on_other = Tracked::new();
+        shutdown_sqlite_signers(dir.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+
+        // Resolved to the directory after its shutdown began: it never starts.
+        on_dir.resolved(dir.clone());
+        assert!(on_dir.start(|| ()).is_none());
+        // Resolved to another directory: it goes on.
+        on_other.resolved(elsewhere);
+        assert!(on_other.start(|| ()).is_some());
+        // Work that begins after the shutdown goes on too.
+        let later = Tracked::new();
+        later.resolved(dir.clone());
+        assert!(later.start(|| ()).is_some());
+        drop((on_dir, on_other, later));
+        assert!(works_on(&dir).is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_checkpoint_waiting_for_its_key_is_stopped_by_shutdown() {
+        let env = test_env();
+        let id_vault = new_identity_vault().await;
+        let key_vault = Arc::new(TestVault::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("checkpoint").to_string_lossy().into_owned();
+        let signer = env
+            .create_signer_sqlite(
+                id_vault.boxed(),
+                store_dir.clone(),
+                key_vault.boxed(),
+                ORIGIN.into(),
+            )
+            .await
+            .unwrap();
+        signer.shutdown().await.unwrap();
+        let slot = std::fs::canonicalize(&store_dir).unwrap();
+
+        // A checkpoint whose caller waits: the shutdown answers while it loads its key, and
+        // it then answers `false` without opening the store, where a run would answer `true`.
+        let (entered, release) = key_vault.gate_next_load();
+        let checkpointing = tokio::spawn(checkpoint_sqlite_store(
+            store_dir.clone(),
+            key_vault.boxed(),
+        ));
+        entered.notified().await;
+        shutdown_sqlite_signers(store_dir.clone()).await.unwrap();
+        release.send(()).unwrap();
+        assert!(!checkpointing.await.unwrap().unwrap());
+
+        // A cancelled checkpoint is stopped the same way and leaves no work behind.
+        let (entered, release) = key_vault.gate_next_load();
+        let cancelled = tokio::spawn(checkpoint_sqlite_store(
+            store_dir.clone(),
+            key_vault.boxed(),
+        ));
+        entered.notified().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+        shutdown_sqlite_signers(store_dir.clone()).await.unwrap();
+        assert_eq!(works_on(&slot), vec![(true, false)]);
+        release.send(()).unwrap();
+        until("the cancelled checkpoint ended", || {
+            works_on(&slot).is_empty()
+        })
+        .await;
+
+        // A checkpoint called after the shutdown runs.
+        assert!(
+            checkpoint_sqlite_store(store_dir, key_vault.boxed())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_create_reports_unreadable_database_before_making_a_key() {
+        let env = test_env();
+        let id_vault = new_identity_vault().await;
+        let tmp = tempfile::tempdir().unwrap();
+
+        // A database path that isn't a regular file.
+        let odd = tmp.path().join("odd");
+        std::fs::create_dir_all(odd.join(DB_FILENAME)).unwrap();
+        let mut cases = vec![odd.clone()];
+
+        // A database the check can't read.
+        #[cfg(unix)]
+        let sealed = {
+            use std::os::unix::fs::PermissionsExt;
+            let sealed = tmp.path().join("sealed");
+            std::fs::create_dir(&sealed).unwrap();
+            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+            cases.push(sealed.clone());
+            sealed
+        };
+
+        for dir in &cases {
+            let key_vault = Arc::new(TestVault::default());
+            let err = env
+                .create_signer_sqlite(
+                    id_vault.boxed(),
+                    dir.to_string_lossy().into_owned(),
+                    key_vault.boxed(),
+                    ORIGIN.into(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                SignerFfiError::Store {
+                    kind: StoreErrorKind::Unavailable,
+                    ..
+                }
+            ));
+            assert!(key_vault.held_bytes().is_none());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

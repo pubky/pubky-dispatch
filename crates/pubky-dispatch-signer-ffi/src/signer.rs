@@ -659,7 +659,7 @@ pub(crate) fn app_id(bytes: &[u8]) -> Result<[u8; 16], SignerFfiError> {
     })
 }
 
-fn closed() -> SignerFfiError {
+pub(crate) fn closed() -> SignerFfiError {
     SignerFfiError::InvalidInput {
         reason: "the signer is closed".into(),
     }
