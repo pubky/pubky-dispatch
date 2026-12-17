@@ -594,8 +594,11 @@ impl AccountTxn {
                     "a record write of another collection or policy than the record it replaces",
                 ));
             }
+            // The replaced write's document goes if its item is in the chain served: one of
+            // any generation of the current sequence, a key change in place's earlier one
+            // included (Dispatch spec 12.5, wire 9.1).
             let generation: i64 = row.try_get("generation")?;
-            if from_db(generation, "generation")? == self.head().generation {
+            if self.head().in_sequence(from_db(generation, "generation")?) {
                 let version: i64 = row.try_get("version")?;
                 self.note_superseded([from_db(version, "version")?]);
             }
@@ -1134,8 +1137,8 @@ impl AccountTxn {
     ) -> Result<(), StoreError> {
         let id = self.head().id.clone();
         sqlx::query(
-            "INSERT INTO claim_entries (account_id, claim_key, step, seq, op, proof) \
-             SELECT $1, $2, $3, $4, $5, $6 WHERE NOT EXISTS (SELECT 1 FROM claims \
+            "INSERT INTO claim_entries (account_id, claim_key, step, generation, seq, op, proof) \
+             SELECT $1, $2, $3, $7, $4, $5, $6 WHERE NOT EXISTS (SELECT 1 FROM claims \
              WHERE account_id = $1 AND claim_key = $2 AND tombstone)",
         )
         .bind(id)
@@ -1144,6 +1147,7 @@ impl AccountTxn {
         .bind(to_db(entry.seq, "seq")?)
         .bind(encode_doc(&entry.op)?)
         .bind(encode_doc(&entry.proof)?)
+        .bind(to_db(self.head().generation, "generation")?)
         .execute(self.conn())
         .await
         .map_err(db)?;

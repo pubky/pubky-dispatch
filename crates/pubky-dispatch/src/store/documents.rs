@@ -43,7 +43,7 @@ impl AccountTxn {
         self.documents_of_apps.insert(app);
     }
 
-    /// The chain items of the generation served among `seqs`, with their documents. An item
+    /// The chain items of the current sequence among `seqs`, with their documents. An item
     /// whose stored row doesn't read is left out, so it keeps its document: what supersedes
     /// documents never fails the request it runs in over one it can't read (only a feed page
     /// over that item fails, as before), and the log names its `seq` alone.
@@ -51,11 +51,11 @@ impl AccountTxn {
         let head = self.head().clone();
         let rows = sqlx::query(
             "SELECT seq, item_type, item_bytes, envelope, chain_hash, proof, only_for \
-             FROM chain_items WHERE account_id = $1 AND generation = $2 AND seq = ANY($3) \
+             FROM chain_items WHERE account_id = $1 AND generation >= $2 AND seq = ANY($3) \
              AND item_bytes IS NOT NULL ORDER BY seq",
         )
         .bind(&head.id)
-        .bind(to_db(head.generation, "generation")?)
+        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(seqs)
         .fetch_all(self.conn())
         .await
@@ -81,7 +81,7 @@ impl AccountTxn {
             return Ok(());
         }
         let head = self.head().clone();
-        let generation = to_db(head.generation, "generation")?;
+        let generation = to_db(head.sequence_from, "sequence_from")?;
         let at: Vec<i64> = rows
             .iter()
             .map(|row| to_db(row.seq, "seq"))
@@ -113,7 +113,7 @@ impl AccountTxn {
         if !stale.is_empty() {
             sqlx::query(
                 "UPDATE chain_items SET item_bytes = NULL, proof = NULL, doc_app = NULL \
-                 WHERE account_id = $1 AND generation = $2 AND seq = ANY($3)",
+                 WHERE account_id = $1 AND generation >= $2 AND seq = ANY($3)",
             )
             .bind(&head.id)
             .bind(generation)
@@ -139,11 +139,11 @@ impl AccountTxn {
         if !apps.is_empty() {
             let head = self.head().clone();
             let of_apps: Vec<i64> = sqlx::query_scalar(
-                "SELECT seq FROM chain_items WHERE account_id = $1 AND generation = $2 \
+                "SELECT seq FROM chain_items WHERE account_id = $1 AND generation >= $2 \
                  AND doc_app = ANY($3)",
             )
             .bind(&head.id)
-            .bind(to_db(head.generation, "generation")?)
+            .bind(to_db(head.sequence_from, "sequence_from")?)
             .bind(&apps)
             .fetch_all(self.conn())
             .await

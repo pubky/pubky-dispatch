@@ -107,6 +107,11 @@ pub struct AccountHead {
     pub identity_key: [u8; 32],
     /// The generation the account serves.
     pub generation: u64,
+    /// The generation the account's sequence began at, at most `generation`: a key change in
+    /// place continues the sequence under the next generation (Dispatch spec 12.5). Every
+    /// chain item, inbox entry, batch record and cursor the account holds is of a generation
+    /// from this one to `generation`, and their `seq`s are one sequence.
+    pub sequence_from: u64,
     /// The last `seq` given out, shared by inbox entries and chain items; 0 before any.
     pub last_seq: u64,
     /// The newest chain item's `seq` and the chain hash there; `None` before the first.
@@ -126,6 +131,21 @@ pub struct AccountHead {
 }
 
 impl AccountHead {
+    /// Whether `generation` is one of the account's current sequence: from the generation it
+    /// began at through the one it serves (Dispatch spec 12.5). A position of such a
+    /// generation compares with the account's by its `seq` alone.
+    pub fn in_sequence(&self, generation: u64) -> bool {
+        (self.sequence_from..=self.generation).contains(&generation)
+    }
+
+    /// The `seq` of `at` in the account's current sequence, `None` for a position of another
+    /// sequence. Within one sequence positions compare by `seq` alone, whatever generation
+    /// names them: after a key change in place, `2:30` comes before `1:90` (Dispatch spec
+    /// 12.5).
+    pub fn seq_in_sequence(&self, at: pubky_dispatch_core::ops::Position) -> Option<u64> {
+        self.in_sequence(at.generation).then_some(at.seq)
+    }
+
     /// The last time the service committed for the account in `run`, under the mark's time
     /// floor `mark_floor_ms` ([`committed_time_ms`]).
     pub fn committed_ms(&self, run: ServiceRun, mark_floor_ms: Option<u64>) -> u64 {
@@ -340,9 +360,9 @@ pub(super) async fn create(
         .map(super::identity::encode_doc)
         .transpose()?;
     let created = sqlx::query(
-        "INSERT INTO accounts (id, identity_key, generation, created_at_ms, \
+        "INSERT INTO accounts (id, identity_key, generation, sequence_from, created_at_ms, \
          stamped_time_ms, stamped_by, announced_limits, identity_doc, activation_requirement) \
-         VALUES ($1, $2, $3, $4, $9, $8, $5, $6, $7) ON CONFLICT (id) DO NOTHING",
+         VALUES ($1, $2, $3, $3, $4, $9, $8, $5, $6, $7) ON CONFLICT (id) DO NOTHING",
     )
     .bind(&account.id)
     .bind(account.identity_key.as_slice())
@@ -519,7 +539,7 @@ impl AccountTxn {
         id: &str,
     ) -> Result<Option<Self>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, identity_key, generation, last_seq, chain_seq, chain_hash, state_version, \
+            "SELECT id, identity_key, generation, sequence_from, last_seq, chain_seq, chain_hash, state_version, \
              state_tag, stamped_time_ms, stamped_by, created_at_ms, activation_requirement, \
              creation_anchor, (SELECT h.creation_anchor FROM state_history h WHERE \
              h.account_id = accounts.id AND h.state_version = accounts.state_version AND \
@@ -542,6 +562,7 @@ impl AccountTxn {
             identity_key: <[u8; 32]>::try_from(identity_key.as_slice())
                 .map_err(|_| StoreError::Corrupt("identity_key"))?,
             generation: from_db(row.try_get("generation")?, "generation")?,
+            sequence_from: from_db(row.try_get("sequence_from")?, "sequence_from")?,
             last_seq: from_db(row.try_get("last_seq")?, "last_seq")?,
             chain,
             state_version: from_db(row.try_get("state_version")?, "state_version")?,
@@ -1003,8 +1024,13 @@ impl AccountTxn {
         self.head.activation = AccountActivation::Ordinary;
     }
 
+    pub(super) fn continue_head(&mut self, generation: u64) {
+        self.head.generation = generation;
+    }
+
     pub(super) fn start_head(&mut self, generation: u64) {
         self.head.generation = generation;
+        self.head.sequence_from = generation;
         self.head.last_seq = 0;
         self.head.chain = None;
     }

@@ -52,7 +52,7 @@ pub struct FeedSnapshot {
     /// first.
     pub checkpoint: Option<SignedHead>,
     /// The `seq` the page starts after: the reader's `after`, or 0 for a position of
-    /// another generation (Dispatch wire 7.4.4).
+    /// another sequence (Dispatch wire 7.4.4).
     pub start: u64,
     /// The last position the page examines, before it runs on to the end of a batch.
     pub window_end: u64,
@@ -231,7 +231,7 @@ pub(super) async fn read_feed(
         .await
         .map_err(StoreError::from_db)?;
     let Some(row) = sqlx::query(
-        "SELECT generation, last_seq, chain_seq, chain_hash, state_version, state_tag, created_at_ms, \
+        "SELECT generation, sequence_from, last_seq, chain_seq, chain_hash, state_version, state_tag, created_at_ms, \
          stamped_time_ms, stamped_by, activation_requirement, identity_doc, r.checkpoint FROM accounts \
          LEFT JOIN chain_retention r ON r.account_id = accounts.id WHERE id = $1",
     )
@@ -243,13 +243,15 @@ pub(super) async fn read_feed(
         return Ok(None);
     };
     let generation = from_db(row.try_get("generation")?, "generation")?;
+    let sequence_from = from_db(row.try_get("sequence_from")?, "sequence_from")?;
     let last_seq = from_db(row.try_get("last_seq")?, "last_seq")?;
     let chain = super::chain_head(&row, "chain head")?;
-    // A position of another sequence reads from the start of this one (Dispatch wire 7.4.4).
+    // A position of another sequence reads from the start of this one (Dispatch wire 7.4.4);
+    // one of a generation a key change in place continued is of this one, by its `seq`.
     // One behind the oldest kept stub reads on from there: the stubs dropped show no more,
     // the inbox entries at those positions still do, and the page carries the checkpoint.
     let start = after
-        .filter(|position| position.generation == generation)
+        .filter(|position| (sequence_from..=generation).contains(&position.generation))
         .map_or(0, |position| position.seq);
     let checkpoint: Option<Vec<u8>> = row.try_get("checkpoint")?;
     let checkpoint = checkpoint
@@ -295,7 +297,7 @@ pub(super) async fn read_feed(
     }
     let low = to_db(start, "seq")?;
     let high = to_db(window_end.saturating_add(batch_tail), "seq")?;
-    let db_generation = to_db(generation, "generation")?;
+    let db_generation = to_db(sequence_from, "sequence_from")?;
     snapshot.current = current_docs(&mut tx, id, db_generation, low, high).await?;
 
     // Chain items and inbox items, in one sequence by seq: only the entries wrapped to the
@@ -308,12 +310,12 @@ pub(super) async fn read_feed(
                 NULL::BIGINT AS accepted_at_ms, NULL::BYTEA[] AS targets, NULL::BYTEA AS invite_code_hash, \
                 NULL::TEXT AS item_kind, NULL::BIGINT AS missed_entries, \
                 NULL::BIGINT AS missed_from_ms, NULL::BIGINT AS missed_until_ms \
-         FROM chain_items WHERE account_id = $1 AND generation = $2 AND seq > $3 AND seq <= $4 \
+         FROM chain_items WHERE account_id = $1 AND generation >= $2 AND seq > $3 AND seq <= $4 \
          UNION ALL \
          SELECT 'entry', seq, NULL, NULL, envelope, NULL, NULL, NULL, entry_id, sender, cert, \
                 accepted_at_ms, targets, invite_code_hash, kind, missed_entries, missed_from_ms, \
                 missed_until_ms \
-         FROM inbox_entries WHERE account_id = $1 AND generation = $2 AND seq > $3 AND seq <= $4 \
+         FROM inbox_entries WHERE account_id = $1 AND generation >= $2 AND seq > $3 AND seq <= $4 \
          AND (kind = 'unreadable' OR $5 = ANY(targets)) \
          ORDER BY seq",
     )
@@ -339,21 +341,22 @@ pub(super) async fn read_feed(
     Ok(Some(snapshot))
 }
 
-/// The documents current among `seqs` of `generation`: as [`current_docs`], for a set of
-/// seqs rather than a window, so a few seqs far apart read no more than they need.
+/// The documents current among `seqs` of the sequence that began at `sequence_from`: as
+/// [`current_docs`], for a set of seqs rather than a window, so a few seqs far apart read no
+/// more than they need.
 pub(super) async fn current_docs_at(
     tx: &mut sqlx::PgConnection,
     id: &str,
-    generation: i64,
+    sequence_from: i64,
     seqs: &[i64],
 ) -> Result<CurrentDocs, StoreError> {
     let mut current = CurrentDocs::default();
     for row in sqlx::query(
         "SELECT version, read_scope FROM shared_records \
-         WHERE account_id = $1 AND generation = $2 AND version = ANY($3)",
+         WHERE account_id = $1 AND generation >= $2 AND version = ANY($3)",
     )
     .bind(id)
-    .bind(generation)
+    .bind(sequence_from)
     .bind(seqs)
     .fetch_all(&mut *tx)
     .await
@@ -393,21 +396,22 @@ pub(super) async fn current_docs_at(
     Ok(current)
 }
 
-/// The documents current among the seqs in (`low`, `high`].
+/// The documents current among the seqs in (`low`, `high`] of the sequence that began at
+/// `sequence_from`. A record an upload brought back from a lost sequence is of none of them.
 async fn current_docs(
     tx: &mut sqlx::PgConnection,
     id: &str,
-    generation: i64,
+    sequence_from: i64,
     low: i64,
     high: i64,
 ) -> Result<CurrentDocs, StoreError> {
     let mut current = CurrentDocs::default();
     for row in sqlx::query(
         "SELECT version, read_scope FROM shared_records \
-         WHERE account_id = $1 AND generation = $2 AND version > $3 AND version <= $4",
+         WHERE account_id = $1 AND generation >= $2 AND version > $3 AND version <= $4",
     )
     .bind(id)
-    .bind(generation)
+    .bind(sequence_from)
     .bind(low)
     .bind(high)
     .fetch_all(&mut *tx)

@@ -1037,7 +1037,8 @@ impl Inner {
 
     /// The kept proofs' generations, each with the key that verifies its proofs: an earlier
     /// generation's an import carried, else this Dispatch's own (Dispatch wire 3.3 "Service
-    /// keys"); held records' first, then live claims' entries'.
+    /// keys"); held records' first, then live claims' entries' with the batch proofs kept for
+    /// retries.
     fn kept_proof_keys(&self) -> (Vec<GenerationKey>, Vec<GenerationKey>) {
         let own = self.service.verifying_key().to_bytes();
         let keyed = |generations: Vec<u64>| -> Vec<GenerationKey> {
@@ -1046,8 +1047,24 @@ impl Inner {
                 .map(|g| (g, self.proof_keys.get(&g).copied().unwrap_or(own)))
                 .collect()
         };
-        let (records, entries) = self.shared.kept_proof_generations();
+        let (records, entries) = self.kept_proof_generations();
         (keyed(records), keyed(entries))
+    }
+
+    /// The generations the kept proofs name (Dispatch wire 3.3 "Service keys"): the held
+    /// records', then the live claims' entries' with the batch proofs kept for retries (6.4
+    /// step 5). A proof that doesn't read is left out.
+    fn kept_proof_generations(&self) -> (Vec<u64>, Vec<u64>) {
+        let (records, mut entries) = self.shared.kept_proof_generations();
+        entries.extend(
+            self.batches
+                .values()
+                .filter_map(|batch| batch.proofs.as_ref())
+                .flatten()
+                .filter_map(|proof| pubky_dispatch_core::chain::TransitionProof::peek(proof).ok())
+                .map(|proof| proof.envelope().generation),
+        );
+        (records, entries)
     }
 
     /// `POST /v1/{id}/apps/{app_id}/revoke` from the signer (Dispatch wire 7.4.12): the
@@ -1238,7 +1255,7 @@ impl Inner {
                     "declared_at": pubky_dispatch_core::time::rfc3339(declared_at),
                     "admission_staged": self.admission_staged })
         });
-        let (records, entries) = self.shared.kept_proof_generations();
+        let (records, entries) = self.kept_proof_generations();
         let recovery_from = self.doc.as_ref().and_then(|d| d.body().recovery_from);
         let proof_generations = needed_generations(&records, &entries, recovery_from);
         let identity = self

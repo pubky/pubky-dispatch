@@ -250,6 +250,7 @@ async fn load_state(
     let head = txn.head().clone();
     let identity = head.identity_key;
     let mut state = OpsState::new(identity, head.generation, head.last_seq, now);
+    state.sequence_from = head.sequence_from;
     state.doc = held.cloned();
     // Through the generation a provider loss began, an app's first receive key at this
     // service may carry any `n`: one higher than every `n` it registered (Dispatch spec 3.6,

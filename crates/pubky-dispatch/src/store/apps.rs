@@ -89,7 +89,8 @@ pub struct AppsView {
     pub lagging: std::collections::BTreeSet<[u8; 16]>,
     /// The generations that some current record's kept proof names (Dispatch wire 7.4.9).
     pub record_generations: Vec<u64>,
-    /// The generations that some live claim's entry proof names (Dispatch wire 6.8).
+    /// The generations that some live claim's entry proof names (Dispatch wire 6.8), or some
+    /// batch proof kept for retries (6.4 step 5).
     pub claim_entry_generations: Vec<u64>,
 }
 
@@ -477,39 +478,35 @@ impl AccountTxn {
 
     /// The generations the account's kept proofs name (Dispatch wire 3.3 "Service keys"):
     /// those of each current record's write proof (7.4.9), and those of each live claim's
-    /// entry proofs (6.8), each ascending. A record taken from a recovery upload keeps no
-    /// proof (7.4.14), so it names none.
+    /// entry proofs (6.8) with those of the batch proofs kept for retries (6.4 step 5), each
+    /// ascending and each once. A record taken from a recovery upload keeps no proof
+    /// (7.4.14), so it names none. A key change in place keeps every one of them, so they may
+    /// name earlier generations of the sequence (Dispatch spec 12.5).
     pub async fn kept_proof_generations(&mut self) -> Result<(Vec<u64>, Vec<u64>), StoreError> {
         let id = self.head().id.clone();
-        let generation = self.head().generation;
-        let records: Vec<i64> = sqlx::query_scalar(
+        let mut generations = Vec::with_capacity(2);
+        for query in [
             "SELECT DISTINCT generation FROM shared_records WHERE account_id = $1 \
              AND NOT from_upload ORDER BY generation",
-        )
-        .bind(&id)
-        .fetch_all(self.conn())
-        .await
-        .map_err(StoreError::from_db)?;
-        let records = records
-            .into_iter()
-            .map(|g| from_db(g, "generation"))
-            .collect::<Result<Vec<_>, _>>()?;
-        // Claim entries are kept for the generation the account serves: every live claim's
-        // entry proof names it.
-        let live_entries: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM claim_entries e JOIN claims c \
-             ON c.account_id = e.account_id AND c.claim_key = e.claim_key \
-             WHERE e.account_id = $1 AND NOT c.tombstone)",
-        )
-        .bind(&id)
-        .fetch_one(self.conn())
-        .await
-        .map_err(StoreError::from_db)?;
-        let entries = if live_entries {
-            vec![generation]
-        } else {
-            Vec::new()
-        };
+            "SELECT generation FROM claim_entries e WHERE e.account_id = $1 AND NOT EXISTS \
+             (SELECT 1 FROM claims c WHERE c.account_id = e.account_id \
+             AND c.claim_key = e.claim_key AND c.tombstone) \
+             UNION SELECT generation FROM batches WHERE account_id = $1 \
+             AND proofs IS NOT NULL ORDER BY generation",
+        ] {
+            let rows: Vec<i64> = sqlx::query_scalar(query)
+                .bind(&id)
+                .fetch_all(self.conn())
+                .await
+                .map_err(StoreError::from_db)?;
+            generations.push(
+                rows.into_iter()
+                    .map(|g| from_db(g, "generation"))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        let entries = generations.pop().unwrap_or_default();
+        let records = generations.pop().unwrap_or_default();
         Ok((records, entries))
     }
 }

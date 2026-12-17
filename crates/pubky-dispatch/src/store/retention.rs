@@ -73,7 +73,7 @@ impl AccountTxn {
         })
     }
 
-    /// At most `limit` of the kept chain stubs after `after`, in the generation served, the
+    /// At most `limit` of the kept chain stubs after `after`, in the current sequence, the
     /// oldest first: a range scan of the chain's primary key that reads no document.
     pub async fn kept_stubs(
         &mut self,
@@ -83,10 +83,10 @@ impl AccountTxn {
         let head = self.head().clone();
         let rows = sqlx::query(
             "SELECT seq, server_time_ms, chain_hash FROM chain_items \
-             WHERE account_id = $1 AND generation = $2 AND seq > $3 ORDER BY seq LIMIT $4",
+             WHERE account_id = $1 AND generation >= $2 AND seq > $3 ORDER BY seq LIMIT $4",
         )
         .bind(&head.id)
-        .bind(to_db(head.generation, "generation")?)
+        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(to_db(after, "seq")?)
         .bind(limit_to_db(limit))
         .fetch_all(self.conn())
@@ -105,7 +105,7 @@ impl AccountTxn {
     }
 
     /// The first `seq` of the batch that `seq` lies inside of, before its last chain item,
-    /// in the generation served; `None` when `seq` ends a batch or belongs to none. One row
+    /// in the current sequence; `None` when `seq` ends a batch or belongs to none. One row
     /// of `batches_by_last_seq`, since batches don't overlap, and one lookup in the chain: a
     /// batch's record may run past its last chain item, to the `missed` item its cursor
     /// move wrote, so only a chain item after `seq` puts `seq` inside the batch.
@@ -114,13 +114,13 @@ impl AccountTxn {
         let row = sqlx::query(
             "SELECT b.first_seq FROM ( \
                  SELECT first_seq, last_seq FROM batches WHERE account_id = $1 \
-                 AND generation = $2 AND last_seq > $3 ORDER BY last_seq LIMIT 1) AS b \
+                 AND generation >= $2 AND last_seq > $3 ORDER BY last_seq LIMIT 1) AS b \
              WHERE b.first_seq <= $3 AND EXISTS (SELECT 1 FROM chain_items c \
-                 WHERE c.account_id = $1 AND c.generation = $2 AND c.seq > $3 \
+                 WHERE c.account_id = $1 AND c.generation >= $2 AND c.seq > $3 \
                  AND c.seq <= b.last_seq)",
         )
         .bind(&head.id)
-        .bind(to_db(head.generation, "generation")?)
+        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(to_db(seq, "seq")?)
         .fetch_optional(self.conn())
         .await
@@ -129,16 +129,16 @@ impl AccountTxn {
             .transpose()
     }
 
-    /// How many chain items there are after `after` in the generation served, counting no
+    /// How many chain items there are after `after` in the current sequence, counting no
     /// further than `up_to`.
     pub async fn chain_items_after(&mut self, after: u64, up_to: u64) -> Result<u64, StoreError> {
         let head = self.head().clone();
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM (SELECT 1 FROM chain_items WHERE account_id = $1 \
-             AND generation = $2 AND seq > $3 LIMIT $4) AS counted",
+             AND generation >= $2 AND seq > $3 LIMIT $4) AS counted",
         )
         .bind(&head.id)
-        .bind(to_db(head.generation, "generation")?)
+        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(to_db(after, "seq")?)
         .bind(limit_to_db(up_to))
         .fetch_one(self.conn())
@@ -164,7 +164,7 @@ impl AccountTxn {
         Ok(())
     }
 
-    /// Drop the chain items after `after` through `through`, in the generation served, and
+    /// Drop the chain items after `after` through `through`, in the current sequence, and
     /// keep `through` as the newest stub dropped. The caller read them with
     /// [`Self::kept_stubs`], so the rows deleted are those it read. The number dropped.
     pub async fn drop_stubs_through(
@@ -174,11 +174,11 @@ impl AccountTxn {
     ) -> Result<u64, StoreError> {
         let head = self.head().clone();
         let dropped = sqlx::query(
-            "DELETE FROM chain_items WHERE account_id = $1 AND generation = $2 \
+            "DELETE FROM chain_items WHERE account_id = $1 AND generation >= $2 \
              AND seq > $3 AND seq <= $4",
         )
         .bind(&head.id)
-        .bind(to_db(head.generation, "generation")?)
+        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(to_db(after, "seq")?)
         .bind(to_db(through.seq, "seq")?)
         .execute(self.conn())
@@ -198,7 +198,7 @@ impl AccountTxn {
         Ok(dropped)
     }
 
-    /// Delete at most `bound` batch records of the generation served whose proofs are gone
+    /// Delete at most `bound` batch records of the current sequence whose proofs are gone
     /// and whose chain items all lie at or before `through`, the newest stub dropped, so
     /// none of their stubs is kept (wire 6.4 step 5, 9.1): a range scan of `batches_spent`.
     /// The number deleted.
@@ -210,11 +210,11 @@ impl AccountTxn {
         let head = self.head().clone();
         let dropped = sqlx::query(
             "DELETE FROM batches WHERE account_id = $1 AND batch_id IN ( \
-                 SELECT batch_id FROM batches WHERE account_id = $1 AND generation = $2 \
+                 SELECT batch_id FROM batches WHERE account_id = $1 AND generation >= $2 \
                  AND proofs IS NULL AND last_seq <= $3 ORDER BY last_seq LIMIT $4)",
         )
         .bind(&head.id)
-        .bind(to_db(head.generation, "generation")?)
+        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(to_db(through, "seq")?)
         .bind(limit_to_db(bound))
         .execute(self.conn())

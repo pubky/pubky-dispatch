@@ -1460,7 +1460,10 @@ async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
         .expect("begin")
         .expect("account");
     // No cursor waited for: every delete may go.
-    assert_eq!(txn.forget_deleted_keys(None, 2).await.expect("forget"), 2);
+    assert_eq!(
+        txn.forget_deleted_keys(u64::MAX, 2).await.expect("forget"),
+        2
+    );
     assert_eq!(
         txn.drop_expired_batch_proofs(later, 0, 2)
             .await
@@ -1495,17 +1498,11 @@ async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
         .expect("begin")
         .expect("account");
     // Only up to the lowest cursor waited for: the last delete is past it.
-    let through = pubky_dispatch_core::ops::Position {
-        generation: 1,
-        seq: 8,
-    };
+    assert_eq!(txn.forget_deleted_keys(8, 2).await.expect("forget"), 0);
     assert_eq!(
-        txn.forget_deleted_keys(Some(through), 2)
-            .await
-            .expect("forget"),
-        0
+        txn.forget_deleted_keys(u64::MAX, 2).await.expect("forget"),
+        1
     );
-    assert_eq!(txn.forget_deleted_keys(None, 2).await.expect("forget"), 1);
     assert_eq!(
         txn.drop_expired_batch_proofs(later, 0, 2)
             .await
@@ -1516,23 +1513,34 @@ async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
         txn.drop_spent_invite_codes(later, 2).await.expect("codes"),
         1
     );
-    assert_eq!(txn.forget_deleted_keys(None, 2).await.expect("forget"), 0);
+    assert_eq!(
+        txn.forget_deleted_keys(u64::MAX, 2).await.expect("forget"),
+        0
+    );
     txn.commit().await.expect("commit");
     conn.close().await.expect("close");
     fx.finish().await;
 }
 
 #[tokio::test]
-async fn test_store_forget_compares_whole_positions() {
-    // The lowest cursor waited for is a position, generation first: a delete of an earlier
-    // generation is before it whatever its seq, one later in the same generation isn't
-    // (Dispatch spec 10.3).
+async fn test_store_forget_compares_positions_by_seq_within_the_sequence() {
+    // Within the account's sequence a delete compares with the lowest cursor waited for by
+    // its seq alone, whatever generation names it: after a key change in place, a cursor
+    // `3:30` hasn't passed a delete at `2:90`. A delete of a sequence a provider loss ended
+    // is before every cursor of the current one (Dispatch spec 10.3, 12.5).
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
     let mut conn = PgConnection::connect_with(fx.db.options())
         .await
         .expect("conn");
-    for (key, generation, version) in [(1u8, 1i64, 100i64), (2, 2, 11)] {
+    sqlx::query(
+        "UPDATE accounts SET generation = 3, sequence_from = 2, last_seq = 100 WHERE id = $1",
+    )
+    .bind(ID_A)
+    .execute(&mut conn)
+    .await
+    .expect("continued sequence");
+    for (key, generation, version) in [(1u8, 1i64, 100i64), (2, 2, 90), (3, 3, 25), (4, 3, 31)] {
         sqlx::query(
             "INSERT INTO shared_records (account_id, key, collection, read_scope, write_scopes, \
              permanent, generation, version, application_generation, application_seq, application_item_hash, \
@@ -1555,24 +1563,20 @@ async fn test_store_forget_compares_whole_positions() {
         .await
         .expect("begin")
         .expect("account");
-    let through = pubky_dispatch_core::ops::Position {
-        generation: 2,
-        seq: 10,
-    };
-    assert_eq!(
-        txn.forget_deleted_keys(Some(through), 8)
-            .await
-            .expect("forget"),
-        1
-    );
+    assert_eq!(txn.forget_deleted_keys(30, 8).await.expect("forget"), 2);
     txn.commit().await.expect("commit");
-    let left: Vec<Vec<u8>> =
+    let mut left: Vec<Vec<u8>> =
         sqlx::query_scalar("SELECT key FROM shared_records WHERE account_id = $1")
             .bind(ID_A)
             .fetch_all(&mut conn)
             .await
             .expect("left");
-    assert_eq!(left, vec![vec![2u8; 32]]);
+    left.sort();
+    assert_eq!(
+        left,
+        vec![vec![2u8; 32], vec![4u8; 32]],
+        "the deletes at seq 90 and 31 wait; the ended sequence's and seq 25 go"
+    );
     conn.close().await.expect("close");
     fx.finish().await;
 }

@@ -22,6 +22,11 @@ CREATE TABLE accounts (
     opening_material BYTEA CHECK (octet_length(opening_material) = 32),
     -- The generation the account serves (Dispatch spec 12.6).
     generation      BIGINT   NOT NULL CHECK (generation >= 0),
+    -- The generation its sequence began at: a key change in place continues the sequence
+    -- under the next generation and leaves this as it is; every other start of a generation
+    -- begins a new sequence (Dispatch spec 12.5, 12.6). Every chain item, inbox entry, batch
+    -- record and cursor the account holds is of a generation from this one to `generation`.
+    sequence_from   BIGINT   NOT NULL CHECK (sequence_from >= 0),
     -- The last seq given out in this generation, shared by inbox entries and chain items
     -- (Dispatch spec 6.3).
     last_seq        BIGINT   NOT NULL DEFAULT 0 CHECK (last_seq >= 0),
@@ -80,6 +85,7 @@ CREATE TABLE accounts (
     -- the minute holds across instances and restarts; null before the first.
     swept_at_ms     BIGINT   CHECK (swept_at_ms >= 0),
     CHECK ((chain_seq IS NULL) = (chain_hash IS NULL)),
+    CHECK (sequence_from <= generation),
     CHECK (identity_proof IS NULL OR identity_doc IS NOT NULL),
     CHECK (activation_requirement != 'recovery' OR
            (last_seq = 0 AND chain_seq IS NULL AND identity_proof IS NULL AND recovery_from IS NULL)),
@@ -397,6 +403,8 @@ CREATE TABLE claim_entries (
     claim_key   BYTEA   NOT NULL,
     -- The claim's step before the entry, its expected_step.
     step        BIGINT  NOT NULL CHECK (step >= 0),
+    -- The generation and seq of its chain item, which its proof names (Dispatch wire 6.8).
+    generation  BIGINT  NOT NULL CHECK (generation >= 0),
     seq         BIGINT  NOT NULL CHECK (seq > 0),
     op          BYTEA   NOT NULL,
     proof       BYTEA   NOT NULL,
