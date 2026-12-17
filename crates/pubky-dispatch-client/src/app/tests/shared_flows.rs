@@ -8038,22 +8038,29 @@ async fn test_claims_unsent_kept_attempt_on_a_claim_held_settled_is_dropped() {
     s.w.dispatch.lock().faults.clear();
     let kept = error.kept_batch().unwrap();
     assert_eq!(app.kept_batches().await.unwrap()[0].1.kept_ms, None);
-    // Meanwhile the phone settles the obligation, and the wallet holds that evidence.
+    // Meanwhile the phone settles the obligation with an early pin, and the wallet, which
+    // computes no deadline, holds that evidence for good; the service deletes the tombstone
+    // on time.
     let other = [0x0d; 16];
+    let pinned = START + DAY_MS;
     for op in [
-        ClaimOp::attempt(CLAIM, 0, other, 3600, None),
+        ClaimOp::attempt(CLAIM, 0, other, 3600, Some(pinned)),
         ClaimOp::done(CLAIM, 1, other, Basis::Owner, None).unwrap(),
     ] {
         phone
-            .write_claim(op, vec![], ObligationDeadline::NoDeadline)
+            .write_claim(op, vec![], ObligationDeadline::At(pinned))
             .await
             .unwrap();
     }
     app.read_claim(&CLAIM).await.unwrap().unwrap();
+    s.w.clock.set_ms(pinned + RECONCILIATION_MS + HOUR);
+    assert!(phone.read_claim(&CLAIM).await.unwrap().is_none());
     let applied = s.w.dispatch.applied().len();
-    // The next read doesn't send the batch: it goes as never sent.
+    // The next read doesn't send the batch, which the service would now take: it goes as
+    // never sent.
     let report = app.receive(None).await.unwrap();
     assert_eq!(s.w.dispatch.applied().len(), applied);
+    assert!(s.w.dispatch.claim(&CLAIM).is_none());
     assert_eq!(
         app.kept_batch(kept).await.unwrap(),
         Some(crate::app::KeptBatchStatus::Dropped {
