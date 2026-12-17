@@ -1475,6 +1475,12 @@ impl Signer {
     /// the Dispatch raises [`Alert::BackupNotWritten`] and stays owed; nothing is held back by
     /// it.
     pub(super) async fn write_owed_backup(&mut self) -> Result<()> {
+        Box::pin(self.write_owed_backup_steps()).await
+    }
+
+    /// The steps of [`Signer::write_owed_backup`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn write_owed_backup_steps(&mut self) -> Result<()> {
         if !self.state.backup_owed
             || self.flow.is_some()
             || gate::owed_backup_refusal(&self.state).is_some()
