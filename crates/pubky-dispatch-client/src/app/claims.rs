@@ -465,12 +465,25 @@ fn deletable_from(view: &ClaimView, last_entry: Option<u64>) -> Option<u64> {
     }
 }
 
-/// Whether the service may honestly have deleted `view` by `now` (Dispatch spec 6.3, 10.2;
-/// Dispatch wire 6.8): either the deletion time has arrived, or `view` is a finished or
-/// failed claim pinned to "none" whose entries this app never saw (such as a tombstone read
-/// by another app), so the last entry's time isn't known and early deletion can't be proved.
-fn can_have_been_deleted(view: &ClaimView, last_entry_ms: Option<u64>, now: u64) -> bool {
-    if !finished_or_failed(view) {
+/// Whether the service may honestly have deleted the claim of `view` by `now`, the highest
+/// service time verified (Dispatch spec 6.3, 10.2; Dispatch wire 6.8): either the deletion
+/// time has arrived, or `view` is a finished or failed claim pinned to "none" whose entries
+/// this app never saw (such as a tombstone read by another app), so the last entry's time
+/// isn't known and early deletion can't be proved.
+///
+/// A SETTLED view with an attempt still `open` or `unknown` counts as well: another app may
+/// have resolved that attempt since (rows 2 to 5), which makes the claim a tombstone, and no
+/// attempt can follow (row 7). Its deletion time is then the same pinned deadline plus 30
+/// days, or, pinned to "none", 400 days after a last entry no earlier than the newest this
+/// app saw, so the bound below is never later than an honest deletion. Before it, a claim
+/// gone or FREE is a rollback. A claim not SETTLED with such an attempt may still take a
+/// later attempt, and isn't judged here. Without a verified service time nothing shows the
+/// deletion was allowed: the device clock never stands in for it.
+fn can_have_been_deleted(view: &ClaimView, last_entry_ms: Option<u64>, now: Option<u64>) -> bool {
+    let Some(now) = now else {
+        return false;
+    };
+    if !finished_or_failed(view) && view.status != ClaimStatus::Settled {
         return false;
     }
     if pin_of(view) == Some(None) && last_entry_ms.is_none() {
@@ -1172,7 +1185,7 @@ impl App {
             && let Some(kept) = self.kept_claim(claim_key).await?
             && let Ok(held_view) = kept.view()
             && held_view.status == ClaimStatus::Settled
-            && !can_have_been_deleted(&held_view, kept.last_entry_ms, self.service_now())
+            && !can_have_been_deleted(&held_view, kept.last_entry_ms, self.verified_service_now())
         {
             return Ok(Err(
                 "Dispatch spec 10.2: the Dispatch returned FREE for a SETTLED claim before \
@@ -1224,7 +1237,7 @@ impl App {
         let Ok(view) = kept.view() else {
             return Ok(None);
         };
-        let now = self.service_now();
+        let now = self.verified_service_now();
         if let Some(rec) = &kept.recreated
             && let Ok(rec_view) = rec.view()
             && !can_have_been_deleted(&rec_view, rec.last_entry_ms, now)
@@ -1267,6 +1280,11 @@ impl App {
             own_deadline: kept.own_deadline,
             keep_until_ms,
         }))
+    }
+
+    /// The highest service time verified, with no fallback to the device clock.
+    fn verified_service_now(&self) -> Option<u64> {
+        self.state.service_time.map(|time| time.highest_ms)
     }
 
     /// The highest service time verified, or the device clock without one.

@@ -7896,6 +7896,114 @@ async fn test_claims_missing_before_its_window_is_a_rollback() {
     );
 }
 
+/// The phone holds the claim SETTLED with a second attempt still open: the first attempt
+/// failed, the second opened, then late evidence settled the first. At `resolved_at`, while
+/// the phone reads nothing, the wallet fails the open attempt, which compacts the claim at the
+/// service. Returns the phone and the time of the newest entry it saw.
+async fn settled_with_attempt_open_resolved_elsewhere(
+    s: &Setup,
+    pinned: Option<u64>,
+    resolved_at: u64,
+) -> (App, u64) {
+    let mut wallet = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let own = pinned.map_or(ObligationDeadline::NoDeadline, ObligationDeadline::At);
+    let second = [7; 16];
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, pinned),
+        ClaimOp::failed(CLAIM, 1, ATTEMPT),
+        ClaimOp::attempt(CLAIM, 2, second, 3600, pinned),
+        ClaimOp::done(CLAIM, 3, ATTEMPT, Basis::Evidence, Some([8; 32])).unwrap(),
+    ] {
+        wallet.write_claim(op, vec![], own).await.unwrap();
+    }
+    let seen = s.w.clock.now_ms();
+    let read = phone.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(read.view.status, ClaimStatus::Settled);
+    assert!(!read.view.tombstone);
+    assert!(
+        read.view
+            .attempts
+            .iter()
+            .any(|a| a.attempt_id == second
+                && a.outcome == pubky_dispatch_core::claims::Outcome::Open)
+    );
+    s.w.clock.set_ms(resolved_at);
+    wallet
+        .write_claim(ClaimOp::failed(CLAIM, 4, second), vec![], own)
+        .await
+        .unwrap();
+    assert!(s.w.dispatch.claim(&CLAIM).unwrap().tombstone);
+    (phone, seen)
+}
+
+#[tokio::test]
+async fn test_claims_settled_with_attempt_open_deleted_after_its_pinned_window_is_honest() {
+    use crate::app::ClaimLookup;
+    let s = Setup::new();
+    let pinned = START + DAY_MS;
+    let (mut phone, _) =
+        settled_with_attempt_open_resolved_elsewhere(&s, Some(pinned), START + HOUR).await;
+    // From the pinned deadline plus the window, the service deletes the tombstone: the phone,
+    // which last saw an attempt open, takes the 404 with its evidence and no alarm.
+    s.w.clock.set_ms(pinned + RECONCILIATION_MS);
+    let lookup = phone.read_claim_with_evidence(&CLAIM).await.unwrap();
+    assert!(
+        matches!(lookup, ClaimLookup::DeletedAfterFinish(ref ev) if ev.view.status == ClaimStatus::Settled),
+        "{lookup:?}"
+    );
+    assert!(phone.alarm().is_none());
+    assert!(s.w.dispatch.claim(&CLAIM).is_none());
+}
+
+#[tokio::test]
+async fn test_claims_settled_with_attempt_open_missing_before_its_pinned_window_is_a_rollback() {
+    let s = Setup::new();
+    let pinned = START + DAY_MS;
+    let (mut phone, _) =
+        settled_with_attempt_open_resolved_elsewhere(&s, Some(pinned), START + HOUR).await;
+    // One millisecond before the earliest deletion an honest service can make, the claim is
+    // gone: a rollback.
+    s.w.clock.set_ms(pinned + RECONCILIATION_MS - 1);
+    s.w.dispatch.lock().shared.claims.remove(&CLAIM);
+    let error = phone.read_claim(&CLAIM).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Alarm(Alarm::Rollback { .. })),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_claims_settled_with_attempt_open_pinned_to_none_judged_by_the_newest_entry_seen() {
+    use crate::app::ClaimLookup;
+    use pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS;
+    let resolved_at = START + 10 * DAY_MS;
+    // Pinned to "none": the claim may go 400 days after its last entry, which is no earlier
+    // than the newest the phone saw. Before that, a claim gone is a rollback.
+    let s = Setup::new();
+    let (mut phone, seen) =
+        settled_with_attempt_open_resolved_elsewhere(&s, None, resolved_at).await;
+    s.w.clock.set_ms(seen + MAX_CLAIM_AGE_MS - 1);
+    s.w.dispatch.lock().shared.claims.remove(&CLAIM);
+    let error = phone.read_claim(&CLAIM).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Alarm(Alarm::Rollback { .. })),
+        "{error:?}"
+    );
+    // The honest deletion, 400 days after the resolving entry the phone never saw, raises
+    // nothing.
+    let s = Setup::new();
+    let (mut phone, _) = settled_with_attempt_open_resolved_elsewhere(&s, None, resolved_at).await;
+    s.w.clock.set_ms(resolved_at + MAX_CLAIM_AGE_MS);
+    let lookup = phone.read_claim_with_evidence(&CLAIM).await.unwrap();
+    assert!(
+        matches!(lookup, ClaimLookup::DeletedAfterFinish(ref ev) if ev.view.status == ClaimStatus::Settled),
+        "{lookup:?}"
+    );
+    assert!(phone.alarm().is_none());
+    assert!(s.w.dispatch.claim(&CLAIM).is_none());
+}
+
 #[tokio::test]
 async fn test_claims_seen_in_the_feed_and_orphaned_is_doubtful() {
     let s = Setup::new();
