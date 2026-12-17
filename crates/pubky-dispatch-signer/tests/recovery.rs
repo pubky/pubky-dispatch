@@ -3479,6 +3479,73 @@ async fn test_provider_loss_refused_after_the_pre_read_names_the_origin_declared
     );
 }
 
+/// The time the user picked to distrust `app_id` from, as `signer`'s summary of the pending
+/// revocation shows it.
+fn picked_distrust(signer: &Signer, app_id: [u8; 16]) -> Option<u64> {
+    signer
+        .apps()
+        .unwrap()
+        .into_iter()
+        .find(|app| app.app_id == app_id)
+        .and_then(|app| app.distrust_from)
+}
+
+#[tokio::test]
+async fn test_restore_in_place_takes_an_earlier_time_after_another_install_removed_the_app() {
+    // This install picked a time to distrust the app from, but its revocation didn't reach the
+    // Dispatch. Another install, restored from a backup that doesn't carry it, removed the app
+    // from a later time. Restored in place, this install carries its earlier time into the
+    // next version (Dispatch spec 12.2; Dispatch wire 3.12).
+    let world = World::new();
+    let (mut first, first_store) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut first, &app).await;
+    let id = app.keys.app_id_bytes();
+    let earlier = world.clock.now_ms() - 5_000;
+    world.dispatch.fail_next(Fault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    first
+        .revoke(id, Some(earlier), confirmed())
+        .await
+        .unwrap_err();
+    drop(first);
+    let mut other = Signer::restore_new(
+        world.env(Arc::new(MemoryStore::new())),
+        world.keyring(),
+        confirmed(),
+    )
+    .await
+    .unwrap();
+    let later = world.clock.now_ms() - 2_000;
+    other.revoke(id, Some(later), confirmed()).await.unwrap();
+    drop(other);
+    let removed = |doc: &pubky_dispatch_core::records::IdentityDoc| {
+        doc.body()
+            .removed
+            .iter()
+            .find(|r| r.app_id == id)
+            .map(|r| r.distrust_from)
+    };
+    assert_eq!(
+        removed(&world.dispatch.identity_doc().unwrap()),
+        Some(later)
+    );
+    let mut first = Signer::open(world.env(first_store), world.keyring())
+        .await
+        .unwrap();
+    assert_eq!(picked_distrust(&first, id), Some(earlier));
+    first.restore(confirmed()).await.unwrap();
+    first.run_due().await.unwrap();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert_eq!(removed(&held), Some(earlier));
+    assert_eq!(
+        first.identity_doc().unwrap().unwrap().signed(),
+        held.signed()
+    );
+}
+
 #[tokio::test]
 async fn test_restore_in_place_keeps_the_earlier_picked_distrust_time() {
     // In place, where this install's user and another install's backup both picked a time
@@ -3496,12 +3563,15 @@ async fn test_restore_in_place_keeps_the_earlier_picked_distrust_time() {
         } else {
             (later, earlier)
         };
+        // The version first signs goes before its revocation, so the backup the other install
+        // restores from doesn't carry the time first picked: each install holds its own.
+        first.set_record_max_age(Some(9)).await.unwrap();
         world.dispatch.fail_next(Fault::Unreachable {
             path: "/revoke".into(),
             after: 0,
         });
         first.revoke(id, Some(own), confirmed()).await.unwrap_err();
-        first.set_record_max_age(Some(9)).await.unwrap();
+        assert_eq!(picked_distrust(&first, id), Some(own));
         drop(first);
         let mut other = Signer::restore_new(
             world.env(Arc::new(MemoryStore::new())),
@@ -3518,11 +3588,13 @@ async fn test_restore_in_place_keeps_the_earlier_picked_distrust_time() {
             .revoke(id, Some(theirs), confirmed())
             .await
             .unwrap_err();
+        assert_eq!(picked_distrust(&other, id), Some(theirs));
         other.set_record_max_age(Some(10)).await.unwrap();
         drop(other);
         let mut first = Signer::open(world.env(first_store), world.keyring())
             .await
             .unwrap();
+        assert_eq!(picked_distrust(&first, id), Some(own));
         first.restore(confirmed()).await.unwrap();
         assert!(first.complete_removals().await.unwrap());
         let held = world.dispatch.identity_doc().unwrap();
