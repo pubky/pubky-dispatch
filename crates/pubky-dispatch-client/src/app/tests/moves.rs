@@ -8216,6 +8216,78 @@ async fn test_kept_batch_signed_again_then_refused_for_good_is_reported() {
     assert_eq!(allow_ops_for(&changed.applied(), carol), 0);
 }
 
+#[tokio::test]
+async fn test_kept_batch_signed_again_with_an_attempt_on_a_claim_held_settled_is_dropped() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    // Sent and never answered, nor applied: kept inside its window.
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    let error = app
+        .submit_batch(kept_peer_batch(carol).op(attempt.kind()))
+        .await
+        .unwrap_err();
+    let kept = error.kept_batch().unwrap();
+    // Meanwhile another app settles the claim, and the app reads it SETTLED.
+    let phone = w.other_app("phone", &[Permission::ClaimsWrite]);
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, [9; 16], 3600, None),
+        ClaimOp::done(
+            CLAIM,
+            1,
+            [9; 16],
+            pubky_dispatch_core::claims::Basis::Owner,
+            None,
+        )
+        .unwrap(),
+    ] {
+        w.dispatch.app_op(&phone, op.kind()).unwrap();
+    }
+    app.read_claim(&CLAIM).await.unwrap().unwrap();
+    let changed = change_key(&w, &router);
+    // `409 stale_generation` shows it never applied: signed again it would be a fresh
+    // attempt, so it goes unsent.
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        match app.receive(None).await {
+            Ok(report) => events.extend(report.events),
+            Err(_) => events.extend(app.take_events()),
+        }
+    }
+    assert!(
+        !has(&events, |e| matches!(
+            e,
+            AppEvent::KeptBatchSignedAgain { .. }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        changed
+            .applied()
+            .iter()
+            .all(|op| op.body().generation != 2 || !matches!(op.body().kind, OpKind::Claim(_)))
+    );
+    assert!(matches!(
+        app.kept_batch(kept).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Unsent,
+            ..
+        })
+    ));
+}
+
 /// The kept batch of `app`, with its attempt, never sent.
 async fn kept_attempt_batch(
     w: &World,

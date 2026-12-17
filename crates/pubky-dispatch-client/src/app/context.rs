@@ -550,17 +550,6 @@ impl<'a> ReceiveContext<'a> {
     // ---------------------------------------------------------------------------------
     // Reads
 
-    fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, AppError> {
-        match self
-            .store
-            .get(self.ns, key.as_bytes())
-            .map_err(store_error)?
-        {
-            None => Ok(None),
-            Some(bytes) => decode(&bytes).map(Some),
-        }
-    }
-
     /// The opaque collection ID for a canonical collection name under the app's naming key
     /// (Dispatch wire 1.5).
     ///
@@ -676,11 +665,11 @@ impl<'a> ReceiveContext<'a> {
     ///
     /// A store failure, or a kept view that doesn't read.
     pub fn claim_view(&self, claim_key: &[u8; 32]) -> Result<Option<ClaimView>, AppError> {
-        Ok(self
-            .get::<KeptClaim>(&claim_key_of(claim_key))?
-            .map(|kept| kept.view())
-            .transpose()?
-            .flatten())
+        // As the read left it, with what earlier items of the page staged.
+        self.app_get(&claim_key_of(claim_key))?
+            .map(|bytes| decode::<KeptClaim>(&bytes)?.view())
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// A `claim_step` condition on the step of the claim view the app keeps, 0 when it keeps

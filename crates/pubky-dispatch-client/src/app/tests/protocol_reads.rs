@@ -45,6 +45,9 @@ enum Mode {
     RawAttempt,
     /// Open a fresh `attempt` on the obligation's claim through the context.
     Attempt,
+    /// Read the obligation's claim from the Dispatch, then open a fresh `attempt` on it at
+    /// the step read, through the context.
+    NeedThenAttempt,
 }
 
 /// What one call of the receive step saw.
@@ -163,8 +166,13 @@ impl Protocol for ReadsProtocol {
                 let count = u8::try_from(MAX_CLAIM_READS + 1).unwrap();
                 Outcome::Need((0..count).map(|i| Need::Claim([i; 32])).collect())
             }
-            Mode::Attempt => {
-                let attempt = ClaimOp::attempt(claim_key, 4, [9; 16], 3600, None);
+            Mode::Attempt | Mode::NeedThenAttempt => {
+                let step = match (mode, &fetched) {
+                    (Mode::Attempt, _) => 4,
+                    (_, Some(ClaimFetch::Read(read))) => read.view.step,
+                    _ => return Outcome::Need(vec![Need::Claim(claim_key)]),
+                };
+                let attempt = ClaimOp::attempt(claim_key, step, [9; 16], 3600, None);
                 let result = cx.claim(attempt, Vec::new(), ObligationDeadline::NoDeadline);
                 self.settled_refusals.lock().unwrap().push(matches!(
                     result,
@@ -426,6 +434,43 @@ async fn test_receive_attempt_on_a_claim_settled_earlier_in_the_read_is_refused(
     w.note(wallet.app_id(), "receipt");
     wallet.receive(None).await.unwrap();
     assert_eq!(*protocol.settled_refusals.lock().unwrap(), vec![true]);
+}
+
+#[tokio::test]
+async fn test_receive_need_read_settled_after_an_entry_staged_earlier_in_the_read_is_refused() {
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::NeedThenAttempt);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    wallet.receive(None).await.unwrap();
+    // The wallet's read holds the claim ATTEMPTING from an earlier item when the note asks
+    // for it; the Dispatch shows it SETTLED by then, by an entry later in the feed. A
+    // second attempt is open, so the claim isn't compacted.
+    let claim_key = phone.blind(OBLIGATION);
+    let second = [7; 16];
+    for op in [
+        ClaimOp::attempt(claim_key, 0, ATTEMPT, 3600, None),
+        ClaimOp::failed(claim_key, 1, ATTEMPT),
+        ClaimOp::attempt(claim_key, 2, second, 3600, None),
+    ] {
+        phone
+            .write_claim(op, vec![], ObligationDeadline::NoDeadline)
+            .await
+            .unwrap();
+    }
+    w.note(wallet.app_id(), "receipt");
+    phone
+        .write_claim(
+            ClaimOp::done(claim_key, 3, ATTEMPT, Basis::Evidence, Some([8; 32])).unwrap(),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(*protocol.settled_refusals.lock().unwrap(), vec![true]);
+    let kept = wallet.claim_evidence(&claim_key).await.unwrap().unwrap();
+    assert_eq!(kept.view.status, ClaimStatus::Settled);
 }
 
 #[tokio::test]

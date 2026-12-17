@@ -1871,6 +1871,17 @@ impl App {
                         .kept_batch_refused(id, pending, ErrorCode::StaleGeneration)
                         .await;
                 }
+                // Never applied: signed again, it is a first send, and an attempt in it goes
+                // only as a first send would (Dispatch spec 10.2, 12.5; Dispatch wire 6.8).
+                let unsent = PendingBatch {
+                    kept_ms: None,
+                    ..pending.clone()
+                };
+                if !self.unsent_attempts_may_go(&unsent, batch).await? {
+                    let mut tx = self.tx()?;
+                    self.kept_batch_dropped(id, &unsent, batch, &mut tx).await?;
+                    return self.commit(tx).await;
+                }
                 let ops = batch
                     .ops()
                     .iter()

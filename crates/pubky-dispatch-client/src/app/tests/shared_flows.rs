@@ -8265,6 +8265,118 @@ async fn test_claims_third_claim_entries_in_one_page_are_all_kept() {
 }
 
 #[tokio::test]
+async fn test_claims_recreated_settled_behind_the_held_step_is_kept_beside_it() {
+    let s = Setup::new();
+    let mut writer = s.join("writer").await;
+    let mut reader = s.join("reader").await;
+    let own = ObligationDeadline::NotKnown;
+    // The first claim ends SETTLED at step 4.
+    let first = START + HOUR;
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, [0x0a; 16], 3600, Some(first)),
+        ClaimOp::failed(CLAIM, 1, [0x0a; 16]),
+        ClaimOp::attempt(CLAIM, 2, [0x0b; 16], 3600, Some(first)),
+        ClaimOp::done(CLAIM, 3, [0x0b; 16], Basis::Owner, None).unwrap(),
+    ] {
+        writer.write_claim(op, vec![], own).await.unwrap();
+    }
+    assert_eq!(
+        reader.read_claim(&CLAIM).await.unwrap().unwrap().view.step,
+        4
+    );
+    // Deleted on time, then created again and SETTLED at step 2, with a later deadline.
+    s.w.clock.set_ms(first + RECONCILIATION_MS + HOUR);
+    assert!(writer.read_claim(&CLAIM).await.unwrap().is_none());
+    let second = s.w.clock.now_ms() + DAY_MS;
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, [0x0c; 16], 3600, Some(second)),
+        ClaimOp::done(CLAIM, 1, [0x0c; 16], Basis::Owner, None).unwrap(),
+    ] {
+        writer.write_claim(op, vec![], own).await.unwrap();
+    }
+    let read = reader.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(
+        (read.view.status, read.view.step),
+        (ClaimStatus::Settled, 2)
+    );
+    assert!(
+        reader
+            .kept_claim(&CLAIM)
+            .await
+            .unwrap()
+            .unwrap()
+            .holds_recreated()
+    );
+    let kept = reader.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.view.deadline, Some(second));
+}
+
+#[tokio::test]
+async fn test_claims_deadline_set_reaches_the_recreated_settled_claim() {
+    let s = Setup::new();
+    let mut writer = s.join("writer").await;
+    let mut phone = s.join("phone").await;
+    let own = ObligationDeadline::NotKnown;
+    // The phone last sees the first claim's attempt open; it is deleted unseen.
+    let first = START + HOUR;
+    writer
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(first)),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+    phone.read_claim(&CLAIM).await.unwrap().unwrap();
+    writer
+        .write_claim(
+            ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+    s.w.clock.set_ms(first + RECONCILIATION_MS + HOUR);
+    assert!(writer.read_claim(&CLAIM).await.unwrap().is_none());
+    assert!(phone.read_claim(&CLAIM).await.unwrap().is_none());
+    // Created again and SETTLED; the phone reads it, and is told it has no deadline.
+    let second = s.w.clock.now_ms() + DAY_MS;
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, [0x0c; 16], 3600, Some(second)),
+        ClaimOp::done(CLAIM, 1, [0x0c; 16], Basis::Owner, None).unwrap(),
+    ] {
+        writer.write_claim(op, vec![], own).await.unwrap();
+    }
+    phone.read_claim(&CLAIM).await.unwrap().unwrap();
+    let kept = phone.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.view.status, ClaimStatus::Settled);
+    phone
+        .set_obligation_deadline(&CLAIM, ObligationDeadline::NoDeadline)
+        .await
+        .unwrap();
+    // Past the pinned bound, the SETTLED evidence is kept for good and still refuses.
+    s.w.clock.set_ms(second + RECONCILIATION_MS + HOUR);
+    assert!(writer.read_claim(&CLAIM).await.unwrap().is_none());
+    assert!(phone.read_claim(&[0x77; 32]).await.unwrap().is_none());
+    phone.prune_claim_evidence().await.unwrap();
+    let error = phone
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, [0x0e; 16], 3600, None),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AppError::Refused(Refusal::ClaimAlreadySettled { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_claims_missing_before_its_window_is_a_rollback() {
     let s = Setup::new();
     let (mut app, deadline) = settled(&s).await;
