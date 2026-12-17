@@ -2565,6 +2565,112 @@ async fn test_hand_over_read_back_conflict_at_next_version_is_never_signed_again
 }
 
 #[tokio::test]
+async fn test_hand_over_read_back_conflict_stays_an_alarm_until_the_homeserver_is_empty() {
+    // The read-back finds another install's verified backup on a different `prev`, and that
+    // backup stays on the Homeserver. Each later call that reads it raises the same alarm,
+    // also once the user cleared the alert, and none takes it as a take-over: the provider
+    // loss goes through on an emptied Homeserver (Dispatch spec 12.6, 12.8; wire 3.13).
+    use pubky_dispatch_signer::Source;
+
+    for call in [
+        "run_due",
+        "clear_alert",
+        "set_record_max_age",
+        "provider_loss",
+    ] {
+        let world = World::new();
+        let mut s = setup(&world).await;
+        let key = world.key.clone();
+        let cert = s.target.cert.clone();
+        let mut conflict = 0;
+        let (mut new, store, vault, mark) =
+            take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
+                conflict = mark.version() + 2;
+                other_install_backup(&key, mark, conflict, created, &cert, [0xee; 32])
+            })
+            .await;
+        let alert = Alert::Equivocation {
+            source: Source::Backup,
+            version: conflict,
+        };
+        assert_eq!(
+            new.resume().await.unwrap_err(),
+            SignerError::Alarm(alert.clone())
+        );
+        let held = world.homeserver.file(SIGNER_BACKUP_PATH);
+        match call {
+            "run_due" => {
+                let _ = new.run_due().await;
+            }
+            "clear_alert" => {
+                let seen = new
+                    .alert_occurrences()
+                    .into_iter()
+                    .find(|o| o.alert == alert)
+                    .unwrap();
+                let _ = new.clear_alert(&seen).await;
+            }
+            "set_record_max_age" => {
+                new.set_record_max_age(Some(60)).await.unwrap_err();
+            }
+            _ => {
+                new.declare_provider_loss("https://recovery.example", confirmed())
+                    .await
+                    .unwrap_err();
+            }
+        }
+        // The next routine run reads the same backup once more.
+        let _ = new.run_due().await;
+        assert_eq!(new.status(), SignerStatus::Alarm, "{call}");
+        assert!(new.alerts().contains(&alert), "{call}");
+        assert_eq!(new.identity_doc().unwrap().unwrap(), mark, "{call}");
+        assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH), held, "{call}");
+        drop(new);
+
+        let recovered = declare_loss_after_alarm(&world, store, vault).await;
+        assert_eq!(recovered.generation(), mark.generation() + 1, "{call}");
+        assert!(recovered.version() > conflict, "{call}");
+    }
+}
+
+#[tokio::test]
+async fn test_hand_over_read_back_conflict_gives_way_to_a_later_take_over() {
+    // After that alarm, a backup holding another document at or past the mark, on another
+    // `prev`, is an ordinary take-over again: this install stops as one that isn't named
+    // (Dispatch wire 3.13 "Another install's backup").
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let key = world.key.clone();
+    let cert = s.target.cert.clone();
+    let mut created_at = 0;
+    let (mut new, _store, _vault, mark) =
+        take_over_with_backup_swapped_after_write(&world, &mut s, |mark, created| {
+            created_at = created;
+            other_install_backup(&key, mark, mark.version() + 2, created, &cert, [0xee; 32])
+        })
+        .await;
+    new.resume().await.unwrap_err();
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        other_install_backup(
+            &key,
+            &mark,
+            mark.version() + 3,
+            created_at,
+            &cert,
+            [0xdd; 32],
+        ),
+    );
+    let _ = new.run_due().await;
+    assert_eq!(
+        new.status(),
+        SignerStatus::ManagedBy {
+            install: [0x99; 16]
+        }
+    );
+}
+
+#[tokio::test]
 async fn test_hand_over_read_back_conflict_below_mark_keeps_next_version() {
     // Another install's backup on the handed-over `prev` below the take-over mark is a
     // conflicting outcome too (Dispatch wire 3.13): the alarm never lowers the mark, and the
