@@ -7776,7 +7776,8 @@ async fn test_kept_batch_resend_refused_before_the_lookup_stays_kept() {
     assert_eq!(allow_ops_for(&w.dispatch.applied(), carol), 1);
 }
 
-/// The sample protocol, whose effect for a note also writes an own `attempt`.
+/// The sample protocol, whose effect for a note also writes an own `attempt`, through the
+/// context.
 struct AttemptingProtocol(SampleProtocol);
 
 impl Protocol for AttemptingProtocol {
@@ -7814,16 +7815,16 @@ impl Protocol for AttemptingProtocol {
         message: &ReceivedMessage,
         cx: &mut crate::app::ReceiveContext<'_>,
     ) -> Outcome {
-        match self.0.receive(message, cx) {
-            Outcome::Apply(mut effect) => {
-                effect.ops.push((
-                    Vec::new(),
-                    ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind(),
-                ));
-                Outcome::Apply(effect)
-            }
-            other => other,
+        if let Err(error) = cx.claim(
+            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+            Vec::new(),
+            ObligationDeadline::NoDeadline,
+        ) {
+            return Outcome::Drop {
+                reason: error.to_string(),
+            };
         }
+        self.0.receive(message, cx)
     }
 
     fn resend_needed(
