@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use axum::http::HeaderMap;
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The network source of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -42,8 +42,10 @@ impl NetworkSource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProxyConfig {
-    /// The proxies' addresses or networks, such as `10.0.0.0/8`. Empty: no proxy is
-    /// believed, and the source is the connection's peer.
+    /// The proxies' addresses or networks, such as `10.1.2.3` or `10.0.0.0/8`: an address
+    /// is the network of that one host. Empty: no proxy is believed, and the source is the
+    /// connection's peer.
+    #[serde(deserialize_with = "addresses_or_networks")]
     pub trusted: Vec<IpNet>,
     /// The header the proxies append the client's address to.
     pub header: String,
@@ -56,6 +58,26 @@ impl Default for ProxyConfig {
             header: "x-forwarded-for".into(),
         }
     }
+}
+
+/// Read `trusted`: each entry a network, such as `10.0.0.0/8`, or an address, such as
+/// `10.1.2.3` or `::1`, taken as the network of that one host.
+fn addresses_or_networks<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<IpNet>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|entry| {
+            entry
+                .parse::<IpNet>()
+                .or_else(|_| entry.parse::<IpAddr>().map(IpNet::from))
+                .map_err(|_| {
+                    serde::de::Error::custom(format!(
+                        "`{entry}` is neither an IP address nor a network such as 10.0.0.0/8"
+                    ))
+                })
+        })
+        .collect()
 }
 
 impl ProxyConfig {
