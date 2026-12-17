@@ -231,6 +231,28 @@ async fn test_check_marks_serving_account_is_healthy() {
 }
 
 #[tokio::test]
+async fn test_check_marks_refuses_an_unfinished_key_change() {
+    // A key change stopped before its next key took the current one's place: the current
+    // and earlier keys aren't settled, so the check refuses, as the service does, rather
+    // than count one key twice (Dispatch spec 12.5).
+    let Some(replay) = replay().await else {
+        return;
+    };
+    fs::write(replay.key_dir().join("next-service-key"), [5u8; 32]).expect("next key");
+    let refused = check_marks::run(&options(&replay.db, replay.key_dir(), false)).await;
+    assert!(
+        matches!(
+            refused,
+            Err(check_marks::CheckError::Keys(
+                pubky_dispatch::keys::KeyStoreError::ChangeUnfinished
+            ))
+        ),
+        "{refused:?}"
+    );
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_check_marks_counts_the_accounts_on_each_service_key() {
     // After a service key change, each account names the outgoing key until it follows,
     // by its newest identity.json and by its mark (Dispatch spec 12.5; wire 7.3, Table 3);

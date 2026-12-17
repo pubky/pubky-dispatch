@@ -891,7 +891,9 @@ fn read_earlier_keys(root: &Path) -> Result<Vec<([u8; 32], SigningKey)>, KeyStor
 
 /// A read-only view of a [`FileKeyStore`]'s directory, for an operator's check beside a
 /// running service: it creates, writes, locks and caches nothing. It hands out the service
-/// key's public key only: the seed is read to derive it and dropped.
+/// key's public key only: the seed is read to derive it and dropped. Like the store, it
+/// refuses a directory a service key change left unfinished, whose current and earlier keys
+/// aren't settled until the change runs again.
 #[derive(Debug)]
 pub struct KeyStoreView {
     root: PathBuf,
@@ -902,7 +904,8 @@ impl KeyStoreView {
     ///
     /// # Errors
     ///
-    /// [`KeyStoreError::Io`] when its `keys` directory isn't there or doesn't read.
+    /// [`KeyStoreError::Io`] when its `keys` directory isn't there or doesn't read;
+    /// [`KeyStoreError::ChangeUnfinished`] while a service key change is unfinished.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, KeyStoreError> {
         let root = root.into();
         fs::read_dir(root.join("keys")).map_err(|error| {
@@ -911,7 +914,17 @@ impl KeyStoreView {
                 format!("the key store's keys directory: {error}"),
             ))
         })?;
-        Ok(Self { root })
+        let view = Self { root };
+        view.settled()?;
+        Ok(view)
+    }
+
+    /// [`KeyStoreError::ChangeUnfinished`] while a service key change is unfinished.
+    fn settled(&self) -> Result<(), KeyStoreError> {
+        if self.root.join(NEXT_KEY_FILE).exists() {
+            return Err(KeyStoreError::ChangeUnfinished);
+        }
+        Ok(())
     }
 
     /// The directory.
@@ -920,7 +933,13 @@ impl KeyStoreView {
     }
 
     /// The service key's public key; `None` when there is no service key file.
+    ///
+    /// # Errors
+    ///
+    /// The file doesn't read; [`KeyStoreError::ChangeUnfinished`] while a service key change
+    /// is unfinished.
     pub fn service_key(&self) -> Result<Option<[u8; 32]>, KeyStoreError> {
+        self.settled()?;
         match read_seed_file(&self.root.join(SERVICE_KEY_FILE)) {
             Ok(key) => Ok(Some(key.verifying_key().to_bytes())),
             Err(KeyStoreError::NotFound) => Ok(None),
@@ -929,7 +948,13 @@ impl KeyStoreView {
     }
 
     /// The earlier service keys' public keys, ascending.
+    ///
+    /// # Errors
+    ///
+    /// A file doesn't read; [`KeyStoreError::ChangeUnfinished`] while a service key change
+    /// is unfinished.
     pub fn earlier_keys(&self) -> Result<Vec<[u8; 32]>, KeyStoreError> {
+        self.settled()?;
         Ok(read_earlier_keys(&self.root)?
             .into_iter()
             .map(|(public, _)| public)
@@ -1134,6 +1159,30 @@ mod tests {
         );
         fs::write(dir.path().join(SERVICE_KEY_FILE), [1u8; 31]).expect("write");
         assert!(matches!(view.service_key(), Err(KeyStoreError::Corrupt(_))));
+    }
+
+    #[test]
+    fn test_key_store_view_refuses_an_unfinished_key_change() {
+        // While a key change is unfinished the current and earlier keys aren't settled:
+        // the view refuses, as the store does, and reads again once the change is done.
+        let (dir, store) = open();
+        drop(store);
+        let view = KeyStoreView::open(dir.path()).expect("view");
+        fs::write(dir.path().join(NEXT_KEY_FILE), [5u8; 32]).expect("next key");
+        assert!(matches!(
+            KeyStoreView::open(dir.path()),
+            Err(KeyStoreError::ChangeUnfinished)
+        ));
+        assert!(matches!(
+            view.service_key(),
+            Err(KeyStoreError::ChangeUnfinished)
+        ));
+        assert!(matches!(
+            view.earlier_keys(),
+            Err(KeyStoreError::ChangeUnfinished)
+        ));
+        fs::remove_file(dir.path().join(NEXT_KEY_FILE)).expect("remove");
+        assert!(view.service_key().expect("read").is_some());
     }
 
     #[test]
