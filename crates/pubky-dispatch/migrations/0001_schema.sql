@@ -122,8 +122,10 @@ CREATE TABLE kept_app_ids (
     PRIMARY KEY (account_id, app_id)
 );
 
--- The chain: one row per chain item of a generation (Dispatch wire 6.6). Inbox entries take
--- seqs too, so seqs have gaps.
+-- The chain: one row per chain item of the account's current sequence (Dispatch wire 6.6;
+-- Dispatch spec 12.5), which a key change in place continues and a recovery in place empties,
+-- so a `seq` names one item and the generation it was written under is a column, not part of
+-- the key. Inbox entries take seqs too, so seqs have gaps.
 CREATE TABLE chain_items (
     account_id   TEXT    NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
     generation   BIGINT  NOT NULL CHECK (generation >= 0),
@@ -148,7 +150,7 @@ CREATE TABLE chain_items (
     -- whose record or renewed certificate changes are found without reading every item;
     -- null for every other item, and once the document is deleted (Dispatch wire 7.5).
     doc_app      BYTEA,
-    PRIMARY KEY (account_id, generation, seq),
+    PRIMARY KEY (account_id, seq),
     CHECK (proof IS NULL OR item_type = 'op'),
     CONSTRAINT chain_items_doc_app_length CHECK (doc_app IS NULL OR octet_length(doc_app) = 16)
 );
@@ -324,8 +326,10 @@ CREATE TABLE shared_records (
             AND (upload_base_generation IS NULL) = (upload_base_op_hash IS NULL))
     )
 );
--- A feed page reads the documents still current among the seqs it covers.
-CREATE INDEX shared_records_by_version ON shared_records (account_id, generation, version);
+-- A feed page reads the documents still current among the seqs it covers, by a range of
+-- versions; a record an upload brought back from an ended sequence is filtered out by its
+-- generation.
+CREATE INDEX shared_records_by_version ON shared_records (account_id, version);
 -- A list leaves deleted records out and shows only those whose read_scope the reader holds:
 -- the index holds the live records only, with their read_scope and key, so a page chooses
 -- its keys from the index alone, passing over the records the reader can't read without
@@ -335,8 +339,9 @@ CREATE INDEX shared_records_by_key_text ON shared_records (account_id, collectio
 -- The deleted keys written here, by the position of their delete (Dispatch wire 9.1): the
 -- sweep finds whether there is one with a single lookup, and forgets them by a range scan
 -- up to the lowest cursor they wait for (Dispatch spec 10.3). It holds deleted keys only,
--- which leave it once forgotten.
-CREATE INDEX shared_records_deleted ON shared_records (account_id, generation, version)
+-- which leave it once forgotten. A write made here is of the current sequence, so its
+-- version is a `seq` of it.
+CREATE INDEX shared_records_deleted ON shared_records (account_id, version)
     WHERE deleted AND NOT from_upload;
 
 -- Every lost-service receipt matched to an uploaded write establishes its original date.
@@ -469,11 +474,12 @@ CREATE TABLE batches (
 CREATE INDEX batches_with_proofs ON batches (account_id, at_ms, batch_id)
     WHERE proofs IS NOT NULL;
 -- The batch a chain item falls in, by its last `seq`: a sweep that would cut inside a batch
--- finds it with one lookup and stops before its first item (Dispatch wire 7.4.4).
-CREATE INDEX batches_by_last_seq ON batches (account_id, generation, last_seq);
+-- finds it with one lookup and stops before its first item (Dispatch wire 7.4.4). Batch
+-- records are of the current sequence only, as the chain's items are.
+CREATE INDEX batches_by_last_seq ON batches (account_id, last_seq);
 -- The batch records whose proofs are gone, by their last `seq`: the sweep deletes those whose
 -- stubs are all dropped by a range scan that reads none whose proofs are still kept.
-CREATE INDEX batches_spent ON batches (account_id, generation, last_seq) WHERE proofs IS NULL;
+CREATE INDEX batches_spent ON batches (account_id, last_seq) WHERE proofs IS NULL;
 
 -- What GET /apps reports of each app beyond its row (Dispatch wire 7.4.12): the data epoch of
 -- the first identity.json that listed each app, where its keys_through starts. Written when
@@ -563,7 +569,8 @@ CREATE TABLE inbox_entries (
     missed_entries  BIGINT   CHECK (missed_entries > 0),
     missed_from_ms  BIGINT   CHECK (missed_from_ms >= 0),
     missed_until_ms BIGINT   CHECK (missed_until_ms >= 0),
-    PRIMARY KEY (account_id, generation, seq),
+    -- Of the current sequence only, as the chain's items are, so keyed by `seq` alone.
+    PRIMARY KEY (account_id, seq),
     CHECK (kind = 'entry' OR invite_code_hash IS NULL),
     CHECK (
         (kind = 'missed'

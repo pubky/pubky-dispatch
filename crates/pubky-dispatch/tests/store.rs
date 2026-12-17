@@ -1526,8 +1526,8 @@ async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
 async fn test_store_forget_compares_positions_by_seq_within_the_sequence() {
     // Within the account's sequence a delete compares with the lowest cursor waited for by
     // its seq alone, whatever generation names it: after a key change in place, a cursor
-    // `3:30` hasn't passed a delete at `2:90`. A delete of a sequence a provider loss ended
-    // is before every cursor of the current one (Dispatch spec 10.3, 12.5).
+    // `3:30` hasn't passed a delete at `2:90`, and one at `3:25` is passed (Dispatch spec
+    // 10.3, 12.5).
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
     let mut conn = PgConnection::connect_with(fx.db.options())
@@ -1540,7 +1540,7 @@ async fn test_store_forget_compares_positions_by_seq_within_the_sequence() {
     .execute(&mut conn)
     .await
     .expect("continued sequence");
-    for (key, generation, version) in [(1u8, 1i64, 100i64), (2, 2, 90), (3, 3, 25), (4, 3, 31)] {
+    for (key, generation, version) in [(1u8, 2i64, 20i64), (2, 2, 90), (3, 3, 25), (4, 3, 31)] {
         sqlx::query(
             "INSERT INTO shared_records (account_id, key, collection, read_scope, write_scopes, \
              permanent, generation, version, application_generation, application_seq, application_item_hash, \
@@ -1575,7 +1575,7 @@ async fn test_store_forget_compares_positions_by_seq_within_the_sequence() {
     assert_eq!(
         left,
         vec![vec![2u8; 32], vec![4u8; 32]],
-        "the deletes at seq 90 and 31 wait; the ended sequence's and seq 25 go"
+        "the deletes at seq 90 and 31 wait; those at seq 20 and 25 go"
     );
     conn.close().await.expect("close");
     fx.finish().await;

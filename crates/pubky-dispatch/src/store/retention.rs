@@ -41,6 +41,13 @@ pub(super) fn decode_checkpoint(bytes: &[u8]) -> Result<SignedHead, StoreError> 
     SignedHead::from_value(&value).map_err(|_| StoreError::Corrupt("checkpoint"))
 }
 
+/// The statement [`AccountTxn::kept_stubs`] runs, with the account ID, the `seq` to start
+/// after and the limit as `$1` to `$3`: a range scan of the chain's primary key, which holds
+/// the current sequence only (Dispatch spec 12.5), so it reads `limit` rows whatever
+/// generations wrote them.
+pub const KEPT_STUBS: &str = "SELECT seq, server_time_ms, chain_hash FROM chain_items \
+     WHERE account_id = $1 AND seq > $2 ORDER BY seq LIMIT $3";
+
 impl AccountTxn {
     /// The account's latest checkpoint and newest dropped stub.
     pub async fn chain_retention(&mut self) -> Result<ChainRetention, StoreError> {
@@ -81,17 +88,13 @@ impl AccountTxn {
         limit: u64,
     ) -> Result<Vec<KeptStub>, StoreError> {
         let head = self.head().clone();
-        let rows = sqlx::query(
-            "SELECT seq, server_time_ms, chain_hash FROM chain_items \
-             WHERE account_id = $1 AND generation >= $2 AND seq > $3 ORDER BY seq LIMIT $4",
-        )
-        .bind(&head.id)
-        .bind(to_db(head.sequence_from, "sequence_from")?)
-        .bind(to_db(after, "seq")?)
-        .bind(limit_to_db(limit))
-        .fetch_all(self.conn())
-        .await
-        .map_err(StoreError::from_db)?;
+        let rows = sqlx::query(KEPT_STUBS)
+            .bind(&head.id)
+            .bind(to_db(after, "seq")?)
+            .bind(limit_to_db(limit))
+            .fetch_all(self.conn())
+            .await
+            .map_err(StoreError::from_db)?;
         rows.iter()
             .map(|row| {
                 let hash: Vec<u8> = row.try_get("chain_hash")?;
@@ -114,13 +117,11 @@ impl AccountTxn {
         let row = sqlx::query(
             "SELECT b.first_seq FROM ( \
                  SELECT first_seq, last_seq FROM batches WHERE account_id = $1 \
-                 AND generation >= $2 AND last_seq > $3 ORDER BY last_seq LIMIT 1) AS b \
-             WHERE b.first_seq <= $3 AND EXISTS (SELECT 1 FROM chain_items c \
-                 WHERE c.account_id = $1 AND c.generation >= $2 AND c.seq > $3 \
-                 AND c.seq <= b.last_seq)",
+                 AND last_seq > $2 ORDER BY last_seq LIMIT 1) AS b \
+             WHERE b.first_seq <= $2 AND EXISTS (SELECT 1 FROM chain_items c \
+                 WHERE c.account_id = $1 AND c.seq > $2 AND c.seq <= b.last_seq)",
         )
         .bind(&head.id)
-        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(to_db(seq, "seq")?)
         .fetch_optional(self.conn())
         .await
@@ -135,10 +136,9 @@ impl AccountTxn {
         let head = self.head().clone();
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM (SELECT 1 FROM chain_items WHERE account_id = $1 \
-             AND generation >= $2 AND seq > $3 LIMIT $4) AS counted",
+             AND seq > $2 LIMIT $3) AS counted",
         )
         .bind(&head.id)
-        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(to_db(after, "seq")?)
         .bind(limit_to_db(up_to))
         .fetch_one(self.conn())
@@ -173,18 +173,15 @@ impl AccountTxn {
         through: &KeptStub,
     ) -> Result<u64, StoreError> {
         let head = self.head().clone();
-        let dropped = sqlx::query(
-            "DELETE FROM chain_items WHERE account_id = $1 AND generation >= $2 \
-             AND seq > $3 AND seq <= $4",
-        )
-        .bind(&head.id)
-        .bind(to_db(head.sequence_from, "sequence_from")?)
-        .bind(to_db(after, "seq")?)
-        .bind(to_db(through.seq, "seq")?)
-        .execute(self.conn())
-        .await
-        .map_err(StoreError::from_db)?
-        .rows_affected();
+        let dropped =
+            sqlx::query("DELETE FROM chain_items WHERE account_id = $1 AND seq > $2 AND seq <= $3")
+                .bind(&head.id)
+                .bind(to_db(after, "seq")?)
+                .bind(to_db(through.seq, "seq")?)
+                .execute(self.conn())
+                .await
+                .map_err(StoreError::from_db)?
+                .rows_affected();
         sqlx::query(
             "UPDATE chain_retention SET dropped_seq = $2, dropped_chain_hash = $3 \
              WHERE account_id = $1",
@@ -210,11 +207,10 @@ impl AccountTxn {
         let head = self.head().clone();
         let dropped = sqlx::query(
             "DELETE FROM batches WHERE account_id = $1 AND batch_id IN ( \
-                 SELECT batch_id FROM batches WHERE account_id = $1 AND generation >= $2 \
-                 AND proofs IS NULL AND last_seq <= $3 ORDER BY last_seq LIMIT $4)",
+                 SELECT batch_id FROM batches WHERE account_id = $1 \
+                 AND proofs IS NULL AND last_seq <= $2 ORDER BY last_seq LIMIT $3)",
         )
         .bind(&head.id)
-        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(to_db(through, "seq")?)
         .bind(limit_to_db(bound))
         .execute(self.conn())
