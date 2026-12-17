@@ -2,10 +2,12 @@
 
 use crate::environment::session;
 use crate::environment_fixtures::{SAMPLE_EXTRA_PATH, SAMPLE_PAIRED_PATH};
+use crate::key_recovery::Environment;
 use crate::signer::{Opener, bind_signer};
 use crate::{
-    AuthRequestInfo, HostHomeserver, HostStore, HostVault, RecordsDiscardedConfirmation,
-    SignedDocView, Signer, SignerFfiError, UserConfirmation, protocol, restore,
+    AuthRequestInfo, HostHomeserver, HostStore, HostVault, NewKeyRecovery,
+    RecordsDiscardedConfirmation, SignedDocView, Signer, SignerFfiError, UserConfirmation,
+    protocol, restore,
 };
 use pubky_dispatch_client::{
     clock::{Clock, TestClock},
@@ -64,7 +66,6 @@ impl FixtureService {
     }
 
     /// A `'static` factory for the signer's environment at the scripted service.
-    #[cfg(all(test, feature = "sqlite-store"))]
     pub(crate) fn signer_env_factory(
         &self,
     ) -> impl FnOnce(StoreHandle) -> SignerEnv + Send + 'static {
@@ -178,6 +179,20 @@ impl FixtureService {
             restore::restore_over_unusable(confirmation),
         )
         .await
+    }
+
+    /// [`crate::SignerEnvironment::survey_key_recovery_new`] at the scripted service.
+    pub async fn survey_key_recovery_new(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        origin: Option<String>,
+    ) -> Result<Arc<NewKeyRecovery>, SignerFfiError> {
+        let environments: [Environment; 2] = [
+            Box::new(self.signer_env_factory()),
+            Box::new(self.signer_env_factory()),
+        ];
+        NewKeyRecovery::on_host(environments, vault, store, origin).await
     }
 
     /// The service applies the next enrollment and its answer is lost (Dispatch wire 7.4.1).
