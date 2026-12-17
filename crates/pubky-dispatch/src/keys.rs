@@ -287,6 +287,14 @@ struct Inner {
 /// The directories under the store's root.
 const DIRS: [&str; 1] = ["keys"];
 
+/// The files the store writes, by their directory under the store's root (`""` for the root
+/// itself). Opening the store removes the temporary files of these names a crash left behind
+/// ([`temp_file_target`]), and leaves every other entry alone.
+const KEY_FILES: [(&str, fn(&str) -> bool); 2] = [
+    ("", |name| name == SERVICE_KEY_FILE),
+    ("keys", |name| KeyId::parse(name).is_ok()),
+];
+
 /// Directory syncs that fail on request, and a model of a crash: every rename and removal
 /// no directory sync covers yet, which a crash may undo.
 #[cfg(test)]
@@ -379,9 +387,13 @@ impl FileKeyStore {
         for dir in DIRS {
             create_private_dir(&disk.root.join(dir))?;
         }
-        disk.remove_stale_temp_files(&disk.root)?;
-        for dir in DIRS {
-            disk.remove_stale_temp_files(&disk.root.join(dir))?;
+        for (dir, is_key_file) in KEY_FILES {
+            let dir = if dir.is_empty() {
+                disk.root.clone()
+            } else {
+                disk.root.join(dir)
+            };
+            disk.remove_stale_temp_files(&dir, is_key_file)?;
         }
         // An earlier process may have landed a rename or a removal and stopped before its
         // directory sync, or failed it: the file is there to read, and a crash could still
@@ -469,12 +481,26 @@ impl Disk {
         }
     }
 
-    /// Remove stale temporary files directly in `dir`, leaving every other entry alone.
-    fn remove_stale_temp_files(&self, dir: &Path) -> Result<(), KeyStoreError> {
-        for entry in fs::read_dir(dir)? {
+    /// Remove the temporary files directly in `dir` that a write of a file `is_key_file`
+    /// names left behind, leaving every other entry alone. The caller syncs `dir`.
+    fn remove_stale_temp_files(
+        &self,
+        dir: &Path,
+        is_key_file: fn(&str) -> bool,
+    ) -> Result<(), KeyStoreError> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            if name.to_str().is_some_and(is_temp_file) && entry.file_type()?.is_file() {
+            let stale = name
+                .to_str()
+                .and_then(temp_file_target)
+                .is_some_and(is_key_file);
+            if stale && entry.file_type()?.is_file() {
                 self.remove_file(&entry.path())?;
             }
         }
@@ -636,6 +662,29 @@ pub(crate) fn is_temp_file(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(".tmp")
 }
 
+/// How many random bytes, in hex, a temporary file's name carries.
+const TEMP_SUFFIX_LEN: usize = 8;
+
+/// The name of the temporary file [`rename_into_place`] writes before renaming it to `name`:
+/// `.<name>.<suffix in lowercase hex>.tmp`.
+fn temp_file_name(name: &str, suffix: &[u8; TEMP_SUFFIX_LEN]) -> String {
+    format!(".{name}.{}.tmp", hex::encode(suffix))
+}
+
+/// The file a temporary file named `name` was written for, if `name` has the form
+/// [`temp_file_name`] gives.
+fn temp_file_target(name: &str) -> Option<&str> {
+    let (target, suffix) = name
+        .strip_prefix('.')?
+        .strip_suffix(".tmp")?
+        .rsplit_once('.')?;
+    let hex = suffix.len() == 2 * TEMP_SUFFIX_LEN
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (hex && !target.is_empty()).then_some(target)
+}
+
 /// Create `dir` and its parents, readable by the owner only.
 pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
@@ -662,13 +711,13 @@ pub(crate) fn rename_into_place(
             "key file exists",
         )));
     }
-    let mut suffix = [0u8; 8];
+    let mut suffix = [0u8; TEMP_SUFFIX_LEN];
     getrandom::fill(&mut suffix).map_err(|_| KeyStoreError::Random)?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or(KeyStoreError::InvalidId)?;
-    let temp = dir.join(format!(".{name}.{}.tmp", hex::encode(suffix)));
+    let temp = dir.join(temp_file_name(name, &suffix));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -842,41 +891,83 @@ mod tests {
         assert_eq!(store.current().public_key(), fixed);
     }
 
+    /// A temporary file the store's writer leaves for `name` in `dir`, as a crash between its
+    /// sync and its rename leaves it.
+    fn writer_temp(dir: &Path, name: &str, fill: u8) -> PathBuf {
+        let temp = dir.join(temp_file_name(name, &[fill; TEMP_SUFFIX_LEN]));
+        fs::write(&temp, [fill; 32]).expect("stale temporary file");
+        temp
+    }
+
     #[tokio::test]
-    async fn test_key_store_open_removes_only_stale_temp_files() {
+    async fn test_key_store_open_removes_only_the_writers_temp_files() {
         let (dir, store) = open();
         let service_public = store.current().public_key();
         let id = KeyId::random().expect("id");
         let push_public = store.generate_as(&id).await.expect("generate").public;
-        let temps = [
-            dir.path().join(".service-key.stale.tmp"),
-            dir.path()
-                .join("keys")
-                .join(format!(".{}.stale.tmp", id.as_str())),
+        let root = dir.path();
+        let keys = root.join("keys");
+        let stale = [
+            writer_temp(root, SERVICE_KEY_FILE, 0xa1),
+            writer_temp(&keys, id.as_str(), 0xb2),
+            writer_temp(&keys, KeyId::random().expect("id").as_str(), 0xc3),
         ];
-        for temp in &temps {
-            fs::write(temp, b"stale").expect("stale temporary file");
+        // Temporary-looking files the writer never makes in that directory: another name, a
+        // suffix that isn't its random hex, or a key file's name in the other directory.
+        let kept = [
+            writer_temp(root, "operator-notes", 0xd4),
+            writer_temp(root, id.as_str(), 0xe5),
+            writer_temp(&keys, SERVICE_KEY_FILE, 0xf6),
+            writer_temp(&keys, "not-a-key-id", 0x17),
+            root.join(".service-key.stale.tmp"),
+            keys.join(format!(".{}.0123ABCD0123ABCD.tmp", id.as_str())),
+            keys.join(format!(".{}.tmp", id.as_str())),
+            root.join("service-key.0123456789abcdef.tmp"),
+        ];
+        for path in &kept[4..] {
+            fs::write(path, b"keep").expect("kept file");
         }
-        let staged = dir.path().join(".accounts.0123456789abcdef.tmp");
-        fs::create_dir(&staged).expect("mark-store staging directory");
-        let staged_file = staged.join("state");
+        let staged = root.join(".accounts.0123456789abcdef.tmp");
+        fs::create_dir(&staged).expect("mark store staging directory");
+        let staged_file = staged.join("store-id");
         fs::write(&staged_file, b"staged").expect("staged file");
-        let decoy = dir.path().join("keys/.keep");
-        fs::create_dir(&decoy).expect("decoy directory");
-        let nested = decoy.join(".nested.tmp");
-        fs::write(&nested, b"keep").expect("nested decoy");
+        let nested = keys.join(".keep");
+        fs::create_dir(&nested).expect("directory");
+        let nested_temp = writer_temp(&nested, id.as_str(), 0x28);
         drop(store);
 
-        // The second open is idempotent, and neither open touches keys, decoys or staging dirs.
+        // The second open is idempotent, and neither touches keys, other files or directories.
         for _ in 0..2 {
-            let store = FileKeyStore::open(dir.path()).expect("reopen");
+            let store = FileKeyStore::open(root).expect("reopen");
             assert_eq!(store.current().public_key(), service_public);
             assert_eq!(store.public_key(&id).await.expect("push key"), push_public);
-            for temp in &temps {
+            for temp in &stale {
                 assert!(!temp.exists(), "{temp:?}");
             }
+            for path in &kept {
+                assert!(path.exists(), "{path:?}");
+            }
             assert_eq!(fs::read(&staged_file).expect("staged file"), b"staged");
-            assert_eq!(fs::read(&nested).expect("nested decoy"), b"keep");
+            assert!(nested_temp.exists());
+        }
+    }
+
+    #[test]
+    fn test_key_store_temp_file_target_reads_only_the_writers_form() {
+        let suffix = [0x5a; TEMP_SUFFIX_LEN];
+        assert_eq!(
+            temp_file_target(&temp_file_name(SERVICE_KEY_FILE, &suffix)),
+            Some(SERVICE_KEY_FILE)
+        );
+        for name in [
+            ".service-key.tmp",
+            ".service-key.5a5a5a5a5a5a5a5a",
+            "service-key.5a5a5a5a5a5a5a5a.tmp",
+            ".service-key.5A5A5A5A5A5A5A5A.tmp",
+            ".service-key.5a5a5a5a5a5a5a.tmp",
+            "..5a5a5a5a5a5a5a5a.tmp",
+        ] {
+            assert_eq!(temp_file_target(name), None, "{name}");
         }
     }
 
@@ -886,21 +977,32 @@ mod tests {
         let service_public = store.current().public_key();
         let id = KeyId::random().expect("id");
         let push_public = store.generate_as(&id).await.expect("generate").public;
-        let temp = dir.path().join(".service-key.stale.tmp");
-        fs::write(&temp, b"stale").expect("stale temporary file");
+        let keys = dir.path().join("keys");
+        let root_temp = writer_temp(dir.path(), SERVICE_KEY_FILE, 0xa1);
+        let push_temp = writer_temp(&keys, id.as_str(), 0xb2);
         drop(store);
 
-        faults.lock().fail_sync(dir.path(), 1);
-        assert!(matches!(
-            FileKeyStore::open_with_faults(dir.path(), faults.clone()),
-            Err(KeyStoreError::Io(_))
-        ));
-        assert!(!temp.exists());
-        faults.lock().crash();
-        assert!(temp.exists());
+        // A failed sync fails the open, and a crash then can bring back what it removed in a
+        // directory no sync covered; the next open removes it again. `keys/` syncs first.
+        let fail_open_and_crash = |failing: &Path| {
+            faults.lock().fail_sync(failing, 1);
+            assert!(matches!(
+                FileKeyStore::open_with_faults(dir.path(), faults.clone()),
+                Err(KeyStoreError::Io(_))
+            ));
+            faults.lock().crash();
+        };
+        fail_open_and_crash(&keys);
+        assert!(root_temp.exists() && push_temp.exists());
+        fail_open_and_crash(dir.path());
+        assert!(root_temp.exists() && !push_temp.exists());
 
-        let store = FileKeyStore::open_with_faults(dir.path(), faults).expect("reopen");
-        assert!(!temp.exists());
+        let store = FileKeyStore::open_with_faults(dir.path(), faults.clone()).expect("reopen");
+        assert!(!root_temp.exists() && !push_temp.exists());
+        drop(store);
+        // Once the open succeeds the removals are durable: a crash brings neither back.
+        let store = crash_and_reopen(&dir, &faults);
+        assert!(!root_temp.exists() && !push_temp.exists());
         assert_eq!(store.current().public_key(), service_public);
         assert_eq!(store.public_key(&id).await.expect("push key"), push_public);
     }
