@@ -49,6 +49,9 @@ pub struct FaultStore {
     /// A key prefix whose next put makes its commit apply, then answer
     /// [`StoreError::Unknown`].
     unknown_put: Mutex<Option<Vec<u8>>>,
+    /// A key prefix whose next repeated put in one commit fails with
+    /// [`StoreError::Unavailable`], applying nothing.
+    duplicate_put: Mutex<Option<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for FaultStore {
@@ -73,6 +76,7 @@ impl FaultStore {
             too_large: Mutex::new(None),
             failing_put: Mutex::new(None),
             unknown_put: Mutex::new(None),
+            duplicate_put: Mutex::new(None),
         }
     }
 
@@ -125,6 +129,14 @@ impl FaultStore {
     pub fn apply_put_once_as_unknown(&self, prefix: &[u8]) {
         if let Ok(mut unknown) = self.unknown_put.lock() {
             *unknown = Some(prefix.to_vec());
+        }
+    }
+
+    /// Fail the next commit that puts a key starting with `prefix` more than once with
+    /// [`StoreError::Unavailable`], applying nothing; later ones pass.
+    pub fn fail_duplicate_put_once(&self, prefix: &[u8]) {
+        if let Ok(mut duplicate) = self.duplicate_put.lock() {
+            *duplicate = Some(prefix.to_vec());
         }
     }
 
@@ -223,6 +235,20 @@ impl FaultStore {
         apply: impl FnOnce(WriteBatch) -> Result<CommitOutcome, StoreError>,
     ) -> Result<CommitOutcome, StoreError> {
         self.check_running()?;
+        if let Ok(mut duplicate) = self.duplicate_put.lock()
+            && let Some(prefix) = duplicate.as_ref()
+            && batch
+                .writes()
+                .iter()
+                .filter(|write| {
+                    matches!(write, super::Write::Put { key, .. } if key.starts_with(prefix.as_slice()))
+                })
+                .count()
+                > 1
+        {
+            *duplicate = None;
+            return Err(StoreError::Unavailable);
+        }
         if let Ok(mut failing) = self.failing_put.lock()
             && let Some((prefix, _)) = failing.as_ref()
             && batch.writes().iter().any(|write| {

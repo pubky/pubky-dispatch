@@ -3088,11 +3088,30 @@ impl App {
                 &layers,
             )
             .await?;
+            for (id, local) in &skipped_holds.receipts {
+                if let Some(carried) = deletion_receipts.get(id)
+                    && state::encode(carried)? != state::encode(local)?
+                {
+                    return Err(corrupt());
+                }
+            }
+            deletions.retain(|id, _| {
+                !skipped_holds.receipts.contains_key(id) && !skipped_holds.released.contains_key(id)
+            });
             // A layer's receipt settles the observation. Its prepared replacement
             // may still be owed even when that preparation wrote a receipt.
-            skipped.retain(|id| !deletion_receipts.contains_key(id));
+            skipped.retain(|id| {
+                !deletion_receipts.contains_key(id)
+                    && !skipped_holds.receipts.contains_key(id)
+                    && !skipped_holds.released.contains_key(id)
+            });
             skipped.extend(&skipped_holds.ids);
-            skipped.retain(|id| !deletions.contains_key(id) && !put_backs.contains_key(id));
+            skipped.retain(|id| {
+                !deletions.contains_key(id)
+                    && !put_backs.contains_key(id)
+                    && !skipped_holds.receipts.contains_key(id)
+                    && !skipped_holds.released.contains_key(id)
+            });
             let mut carried = Self::kept_for_protocol(&old, &protocols)
                 .await?
                 .unwrap_or_default();
@@ -3515,13 +3534,18 @@ impl App {
             let mut marks = seen_marks::Installed::default();
             let mut tx = Tx::new(&app.ns);
             let built: Result<(), AppError> = async {
-                // In place, the delivery state stays: what the world saw of a message is
-                // no state a backup takes back (Dispatch spec 12.4). Onto any other store it
-                // goes with the rest. Both wipes are the same writes but the last, so a
-                // backup whose own check fits, built onto an empty store, fits in place.
-                tx.delete_all_but(&send::KEPT_IN_PLACE)?;
+                // In place, the delivery state and put-back release tombstones stay: what
+                // the world saw and what the owner ended is no state a backup takes back
+                // (Dispatch spec 12.4). Onto any other store both go with the rest. Both
+                // wipes are the same writes but the last, so a backup whose own check fits,
+                // built onto an empty store, fits in place.
+                let kept: Vec<_> = send::KEPT_IN_PLACE
+                    .into_iter()
+                    .chain([put_back::RELEASED_PREFIX])
+                    .collect();
+                tx.delete_all_but(&kept)?;
                 if !same_installation {
-                    tx.delete_prefixes(&send::KEPT_IN_PLACE)?;
+                    tx.delete_prefixes(&kept)?;
                 }
                 // The certificate refused goes with its carried duty event, so a read that
                 // finds it again refuses it with no second event; the store's own, newer in
@@ -5134,6 +5158,7 @@ impl App {
         tx.delete_prefixes(&["rk/", "scope/", "parked/", "pending/", "p/"])?;
         order::clear_on_leave(&mut tx)?;
         deletion::clear_on_leave(&mut tx)?;
+        tx.delete_prefix(put_back::RELEASED_PREFIX)?;
         records::clear_on_leave(&mut tx)?;
         recovery::inventory::clear_on_leave(&mut tx)?;
         recovery::lists::clear_on_leave(&mut tx)?;
