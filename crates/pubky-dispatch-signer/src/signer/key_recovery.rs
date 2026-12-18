@@ -2002,7 +2002,7 @@ fn unknown_in(signed: &serde_json::Value, read: &serde_json::Value) -> bool {
 /// App IDs and picked times, the records `kept`, and the IDs the Dispatch shows revoked,
 /// departed, or kept with no record of an app, that `copy` neither lists nor removes, as many
 /// as a move's enrollment carrying `copy` can still hold.
-fn revoked_for_good(
+pub(super) fn revoked_for_good(
     copy: &IdentityDoc,
     docs: &[&IdentityDoc],
     backed_up: Option<&BackupView>,
