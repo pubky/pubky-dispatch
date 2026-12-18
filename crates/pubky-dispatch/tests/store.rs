@@ -350,6 +350,40 @@ async fn test_store_chain_head_must_follow_given_seqs() {
 }
 
 #[tokio::test]
+async fn test_store_chain_head_refuses_a_seq_given_before_a_key_change() {
+    // A key change in place continues the sequence (Dispatch spec 12.5): a seq an earlier
+    // request gave out, here to an inbox entry, stays given out under the next generation,
+    // so the chain head can't move to it; only to a seq given out after the change.
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    let head = append(&mut txn, 1);
+    let entry = txn.next_seq().expect("an inbox entry's seq");
+    txn.commit().await.expect("commit");
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    let next = txn.head().generation + 1;
+    txn.continue_sequence(next).await.expect("continue");
+    assert!(matches!(
+        txn.set_chain_head(entry, [2; 32]),
+        Err(StoreError::OutOfRange(_))
+    ));
+    let seq = append(&mut txn, 3);
+    assert!(seq > entry && entry > head);
+    drop(txn);
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn test_store_dropped_request_leaves_no_trace() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
