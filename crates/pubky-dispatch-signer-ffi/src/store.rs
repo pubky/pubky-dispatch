@@ -238,7 +238,9 @@ pub trait HostStore: Send + Sync {
     /// the same records and namespace locks, in every process, and different for every
     /// other store. Releases owed are kept by it. Two stores given one id are the host's
     /// error: a release owed to one can be settled by the other's answer, and the first
-    /// store's namespace then stays held for that owner until this process ends. An id
+    /// store's namespace then stays held for that owner until this process ends. It stays
+    /// the same for the life of the object the host passed: a call reads it once, and an
+    /// acquisition that finds another id is refused as Other with nothing taken. An id
     /// that is empty or longer fails the call that needed it as Other, and a failure fails
     /// it too, with nothing else asked of the store (Dispatch spec 3.1).
     fn store_id(&self) -> Result<String, StoreFailure>;
@@ -299,6 +301,10 @@ type ReleaseNotice = mpsc::UnboundedSender<Result<(), StoreFailure>>;
 struct StoreAdapter {
     host: Arc<dyn HostStore>,
     released: Option<ReleaseNotice>,
+    /// The store's id as the opening read it once and registered its entry under, if this
+    /// handle serves one: a shutdown through the store finds the opening by that id, so the
+    /// handle acquires nothing on a store that now answers another.
+    registered: Option<String>,
 }
 
 /// Where a release is owed: a store, by its id, and a namespace in it.
@@ -466,7 +472,20 @@ impl StateStore for StoreAdapter {
 
     fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
         let runtime = Handle::try_current().map_err(|_| StoreError::Unavailable)?;
-        let key = (store_id(self.host.as_ref())?, ns.to_owned());
+        let id = store_id(self.host.as_ref())?;
+        // Checked before anything owed is retried or the host is asked: a host that now
+        // answers another store, as one whose active store changed since the opening read
+        // its id, would take a namespace in a store the opening isn't registered under.
+        if self
+            .registered
+            .as_ref()
+            .is_some_and(|registered| *registered != id)
+        {
+            return Err(StoreError::Other(
+                "the store answered another id than the one it was opened as".into(),
+            ));
+        }
+        let key = (id, ns.to_owned());
         let serial = acquiring(&key);
         let _serial = serial.lock().unwrap_or_else(PoisonError::into_inner);
         // What is owed for the key is settled first, through this handle of the same store.
@@ -592,15 +611,22 @@ pub(crate) fn release_owed_now(host: &dyn HostStore) -> Result<(), StoreFailure>
 /// The signer's async handle on the host's blocking callbacks (Dispatch spec 3.1).
 #[allow(dead_code)] // The store fixtures use this signer constructor in test builds.
 pub(crate) fn store_handle(store: Arc<dyn HostStore>) -> StoreHandle {
-    blocking_store(store, None)
+    blocking_store(store, None, None)
 }
 
 /// A blocking handle with optional notification of completed releases (Dispatch spec 3.1).
+/// With `registered`, the id an opening read once and registered under, it acquires only
+/// while the host still answers that id.
 pub(super) fn blocking_store(
     host: Arc<dyn HostStore>,
     released: Option<ReleaseNotice>,
+    registered: Option<String>,
 ) -> StoreHandle {
-    StoreHandle::blocking(Arc::new(StoreAdapter { host, released }))
+    StoreHandle::blocking(Arc::new(StoreAdapter {
+        host,
+        released,
+        registered,
+    }))
 }
 
 #[cfg(test)]
@@ -1037,7 +1063,7 @@ mod tests {
         // `release` comes once, after it.
         let host = Arc::new(TestHost::default());
         let (notice, mut released) = mpsc::unbounded_channel();
-        let raw = blocking_store(host.clone(), Some(notice));
+        let raw = blocking_store(host.clone(), Some(notice), None);
         let mut owner = raw.acquire("ns").await.unwrap();
         let (resume, wait) = sync_channel::channel();
         *host.blocked.lock().unwrap() = Some(wait);
@@ -1097,7 +1123,7 @@ mod tests {
     /// `closed`; the notice of that first release.
     async fn owe(host: &Arc<TestHost>, namespace: &str) -> Option<Result<(), StoreFailure>> {
         let (notice, mut released) = mpsc::unbounded_channel();
-        let owner = blocking_store(host.clone(), Some(notice))
+        let owner = blocking_store(host.clone(), Some(notice), None)
             .acquire(namespace)
             .await
             .unwrap();
@@ -1161,13 +1187,13 @@ mod tests {
         // itself.
         let host = Arc::new(TestHost::default());
         let (stale_notice, mut stale_released) = mpsc::unbounded_channel();
-        let stale = blocking_store(host.clone(), Some(stale_notice))
+        let stale = blocking_store(host.clone(), Some(stale_notice), None)
             .acquire("both")
             .await
             .unwrap();
         host.state.lock().unwrap().owners.remove("both");
         let (notice, mut released) = mpsc::unbounded_channel();
-        let newer = blocking_store(host.clone(), Some(notice))
+        let newer = blocking_store(host.clone(), Some(notice), None)
             .acquire("both")
             .await
             .unwrap();
@@ -1260,7 +1286,7 @@ mod tests {
         reenter_at("commit");
         raw.commit(put("free", b"x")).await.unwrap();
         let (notice, mut released) = mpsc::unbounded_channel();
-        let held = blocking_store(host.clone(), Some(notice))
+        let held = blocking_store(host.clone(), Some(notice), None)
             .acquire("release-marked")
             .await
             .unwrap();
@@ -1413,7 +1439,7 @@ mod tests {
     async fn test_store_acquire_right_after_the_notice_finds_the_release_owed() {
         let host = Arc::new(TestHost::default());
         let (notice, mut released) = mpsc::unbounded_channel();
-        let owner = blocking_store(host.clone(), Some(notice))
+        let owner = blocking_store(host.clone(), Some(notice), None)
             .acquire("next")
             .await
             .unwrap();
@@ -1428,7 +1454,7 @@ mod tests {
     async fn test_store_panicking_release_stays_owed() {
         let host = Arc::new(TestHost::default());
         let (notice, mut released) = mpsc::unbounded_channel();
-        let owner = blocking_store(host.clone(), Some(notice))
+        let owner = blocking_store(host.clone(), Some(notice), None)
             .acquire("panic")
             .await
             .unwrap();
@@ -1447,7 +1473,7 @@ mod tests {
         let stopping = tokio::runtime::Runtime::new().unwrap();
         let (notice, mut released) = mpsc::unbounded_channel();
         let owner = stopping
-            .block_on(blocking_store(host.clone(), Some(notice)).acquire("ns"))
+            .block_on(blocking_store(host.clone(), Some(notice), None).acquire("ns"))
             .unwrap();
         stopping.shutdown_timeout(Duration::ZERO);
         drop(owner);

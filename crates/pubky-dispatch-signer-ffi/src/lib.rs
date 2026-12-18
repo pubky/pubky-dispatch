@@ -97,6 +97,7 @@ mod error;
 #[cfg(feature = "test-fixtures")]
 mod fixtures;
 mod identity;
+mod key_recovery;
 mod protocol;
 mod renewal;
 mod restore;
@@ -130,6 +131,7 @@ pub use fixtures::{
     fixture_callback_outcome, redaction_fixture, redaction_fixture_failure,
 };
 pub use identity::{HostSecret, MAX_SECRET_BYTES, PublicIdentity};
+pub use key_recovery::*;
 pub use protocol::*;
 pub use renewal::*;
 pub use restore::*;
