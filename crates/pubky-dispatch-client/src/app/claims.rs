@@ -1463,11 +1463,13 @@ impl App {
             observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
         });
-        // This app's own attempt, which a send let go past the bound the app keeps the
-        // evidence it holds to, starts the record again: that evidence is what pruning drops
-        // at the same time, and kept, a SETTLED view of the claim deleted would take this
-        // attempt's deadline and refuse its own retry ([`settled_attempt_refusal`]). The
-        // entries stay as they are.
+        // This app's own attempt entry, from its send's answer or the feed, past the bound
+        // the app keeps the evidence it holds to, starts the record again: that evidence is
+        // what pruning drops at the same time, and kept, a SETTLED view of the claim deleted
+        // would take this attempt's deadline and refuse its own retry
+        // ([`settled_attempt_refusal`]). Inside the bound the evidence is kept: a kept batch
+        // sent again, which no refusal stops, is answered with an entry the app may hold a
+        // later SETTLED view over. The entries stay as they are.
         let own_attempt = matches!(entry.kind, EntryKind::Attempt { .. })
             && SignedOp::peek(op).is_ok_and(|op| op.body().app_id == Some(self.app_id()));
         if own_attempt

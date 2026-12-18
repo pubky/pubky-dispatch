@@ -8157,6 +8157,156 @@ async fn settled(s: &Setup) -> (App, u64) {
     (app, deadline)
 }
 
+/// The kept evidence of `CLAIM`: its SETTLED view's step and whether it holds the proof.
+async fn settled_evidence(app: &App, at: &str) -> (u64, bool) {
+    let kept = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.view.status, ClaimStatus::Settled, "{at}");
+    (kept.view.step, kept.settled_proof.is_some())
+}
+
+async fn fresh_attempt_refused(app: &mut App) {
+    let attempt = ClaimOp::attempt(CLAIM, 2, [7; 16], 3600, None);
+    let written = app
+        .write_claim(attempt, vec![], ObligationDeadline::NoDeadline)
+        .await;
+    assert!(written.as_ref().is_err_and(already_settled), "{written:?}");
+}
+
+#[tokio::test]
+async fn test_claims_own_attempt_from_the_feed_past_the_bound_starts_the_record_again() {
+    // The one place a feed entry differs from main. Past the bound pruning drops the
+    // evidence at, the claim deleted and recreated by this app's attempt, whose answer is
+    // lost and whose resend waits: its entry, met in the feed, starts the record again, as
+    // the answer of its send would. Main kept the deleted claim's SETTLED view.
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let pin = s.w.clock.now_ms() + DAY_MS;
+    let phone_attempt = [6; 16];
+    phone
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, phone_attempt, 3600, Some(pin)),
+            vec![],
+            ObligationDeadline::At(pin),
+        )
+        .await
+        .unwrap();
+    phone
+        .write_claim(
+            ClaimOp::done(CLAIM, 1, phone_attempt, Basis::Owner, None).unwrap(),
+            vec![],
+            ObligationDeadline::At(pin),
+        )
+        .await
+        .unwrap();
+    app.read_claim(&CLAIM).await.unwrap().unwrap();
+    settled_evidence(&app, "read").await;
+    s.w.clock.advance_ms(32 * DAY_MS);
+    s.w.dispatch.lock().shared.claims.remove(&CLAIM);
+    s.w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let lost = app
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap_err();
+    assert!(lost.kept_batch().is_some(), "{lost:?}");
+    settled_evidence(&app, "answer lost").await;
+    // The resend waits out a `retry_after`, so only the feed shows the entry.
+    s.w.dispatch.fail_next(Fault::Error {
+        path: "ops".into(),
+        code: ErrorCode::RateLimited,
+        current: json!(null),
+    });
+    app.config.page_size = 1;
+    let mut restarted = false;
+    let mut pages = 1;
+    loop {
+        // One page a read: the next feed request fails.
+        s.w.dispatch.fail_next(Fault::Unreachable {
+            path: "feed".into(),
+            after: 1,
+        });
+        let read = app.receive(None).await;
+        let consumed =
+            !s.w.dispatch
+                .lock()
+                .faults
+                .iter()
+                .any(|fault| matches!(fault, Fault::Unreachable { .. }));
+        s.w.dispatch
+            .lock()
+            .faults
+            .retain(|fault| !matches!(fault, Fault::Unreachable { .. }));
+        let kept = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        if kept.view.status != ClaimStatus::Settled {
+            assert_eq!(kept.view.status, ClaimStatus::Attempting);
+            assert!(kept.settled_proof.is_none());
+            restarted = true;
+        }
+        if read.is_ok() && !consumed {
+            break;
+        }
+        pages += 1;
+        assert!(pages < 100, "the feed never ended");
+    }
+    assert!(
+        s.w.dispatch.lock().faults.is_empty(),
+        "the resend was refused"
+    );
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1, "not sent again");
+    assert!(restarted, "the own attempt entry started the record again");
+}
+
+#[tokio::test]
+async fn test_claims_own_attempt_answer_resent_keeps_a_settled_view_inside_the_bound() {
+    // The app's attempt is applied and its answer lost, so its batch stays kept; another app
+    // finishes the claim and this one reads it SETTLED. The kept batch, sent again inside
+    // the bound, is answered with the app's own attempt entry: the record doesn't start
+    // again.
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    s.w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let lost = app
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap_err();
+    assert!(lost.kept_batch().is_some(), "{lost:?}");
+    phone
+        .write_claim(
+            ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Evidence, Some([5; 32])).unwrap(),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(read.view.status, ClaimStatus::Settled);
+    let held = settled_evidence(&app, "read").await;
+    let applied = s.w.dispatch.applied().len();
+    app.resume_batches().await.unwrap();
+    assert_eq!(
+        s.w.dispatch.applied().len(),
+        applied,
+        "answered, not applied again"
+    );
+    assert!(
+        app.kept_batches().await.unwrap().is_empty(),
+        "the batch was sent again"
+    );
+    assert_eq!(settled_evidence(&app, "answer").await, held);
+    fresh_attempt_refused(&mut app).await;
+}
+
 #[tokio::test]
 async fn test_claims_and_records_hand_over_their_evidence() {
     let s = Setup::new();
