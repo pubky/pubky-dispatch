@@ -676,6 +676,10 @@ pub(crate) fn close_asked_on(slot: &StoreSlot) -> bool {
         .any(|entry| entry.with(|state| matches!(state, State::Opening { close_asked: true })))
 }
 
+/// Where a test keeps the thread of a shutdown a host callback asked for.
+#[cfg(all(test, feature = "test-fixtures"))]
+pub(crate) type Closing = StdMutex<Option<std::thread::JoinHandle<Result<(), SignerFfiError>>>>;
+
 /// For a host callback in the tests: an answer that is ready on the same wake as a close of
 /// the signers of `slot`, as a host's answer that arrives with the close would be. At its
 /// first poll this asks for the close through `shutdown`, on a thread of its own, and waits:
@@ -686,7 +690,7 @@ pub(crate) fn close_asked_on(slot: &StoreSlot) -> bool {
 pub(crate) async fn answer_with_the_close(
     slot: StoreSlot,
     shutdown: std::pin::Pin<Box<dyn Future<Output = Result<(), SignerFfiError>> + Send>>,
-    closing: &StdMutex<Option<std::thread::JoinHandle<Result<(), SignerFfiError>>>>,
+    closing: &Closing,
 ) {
     let mut shutdown = Some(shutdown);
     std::future::poll_fn(|_| {
@@ -696,7 +700,7 @@ pub(crate) async fn answer_with_the_close(
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .expect("a runtime for the shutdown")
+                        .map_err(|_| SignerFfiError::RuntimeUnavailable)?
                         .block_on(shutdown)
                 }));
             return std::task::Poll::Pending;
