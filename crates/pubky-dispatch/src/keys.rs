@@ -320,10 +320,19 @@ type IsKeyFile = fn(&str) -> bool;
 /// The files the store writes, by their directory under the store's root (`""` for the root
 /// itself). Opening the store removes the temporary files of these names a crash left behind
 /// ([`temp_file_target`]), and leaves every other entry alone.
-const KEY_FILES: [(&str, IsKeyFile); 2] = [
-    ("", |name| name == SERVICE_KEY_FILE),
+const KEY_FILES: [(&str, IsKeyFile); 3] = [
+    ("", |name| name == SERVICE_KEY_FILE || name == NEXT_KEY_FILE),
     ("keys", |name| KeyId::parse(name).is_ok()),
+    (EARLIER_DIR, is_earlier_key_name),
 ];
+
+/// Whether `name` is an earlier service key file's: its public key in lowercase hex.
+fn is_earlier_key_name(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 /// Directory syncs that fail on request, and a model of a crash: every rename and removal
 /// no directory sync covers yet, which a crash may undo.
@@ -1093,6 +1102,69 @@ mod tests {
         let temp = dir.join(temp_file_name(name, &[fill; TEMP_SUFFIX_LEN]));
         fs::write(&temp, [fill; 32]).expect("stale temporary file");
         temp
+    }
+
+    #[test]
+    fn test_key_store_open_keeps_an_unfinished_change_and_earlier_keys() {
+        // A store that changed its key once and stopped in a second change, with the
+        // temporary files a crash leaves beside each: opening removes those, keeps the next
+        // key and the earlier ones, and refuses until the change runs again; then it opens
+        // with every key (Dispatch spec 12.5).
+        let (dir, store, faults) = open_faulty();
+        let first = store.current().public_key();
+        drop(store);
+        let second = change_with(&dir, &faults).expect("first change");
+        let root = dir.path();
+        let next = root.join(NEXT_KEY_FILE);
+        fs::write(&next, [9u8; 32]).expect("the next key, written");
+        let pending = read_seed_file(&next)
+            .expect("next")
+            .verifying_key()
+            .to_bytes();
+        let earlier = root.join(EARLIER_DIR);
+        let first_file = earlier.join(hex::encode(first));
+        let files = [
+            (
+                root.join(SERVICE_KEY_FILE),
+                fs::read(root.join(SERVICE_KEY_FILE)).expect("service key"),
+            ),
+            (next.clone(), fs::read(&next).expect("next key")),
+            (
+                first_file.clone(),
+                fs::read(&first_file).expect("earlier key"),
+            ),
+        ];
+        let stale = [
+            writer_temp(root, NEXT_KEY_FILE, 0xa1),
+            writer_temp(&earlier, &hex::encode(second), 0xb2),
+        ];
+        let kept = [
+            writer_temp(&earlier, &hex::encode(second).to_uppercase(), 0xc3),
+            writer_temp(&earlier, NEXT_KEY_FILE, 0xd4),
+        ];
+        for _ in 0..2 {
+            assert!(matches!(
+                FileKeyStore::open(root),
+                Err(KeyStoreError::ChangeUnfinished)
+            ));
+            for (path, bytes) in &files {
+                assert_eq!(&fs::read(path).expect("kept"), bytes, "{path:?}");
+            }
+            for temp in &stale {
+                assert!(!temp.exists(), "{temp:?}");
+            }
+            for path in &kept {
+                assert!(path.exists(), "{path:?}");
+            }
+        }
+        for path in &kept {
+            fs::remove_file(path).expect("remove");
+        }
+        assert_eq!(change_with(&dir, &faults).expect("finished"), pending);
+        let store = FileKeyStore::open(root).expect("open");
+        assert_eq!(store.current().public_key(), pending);
+        assert!(signs_with(&store, &first));
+        assert!(signs_with(&store, &second));
     }
 
     #[tokio::test]
