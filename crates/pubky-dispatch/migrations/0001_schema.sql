@@ -327,9 +327,15 @@ CREATE TABLE shared_records (
     )
 );
 -- A feed page reads the documents still current among the seqs it covers, by a range of
--- versions; a record an upload brought back from an ended sequence is filtered out by its
--- generation.
-CREATE INDEX shared_records_by_version ON shared_records (account_id, version);
+-- versions. A record written here is of the current sequence, so its version is a `seq` of
+-- it; a record an upload brought back from an ended sequence is not (Dispatch wire 7.4.14),
+-- and is left out, so a page never passes over uploads that share its versions.
+CREATE INDEX shared_records_by_version ON shared_records (account_id, version)
+    WHERE NOT from_upload;
+-- The generations the kept write proofs name (Dispatch wire 3.3 "Service keys"): one lookup
+-- per generation of the sequence, however many records each holds.
+CREATE INDEX shared_records_by_generation ON shared_records (account_id, generation)
+    WHERE NOT from_upload;
 -- A list leaves deleted records out and shows only those whose read_scope the reader holds:
 -- the index holds the live records only, with their read_scope and key, so a page chooses
 -- its keys from the index alone, passing over the records the reader can't read without
@@ -419,6 +425,9 @@ CREATE TABLE claim_entries (
 );
 -- A feed page reads the documents still current among the seqs it covers.
 CREATE INDEX claim_entries_by_seq ON claim_entries (account_id, seq);
+-- The generations the entry proofs name (Dispatch wire 3.3 "Service keys"): one lookup per
+-- generation of the sequence.
+CREATE INDEX claim_entries_by_generation ON claim_entries (account_id, generation);
 
 -- Each peer has one admission row (Dispatch wire 7.4.6). A reply has either
 -- an app writer or the hash of the invitation that first granted it.
@@ -480,6 +489,10 @@ CREATE INDEX batches_by_last_seq ON batches (account_id, last_seq);
 -- The batch records whose proofs are gone, by their last `seq`: the sweep deletes those whose
 -- stubs are all dropped by a range scan that reads none whose proofs are still kept.
 CREATE INDEX batches_spent ON batches (account_id, last_seq) WHERE proofs IS NULL;
+-- The generations the batch proofs kept for retries name (Dispatch wire 3.3 "Service keys";
+-- 6.4 step 5): one lookup per generation of the sequence.
+CREATE INDEX batches_proofs_by_generation ON batches (account_id, generation)
+    WHERE proofs IS NOT NULL;
 
 -- What GET /apps reports of each app beyond its row (Dispatch wire 7.4.12): the data epoch of
 -- the first identity.json that listed each app, where its keys_through starts. Written when

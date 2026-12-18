@@ -1404,6 +1404,60 @@ async fn test_store_kept_proof_generations_leave_out_uploaded_records() {
 }
 
 #[tokio::test]
+async fn test_store_kept_proof_generations_name_each_generation_once() {
+    // A key change in place keeps every proof, so they name generations from the start of the
+    // sequence to the current one (Dispatch spec 12.5; Dispatch wire 3.3 "Service keys"):
+    // each is named once, ascending. A batch whose proofs are gone and a generation with no
+    // proof kept name none.
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    let statements = [
+        "UPDATE accounts SET generation = 4, sequence_from = 1 WHERE id = $1",
+        // Records written under generations 1 and 3, two of each.
+        "INSERT INTO shared_records (account_id, key, collection, read_scope, write_scopes, \
+         permanent, generation, version, application_generation, application_seq, \
+         application_item_hash, deleted, value_bytes, writer, cert, op, proof) \
+         SELECT $1, decode(lpad(to_hex(i), 64, '0'), 'hex'), decode(repeat('01', 32), 'hex'), \
+         'tasks', '{tasks}', false, g, i, 1, i, decode(repeat('02', 32), 'hex'), false, 0, \
+         decode(repeat('03', 16), 'hex'), '\\x', '\\x', '\\x' \
+         FROM (VALUES (1, 1), (2, 1), (3, 3), (4, 3)) AS r (i, g)",
+        // Batch proofs kept under generation 1, and gone under generation 2.
+        "INSERT INTO batches (account_id, batch_id, ops_hash, proofs, at_ms, generation, \
+         first_seq, last_seq) \
+         SELECT $1, decode(lpad(to_hex(i), 32, '0'), 'hex'), decode(repeat('04', 32), 'hex'), \
+         p, 0, g, i, i \
+         FROM (VALUES (1, 1, '\\x5b5d'::BYTEA), (2, 1, '\\x5b5d'), (3, 2, NULL)) AS r (i, g, p)",
+        // A live claim's entries under generation 3.
+        "INSERT INTO claims (account_id, claim_key, state, tombstone, open_owners) \
+         VALUES ($1, decode(repeat('05', 32), 'hex'), '\\x00', false, '{}')",
+        "INSERT INTO claim_entries (account_id, claim_key, step, generation, seq, op, proof) \
+         SELECT $1, decode(repeat('05', 32), 'hex'), i, 3, 10 + i, '\\x', '\\x' \
+         FROM generate_series(0, 1) AS i",
+    ];
+    for statement in statements {
+        sqlx::query(statement)
+            .bind(ID_A)
+            .execute(&mut conn)
+            .await
+            .expect(statement);
+    }
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    assert_eq!(
+        txn.kept_proof_generations().await.expect("generations"),
+        (vec![1, 3], vec![1, 3])
+    );
+    drop(txn);
+}
+
+#[tokio::test]
 async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
     // Each sweep takes at most the bound it is given, the oldest first, and leaves the rest
     // for a later run: a run stopped after any of them leaves only rows a later one takes
