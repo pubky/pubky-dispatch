@@ -1898,6 +1898,51 @@ impl ScriptedDispatch {
         self.inject_entries(keys, Some(keys.app_id_bytes()), vec![(conditions, kind)])
     }
 
+    /// The app `keys` signs a batch of `kinds` at the generation followed: its signed
+    /// operations, for [`ScriptedDispatch::send_batch`].
+    ///
+    /// # Errors
+    ///
+    /// When the batch doesn't sign.
+    #[cfg(test)]
+    pub(crate) fn app_batch(
+        &self,
+        keys: &AppKeys,
+        kinds: Vec<OpKind>,
+    ) -> Result<Vec<SignedDoc>, ScriptError> {
+        let inner = self.lock();
+        let ops = sign_batch(
+            keys,
+            &inner.identity.public(),
+            Some(keys.app_id_bytes()),
+            inner.tip.generation,
+            random_batch_id()?,
+            kinds.into_iter().map(|kind| (vec![], kind)).collect(),
+        )?;
+        Ok(ops.iter().map(|op| op.signed().clone()).collect())
+    }
+
+    /// App `app` sends the batch `signed`, the first time or again, as an app whose answer was
+    /// lost does: the answer's status and body. The account's sweeps run first, as before any
+    /// own app's request (Dispatch wire 6.4 steps 5 and 6, 9.1).
+    ///
+    /// # Errors
+    ///
+    /// When the script fails, such as a proof that doesn't sign.
+    #[cfg(test)]
+    pub(crate) fn send_batch(
+        &self,
+        app: [u8; 16],
+        signed: &[SignedDoc],
+    ) -> Result<Answer, ScriptError> {
+        let mut inner = self.lock();
+        inner.sweep_chain();
+        inner.sweep_batch_proofs();
+        let answer = inner.submit(Some(app), signed, None)?;
+        inner.settle_mark();
+        Ok(answer)
+    }
+
     fn inject(
         &self,
         writer: &impl Signs,
