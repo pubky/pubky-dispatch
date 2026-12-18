@@ -36,7 +36,7 @@ use super::batch::OpBatch;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::records::KeptOp;
-use super::state::{Tx, key};
+use super::state::{Tx, decode, key};
 use super::writer_certs::WriterCertCache;
 use super::{App, AppError};
 use crate::client::answers::{ChainItem, ClaimAnswer};
@@ -407,12 +407,76 @@ fn followed(kept: &KeptClaim, now: u64) -> bool {
     deletable.is_none_or(|from| now < from)
 }
 
+/// Whether the `attempt` `entry` on the claim `kept` holds is refused at `reference`, the
+/// service time its send was checked at ([`App::settled_refusal`]) (Dispatch spec 10.2;
+/// Dispatch wire 6.8 "Pinned deadline and evidence": the evidence shows the obligation
+/// done, so the app doesn't attempt it again).
+///
+/// Refused while the kept view is a finished SETTLED claim with a `done` attempt, and its
+/// bound hasn't passed: the bound [`App::prune_claim_evidence`] drops the evidence at, or
+/// for evidence kept for good with a pinned deadline (an early pin), the pin plus the
+/// reconciliation window. Entries the app keeps of other claims under the key, its own or
+/// other apps', change nothing: the evidence shows this obligation done. Not refused: a
+/// pin to "none" with no time known, as a refusal always has an end.
+///
+/// # Errors
+///
+/// A kept view that doesn't read, or that is of another claim key: the attempt isn't
+/// sent.
+pub(crate) fn settled_attempt_refusal(
+    entry: &ClaimEntry,
+    kept: &KeptClaim,
+    reference: u64,
+) -> Result<Option<Refusal>, AppError> {
+    let view = kept.view()?;
+    if view.claim_key != entry.claim_key {
+        return Err(AppError::InvalidData(
+            "Dispatch wire 6.8: the claim view kept under a key is of another claim".into(),
+        ));
+    }
+    let done = view.attempts.iter().any(|a| a.outcome == Outcome::Done);
+    if !finished(&view) || !done {
+        return Ok(None);
+    }
+    let until = keep_until(&view, kept.own_deadline, kept.evidence_time_ms()).or_else(|| {
+        pin_of(&view)
+            .flatten()
+            .map(|p| p.saturating_add(RECONCILIATION_MS))
+    });
+    Ok(until
+        .is_some_and(|until| until >= reference)
+        .then_some(Refusal::ClaimAlreadySettled {
+            claim_key: entry.claim_key,
+        }))
+}
+
+/// Whether [`App::prune_claim_evidence`] drops the evidence `kept` holds at `horizon`: a
+/// finished or failed claim past the bound it keeps it to (Dispatch spec 10.2).
+fn expired(kept: &KeptClaim, horizon: u64) -> bool {
+    kept.view().is_ok_and(|view| {
+        finished_or_failed(&view)
+            && keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
+                .is_some_and(|until| until < horizon)
+    })
+}
+
 fn finished_or_failed(view: &ClaimView) -> bool {
     let resolved = view
         .attempts
         .iter()
         .all(|a| matches!(a.outcome, Outcome::Done | Outcome::Failed));
     !view.attempts.is_empty() && resolved
+}
+
+/// The `attempt` entries among `kinds`.
+fn attempts<'a>(kinds: &'a [&'a OpKind]) -> impl Iterator<Item = ClaimEntry> + 'a {
+    kinds.iter().filter_map(|kind| match kind {
+        OpKind::Claim(fields) => fields
+            .check()
+            .ok()
+            .filter(|entry| matches!(entry.kind, EntryKind::Attempt { .. })),
+        _ => None,
+    })
 }
 
 impl App {
@@ -422,6 +486,103 @@ impl App {
         claim_key: &[u8; 32],
     ) -> Result<Option<KeptClaim>, AppError> {
         self.reader().get(&claim_key_of(claim_key)).await
+    }
+
+    /// The refusal of an `attempt` among `kinds` on a claim the app keeps as finished
+    /// SETTLED ([`settled_attempt_refusal`]); any one refuses the whole send. Called where a
+    /// send has made sure of its service time, after the read it may take
+    /// ([`App::stamp_service_time`], [`App::fresh_service_time`]), so the judgement adds no
+    /// request: without a verified service time nothing is refused. `staged` are writes of
+    /// a read not committed yet, which the app's state shows after the store.
+    pub(crate) async fn settled_refusal(
+        &self,
+        kinds: &[&OpKind],
+        staged: &[crate::store::Write],
+    ) -> Result<Option<Refusal>, AppError> {
+        #[cfg(test)]
+        if tests::GATE_OFF.with(std::cell::Cell::get) {
+            return Ok(None);
+        }
+        let Some(reference) = self.evidence_reference() else {
+            return Ok(None);
+        };
+        for entry in attempts(kinds) {
+            let key = claim_key_of(&entry.claim_key);
+            // Judged on the claim as the read staged it and as the store holds it: a claim
+            // read a receive step asked for commits at once, under a view an earlier item
+            // of the page staged.
+            let mut records = vec![self.staged_get(staged, &key).await?];
+            if !staged.is_empty() {
+                records.push(self.reader().get_raw(key.as_bytes()).await?);
+            }
+            for bytes in records.into_iter().flatten() {
+                if let Some(refusal) = settled_attempt_refusal(&entry, &decode(&bytes)?, reference)?
+                {
+                    return Ok(Some(refusal));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Into `tx`, a read's staged writes, put back each SETTLED claim record the store holds
+    /// that a staged view not SETTLED would replace: a claim read a receive step asked for
+    /// committed it under the page's view, and a SETTLED view is never replaced by one that
+    /// isn't (Dispatch spec 10.2; Dispatch wire 6.8).
+    pub(crate) async fn keep_settled_views(&self, tx: &mut Tx) -> Result<(), AppError> {
+        // The last write staged under each claim key is what the commit leaves.
+        let mut staged = std::collections::BTreeMap::new();
+        for write in tx.pending_writes() {
+            match write {
+                crate::store::Write::Put { ns, key, value } if *ns == self.ns => {
+                    staged.insert(key.clone(), Some(value.clone()));
+                }
+                crate::store::Write::Delete { ns, key } if *ns == self.ns => {
+                    staged.insert(key.clone(), None);
+                }
+                _ => {}
+            }
+        }
+        let settled = |bytes: &[u8]| {
+            decode::<KeptClaim>(bytes)
+                .ok()
+                .and_then(|kept| kept.view().ok())
+                .is_some_and(|view| view.status == ClaimStatus::Settled)
+        };
+        for (key, value) in staged {
+            let (Ok(key), Some(value)) = (String::from_utf8(key), value) else {
+                continue;
+            };
+            if key.starts_with(CLAIM_PREFIX)
+                && !settled(&value)
+                && let Some(stored) = self.reader().get_raw(key.as_bytes()).await?
+                && settled(&stored)
+            {
+                tx.put_raw(&key, stored)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn staged_get(
+        &self,
+        staged: &[crate::store::Write],
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        match super::context::pending_app_get(staged, &self.ns, key.as_bytes()) {
+            Some(value) => Ok(value),
+            None => self.reader().get_raw(key.as_bytes()).await,
+        }
+    }
+
+    /// The time the app judges its claim evidence at (Dispatch wire 6.8 "Pinned deadline and
+    /// evidence"): the highest verified service time, at most the device clock plus 24
+    /// hours; `None` without a verified service time.
+    pub(crate) fn evidence_reference(&self) -> Option<u64> {
+        self.state.service_time.map(|t| {
+            t.highest_ms
+                .min(self.now().saturating_add(SERVICE_AHEAD_BOUND_MS))
+        })
     }
 
     /// The evidence the app keeps for `claim_key`.
@@ -1071,24 +1232,13 @@ impl App {
     pub async fn prune_claim_evidence(&mut self) -> Result<u64, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let Some(service) = self.state.service_time.map(|t| t.highest_ms) else {
+            let Some(horizon) = self.evidence_reference() else {
                 return Ok(0);
             };
-            let horizon = service.min(self.now().saturating_add(SERVICE_AHEAD_BOUND_MS));
             let mut tx = self.tx()?;
             let mut dropped = 0u64;
             for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
-                let Ok(view) = kept.view() else {
-                    continue;
-                };
-                if !finished_or_failed(&view) {
-                    continue;
-                }
-                let Some(until) = keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
-                else {
-                    continue;
-                };
-                if until < horizon {
+                if expired(&kept, horizon) {
                     let claim_key = unb64_array::<32>(&rest)
                         .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
                     tx.delete(&claim_key_of(&claim_key))?;
@@ -1313,6 +1463,28 @@ impl App {
             observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
         });
+        // This app's own attempt entry, from its send's answer or the feed, past the bound
+        // the app keeps the evidence it holds to, starts the record again: that evidence is
+        // what pruning drops at the same time, and kept, a SETTLED view of the claim deleted
+        // would take this attempt's deadline and refuse its own retry
+        // ([`settled_attempt_refusal`]). Inside the bound the evidence is kept: a kept batch
+        // sent again, which no refusal stops, is answered with an entry the app may hold a
+        // later SETTLED view over. The entries stay as they are.
+        let own_attempt = matches!(entry.kind, EntryKind::Attempt { .. })
+            && SignedOp::peek(op).is_ok_and(|op| op.body().app_id == Some(self.app_id()));
+        if own_attempt
+            && self
+                .evidence_reference()
+                .is_some_and(|horizon| expired(&kept, horizon))
+        {
+            kept = KeptClaim {
+                view: Value::Null,
+                settled_proof: None,
+                last_entry_ms: None,
+                observed_at_ms: None,
+                own_deadline: kept.own_deadline,
+            };
+        }
         let held = (kept.view.clone(), kept.settled_proof.clone());
         let held_view = kept.view();
         let held_settled = held_view
@@ -1371,8 +1543,14 @@ pub fn claim_conflict(error: &AppError) -> Option<ClaimView> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Turns [`settled_attempt_refusal`] off, so a test can run the same steps as the
+        /// client without it.
+        pub(crate) static GATE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     use pubky_dispatch_core::claims::{AttemptView, ClaimStatus};
 
     const DAY: u64 = 86_400_000;

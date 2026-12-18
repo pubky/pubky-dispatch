@@ -222,6 +222,9 @@ enum Sent {
     Quota,
     /// Refused for good, with the error code: the entry is stored and passed.
     Refused(String),
+    /// Not sent, for an attempt on a claim the app keeps as settled
+    /// ([`super::claims::settled_attempt_refusal`]): the entry is stored and passed.
+    Settled,
     /// Too large for the app to keep before it sends it: nothing was kept or sent, and the
     /// entry is stored and passed.
     TooLarge,
@@ -2179,6 +2182,13 @@ impl App {
                     self.effect_refused(entry, &received, stored, Some(code), read)?;
                     return Ok(Step::Pass);
                 }
+                Sent::Settled => {
+                    let stored =
+                        self.park(entry, &received.plaintext, ParkReason::Refused, read)?;
+                    self.effect_refused(entry, &received, stored, None, read)?;
+                    self.flush_settled(read).await?;
+                    return Ok(Step::Pass);
+                }
                 // A first send isn't a resend; the entry was stored if it ever is.
                 Sent::Uncertain => return Ok(Step::Pass),
             }
@@ -2367,6 +2377,17 @@ impl App {
         // brought one; a retry of an entry stored locally may come before it, and reads
         // one, so an effect is never kept while the service can't be reached.
         self.fresh_service_time().await?;
+        // At that time, an effect with an attempt on a claim the app keeps as settled isn't
+        // signed, kept or sent (Dispatch wire 6.8): its entry is stored and passed in one
+        // commit with the page so far ([`App::flush_settled`]).
+        let kinds: Vec<&OpKind> = effect.ops.iter().map(|(_, kind)| kind).collect();
+        if self
+            .settled_refusal(&kinds, read.tx.pending_writes())
+            .await?
+            .is_some()
+        {
+            return Ok(Sent::Settled);
+        }
         let batch = self.sign_ops(effect.ops, cursor_to)?;
         let pending = PendingEffect {
             body: batch.body().to_vec(),
@@ -2421,6 +2442,23 @@ impl App {
         self.state.pending_effect = Some(pending.clone());
         self.commit(tx).await?;
         self.run_effect(pending, &batch, false).await
+    }
+
+    /// The read so far, with the entry of an effect refused for an attempt on a claim the
+    /// app keeps as settled stored and passed ([`super::claims::settled_attempt_refusal`]),
+    /// committed as the service's answer to a sent effect would be: with the service time
+    /// the app holds, which the read's transaction may hold older, and with each SETTLED
+    /// claim record a view the read staged would replace put back
+    /// ([`App::keep_settled_views`]). The read goes on in a new transaction.
+    async fn flush_settled(&mut self, read: &mut Read) -> Result<(), AppError> {
+        self.keep_settled_views(&mut read.tx).await?;
+        if let Some(time) = &self.state.service_time {
+            read.tx.put(key::SERVICE_TIME, time)?;
+        }
+        let tx = std::mem::replace(&mut read.tx, Tx::new(&self.ns));
+        self.commit(tx).await?;
+        read.tx = self.tx()?;
+        Ok(())
     }
 
     /// Send a kept effect and commit its outcome: what its operations settle (a record
@@ -2752,6 +2790,13 @@ impl App {
         if !self.answer_decides(Some(pending.kept_ms)) {
             return self.effect_uncertain(&pending).await;
         }
+        // An effect kept with an attempt on a claim the app keeps as settled at that time,
+        // whatever kept it, isn't sent again: it may have been applied, so its entry is
+        // stored as uncertain (Dispatch wire 6.8).
+        let kinds: Vec<&OpKind> = batch.ops().iter().map(|op| &op.body().kind).collect();
+        if self.settled_refusal(&kinds, &[]).await?.is_some() {
+            return self.effect_uncertain(&pending).await;
+        }
         if super::batch_generation(&batch).is_some_and(|g| g < self.state.meta.generation) {
             return self.resend_earlier_effect(pending, &batch).await;
         }
@@ -2770,8 +2815,10 @@ impl App {
             | Sent::Quota
             | Sent::Refused(_)
             | Sent::Uncertain
-            // Only a first send that can't be kept is too large; a kept effect was kept.
-            | Sent::TooLarge => {}
+            // Only a first send that can't be kept is too large, or not kept for a claim
+            // kept as settled; a kept effect was kept.
+            | Sent::TooLarge
+            | Sent::Settled => {}
         }
         Ok(())
     }
