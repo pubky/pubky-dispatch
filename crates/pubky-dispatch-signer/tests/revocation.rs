@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use common::*;
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StateStore, WriteBatch};
-use pubky_dispatch_client::testing::Fault as DispatchFault;
+use pubky_dispatch_client::testing::{
+    DISPATCH_ORIGIN, Fault as DispatchFault, Router, ScriptedDispatch,
+};
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::AppRequestStep;
@@ -23,7 +25,8 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_signer::Alert;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
-    CertChange, RecordsDiscarded, Refusal, Signer, SignerError, SignerStatus, UserConfirmed,
+    CertChange, KeyRecoveryConfirmed, RecordsDiscarded, Refusal, Signer, SignerError, SignerStatus,
+    UserConfirmed,
 };
 use serde_json::Value;
 
@@ -2924,4 +2927,147 @@ async fn test_revocation_restore_refuses_a_same_epoch_version_that_moves_no_time
     )
     .await;
     assert!(restored > 0, "no stop left the correction's flow stored");
+}
+
+/// For each commit in turn, the records `setup` leaves are opened on a store that stops after
+/// it, and `flow` runs; then the records are opened again, on the same transport, and
+/// `finish` runs, as a restart would. Each time, `check` must hold. Runs until `flow` goes
+/// through with no stop, and returns how many stops it covered.
+async fn each_stop(
+    setup: impl AsyncFn(&World) -> (Arc<MemoryStore>, Option<Arc<Router>>, [u8; 16]),
+    flow: impl AsyncFn(&World, &mut Signer),
+    finish: impl AsyncFn(&World, &mut Signer),
+    check: impl Fn(&World, &Signer, [u8; 16]),
+) -> u64 {
+    for n in 1..=40 {
+        let world = World::new();
+        let (memory, router, id) = setup(&world).await;
+        let env = |store: Arc<dyn StateStore>| {
+            let mut env = world.env(store);
+            if let Some(router) = &router {
+                env.transport = router.clone();
+            }
+            env
+        };
+        let store = Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(n)));
+        let mut signer = Signer::open(env(store.clone()), world.keyring())
+            .await
+            .unwrap();
+        flow(&world, &mut signer).await;
+        let stopped = store.stopped();
+        drop(signer);
+        let mut signer = Signer::open(env(memory), world.keyring()).await.unwrap();
+        finish(&world, &mut signer).await;
+        check(&world, &signer, id);
+        if !stopped {
+            return n;
+        }
+    }
+    panic!("the flow never went through");
+}
+
+/// Whether `doc` distrusts `id` from [`EARLIER`].
+fn carries_earlier(doc: &IdentityDoc, id: [u8; 16]) -> bool {
+    doc.body()
+        .removed
+        .iter()
+        .any(|r| r.app_id == id && r.distrust_from == EARLIER)
+}
+
+/// A recovery with the key alone, in place: the survey, then the restore under it.
+async fn recover_with_the_key(signer: &mut Signer) {
+    if let Ok(shown) = signer.survey_key_recovery().await {
+        let _ = signer
+            .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn test_revocation_key_recovery_carries_an_earlier_time() {
+    // An earlier time is owed for a removed app when the backup is lost, and the user recovers
+    // with the key alone, in place. The recovery's version carries the earlier time, and the
+    // Dispatch takes it, also when the recovery stops after any of its commits and goes on
+    // after a restart (Dispatch spec 12.2, 12.8).
+    let covered = each_stop(
+        async |world| {
+            let (_, memory, id, _) = owing_an_earlier_time(world, false).await;
+            world
+                .homeserver
+                .files
+                .lock()
+                .unwrap()
+                .remove(SIGNER_BACKUP_PATH);
+            (memory, None, id)
+        },
+        async |_, signer| recover_with_the_key(signer).await,
+        async |_, signer| {
+            if signer.resume().await.is_err() || signer.status() != SignerStatus::Signing {
+                recover_with_the_key(signer).await;
+            }
+        },
+        |world, signer, id| {
+            let held = world.dispatch.identity_doc().unwrap();
+            assert!(carries_earlier(&held, id), "{:?}", held.body().removed);
+            assert_eq!(held.body().signer, signer.install_id());
+            assert_eq!(signer.status(), SignerStatus::Signing);
+        },
+    )
+    .await;
+    assert!(covered > 1);
+}
+
+/// The service at `origin` the signer recovers at, and a router to it and the lost one.
+fn recovery_service(world: &World, origin: &str) -> (Arc<ScriptedDispatch>, Arc<Router>) {
+    let service =
+        ScriptedDispatch::unenrolled_at(&world.key, [0x5e; 32], Arc::clone(&world.clock), origin);
+    let router = Arc::new(Router::new());
+    router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
+    router.add_dispatch(origin, &service);
+    (service, router)
+}
+
+const RECOVERY_ORIGIN: &str = "https://recovery.example";
+
+#[tokio::test]
+async fn test_revocation_provider_loss_carries_an_earlier_time() {
+    // An earlier time is owed for a removed app when the service is declared lost, at another
+    // service and at the same one. The recovery's version carries the earlier time, and the
+    // service takes it, also when the recovery stops after any of its commits and goes on
+    // after a restart (Dispatch spec 12.2, 12.6 step 1).
+    for origin in [RECOVERY_ORIGIN, DISPATCH_ORIGIN] {
+        let services = std::sync::Mutex::new(Vec::new());
+        let covered = each_stop(
+            async |world| {
+                let (_, memory, id, _) = owing_an_earlier_time(world, false).await;
+                let (service, router) = recovery_service(world, RECOVERY_ORIGIN);
+                if origin == RECOVERY_ORIGIN {
+                    router.remove(DISPATCH_ORIGIN);
+                }
+                services.lock().unwrap().push(service);
+                (memory, Some(router), id)
+            },
+            async |_, signer| {
+                let _ = signer.declare_provider_loss(origin, confirmed()).await;
+            },
+            async |_, signer| {
+                if signer.resume().await.is_err() || signer.status() != SignerStatus::Signing {
+                    let _ = signer.declare_provider_loss(origin, confirmed()).await;
+                }
+            },
+            |world, signer, id| {
+                let held = if origin == RECOVERY_ORIGIN {
+                    services.lock().unwrap().last().unwrap().identity_doc()
+                } else {
+                    world.dispatch.identity_doc()
+                }
+                .unwrap();
+                assert_eq!(held.body().recovery_from, Some(held.generation() - 1));
+                assert!(carries_earlier(&held, id), "{:?}", held.body().removed);
+                assert_eq!(signer.status(), SignerStatus::Signing, "{origin}");
+            },
+        )
+        .await;
+        assert!(covered > 1, "{origin}");
+    }
 }
