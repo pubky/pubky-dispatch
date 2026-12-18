@@ -244,7 +244,7 @@ impl SignerEnvironment {
 pub async fn shutdown_sqlite_signers(store_dir: String) -> Result<(), SignerFfiError> {
     runtime::refuse_reentry()?;
     validate_store_dir(&store_dir)?;
-    runtime::run(async move {
+    runtime::run(move || async move {
         let until = tokio::time::Instant::now() + SHUTDOWN_WAIT;
         // On a thread of its own: never behind blocking threads that other work holds.
         let slot_dir =
@@ -282,7 +282,7 @@ pub async fn checkpoint_sqlite_store(
     validate_store_dir(&store_dir)?;
     let tracked = Tracked::new();
     let store_key_vault = runtime::OffWorkers::new(store_key_vault);
-    runtime::run(async move {
+    runtime::run(move || async move {
         runtime::blocking(move || {
             let tracked = tracked;
             let checkpointed = checkpoint_tracked(&tracked, store_dir, store_key_vault);
@@ -364,7 +364,7 @@ pub(crate) async fn bind_signer_sqlite<C: StoreCall>(
     let environment = runtime::OffWorkers::new(environment);
     let store_key_vault = runtime::OffWorkers::new(store_key_vault);
     let vault = runtime::OffWorkers::new(vault);
-    runtime::run(async move {
+    runtime::run(move || async move {
         let slot_dir = runtime::blocking(move || {
             #[cfg(test)]
             tests::hold_resolving(&store_dir);

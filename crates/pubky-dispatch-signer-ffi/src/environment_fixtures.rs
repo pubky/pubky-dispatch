@@ -241,7 +241,7 @@ mod hosts {
         path: String,
         bytes: Vec<u8>,
     ) -> Result<HomeserverTrip, SignerFfiError> {
-        runtime::run(async move {
+        runtime::run(move || async move {
             check_file_size(bytes.len()).map_err(Homeserver)?;
             let home = session(
                 Arc::from(homeserver),

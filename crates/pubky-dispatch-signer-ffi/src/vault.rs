@@ -161,7 +161,7 @@ async fn bind_keyring(
 async fn run_vault_call<T: Send + 'static>(
     call: impl FnOnce() -> Result<T, KeyError> + Send + 'static,
 ) -> Result<T, SignerFfiError> {
-    runtime::run(async move { Ok(runtime::blocking(call).await??) }).await
+    runtime::run(move || async move { Ok(runtime::blocking(call).await??) }).await
 }
 
 /// An identity's public key and access to its host vault (Dispatch spec 13.3).

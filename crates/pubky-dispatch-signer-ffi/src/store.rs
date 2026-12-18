@@ -563,9 +563,11 @@ fn host_writes(batch: WriteBatch) -> Vec<StoreWrite> {
 #[uniffi::export]
 pub async fn release_owed_locks(store: Box<dyn HostStore>) -> Result<(), StoreFailure> {
     let host: Arc<dyn HostStore> = Arc::from(store);
-    runtime::run(async move { runtime::blocking(move || release_owed_now(host.as_ref())).await })
-        .await
-        .unwrap_or_else(|error| Err(not_run(&error)))
+    runtime::run(
+        move || async move { runtime::blocking(move || release_owed_now(host.as_ref())).await },
+    )
+    .await
+    .unwrap_or_else(|error| Err(not_run(&error)))
 }
 
 /// The store's reading of a call the bindings' runtime didn't carry out: one that never

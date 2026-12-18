@@ -90,6 +90,8 @@ mod alerts;
 #[cfg(feature = "test-fixtures")]
 mod app_fixtures;
 mod approval;
+#[cfg(test)]
+mod caller_stack;
 mod environment;
 #[cfg(feature = "test-fixtures")]
 mod environment_fixtures;
