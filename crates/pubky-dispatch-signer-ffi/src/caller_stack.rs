@@ -272,7 +272,8 @@ fn probe(name: &str, stack: usize) -> Option<()> {
             block_on(release_owed_locks(store.boxed())).unwrap();
         })),
         // The lifecycle a host runs first on its own store, from a process whose runtime
-        // isn't built yet: each call on a thread of its own of `stack` bytes.
+        // isn't built yet: each call on a thread of its own of `stack` bytes. With the test
+        // fixtures, a restore from the signer backup onto a new store ends it.
         "host_store_lifecycle" => {
             let call = |step: &str, work: Box<dyn FnOnce() + Send>| on_thread(step, stack, work);
             let (first, again, surveying) = (env.clone(), env.clone(), env.clone());
@@ -311,7 +312,11 @@ fn probe(name: &str, stack: usize) -> Option<()> {
                 "open_keyring",
                 Box::new(move || drop(block_on(open_keyring(vault.boxed())).unwrap())),
             );
+            #[cfg(feature = "test-fixtures")]
+            restore_from_backup(stack, false);
         }
+        #[cfg(feature = "test-fixtures")]
+        "restore_signer_from_backup" => restore_from_backup(stack, false),
         _ => return sqlite_probe(name, &host, stack),
     }
     Some(())
@@ -395,7 +400,8 @@ fn sqlite_probe(name: &str, host: &Host, stack: usize) -> Option<()> {
                 block_on(checkpoint_sqlite_store(store_dir, key_vault.boxed())).unwrap();
             }));
         }
-        // The lifecycle a host runs first, from a process whose runtime isn't built yet:
+        // The lifecycle a host runs first, from a process whose runtime isn't built yet, a
+        // restore from the signer backup ending it with the test fixtures:
         // each call on a thread of its own of `stack` bytes.
         "sqlite_lifecycle" => {
             let call = |step: &str, work: Box<dyn FnOnce() + Send>| on_thread(step, stack, work);
@@ -438,7 +444,11 @@ fn sqlite_probe(name: &str, host: &Host, stack: usize) -> Option<()> {
                 "open_keyring",
                 Box::new(move || drop(block_on(open_keyring(vault.boxed())).unwrap())),
             );
+            #[cfg(feature = "test-fixtures")]
+            restore_from_backup(stack, true);
         }
+        #[cfg(feature = "test-fixtures")]
+        "restore_signer_sqlite_from_backup" => restore_from_backup(stack, true),
         _ => return None,
     }
     Some(())
@@ -478,7 +488,61 @@ fn exports() -> Vec<&'static str> {
             "checkpoint_sqlite_store",
         ]);
     }
+    if cfg!(feature = "test-fixtures") {
+        names.push("restore_signer_from_backup");
+        if cfg!(feature = "sqlite-store") {
+            names.push("restore_signer_sqlite_from_backup");
+        }
+    }
     names
+}
+
+/// A restore from the signer backup that succeeds, on a thread of `stack` bytes: a signing
+/// install backs itself up through the scripted service, out of the measure, and the signer
+/// is restored onto a new store, the built-in one with `on_sqlite`.
+#[cfg(feature = "test-fixtures")]
+fn restore_from_backup(stack: usize, on_sqlite: bool) {
+    protocol::sample().unwrap();
+    let vault = Vault::seeded();
+    let home = Box::new(Arc::new(Home::default()));
+    let service = crate::FixtureService::new(vec![0x42; 32], home).unwrap();
+    let (enrolling, id) = (service.clone(), vault.clone());
+    on_thread("set-up", SET_UP_STACK, move || {
+        let create =
+            enrolling.create_signer(id.boxed(), MemoryHost::default().boxed(), ORIGIN.into());
+        let signer = block_on(create).unwrap();
+        block_on(signer.resume()).unwrap();
+        block_on(signer.shutdown()).unwrap();
+    });
+    let confirmed = UserConfirmation::ShownAndConfirmed;
+    if !on_sqlite {
+        on_thread("restore_signer_from_backup", stack, move || {
+            let restore =
+                service.restore_signer(vault.boxed(), MemoryHost::default().boxed(), confirmed);
+            let restored = block_on(restore).unwrap();
+            assert_eq!(restored.status().unwrap(), crate::SignerStatus::Signing);
+            block_on(restored.shutdown()).unwrap();
+        });
+        return;
+    }
+    #[cfg(feature = "sqlite-store")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("restored").to_string_lossy().into_owned();
+        on_thread("restore_signer_sqlite_from_backup", stack, move || {
+            // What `restore_signer_sqlite` runs, in the scripted service's environment.
+            let restore = crate::sqlite_store::bind_signer_sqlite(
+                service.signer_env_factory(),
+                store_dir,
+                Vault::default().boxed(),
+                vault.boxed(),
+                crate::restore::restore_new(confirmed),
+            );
+            let restored = block_on(restore).unwrap();
+            assert_eq!(restored.status().unwrap(), crate::SignerStatus::Signing);
+            block_on(restored.shutdown()).unwrap();
+        });
+    }
 }
 
 /// Whether the probe `name` ends well on a thread of `stack` bytes, run in a child process of
