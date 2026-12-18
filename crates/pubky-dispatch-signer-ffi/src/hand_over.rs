@@ -957,14 +957,18 @@ pub(crate) mod tests {
         short.pop();
         let mut stale_bundle = app_keys(0);
         stale_bundle[63] ^= 1;
+        let mut stale_signing = app_keys(0);
+        stale_signing[0] ^= 1;
         let cases = [
             (TestVault::empty(), KeyFailure::Missing),
             (TestVault::failing(), KeyFailure::Vault),
             (TestVault::holding(short), KeyFailure::Malformed),
             // The other joined app's keys aren't the certificate's app's.
             (TestVault::holding(app_keys(1)), KeyFailure::Mismatch),
-            // Nor is the app's signing seed with another bundle secret.
+            // Nor is the app's signing seed with another bundle secret, or its bundle secret
+            // with another signing seed: each key is compared on its own.
             (TestVault::holding(stale_bundle), KeyFailure::Mismatch),
+            (TestVault::holding(stale_signing), KeyFailure::Mismatch),
         ];
         for (app_keys_vault, expected) in cases {
             let store = MemoryHost::default();
