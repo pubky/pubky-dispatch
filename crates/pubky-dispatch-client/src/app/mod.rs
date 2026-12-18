@@ -423,6 +423,9 @@ pub struct AppBackup {
     meta: Meta,
     keys: AppKeys,
     cert: SignedDoc,
+    /// A replaced certificate with `claims.write`, for historical claim evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cert_evidence: Option<SignedDoc>,
     /// The record the app presents, which may be one the Dispatch hasn't accepted yet.
     record: SignedDoc,
     /// The newest record the Dispatch accepted from the app (`record/accepted`), apart from
@@ -1862,6 +1865,7 @@ impl App {
             meta: state.meta.clone(),
             keys: state.keys.clone(),
             cert: state.cert.signed().clone(),
+            cert_evidence: None,
             record: state.record.clone(),
             accepted: state.accepted.clone(),
             naming: state.naming.clone(),
@@ -2169,6 +2173,7 @@ impl App {
             }
         }
         backup.cert_refused = self.state.cert_refused.clone();
+        backup.cert_evidence = reader.get(writer_certs::REPLACED_CERT).await?;
         let carried = send::carried_outbox(reader).await?;
         backup.held_messages = send::held_messages_of(reader, self.now())
             .await?
@@ -2622,6 +2627,23 @@ impl App {
             {
                 return Err(invalid("its certificate isn't its keys'"));
             }
+            let backup_historical = match &backup.cert_evidence {
+                Some(signed) => {
+                    let historical = AppCert::verify(signed, &meta.identity)
+                        .map_err(|_| invalid("its historical certificate doesn't verify"))?;
+                    if historical.app_id() != meta.app_id
+                        || historical.signing_key() != backup.keys.signing_public()
+                        || historical.bundle_key() != backup.keys.bundle_public()
+                        || !historical.has_permission(Permission::ClaimsWrite)
+                    {
+                        return Err(invalid(
+                            "its historical certificate isn't its keys' claims.write certificate",
+                        ));
+                    }
+                    Some(historical)
+                }
+                None => None,
+            };
             let mut carried_ids = BTreeSet::new();
             for item in &backup.outbox {
                 if !carried_ids.insert(item.msg_id()) || !item.is_own(&meta, &cert) {
@@ -2954,6 +2976,24 @@ impl App {
             let cert_refused = match live_refused {
                 Some(live) if same_installation => Some(live),
                 _ => backup.cert_refused.clone(),
+            };
+            let live_historical = if same_installation {
+                old.get::<SignedDoc>(writer_certs::REPLACED_CERT)
+                    .await?
+                    .and_then(|signed| AppCert::verify(&signed, &meta.identity).ok())
+                    .filter(|historical| {
+                        historical.app_id() == meta.app_id
+                            && historical.signing_key() == backup.keys.signing_public()
+                            && historical.bundle_key() == backup.keys.bundle_public()
+                            && historical.has_permission(Permission::ClaimsWrite)
+                    })
+            } else {
+                None
+            };
+            let historical = match (live_historical, backup_historical) {
+                (Some(live), Some(backup)) if live.issued_at() > backup.issued_at() => Some(live),
+                (Some(live), None) => Some(live),
+                (_, backup) => backup,
             };
             let mut newer_held = None;
             if same_installation {
@@ -3552,6 +3592,9 @@ impl App {
                 // place, wins.
                 if let Some(hash) = cert_refused.as_ref() {
                     tx.put(key::CERT_REFUSED, hash)?;
+                }
+                if let Some(historical) = historical {
+                    tx.put(writer_certs::REPLACED_CERT, historical.signed())?;
                 }
                 if let Some(generation) = finished_list_upload {
                     tx.put(recovery::lists::FINISHED, &generation)?;
