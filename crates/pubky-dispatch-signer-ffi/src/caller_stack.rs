@@ -10,9 +10,9 @@
 
 use crate::test_host::MemoryHost;
 use crate::{
-    HomeserverFailure, HostHomeserver, HostSecret, HostVault, SignerEnvironment, TransportOptions,
-    UserConfirmation, VaultAddOutcome, VaultFailure, create_keyring, open_keyring, protocol,
-    release_owed_locks, shutdown_signers,
+    HomeserverFailure, HostHomeserver, HostSecret, HostVault, RefusalKind, SignerEnvironment,
+    SignerFfiError, SignerStatus, TransportOptions, UserConfirmation, VaultAddOutcome,
+    VaultFailure, create_keyring, open_keyring, protocol, release_owed_locks, shutdown_signers,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -70,6 +70,15 @@ fn on_thread<T: Send + 'static>(
         .unwrap()
         .join()
         .unwrap()
+}
+
+/// The kind of refusal `result` is: any other answer fails the probe, naming it.
+fn refusal<T>(result: Result<T, SignerFfiError>) -> RefusalKind {
+    match result {
+        Err(SignerFfiError::Refused { kind, .. }) => kind,
+        Err(other) => panic!("not a refusal: {other:?}"),
+        Ok(_) => panic!("not refused"),
+    }
 }
 
 #[derive(Clone, Default)]
@@ -168,16 +177,20 @@ impl Host {
 /// builds it, and the set-up and the clean-up run out of the measure. An export a host can't
 /// reach in this build, or a name no export has, is `None`.
 fn probe(name: &str, stack: usize) -> Option<()> {
+    if name == "deeper_than_its_thread" {
+        // Before any set-up, so the failing child leaves nothing behind.
+        on_thread(name, stack, || {
+            let frame = std::hint::black_box([1u8; 2 * GUARDED_STACK]);
+            assert_eq!(frame[std::hint::black_box(0)], 1);
+        });
+        return Some(());
+    }
     let host = Host::new();
     let env = host.env.clone();
     let (vault, store) = (host.vault.clone(), host.store.clone());
     let set_up = |call: Box<dyn FnOnce() + Send>| on_thread("set-up", SET_UP_STACK, call);
     let measured = |call: Box<dyn FnOnce() + Send>| on_thread(name, stack, call);
     match name {
-        "deeper_than_its_thread" => measured(Box::new(|| {
-            let frame = std::hint::black_box([1u8; 2 * GUARDED_STACK]);
-            assert_eq!(frame[std::hint::black_box(0)], 1);
-        })),
         "create_keyring" => measured(Box::new(move || {
             block_on(create_keyring(Vault::default().boxed())).unwrap();
         })),
@@ -199,7 +212,9 @@ fn probe(name: &str, stack: usize) -> Option<()> {
         "create_signer" => measured(Box::new(move || {
             let signer =
                 block_on(env.create_signer(vault.boxed(), store.boxed(), ORIGIN.into())).unwrap();
-            drop(block_on(signer.shutdown()));
+            // No service here: a new install enrolls.
+            assert_eq!(signer.status().unwrap(), SignerStatus::Enrolling);
+            block_on(signer.shutdown()).unwrap();
         })),
         "open_signer" => {
             let (opening, held) = (env.clone(), store.clone());
@@ -212,7 +227,9 @@ fn probe(name: &str, stack: usize) -> Option<()> {
             let vault = host.vault.clone();
             measured(Box::new(move || {
                 let signer = block_on(opening.open_signer(vault.boxed(), held.boxed())).unwrap();
-                drop(block_on(signer.shutdown()));
+                // No service here: a new install enrolls.
+                assert_eq!(signer.status().unwrap(), SignerStatus::Enrolling);
+                block_on(signer.shutdown()).unwrap();
             }));
         }
         "restore_signer" => measured(Box::new(move || {
@@ -221,14 +238,12 @@ fn probe(name: &str, stack: usize) -> Option<()> {
                 store.boxed(),
                 UserConfirmation::ShownAndConfirmed,
             );
-            drop(block_on(restore));
+            // No backup on the Homeserver: the refusal, after the backup's read.
+            assert_eq!(refusal(block_on(restore)), RefusalKind::NoBackup);
         })),
         "survey_key_recovery_new" => measured(Box::new(move || {
-            drop(block_on(env.survey_key_recovery_new(
-                vault.boxed(),
-                store.boxed(),
-                None,
-            )));
+            let survey = env.survey_key_recovery_new(vault.boxed(), store.boxed(), None);
+            assert_eq!(refusal(block_on(survey)), RefusalKind::KeyRecovery);
         })),
         "drop_signer" => {
             let signer = on_thread("set-up", SET_UP_STACK, move || {
@@ -246,7 +261,8 @@ fn probe(name: &str, stack: usize) -> Option<()> {
             let mut create =
                 Box::pin(env.create_signer(vault.boxed(), store.boxed(), ORIGIN.into()));
             let waker = Waker::noop();
-            let _ = create.as_mut().poll(&mut Context::from_waker(waker));
+            let polled = create.as_mut().poll(&mut Context::from_waker(waker));
+            assert!(polled.is_pending());
             drop(create);
         })),
         "signer_call" | "shutdown" => {
@@ -297,11 +313,8 @@ fn probe(name: &str, stack: usize) -> Option<()> {
             call(
                 "survey_key_recovery_new",
                 Box::new(move || {
-                    drop(block_on(surveying.survey_key_recovery_new(
-                        id.boxed(),
-                        fresh.boxed(),
-                        None,
-                    )));
+                    let survey = surveying.survey_key_recovery_new(id.boxed(), fresh.boxed(), None);
+                    assert_eq!(refusal(block_on(survey)), RefusalKind::KeyRecovery);
                 }),
             );
             call(
@@ -313,11 +326,9 @@ fn probe(name: &str, stack: usize) -> Option<()> {
                 Box::new(move || drop(block_on(open_keyring(vault.boxed())).unwrap())),
             );
             #[cfg(feature = "test-fixtures")]
-            restore_from_backup(stack, false);
+            fixture_probe("restore_signer_from_backup", stack);
         }
-        #[cfg(feature = "test-fixtures")]
-        "restore_signer_from_backup" => restore_from_backup(stack, false),
-        _ => return sqlite_probe(name, &host, stack),
+        _ => return sqlite_probe(name, &host, stack).or_else(|| fixture_probe(name, stack)),
     }
     Some(())
 }
@@ -357,39 +368,46 @@ fn sqlite_probe(name: &str, host: &Host, stack: usize) -> Option<()> {
                 ORIGIN.into(),
             );
             let signer = block_on(create).unwrap();
-            drop(block_on(signer.shutdown()));
+            // No service here: a new install enrolls.
+            assert_eq!(signer.status().unwrap(), SignerStatus::Enrolling);
+            block_on(signer.shutdown()).unwrap();
         })),
         "open_signer_sqlite" => {
             created();
             measured(Box::new(move || {
                 let open = env.open_signer_sqlite(vault.boxed(), store_dir, key_vault.boxed());
                 let signer = block_on(open).unwrap();
-                drop(block_on(signer.shutdown()));
+                // No service here: a new install enrolls.
+                assert_eq!(signer.status().unwrap(), SignerStatus::Enrolling);
+                block_on(signer.shutdown()).unwrap();
             }));
         }
         "restore_signer_sqlite" => measured(Box::new(move || {
-            drop(block_on(env.restore_signer_sqlite(
+            let restore = env.restore_signer_sqlite(
                 vault.boxed(),
                 store_dir,
                 key_vault.boxed(),
                 UserConfirmation::ShownAndConfirmed,
-            )));
+            );
+            assert_eq!(refusal(block_on(restore)), RefusalKind::NoBackup);
         })),
         "restore_signer_over_unusable_sqlite" => measured(Box::new(move || {
-            drop(block_on(env.restore_signer_over_unusable_sqlite(
+            let restore = env.restore_signer_over_unusable_sqlite(
                 vault.boxed(),
                 store_dir,
                 key_vault.boxed(),
                 RecordsDiscardedConfirmation::ShownAndConfirmed,
-            )));
+            );
+            assert_eq!(refusal(block_on(restore)), RefusalKind::NotSetUp);
         })),
         "survey_key_recovery_new_sqlite" => measured(Box::new(move || {
-            drop(block_on(env.survey_key_recovery_new_sqlite(
+            let survey = env.survey_key_recovery_new_sqlite(
                 vault.boxed(),
                 store_dir,
                 key_vault.boxed(),
                 None,
-            )));
+            );
+            assert_eq!(refusal(block_on(survey)), RefusalKind::KeyRecovery);
         })),
         "shutdown_sqlite_signers" => measured(Box::new(move || {
             block_on(shutdown_sqlite_signers(store_dir)).unwrap();
@@ -428,12 +446,13 @@ fn sqlite_probe(name: &str, host: &Host, stack: usize) -> Option<()> {
             call(
                 "survey_key_recovery_new_sqlite",
                 Box::new(move || {
-                    drop(block_on(fresh.env.survey_key_recovery_new_sqlite(
+                    let survey = fresh.env.survey_key_recovery_new_sqlite(
                         fresh.vault.boxed(),
                         fresh.store_dir.clone(),
                         fresh.key_vault.boxed(),
                         None,
-                    )));
+                    );
+                    assert_eq!(refusal(block_on(survey)), RefusalKind::KeyRecovery);
                 }),
             );
             call(
@@ -445,10 +464,8 @@ fn sqlite_probe(name: &str, host: &Host, stack: usize) -> Option<()> {
                 Box::new(move || drop(block_on(open_keyring(vault.boxed())).unwrap())),
             );
             #[cfg(feature = "test-fixtures")]
-            restore_from_backup(stack, true);
+            fixture_probe("restore_signer_sqlite_from_backup", stack);
         }
-        #[cfg(feature = "test-fixtures")]
-        "restore_signer_sqlite_from_backup" => restore_from_backup(stack, true),
         _ => return None,
     }
     Some(())
@@ -489,7 +506,13 @@ fn exports() -> Vec<&'static str> {
         ]);
     }
     if cfg!(feature = "test-fixtures") {
-        names.push("restore_signer_from_backup");
+        names.extend([
+            "review",
+            "restore_signer_from_backup",
+            "restore_signer_over_unusable",
+            "recover",
+            "recover_over_unusable",
+        ]);
         if cfg!(feature = "sqlite-store") {
             names.push("restore_signer_sqlite_from_backup");
         }
@@ -497,62 +520,113 @@ fn exports() -> Vec<&'static str> {
     names
 }
 
-/// A restore from the signer backup that succeeds, on a thread of `stack` bytes: a signing
-/// install backs itself up through the scripted service, out of the measure, and the signer
-/// is restored onto a new store, the built-in one with `on_sqlite`.
+/// An export that needs a signing install backed up through the scripted service first, on a
+/// thread of `stack` bytes; the set-up and the clean-up run out of the measure. Each ends
+/// well: a restore, from the signer backup or over records it proves unusable, a recovery
+/// with the identity key alone, and a review of an app's request.
 #[cfg(feature = "test-fixtures")]
-fn restore_from_backup(stack: usize, on_sqlite: bool) {
-    protocol::sample().unwrap();
-    let vault = Vault::seeded();
-    let home = Box::new(Arc::new(Home::default()));
-    let service = crate::FixtureService::new(vec![0x42; 32], home).unwrap();
-    let (enrolling, id) = (service.clone(), vault.clone());
-    on_thread("set-up", SET_UP_STACK, move || {
-        let create =
-            enrolling.create_signer(id.boxed(), MemoryHost::default().boxed(), ORIGIN.into());
-        let signer = block_on(create).unwrap();
-        block_on(signer.resume()).unwrap();
+fn fixture_probe(name: &str, stack: usize) -> Option<()> {
+    use crate::restore::tests::{CONFIRMED, DISCARDED, Home, Vault as Seeded, damage, enrolled};
+    use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+
+    let set_up = |call: Box<dyn FnOnce() + Send>| on_thread("set-up", SET_UP_STACK, call);
+    let measured = |call: Box<dyn FnOnce() + Send>| on_thread(name, stack, call);
+    let signing = |signer: Arc<crate::Signer>| {
+        assert_eq!(signer.status().unwrap(), SignerStatus::Signing);
         block_on(signer.shutdown()).unwrap();
+    };
+    let home = Home::default();
+    let enrolling = home.clone();
+    let (service, old, host) = on_thread("set-up", SET_UP_STACK, move || {
+        block_on(enrolled(&enrolling))
     });
-    let confirmed = UserConfirmation::ShownAndConfirmed;
-    if !on_sqlite {
-        on_thread("restore_signer_from_backup", stack, move || {
+    if name == "review" {
+        let request = crate::fixture_sample_app_request(true).unwrap();
+        let reviewing = old.clone();
+        measured(Box::new(move || {
+            let review = reviewing.review(request.request, request.auth, request.auth_secret);
+            block_on(review).unwrap();
+        }));
+        set_up(Box::new(move || block_on(old.shutdown()).unwrap()));
+        return Some(());
+    }
+    set_up(Box::new(move || block_on(old.shutdown()).unwrap()));
+    match name {
+        "restore_signer_from_backup" => measured(Box::new(move || {
             let restore =
-                service.restore_signer(vault.boxed(), MemoryHost::default().boxed(), confirmed);
-            let restored = block_on(restore).unwrap();
-            assert_eq!(restored.status().unwrap(), crate::SignerStatus::Signing);
-            block_on(restored.shutdown()).unwrap();
-        });
-        return;
+                service.restore_signer(Box::new(Seeded), MemoryHost::default().boxed(), CONFIRMED);
+            signing(block_on(restore).unwrap());
+        })),
+        "restore_signer_over_unusable" => {
+            damage(&host);
+            measured(Box::new(move || {
+                let restore =
+                    service.restore_signer_over_unusable(Box::new(Seeded), host.boxed(), DISCARDED);
+                signing(block_on(restore).unwrap());
+            }));
+        }
+        "recover" | "recover_over_unusable" => {
+            // With no signer backup, the identity key alone recovers.
+            home.take(SIGNER_BACKUP_PATH).unwrap();
+            let over = name == "recover_over_unusable";
+            let store = if over {
+                damage(&host);
+                host
+            } else {
+                MemoryHost::default()
+            };
+            let recovery = on_thread("set-up", SET_UP_STACK, move || {
+                block_on(service.survey_key_recovery_new(Box::new(Seeded), store.boxed(), None))
+                    .unwrap()
+            });
+            measured(Box::new(move || {
+                let recovered = if over {
+                    block_on(recovery.recover_over_unusable(Vec::new(), DISCARDED))
+                } else {
+                    block_on(recovery.recover(Vec::new(), CONFIRMED))
+                };
+                signing(recovered.unwrap());
+            }));
+        }
+        #[cfg(feature = "sqlite-store")]
+        "restore_signer_sqlite_from_backup" => {
+            let dir = tempfile::tempdir().unwrap();
+            let store_dir = dir.path().join("restored").to_string_lossy().into_owned();
+            measured(Box::new(move || {
+                // What `restore_signer_sqlite` runs, in the scripted service's environment.
+                let restore = crate::sqlite_store::bind_signer_sqlite(
+                    service.signer_env_factory(),
+                    store_dir,
+                    Vault::default().boxed(),
+                    Box::new(Seeded),
+                    crate::restore::restore_new(CONFIRMED),
+                );
+                signing(block_on(restore).unwrap());
+            }));
+        }
+        _ => return None,
     }
-    #[cfg(feature = "sqlite-store")]
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let store_dir = dir.path().join("restored").to_string_lossy().into_owned();
-        on_thread("restore_signer_sqlite_from_backup", stack, move || {
-            // What `restore_signer_sqlite` runs, in the scripted service's environment.
-            let restore = crate::sqlite_store::bind_signer_sqlite(
-                service.signer_env_factory(),
-                store_dir,
-                Vault::default().boxed(),
-                vault.boxed(),
-                crate::restore::restore_new(confirmed),
-            );
-            let restored = block_on(restore).unwrap();
-            assert_eq!(restored.status().unwrap(), crate::SignerStatus::Signing);
-            block_on(restored.shutdown()).unwrap();
-        });
-    }
+    Some(())
+}
+
+#[cfg(not(feature = "test-fixtures"))]
+fn fixture_probe(_: &str, _: usize) -> Option<()> {
+    None
 }
 
 /// Whether the probe `name` ends well on a thread of `stack` bytes, run in a child process of
 /// this test binary; else the child's last words, which name the thread that overflowed.
 fn passes(name: &str, stack: usize) -> Result<(), String> {
     let probe_test = format!("{}::test_caller_stack_probe", module_path_in_crate());
+    passes_in(&probe_test, name, stack)
+}
+
+/// As [`passes`], with the child running the test `probe_test`.
+fn passes_in(probe_test: &str, name: &str, stack: usize) -> Result<(), String> {
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", &probe_test, "--test-threads=1"])
+        .args(["--ignored", "--exact", probe_test, "--test-threads=1"])
         .env(PROBE, format!("{name}={stack}"))
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -567,15 +641,40 @@ fn passes(name: &str, stack: usize) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let read = |stream: Option<&mut dyn std::io::Read>| {
+        let mut said = String::new();
+        if let Some(stream) = stream {
+            let _ = stream.read_to_string(&mut said);
+        }
+        said
+    };
+    let out = read(
+        child
+            .stdout
+            .as_mut()
+            .map(|out| out as &mut dyn std::io::Read),
+    );
+    let err = read(
+        child
+            .stderr
+            .as_mut()
+            .map(|err| err as &mut dyn std::io::Read),
+    );
     if status.success() {
-        return Ok(());
+        // A filter that matched no test would pass too: the child must have run the probe.
+        return if out.contains("1 passed; 0 failed") {
+            Ok(())
+        } else {
+            Err(format!("the probe test didn't run: {out}"))
+        };
     }
-    let mut said = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut said);
+    // An overflow aborts the child, and only its stderr says so; a panic is in the output
+    // the test harness kept, after the line that names where it happened.
+    let mut lines: Vec<&str> = err.lines().filter(|line| !line.is_empty()).collect();
+    if let Some(at) = out.lines().position(|line| line.contains("panicked at")) {
+        lines.extend(out.lines().skip(at).take(4));
     }
-    let lines: Vec<&str> = said.lines().filter(|line| !line.is_empty()).collect();
-    let last = &lines[lines.len().saturating_sub(2)..];
+    let last = &lines[lines.len().saturating_sub(4)..];
     Err(format!("{status}: {}", last.join(" / ")))
 }
 
@@ -644,4 +743,11 @@ fn test_caller_stack_probe_reports_an_overflow() {
     // overflow of the thread named after it, and the test run itself goes on.
     let said = passes("deeper_than_its_thread", GUARDED_STACK).unwrap_err();
     assert!(said.contains("caller deeper_than_its_thread"), "{said}");
+}
+
+#[test]
+fn test_caller_stack_probe_that_never_ran_fails() {
+    // A child whose filter names no test exits well without running a probe: that is no pass.
+    let said = passes_in("no_such_test", "create_keyring", GUARDED_STACK).unwrap_err();
+    assert!(said.contains("didn't run"), "{said}");
 }
