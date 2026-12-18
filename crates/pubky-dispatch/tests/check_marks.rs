@@ -562,6 +562,43 @@ async fn test_check_marks_reports_a_fork_past_the_mark() {
 }
 
 #[tokio::test]
+async fn test_check_marks_reports_a_fork_at_a_stub_chained_before_a_key_change() {
+    // A key change in place continued alice's sequence under generation 2, and her mark names
+    // a position of generation 2 at a stub chained under generation 1 with another chain
+    // hash: a fork, as the service and the check judge it (Dispatch spec 12.5; wire 7.3,
+    // Table 1).
+    let Some(replay) = replay().await else { return };
+    serve_alice(&replay).await;
+    let alice = alice_id();
+    write(
+        &replay.db,
+        &format!("UPDATE accounts SET generation = 2 WHERE id = '{alice}'"),
+    )
+    .await;
+    mark_anew(&replay, &alice, 2, 1, 9).await;
+    let at = ms(&item_time(&vectors("chain.json")["items"][1]));
+    let answer = replay
+        .service
+        .handle(signer_request(
+            "GET",
+            &format!("/v1/{alice}/allow"),
+            Vec::new(),
+            at,
+        ))
+        .await;
+    assert_eq!(answer.status, 503);
+    let body: serde_json::Value = serde_json::from_slice(&answer.body).expect("json");
+    assert_eq!(body["current"]["reason"], "fork", "{body}");
+    let report = check(&replay, false).await;
+    let line = find(&report.accounts, &alice);
+    assert_eq!(
+        (line.state, line.head_seq, line.mark_seq),
+        (MarkState::Fork, Some(2), Some(1))
+    );
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_check_marks_reports_unreadable_mark_without_an_account() {
     let Some(replay) = replay().await else { return };
     let id = alice_id();

@@ -254,6 +254,16 @@ pub enum StoreError {
 }
 
 /// PostgreSQL's code for a lock that wasn't free within `lock_timeout`.
+/// The chain hash of the stub the account `$1` holds at the position `($2, $3)`: the one at
+/// `seq` `$3` in the sequence that generation `$2` belongs to, chained at or before it. The
+/// current sequence's chain is keyed by `seq` (Dispatch spec 12.5; wire 3.3): a key change in
+/// place continues it, so a position taken under a later generation of the sequence names a
+/// stub chained under an earlier one. A generation outside the account's sequence names no
+/// stub it holds (Dispatch wire 7.3, Table 1).
+const STUB_AT: &str = "SELECT c.chain_hash FROM chain_items c JOIN accounts a ON a.id = c.account_id \
+     WHERE c.account_id = $1 AND c.seq = $3 AND c.generation <= $2 \
+     AND a.sequence_from <= $2 AND a.generation >= $2";
+
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 
 /// Whether an answer of `ERROR` severity (`error`) with SQLSTATE `code` proves nothing was
@@ -573,23 +583,21 @@ impl Store {
 
     /// The chain hash of the stub account `id` still holds at `generation` and `seq`, if it
     /// holds one: where it does, a state past the mark with another hash there is a fork
-    /// (Dispatch wire 7.3, Table 1).
+    /// (Dispatch wire 7.3, Table 1). The stub may have been chained under an earlier
+    /// generation of the sequence, which a key change in place continued.
     pub async fn stub_hash_at(
         &self,
         id: &str,
         generation: u64,
         seq: u64,
     ) -> Result<Option<[u8; 32]>, StoreError> {
-        let hash: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT chain_hash FROM chain_items WHERE account_id = $1 AND generation = $2 \
-             AND seq = $3",
-        )
-        .bind(id)
-        .bind(to_db(generation, "generation")?)
-        .bind(to_db(seq, "seq")?)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(StoreError::from_db)?;
+        let hash: Option<Vec<u8>> = sqlx::query_scalar(STUB_AT)
+            .bind(id)
+            .bind(to_db(generation, "generation")?)
+            .bind(to_db(seq, "seq")?)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(StoreError::from_db)?;
         hash.map(|hash| {
             <[u8; 32]>::try_from(hash.as_slice()).map_err(|_| StoreError::Corrupt("chain_hash"))
         })
@@ -660,7 +668,7 @@ impl Store {
     }
 
     /// The first `steps` entries of claim `claim_key` at account `id`, by step, read without
-    /// the account's lock (Dispatch wire 7.4.8): entries never change once written.
+    /// the account's lock or an account-generation check (Dispatch wire 7.4.8).
     pub async fn claim_entries_before(
         &self,
         id: &str,
@@ -668,6 +676,29 @@ impl Store {
         steps: u64,
     ) -> Result<Vec<StoredClaimEntry>, StoreError> {
         ops::claim_entries_before(&self.pool, id, claim_key, steps).await
+    }
+
+    /// The first `steps` entries of claim `claim_key` at account `id`, `generation` and
+    /// `created_at_ms`, by step, read without the account's lock (Dispatch wire 7.4.8). `None`
+    /// when the account no longer has that creation time, or `generation` is no longer in its
+    /// sequence, which a key change in place continues (Dispatch spec 12.5).
+    pub async fn claim_entries_before_at_generation(
+        &self,
+        id: &str,
+        claim_key: &[u8; 32],
+        steps: u64,
+        generation: u64,
+        created_at_ms: u64,
+    ) -> Result<Option<Vec<StoredClaimEntry>>, StoreError> {
+        ops::claim_entries_before_at_generation(
+            &self.pool,
+            id,
+            claim_key,
+            steps,
+            generation,
+            created_at_ms,
+        )
+        .await
     }
 
     /// Read a feed page of account `id` from one snapshot, without the account's lock

@@ -632,6 +632,197 @@ async fn test_approval_of_a_listed_app_with_its_keys_renews_its_certificate() {
 }
 
 #[tokio::test]
+async fn test_completed_renewal_approval_replay_requires_new_consent() {
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let renewal = App::with_keys(app.keys, &["notes"], None, [10; 32]);
+    let review = signer.review(&renewal.request, &renewal.auth).unwrap();
+    let consent: pubky_dispatch_signer::ApprovalConsent =
+        serde_json::from_slice(&serde_json::to_vec(&review.consent()).unwrap()).unwrap();
+    let review = consent
+        .apply_to(signer.review(&renewal.request, &renewal.auth).unwrap())
+        .unwrap();
+    let issued = signer.approve(review.clone()).await.unwrap();
+    let document = signer.identity_doc().unwrap().unwrap();
+    let certificates = signer.certificates().unwrap();
+
+    let repeated = signer.approve(review.clone()).await.unwrap();
+    assert_eq!(repeated, issued);
+    assert_eq!(
+        signer.identity_doc().unwrap().unwrap().signed(),
+        document.signed()
+    );
+    assert_eq!(signer.certificates().unwrap(), certificates);
+    assert_eq!(
+        signer.approved(&issued.request).unwrap(),
+        Some(issued.clone())
+    );
+
+    signer.claim_delivered(&issued.request).await.unwrap();
+    assert!(signer.approved(&issued.request).unwrap().is_none());
+    let completed = signer.identity_doc().unwrap().unwrap();
+    let certificate = completed.listed_cert(&id).unwrap();
+    assert_eq!(
+        signer.approve(review).await.unwrap_err(),
+        Refusal::ApprovalChanged.into()
+    );
+    let after_replay = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(after_replay.signed(), completed.signed());
+    assert_eq!(after_replay.listed_cert(&id), Some(certificate));
+    assert_eq!(signer.certificates().unwrap(), certificates);
+    assert!(signer.approved(&issued.request).unwrap().is_none());
+
+    let fresh = signer.review(&renewal.request, &renewal.auth).unwrap();
+    assert_eq!(
+        consent.apply_to(fresh.clone()).unwrap_err(),
+        Refusal::ApprovalChanged.into()
+    );
+    // A consent without the listed certificate it renews doesn't read.
+    let mut legacy = serde_json::to_value(&consent).unwrap();
+    legacy.as_object_mut().unwrap().remove("listed_cert");
+    assert!(serde_json::from_value::<pubky_dispatch_signer::ApprovalConsent>(legacy).is_err());
+    assert_eq!(
+        signer.identity_doc().unwrap().unwrap().signed(),
+        completed.signed()
+    );
+    assert_eq!(signer.certificates().unwrap(), certificates);
+    assert!(signer.approved(&issued.request).unwrap().is_none());
+
+    let fresh = signer.review(&renewal.request, &renewal.auth).unwrap();
+    let renewed = signer.approve(fresh).await.unwrap();
+    let current = signer.identity_doc().unwrap().unwrap();
+    let current_certificate = current.listed_cert(&id).unwrap();
+    assert_ne!(current_certificate, certificate);
+    assert_eq!(renewed.request, issued.request);
+    assert_ne!(renewed.claim, issued.claim);
+    assert_eq!(
+        signer.approved(&issued.request).unwrap(),
+        Some(renewed.clone())
+    );
+    let claim = ApprovalClaim::from_plaintext(&renewed.claim).unwrap();
+    let json = claim.verify(&world.key.public(), &renewal.auth).unwrap();
+    let request = AppRequest::verify(&renewal.request).unwrap();
+    let read = Approval::read(
+        json,
+        &request,
+        &world.key.public(),
+        &renewal.keys.bundle_secret(),
+        &|scope: &str| scope == "notes",
+    )
+    .unwrap();
+    assert_eq!(read.cert.hash(), current_certificate);
+    assert_eq!(read.identity.signed(), current.signed());
+}
+
+#[tokio::test]
+async fn test_approval_consent_of_a_first_approval_writes_no_listed_cert_as_null() {
+    // A first approval renews no certificate: its consent writes that as `null`, so every
+    // member is present and the consent reads back in a format that doesn't name them; one
+    // without the member doesn't read.
+    let world = World::new();
+    let (signer, _) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    assert!(!review.renews);
+    let consent = review.consent();
+    let json = serde_json::to_value(&consent).unwrap();
+    assert_eq!(json.get("listed_cert"), Some(&serde_json::Value::Null));
+    let read: pubky_dispatch_signer::ApprovalConsent =
+        serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(read, consent);
+    let mut without = json;
+    without.as_object_mut().unwrap().remove("listed_cert");
+    assert!(serde_json::from_value::<pubky_dispatch_signer::ApprovalConsent>(without).is_err());
+}
+
+#[tokio::test]
+async fn test_approval_resumed_after_the_user_reduced_the_scopes_keeps_them_reduced() {
+    // A renewing approval adds a scope, but its claim never reached the app. The user then
+    // takes that scope away, and the host restarts and resumes the saved approval: the
+    // certificate it would renew was replaced, so the saved choice no longer applies, and
+    // the scope stays removed (Dispatch spec 12.1).
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let wider = App::with_keys(app.keys, &["notes", "notes_tags"], None, [10; 32]);
+    let hash = AppRequest::verify(&wider.request).unwrap().hash();
+    let host = HostApprovals::default();
+    Box::pin(host_example::approve_app(
+        &mut signer,
+        &host,
+        &wider.request,
+        &wider.auth,
+        async |review| {
+            assert!(review.renews);
+            Ok(true)
+        },
+        async |_, _| Err("relay is unavailable".into()),
+        async |_, _| panic!("grant preceded relay"),
+    ))
+    .await
+    .unwrap_err();
+    assert!(signer.approved(&hash).unwrap().is_some());
+    let scopes_of = |signer: &Signer| {
+        let listed = signer
+            .identity_doc()
+            .unwrap()
+            .unwrap()
+            .listed_cert(&id)
+            .unwrap();
+        signer
+            .certificates()
+            .unwrap()
+            .into_iter()
+            .find(|cert| cert.hash() == listed)
+            .unwrap()
+            .scopes()
+            .to_vec()
+    };
+    assert_eq!(scopes_of(&signer), ["notes", "notes_tags"]);
+    signer
+        .renew(
+            id,
+            pubky_dispatch_signer::CertChange {
+                scopes: Some(vec!["notes".into()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(scopes_of(&signer), ["notes"]);
+    let reduced = signer.identity_doc().unwrap().unwrap();
+    drop(signer);
+    let mut signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    let error = Box::pin(host_example::resume_approval(
+        &mut signer,
+        &host,
+        &hash,
+        async |_, _| panic!("no claim for the saved choice"),
+        async |_, _| panic!("no grant for the saved choice"),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<SignerError>(),
+        Some(&SignerError::Refused(Refusal::ApprovalChanged))
+    );
+    assert!(host.record.borrow().is_none());
+    assert_eq!(
+        signer.identity_doc().unwrap().unwrap().signed(),
+        reduced.signed()
+    );
+    assert_eq!(scopes_of(&signer), ["notes"]);
+    assert!(signer.approved(&hash).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn test_approval_renewing_a_listed_app_holds_its_claim_until_published() {
     // The renewing version couldn't be published: the claim was committed with it, and is
     // released only once a later run has published it, as for every approval.
