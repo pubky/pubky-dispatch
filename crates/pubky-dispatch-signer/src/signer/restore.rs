@@ -33,13 +33,13 @@
 //! written"). Records behind their own newer version, or an install another took over from,
 //! are restored in place this way.
 
-use pubky_dispatch_client::ClientError;
 use pubky_dispatch_client::client::answers::AppsAnswer;
 use pubky_dispatch_client::store::OwnedStoreHandle;
+use pubky_dispatch_client::{ClientError, StoreError};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
-    IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH, SignerBackup, app_record_path,
+    IDENTITY_PATH, IdentityDoc, RemovedApp, SIGNER_BACKUP_PATH, SignerBackup, app_record_path,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -100,6 +100,33 @@ pub(super) fn backup_refused(error: &SignerError) -> bool {
         error,
         SignerError::Refused(Refusal::NoBackup | Refusal::UnreadableBackup | Refusal::StaleBackup)
     )
+}
+
+/// Whether `error`, met restoring from a backup in the place of a key recovery pending on
+/// this store, may pass when the same call is made again, so that it is the error and the
+/// recovery is kept as it was (Dispatch spec 12.8): a read at the Homeserver or the
+/// service, which the recovery needs too, the identity key, a document from the network
+/// that doesn't verify, or the store failing in a way a retry may pass. The rest refuse the
+/// restore by a rule that holds on every call, and the recovery goes on past them.
+pub(super) fn backup_unknown(error: &SignerError) -> bool {
+    match error {
+        SignerError::Homeserver(_)
+        | SignerError::Key(_)
+        | SignerError::Dispatch(_)
+        | SignerError::InvalidData(_)
+        | SignerError::HandedOver { .. } => true,
+        // Not writes over the store's sizes, refused however often they are sent, nor a
+        // stored value that is corrupt.
+        SignerError::Store(error) => {
+            !matches!(error, StoreError::TooLarge { .. } | StoreError::Corrupt)
+        }
+        SignerError::Refused(_)
+        | SignerError::Protocol(_)
+        | SignerError::Records(_)
+        | SignerError::StoredData(_)
+        | SignerError::NotNamed { .. }
+        | SignerError::Alarm(_) => false,
+    }
 }
 
 // A missing copy in readable current state is different from a copy whose evidence was lost.
@@ -979,7 +1006,9 @@ impl Signer {
     /// With the user's [`KeyRecoveryConfirmed`] in `confirmed`, a backup that is missing,
     /// unreadable or stale is recovered from with the key alone instead
     /// ([`Signer::survey_key_recovery`]), and such a recovery in progress goes on with it; a
-    /// backup the Dispatch's copy matches is restored from as without it.
+    /// backup the Dispatch's copy matches is restored from as without it. Over a recovery in
+    /// progress, that backup is restored from in its place when the recovery's own survey is
+    /// the one confirmed and shows it matching, keeping what that survey keeps removed.
     pub async fn restore(&mut self, confirmed: impl Into<RestoreConfirmed>) -> Result<IdentityDoc> {
         self.refresh().await?;
         let key = confirmed.into().0;
@@ -991,7 +1020,7 @@ impl Signer {
             return Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into());
         }
         if let (Some(key), Some(Flow::KeyRecover { .. })) = (&key, &self.flow) {
-            return Box::pin(self.continue_key_recovery(key.clone())).await;
+            return Box::pin(self.restore_or_key_recovery(key.clone())).await;
         }
         check_local_restore(
             &self.state,
@@ -1085,16 +1114,19 @@ impl Signer {
                 return Err(error.into());
             }
         };
-        Box::pin(self.restore_from_copy(view, answer, local, serving)).await
+        Box::pin(self.restore_from_copy(view, answer, local, serving, &[])).await
     }
 
     /// Restore the opened backup against the answer authenticated for its original account.
+    /// In a key recovery's place, `earlier` holds the times its survey picked to distrust the
+    /// apps the version removes from, earlier than its `removed` entries' (Dispatch spec 12.8).
     pub(super) async fn restore_from_copy(
         &mut self,
         view: BackupView,
         answer: AppsAnswer,
         mut local: Option<RestoreLocal>,
         serving: Option<[u8; 32]>,
+        earlier: &[RemovedApp],
     ) -> Result<IdentityDoc> {
         let identity = self.state.identity;
         let doc = view.identity_doc.clone();
@@ -1119,6 +1151,7 @@ impl Signer {
             held.as_ref(),
             true,
         )?;
+        state.earlier_distrust.extend_from_slice(earlier);
         let kept = local.as_ref().and_then(|local| local.state.as_ref());
         // A backup written mid-recovery holds the recovery's version, which the service it
         // names doesn't hold yet: the recovery is in progress again, delivered first, and

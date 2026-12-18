@@ -64,7 +64,9 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::clients::{RequestClient, Target};
-use super::restore::{KeptCopy, RestoreLocal, check_local_restore, no_copy, restored_alerts};
+use super::restore::{
+    KeptCopy, RestoreLocal, backup_unknown, check_local_restore, no_copy, restored_alerts,
+};
 use super::revocation::UserConfirmed;
 use super::{CAP_HEADROOM, Signer, SignerEnv, enrollment_limit, gate};
 use crate::alert::Alert;
@@ -119,6 +121,18 @@ pub struct KeyRecoverySurvey {
     /// For a provider loss, what it read, which the declaration acts on.
     carried: Option<Carried>,
     digest: [u8; 32],
+}
+
+/// The backup `sources` opened, when `plan`'s survey shows it matching the service's copy, for
+/// the account and generation that copy is at: the backup a restore takes in place of a first
+/// enrollment or a recovery with the key alone (Dispatch spec 12.8).
+fn matching_backup(sources: &PublishedCopies, plan: &KeyPlan) -> Option<BackupView> {
+    let view = sources.opened.as_ref()?.as_ref()?;
+    (plan.survey.backup == BackupFound::Matches
+        && view.account_created == plan.created
+        && view.identity_doc.inbox() == plan.copy.inbox()
+        && view.identity_doc.generation() == plan.copy.generation())
+    .then(|| view.clone())
 }
 
 /// What a provider loss's survey read ([`LossPlan`]), carried to the declaration with the
@@ -281,7 +295,7 @@ struct PublishedCopies {
 }
 
 /// A survey, with what the recovery signs on.
-struct KeyPlan {
+pub(super) struct KeyPlan {
     survey: KeyRecoverySurvey,
     observation: AccountObservation,
     created: u64,
@@ -562,14 +576,103 @@ impl Signer {
             return Err(Refusal::AlreadySetUp.into());
         }
         let mut signer = Self::open_owned(env, keyring, store).await?;
-        Box::pin(signer.continue_key_recovery(confirmed)).await?;
+        Box::pin(signer.restore_or_key_recovery(confirmed)).await?;
         Ok(signer)
     }
 
-    /// Go on with the recovery with the key alone in progress, now under `confirmed`.
-    pub(super) async fn continue_key_recovery(
+    /// A restore confirmed for a recovery with the key alone, `confirmed`, with one pending
+    /// on this store (Dispatch spec 12.8, "Restoring the signer"). Its enrollment is settled
+    /// first, as a stop settles it ([`Signer::key_recovery_may_stop`]), with nothing of
+    /// `confirmed` kept. Then, once the recovery may stop and local records allow a restore,
+    /// the recovery's own survey is read, as the recovery reads it. When it is the survey
+    /// `confirmed` binds and shows the backup matching the service's copy, for the same
+    /// account, the backup is restored from in the recovery's place, as a first enrollment
+    /// takes one: losing nothing, whatever `confirmed` drops, and keeping what the survey
+    /// keeps removed and from when; failing to take it is the error, and the recovery doesn't
+    /// run in its place. Otherwise the recovery goes on under `confirmed` with that survey,
+    /// which it doesn't read twice. A read that may pass on the same call is the error, with
+    /// nothing of `confirmed` kept.
+    pub(super) async fn restore_or_key_recovery(
         &mut self,
         confirmed: KeyRecoveryConfirmed,
+    ) -> Result<IdentityDoc> {
+        let Some(Flow::KeyRecover {
+            origin,
+            enrollment,
+            fresh,
+            ..
+        }) = self.flow.clone()
+        else {
+            return Err(Refusal::FlowInProgress.into());
+        };
+        if !Box::pin(self.key_recovery_may_stop()).await? {
+            return Box::pin(self.continue_key_recovery(confirmed, None)).await;
+        }
+        // Records made for the recovery hold nothing that binds the restore; this install's
+        // own records bind it as they bind any restore in place.
+        let local = if fresh {
+            Ok(None)
+        } else {
+            check_local_restore(&self.state, false)
+                .and_then(|()| RestoreLocal::intact(self.state.clone()).map(Some))
+        };
+        // Under a held alarm, the recovery refuses as it would.
+        let (Ok(local), None) = (local, gate::held_alarm(&self.state)) else {
+            return Box::pin(self.continue_key_recovery(confirmed, None)).await;
+        };
+        let (observed, _) = enrollment.existing(&self.state.identity, &origin)?;
+        let marks = marks_of(&self.state)?;
+        let sources = self.read_published().await?;
+        let planned = self
+            .key_plan_from(
+                &self.state,
+                &marks,
+                Some(&origin),
+                None,
+                &sources,
+                Some(&observed),
+            )
+            .await;
+        // A read that may pass on the same call keeps the recovery as it was, its new
+        // confirmation not taken, as it keeps a restore that failed so.
+        let planned = match planned {
+            Err(error) if backup_unknown(&error) => return Err(error),
+            planned => planned,
+        };
+        // The survey the user confirmed shows the backup matching: it is taken, or the failure
+        // to take it is the error. The recovery, which revokes what the user dropped, never
+        // runs in its place.
+        if let Ok(plan) = &planned
+            && plan.survey.digest == confirmed.digest
+            && plan.survey.backup == BackupFound::Matches
+        {
+            let mut view = matching_backup(&sources, plan).ok_or(Refusal::StaleBackup)?;
+            // What the recovery would revoke for good stays revoked, from the times picked.
+            let mut revoked = plan.view.revoked_apps.clone();
+            revoked.retain(|app| !view.revoked_apps.contains(app));
+            view.revoked_apps.extend(revoked);
+            for picked in &plan.view.pending_distrust {
+                match view
+                    .pending_distrust
+                    .iter_mut()
+                    .find(|p| p.app_id == picked.app_id)
+                {
+                    Some(p) => p.distrust_from = p.distrust_from.min(picked.distrust_from),
+                    None => view.pending_distrust.push(*picked),
+                }
+            }
+            let (answer, earlier) = (plan.answer.clone(), &plan.survey.earlier);
+            return Box::pin(self.restore_from_copy(view, answer, local, None, earlier)).await;
+        }
+        Box::pin(self.continue_key_recovery(confirmed, Some(planned))).await
+    }
+
+    /// Go on with the recovery with the key alone in progress, now under `confirmed`, with
+    /// its survey `planned` when it was read already.
+    async fn continue_key_recovery(
+        &mut self,
+        confirmed: KeyRecoveryConfirmed,
+        planned: Option<Result<KeyPlan>>,
     ) -> Result<IdentityDoc> {
         let Some(Flow::KeyRecover {
             origin,
@@ -582,14 +685,28 @@ impl Signer {
             return Err(Refusal::FlowInProgress.into());
         };
         let flow = Flow::KeyRecover {
-            origin,
-            enrollment,
+            origin: origin.clone(),
+            enrollment: enrollment.clone(),
             step,
             digest: confirmed.digest,
-            dropped: confirmed.dropped,
+            dropped: confirmed.dropped.clone(),
             fresh,
         };
         self.commit(self.state.clone(), Some(flow)).await?;
+        if let Some(planned) = planned {
+            let held = if fresh { Held::Fresh } else { Held::InPlace };
+            let marks = marks_of(&self.state)?;
+            Box::pin(self.key_recover(
+                &origin,
+                &enrollment,
+                confirmed.digest,
+                &confirmed.dropped,
+                held,
+                &marks,
+                Some(planned),
+            ))
+            .await?;
+        }
         self.finish_key_recovery().await
     }
 
@@ -660,6 +777,7 @@ impl Signer {
                 &confirmed.dropped,
                 held,
                 marks,
+                None,
             ))
             .await?;
         } else {
@@ -687,11 +805,36 @@ impl Signer {
             .ok_or_else(|| RecordsFault::Invariant("the recovery's version is gone").into())
     }
 
+    /// Whether the service at the account `observed` selected, which answered that it doesn't
+    /// host the identity, shows that account's erasure completed since. A zero mark can also
+    /// answer not hosted: only a later completed erasure of the selected account ends its
+    /// pending retry (Dispatch account binding 2-3).
+    pub(super) async fn selected_account_erased(
+        &self,
+        observed: &AccountObservation,
+    ) -> Result<bool> {
+        let target = Target {
+            origin: &observed.body().origin,
+            pinned: Some(observed.body().service_key),
+            created: None,
+            identity: self.state.identity,
+        };
+        let current = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
+            .observe_account()
+            .await?;
+        Ok(current.body().store_id == observed.body().store_id
+            && current.body().erased_at > observed.body().erased_at
+            && current.body().erased_at >= observed.body().created)
+    }
+
     /// Send the same signed `existing` enrollment and read the survey again using the
-    /// verified local copies in `marks` (Dispatch spec 12.8). If the survey still matches
-    /// the confirmation, commit the version naming this install, built on the service's
-    /// copy. A definite refusal before that commit ends the recovery as
-    /// [`Signer::end_key_recovery`] says.
+    /// verified local copies in `marks`, unless `planned` is that survey read already, in
+    /// the same call (Dispatch spec 12.8). If the survey still matches the confirmation,
+    /// commit the version naming this install, built on the service's copy. A definite
+    /// refusal before that commit ends the recovery as [`Signer::end_key_recovery`] says.
+    // `planned` is only for the restore that read the survey first, so that it isn't read
+    // twice; grouping it with `marks` would add a type for one caller.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn key_recover(
         &mut self,
         origin: &str,
@@ -700,6 +843,7 @@ impl Signer {
         dropped: &[[u8; 16]],
         held: Held,
         marks: &[IdentityDoc],
+        planned: Option<Result<KeyPlan>>,
     ) -> Result<()> {
         let (observed, signed) = enrollment.existing(&self.state.identity, origin)?;
         let answer = match self.key_enrollment_answer(&observed, &signed, held).await {
@@ -710,20 +854,7 @@ impl Signer {
                 return Err(stop(KeyRecoveryStop::NotServing));
             }
             Err(SignerError::Dispatch(error)) if error.is_not_hosted() => {
-                let target = Target {
-                    origin,
-                    pinned: Some(observed.body().service_key),
-                    created: None,
-                    identity: self.state.identity,
-                };
-                let current = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-                    .observe_account()
-                    .await?;
-                // A zero mark can also answer not hosted. Only a later completed erasure
-                // of the selected lifetime ends its pending retry (Dispatch account binding 2-3).
-                let ended = current.body().store_id == observed.body().store_id
-                    && current.body().erased_at > observed.body().erased_at
-                    && current.body().erased_at >= observed.body().created;
+                let ended = self.selected_account_erased(&observed).await?;
                 let refused = stop(KeyRecoveryStop::NotServing);
                 return Err(if ended {
                     self.end_key_recovery(held, refused).await
@@ -735,9 +866,13 @@ impl Signer {
         };
         // A newer user survey may change the app selection. The existing enrollment
         // and its saved answer still belong to the original service, store and creation.
-        let planned = self
-            .key_plan(&self.state, marks, Some(origin), None, Some(&observed))
-            .await;
+        let planned = match planned {
+            Some(planned) => planned,
+            None => {
+                self.key_plan(&self.state, marks, Some(origin), None, Some(&observed))
+                    .await
+            }
+        };
         let first = held == Held::InPlace && self.state.before_first_version();
         let built = match planned {
             Ok(plan) if plan.survey.digest == digest => {
