@@ -248,10 +248,10 @@ impl OpBatch {
         self
     }
 
-    /// The deadline the app computes itself for the obligation of `claim_key`, set on the
-    /// claim's row in the commit that keeps the batch, whatever its answer
-    /// ([`App::set_obligation_deadline`], Dispatch wire 6.8). A later call for the same claim
-    /// replaces it.
+    /// The deadline the app computes itself for the obligation of `claim_key`: kept with the
+    /// batch, it counts once the service takes the batch, unless the host set the claim's
+    /// deadline meanwhile ([`App::take_write_deadlines`], Dispatch wire 6.8). A later call
+    /// for the same claim replaces it.
     pub fn obligation_deadline(
         mut self,
         claim_key: [u8; 32],
@@ -341,6 +341,10 @@ pub(crate) struct PendingBatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) record_deletion: Option<super::records::DeleteBase>,
     pub(crate) invites: Vec<InviteNote>,
+    /// The own deadlines the batch carries, taken once the service takes it
+    /// ([`App::take_write_deadlines`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) deadlines: Vec<super::claims::WriteDeadline>,
     /// The protocol's local writes, qualified under its prefix
     /// ([`super::protocols::qualify`]), committed with the answer, kept in base64
     /// ([`super::state::kept_local`]).
@@ -749,7 +753,10 @@ impl App {
         let id = signed
             .id()
             .ok_or_else(|| AppError::InvalidData("a batch of operations has an ID".into()))?;
+        let mut tx = self.tx()?;
+        let deadlines = self.write_deadlines(&batch.deadlines, &mut tx).await?;
         let mut pending = PendingBatch {
+            deadlines,
             first_send: batch.first_send_before_ms.map(|before_ms| BatchFirstSend {
                 before_ms,
                 confirmed_body: None,
@@ -766,14 +773,8 @@ impl App {
             kept_ms: None,
             queued_n: 0,
         };
-        let mut tx = self.tx()?;
         self.stage_kept_batch(&id, &mut pending, &signed, &mut tx)
             .await?;
-        // The app's own deadlines, set as the batch is kept: they are its knowledge of the
-        // obligations, whatever the batch's answer (Dispatch wire 6.8).
-        for (claim_key, deadline) in &batch.deadlines {
-            self.put_own_deadline(claim_key, *deadline, &mut tx).await?;
-        }
         if let Some(key) = marker {
             tx.local(&[LocalWrite::Put {
                 key,
@@ -1472,9 +1473,10 @@ impl App {
         Ok(submitted)
     }
 
-    /// The writes a kept batch carries for its outcome: the protocol's local writes, and
-    /// the messages it puts in the outbox, each once: one the outbox holds already, or that
-    /// was sent, is left as it is (`STATE.md`).
+    /// The writes a kept batch carries for its outcome: the protocol's local writes, the
+    /// own deadlines it carries ([`App::take_write_deadlines`]), and the messages it puts in
+    /// the outbox, each once: one the outbox holds already, or that was sent, is left as it
+    /// is (`STATE.md`).
     async fn settle_kept_writes(
         &self,
         pending: &PendingBatch,
@@ -1482,6 +1484,7 @@ impl App {
     ) -> Result<(), AppError> {
         super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
         tx.local(&pending.local)?;
+        self.take_write_deadlines(&pending.deadlines, tx).await?;
         // A message whose delivery the app gave up meanwhile, a copy `queue_stored` queued,
         // isn't queued again: the protocol was told it wasn't delivered.
         let now = self.now();

@@ -2386,7 +2386,11 @@ impl App {
         // one, so an effect is never kept while the service can't be reached.
         self.fresh_service_time().await?;
         let batch = self.sign_ops(effect.ops, cursor_to)?;
+        let deadlines = self
+            .write_deadlines(written.deadlines, &mut read.tx)
+            .await?;
         let pending = PendingEffect {
+            deadlines,
             body: batch.body().to_vec(),
             seq: entry.seq,
             sender: entry.sender,
@@ -2427,14 +2431,8 @@ impl App {
         {
             return Ok(Sent::TooLarge);
         }
-        // Commit the read so far with the saved batch before sending it, and the app's own
-        // deadlines for the claims it writes, set as it is kept: they are its knowledge of
-        // the obligations, whatever the effect's answer (Dispatch wire 6.8).
+        // Commit the read so far with the saved batch before sending it.
         read.tx.put(key::PENDING_EFFECT, &pending)?;
-        for (claim_key, deadline) in written.deadlines {
-            self.put_own_deadline(claim_key, *deadline, &mut read.tx)
-                .await?;
-        }
         read.tx.put(key::CURSOR, &self.state.cursor)?;
         let tx = std::mem::replace(&mut read.tx, self.tx()?);
         self.state.pending_effect = Some(pending.clone());
@@ -2562,6 +2560,8 @@ impl App {
             now,
         )?;
         tx.local(&pending.local)?;
+        self.take_write_deadlines(&pending.deadlines, &mut tx)
+            .await?;
         for key in &pending.forget {
             tx.delete(key)?;
         }

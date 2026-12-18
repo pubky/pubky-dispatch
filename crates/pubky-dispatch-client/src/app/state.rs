@@ -614,6 +614,10 @@ pub(crate) struct PendingEffect {
     /// ([`kept_local`]).
     #[serde(with = "kept_local")]
     pub(crate) local: Vec<LocalWrite>,
+    /// The own deadlines the effect carries, taken once the service takes it
+    /// ([`super::App::take_write_deadlines`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) deadlines: Vec<super::claims::WriteDeadline>,
     /// The cursor the batch moves to, if it moves it.
     pub(crate) cursor_to: Option<u64>,
     /// The entry lies past a held one: it is kept in `seen` until the cursor passes it.
@@ -1237,6 +1241,7 @@ mod tests {
     /// largest plaintext and certificate, and `local` writes at the bound.
     fn largest_effect(local: Vec<LocalWrite>) -> PendingEffect {
         PendingEffect {
+            deadlines: Vec::new(),
             body: vec![0xff; 4 << 20],
             seq: u64::MAX,
             sender: [0xff; 32],

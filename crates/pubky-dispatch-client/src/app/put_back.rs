@@ -169,6 +169,7 @@ fn checked_replacement(
         || !pending.local.is_empty()
         || !pending.queued.is_empty()
         || !pending.invites.is_empty()
+        || !pending.deadlines.is_empty()
         || !matches!(&op.body().kind, OpKind::RecordPut(put) if !put.expected_version.is_none() && !put.value_sealed.looks_like_delete())
     {
         return Err(super::corrupt());

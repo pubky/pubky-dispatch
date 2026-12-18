@@ -7894,6 +7894,7 @@ async fn test_loss_reports_the_attempts_of_a_kept_effect_it_drops() {
         .sign_ops(vec![(Vec::new(), attempt.kind())], None)
         .unwrap();
     let pending = crate::app::state::PendingEffect {
+        deadlines: Vec::new(),
         body: batch.body().to_vec(),
         seq: 99,
         sender: lost.w.bob.public(),
@@ -7971,6 +7972,7 @@ async fn keep_an_effect(
         plaintext: b"kept".to_vec(),
     };
     let pending = crate::app::state::PendingEffect {
+        deadlines: Vec::new(),
         body: batch.body().to_vec(),
         seq,
         sender: w.bob.public(),
@@ -13797,8 +13799,8 @@ async fn test_claims_deadline_only_row_is_never_evidence() {
 
 #[tokio::test]
 async fn test_claims_dropped_unapplied_batch_leaves_no_row_after_a_prune() {
-    // A batch refused for good never applied: the deadline it set is kept while the
-    // batch is, and the next prune takes it with the batch gone.
+    // A batch refused for good never applied: its deadline never counts, and the row its
+    // keeping numbered goes at the next prune, with the batch gone.
     let w = World::new();
     let router = Router::of(&w);
     let mut app = claims_app(&w, &router).await;
@@ -13843,8 +13845,9 @@ async fn test_claims_kept_batch_keeps_its_deadline_only_row_through_a_prune() {
 async fn test_claims_prune_keeps_the_deadline_a_kept_write_set_on_an_expired_row() {
     // The claim, pinned ten minutes ahead, failed a month ago and its evidence is past
     // retention; the key is used again by a batch whose answer is lost, carrying its own
-    // deadline. The prune drops the expired view and entries but keeps the row, with that
-    // deadline, while the batch is kept, and takes it once the batch goes.
+    // deadline. The prune drops the expired view and entries but keeps the row, with its
+    // deadline and statement numbers, while the batch is kept, and takes it once the batch
+    // goes.
     let w = World::new();
     let router = Router::of(&w);
     let mut app = claims_app(&w, &router).await;
@@ -14050,11 +14053,11 @@ async fn test_resent_effect_keeps_a_deadline_set_after_it_was_kept() {
 }
 
 #[tokio::test]
-async fn test_refused_write_deadline_counts_for_the_early_pin_doubt() {
+async fn test_refused_write_deadline_does_not_count() {
     // Another device holds the claim, pinned ten minutes ahead; this app's attempt, with
-    // its own deadline day 60, is refused. The deadline is the app's knowledge of the
-    // obligation all the same: the claim the app then reads is pinned early, and doubtful,
-    // until the app sets its deadline again.
+    // its own deadline day 60, is refused. The service never took the write, so its
+    // deadline says nothing: the claim the app then reads has no own deadline, and is not
+    // pinned early.
     let w = World::new();
     let router = Router::of(&w);
     let mut app = claims_app(&w, &router).await;
@@ -14071,11 +14074,154 @@ async fn test_refused_write_deadline_counts_for_the_early_pin_doubt() {
     assert!(app.submit_batch(batch).await.is_err());
     assert!(app.kept_batches().await.unwrap().is_empty());
     app.read_claim(&CLAIM).await.unwrap();
-    assert!(app.claim_doubt(&CLAIM).await.unwrap().unwrap().early_pin);
-    app.set_obligation_deadline(&CLAIM, ObligationDeadline::At(pin))
+    let kept = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.own_deadline, ObligationDeadline::NotKnown);
+    assert!(!app.claim_doubt(&CLAIM).await.unwrap().unwrap().early_pin);
+}
+
+/// A write of the claim the service doesn't take ([`write_not_taken`]).
+#[derive(Clone, Copy, Debug)]
+enum NotTaken {
+    /// The first attempt written again, with its pin as the deadline: a repeated entry.
+    RepeatPin,
+    /// The same, with `NotKnown`.
+    RepeatNotKnown,
+    /// Another attempt at step 0, with the pin: `409 conflict`.
+    Conflict,
+    /// A received message's effect with the pin, refused for the inbox quota.
+    QuotaEffect,
+    /// A batch with the pin whose first send is already too late: dropped unsent.
+    DroppedUnsent,
+}
+
+/// This app writes attempt A, pinned ten minutes ahead, with the pin as its own deadline;
+/// the host then sets `set`; another device settles A, and this app reads the claim. Then
+/// a write of the claim the service doesn't take, as `how` says. The host's deadline
+/// stays, with the early pin a date gives, and a prune on day 31 keeps the claim and its
+/// entries.
+async fn write_not_taken(set: ObligationDeadline, how: NotTaken) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    let start = w.clock.now_ms();
+    let pin = start + 600_000;
+    let a = [1; 16];
+    let attempt = ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin));
+    app.write_claim(attempt, vec![], ObligationDeadline::At(pin))
         .await
         .unwrap();
-    assert!(!app.claim_doubt(&CLAIM).await.unwrap().unwrap().early_pin);
+    app.set_obligation_deadline(&CLAIM, set).await.unwrap();
+    let done = ClaimOp::done(
+        CLAIM,
+        1,
+        a,
+        pubky_dispatch_core::claims::Basis::Evidence,
+        Some([5; 32]),
+    )
+    .unwrap();
+    w.dispatch.app_op(&app_keys("wallet"), done.kind()).unwrap();
+    app.read_claim(&CLAIM).await.unwrap();
+    // A later date than the pin is an early pin; no deadline keeps the evidence for good.
+    let early = matches!(set, ObligationDeadline::At(_));
+    assert_eq!(
+        app.claim_doubt(&CLAIM).await.unwrap().unwrap().early_pin,
+        early
+    );
+    let held = app.shared_evidence().await.unwrap();
+    let held = (held.ops.len(), held.proofs.len());
+    let other = ClaimOp::attempt(CLAIM, 0, [2; 16], 3600, Some(pin));
+    match how {
+        NotTaken::RepeatPin => {
+            let _ = app
+                .write_claim(attempt, vec![], ObligationDeadline::At(pin))
+                .await;
+        }
+        NotTaken::RepeatNotKnown => {
+            let _ = app
+                .write_claim(attempt, vec![], ObligationDeadline::NotKnown)
+                .await;
+        }
+        NotTaken::Conflict => {
+            let _ = app
+                .write_claim(other, vec![], ObligationDeadline::At(pin))
+                .await;
+        }
+        NotTaken::QuotaEffect => {
+            *w.protocol.claim_effect.lock().unwrap() = Some((other, ObligationDeadline::At(pin)));
+            w.dispatch.fail_next(Fault::Error {
+                path: "ops".into(),
+                code: ErrorCode::QuotaExceeded,
+                current: json!(null),
+            });
+            w.note(app.app_id(), "paid");
+            let _ = app.receive(None).await;
+        }
+        NotTaken::DroppedUnsent => {
+            let batch = crate::app::OpBatch::new()
+                .first_send_before(start)
+                .op(other.kind())
+                .obligation_deadline(CLAIM, ObligationDeadline::At(pin));
+            let _ = app.submit_batch(batch).await;
+            let _ = app.resume_batches().await;
+        }
+    }
+    let kept = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.own_deadline, set, "{how:?} {set:?}");
+    assert_eq!(
+        app.claim_doubt(&CLAIM).await.unwrap().unwrap().early_pin,
+        early,
+        "{how:?} {set:?}"
+    );
+    w.clock.set_ms(start + 31 * DAY_MS);
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    let after = app.shared_evidence().await.unwrap();
+    assert!(
+        (after.ops.len(), after.proofs.len()) >= held && held.0 > 0,
+        "{how:?} {set:?}: {held:?}"
+    );
+    assert!(
+        app.claim_evidence(&CLAIM)
+            .await
+            .unwrap()
+            .is_some_and(|kept| kept.own_deadline == set),
+        "{how:?} {set:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_claims_write_repeated_with_the_pin_keeps_the_host_deadline() {
+    for set in [day(60), ObligationDeadline::NoDeadline] {
+        write_not_taken(set, NotTaken::RepeatPin).await;
+    }
+}
+
+#[tokio::test]
+async fn test_claims_write_repeated_with_not_known_keeps_the_host_deadline() {
+    for set in [day(60), ObligationDeadline::NoDeadline] {
+        write_not_taken(set, NotTaken::RepeatNotKnown).await;
+    }
+}
+
+#[tokio::test]
+async fn test_claims_write_refused_as_a_conflict_keeps_the_host_deadline() {
+    for set in [day(60), ObligationDeadline::NoDeadline] {
+        write_not_taken(set, NotTaken::Conflict).await;
+    }
+}
+
+#[tokio::test]
+async fn test_claims_write_effect_refused_for_the_quota_keeps_the_host_deadline() {
+    for set in [day(60), ObligationDeadline::NoDeadline] {
+        write_not_taken(set, NotTaken::QuotaEffect).await;
+    }
+}
+
+#[tokio::test]
+async fn test_claims_write_dropped_unsent_keeps_the_host_deadline() {
+    for set in [day(60), ObligationDeadline::NoDeadline] {
+        write_not_taken(set, NotTaken::DroppedUnsent).await;
+    }
 }
 
 #[tokio::test]

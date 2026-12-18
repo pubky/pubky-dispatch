@@ -190,6 +190,25 @@ pub(crate) struct KeptClaim {
     observed_at_ms: Option<u64>,
     /// The deadline the app computes itself.
     pub(crate) own_deadline: ObligationDeadline,
+    /// The number of the statement `own_deadline` comes from: statements of the deadline,
+    /// the host's settings and the writes kept with one, are numbered in the order they are
+    /// made ([`App::take_write_deadlines`]).
+    #[serde(default)]
+    stated: u64,
+    /// The number the last statement of the deadline was given.
+    #[serde(default)]
+    statements: u64,
+}
+
+/// The deadline a kept write carries for a claim it writes ([`OpBatch::obligation_deadline`],
+/// [`super::ReceiveContext::claim`]), kept with the write until the service takes it, with
+/// the number of its statement ([`App::take_write_deadlines`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WriteDeadline {
+    #[serde(with = "pubky_dispatch_core::enc::serde_b64")]
+    claim_key: [u8; 32],
+    deadline: ObligationDeadline,
+    stated: u64,
 }
 
 impl KeptClaim {
@@ -202,7 +221,15 @@ impl KeptClaim {
             last_entry_ms: None,
             observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
+            stated: 0,
+            statements: 0,
         }
+    }
+
+    /// The next statement of the deadline: its number, counted on this row.
+    fn next_statement(&mut self) -> u64 {
+        self.statements = self.statements.saturating_add(1);
+        self.statements
     }
 
     /// Whether the app has seen the claim: a row without a view holds an own deadline only,
@@ -474,12 +501,11 @@ impl App {
     }
 
     /// Set the deadline the app computes itself for the obligation of `claim_key` (Dispatch
-    /// wire 6.8). It is the app's knowledge of the obligation, kept on the claim's row
-    /// (`claim/`) whether or not the app has seen the claim yet: a row it hasn't seen is never
-    /// evidence, and goes once no kept batch or effect writes the claim
-    /// ([`App::prune_claim_evidence`]). A write that carries a deadline sets it so when it is
-    /// kept ([`OpBatch::obligation_deadline`], [`super::ReceiveContext::claim`]); no answer,
-    /// late or replayed, sets one.
+    /// wire 6.8), at once: the host's newest statement, it always wins, `NotKnown`
+    /// included. It is kept on the claim's row (`claim/`) whether or not the app has seen
+    /// the claim yet: a row it hasn't seen is never evidence, and goes once nothing needs it
+    /// ([`App::prune_claim_evidence`]). A write's own deadline counts only once the service
+    /// takes the write ([`App::take_write_deadlines`]).
     ///
     /// # Errors
     ///
@@ -492,24 +518,70 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             let mut tx = self.tx()?;
-            self.put_own_deadline(claim_key, deadline, &mut tx).await?;
+            let mut row = self.claim_row_in(claim_key, &tx).await?;
+            row.own_deadline = deadline;
+            row.stated = row.next_statement();
+            tx.put(&claim_key_of(claim_key), &row)?;
             self.commit(tx).await
         })
         .await
     }
 
-    /// Write `deadline` as the app's own deadline for the obligation of `claim_key` into
-    /// `tx`, on the claim's row as `tx` leaves it, or on a row with no view yet (Dispatch wire
-    /// 6.8). The one place the own deadline is written: it has no other copy.
-    pub(crate) async fn put_own_deadline(
+    /// The deadlines a write carries, as it is kept in `tx`: each given the next statement
+    /// number on its claim's row, which `tx` writes, the deadline unchanged. `NotKnown` says
+    /// nothing, and is not kept.
+    pub(crate) async fn write_deadlines(
         &self,
-        claim_key: &[u8; 32],
-        deadline: ObligationDeadline,
+        deadlines: &[([u8; 32], ObligationDeadline)],
+        tx: &mut Tx,
+    ) -> Result<Vec<WriteDeadline>, AppError> {
+        let mut kept = Vec::new();
+        for (claim_key, deadline) in deadlines {
+            if *deadline == ObligationDeadline::NotKnown {
+                continue;
+            }
+            let mut row = self.claim_row_in(claim_key, tx).await?;
+            let stated = row.next_statement();
+            tx.put(&claim_key_of(claim_key), &row)?;
+            kept.push(WriteDeadline {
+                claim_key: *claim_key,
+                deadline: *deadline,
+                stated,
+            });
+        }
+        Ok(kept)
+    }
+
+    /// The rule for who writes the own deadline on `claim/<K>`, and when (Dispatch wire
+    /// 6.8):
+    /// - the host's [`App::set_obligation_deadline`] writes it at once, in its own commit,
+    ///   whatever the row holds: it is the newest statement, and always wins;
+    /// - a write's deadline ([`OpBatch::obligation_deadline`],
+    ///   [`super::ReceiveContext::claim`]) is kept with the write, not on the row, and is
+    ///   written here, into the commit in which the service is found to have taken the
+    ///   write (its answer, a resend's, the chain showing its ID, held proofs or a
+    ///   provider switch), on a row seen or not. Statements are numbered in the order they
+    ///   are made, a write's as it is kept, so a write's deadline replaces only one stated
+    ///   before it: the host's later setting, or a later write taken first, stays. A
+    ///   refused write, a `409`, a repeated entry, a drop, sent or unsent, writes nothing.
+    ///   `NotKnown` is no deadline, and never replaces one;
+    /// - nothing else writes it: no read, feed entry or replay of a proof;
+    /// - the prune keeps the row, with its deadline and count, while a kept write or a
+    ///   marked read of the claim still needs it ([`App::prune_claim_evidence`]).
+    pub(crate) async fn take_write_deadlines(
+        &self,
+        deadlines: &[WriteDeadline],
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        let mut row = self.claim_row_in(claim_key, tx).await?;
-        row.own_deadline = deadline;
-        tx.put(&claim_key_of(claim_key), &row)
+        for kept in deadlines {
+            let mut row = self.claim_row_in(&kept.claim_key, tx).await?;
+            if kept.stated > row.stated {
+                row.own_deadline = kept.deadline;
+                row.stated = kept.stated;
+                tx.put(&claim_key_of(&kept.claim_key), &row)?;
+            }
+        }
+        Ok(())
     }
 
     /// The row a writer of `claim/<K>` starts from in `tx`, the one rule every writer of
@@ -544,6 +616,8 @@ impl App {
         Ok(if rank(&committed) > rank(&staged) {
             KeptClaim {
                 own_deadline: staged.own_deadline,
+                stated: staged.stated,
+                statements: staged.statements,
                 ..committed
             }
         } else {
@@ -1179,9 +1253,13 @@ impl App {
                 if until < horizon {
                     tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(&claim_key)))?;
                     if self.deadline_needed(&claim_key, &mut written).await? {
-                        // The deadline a kept write set stays, with its read's mark.
-                        let mut home = KeptClaim::unseen();
-                        home.own_deadline = kept.own_deadline;
+                        // The deadline and its statement numbers stay, with the read's mark.
+                        let home = KeptClaim {
+                            own_deadline: kept.own_deadline,
+                            stated: kept.stated,
+                            statements: kept.statements,
+                            ..KeptClaim::unseen()
+                        };
                         tx.put(&claim_key_of(&claim_key), &home)?;
                     } else {
                         tx.delete(&claim_key_of(&claim_key))?;
