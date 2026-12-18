@@ -1390,14 +1390,12 @@ impl App {
             // judged at a service time read in this call, as a kept batch's age is: the
             // stamp's may be a day old. A read that fails leaves the batch kept and unsent,
             // as the stamp's does. Refused, the batch ends as never sent: the caller's error
-            // for its own, reported as dropped for one kept before. Not refused, the claim's
-            // evidence kept past its bound is dropped as pruning would drop it, with the stamp.
+            // for its own, reported as dropped for one kept before.
             let kinds: Vec<&OpKind> = batch.ops().iter().map(|op| &op.body().kind).collect();
-            let refusal = |r: Option<super::claims::SettledRefusal>| r.map(|r| r.refusal);
-            let mut refused = refusal(self.settled_refusal(&kinds, &[]).await?);
+            let mut refused = self.settled_refusal(&kinds, &[]).await?;
             if refused.is_some() {
                 self.fresh_service_time().await?;
-                refused = refusal(self.settled_refusal(&kinds, &[]).await?);
+                refused = self.settled_refusal(&kinds, &[]).await?;
             }
             if let Some(refusal) = refused {
                 let mut tx = self.tx()?;
@@ -1411,13 +1409,11 @@ impl App {
                 self.commit(tx).await?;
                 return Err(refusal.into());
             }
-            let expired = self.expired_evidence(&kinds, &[]).await?;
             stamped = PendingBatch {
                 kept_ms: Some(self.kept_stamp()),
                 ..pending.clone()
             };
             let mut tx = self.tx()?;
-            Self::drop_expired_evidence(&mut tx, &expired)?;
             put_kept(&mut tx, id, &stamped)?;
             self.commit(tx).await?;
             &stamped

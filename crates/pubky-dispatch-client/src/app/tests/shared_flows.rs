@@ -7371,8 +7371,6 @@ enum Step {
     AttemptDue,
     /// The wallet reports its last attempt failed.
     FailOwn,
-    /// The wallet reports its last attempt done.
-    DoneOwn,
     /// The phone reports its last attempt failed.
     PhoneFails,
     /// The wallet computes the obligation's deadline sixty days ahead.
@@ -7384,8 +7382,6 @@ enum Step {
     TimeReadGoesBack,
     /// The wallet is loaded again from its store.
     Reload,
-    /// The wallet drops the evidence its next attempt's send would, and sends nothing.
-    GateDrop,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -7393,6 +7389,8 @@ enum Via {
     Direct,
     Batch,
     Queued,
+    /// Directly, its send failing in transport, and nothing more.
+    Lost,
 }
 
 /// What a step came to, as both runs compare it.
@@ -7521,23 +7519,13 @@ async fn run_steps_kept(steps: &[Step], gate: bool) -> (Vec<After>, Vec<crate::s
                 own_id = Some((id, deadline));
                 came(app.write_claim(attempt, vec![], deadline).await)
             }
-            Step::FailOwn | Step::DoneOwn => match own_id {
+            Step::FailOwn => match own_id {
                 Some((id, deadline)) => {
-                    let outcome = match *step {
-                        Step::FailOwn => ClaimOp::failed(CLAIM, step_now, id),
-                        _ => ClaimOp::done(CLAIM, step_now, id, Basis::Owner, None).unwrap(),
-                    };
-                    came(app.write_claim(outcome, vec![], deadline).await)
+                    let failed = ClaimOp::failed(CLAIM, step_now, id);
+                    came(app.write_claim(failed, vec![], deadline).await)
                 }
                 None => Came::Done,
             },
-            Step::GateDrop => {
-                let attempt = ClaimOp::attempt(CLAIM, step_now, id, 3600, None).kind();
-                let expired = app.expired_evidence(&[&attempt], &[]).await.unwrap();
-                let mut tx = app.tx().unwrap();
-                App::drop_expired_evidence(&mut tx, &expired).unwrap();
-                came(app.commit(tx).await)
-            }
             Step::PhoneFails => {
                 let failed = ClaimOp::failed(CLAIM, step_now, phone_id);
                 came(
@@ -7582,6 +7570,17 @@ async fn run_steps_kept(steps: &[Step], gate: bool) -> (Vec<After>, Vec<crate::s
                             .await,
                     ),
                     Via::Batch => came(app.submit_batch(OpBatch::new().op(attempt.kind())).await),
+                    Via::Lost => {
+                        s.w.dispatch.fail_next(Fault::Unreachable {
+                            path: "ops".into(),
+                            after: 0,
+                        });
+                        let written = app
+                            .write_claim(attempt, vec![], ObligationDeadline::NoDeadline)
+                            .await;
+                        assert!(s.w.dispatch.lock().faults.is_empty(), "nothing was sent");
+                        came(written)
+                    }
                     Via::Queued => {
                         s.w.dispatch.fail_next(Fault::Unreachable {
                             path: "ops".into(),
@@ -7753,28 +7752,59 @@ async fn test_claims_settled_refusal_over_every_short_sequence() {
     assert!(refusals > 0);
 }
 
-/// The evidence an attempt's send drops is what pruning drops at the same service time:
-/// the store holds the same after either, before the bound and past it. A read brings the
-/// later service time both judge at.
+/// Past the bound, this app's attempt on a claim recreated under the key goes, and its
+/// answer starts the kept record again, with the deadline the app computes carried over:
+/// on the new claim, not finished SETTLED, it refuses nothing, so when the attempt fails
+/// the next fresh one goes too, with a deadline or without. Inside the bound nothing
+/// starts again: the attempt is refused.
 #[tokio::test]
-async fn test_claims_settled_refusal_drops_what_pruning_drops() {
+async fn test_claims_settled_refusal_past_the_bound_starts_the_record_again() {
     use Step::*;
-    let settled = [PhoneSettles(true), Read];
-    let cases: [Vec<Step>; 4] = [
-        [&settled[..], &[Advance(29 * DAY_MS), Read]].concat(),
-        [&settled[..], &[Advance(32 * DAY_MS), Read]].concat(),
-        [&settled[..], &[OwnDeadline, Advance(32 * DAY_MS), Read]].concat(),
-        [&settled[..], &[OwnDeadline, Advance(92 * DAY_MS), Read]].concat(),
-    ];
-    let mut dropped = 0;
-    for steps in cases {
-        let (_, pruned) = run_steps_kept(&[&steps[..], &[Prune]].concat(), true).await;
-        let (_, gated) = run_steps_kept(&[&steps[..], &[GateDrop]].concat(), true).await;
-        let (_, held) = run_steps_kept(&steps, true).await;
-        assert_eq!(gated, pruned, "{steps:?}");
-        dropped += usize::from(gated != held);
+    let recreated = [PhoneSettles(true), Read, Advance(32 * DAY_MS), Delete];
+    for second in [AttemptDue, Attempt(Via::Direct)] {
+        let steps = [&recreated[..], &[AttemptDue, FailOwn, second]].concat();
+        let came = run_steps(&steps, true).await;
+        let came: Vec<&Came> = came.iter().map(|after| &after.0).collect();
+        assert_eq!(*came[4], Came::Done, "{came:?}");
+        assert_eq!(*came[6], Came::Done, "{came:?}");
     }
-    assert!(dropped > 0);
+    let inside = [
+        PhoneSettles(true),
+        Read,
+        Advance(2 * DAY_MS),
+        Delete,
+        AttemptDue,
+    ];
+    let came = run_steps(&inside, true).await;
+    assert_eq!(came[4].0, Came::Refused, "{came:?}");
+}
+
+/// The entries the app keeps of a claim recreated under the key stay when its attempt's
+/// send fails: nothing is deleted before a send.
+#[tokio::test]
+async fn test_claims_settled_refusal_keeps_a_recreated_claims_entries() {
+    use Step::*;
+    let read = [
+        PhoneSettles(true),
+        Read,
+        Advance(32 * DAY_MS),
+        Delete,
+        PhoneOpens,
+        Read,
+    ];
+    let (_, before) = run_steps_kept(&read, true).await;
+    let (after, held) = run_steps_kept(&[&read[..], &[Attempt(Via::Lost)]].concat(), true).await;
+    assert!(matches!(after[6].0, Came::Failed(_)), "{after:?}");
+    let entries = |kept: &[crate::store::KeyValue]| -> Vec<Vec<u8>> {
+        kept.iter()
+            .filter(|(key, _)| key.starts_with(b"clent/") || key.starts_with(b"clread/"))
+            .map(|(key, _)| key.clone())
+            .collect()
+    };
+    assert!(!entries(&before).is_empty());
+    for key in entries(&before) {
+        assert!(entries(&held).contains(&key), "{key:?}");
+    }
 }
 
 #[tokio::test]
@@ -7799,23 +7829,9 @@ async fn test_claims_settled_refusal_over_longer_sequences() {
         PhoneFails,
         Read,
     ];
-    let cases: [(Vec<Step>, Option<Came>); 9] = [
-        // Recreated after its evidence passed the bound; the attempt that goes drops that
-        // evidence, so its record is the new claim's: when it fails, a second fresh attempt
-        // goes, as the service judges it.
-        (
-            vec![
-                AttemptDue,
-                DoneOwn,
-                Advance(401 * DAY_MS),
-                Delete,
-                AttemptDue,
-                FailOwn,
-                AttemptDue,
-            ],
-            None,
-        ),
-        // The same by an app that read the settled claim as a tombstone.
+    let cases: [(Vec<Step>, Option<Came>); 8] = [
+        // Recreated after its evidence passed the bound: the attempt goes and starts the
+        // record again; when it fails, a second fresh attempt goes, as the service judges it.
         (
             [
                 &settled_read[..],
@@ -7915,25 +7931,59 @@ async fn test_claims_settled_refusal_reads_the_committed_claim_under_a_staged_on
     view.attempts[0].outcome = pubky_dispatch_core::claims::Outcome::Open;
     view.attempts[0].resolved_by = None;
     kept["d"]["view"] = view.to_value();
-    let (ns_of_app, key_of_claim) = (ns.clone(), key.clone());
+    let value = serde_json::to_vec(&kept).unwrap();
     let staged = [crate::store::Write::Put {
-        ns,
-        key: key.into_bytes(),
-        value: serde_json::to_vec(&kept).unwrap(),
+        ns: ns.clone(),
+        key: key.clone().into_bytes(),
+        value: value.clone(),
     }];
     let attempt = ClaimOp::attempt(CLAIM, 2, [7; 16], 3600, None).kind();
-    let refused = app
-        .settled_refusal(&[&attempt], &staged)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        refused.refusal,
-        Refusal::ClaimAlreadySettled { claim_key } if claim_key == CLAIM
-    ));
-    // The SETTLED record the store holds, for the page's commit not to replace it.
-    let stored = s.w.store.get(&ns_of_app, key_of_claim.as_bytes()).unwrap();
-    assert_eq!(refused.hidden, Some((key_of_claim, stored.unwrap())));
+    let refused = app.settled_refusal(&[&attempt], &staged).await.unwrap();
+    assert!(
+        matches!(refused, Some(Refusal::ClaimAlreadySettled { claim_key }) if claim_key == CLAIM),
+        "{refused:?}"
+    );
+    // The commit that passes the refused entry puts the SETTLED record back over the view
+    // staged, and leaves a view staged for a claim the store doesn't hold.
+    let stored = s.w.store.get(&ns, key.as_bytes()).unwrap().unwrap();
+    let other = format!("claim/{}", pubky_dispatch_core::enc::b64(&[9; 32]));
+    let mut app = app;
+    let mut tx = app.tx().unwrap();
+    tx.put_raw(&key, value.clone()).unwrap();
+    tx.put_raw(&other, value.clone()).unwrap();
+    app.keep_settled_views(&mut tx).await.unwrap();
+    let last = |at: &str| {
+        tx.pending_writes()
+            .iter()
+            .rev()
+            .find_map(|write| match write {
+                crate::store::Write::Put { key, value, .. } if key == at.as_bytes() => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+    };
+    assert_eq!(last(&key), Some(stored.clone()));
+    assert_eq!(last(&other), Some(value.clone()));
+    // Judged on the last view staged under a key: a SETTLED one staged after stays.
+    let mut later: Value = serde_json::from_slice(&stored).unwrap();
+    later["d"]["own_deadline"] = serde_json::to_value(ObligationDeadline::NoDeadline).unwrap();
+    let later = serde_json::to_vec(&later).unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.put_raw(&key, value).unwrap();
+    tx.put_raw(&key, later.clone()).unwrap();
+    app.keep_settled_views(&mut tx).await.unwrap();
+    let last = tx
+        .pending_writes()
+        .iter()
+        .rev()
+        .find_map(|write| match write {
+            crate::store::Write::Put { key: at, value, .. } if at == key.as_bytes() => {
+                Some(value.clone())
+            }
+            _ => None,
+        });
+    assert_eq!(last, Some(later));
 }
 
 #[tokio::test]

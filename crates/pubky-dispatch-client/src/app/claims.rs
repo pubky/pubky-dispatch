@@ -417,9 +417,7 @@ fn followed(kept: &KeptClaim, now: u64) -> bool {
 /// for evidence kept for good with a pinned deadline (an early pin), the pin plus the
 /// reconciliation window. Entries the app keeps of other claims under the key, its own or
 /// other apps', change nothing: the evidence shows this obligation done. Not refused: a
-/// pin to "none" with no time known, as a refusal always has an end. Past the bound
-/// [`App::prune_claim_evidence`] drops the evidence, so an attempt that goes starts a new
-/// record ([`App::expired_evidence`]).
+/// pin to "none" with no time known, as a refusal always has an end.
 ///
 /// # Errors
 ///
@@ -462,13 +460,6 @@ fn expired(kept: &KeptClaim, horizon: u64) -> bool {
     })
 }
 
-/// Drop what the app keeps of `claim_key`: its view, its entries and its due re-read.
-fn drop_evidence(tx: &mut Tx, claim_key: &[u8; 32]) -> Result<(), AppError> {
-    tx.delete(&claim_key_of(claim_key))?;
-    tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(claim_key)))?;
-    tx.delete(&reread_key(claim_key))
-}
-
 fn finished_or_failed(view: &ClaimView) -> bool {
     let resolved = view
         .attempts
@@ -488,15 +479,6 @@ fn attempts<'a>(kinds: &'a [&'a OpKind]) -> impl Iterator<Item = ClaimEntry> + '
     })
 }
 
-/// An `attempt` refused for a claim the app keeps as settled ([`App::settled_refusal`]).
-pub(crate) struct SettledRefusal {
-    /// The refusal.
-    pub(crate) refusal: Refusal,
-    /// The claim record the store holds that refused, under its key, when the read staged
-    /// another over it.
-    pub(crate) hidden: Option<(String, Vec<u8>)>,
-}
-
 impl App {
     /// What the app keeps of a claim.
     pub(crate) async fn kept_claim(
@@ -506,17 +488,17 @@ impl App {
         self.reader().get(&claim_key_of(claim_key)).await
     }
 
-    /// The refusal of the first `attempt` among `kinds` on a claim the app keeps as finished
-    /// SETTLED ([`settled_attempt_refusal`]). Called where a send has made sure of its
-    /// service time, after the read it may take ([`App::stamp_service_time`],
-    /// [`App::fresh_service_time`]), so the judgement adds no request: without a verified
-    /// service time nothing is refused. `staged` are writes of a read not committed yet,
-    /// which the app's state shows after the store.
+    /// The refusal of an `attempt` among `kinds` on a claim the app keeps as finished
+    /// SETTLED ([`settled_attempt_refusal`]); any one refuses the whole send. Called where a
+    /// send has made sure of its service time, after the read it may take
+    /// ([`App::stamp_service_time`], [`App::fresh_service_time`]), so the judgement adds no
+    /// request: without a verified service time nothing is refused. `staged` are writes of
+    /// a read not committed yet, which the app's state shows after the store.
     pub(crate) async fn settled_refusal(
         &self,
         kinds: &[&OpKind],
         staged: &[crate::store::Write],
-    ) -> Result<Option<SettledRefusal>, AppError> {
+    ) -> Result<Option<Refusal>, AppError> {
         #[cfg(test)]
         if tests::GATE_OFF.with(std::cell::Cell::get) {
             return Ok(None);
@@ -528,68 +510,58 @@ impl App {
             let key = claim_key_of(&entry.claim_key);
             // Judged on the claim as the read staged it and as the store holds it: a claim
             // read a receive step asked for commits at once, under a view an earlier item
-            // of the page staged, which the page's commit puts back over it.
-            let staged_record = self.staged_get(staged, &key).await?;
-            let stored = if staged.is_empty() {
-                None
-            } else {
-                Some(self.reader().get_raw(key.as_bytes()).await?)
-            };
-            let hidden = stored.filter(|stored| *stored != staged_record).flatten();
-            for (record, hidden) in [(staged_record, false), (hidden, true)] {
-                let Some(bytes) = record else {
-                    continue;
-                };
+            // of the page staged.
+            let mut records = vec![self.staged_get(staged, &key).await?];
+            if !staged.is_empty() {
+                records.push(self.reader().get_raw(key.as_bytes()).await?);
+            }
+            for bytes in records.into_iter().flatten() {
                 if let Some(refusal) = settled_attempt_refusal(&entry, &decode(&bytes)?, reference)?
                 {
-                    return Ok(Some(SettledRefusal {
-                        refusal,
-                        hidden: hidden.then(|| (key.clone(), bytes)),
-                    }));
+                    return Ok(Some(refusal));
                 }
             }
         }
         Ok(None)
     }
 
-    /// The claims of the `attempt`s among `kinds` whose evidence the app keeps past its
-    /// bound at the service time a send made sure of: those [`App::prune_claim_evidence`]
-    /// drops then, under the same rule. An attempt that goes drops it in the commit that
-    /// keeps its batch ([`App::drop_expired_evidence`]), so the record its answer keeps
-    /// is the new claim's alone: an expired SETTLED view kept under it would refuse the
-    /// app's next attempt on the claim it opened. `staged` as for [`App::settled_refusal`].
-    pub(crate) async fn expired_evidence(
-        &self,
-        kinds: &[&OpKind],
-        staged: &[crate::store::Write],
-    ) -> Result<Vec<[u8; 32]>, AppError> {
-        #[cfg(test)]
-        if tests::GATE_OFF.with(std::cell::Cell::get) {
-            return Ok(Vec::new());
-        }
-        let Some(horizon) = self.evidence_reference() else {
-            return Ok(Vec::new());
-        };
-        let mut found = Vec::new();
-        for entry in attempts(kinds) {
-            let record = self
-                .staged_get(staged, &claim_key_of(&entry.claim_key))
-                .await?;
-            if let Some(bytes) = record
-                && expired(&decode(&bytes)?, horizon)
-            {
-                found.push(entry.claim_key);
+    /// Into `tx`, a read's staged writes, put back each SETTLED claim record the store holds
+    /// that a staged view not SETTLED would replace: a claim read a receive step asked for
+    /// committed it under the page's view, and a SETTLED view is never replaced by one that
+    /// isn't (Dispatch spec 10.2; Dispatch wire 6.8).
+    pub(crate) async fn keep_settled_views(&self, tx: &mut Tx) -> Result<(), AppError> {
+        // The last write staged under each claim key is what the commit leaves.
+        let mut staged = std::collections::BTreeMap::new();
+        for write in tx.pending_writes() {
+            match write {
+                crate::store::Write::Put { ns, key, value } if *ns == self.ns => {
+                    staged.insert(key.clone(), Some(value.clone()));
+                }
+                crate::store::Write::Delete { ns, key } if *ns == self.ns => {
+                    staged.insert(key.clone(), None);
+                }
+                _ => {}
             }
         }
-        Ok(found)
-    }
-
-    /// Drop into `tx` the evidence of `claim_keys` ([`App::expired_evidence`]).
-    pub(crate) fn drop_expired_evidence(
-        tx: &mut Tx,
-        claim_keys: &[[u8; 32]],
-    ) -> Result<(), AppError> {
-        claim_keys.iter().try_for_each(|key| drop_evidence(tx, key))
+        let settled = |bytes: &[u8]| {
+            decode::<KeptClaim>(bytes)
+                .ok()
+                .and_then(|kept| kept.view().ok())
+                .is_some_and(|view| view.status == ClaimStatus::Settled)
+        };
+        for (key, value) in staged {
+            let (Ok(key), Some(value)) = (String::from_utf8(key), value) else {
+                continue;
+            };
+            if key.starts_with(CLAIM_PREFIX)
+                && !settled(&value)
+                && let Some(stored) = self.reader().get_raw(key.as_bytes()).await?
+                && settled(&stored)
+            {
+                tx.put_raw(&key, stored)?;
+            }
+        }
+        Ok(())
     }
 
     async fn staged_get(
@@ -1269,7 +1241,9 @@ impl App {
                 if expired(&kept, horizon) {
                     let claim_key = unb64_array::<32>(&rest)
                         .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-                    drop_evidence(&mut tx, &claim_key)?;
+                    tx.delete(&claim_key_of(&claim_key))?;
+                    tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(&claim_key)))?;
+                    tx.delete(&reread_key(&claim_key))?;
                     dropped = dropped.saturating_add(1);
                 }
             }
@@ -1489,6 +1463,26 @@ impl App {
             observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
         });
+        // This app's own attempt, which a send let go past the bound the app keeps the
+        // evidence it holds to, starts the record again: that evidence is what pruning drops
+        // at the same time, and kept, a SETTLED view of the claim deleted would take this
+        // attempt's deadline and refuse its own retry ([`settled_attempt_refusal`]). The
+        // entries stay as they are.
+        let own_attempt = matches!(entry.kind, EntryKind::Attempt { .. })
+            && SignedOp::peek(op).is_ok_and(|op| op.body().app_id == Some(self.app_id()));
+        if own_attempt
+            && self
+                .evidence_reference()
+                .is_some_and(|horizon| expired(&kept, horizon))
+        {
+            kept = KeptClaim {
+                view: Value::Null,
+                settled_proof: None,
+                last_entry_ms: None,
+                observed_at_ms: None,
+                own_deadline: kept.own_deadline,
+            };
+        }
         let held = (kept.view.clone(), kept.settled_proof.clone());
         let held_view = kept.view();
         let held_settled = held_view
