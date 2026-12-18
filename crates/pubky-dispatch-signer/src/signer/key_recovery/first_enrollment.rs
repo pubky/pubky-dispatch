@@ -5,7 +5,7 @@ use pubky_dispatch_core::records::{Enrollment, IdentityDoc};
 
 use super::{
     BackupFound, BackupView, Held, KeyPlan, KeyRecoveryConfirmed, KeyRecoverySurvey, RestoreLocal,
-    Signer, UserConfirmed, gate, marks_of,
+    Signer, UserConfirmed, gate, marks_of, matching_backup,
 };
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
 use crate::state::{Flow, SignerState};
@@ -127,7 +127,7 @@ impl Signer {
         }
         if let Some(view) = backup {
             let local = RestoreLocal::intact(self.state.clone())?;
-            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None)).await?;
+            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None, &[])).await?;
         } else {
             let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&current.recovery, dropped);
             let marks = marks_of(&self.state)?;
@@ -168,14 +168,7 @@ impl Signer {
             )
             .await?;
         let backup = if plan.survey.backup == BackupFound::Matches {
-            let view = sources.opened.flatten().ok_or(Refusal::StaleBackup)?;
-            if view.account_created != plan.created
-                || view.identity_doc.inbox() != plan.copy.inbox()
-                || view.identity_doc.generation() != plan.copy.generation()
-            {
-                return Err(Refusal::StaleBackup.into());
-            }
-            Some(view)
+            Some(matching_backup(&sources, &plan).ok_or(Refusal::StaleBackup)?)
         } else {
             None
         };
