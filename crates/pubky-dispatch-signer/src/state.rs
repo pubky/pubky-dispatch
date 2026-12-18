@@ -382,8 +382,9 @@ pub(crate) struct SignerState {
     /// find the service (Dispatch spec 12.6 step 1).
     pub(crate) revoke_at_service: bool,
     /// For apps the newest version removes, earlier times to distrust them from than its
-    /// `removed` entries, which a recovery with the key alone found picked: every version
-    /// built from then on takes them (Dispatch spec 12.8).
+    /// `removed` entries, picked and found by a recovery with the key alone, a provider loss
+    /// declared with the key, or a restore: every version built from then on takes them
+    /// (Dispatch spec 12.2, 12.8).
     pub(crate) earlier_distrust: Vec<pubky_dispatch_core::records::RemovedApp>,
     /// The highest generation of a version of this install's own it saw ahead of its
     /// records, with `records_behind`: a recovery with the key alone starts above it, whatever

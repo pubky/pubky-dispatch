@@ -675,7 +675,7 @@ impl Signer {
         // recovery's survey also takes App IDs the service alone shows removed, judged against
         // the service's copy; those never revoke an app the backup lists.
         let answer = plan.answer.clone();
-        let restored = Box::pin(self.restore_from_copy(view, answer, local, None)).await?;
+        let restored = Box::pin(self.restore_from_copy(view, answer, local, None, None)).await?;
         if self.state.revoking.is_empty() {
             return Ok(Some(restored));
         }
@@ -2214,8 +2214,9 @@ fn revoked_for_good(
 /// The App IDs every verified source shows revoked for good, unsorted and possibly repeated,
 /// and the earliest time picked to distrust each one `copy` lists or removes from (Dispatch
 /// spec 12.2, 12.8): every copy's `removed`, the backup's revoked App IDs and picked times,
-/// and the records `kept`. Each source is a document the identity key signed or the
-/// install's own records: nothing else removes an app.
+/// and the records `kept`, their revocations and earlier times picked included. Each source is
+/// a document the identity key signed or the install's own records: nothing else removes an
+/// app.
 pub(super) fn verified_removals(
     copy: &IdentityDoc,
     docs: &[&IdentityDoc],
@@ -2234,6 +2235,9 @@ pub(super) fn verified_removals(
             })
         })
         .collect();
+    // Earlier times the records hold for apps a version already removes.
+    revoked.extend(kept.earlier_distrust.iter().map(|r| r.app_id));
+    times.extend(kept.earlier_distrust.iter().copied());
     if let Some(view) = backed_up {
         revoked.extend(view.revoked_apps.iter().copied());
         times.extend(view.pending_distrust.iter().copied());
@@ -2347,8 +2351,8 @@ fn copies_of(local: &RestoreLocal) -> Vec<IdentityDoc> {
 
 /// The records a recovery with the key alone starts from on a store that held none, or over
 /// the unusable ones `local`: a new install's, with the versions and epochs they spent and,
-/// from a state that still reads, its revocations, owed deletions and the certificates that
-/// verify, which bind it as this install's own records would.
+/// from a state that still reads, its revocations, earlier times picked, owed deletions and
+/// the certificates that verify, which bind it as this install's own records would.
 fn fresh_records(
     identity: [u8; 32],
     install: [u8; 16],
@@ -2368,12 +2372,30 @@ fn fresh_records(
         state.tombstones.clone_from(&kept.tombstones);
         state.revoking.clone_from(&kept.revoking);
         state.cleanup.clone_from(&kept.cleanup);
+        state.earlier_distrust.clone_from(&kept.earlier_distrust);
         state.certs = kept
             .certs
             .iter()
             .filter(|cert| AppCert::verify(cert, &identity).is_ok())
             .cloned()
             .collect();
+    }
+    // The removals of a version a damaged flow signed, kept as the records' own: as removed
+    // App IDs and their times, never as a copy a service must have reached.
+    if let Some(signed) = &local.flow_signed {
+        for removed in &signed.body().removed {
+            if !state.tombstones.contains(&removed.app_id) {
+                state.tombstones.push(removed.app_id);
+            }
+            match state
+                .earlier_distrust
+                .iter_mut()
+                .find(|r| r.app_id == removed.app_id)
+            {
+                Some(r) => r.distrust_from = r.distrust_from.min(removed.distrust_from),
+                None => state.earlier_distrust.push(*removed),
+            }
+        }
     }
     state
 }
