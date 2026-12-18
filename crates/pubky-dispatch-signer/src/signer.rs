@@ -567,7 +567,7 @@ impl Signer {
                         None,
                         None,
                     ))
-                    .await?
+                    .await?;
                 }
                 Flow::Erase {
                     unpublished,
