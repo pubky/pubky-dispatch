@@ -32,7 +32,7 @@ pub(super) mod inventory;
 pub(super) mod lists;
 mod roster;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::chain::{
@@ -57,6 +57,7 @@ use super::events::{AppEvent, Duty, KeptRefusal};
 use super::identity::REVALIDATION_MS;
 use super::protocol::{LocalWrite, MAX_LOSS_REPLY_PEERS, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use super::state::{Cursor, HeldKey, KnownKid, RestoreState, key};
+use super::writer_certs::WriterCertCache;
 use super::{App, KeptOp, SharedEvidence};
 use crate::client::Batch;
 use crate::client::answers::{FeedItem, FeedQuery, RecoveryUpload, UploadedOp};
@@ -274,6 +275,11 @@ fn corrupt() -> AppError {
     AppError::Store(StoreError::Corrupt)
 }
 
+fn claim_cert_qualifies(op: &SignedDoc, cert: &AppCert, identity: &[u8; 32]) -> bool {
+    cert.has_permission(Permission::ClaimsWrite)
+        && SignedOp::verify_with_cert(op, cert, identity).is_ok()
+}
+
 impl App {
     // ---------------------------------------------------------------------------------
     // Evidence
@@ -351,14 +357,48 @@ impl App {
         .await
     }
 
+    /// The certificate a provider-loss upload may carry for this claim entry, including a
+    /// qualifying same-key certificate later than the one ordinary evidence selection took.
+    async fn loss_claim_cert(
+        &self,
+        op: &SignedDoc,
+        presented: &SignedDoc,
+        cache: &mut WriterCertCache,
+    ) -> Result<Option<SignedDoc>, AppError> {
+        let identity = self.state.meta.identity;
+        if let Some(cert) = self.verify_writer_cert(presented, cache)
+            && claim_cert_qualifies(op, &cert, &identity)
+        {
+            return Ok(Some(cert.signed().clone()));
+        }
+        let Some(writer) = SignedOp::peek(op).ok().and_then(|op| op.body().app_id) else {
+            return Ok(None);
+        };
+        for cert in self.current_writer_certs(&writer) {
+            if claim_cert_qualifies(op, &cert, &identity) {
+                return Ok(Some(cert.signed().clone()));
+            }
+        }
+        for cert in self.writer_certs_held_cached(&writer, cache).await? {
+            if claim_cert_qualifies(op, &cert, &identity) {
+                return Ok(Some(cert.signed().clone()));
+            }
+        }
+        Ok(None)
+    }
+
     /// All retained evidence for the upload, including the omissions counted in the same
     /// shared-state scan (Dispatch spec 12.5 step 3, 12.6 step 3).
     async fn retained_evidence(
         &self,
         details: Option<&mut inventory::LossInventoryDetails>,
+        collect_records: bool,
+        cache: &mut WriterCertCache,
     ) -> Result<SharedEvidence, AppError> {
         let reader = self.reader();
-        let shared = self.shared_evidence_with_details(details).await?;
+        let shared = self
+            .shared_evidence_with_details(collect_records, true, details)
+            .await?;
         let mut ops: Vec<_> = reader
             .scan::<KeptOp>("ev/op/")
             .await?
@@ -381,8 +421,27 @@ impl App {
                 proofs.push(proof.clone());
             }
         }
+        let identity = self.state.meta.identity;
         for item in shared.ops {
-            if !ops.iter().any(|kept| kept.op == item.op) {
+            if let Some(kept) = ops.iter_mut().find(|kept| kept.op == item.op) {
+                let claim = SignedOp::peek(&item.op)
+                    .is_ok_and(|op| matches!(op.body().kind, OpKind::Claim(_)));
+                let qualifying_claim = claim
+                    && self
+                        .verify_writer_cert(&kept.cert, cache)
+                        .is_none_or(|cert| !claim_cert_qualifies(&kept.op, &cert, &identity))
+                    && self
+                        .loss_claim_cert(&item.op, &item.cert, cache)
+                        .await?
+                        .is_some();
+                if qualifying_claim {
+                    *kept = item;
+                } else if claim && kept.proof.is_none() && item.proof.is_some() {
+                    // A claim entry needs its own proof (Dispatch wire 7.4.14); a record's
+                    // goes in the upload's proofs alone, so the request isn't made larger.
+                    kept.proof = item.proof;
+                }
+            } else {
                 ops.push(item);
             }
         }
@@ -398,7 +457,10 @@ impl App {
         &self,
         service_key: Option<&[u8; 32]>,
     ) -> Result<Vec<SignedDoc>, AppError> {
-        let mut proofs = self.retained_evidence(None).await?.proofs;
+        let mut proofs = self
+            .retained_evidence(None, false, &mut WriterCertCache::default())
+            .await?
+            .proofs;
         if let Some(key) = service_key {
             let identity = self.state.meta.identity;
             proofs.retain(|proof| TransitionProof::verify(proof, key, &identity).is_ok());
@@ -1001,8 +1063,9 @@ impl App {
             Vec::new()
         };
         let mut details = inventory::LossInventoryDetails::default();
+        let mut cache = WriterCertCache::default();
         let evidence = self
-            .retained_evidence(retain.then_some(&mut details))
+            .retained_evidence(Some(&mut details), retain, &mut cache)
             .await?;
         for item in &mut checkpoints {
             item.after = self.checkpoint_hash(&item.protocol, &item.key).await?;
@@ -1011,23 +1074,70 @@ impl App {
         let SharedEvidence {
             ops,
             proofs,
-            claim_entries_left_out: left_out,
+            claim_entries_left_out: _,
         } = evidence;
+        // Omitted entries by operation, so one also kept with a qualifying certificate is
+        // counted once and uploaded with its proof. An entry whose bytes don't even hash
+        // was left out already: it is counted, and never stops the upload.
+        let mut omitted = BTreeMap::new();
+        let mut unhashed = Vec::new();
+        for entry in details.omitted.drain(..) {
+            match entry.op.doc_hash() {
+                Ok(hash) => {
+                    omitted.insert(hash, Some(entry));
+                }
+                Err(_) => unhashed.push(Some(entry)),
+            }
+        }
+        let mut included = BTreeSet::new();
         let mut records = Vec::new();
         let mut claims = Vec::new();
         for kept in ops {
+            let hash = kept.op.doc_hash().ok();
             let op = SignedOp::peek(&kept.op).map_err(|_| corrupt())?;
-            let upload = UploadedOp {
-                op: kept.op,
-                cert: kept.cert,
-                proof: kept.proof,
-            };
             if matches!(op.body().kind, OpKind::Claim(_)) {
-                claims.push(upload);
+                // A provider-loss destination accepts claim entries only with claims.write.
+                if let Some(cert) = self
+                    .loss_claim_cert(&kept.op, &kept.cert, &mut cache)
+                    .await?
+                {
+                    // A removed writer's entry counts only with a dated proof (Dispatch wire
+                    // 7.4.14): one the shared scan left out with the entry goes with it.
+                    let proof = kept.proof.or_else(|| {
+                        let entry = omitted.get(hash.as_ref()?)?.as_ref()?;
+                        Some(entry.proof.clone())
+                    });
+                    included.extend(hash);
+                    claims.push(UploadedOp {
+                        op: kept.op,
+                        cert,
+                        proof,
+                    });
+                } else {
+                    let omitted_entry = kept
+                        .proof
+                        .map(|proof| inventory::OmittedClaimEntry { op: kept.op, proof });
+                    match hash {
+                        Some(hash) => {
+                            omitted.entry(hash).or_insert(omitted_entry);
+                        }
+                        None => unhashed.push(omitted_entry),
+                    }
+                }
             } else {
-                records.push(upload);
+                records.push(UploadedOp {
+                    op: kept.op,
+                    cert: kept.cert,
+                    proof: kept.proof,
+                });
             }
         }
+        for hash in included {
+            omitted.remove(&hash);
+        }
+        let left_out =
+            u64::try_from(omitted.len().saturating_add(unhashed.len())).unwrap_or(u64::MAX);
+        details.omitted = omitted.into_values().chain(unhashed).flatten().collect();
         let heads: Vec<SignedHead> = match &loss.newest_head {
             Some(value) => vec![SignedHead::from_value(value).map_err(|_| corrupt())?],
             None => Vec::new(),

@@ -1107,6 +1107,16 @@ impl ScriptedDispatch {
         held.departed_at = None;
     }
 
+    /// A faulty service, such as one set back to an earlier copy of its database: it no
+    /// longer knows that `app` was revoked or departed, and serves it again.
+    pub fn forget_removal(&self, app: [u8; 16]) {
+        let mut inner = self.lock();
+        let held = inner.apps.entry(app).or_default();
+        held.departed = false;
+        held.revoked_at = None;
+        held.departed_at = None;
+    }
+
     /// `app` asks for its full key bundle, as its `POST /apps/{app_id}/keys` does (Dispatch
     /// wire 7.4.11).
     pub fn request_full_bundle(&self, app: [u8; 16]) {

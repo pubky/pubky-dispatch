@@ -523,7 +523,7 @@ impl Signer {
             }
         }
         while let Some(flow) = self.flow.clone() {
-            match flow {
+            match flow.clone() {
                 Flow::Renew {
                     account,
                     batches,
@@ -588,10 +588,23 @@ impl Signer {
                     step: DeliverStep::BackupWritten,
                     ..
                 } => {
+                    // A revocation asked for goes to the Dispatch before its app's closing,
+                    // which is owed only to keep the reduction's cutoff: cutting the app off is
+                    // never held back by it (Dispatch spec 12.2 step 1), also when the closing
+                    // was queued before the revocation. One the Dispatch doesn't take stays
+                    // pending. An alarm the reads before it raise ends the delivery: nothing
+                    // is sent without its flow.
+                    if self.closes_for_a_revocation(&doc, prev)? {
+                        self.revoke_at_dispatch().await?;
+                        if self.flow.as_ref() != Some(&flow) {
+                            if let Some(error) = gate::refusal(&self.state) {
+                                return Err(error);
+                            }
+                            continue;
+                        }
+                    }
                     if self.renewal_doc_cut_off(&doc)? {
-                        let mut state = self.state.clone();
-                        self.note_refused_renewals(&mut state, &doc)?;
-                        self.commit(state, None).await?;
+                        self.resolve_cut_off_delivery(account, doc, prev).await?;
                     } else {
                         self.deliver(account, doc, prev).await?;
                     }
@@ -599,6 +612,33 @@ impl Signer {
             }
         }
         Ok(())
+    }
+
+    /// Whether delivering `doc`, built on `prev`, closes the reduction of an app a revocation
+    /// was asked for: a closing this install signed on its own newest version, sent first or
+    /// again with the same document (Dispatch wire 3.8). A restore's delivery is none until it
+    /// has won and its backup is written: the backup's version and the version on it are
+    /// another install's records until then (Dispatch wire 3.13). Nor is a recovery's version,
+    /// of the next generation: the revocations go to its service once it lands (Dispatch spec
+    /// 12.6 step 1).
+    fn closes_for_a_revocation(&self, doc: &SignedDoc, prev: Option<[u8; 32]>) -> Result<bool> {
+        let Some(newest) = self.state.newest_doc()? else {
+            return Ok(false);
+        };
+        let closing = crate::state::stored_identity(doc, &self.state.identity)?;
+        if self.state.recovering
+            || closing.generation() != newest.generation()
+            || self.state.backup_owed
+            || newest.body().signer != self.state.install
+            || prev != Some(newest.hash())
+            || self.check_named().is_err()
+        {
+            return Ok(false);
+        }
+        Ok(self.owed_in(&newest)?.iter().any(|app| {
+            closing.listed_cert(app).is_some()
+                && self.state.revoking.iter().any(|r| &r.app_id == app)
+        }))
     }
 
     /// The identity.
@@ -1398,6 +1438,7 @@ impl Signer {
                 .alerts
                 .retain(|a| !matches!(a, Alert::FirstEnrollmentHeld { .. }));
         }
+        state.settle_revocation_alerts();
         state.number_alerts(&self.state);
         if flow.is_none() {
             // A flow that ended without its version delivered leaves no certificate or claim.
@@ -2124,15 +2165,19 @@ impl Signer {
             Ok(Verdict::AtMark) => {
                 // The Dispatch's own copy, authenticated with its pinned key and verified for
                 // the identity, is the mark's document: it confirms the Dispatch as a delivery
-                // does, once no alarm's alert is held (Dispatch spec 4.3).
+                // does, once no alarm's alert is held (Dispatch spec 4.3). It shows that the
+                // Dispatch holds the mark, so a revocation the mark carries out is done (Dispatch
+                // spec 12.2).
                 let mark = self.state.newest_doc()?.map(|doc| doc.hash());
-                let same = copy.as_ref().is_some_and(|c| Some(c.hash()) == mark);
-                if same
-                    && self.state.dispatch_unconfirmed
-                    && gate::held_alarm(&self.state).is_none()
-                {
-                    let mut state = self.state.clone();
+                let Some(copy) = copy.filter(|c| Some(c.hash()) == mark) else {
+                    return Ok(());
+                };
+                let mut state = self.state.clone();
+                state.revocations_done_in(&copy);
+                if state.dispatch_unconfirmed && gate::held_alarm(&state).is_none() {
                     state.dispatch_unconfirmed = false;
+                }
+                if state != self.state {
                     self.commit(state, self.flow.clone()).await?;
                 }
                 Ok(())
@@ -2314,6 +2359,33 @@ impl Signer {
         }
     }
 
+    /// Resolve a `BackupWritten` delivery that renews a locally cut-off app before dropping
+    /// it: `PUT /identity` may already have landed at the Dispatch with its answer lost
+    /// (Dispatch spec 4.3, 12.2).
+    ///
+    /// - If the Dispatch holds `doc` (compared whole), take it as delivered, like any accepted
+    ///   version: it is published and repaired as usual (Dispatch wire 3.3 "Deliver, then
+    ///   publish"), and no `RenewalRefused` is raised.
+    /// - If the Dispatch holds the previous version (at mark), drop the delivery.
+    /// - Any other verified copy is judged by [`Signer::confirm_copy`].
+    /// - If `GET /apps` fails or the copy does not verify, keep the flow in place.
+    async fn resolve_cut_off_delivery(
+        &mut self,
+        account: Service,
+        doc: SignedDoc,
+        prev: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let read = self.read_apps().await?;
+        let held = read.answer.identity;
+        if held.as_ref() == Some(&doc) {
+            return self.delivered(account, doc, prev, None).await;
+        }
+        self.confirm_copy(held.as_ref()).await?;
+        let mut state = self.state.clone();
+        self.note_refused_renewals(&mut state, &doc)?;
+        self.commit(state, None).await
+    }
+
     /// The Dispatch took `doc`, built on `prev`, at the service time `delivered_at` when its
     /// answer gave one: it is the mark. An abort that won ends the hand-over (Dispatch wire
     /// 3.12).
@@ -2410,6 +2482,8 @@ impl Signer {
             state.handover_outcome = false;
             state.handover_conflict = None;
         }
+        // The Dispatch took it: a revocation it carries out is done (Dispatch spec 12.2).
+        state.revocations_done_in(&delivered);
         state.newest = Some(Newest {
             account: Some(account),
             doc,
@@ -2598,16 +2672,24 @@ impl Signer {
                 .records_behind(source, version, copy.generation())
                 .await;
         }
-        self.named_elsewhere(&copy).await
+        self.named_elsewhere(&copy, source).await
     }
 
     /// Take `copy`, another install's verified version, as the newest, ending any hand-over and
     /// flow: this install stops as one that isn't named, keeping its key and records (Dispatch
     /// spec 4.3; wire 3.12).
-    pub(super) async fn named_elsewhere(&mut self, copy: &IdentityDoc) -> Result<()> {
+    pub(super) async fn named_elsewhere(
+        &mut self,
+        copy: &IdentityDoc,
+        source: Source,
+    ) -> Result<()> {
         let version = copy.version();
         let signer = copy.body().signer;
         let mut state = self.state.clone();
+        // The Dispatch's copy is one it holds; any other source's may be one it never took.
+        if source == Source::Dispatch {
+            state.revocations_done_in(copy);
+        }
         state.handing_over = None;
         state.newest = Some(Newest {
             account: None,
