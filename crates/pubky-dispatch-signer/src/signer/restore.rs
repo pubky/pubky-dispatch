@@ -398,7 +398,8 @@ pub(super) fn check_local_restore(state: &SignerState, has_flow: bool) -> Result
 enum Rotation {
     /// It removes apps, with a rotation to the next epoch.
     Removal,
-    /// It raises the data epoch to the one a rotation sent keys for.
+    /// It raises the data epoch to the one a rotation sent keys for. A version at the same
+    /// epoch that moves no time is taken as one too, and its epoch check refuses it.
     EpochCompletion,
     /// It only moves removed apps' times earlier, to the times picked: no batch, and the same
     /// epoch (Dispatch spec 12.2).
@@ -419,7 +420,9 @@ impl Rotation {
         };
         if ids(successor) != ids(predecessor) {
             Self::Removal
-        } else if successor.data_epoch() == predecessor.data_epoch() {
+        } else if successor.data_epoch() == predecessor.data_epoch()
+            && successor.body().removed != predecessor.body().removed
+        {
             Self::Correction
         } else {
             Self::EpochCompletion
@@ -448,7 +451,36 @@ fn confirm_rotation(
     let removal = rotation == Rotation::Removal;
     match rotation {
         Rotation::Correction => {
-            if !batches.is_empty() {
+            // It sends no keys, so the epoch kept must be the one the keys sent show: at
+            // its epoch, or one above after a given-up rotation, with no key held past it
+            // (Dispatch spec 3.2, 3.5). The revocations the backup holds for apps still
+            // listed are kept, each from a time no later: the next backup is sealed from
+            // these records (Dispatch wire 3.12).
+            let through = state.epoch_through;
+            let past = |last: u64| last > through;
+            if !batches.is_empty()
+                || through < epoch
+                || through > epoch.saturating_add(1)
+                || state
+                    .bundle_parts
+                    .iter()
+                    .chain(&backup.bundle_parts)
+                    .any(|part| past(part.last_epoch))
+                || answer.apps.iter().any(|status| {
+                    status.keys_through.is_some_and(past)
+                        || status.bundle_ranges.iter().any(|range| past(range.last))
+                })
+                || backup.revoked_apps.iter().any(|id| {
+                    successor.listed_cert(id).is_some()
+                        && !state.revoking.iter().any(|r| &r.app_id == id)
+                })
+                || backup.pending_distrust.iter().any(|pending| {
+                    !state.revoking.iter().any(|r| {
+                        r.app_id == pending.app_id
+                            && r.distrust_from.is_some_and(|t| t <= pending.distrust_from)
+                    })
+                })
+            {
                 return Err(Refusal::FlowInProgress.into());
             }
         }
@@ -883,10 +915,12 @@ impl Signer {
         }
         if certificate.is_none() {
             // A correction stays at its predecessor's epoch, which a given-up rotation may
-            // have sent keys above; a rotation goes to the epoch kept (Dispatch spec 3.2, 12.2).
+            // have sent keys above: the records' epoch kept must agree with their copies, and
+            // `confirm_rotation` bounds it. A rotation goes to the epoch kept (Dispatch spec
+            // 3.2, 12.2).
             let epoch = successor.data_epoch();
             let epoch_kept = match Rotation::of(predecessor, &successor) {
-                Rotation::Correction => local.epoch_through.is_some_and(|through| through >= epoch),
+                Rotation::Correction => local.epoch_through == Some(state.epoch_through),
                 Rotation::Removal | Rotation::EpochCompletion => local.epoch_through == Some(epoch),
             };
             if newest.prev != view.prev || !epoch_kept {
