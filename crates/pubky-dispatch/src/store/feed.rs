@@ -349,9 +349,11 @@ pub const FEED_PAGE_ITEMS: &str = "SELECT 'chain' AS kind, seq, item_type, item_
 /// The records whose current write falls in a feed page's window, with the account ID, the
 /// first generation of the current sequence and the window's bounds as `$1` to `$4`: a range
 /// scan of `shared_records_by_version`. A record an upload brought back from an ended
-/// sequence keeps its generation and is filtered out by it.
+/// sequence is not a write of this sequence (Dispatch wire 7.4.14); the index leaves it out,
+/// so the window reads none of them, even where they share its versions.
 pub const CURRENT_DOCS_IN: &str = "SELECT version, read_scope FROM shared_records \
-     WHERE account_id = $1 AND generation >= $2 AND version > $3 AND version <= $4";
+     WHERE account_id = $1 AND NOT from_upload AND generation >= $2 \
+     AND version > $3 AND version <= $4";
 
 /// The documents current among `seqs` of the sequence that began at `sequence_from`: as
 /// [`current_docs`], for a set of seqs rather than a window, so a few seqs far apart read no
@@ -365,7 +367,8 @@ pub(super) async fn current_docs_at(
     let mut current = CurrentDocs::default();
     for row in sqlx::query(
         "SELECT version, read_scope FROM shared_records \
-         WHERE account_id = $1 AND generation >= $2 AND version = ANY($3)",
+         WHERE account_id = $1 AND NOT from_upload AND generation >= $2 \
+         AND version = ANY($3)",
     )
     .bind(id)
     .bind(sequence_from)

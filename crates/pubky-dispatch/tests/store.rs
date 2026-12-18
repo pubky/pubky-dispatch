@@ -350,6 +350,40 @@ async fn test_store_chain_head_must_follow_given_seqs() {
 }
 
 #[tokio::test]
+async fn test_store_chain_head_refuses_a_seq_given_before_a_key_change() {
+    // A key change in place continues the sequence (Dispatch spec 12.5): a seq an earlier
+    // request gave out, here to an inbox entry, stays given out under the next generation,
+    // so the chain head can't move to it; only to a seq given out after the change.
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    let head = append(&mut txn, 1);
+    let entry = txn.next_seq().expect("an inbox entry's seq");
+    txn.commit().await.expect("commit");
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    let next = txn.head().generation + 1;
+    txn.continue_sequence(next).await.expect("continue");
+    assert!(matches!(
+        txn.set_chain_head(entry, [2; 32]),
+        Err(StoreError::OutOfRange(_))
+    ));
+    let seq = append(&mut txn, 3);
+    assert!(seq > entry && entry > head);
+    drop(txn);
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn test_store_dropped_request_leaves_no_trace() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
@@ -1399,6 +1433,60 @@ async fn test_store_kept_proof_generations_leave_out_uploaded_records() {
     assert_eq!(
         txn.kept_proof_generations().await.expect("generations").0,
         vec![1]
+    );
+    drop(txn);
+}
+
+#[tokio::test]
+async fn test_store_kept_proof_generations_name_each_generation_once() {
+    // A key change in place keeps every proof, so they name generations from the start of the
+    // sequence to the current one (Dispatch spec 12.5; Dispatch wire 3.3 "Service keys"):
+    // each is named once, ascending. A batch whose proofs are gone and a generation with no
+    // proof kept name none.
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    let statements = [
+        "UPDATE accounts SET generation = 4, sequence_from = 1 WHERE id = $1",
+        // Records written under generations 1 and 3, two of each.
+        "INSERT INTO shared_records (account_id, key, collection, read_scope, write_scopes, \
+         permanent, generation, version, application_generation, application_seq, \
+         application_item_hash, deleted, value_bytes, writer, cert, op, proof) \
+         SELECT $1, decode(lpad(to_hex(i), 64, '0'), 'hex'), decode(repeat('01', 32), 'hex'), \
+         'tasks', '{tasks}', false, g, i, 1, i, decode(repeat('02', 32), 'hex'), false, 0, \
+         decode(repeat('03', 16), 'hex'), '\\x', '\\x', '\\x' \
+         FROM (VALUES (1, 1), (2, 1), (3, 3), (4, 3)) AS r (i, g)",
+        // Batch proofs kept under generation 1, and gone under generation 2.
+        "INSERT INTO batches (account_id, batch_id, ops_hash, proofs, at_ms, generation, \
+         first_seq, last_seq) \
+         SELECT $1, decode(lpad(to_hex(i), 32, '0'), 'hex'), decode(repeat('04', 32), 'hex'), \
+         p, 0, g, i, i \
+         FROM (VALUES (1, 1, '\\x5b5d'::BYTEA), (2, 1, '\\x5b5d'), (3, 2, NULL)) AS r (i, g, p)",
+        // A live claim's entries under generation 3.
+        "INSERT INTO claims (account_id, claim_key, state, tombstone, open_owners) \
+         VALUES ($1, decode(repeat('05', 32), 'hex'), '\\x00', false, '{}')",
+        "INSERT INTO claim_entries (account_id, claim_key, step, generation, seq, op, proof) \
+         SELECT $1, decode(repeat('05', 32), 'hex'), i, 3, 10 + i, '\\x', '\\x' \
+         FROM generate_series(0, 1) AS i",
+    ];
+    for statement in statements {
+        sqlx::query(statement)
+            .bind(ID_A)
+            .execute(&mut conn)
+            .await
+            .expect(statement);
+    }
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    assert_eq!(
+        txn.kept_proof_generations().await.expect("generations"),
+        (vec![1, 3], vec![1, 3])
     );
     drop(txn);
 }

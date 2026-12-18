@@ -650,11 +650,13 @@ impl AccountTxn {
 
     /// Move the chain head to the chain item at `seq`, whose chain hash is `chain_hash`.
     /// `seq` must have been given out by this request, after the current chain head: in a
-    /// generation this request started (`start_head`), every `seq` is.
+    /// sequence this request started (`start_head`), every `seq` is. A key change in place
+    /// continues the sequence (Dispatch spec 12.5), so the `seq`s an earlier request gave out
+    /// in it stay given out under the next generation.
     pub fn set_chain_head(&mut self, seq: u64, chain_hash: [u8; 32]) -> Result<(), StoreError> {
         let after_head = self.head.chain.is_none_or(|(head, _)| seq > head);
         let given_before =
-            self.head.generation == self.loaded.generation && seq <= self.loaded.last_seq;
+            self.head.sequence_from == self.loaded.sequence_from && seq <= self.loaded.last_seq;
         if !after_head || given_before || seq > self.head.last_seq {
             return Err(StoreError::OutOfRange("chain head seq"));
         }

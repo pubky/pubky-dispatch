@@ -485,15 +485,7 @@ impl AccountTxn {
     pub async fn kept_proof_generations(&mut self) -> Result<(Vec<u64>, Vec<u64>), StoreError> {
         let id = self.head().id.clone();
         let mut generations = Vec::with_capacity(2);
-        for query in [
-            "SELECT DISTINCT generation FROM shared_records WHERE account_id = $1 \
-             AND NOT from_upload ORDER BY generation",
-            "SELECT generation FROM claim_entries e WHERE e.account_id = $1 AND NOT EXISTS \
-             (SELECT 1 FROM claims c WHERE c.account_id = e.account_id \
-             AND c.claim_key = e.claim_key AND c.tombstone) \
-             UNION SELECT generation FROM batches WHERE account_id = $1 \
-             AND proofs IS NOT NULL ORDER BY generation",
-        ] {
+        for query in [KEPT_RECORD_GENERATIONS, KEPT_ENTRY_GENERATIONS] {
             let rows: Vec<i64> = sqlx::query_scalar(query)
                 .bind(&id)
                 .fetch_all(self.conn())
@@ -510,3 +502,35 @@ impl AccountTxn {
         Ok((records, entries))
     }
 }
+
+/// The generations some current record's write proof names, with the account ID as `$1`,
+/// ascending: a loose scan of `shared_records_by_generation`, which steps from one
+/// generation to the next by one index lookup each, so its cost is bounded by the
+/// generations the records name, at most one per key change in place of the sequence
+/// (Dispatch spec 12.5), not by the number of records. A record an upload brought back keeps
+/// no proof (Dispatch wire 7.4.14) and is not in the index.
+pub const KEPT_RECORD_GENERATIONS: &str = "WITH RECURSIVE kept (generation) AS ( \
+     SELECT min(generation) FROM shared_records WHERE account_id = $1 AND NOT from_upload \
+     UNION ALL SELECT (SELECT min(generation) FROM shared_records WHERE account_id = $1 \
+     AND NOT from_upload AND generation > kept.generation) FROM kept \
+     WHERE kept.generation IS NOT NULL) \
+     SELECT generation FROM kept WHERE generation IS NOT NULL ORDER BY generation";
+
+/// The generations some live claim's entry proof or some batch proof kept for retries names,
+/// with the account ID as `$1`, ascending and each once: as [`KEPT_RECORD_GENERATIONS`], a
+/// loose scan of `claim_entries_by_generation` and one of `batches_proofs_by_generation`.
+/// Every entry kept is a live claim's: a claim's entries are deleted as it becomes a
+/// tombstone, and none is kept for one (Dispatch wire 6.8).
+pub const KEPT_ENTRY_GENERATIONS: &str = "WITH RECURSIVE entries (generation) AS ( \
+     SELECT min(generation) FROM claim_entries WHERE account_id = $1 \
+     UNION ALL SELECT (SELECT min(generation) FROM claim_entries WHERE account_id = $1 \
+     AND generation > entries.generation) FROM entries \
+     WHERE entries.generation IS NOT NULL), \
+     batch_proofs (generation) AS ( \
+     SELECT min(generation) FROM batches WHERE account_id = $1 AND proofs IS NOT NULL \
+     UNION ALL SELECT (SELECT min(generation) FROM batches WHERE account_id = $1 \
+     AND proofs IS NOT NULL AND generation > batch_proofs.generation) FROM batch_proofs \
+     WHERE batch_proofs.generation IS NOT NULL) \
+     SELECT generation FROM entries WHERE generation IS NOT NULL \
+     UNION SELECT generation FROM batch_proofs WHERE generation IS NOT NULL \
+     ORDER BY generation";

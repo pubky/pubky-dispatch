@@ -8879,6 +8879,31 @@ fn deliver(
 }
 
 #[tokio::test]
+async fn test_move_kept_batch_proofs_name_their_generation_until_they_expire() {
+    // A batch's proofs are kept for retries (Dispatch wire 6.4 step 5), so they name their
+    // generation in `proof_generations` (3.3 "Service keys") until the sweep drops them past
+    // `batch_proofs_ms` (9.1); then they name none, and a retry is answered `409 conflict`.
+    let w = World::new();
+    let router = Router::of(&w);
+    let _app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &[Permission::ReplyAdd],
+    )
+    .await;
+    let (status, apps) = signer_call(&w, &w.dispatch, "GET", "apps", Vec::new());
+    assert_eq!(status, 200);
+    assert_eq!(apps["proof_generations"], serde_json::json!([1]));
+    w.clock
+        .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS);
+    let (status, apps) = signer_call(&w, &w.dispatch, "GET", "apps", Vec::new());
+    assert_eq!(status, 200);
+    assert!(apps.get("proof_generations").is_none(), "{apps}");
+}
+
+#[tokio::test]
 async fn test_move_kept_proofs_keep_their_generation_key() {
     let w = World::new();
     let router = Router::of(&w);

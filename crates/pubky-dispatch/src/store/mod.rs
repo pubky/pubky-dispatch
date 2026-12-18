@@ -72,8 +72,8 @@ pub use account::{
 };
 pub use allow::AllowInvite;
 pub use apps::{
-    AppsView, KeptAppId, KeptReason, OpenAttempt, PURGE_HOLDING_APPS, PURGE_RECEIVE_KEYS, PartSpan,
-    newly_listed,
+    AppsView, KEPT_ENTRY_GENERATIONS, KEPT_RECORD_GENERATIONS, KeptAppId, KeptReason, OpenAttempt,
+    PURGE_HOLDING_APPS, PURGE_RECEIVE_KEYS, PartSpan, newly_listed,
 };
 pub use chain::NewChainItem;
 pub use connect::ConnectRequest;

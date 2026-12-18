@@ -3478,7 +3478,8 @@ const BYTES32: &str = "decode(lpad(to_hex(i), 64, '0'), 'hex')";
 
 /// Fill the account's chain, inbox and records with `count` of each, of `generation`, from
 /// `from` on: chain items at even seqs, inbox entries for `reader` at odd ones, a record
-/// written at each chain item and a deleted one beside it.
+/// written at each chain item and a deleted one beside it, and at each chain item a batch
+/// whose proofs are kept and a live claim's entry.
 async fn fill_sequence(
     conn: &mut sqlx::PgConnection,
     generation: i64,
@@ -3513,6 +3514,24 @@ async fn fill_sequence(
              FROM generate_series($3::BIGINT, $4::BIGINT) AS i, \
              unnest(ARRAY['\\x00'::BYTEA, '\\x01'::BYTEA]) AS d"
         ),
+        // A batch at each chain item whose proofs are kept for retries.
+        format!(
+            "INSERT INTO batches (account_id, batch_id, ops_hash, proofs, at_ms, generation, \
+             first_seq, last_seq) \
+             SELECT $1, substring({BYTES32} from 17), {BYTES32}, '\\x5b5d', 0, $2, 2 * i, 2 * i \
+             FROM generate_series($3::BIGINT, $4::BIGINT) AS i"
+        ),
+        // A live claim with an entry at each chain item.
+        format!(
+            "INSERT INTO claims (account_id, claim_key, state, tombstone, open_owners) \
+             SELECT $1, {BYTES32}, '\\x00', false, '{{}}' \
+             FROM generate_series($3::BIGINT, $4::BIGINT) AS i"
+        ),
+        format!(
+            "INSERT INTO claim_entries (account_id, claim_key, step, generation, seq, op, proof) \
+             SELECT $1, {BYTES32}, 0, $2, 2 * i, '\\x', '\\x' \
+             FROM generate_series($3::BIGINT, $4::BIGINT) AS i"
+        ),
     ];
     for statement in &statements {
         sqlx::query(statement)
@@ -3525,7 +3544,14 @@ async fn fill_sequence(
             .await
             .expect("fill");
     }
-    for table in ["chain_items", "inbox_entries", "shared_records"] {
+    for table in [
+        "chain_items",
+        "inbox_entries",
+        "shared_records",
+        "batches",
+        "claims",
+        "claim_entries",
+    ] {
         sqlx::query(&format!("ANALYZE {table}"))
             .execute(&mut *conn)
             .await
@@ -3533,18 +3559,44 @@ async fn fill_sequence(
     }
 }
 
-/// The blocks a sequence query reads: the feed page over (`low`, `high`] with the documents
-/// current in it, the kept stubs after `after`, and the deleted keys forgotten through `through`,
-/// each run in a transaction rolled back. `None` for any with a sequential scan.
+/// Keep `count` records a recovery upload brought back from an ended sequence (Dispatch wire
+/// 7.4.14): of generation 0, each at version 1, as unproved creations may all be.
+async fn fill_uploads(conn: &mut sqlx::PgConnection, count: i64, writer: &[u8; 16]) {
+    sqlx::query(&format!(
+        "INSERT INTO shared_records (account_id, key, collection, read_scope, write_scopes, \
+         permanent, generation, version, application_generation, application_seq, \
+         application_item_hash, deleted, value_bytes, writer, cert, op, from_upload, upload_seq) \
+         SELECT $1, overlay({BYTES32} placing '\\x02' from 1 for 1), {BYTES32}, 'tasks', \
+         '{{tasks}}', false, 0, 1, 1, i, {BYTES32}, false, 0, $3, '\\x', '\\x', true, i \
+         FROM generate_series(1::BIGINT, $2::BIGINT) AS i"
+    ))
+    .bind(alice_id())
+    .bind(count)
+    .bind(writer.as_slice())
+    .execute(&mut *conn)
+    .await
+    .expect("uploads");
+    sqlx::query("ANALYZE shared_records")
+        .execute(&mut *conn)
+        .await
+        .expect("analyze");
+}
+
+/// The blocks a sequence query reads, each run in a transaction rolled back: the feed page
+/// over (`low`, `high`] with the documents current in it, the documents current in the first
+/// page of the sequence, the kept stubs after `after`, the deleted keys forgotten through
+/// `through`, and the generations the kept record proofs and the kept entry and batch proofs
+/// name. `None` for any with a sequential scan.
 async fn sequence_reads(
     conn: &mut sqlx::PgConnection,
     reader: &[u8; 16],
     (low, high): (i64, i64),
     after: i64,
     through: i64,
-) -> [Option<f64>; 4] {
+) -> [Option<f64>; 7] {
     use pubky_dispatch::store::{
-        CURRENT_DOCS_IN, FEED_PAGE_ITEMS, FORGET_DELETED_KEYS, KEPT_STUBS,
+        CURRENT_DOCS_IN, FEED_PAGE_ITEMS, FORGET_DELETED_KEYS, KEPT_ENTRY_GENERATIONS,
+        KEPT_RECORD_GENERATIONS, KEPT_STUBS,
     };
     let explain = |statement: &str| format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {statement}");
     let mut txn = conn.begin().await.expect("begin");
@@ -3556,14 +3608,18 @@ async fn sequence_reads(
         .fetch_one(&mut *txn)
         .await
         .expect("page plan");
-    let docs: Value = sqlx::query_scalar(&explain(CURRENT_DOCS_IN))
-        .bind(alice_id())
-        .bind(1_i64)
-        .bind(low)
-        .bind(high)
-        .fetch_one(&mut *txn)
-        .await
-        .expect("docs plan");
+    let mut docs = Vec::with_capacity(2);
+    for (low, high) in [(low, high), (0, 40)] {
+        let plan: Value = sqlx::query_scalar(&explain(CURRENT_DOCS_IN))
+            .bind(alice_id())
+            .bind(1_i64)
+            .bind(low)
+            .bind(high)
+            .fetch_one(&mut *txn)
+            .await
+            .expect("docs plan");
+        docs.push(plan);
+    }
     let stubs: Value = sqlx::query_scalar(&explain(KEPT_STUBS))
         .bind(alice_id())
         .bind(after)
@@ -3578,22 +3634,36 @@ async fn sequence_reads(
         .fetch_one(&mut *txn)
         .await
         .expect("forget plan");
+    let mut kept = Vec::with_capacity(2);
+    for query in [KEPT_RECORD_GENERATIONS, KEPT_ENTRY_GENERATIONS] {
+        let plan: Value = sqlx::query_scalar(&explain(query))
+            .bind(alice_id())
+            .fetch_one(&mut *txn)
+            .await
+            .expect("kept proofs plan");
+        kept.push(plan);
+    }
     txn.rollback().await.expect("rollback");
     [
         blocks_read(&page, &["chain_items", "inbox_entries"]),
-        blocks_read(&docs, &["shared_records"]),
+        blocks_read(&docs[0], &["shared_records"]),
+        blocks_read(&docs[1], &["shared_records"]),
         blocks_read(&stubs, &["chain_items"]),
         blocks_read(&forget, &["shared_records"]),
+        blocks_read(&kept[0], &["shared_records"]),
+        blocks_read(&kept[1], &["claim_entries", "claims", "batches"]),
     ]
 }
 
 #[tokio::test]
 async fn test_ops_sequence_queries_read_a_page_not_the_sequence() {
-    // A key change in place continues the account's sequence, so its chain, inbox and records
-    // hold items of more than one generation (Dispatch spec 12.5). A feed page near the end,
-    // the documents current in it, the chain sweep's kept stubs and the deleted keys forgotten
-    // each read about a page of rows, not the sequence: before and after the key change, with
-    // 20,000 of each, by a range scan with no sequential scan.
+    // A key change in place continues the account's sequence, so its chain, inbox, records,
+    // batches and claim entries hold rows of more than one generation (Dispatch spec 12.5).
+    // A feed page near the end, the documents current in it and in the sequence's first
+    // page, the chain sweep's kept stubs, the deleted keys forgotten and the generations the
+    // kept proofs name (Dispatch wire 3.3 "Service keys") each read about a page of rows, not
+    // the sequence: before and after the key change, with 20,000 of each and 5,000 records a
+    // recovery upload brought back at version 1, by index scans with no sequential scan.
     let Some(replay) = registered(Limits::default(), false).await else {
         return;
     };
@@ -3602,6 +3672,7 @@ async fn test_ops_sequence_queries_read_a_page_not_the_sequence() {
     let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
         .await
         .expect("conn");
+    fill_uploads(&mut conn, 5_000, &wallet).await;
     fill_sequence(&mut conn, 1, 1_000, 20_000, &wallet).await;
     // The last seq of generation 1 is 2 * 20,999 + 1.
     let before = sequence_reads(&mut conn, &wallet, (41_960, 41_999), 2_000, 2_020).await;
@@ -3614,14 +3685,27 @@ async fn test_ops_sequence_queries_read_a_page_not_the_sequence() {
     // A page across the change, stubs from the end of generation 1, and deletes of both.
     let across = sequence_reads(&mut conn, &wallet, (41_980, 42_020), 41_990, 2_020).await;
     let after = sequence_reads(&mut conn, &wallet, (81_960, 81_999), 41_990, 2_020).await;
+    let mut costly = Vec::new();
     for (when, reads) in [("before", before), ("across", across), ("after", after)] {
-        for (query, read) in ["page", "docs", "stubs", "forget"].iter().zip(reads) {
-            let read = read.unwrap_or_else(|| panic!("{when} {query}: a sequential scan"));
-            assert!(
-                read <= 64.0,
-                "{when} {query}: {read} blocks for a page of rows"
-            );
+        let queries = [
+            "page",
+            "docs",
+            "first docs",
+            "stubs",
+            "forget",
+            "record proofs",
+            "entry proofs",
+        ];
+        for (query, read) in queries.iter().zip(reads) {
+            match read {
+                None => costly.push(format!("{when} {query}: a sequential scan")),
+                Some(read) if read > 64.0 => {
+                    costly.push(format!("{when} {query}: {read} blocks for a page of rows"))
+                }
+                Some(_) => {}
+            }
         }
     }
+    assert!(costly.is_empty(), "{costly:#?}");
     replay.db.drop_database().await.expect("drop");
 }
