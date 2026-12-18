@@ -1036,8 +1036,7 @@ impl Signer {
         // For a hand-over's take-over (`v + 1`) or abort (`v + 2`), another install's
         // verified document on the Homeserver at the same generation at or adjacent to the
         // mark (and not the handed-over predecessor itself) proves a conflicting outcome from
-        // a faulty service (Dispatch spec 12.8; wire 3.12, 3.13). Its version counts as spent
-        // with the alert, so no later version this install signs shares it (Dispatch spec 4.3).
+        // a faulty service (Dispatch spec 12.8; wire 3.12, 3.13).
         let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
         if self.state.handover_outcome
             && copy.body().signer != self.state.install
@@ -1050,7 +1049,6 @@ impl Signer {
                 version: copy.version(),
             };
             let mut state = self.state.clone();
-            state.signed_through = state.signed_through.max(copy.version());
             state.alert(alert.clone());
             state.dispatch_unconfirmed = true;
             self.commit(state, self.erasure_kept()).await?;

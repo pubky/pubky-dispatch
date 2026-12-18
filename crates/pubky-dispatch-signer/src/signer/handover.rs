@@ -167,8 +167,8 @@ impl Signer {
         let account = self.newest_account()?;
         account.check_document(&doc)?;
         // The new signer signs the version handed over plus 1, and an abort plus 2 (Dispatch
-        // wire 3.12). This install may have spent versions above its newest, as when an alarm
-        // counted another install's version as signed. Once every check above has passed, it
+        // wire 3.12). This install may have spent versions above its newest, as when a hand-over
+        // conflict alarm counted the version of another install's backup as signed. Once every check above has passed, it
         // first delivers the newest's content again above them, then hands that version over,
         // checked again, so neither offset lands on a version already signed (Dispatch spec
         // 4.3).
