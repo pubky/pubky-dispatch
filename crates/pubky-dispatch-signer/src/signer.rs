@@ -1188,15 +1188,23 @@ impl Signer {
     }
 
     fn apply_earlier_distrust(state: &SignerState, body: &mut IdentityBody) {
-        // A removed app's earlier time a recovery with the key alone found is taken: it only
-        // ever trusts the app less (Dispatch spec 12.8).
+        // A removed app's earlier time is taken, whichever version is built: one a recovery
+        // with the key alone found, and one the user picked in a revocation asked for again
+        // once the version removing the app was signed. It only ever trusts the app less
+        // (Dispatch spec 12.2, 12.8).
         for removed in &mut body.removed {
-            if let Some(earlier) = state
+            let found = state
                 .earlier_distrust
                 .iter()
-                .find(|e| e.app_id == removed.app_id)
-            {
-                removed.distrust_from = removed.distrust_from.min(earlier.distrust_from);
+                .filter(|e| e.app_id == removed.app_id)
+                .map(|e| e.distrust_from);
+            let picked = state
+                .revoking
+                .iter()
+                .filter(|r| r.app_id == removed.app_id)
+                .filter_map(|r| r.distrust_from);
+            if let Some(earliest) = found.chain(picked).min() {
+                removed.distrust_from = removed.distrust_from.min(earliest);
             }
         }
     }
@@ -2554,11 +2562,13 @@ impl Signer {
     /// version from the Dispatch is the proof that it took the identity only with that install's
     /// backup on the Homeserver ([`Signer::succeeded`]); then the key and the records are
     /// deleted. Any other newer copy stops this install as one that isn't named, keeping the
-    /// key and the hand-over, which it looks at again at each run.
+    /// key and the hand-over, which it looks at again at each run. Once a take-back this
+    /// install signed has lost, the hand-over ends and this install stops as one that isn't
+    /// named, keeping the key whatever proof there is ([`Signer::take_back_lost`]).
     async fn adopt(&mut self, copy: IdentityDoc, source: Source) -> Result<()> {
         let version = copy.version();
         let signer = copy.body().signer;
-        if self.state.handing_over.is_some() {
+        if self.state.handing_over.is_some() && !self.take_back_lost(&copy, source)? {
             if source == Source::Dispatch {
                 if let Some(prev) = self.own_hand_over_delivery(&copy)? {
                     return self
@@ -2588,6 +2598,15 @@ impl Signer {
                 .records_behind(source, version, copy.generation())
                 .await;
         }
+        self.named_elsewhere(&copy).await
+    }
+
+    /// Take `copy`, another install's verified version, as the newest, ending any hand-over and
+    /// flow: this install stops as one that isn't named, keeping its key and records (Dispatch
+    /// spec 4.3; wire 3.12).
+    pub(super) async fn named_elsewhere(&mut self, copy: &IdentityDoc) -> Result<()> {
+        let version = copy.version();
+        let signer = copy.body().signer;
         let mut state = self.state.clone();
         state.handing_over = None;
         state.newest = Some(Newest {
