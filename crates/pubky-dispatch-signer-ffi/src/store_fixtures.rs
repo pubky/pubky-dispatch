@@ -48,7 +48,7 @@ pub async fn open_store_session(
     run_store(async move {
         let host: Arc<dyn HostStore> = Arc::from(store);
         let (notice, released) = mpsc::unbounded_channel();
-        let handle = blocking_store(host.clone(), Some(notice))
+        let handle = blocking_store(host.clone(), Some(notice), None)
             .acquire(&namespace)
             .await?;
         Ok(Arc::new(StoreSession {

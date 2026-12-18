@@ -1,11 +1,12 @@
 //! Restoring the signer from its backup on the Homeserver (Dispatch spec 12.8, Dispatch wire
 //! 3.13).
 //!
-//! The signer writes and reads its backup itself, through the host's Homeserver: every
-//! delivery writes it first. A restore runs `resume` itself: the backup it owes is written
-//! once its delivery has won, before the version is published (Dispatch wire 3.13). These
-//! calls take the backup's records as this install's, on a new store, over unusable
-//! records, or in place.
+//! The signer writes and reads its backup itself, through the host's Homeserver: an ordinary
+//! delivery writes it first. A restore runs `resume` itself, and works the other way round:
+//! it tries the backup it owes once its delivery has won, before the version is published
+//! (Dispatch wire 3.13). If that write fails, `Alert::BackupNotWritten` is raised, the backup
+//! stays owed, and the publication goes on. These calls take the backup's records as this
+//! install's, on a new store, over unusable records, or in place.
 
 use crate::signer::{Opener, bind_signer};
 use crate::{
@@ -192,7 +193,7 @@ impl Signer {
 
 #[cfg(test)]
 #[cfg(feature = "test-fixtures")]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         FixtureService, HomeserverFailure, HostHomeserver, RefusalKind, SignerStatus,
@@ -203,16 +204,17 @@ mod tests {
     use pubky_dispatch_signer::state::signer_namespace;
     use std::{collections::BTreeMap, sync::Mutex};
 
-    const SEED: [u8; 32] = [
+    pub(crate) const SEED: [u8; 32] = [
         0xf6, 0x98, 0x6c, 0xa5, 0x7b, 0xe7, 0x38, 0xd6, 0x81, 0x45, 0xe3, 0xc0, 0x6e, 0xf2, 0xd1,
         0xdc, 0x30, 0x25, 0x95, 0x2f, 0xc2, 0xbe, 0x9d, 0x62, 0x46, 0xc6, 0x49, 0x74, 0x10, 0x51,
         0x91, 0x42,
     ];
-    const ORIGIN: &str = "https://dispatch.example";
-    const CONFIRMED: UserConfirmation = UserConfirmation::ShownAndConfirmed;
-    const DISCARDED: RecordsDiscardedConfirmation = RecordsDiscardedConfirmation::ShownAndConfirmed;
+    pub(crate) const ORIGIN: &str = "https://dispatch.example";
+    pub(crate) const CONFIRMED: UserConfirmation = UserConfirmation::ShownAndConfirmed;
+    pub(crate) const DISCARDED: RecordsDiscardedConfirmation =
+        RecordsDiscardedConfirmation::ShownAndConfirmed;
 
-    struct Vault;
+    pub(crate) struct Vault;
 
     impl HostVault for Vault {
         fn load(&self) -> Result<Option<Vec<u8>>, VaultFailure> {
@@ -227,8 +229,8 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Home {
-        files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    pub(crate) struct Home {
+        pub(crate) files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
         /// What the next read or write of a path does before it answers.
         hold: Arc<Mutex<Option<(Call, String, Hold)>>>,
         /// Told once a held read has begun.
@@ -243,7 +245,7 @@ mod tests {
 
     /// A Homeserver call that can be held.
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Call {
+    pub(crate) enum Call {
         Get,
         Put,
     }
@@ -251,7 +253,7 @@ mod tests {
     /// What a held call does: wait until it is dropped, shut down the store's signers from
     /// inside the callback first, or answer on the same wake as a close of the store's
     /// signers.
-    enum Hold {
+    pub(crate) enum Hold {
         Wait,
         Shutdown(MemoryHost),
         WithTheClose(MemoryHost),
@@ -259,7 +261,7 @@ mod tests {
 
     impl Home {
         /// Hold the next `call` of `path` as `hold` says.
-        fn hold(&self, call: Call, path: &str, hold: Hold) {
+        pub(crate) fn hold(&self, call: Call, path: &str, hold: Hold) {
             *self.hold.lock().unwrap() = Some((call, path.into(), hold));
         }
 
@@ -294,11 +296,11 @@ mod tests {
             }
         }
 
-        fn take(&self, path: &str) -> Option<Vec<u8>> {
+        pub(crate) fn take(&self, path: &str) -> Option<Vec<u8>> {
             self.files.lock().unwrap().remove(path)
         }
 
-        fn set(&self, path: &str, bytes: Vec<u8>) {
+        pub(crate) fn set(&self, path: &str, bytes: Vec<u8>) {
             self.files.lock().unwrap().insert(path.into(), bytes);
         }
     }
@@ -323,14 +325,14 @@ mod tests {
     }
 
     /// The longest a scripted test may take: one that takes longer is stuck.
-    async fn bounded(test: impl std::future::Future<Output = ()>) {
+    pub(crate) async fn bounded(test: impl std::future::Future<Output = ()>) {
         tokio::time::timeout(std::time::Duration::from_secs(60), test)
             .await
             .expect("the test ended within its bound");
     }
 
     /// A signing install with one approved app, on its own store.
-    async fn enrolled(home: &Home) -> (Arc<FixtureService>, Arc<Signer>, MemoryHost) {
+    pub(crate) async fn enrolled(home: &Home) -> (Arc<FixtureService>, Arc<Signer>, MemoryHost) {
         protocol::sample().unwrap();
         let service = FixtureService::new(SEED.to_vec(), Box::new(home.clone())).unwrap();
         let host = MemoryHost::default();
@@ -345,7 +347,7 @@ mod tests {
     }
 
     /// The signer's records the store holds for the test identity.
-    fn records(host: &MemoryHost) -> Vec<KeyValue> {
+    pub(crate) fn records(host: &MemoryHost) -> Vec<KeyValue> {
         let identity = pubky_dispatch_core::keys::IdentityKey::from_secret(SEED).public();
         host.state()
             .records
@@ -368,7 +370,7 @@ mod tests {
     }
 
     /// Replace the signer's `state` record with bytes that don't decode.
-    fn damage(host: &MemoryHost) {
+    pub(crate) fn damage(host: &MemoryHost) {
         let identity = pubky_dispatch_core::keys::IdentityKey::from_secret(SEED).public();
         let mut batch = WriteBatch::new();
         batch
@@ -382,7 +384,7 @@ mod tests {
     }
 
     /// `old`'s next change finds the version naming `signing`, and `old` stops signing.
-    async fn stopped(old: &Signer, signing: &Signer) {
+    pub(crate) async fn stopped(old: &Signer, signing: &Signer) {
         let install = signing.install_id().unwrap();
         assert!(matches!(
             old.set_record_max_age(Some(3_600)).await,
@@ -391,7 +393,7 @@ mod tests {
         assert_eq!(old.status().unwrap(), SignerStatus::ManagedBy { install });
     }
 
-    fn refused(result: Result<impl Sized, SignerFfiError>) -> RefusalKind {
+    pub(crate) fn refused(result: Result<impl Sized, SignerFfiError>) -> RefusalKind {
         match result {
             Err(SignerFfiError::Refused { kind, .. }) => kind,
             Err(other) => panic!("not a refusal: {other:?}"),
