@@ -2649,59 +2649,71 @@ mod tests {
     #[cfg(feature = "test-fixtures")]
     #[tokio::test(flavor = "current_thread")]
     async fn test_sqlite_shutdown_stops_a_restore_and_releases_its_lock() {
+        use pubky_dispatch_client::store::{StateStore, WriteBatch};
         use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
 
-        let (service, home, id_vault) = restore_fixture();
-        let tmp = tempfile::tempdir().unwrap();
-        let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
-        let new_dir = tmp.path().join("new").to_string_lossy().into_owned();
-        let (old, _) = sqlite_enrolled(&service, &id_vault, &old_dir).await;
-        let key_vault = Arc::new(TestVault::default());
-        *home.hold.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
-        let restoring = tokio::spawn({
-            let (service, id_vault, key_vault, dir) = (
-                service.clone(),
-                id_vault.clone(),
-                key_vault.clone(),
-                new_dir.clone(),
-            );
-            async move {
-                sqlite_restore(
-                    &service,
-                    &id_vault,
-                    &dir,
-                    &key_vault,
-                    crate::restore::restore_new(CONFIRMED),
-                )
+        // A restore on a new directory, and one over the damaged records of the directory
+        // of an install that was shut down, each stopped where it reads the backup.
+        for over_unusable in [false, true] {
+            let (service, home, id_vault) = restore_fixture();
+            let tmp = tempfile::tempdir().unwrap();
+            let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
+            let (old, old_key_vault) = sqlite_enrolled(&service, &id_vault, &old_dir).await;
+            let (dir, key_vault, opener): (String, Arc<TestVault>, fn() -> Opener) =
+                if over_unusable {
+                    let identity: [u8; 32] = old.identity().unwrap().try_into().unwrap();
+                    shutdown_sqlite_signers(old_dir.clone()).await.unwrap();
+                    let store_key =
+                        take_store_key(&mut old_key_vault.held_bytes().unwrap()).unwrap();
+                    let store = SqliteStore::open_existing(&old_dir, store_key).unwrap();
+                    let mut batch = WriteBatch::new();
+                    let ns = pubky_dispatch_signer::state::signer_namespace(&identity);
+                    batch.put(&ns, b"state".to_vec(), b"{".to_vec()).unwrap();
+                    store.commit(batch).unwrap();
+                    (old_dir.clone(), old_key_vault, || {
+                        crate::restore::restore_over_unusable(DISCARDED)
+                    })
+                } else {
+                    let new_dir = tmp.path().join("new").to_string_lossy().into_owned();
+                    (new_dir, Arc::new(TestVault::default()), || {
+                        crate::restore::restore_new(CONFIRMED)
+                    })
+                };
+            let files = home.files.lock().unwrap().clone();
+            *home.hold.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+            let restoring = tokio::spawn({
+                let (service, id_vault, key_vault, dir) = (
+                    service.clone(),
+                    id_vault.clone(),
+                    key_vault.clone(),
+                    dir.clone(),
+                );
+                async move { sqlite_restore(&service, &id_vault, &dir, &key_vault, opener()).await }
+            });
+            home.entered.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), shutdown_sqlite_signers(dir.clone()))
                 .await
+                .expect("the shutdown answered promptly")
+                .unwrap();
+            assert!(matches!(
+                restoring.await.unwrap(),
+                Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
+            ));
+            let slot = StoreSlot::Sqlite(canonicalize_for_slot(&dir).unwrap());
+            assert_eq!(crate::signer::open_stages(&slot), 0);
+            // Nothing was published, and an install that signs goes on signing.
+            assert_eq!(*home.files.lock().unwrap(), files);
+            if !over_unusable {
+                assert_eq!(old.status().unwrap(), SignerStatus::Signing);
             }
-        });
-        home.entered.notified().await;
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            shutdown_sqlite_signers(new_dir.clone()),
-        )
-        .await
-        .expect("the shutdown answered promptly")
-        .unwrap();
-        assert!(matches!(
-            restoring.await.unwrap(),
-            Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
-        ));
-        let slot = StoreSlot::Sqlite(canonicalize_for_slot(&new_dir).unwrap());
-        assert_eq!(crate::signer::open_stages(&slot), 0);
-        // The namespace's file lock is free: the same restore takes it and runs to its end.
-        let restored = sqlite_restore(
-            &service,
-            &id_vault,
-            &new_dir,
-            &key_vault,
-            crate::restore::restore_new(CONFIRMED),
-        )
-        .await
-        .unwrap();
-        assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
-        shutdown_sqlite_signers(new_dir).await.unwrap();
-        old.shutdown().await.unwrap();
+            // The namespace's file lock is free: the same restore takes it and runs to its
+            // end.
+            let restored = sqlite_restore(&service, &id_vault, &dir, &key_vault, opener())
+                .await
+                .unwrap();
+            assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
+            shutdown_sqlite_signers(dir).await.unwrap();
+            shutdown_sqlite_signers(old_dir).await.unwrap();
+        }
     }
 }
