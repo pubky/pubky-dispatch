@@ -453,7 +453,9 @@ impl App {
     /// Set the deadline the app computes itself for the obligation of `claim_key` (Dispatch
     /// wire 6.8). A kept batch not yet settled that carries a deadline for the claim carries
     /// this one from now on, so its answer, however late, or its settlement from held proofs
-    /// doesn't bring back the earlier one.
+    /// doesn't bring back the earlier one; this holds when the batch is the first the app
+    /// wrote for the claim and it keeps no claim yet. The call sets nothing for a claim the
+    /// app neither keeps nor has a kept batch for. It reads every kept batch.
     ///
     /// # Errors
     ///
@@ -465,12 +467,11 @@ impl App {
     ) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let Some(mut kept) = self.kept_claim(claim_key).await? else {
-                return Ok(());
-            };
-            kept.own_deadline = deadline;
             let mut tx = self.tx()?;
-            tx.put(&claim_key_of(claim_key), &kept)?;
+            if let Some(mut kept) = self.kept_claim(claim_key).await? {
+                kept.own_deadline = deadline;
+                tx.put(&claim_key_of(claim_key), &kept)?;
+            }
             let key = b64(claim_key);
             for (id, mut pending) in self
                 .reader()

@@ -787,8 +787,9 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   its settled proof. Everywhere else, a batch with a first-send deadline settled from held
   proofs included, proofs are kept as any answer is. The own deadline is the batch's
   wherever it settles, as for an answer on time: `set_obligation_deadline` writes the
-  deadline it sets into every kept `opq/` batch that carries one for the claim, so a
-  later answer or replay never brings back an earlier one. Otherwise
+  deadline it sets into every kept `opq/` batch that carries one for the claim, whether or
+  not a `claim/` row is kept yet, so a later answer or replay never brings back an earlier
+  one. Otherwise
   the effect goes, and its entry is read again; a kept `opq/` batch is signed again for the
   new generation, its bytes under a new wire batch ID, still kept under the ID it was first
   kept under, unless it holds an `attempt` in reconcile mode: that one is not signed. Inside

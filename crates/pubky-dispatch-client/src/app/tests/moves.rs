@@ -13297,3 +13297,144 @@ async fn test_guarded_resume_settlement_takes_the_entry_deadline() {
     let after = settles_as_on_time(&[DoneSettles::Resume], true, day(60), None).await;
     assert_eq!(after.own_deadline(), day(60));
 }
+
+/// The app's first entry for the claim, attempt A pinned ten minutes ahead, is sent with
+/// `entry` as the obligation's own deadline, `guarded` by a first-send deadline or not, and
+/// settles as `settles` says. Before any claim read, so while the app keeps no claim, it
+/// sets `later`; then it reads the claim. On day 31, after any settlement, a restart and a
+/// verified service time: the claim's view, settled proof, own deadline and retention bound,
+/// and its doubt.
+async fn first_entry_after_settling(
+    settles: DoneSettles,
+    guarded: bool,
+    entry: ObligationDeadline,
+    later: ObligationDeadline,
+) -> (Option<KeptClaimSeen>, Option<crate::app::ClaimDoubt>) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let start = w.clock.now_ms();
+    let pin = start + 600_000;
+    let mut batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, Some(pin)).kind())
+        .obligation_deadline(CLAIM, entry);
+    if guarded {
+        batch = batch.first_send_before(pin);
+    }
+    let id = if settles == DoneSettles::OnTime {
+        app.submit_batch(batch).await.unwrap();
+        None
+    } else {
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        Some(
+            app.submit_batch(batch)
+                .await
+                .unwrap_err()
+                .kept_batch()
+                .unwrap(),
+        )
+    };
+    if settles != DoneSettles::OnTime {
+        assert!(app.claim_evidence(&CLAIM).await.unwrap().is_none());
+    }
+    app.set_obligation_deadline(&CLAIM, later).await.unwrap();
+    assert_eq!(app.read_claim(&CLAIM).await.unwrap().unwrap().view.step, 1);
+    if settles == DoneSettles::Resend {
+        app.resume_batches().await.unwrap();
+        let status = app.kept_batch(id.unwrap()).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{guarded} {status:?}"
+        );
+    }
+    w.clock.set_ms(start + 31 * DAY_MS);
+    match settles {
+        DoneSettles::KeyChange => {
+            change_key(&w, &router);
+            app.refresh_identity().await.unwrap();
+            app.follow_provider().await.unwrap();
+        }
+        DoneSettles::Resume => app.resume_batches().await.unwrap(),
+        DoneSettles::OnTime | DoneSettles::Resend => (),
+    }
+    if let Some(id) = id.filter(|_| settles != DoneSettles::Resend) {
+        let status = app.kept_batch(id).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{settles:?} {guarded} {status:?}"
+        );
+    }
+    drop(app);
+    let mut app = w_load(&w, &router).await;
+    app.fresh_service_time().await.unwrap();
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().map(|e| {
+        let proof = e.settled_proof.map(|p| {
+            let proof = pubky_dispatch_core::chain::TransitionProof::peek(&p).unwrap();
+            (proof.body().step, proof.body().state.clone())
+        });
+        (e.view, proof, e.own_deadline, e.keep_until_ms)
+    });
+    (evidence, app.claim_doubt(&CLAIM).await.unwrap())
+}
+
+#[tokio::test]
+async fn test_settlement_of_a_first_entry_keeps_a_deadline_set_before_any_claim() {
+    // The batch carries the pin; day 60 is set while the app keeps no claim yet. Each way
+    // of settling the lost answer leaves what the answer on time, then the setting, leaves.
+    for (guarded, ways) in [
+        (
+            false,
+            &[
+                DoneSettles::Resend,
+                DoneSettles::Resume,
+                DoneSettles::KeyChange,
+            ][..],
+        ),
+        (true, &[DoneSettles::Resend, DoneSettles::Resume][..]),
+    ] {
+        let entry = ObligationDeadline::At(World::new().clock.now_ms() + 600_000);
+        let on_time =
+            first_entry_after_settling(DoneSettles::OnTime, guarded, entry, day(60)).await;
+        assert_eq!(on_time.0.as_ref().unwrap().2, day(60));
+        assert!(on_time.1.as_ref().unwrap().early_pin);
+        for way in ways {
+            let after = first_entry_after_settling(*way, guarded, entry, day(60)).await;
+            assert_eq!(after, on_time, "{way:?} {guarded}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_claims_set_deadline_without_claim_or_batch_sets_nothing() {
+    // Neither a kept claim nor a kept batch for it: the call keeps nothing, and the app's
+    // first entry for the claim keeps its own deadline.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    app.set_obligation_deadline(&CLAIM, day(60)).await.unwrap();
+    assert!(app.claim_evidence(&CLAIM).await.unwrap().is_none());
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, None),
+        vec![],
+        day(2),
+    )
+    .await
+    .unwrap();
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.own_deadline, day(2));
+}
