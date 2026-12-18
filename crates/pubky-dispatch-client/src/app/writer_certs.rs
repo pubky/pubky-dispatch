@@ -107,6 +107,31 @@ impl App {
         certs
     }
 
+    /// A certificate of `writer` that verifies the entry `op` for this identity and writer,
+    /// the current ones first: a Dispatch that forged an entry in a writer's name gets
+    /// nothing uploaded for it.
+    pub(crate) async fn entry_writer_cert(
+        &self,
+        op: &SignedDoc,
+        writer: &[u8; 16],
+        cache: &mut WriterCertCache,
+    ) -> Result<Option<AppCert>, AppError> {
+        let identity = self.state.meta.identity;
+        let verifies = |cert: &AppCert| SignedOp::verify_with_cert(op, cert, &identity).is_ok();
+        if let Some(cert) = self
+            .current_writer_certs(writer)
+            .into_iter()
+            .find(|cert| verifies(cert))
+        {
+            return Ok(Some(cert));
+        }
+        Ok(self
+            .writer_certs_held_cached(writer, cache)
+            .await?
+            .into_iter()
+            .find(|cert| verifies(cert)))
+    }
+
     /// Verify a certificate once per signed document hash in this evidence build.
     pub(crate) fn verify_writer_cert(
         &self,

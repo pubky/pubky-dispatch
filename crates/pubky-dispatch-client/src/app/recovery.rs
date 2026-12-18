@@ -424,8 +424,9 @@ impl App {
         let identity = self.state.meta.identity;
         for item in shared.ops {
             if let Some(kept) = ops.iter_mut().find(|kept| kept.op == item.op) {
-                let qualifying_claim = SignedOp::peek(&item.op)
-                    .is_ok_and(|op| matches!(op.body().kind, OpKind::Claim(_)))
+                let claim = SignedOp::peek(&item.op)
+                    .is_ok_and(|op| matches!(op.body().kind, OpKind::Claim(_)));
+                let qualifying_claim = claim
                     && self
                         .verify_writer_cert(&kept.cert, cache)
                         .is_none_or(|cert| !claim_cert_qualifies(&kept.op, &cert, &identity))
@@ -435,7 +436,9 @@ impl App {
                         .is_some();
                 if qualifying_claim {
                     *kept = item;
-                } else if kept.proof.is_none() && item.proof.is_some() {
+                } else if claim && kept.proof.is_none() && item.proof.is_some() {
+                    // A claim entry needs its own proof (Dispatch wire 7.4.14); a record's
+                    // goes in the upload's proofs alone, so the request isn't made larger.
                     kept.proof = item.proof;
                 }
             } else {
@@ -1073,16 +1076,24 @@ impl App {
             proofs,
             claim_entries_left_out: _,
         } = evidence;
+        // Omitted entries by operation, so one also kept with a qualifying certificate is
+        // counted once and uploaded with its proof. An entry whose bytes don't even hash
+        // was left out already: it is counted, and never stops the upload.
         let mut omitted = BTreeMap::new();
+        let mut unhashed = Vec::new();
         for entry in details.omitted.drain(..) {
-            let hash = entry.op.doc_hash().map_err(|_| corrupt())?;
-            omitted.insert(hash, Some(entry));
+            match entry.op.doc_hash() {
+                Ok(hash) => {
+                    omitted.insert(hash, Some(entry));
+                }
+                Err(_) => unhashed.push(Some(entry)),
+            }
         }
         let mut included = BTreeSet::new();
         let mut records = Vec::new();
         let mut claims = Vec::new();
         for kept in ops {
-            let hash = kept.op.doc_hash().map_err(|_| corrupt())?;
+            let hash = kept.op.doc_hash().ok();
             let op = SignedOp::peek(&kept.op).map_err(|_| corrupt())?;
             if matches!(op.body().kind, OpKind::Claim(_)) {
                 // A provider-loss destination accepts claim entries only with claims.write.
@@ -1090,17 +1101,28 @@ impl App {
                     .loss_claim_cert(&kept.op, &kept.cert, &mut cache)
                     .await?
                 {
-                    included.insert(hash);
+                    // A removed writer's entry counts only with a dated proof (Dispatch wire
+                    // 7.4.14): one the shared scan left out with the entry goes with it.
+                    let proof = kept.proof.or_else(|| {
+                        let entry = omitted.get(hash.as_ref()?)?.as_ref()?;
+                        Some(entry.proof.clone())
+                    });
+                    included.extend(hash);
                     claims.push(UploadedOp {
                         op: kept.op,
                         cert,
-                        proof: kept.proof,
+                        proof,
                     });
                 } else {
                     let omitted_entry = kept
                         .proof
                         .map(|proof| inventory::OmittedClaimEntry { op: kept.op, proof });
-                    omitted.entry(hash).or_insert(omitted_entry);
+                    match hash {
+                        Some(hash) => {
+                            omitted.entry(hash).or_insert(omitted_entry);
+                        }
+                        None => unhashed.push(omitted_entry),
+                    }
                 }
             } else {
                 records.push(UploadedOp {
@@ -1113,8 +1135,9 @@ impl App {
         for hash in included {
             omitted.remove(&hash);
         }
-        let left_out = u64::try_from(omitted.len()).unwrap_or(u64::MAX);
-        details.omitted = omitted.into_values().flatten().collect();
+        let left_out =
+            u64::try_from(omitted.len().saturating_add(unhashed.len())).unwrap_or(u64::MAX);
+        details.omitted = omitted.into_values().chain(unhashed).flatten().collect();
         let heads: Vec<SignedHead> = match &loss.newest_head {
             Some(value) => vec![SignedHead::from_value(value).map_err(|_| corrupt())?],
             None => Vec::new(),

@@ -1172,7 +1172,6 @@ impl App {
         &self,
         mut details: Option<&mut super::LossInventoryDetails>,
     ) -> Result<(Vec<KeptOp>, Vec<SignedDoc>, u64), AppError> {
-        let identity = self.state.meta.identity;
         let mut cache = WriterCertCache::default();
         let mut ops = Vec::new();
         let mut left_out = 0u64;
@@ -1193,22 +1192,9 @@ impl App {
                 omit(entry);
                 continue;
             };
-            // Only a certificate that verifies the entry for this identity and writer:
-            // a Dispatch that forged an entry in a writer's name gets nothing uploaded for it.
-            let verifies =
-                |cert: &AppCert| SignedOp::verify_with_cert(&entry.op, cert, &identity).is_ok();
-            let cert = match self
-                .current_writer_certs(&writer)
-                .into_iter()
-                .find(|cert| verifies(cert))
-            {
-                Some(cert) => Some(cert),
-                None => self
-                    .writer_certs_held_cached(&writer, &mut cache)
-                    .await?
-                    .into_iter()
-                    .find(|cert| verifies(cert)),
-            };
+            let cert = self
+                .entry_writer_cert(&entry.op, &writer, &mut cache)
+                .await?;
             match cert {
                 Some(cert) => ops.push(KeptOp {
                     op: entry.op,

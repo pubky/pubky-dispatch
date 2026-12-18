@@ -1249,3 +1249,125 @@ async fn test_writer_cert_of_an_entry_kept_from_a_claim_read_is_marked() {
     app.read_claim(&CLAIM).await.unwrap();
     assert_eq!(mark_of(&store, &phone()), Some(0));
 }
+
+#[tokio::test]
+async fn test_claim_evidence_rescued_omission_keeps_the_shared_proof() {
+    // The shared scan keeps the phone's entry with its proof but no certificate of the
+    // phone; the host keeps the same entry with the certificate and no proof. The upload
+    // carries the entry with both, as a removed writer's entry needs its dated proof.
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let held = app
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .next()
+        .unwrap();
+    let proof = held.proof.clone().unwrap();
+    let prefix = format!(
+        "ocert/{}/",
+        pubky_dispatch_core::enc::zbase32_encode(&phone())
+    );
+    let mut tx = app.tx().unwrap();
+    tx.delete_prefix(&prefix).unwrap();
+    app.commit(tx).await.unwrap();
+    app.keep_evidence(vec![Evidence::Op {
+        op: held.op,
+        cert: held.cert,
+        proof: None,
+    }])
+    .await
+    .unwrap();
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+    assert_eq!(input.claims[0].proof, Some(proof));
+}
+
+#[tokio::test]
+async fn test_claim_evidence_unhashable_omitted_entry_doesnt_stop_recovery() {
+    // A kept claim entry whose signature doesn't decode is left out and counted; the upload
+    // of the rest still goes, with and without an inventory kept.
+    for retain in [false, true] {
+        let store = Arc::new(MemoryStore::new());
+        let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
+        if retain {
+            app.retain_loss_uploads().await.unwrap();
+        }
+        app.receive(None).await.unwrap();
+        let entries = app.reader().scan_raw("clent/").await.unwrap();
+        assert_eq!(entries.len(), 1);
+        let (key, bytes) = entries.into_iter().next().unwrap();
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["d"]["op"]["sig"] = Value::String("AAAA".into());
+        let mut tx = app.tx().unwrap();
+        tx.put_raw(&format!("clent/{key}"), serde_json::to_vec(&value).unwrap())
+            .unwrap();
+        app.commit(tx).await.unwrap();
+        assert_eq!(
+            app.shared_evidence().await.unwrap().claim_entries_left_out,
+            1
+        );
+
+        let app = follow_loss_at_next(app, &w, &router, &store).await;
+        let info = app.recovery_info().await.unwrap().unwrap();
+        assert_eq!(info.claim_entries_left_out, 1, "retain={retain}");
+        if retain {
+            let seen = app.loss_uploads(2).await.unwrap();
+            assert_eq!(seen.len(), 1);
+            let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+            assert!(input.claims.is_empty());
+            assert_eq!(details.omitted.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_record_evidence_proof_stays_out_of_its_operation() {
+    // The host keeps the app's record write without its proof; the shared record store
+    // holds it with the proof. The proof goes once, in the upload's proofs.
+    let store = Arc::new(MemoryStore::new());
+    let lost =
+        super::moves::lost_world_with(Arc::clone(&store) as Arc<dyn StateStore>, &[], true, false)
+            .await;
+    let mut app = super::moves::load_loss(&lost, Arc::clone(&store) as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    app.retain_loss_uploads().await.unwrap();
+    let held = app
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .find(|op| {
+            SignedOp::peek(&op.op).is_ok_and(|op| matches!(op.body().kind, OpKind::RecordPut(_)))
+        })
+        .unwrap();
+    let proof = held.proof.clone().unwrap();
+    app.keep_evidence(vec![Evidence::Op {
+        op: held.op,
+        cert: held.cert,
+        proof: None,
+    }])
+    .await
+    .unwrap();
+    app.refresh_identity().await.unwrap();
+    app.receive(None).await.unwrap();
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, _) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert_eq!(input.records.len(), 1);
+    assert_eq!(input.records[0].proof, None);
+    assert!(input.proofs.contains(&proof));
+}
