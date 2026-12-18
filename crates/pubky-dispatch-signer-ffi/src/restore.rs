@@ -1,11 +1,12 @@
 //! Restoring the signer from its backup on the Homeserver (Dispatch spec 12.8, Dispatch wire
 //! 3.13).
 //!
-//! The signer writes and reads its backup itself, through the host's Homeserver: every
-//! delivery writes it first. A restore runs `resume` itself: the backup it owes is written
-//! once its delivery has won, before the version is published (Dispatch wire 3.13). These
-//! calls take the backup's records as this install's, on a new store, over unusable
-//! records, or in place.
+//! The signer writes and reads its backup itself, through the host's Homeserver: an ordinary
+//! delivery writes it first. A restore runs `resume` itself, and works the other way round:
+//! it tries the backup it owes once its delivery has won, before the version is published
+//! (Dispatch wire 3.13). If that write fails, `Alert::BackupNotWritten` is raised, the backup
+//! stays owed, and the publication goes on. These calls take the backup's records as this
+//! install's, on a new store, over unusable records, or in place.
 
 use crate::signer::{Opener, bind_signer};
 use crate::{

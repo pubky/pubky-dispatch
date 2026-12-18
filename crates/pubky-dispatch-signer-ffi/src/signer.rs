@@ -675,12 +675,14 @@ pub(crate) async fn bind_on_host<C: StoreCall>(
 }
 
 /// The native call, which sets up, opens or restores a signer or reads a survey, as one
-/// signer call: counted among the calls, with the vault read on the call's own thread. The environment, and with it the store's handle,
-/// is gone when this has answered a failure.
+/// signer call: counted among the calls, with the vault read on the call's own thread. The
+/// environment, and with it the store's handle, is gone when this has answered a failure.
 ///
-/// While it waits for its place among the calls it stops, having started nothing, once a
-/// shutdown asks this signer to close, so that a shutdown never waits for calls of other
-/// stores; once it has its place it runs to its end.
+/// A shutdown that asks this signer to close stops it at any point. While it waits for its
+/// place among the calls, it stops having started nothing, so that a shutdown never waits for
+/// calls of other stores. After the vault read, it checks once more. Once the call runs, the
+/// shutdown drops it at the next wait, and the close wins over an answer ready at the same
+/// time ([`StopAsked::unless_asked`]).
 async fn open_native<C: StoreCall>(
     env: SignerEnv,
     vault: Box<dyn HostVault>,
@@ -786,12 +788,13 @@ pub(crate) async fn answer_with_the_close(
                 }));
             return std::task::Poll::Pending;
         }
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !close_asked_on(&slot) {
-            assert!(std::time::Instant::now() < until, "the close was not asked");
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        // Polled before the close is asked, as by a spurious wake, it waits on: the close's
+        // own wake polls it again.
+        if close_asked_on(&slot) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
         }
-        std::task::Poll::Ready(())
     })
     .await;
 }
