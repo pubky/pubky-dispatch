@@ -133,7 +133,36 @@ impl fmt::Debug for Signer {
 
 /// How long a shutdown waits for the signer to be closed and its store's records released
 /// before it answers [`SignerFfiError::Closing`].
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
+
+/// Which store owns a signer entry in [`OPEN`]. Host callback stores are keyed by their
+/// host-chosen id; built-in SQLite stores are keyed by their canonical directory path so the
+/// two spaces can never collide.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StoreSlot {
+    Host(String),
+    #[cfg(feature = "sqlite-store")]
+    Sqlite(std::path::PathBuf),
+}
+
+impl StoreSlot {
+    fn owes(&self) -> bool {
+        match self {
+            Self::Host(id) => store::owes(id),
+            #[cfg(feature = "sqlite-store")]
+            Self::Sqlite(_) => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn fault_key(&self) -> Option<&str> {
+        match self {
+            Self::Host(id) => Some(id.as_str()),
+            #[cfg(feature = "sqlite-store")]
+            Self::Sqlite(_) => None,
+        }
+    }
+}
 
 /// The life of one signer in this process (Dispatch spec 3.1). It only moves forward:
 /// `Opening`, `Open`, `Closing`, `Closed`.
@@ -178,12 +207,15 @@ type Released = mpsc::UnboundedReceiver<Result<(), StoreFailure>>;
 /// [`Entry::with`], by the short functions of this type, none of which awaits or calls the
 /// host: it is never held across an await or a host callback.
 struct Entry {
-    /// The id of the store whose records it owns.
-    store_id: String,
+    /// The store whose records it owns.
+    store_slot: StoreSlot,
     state: StdMutex<State>,
     /// The state's stage, for those who wait for it to change. A call selects on it, so it
     /// sees a close however late it looks.
     stage: watch::Sender<Stage>,
+    /// Set once a shutdown asked the signer to close while it was opening, for an open that
+    /// waits for its place to stop waiting.
+    close_asked: watch::Sender<bool>,
     /// One call at a time, in the order they came. Closed with the move to `Closing`:
     /// every call waiting its turn then answers as on a closed signer, without running.
     turn: Arc<Semaphore>,
@@ -267,6 +299,7 @@ impl Entry {
         self.with(|state| match state {
             State::Opening { close_asked } => {
                 *close_asked = true;
+                self.close_asked.send_replace(true);
                 None
             }
             State::Open { .. } => {
@@ -300,10 +333,10 @@ impl Entry {
     fn finish(self: &Arc<Self>, outcome: Result<(), SignerFfiError>) {
         {
             let mut open = open_signers();
-            if let Some(entries) = open.get_mut(&self.store_id) {
+            if let Some(entries) = open.get_mut(&self.store_slot) {
                 entries.retain(|held| !Arc::ptr_eq(held, self));
                 if entries.is_empty() {
-                    open.remove(&self.store_id);
+                    open.remove(&self.store_slot);
                 }
             }
         }
@@ -327,26 +360,27 @@ impl Entry {
     }
 }
 
-/// The signers of this process that may hold a store's records, by the store's id.
-static OPEN: StdMutex<BTreeMap<String, Vec<Arc<Entry>>>> = StdMutex::new(BTreeMap::new());
+/// The signers of this process that may hold a store's records, by store slot.
+static OPEN: StdMutex<BTreeMap<StoreSlot, Vec<Arc<Entry>>>> = StdMutex::new(BTreeMap::new());
 
-fn open_signers() -> StdMutexGuard<'static, BTreeMap<String, Vec<Arc<Entry>>>> {
+fn open_signers() -> StdMutexGuard<'static, BTreeMap<StoreSlot, Vec<Arc<Entry>>>> {
     OPEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A new entry, in [`OPEN`] before its signer takes the store's records.
-fn opening(store_id: String) -> Arc<Entry> {
+fn opening(store_slot: StoreSlot) -> Arc<Entry> {
     let entry = Arc::new(Entry {
-        store_id,
+        store_slot,
         state: StdMutex::new(State::Opening { close_asked: false }),
         stage: watch::Sender::new(Stage::Opening),
+        close_asked: watch::Sender::new(false),
         turn: Arc::new(Semaphore::new(1)),
         given_back: Notify::new(),
         #[cfg(test)]
         waiting: std::sync::atomic::AtomicUsize::new(0),
     });
     open_signers()
-        .entry(entry.store_id.clone())
+        .entry(entry.store_slot.clone())
         .or_default()
         .push(entry.clone());
     entry
@@ -355,7 +389,7 @@ fn opening(store_id: String) -> Arc<Entry> {
 /// The entries of the same store that are closing.
 fn closing_beside(entry: &Arc<Entry>) -> Vec<Arc<Entry>> {
     let open = open_signers();
-    let others = open.get(&entry.store_id).into_iter().flatten();
+    let others = open.get(&entry.store_slot).into_iter().flatten();
     others
         .filter(|other| !Arc::ptr_eq(other, entry) && *other.stage.borrow() == Stage::Closing)
         .cloned()
@@ -388,9 +422,11 @@ fn start_closer(entry: Arc<Entry>, released: Released) {
             entry.given_back.notified().await;
         };
         #[cfg(test)]
-        faults::closer(&entry.store_id);
+        if let Some(id) = entry.store_slot.fault_key() {
+            faults::closer(id);
+        }
         let closing = signer.close().await;
-        let release = release_outcome(&entry.store_id, released).await;
+        let release = release_outcome(&entry.store_slot, released).await;
         finish.record(closing.map_err(SignerFfiError::from).and(release));
     };
     // With no runtime, the closer is dropped unrun, and its Finish records the failure.
@@ -400,10 +436,13 @@ fn start_closer(entry: Arc<Entry>, released: Released) {
 /// What the release of the records a signer or an opening took answered: the notice of that
 /// release, or, with none sent, no records were taken unless a release is owed to the store,
 /// as when an acquisition's outcome was unknown and its release failed.
-async fn release_outcome(store_id: &str, mut released: Released) -> Result<(), SignerFfiError> {
+async fn release_outcome(
+    store_slot: &StoreSlot,
+    mut released: Released,
+) -> Result<(), SignerFfiError> {
     match released.recv().await {
         Some(release) => release.map_err(|failure| StoreError::from(failure).into()),
-        None if store::owes(store_id) => Err(StoreError::Unknown.into()),
+        None if store_slot.owes() => Err(StoreError::Unknown.into()),
         None => Ok(()),
     }
 }
@@ -505,46 +544,63 @@ pub(crate) async fn bind_signer(
     let id = store_id(host.as_ref()).map_err(StoreError::from)?;
     let (notice, released) = mpsc::unbounded_channel();
     let env = environment(blocking_store(host, Some(notice)));
-    let opening = Opening::new(id, released);
-    runtime::run(open_entry(opening, open_native(env, vault, origin))).await
+    let opening = Opening::new(StoreSlot::Host(id), released);
+    let stop = opening.stop_asked();
+    runtime::run(open_entry(opening, open_native(env, vault, origin, stop))).await
 }
 
 /// The native signer, created or opened, as one signer call: counted among the calls, with
 /// the vault read on the call's own thread. The environment, and with it the store's handle,
 /// is gone when this has answered a failure.
+///
+/// While it waits for its place among the calls it stops, having started nothing, once a
+/// shutdown asks this signer to close, so that a shutdown never waits for calls of other
+/// stores; once it has its place it runs to its end.
 async fn open_native(
     env: SignerEnv,
     vault: Box<dyn HostVault>,
     origin: Option<String>,
+    stop: StopAsked,
 ) -> Result<NativeSigner, SignerFfiError> {
-    let opened = runtime::run_call(async move {
-        let keyring = native_keyring(vault)?;
-        Ok::<_, SignerFfiError>(match origin {
-            Some(origin) => NativeSigner::create(env, keyring, &origin).await?,
-            None => NativeSigner::open(env, keyring).await?,
-        })
-    });
-    opened.await?
+    let waiter = stop.clone();
+    let opened = runtime::run_call_unless(
+        async move {
+            let keyring =
+                native_keyring(vault).map_err(|failure| stop.or_closed(failure.into()))?;
+            Ok::<_, SignerFfiError>(match origin {
+                Some(origin) => NativeSigner::create(env, keyring, &origin).await?,
+                None => NativeSigner::open(env, keyring).await?,
+            })
+        },
+        async move { waiter.asked().await },
+    );
+    opened.await?.ok_or_else(closed)?
 }
 
 /// An entry being opened, until it is open. If it goes before then, for a failure or
 /// because it was dropped, it settles the entry: closed once the release of whatever the
 /// opening took has answered.
-struct Opening {
+pub(crate) struct Opening {
     entry: Arc<Entry>,
     finish: Option<Finish>,
     released: Option<Released>,
 }
 
 impl Opening {
-    /// A new entry of the store `store_id`, in [`OPEN`] from now on.
-    fn new(store_id: String, released: Released) -> Self {
-        let entry = opening(store_id);
+    /// A new entry of `store_slot`, in [`OPEN`] from now on.
+    pub(crate) fn new(store_slot: StoreSlot, released: Released) -> Self {
+        let entry = opening(store_slot);
         Self {
             finish: Some(Finish::new(entry.clone())),
             entry,
             released: Some(released),
         }
+    }
+
+    /// A check the open can make before each step that would take or make something, so
+    /// that it stops once a shutdown asked this signer to close.
+    pub(crate) fn stop_asked(&self) -> StopAsked {
+        StopAsked(self.entry.clone())
     }
 
     /// What is needed to settle the entry or to open it, once.
@@ -555,8 +611,60 @@ impl Opening {
     /// Record the outcome of the release of what the opening took.
     async fn settle(entry: Arc<Entry>, finish: Finish, released: Released) {
         #[cfg(test)]
-        faults::settlement(&entry.store_id);
-        finish.record(release_outcome(&entry.store_id, released).await);
+        if let Some(id) = entry.store_slot.fault_key() {
+            faults::settlement(id);
+        }
+        finish.record(release_outcome(&entry.store_slot, released).await);
+    }
+}
+
+/// How many entries `slot` has in [`OPEN`], for the tests to see an opening registered.
+#[cfg(all(test, feature = "sqlite-store"))]
+pub(crate) fn open_stages(slot: &StoreSlot) -> usize {
+    open_signers().get(slot).map_or(0, Vec::len)
+}
+
+/// Whether a shutdown asked an opening of `slot` to close, for the tests to see it asked.
+#[cfg(all(test, feature = "sqlite-store"))]
+pub(crate) fn close_asked_on(slot: &StoreSlot) -> bool {
+    let open = open_signers();
+    open.get(slot)
+        .into_iter()
+        .flatten()
+        .any(|entry| entry.with(|state| matches!(state, State::Opening { close_asked: true })))
+}
+
+/// Whether a shutdown asked an opening's signer to close (see [`Opening::stop_asked`]).
+#[derive(Clone)]
+pub(crate) struct StopAsked(Arc<Entry>);
+
+impl StopAsked {
+    /// Ends once a shutdown asked this signer to close, also when it asked before this
+    /// began to wait.
+    pub(crate) async fn asked(&self) {
+        let mut asked = self.0.close_asked.subscribe();
+        let _ = asked.wait_for(|asked| *asked).await;
+    }
+
+    /// Answer as on a closed signer once a shutdown asked this one to close.
+    #[cfg(feature = "sqlite-store")]
+    pub(crate) fn check(&self) -> Result<(), SignerFfiError> {
+        if self.is_asked() {
+            Err(closed())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A failure of the open before it took anything, such as a vault read: once a shutdown
+    /// asked this signer to close, the shutdown's answer wins, as on a closed signer.
+    pub(crate) fn or_closed(&self, failure: SignerFfiError) -> SignerFfiError {
+        if self.is_asked() { closed() } else { failure }
+    }
+
+    fn is_asked(&self) -> bool {
+        self.0
+            .with(|state| !matches!(state, State::Opening { close_asked: false }))
     }
 }
 
@@ -572,7 +680,7 @@ impl Drop for Opening {
 
 /// Run `open` as the opening of `opening`'s entry: it leaves [`OPEN`] only closed. An
 /// `open` that fails answers once the release of whatever it took has answered.
-async fn open_entry(
+pub(crate) async fn open_entry(
     mut opening: Opening,
     open: impl Future<Output = Result<NativeSigner, SignerFfiError>>,
 ) -> Result<Arc<Signer>, SignerFfiError> {
@@ -623,7 +731,7 @@ pub(crate) fn app_id(bytes: &[u8]) -> Result<[u8; 16], SignerFfiError> {
     })
 }
 
-fn closed() -> SignerFfiError {
+pub(crate) fn closed() -> SignerFfiError {
     SignerFfiError::InvalidInput {
         reason: "the signer is closed".into(),
     }
@@ -829,21 +937,8 @@ async fn shutdown_signers_within(
         let store_id = runtime::blocking(move || store_id(naming.as_ref()))
             .await?
             .map_err(StoreError::from)?;
-        let entries = open_signers().get(&store_id).cloned().unwrap_or_default();
-        for entry in &entries {
-            close(entry);
-        }
-        let until = tokio::time::Instant::now() + wait;
-        let mut first = Ok(());
-        let mut all_closed = true;
-        for entry in &entries {
-            let ended = closed_by(entry, until).await;
-            // Closed, whatever its outcome; one still closing may still hold the records.
-            all_closed &= entry.outcome().is_some();
-            if first.is_ok() {
-                first = ended;
-            }
-        }
+        let (mut first, all_closed) =
+            close_slot_entries(&StoreSlot::Host(store_id.clone()), wait).await;
         // Once every signer is closed, whatever release is still owed to the store is tried
         // once more, also after a close that failed; the first failure stays the answer.
         if all_closed && store::owes(&store_id) {
@@ -860,6 +955,34 @@ async fn shutdown_signers_within(
         first
     })
     .await
+}
+
+/// Close every open signer registered under `slot` and wait up to `wait` for all of them to
+/// finish closing. Returns `(first_failure, all_closed)`; while one is still closing the
+/// answer is [`SignerFfiError::Closing`], whatever another one's close answered.
+pub(crate) async fn close_slot_entries(
+    slot: &StoreSlot,
+    wait: Duration,
+) -> (Result<(), SignerFfiError>, bool) {
+    let entries = open_signers().get(slot).cloned().unwrap_or_default();
+    for entry in &entries {
+        close(entry);
+    }
+    let until = tokio::time::Instant::now() + wait;
+    let mut first = Ok(());
+    let mut all_closed = true;
+    for entry in &entries {
+        let ended = closed_by(entry, until).await;
+        // Closed, whatever its outcome; one still closing may still hold the records.
+        all_closed &= entry.outcome().is_some();
+        if first.is_ok() {
+            first = ended;
+        }
+    }
+    if !all_closed {
+        first = Err(SignerFfiError::Closing);
+    }
+    (first, all_closed)
 }
 
 /// Faults the tests put into a closer or an opening's settlement, by the store's id, so
@@ -1049,9 +1172,9 @@ mod tests {
 
     /// The stages of the entries of the store `host` in [`OPEN`].
     fn stages(host: &MemoryHost) -> Vec<Stage> {
-        let id = host.store_id().unwrap();
+        let slot = StoreSlot::Host(host.store_id().unwrap());
         let open = open_signers();
-        let entries = open.get(&id).into_iter().flatten();
+        let entries = open.get(&slot).into_iter().flatten();
         entries.map(|entry| *entry.stage.borrow()).collect()
     }
 
@@ -1179,7 +1302,7 @@ mod tests {
         let id = host.store_id().unwrap();
         let (lease, released) = mpsc::unbounded_channel();
         let opening = tokio::spawn(open_entry(
-            Opening::new(id, released),
+            Opening::new(StoreSlot::Host(id), released),
             std::future::pending(),
         ));
         until("the opening is in the table", || {
@@ -1324,6 +1447,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_signer_shutdown_answers_closing_while_another_still_closes() {
+        // Two openings of one store: the first fails while the shutdown waits and its
+        // release answers a failure, the second never finishes. The shutdown answers
+        // `Closing`, not the first one's failure, since the second may still hold records.
+        let host = MemoryHost::default();
+        let slot = StoreSlot::Host(host.store_id().unwrap());
+        let (lease, released) = mpsc::unbounded_channel();
+        lease.send(Err(StoreFailure::Unavailable)).unwrap();
+        let fail = Arc::new(Notify::new());
+        let failing = tokio::spawn(open_entry(Opening::new(slot.clone(), released), {
+            let fail = fail.clone();
+            async move {
+                fail.notified().await;
+                Err(closed())
+            }
+        }));
+        let (held, released) = mpsc::unbounded_channel();
+        let stuck = tokio::spawn(open_entry(
+            Opening::new(slot.clone(), released),
+            std::future::pending(),
+        ));
+        until("both openings are in the table", || {
+            stages(&host).len() == 2
+        })
+        .await;
+        let ending = tokio::spawn(shutdown_signers_within(host.boxed(), SETTLE * 2));
+        until("the shutdown asked both to close", || {
+            open_signers()
+                .get(&slot)
+                .into_iter()
+                .flatten()
+                .all(|entry| {
+                    entry.with(|state| matches!(state, State::Opening { close_asked: true }))
+                })
+        })
+        .await;
+        fail.notify_one();
+        let ended = answer(ending).await;
+        assert!(matches!(ended, Err(SignerFfiError::Closing)), "{ended:?}");
+        drop(lease);
+        assert!(failing.await.unwrap().is_err());
+        stuck.abort();
+        let _ = stuck.await;
+        drop(held);
+        until("the stuck opening settled", || stages(&host).is_empty()).await;
+    }
+
+    #[tokio::test]
     async fn test_signer_shutdown_answers_the_release_failure() {
         let environment = offline();
         let host = MemoryHost::default();
@@ -1454,7 +1625,7 @@ mod tests {
         let ending = tokio::spawn(shutdown_signers(host.boxed()));
         until("the shutdown asked the opening to close", || {
             open_signers()
-                .get(&host.store_id().unwrap())
+                .get(&StoreSlot::Host(host.store_id().unwrap()))
                 .into_iter()
                 .flatten()
                 .any(|entry| {

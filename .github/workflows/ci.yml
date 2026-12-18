@@ -230,6 +230,22 @@ jobs:
             echo "a production build exports the test fixtures"
             exit 1
           fi
+      - name: Check a production sqlite-store build generates bindings
+        run: |
+          cargo build --locked --release -p pubky-dispatch-signer-ffi --features bindgen,sqlite-store \
+            --lib --bin pubky-dispatch-signer-bindgen
+          mkdir -p "$OUT/production-sqlite/lib"
+          cp target/release/libpubky_dispatch_signer_ffi.so "$OUT/production-sqlite/lib/"
+          crates/pubky-dispatch-signer-ffi/generate-bindings.sh target/release/pubky-dispatch-signer-bindgen \
+            "$OUT/production-sqlite/lib/libpubky_dispatch_signer_ffi.so" "$OUT/production-sqlite"
+          if grep -r -i -l 'fixture' "$OUT/production-sqlite"; then
+            echo "a production sqlite-store build exports the test fixtures"
+            exit 1
+          fi
+          for sym in createSignerSqlite openSignerSqlite shutdownSqliteSigners checkpointSqliteStore; do
+            grep -q "$sym" "$OUT/production-sqlite/kotlin/pubky/dispatch/signer/pubky_dispatch_signer_ffi.kt"
+            grep -q "$sym" "$OUT/production-sqlite/swift/PubkyDispatchSigner.swift"
+          done
       - name: Build the library and generate the bindings
         run: |
           cargo build --locked --release -p pubky-dispatch-signer-ffi --features bindgen,test-fixtures \

@@ -56,6 +56,24 @@ impl FixtureService {
             protocols: self.protocols.clone(),
         }
     }
+
+    /// A `'static` factory for the signer's environment at the scripted service.
+    #[cfg(all(test, feature = "sqlite-store"))]
+    pub(crate) fn signer_env_factory(
+        &self,
+    ) -> impl FnOnce(StoreHandle) -> SignerEnv + Send + 'static {
+        let transport = self.transport.clone();
+        let clock = self.clock.clone();
+        let homeserver = self.homeserver.clone();
+        let protocols = self.protocols.clone();
+        move |store| SignerEnv {
+            store,
+            transport,
+            clock,
+            homeserver,
+            protocols,
+        }
+    }
 }
 
 #[uniffi::export]

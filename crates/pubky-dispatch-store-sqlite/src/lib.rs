@@ -368,17 +368,25 @@ impl SqliteStore {
     /// the WAL without stalling on concurrent readers.
     ///
     /// Returns `Ok(true)` when the WAL was fully checkpointed and truncated (`busy == 0`), or
-    /// `Ok(false)` immediately when a concurrent reader prevented truncation (leaving the
-    /// internal retry flag set for subsequent commits or another `checkpoint()` call).
+    /// `Ok(false)` immediately when a concurrent reader prevented truncation or another
+    /// connection held the database busy or locked (leaving the internal retry flag set for
+    /// subsequent commits or another `checkpoint()` call).
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] if SQLite cannot open a connection or execute the checkpoint pragma.
+    /// Returns [`StoreError`] if SQLite cannot open a connection or execute the checkpoint
+    /// pragma for any other reason.
     pub fn checkpoint(&self) -> Result<bool, StoreError> {
-        let conn = self.connect()?;
-        let _ = conn.busy_timeout(Duration::ZERO);
-        let (busy, _log, _checkpointed) = run_wal_truncate(&conn)?;
-        let truncated = busy == 0;
+        let attempt =
+            // Zero from the start: the setup pragmas would otherwise wait out the configured
+            // busy timeout on a locked database before the checkpoint answers.
+            open_existing_connection(&self.db_path, Duration::ZERO)
+                .and_then(|conn| run_wal_truncate(&conn));
+        let truncated = match attempt {
+            Ok((busy, _log, _checkpointed)) => busy == 0,
+            Err(err) if is_busy(&err) => false,
+            Err(err) => return Err(map_pre_commit_error(err)),
+        };
         self.needs_checkpoint.store(!truncated, Ordering::Release);
         Ok(truncated)
     }
@@ -757,11 +765,19 @@ fn map_open_existing_query_error(err: rusqlite::Error) -> SqliteStoreError {
     }
 }
 
-fn run_wal_truncate(conn: &Connection) -> Result<(i64, i64, i64), StoreError> {
+fn run_wal_truncate(conn: &Connection) -> rusqlite::Result<(i64, i64, i64)> {
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     })
-    .map_err(map_pre_commit_error)
+}
+
+/// Whether `err` says another connection held the database busy or locked.
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(inner.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
 }
 
 fn read_kid_and_blob(row: &rusqlite::Row<'_>) -> rusqlite::Result<([u8; 32], Vec<u8>)> {
