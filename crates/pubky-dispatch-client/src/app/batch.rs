@@ -534,6 +534,15 @@ impl App {
             .collect();
         if !attempts.is_empty() {
             self.may_attempt(false)?;
+            for (_, entry) in &attempts {
+                let deadline = batch
+                    .deadlines
+                    .iter()
+                    .find(|(key, _)| *key == entry.claim_key)
+                    .map(|(_, deadline)| *deadline);
+                self.check_attempt_not_settled(&entry.claim_key, deadline)
+                    .await?;
+            }
         }
         // A batch with sealed record writes is kept unsigned too, to be sealed again after
         // `409 stale_epoch` (below).
@@ -995,12 +1004,10 @@ impl App {
             }
             let batch = self.without_stale_cursor(Batch::from_body(pending.body.clone())?)?;
             // Never sent, as its record shows: no answer of it can be ambiguous, so it has
-            // no window, and goes out as a first send would, an attempt in it only while the
-            // app may attempt (Dispatch spec 12.4).
+            // no window, and goes out as a first send would, also when signed again for a
+            // later generation: an attempt in it only as a first send lets it go.
             if pending.kept_ms.is_none() {
-                if !super::provider::attempts_in(&batch).is_empty()
-                    && self.may_attempt(false).is_err()
-                {
+                if !self.unsent_attempts_may_go(&pending, &batch).await? {
                     let mut tx = self.tx()?;
                     self.kept_batch_dropped(&id, &pending, &batch, &mut tx)
                         .await?;
@@ -1168,6 +1175,39 @@ impl App {
             let until = now.saturating_add(seconds.saturating_mul(1000));
             self.kept_rate_limited = Some((now, until));
         }
+    }
+
+    /// Whether the attempts of a kept batch never sent may go out now, as at a first send:
+    /// the app may attempt, and keeps no SETTLED evidence of their claims (Dispatch spec
+    /// 10.2, 12.4). A batch they may not is dropped unsent, never applied.
+    async fn unsent_attempts_may_go(
+        &self,
+        pending: &PendingBatch,
+        batch: &Batch,
+    ) -> Result<bool, AppError> {
+        let attempts = super::provider::attempts_in(batch);
+        if attempts.is_empty() {
+            return Ok(true);
+        }
+        if self.may_attempt(false).is_err() {
+            return Ok(false);
+        }
+        for attempt in attempts {
+            let deadline = pending
+                .deadlines
+                .iter()
+                .find(|(key, _)| *key == b64(&attempt.claim_key))
+                .map(|(_, deadline)| *deadline);
+            match self
+                .check_attempt_not_settled(&attempt.claim_key, deadline)
+                .await
+            {
+                Ok(()) => {}
+                Err(AppError::Refused(Refusal::ClaimAlreadySettled { .. })) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
     }
 
     /// A kept batch never sent ([`PendingBatch::kept_ms`]), sent now: signed again first for
@@ -1594,7 +1634,7 @@ impl App {
         let step = self
             .kept_claim(claim_key)
             .await?
-            .and_then(|kept| kept.view().ok())
+            .and_then(|kept| kept.view())
             .map_or(0, |view: ClaimView| view.step);
         Ok(Condition::ClaimStep {
             claim_key: *claim_key,
@@ -1830,6 +1870,17 @@ impl App {
                     return self
                         .kept_batch_refused(id, pending, ErrorCode::StaleGeneration)
                         .await;
+                }
+                // Never applied: signed again, it is a first send, and an attempt in it goes
+                // only as a first send would (Dispatch spec 10.2, 12.5; Dispatch wire 6.8).
+                let unsent = PendingBatch {
+                    kept_ms: None,
+                    ..pending.clone()
+                };
+                if !self.unsent_attempts_may_go(&unsent, batch).await? {
+                    let mut tx = self.tx()?;
+                    self.kept_batch_dropped(id, &unsent, batch, &mut tx).await?;
+                    return self.commit(tx).await;
                 }
                 let ops = batch
                     .ops()

@@ -879,6 +879,12 @@ impl Tx {
         self.batch.writes()
     }
 
+    /// What `key` holds after this transaction's writes so far: `Some(None)` where they
+    /// delete it, `None` where they don't touch it.
+    pub(crate) fn staged(&self, key: &str) -> Option<Option<Vec<u8>>> {
+        super::context::pending_app_get(self.batch.writes(), &self.ns, key.as_bytes())
+    }
+
     /// Append a completely staged transition, after checking its full contribution.
     pub(crate) fn append(&mut self, other: Self) -> Result<(), AppError> {
         other.batch.check_namespace(&self.ns)?;

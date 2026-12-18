@@ -1438,7 +1438,7 @@ pub(crate) async fn lost_world_beside(
     let me = app.app_id();
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     let dave = IdentityKey::from_secret(seed("dave/identity")).public();
-    let phone = w.other_app("phone", &[Permission::ListsManage]);
+    let phone = w.other_app("phone", &[Permission::ClaimsWrite, Permission::ListsManage]);
     if lists {
         w.dispatch
             .app_op(
@@ -7776,7 +7776,8 @@ async fn test_kept_batch_resend_refused_before_the_lookup_stays_kept() {
     assert_eq!(allow_ops_for(&w.dispatch.applied(), carol), 1);
 }
 
-/// The sample protocol, whose effect for a note also writes an own `attempt`.
+/// The sample protocol, whose effect for a note also writes an own `attempt`, through the
+/// context.
 struct AttemptingProtocol(SampleProtocol);
 
 impl Protocol for AttemptingProtocol {
@@ -7814,16 +7815,16 @@ impl Protocol for AttemptingProtocol {
         message: &ReceivedMessage,
         cx: &mut crate::app::ReceiveContext<'_>,
     ) -> Outcome {
-        match self.0.receive(message, cx) {
-            Outcome::Apply(mut effect) => {
-                effect.ops.push((
-                    Vec::new(),
-                    ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind(),
-                ));
-                Outcome::Apply(effect)
-            }
-            other => other,
+        if let Err(error) = cx.claim(
+            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+            Vec::new(),
+            ObligationDeadline::NoDeadline,
+        ) {
+            return Outcome::Drop {
+                reason: error.to_string(),
+            };
         }
+        self.0.receive(message, cx)
     }
 
     fn resend_needed(
@@ -8213,6 +8214,78 @@ async fn test_kept_batch_signed_again_then_refused_for_good_is_reported() {
     assert!(has(&app.unacknowledged_events().await.unwrap(), refused));
     assert!(app.kept_batches().await.unwrap().is_empty());
     assert_eq!(allow_ops_for(&changed.applied(), carol), 0);
+}
+
+#[tokio::test]
+async fn test_kept_batch_signed_again_with_an_attempt_on_a_claim_held_settled_is_dropped() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    // Sent and never answered, nor applied: kept inside its window.
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    let error = app
+        .submit_batch(kept_peer_batch(carol).op(attempt.kind()))
+        .await
+        .unwrap_err();
+    let kept = error.kept_batch().unwrap();
+    // Meanwhile another app settles the claim, and the app reads it SETTLED.
+    let phone = w.other_app("phone", &[Permission::ClaimsWrite]);
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, [9; 16], 3600, None),
+        ClaimOp::done(
+            CLAIM,
+            1,
+            [9; 16],
+            pubky_dispatch_core::claims::Basis::Owner,
+            None,
+        )
+        .unwrap(),
+    ] {
+        w.dispatch.app_op(&phone, op.kind()).unwrap();
+    }
+    app.read_claim(&CLAIM).await.unwrap().unwrap();
+    let changed = change_key(&w, &router);
+    // `409 stale_generation` shows it never applied: signed again it would be a fresh
+    // attempt, so it goes unsent.
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        match app.receive(None).await {
+            Ok(report) => events.extend(report.events),
+            Err(_) => events.extend(app.take_events()),
+        }
+    }
+    assert!(
+        !has(&events, |e| matches!(
+            e,
+            AppEvent::KeptBatchSignedAgain { .. }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        changed
+            .applied()
+            .iter()
+            .all(|op| op.body().generation != 2 || !matches!(op.body().kind, OpKind::Claim(_)))
+    );
+    assert!(matches!(
+        app.kept_batch(kept).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Unsent,
+            ..
+        })
+    ));
 }
 
 /// The kept batch of `app`, with its attempt, never sent.
@@ -9081,7 +9154,10 @@ pub(crate) fn upload_beside(dispatch: &ScriptedDispatch) {
     };
     let merge =
         pubky_dispatch_core::recovery::merge_upload_claim(held.as_ref(), None, &[entry], START, 64);
-    assert!(merge.changed && merge.divergent, "{merge:?}");
+    assert!(
+        merge.changed && (held.is_none() || merge.divergent),
+        "{merge:?}"
+    );
     next.shared.claims.insert(CLAIM, merge.claim.unwrap());
 }
 
@@ -9171,6 +9247,126 @@ async fn test_gapped_claim_read_at_a_generation_after_the_loss() {
     app.commit(tx).await.unwrap();
     let read = app.read_claim(&CLAIM).await;
     assert!(read.is_ok(), "the gapped claim is read: {read:?}");
+    assert!(app.alarm().is_none(), "{:?}", app.alarm());
+}
+
+#[tokio::test]
+async fn test_settled_claim_seen_before_a_loss_is_no_rollback_at_the_new_dispatch() {
+    // The wallet holds a claim SETTLED at the old service. After a declared provider loss
+    // the new Dispatch holds only what was uploaded: it shows the claim missing, then opened
+    // by another app's plain attempt. Neither is a rollback, and the evidence still refuses
+    // a fresh attempt (Dispatch spec 12.6; Dispatch wire 6.8).
+    let store = Arc::new(MemoryStore::new());
+    let lost = lost_world_with(
+        Arc::clone(&store) as Arc<dyn StateStore>,
+        &Permission::ALL,
+        false,
+        true,
+    )
+    .await;
+    lost.w.dispatch.lock().not_hosted_unpinned = false;
+    let mut app = load_loss(&lost, Arc::clone(&store) as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    // Another app settles it; the wallet reads only the tombstone, with no entry to upload.
+    let pinned = lost.w.clock.now_ms() + DAY_MS;
+    let own = ObligationDeadline::At(pinned);
+    let phone = app_keys("phone");
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(pinned)),
+        ClaimOp::done(
+            CLAIM,
+            1,
+            ATTEMPT,
+            pubky_dispatch_core::claims::Basis::Owner,
+            None,
+        )
+        .unwrap(),
+    ] {
+        lost.w.dispatch.app_op(&phone, op.kind()).unwrap();
+    }
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert!(read.view.tombstone && read.entries.is_empty());
+    assert_eq!(app.state.own_doc.generation(), 1);
+    lost.w.dispatch.lock().not_hosted_unpinned = true;
+    drop(app);
+    let (mut app, _) = follow_loss(&lost, store as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    if app.reconcile_mode() {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    }
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
+    assert!(app.alarm().is_none(), "{:?}", app.alarm());
+    upload_beside(&lost.next);
+    if let Some(claim) = lost.next.lock().shared.claims.get_mut(&CLAIM) {
+        claim.rebuilt = false;
+    }
+    let read = app.read_claim(&CLAIM).await;
+    assert!(read.is_ok(), "{read:?}");
+    assert!(app.alarm().is_none(), "{:?}", app.alarm());
+    let error = app
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 1, [9; 16], 3600, Some(pinned)),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AppError::Refused(Refusal::ClaimAlreadySettled { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_loss_claim_read_after_the_declaration_is_stamped_by_the_service_read() {
+    // The wallet takes the `identity.json` that declares the loss while it still follows the
+    // old service, and reads the claim SETTLED there. The view is the old service's: at the
+    // new Dispatch, which holds only uploads, a `404` is no rollback (Dispatch spec 12.6).
+    let store = Arc::new(MemoryStore::new());
+    let lost = lost_world_with(
+        Arc::clone(&store) as Arc<dyn StateStore>,
+        &Permission::ALL,
+        false,
+        true,
+    )
+    .await;
+    lost.w.dispatch.lock().not_hosted_unpinned = false;
+    let mut app = load_loss(&lost, Arc::clone(&store) as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    let pinned = lost.w.clock.now_ms() + DAY_MS;
+    let phone = app_keys("phone");
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(pinned)),
+        ClaimOp::done(
+            CLAIM,
+            1,
+            ATTEMPT,
+            pubky_dispatch_core::claims::Basis::Owner,
+            None,
+        )
+        .unwrap(),
+    ] {
+        lost.w.dispatch.app_op(&phone, op.kind()).unwrap();
+    }
+    app.refresh_identity().await.unwrap();
+    assert!(app.state.own_doc.generation() > app.state.meta.generation);
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert!(read.view.tombstone);
+    lost.w.dispatch.lock().not_hosted_unpinned = true;
+    drop(app);
+    let (mut app, _) = follow_loss(&lost, store as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    if app.reconcile_mode() {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    }
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
     assert!(app.alarm().is_none(), "{:?}", app.alarm());
 }
 
