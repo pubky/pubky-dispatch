@@ -12134,104 +12134,6 @@ async fn test_cooperative_move_after_a_gap_signs_a_later_guarded_batch_again() {
 }
 
 #[tokio::test]
-async fn test_cooperative_move_after_a_stale_generation_resend_follows_the_chain() {
-    // A guarded batch confirmed by a signed refusal for now, kept across a gap that a
-    // reconciliation ended, then moved. While a send of it at the new generation goes
-    // unanswered, no read reaches a later freeze; once one is answered it applies once,
-    // and a second move, its feed read to the end, follows the chain.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &Permission::ALL,
-    )
-    .await;
-    let cutoff = w.clock.now_ms() + 600_000;
-    w.dispatch.fail_next(Fault::Error {
-        path: "ops".into(),
-        code: ErrorCode::Unavailable,
-        current: serde_json::Value::Null,
-    });
-    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
-    let id = app
-        .submit_batch(
-            crate::app::OpBatch::new()
-                .op(OpKind::DenyPut { pubky: dave })
-                .first_send_before(cutoff),
-        )
-        .await
-        .unwrap_err()
-        .kept_batch()
-        .unwrap();
-    // Sent again, its bytes confirmed, and this time unanswered.
-    w.dispatch.fail_next(Fault::Unanswered {
-        path: "ops".into(),
-        after: 0,
-    });
-    assert!(app.resume_batches().await.is_err());
-    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
-    assert!(pending.kept_ms.is_some());
-    gapped(&w, &mut app).await;
-    assert!(matches!(
-        app.kept_batch(id).await.unwrap(),
-        Some(crate::app::KeptBatchStatus::Kept { .. })
-    ));
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
-
-    let dispatch = Arc::clone(&w.dispatch);
-    let second = SigningKey::from_bytes(&seed("service/alice/second"));
-    let next = {
-        dispatch.freeze(&freeze_for(&w, &next_key(), 2)).unwrap();
-        let next = dispatch.import_into(next_key().to_bytes());
-        router.add(NEXT, &next);
-        assert_eq!(
-            app.check_for_move().await.unwrap(),
-            ProviderStatus::AwaitingMove { next_generation: 2 }
-        );
-        publish_at(
-            &w,
-            &next,
-            Inbox::new(NEXT, next_key().verifying_key().to_bytes()),
-            2,
-            None,
-        );
-        // Sent again unchanged, the batch is refused `409 stale_generation` and signed again,
-        // and that send goes unanswered. Signed for the new generation at the switch instead,
-        // its first send goes through.
-        next.fail_next(Fault::Unanswered {
-            path: "ops".into(),
-            after: 1,
-        });
-        for _ in 0..3 {
-            if matches!(app.follow_provider().await, Ok(ProviderStatus::Current)) {
-                break;
-            }
-        }
-        assert_eq!(app.cursor().generation, 2);
-        next
-    };
-    let third = "https://third.example";
-    cooperative_move(&w, &router, &mut app, &next, (third, &second), (3, true)).await;
-    app.receive(None).await.unwrap();
-    assert!(matches!(
-        app.kept_batch(id).await.unwrap(),
-        Some(crate::app::KeptBatchStatus::Applied { .. })
-    ));
-    let denials = |dispatch: &ScriptedDispatch| {
-        dispatch
-            .applied()
-            .iter()
-            .filter(|op| matches!(op.body().kind, OpKind::DenyPut { pubky } if pubky == dave))
-            .count()
-    };
-    assert_eq!(denials(&w.dispatch) + denials(&next), 1);
-    later_writes_go(&mut app, id).await;
-}
-
-#[tokio::test]
 async fn test_key_change_drops_an_expired_batch_before_a_later_loss() {
     // A kept peer added, its answer lost, then removed by another app. Past the answer
     // window a key change drops the batch as uncertain at its switch, so a provider loss
@@ -12298,4 +12200,275 @@ async fn test_key_change_drops_an_expired_batch_before_a_later_loss() {
     let _ = app.follow_provider().await;
     assert_eq!(app.cursor().generation, 3);
     assert_eq!(allow_ops_for(&replacement.applied(), carol), 0);
+}
+
+/// The guarded batch `id`, past its first-send deadline, ends unsent after a move, and a new
+/// write goes.
+async fn ends_unsent(app: &mut App, id: [u8; 16]) {
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Unsent,
+            ..
+        })
+    ));
+    later_writes_go(app, id).await;
+}
+
+/// A guarded deny-list write first sent while the app's chain has a gap, unanswered past its
+/// deadline, alone in the queue; the gap `ended` by reconciliation before a cooperative move
+/// or still open at it. The move reads its feed to the end and the chain decides: the write
+/// is signed for the new generation, too late to go, and later writes go.
+async fn guarded_write_in_a_gap(ended: bool) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.submit_batch(kept_peer_batch(carol)).await.is_err());
+    gapped(&w, &mut app).await;
+    app.resume_batches().await.unwrap();
+    assert!(app.kept_batches().await.unwrap().is_empty());
+    assert!(app.state.pending_effect.is_none());
+
+    let cutoff = w.clock.now_ms() + 600_000;
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(OpKind::DenyPut { pubky: dave })
+                .first_send_before(cutoff),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    if ended {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        assert!(!app.chain_gap());
+    } else {
+        assert!(app.chain_gap());
+    }
+    w.clock.advance_ms(1_200_000);
+    let dispatch = Arc::clone(&w.dispatch);
+    cooperative_move(
+        &w,
+        &router,
+        &mut app,
+        &dispatch,
+        (NEXT, &next_key()),
+        (2, false),
+    )
+    .await;
+    let _ = app.receive(None).await;
+    ends_unsent(&mut app, id).await;
+}
+
+#[tokio::test]
+async fn test_cooperative_move_signs_a_guarded_write_from_an_ended_gap_again() {
+    guarded_write_in_a_gap(true).await;
+}
+
+#[tokio::test]
+async fn test_cooperative_move_signs_a_guarded_write_from_an_open_gap_again() {
+    guarded_write_in_a_gap(false).await;
+}
+
+#[tokio::test]
+async fn test_cooperative_move_signs_a_replacement_batch_again() {
+    // A guarded batch confirmed by a signed refusal for now, kept across a gap that a
+    // reconciliation ended, moved, refused `409 stale_generation` and signed again under a
+    // new wire batch ID; the replacement's send never reaches the service. Past its
+    // deadline a second move reads its feed to the end: the replacement is signed for the
+    // third generation, too late to go, and later writes go.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let cutoff = w.clock.now_ms() + 600_000;
+    w.dispatch.fail_next(Fault::Error {
+        path: "ops".into(),
+        code: ErrorCode::Unavailable,
+        current: serde_json::Value::Null,
+    });
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(OpKind::DenyPut { pubky: dave })
+                .first_send_before(cutoff),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.resume_batches().await.is_err());
+    let (_, first) = app.kept_batches().await.unwrap().pop().unwrap();
+    gapped(&w, &mut app).await;
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+
+    let dispatch = Arc::clone(&w.dispatch);
+    dispatch.freeze(&freeze_for(&w, &next_key(), 2)).unwrap();
+    let next = dispatch.import_into(next_key().to_bytes());
+    router.add(NEXT, &next);
+    assert_eq!(
+        app.check_for_move().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, next_key().verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    // The batch sent again unchanged is refused `409 stale_generation`; its replacement
+    // never reaches the service.
+    next.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 1,
+    });
+    let _ = app.follow_provider().await;
+    assert_eq!(app.cursor().generation, 2);
+    let (queued, replacement) = app.kept_batches().await.unwrap().pop().unwrap();
+    assert_eq!(queued, id);
+    assert_ne!(replacement.body, first.body);
+    assert!(replacement.first_send.is_some());
+
+    let second = SigningKey::from_bytes(&seed("service/alice/second"));
+    let third = "https://third.example";
+    let inbox = Inbox::new(third, second.verifying_key().to_bytes());
+    let freeze = Freeze::sign(
+        &w.alice,
+        FreezeBody {
+            identity: w.alice.public(),
+            inbox: inbox.clone(),
+            next_generation: 3,
+            issued_at: w.clock.now_ms(),
+            nonce: [3; 16],
+        },
+    )
+    .unwrap();
+    next.freeze(&freeze).unwrap();
+    let last = next.import_into(second.to_bytes());
+    router.add(third, &last);
+    // The frozen service answers the replacement's send `410 moved` with its freeze, which
+    // the app keeps, and the replacement for the switch.
+    assert!(matches!(
+        app.check_for_move().await,
+        Err(AppError::Dispatch(_))
+    ));
+    w.clock.advance_ms(1_200_000);
+    publish_at(&w, &last, inbox, 3, None);
+    let mut statuses = Vec::new();
+    for _ in 0..3 {
+        let status = app.follow_provider().await;
+        let current = matches!(status, Ok(ProviderStatus::Current));
+        statuses.push(format!("{status:?}"));
+        if current {
+            break;
+        }
+    }
+    assert_eq!(app.cursor().generation, 3, "{statuses:?}");
+    let _ = app.receive(None).await;
+    ends_unsent(&mut app, id).await;
+}
+
+#[tokio::test]
+async fn test_key_change_settles_a_proved_claim_before_a_restart_and_loss() {
+    // A claim batch whose answer was lost and whose operation and proof a claim read kept.
+    // Past the answer window a key change settles it as applied at its switch, so neither
+    // a restart nor a provider loss after it drops it or sends its claim again.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind()),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_some());
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    let changed = change_key(&w, &router);
+    app.refresh_identity().await.unwrap();
+    app.follow_provider().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    drop(app);
+    let mut app = App::load(
+        router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        app_keys("wallet").app_id_bytes(),
+    )
+    .await
+    .unwrap();
+
+    let n_key = next_key();
+    let replacement =
+        ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 3, 2)
+            .unwrap();
+    router.add(NEXT, &replacement);
+    publish_at(
+        &w,
+        &replacement,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        3,
+        Some(2),
+    );
+    changed.lock().not_hosted_unpinned = true;
+    app.refresh_identity().await.unwrap();
+    let _ = app.receive(None).await;
+    let _ = app.follow_provider().await;
+    assert_eq!(app.cursor().generation, 3);
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_some());
+    assert!(
+        replacement
+            .applied()
+            .iter()
+            .all(|op| !matches!(op.body().kind, OpKind::Claim(_)))
+    );
 }
