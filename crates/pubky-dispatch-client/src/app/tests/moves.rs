@@ -14108,3 +14108,287 @@ async fn test_claims_write_applied_without_its_proof_is_read_before_its_row_goes
     let seen = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
     assert_eq!((seen.view.step, seen.own_deadline), (1, day(60)));
 }
+
+/// A provider change.
+#[derive(Debug, Clone, Copy)]
+enum SwitchBy {
+    KeyChange,
+    Move,
+}
+
+/// What a [`Watched`] store saw, in order: the test's mark just before the call that
+/// switches, and each commit with whether it ended a kept batch (`kb/`), with the requests
+/// sent so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Mark { requests: usize },
+    Commit { requests: usize, ends_a_batch: bool },
+}
+
+/// A store that records [`Seen`], counting the Dispatch requests the router logged and the
+/// Homeserver reads made.
+struct Watched {
+    inner: Arc<dyn StateStore>,
+    router: Arc<testing::Router>,
+    homeserver_reads: Arc<std::sync::atomic::AtomicUsize>,
+    seen: Mutex<Vec<Seen>>,
+}
+
+impl Watched {
+    fn requests(&self) -> usize {
+        self.router.log().len()
+            + self
+                .homeserver_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Marks the start of the call that switches.
+    fn mark(&self) {
+        let requests = self.requests();
+        self.seen.lock().unwrap().push(Seen::Mark { requests });
+    }
+
+    fn committed(&self, batch: &crate::store::WriteBatch) {
+        let ends_a_batch = batch.writes().iter().any(|write| {
+            matches!(write, crate::store::Write::Put { key, .. } if key.starts_with(b"kb/"))
+        });
+        let requests = self.requests();
+        self.seen.lock().unwrap().push(Seen::Commit {
+            requests,
+            ends_a_batch,
+        });
+    }
+}
+
+impl StateStore for Watched {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<crate::store::KeyValue>, StoreError> {
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: crate::store::WriteBatch) -> Result<(), StoreError> {
+        self.committed(&batch);
+        self.inner.commit(batch)
+    }
+
+    fn acquire(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+    ) -> Result<crate::store::AcquireOutcome, StoreError> {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+        batch: crate::store::WriteBatch,
+    ) -> Result<crate::store::CommitOutcome, StoreError> {
+        self.committed(&batch);
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+/// A Homeserver reader counting its reads.
+struct CountedHomeserver {
+    inner: Arc<dyn crate::app::HomeserverReader>,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::app::HomeserverReader for CountedHomeserver {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> crate::transport::BoxFuture<'_, Result<Option<Vec<u8>>, crate::error::TransportError>>
+    {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(identity, path)
+    }
+}
+
+/// An own record write, kept after its answer was lost, under a policy with operation
+/// scopes, whose op and proof a record read holds. Past its answer window the provider
+/// changes (`way`: a key change or a cooperative move), and the identity document followed
+/// no longer lists the certificate the write was made under, so accepting the write anew
+/// would look for a newer document. The switch settles it as applied from what is held:
+/// from the call that switches, the document already read, to the switch's commit no
+/// request leaves and nothing else commits, and the own document stays the one followed.
+async fn switch_settles_a_held_record_write(way: SwitchBy) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let collection = Collection::new(
+        "sample.scoped",
+        pubky_dispatch_core::ident::Policy::new("sample-a", &["sample-a"])
+            .with_delete_scope("sample-a"),
+    );
+    w.protocol
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watched = Arc::new(Watched {
+        inner: Arc::clone(&w.store) as Arc<dyn StateStore>,
+        router: Arc::clone(&router.0),
+        homeserver_reads: Arc::clone(&reads),
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut env = router.env(&w, Arc::clone(&watched) as Arc<dyn StateStore>);
+    env.homeserver = Arc::new(CountedHomeserver {
+        inner: env.homeserver,
+        reads,
+    });
+    let mut app = App::join(
+        env,
+        w.protocol.clone(),
+        World::config(),
+        approve_with(&w, &Permission::ALL),
+    )
+    .await
+    .unwrap();
+    let target = crate::app::RecordTarget::new(collection, b"scoped");
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .put_record(&target, b"{}", vec![])
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    // The read holds the write and its proof.
+    assert!(app.read_record(&target).await.unwrap().is_some());
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let wire = crate::client::Batch::from_body(pending.body.clone())
+        .unwrap()
+        .id()
+        .unwrap();
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    let me = app_keys("wallet").app_id_bytes();
+    // The next document lists another certificate for the app, the write's not renewed.
+    let unlisted = |body: &mut pubky_dispatch_core::records::IdentityBody| {
+        for listed in body.apps.iter_mut().filter(|a| a.app_id == me) {
+            listed.cert = [7; 32];
+        }
+        body.renewed.retain(|r| r.app_id != me);
+    };
+    let followed = match way {
+        SwitchBy::KeyChange => {
+            let pending_key = SigningKey::from_bytes(&seed("service/alice/pending"));
+            let changed = w.dispatch.change_key_into(pending_key.to_bytes());
+            router.add(ORIGIN, &changed);
+            let doc = w
+                .signer
+                .sign_next(|body| {
+                    body.generation = 2;
+                    body.inbox = Inbox::new(ORIGIN, pending_key.verifying_key().to_bytes());
+                    unlisted(body);
+                })
+                .unwrap();
+            changed.deliver_identity(&doc).unwrap();
+            app.refresh_identity().await.unwrap();
+            watched.mark();
+            // The service refuses the app after the switch, which doesn't matter here.
+            let _ = app.follow_provider().await;
+            doc
+        }
+        SwitchBy::Move => {
+            w.dispatch
+                .app_op(&app_keys("wallet"), OpKind::DenyPut { pubky: [9; 32] })
+                .unwrap();
+            let n_key = next_key();
+            w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+            let next = w.dispatch.import_into(n_key.to_bytes());
+            router.add(NEXT, &next);
+            // Read to the freeze without the read's resume settling the batch first.
+            let mut tx = app.tx().unwrap();
+            tx.delete(&crate::app::batch::pending_key(&id)).unwrap();
+            app.commit(tx).await.unwrap();
+            assert!(app.receive(None).await.unwrap().stopped);
+            let mut tx = app.tx().unwrap();
+            crate::app::batch::put_kept(&mut tx, &id, &pending).unwrap();
+            app.commit(tx).await.unwrap();
+            assert!(!app.state.chain.as_ref().unwrap().holds_batch(&wire));
+            assert_eq!(
+                app.follow_provider().await.unwrap(),
+                ProviderStatus::AwaitingMove { next_generation: 2 }
+            );
+            let doc = w
+                .signer
+                .sign_next(|body| {
+                    body.generation = 2;
+                    body.inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+                    unlisted(body);
+                })
+                .unwrap();
+            next.deliver_identity(&doc).unwrap();
+            app.refresh_identity().await.unwrap();
+            watched.mark();
+            let _ = app.follow_provider().await;
+            let _ = app.receive(None).await;
+            doc
+        }
+    };
+    assert!(
+        matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Applied { .. })
+        ),
+        "{way:?}"
+    );
+    let seen = watched.seen.lock().unwrap().clone();
+    let switch = seen
+        .iter()
+        .position(|s| {
+            matches!(
+                s,
+                Seen::Commit {
+                    ends_a_batch: true,
+                    ..
+                }
+            )
+        })
+        .expect("the switch's commit");
+    let start = seen[..switch]
+        .iter()
+        .rposition(|s| matches!(s, Seen::Mark { .. }))
+        .expect("the mark before the switch");
+    let Seen::Mark { requests: before } = seen[start] else {
+        unreachable!()
+    };
+    let Seen::Commit {
+        requests: after, ..
+    } = seen[switch]
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        after, before,
+        "{way:?}: a request inside the switch: {seen:?}"
+    );
+    assert!(
+        seen[start + 1..switch]
+            .iter()
+            .all(|s| !matches!(s, Seen::Commit { .. })),
+        "{way:?}: another commit inside the switch: {seen:?}"
+    );
+    assert_eq!(app.state.own_doc.version(), followed.version(), "{way:?}");
+}
+
+#[tokio::test]
+async fn test_switch_settles_a_held_record_write_without_a_request_or_another_commit() {
+    for way in [SwitchBy::KeyChange, SwitchBy::Move] {
+        switch_settles_a_held_record_write(way).await;
+    }
+}
