@@ -8881,8 +8881,9 @@ fn deliver(
 #[tokio::test]
 async fn test_move_kept_batch_proofs_name_their_generation_until_they_expire() {
     // A batch's proofs are kept for retries (Dispatch wire 6.4 step 5), so they name their
-    // generation in `proof_generations` (3.3 "Service keys") until the sweep drops them past
-    // `batch_proofs_ms` (9.1); then they name none, and a retry is answered `409 conflict`.
+    // generation in `proof_generations` (3.3 "Service keys") and a retry gets them back,
+    // until the sweep drops them past `batch_proofs_ms` (9.1); then they name none, and the
+    // same retry is answered `409 conflict`.
     let w = World::new();
     let router = Router::of(&w);
     let _app = join_on(
@@ -8890,14 +8891,46 @@ async fn test_move_kept_batch_proofs_name_their_generation_until_they_expire() {
         &router,
         Arc::clone(&w.store) as Arc<dyn StateStore>,
         w.protocol.clone(),
-        &[Permission::ReplyAdd],
+        &[Permission::ListsManage],
     )
     .await;
+    let wallet = app_keys("wallet");
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    let batch = w
+        .dispatch
+        .app_batch(
+            &wallet,
+            vec![OpKind::AllowPut {
+                pubky: carol,
+                reason: PeerReason::Kept,
+            }],
+        )
+        .unwrap();
+    let (status, first) = w
+        .dispatch
+        .send_batch(wallet.app_id_bytes(), &batch)
+        .unwrap();
+    assert_eq!(status, 200, "{first}");
     let (status, apps) = signer_call(&w, &w.dispatch, "GET", "apps", Vec::new());
     assert_eq!(status, 200);
     assert_eq!(apps["proof_generations"], serde_json::json!([1]));
     w.clock
-        .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS);
+        .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS - 1);
+    let (status, again) = w
+        .dispatch
+        .send_batch(wallet.app_id_bytes(), &batch)
+        .unwrap();
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["proofs"], first["proofs"]);
+    w.clock.advance_ms(1);
+    let (status, late) = w
+        .dispatch
+        .send_batch(wallet.app_id_bytes(), &batch)
+        .unwrap();
+    assert_eq!(
+        (status, late["code"].clone()),
+        (409, serde_json::json!("conflict"))
+    );
     let (status, apps) = signer_call(&w, &w.dispatch, "GET", "apps", Vec::new());
     assert_eq!(status, 200);
     assert!(apps.get("proof_generations").is_none(), "{apps}");

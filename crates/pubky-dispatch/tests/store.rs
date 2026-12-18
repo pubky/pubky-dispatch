@@ -437,6 +437,30 @@ async fn test_store_recovery_lasts_through_a_key_change_in_place() {
 }
 
 #[tokio::test]
+async fn test_store_migrate_refuses_a_database_made_by_an_earlier_schema() {
+    // The schema file is edited in place, with no migration after it: a database whose
+    // recorded first migration is another file refuses to migrate, so the service doesn't
+    // start on it, and is created again (docs/known-issues.md, "Stores and backups"). A
+    // database made by this schema migrates again with nothing to do.
+    let Some(fx) = fixture().await else { return };
+    fx.store().migrate().await.expect("the same schema");
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = '\\x00' WHERE version = 1")
+        .execute(&mut conn)
+        .await
+        .expect("an earlier schema's record");
+    conn.close().await.expect("close");
+    let error = fx.store().migrate().await.expect_err("refused");
+    assert_eq!(
+        error.to_string(),
+        "migration: migration 1 was previously applied but has been modified"
+    );
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn test_store_dropped_request_leaves_no_trace() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
@@ -2327,21 +2351,26 @@ async fn test_store_stub_hash_at_reads_a_stub_of_an_earlier_generation_of_the_se
 
 #[tokio::test]
 async fn test_store_claim_entries_read_within_the_sequence_of_their_generation() {
-    // A claim read captured at generation 1 still reads its entries once a key change in
-    // place continued the sequence under generation 2 (Dispatch spec 12.5; wire 3.3, 7.4.8);
-    // once a recovery began another sequence, or under another creation time, it reads none.
+    // A claim read captured at generation 1 still reads the entries written then once a key
+    // change in place continued the sequence under generation 2 (Dispatch spec 12.5; wire
+    // 3.3, 7.4.8); once a recovery began another sequence, or under another creation time, it
+    // reads none.
     let Some(fx) = fixture().await else { return };
     let account = fx.account(ID_A).await;
     let store = fx.store();
     let key = [7u8; 32];
     let read = async |generation: u64, created: u64| {
         store
-            .claim_entries_before_at_generation(ID_A, &key, 1, generation, created)
+            .claim_entries_before_at_generation(ID_A, &key, 2, generation, created)
             .await
             .expect("read")
-            .map(|entries| entries.len())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| (entry.step, entry.seq))
+                    .collect::<Vec<_>>()
+            })
     };
-    assert_eq!(read(1, account.created_at_ms).await, Some(0));
     let mut conn = PgConnection::connect_with(fx.db.options())
         .await
         .expect("conn");
@@ -2352,15 +2381,33 @@ async fn test_store_claim_entries_read_within_the_sequence_of_their_generation()
             .await
             .expect("update");
     };
-    set("UPDATE accounts SET generation = 2 WHERE id = $1").await;
-    assert_eq!(read(1, account.created_at_ms).await, Some(0));
-    assert_eq!(read(2, account.created_at_ms).await, Some(0));
+    // A live claim with two entries written under generation 1.
+    set(
+        "INSERT INTO claims (account_id, claim_key, state, tombstone, open_owners) \
+         VALUES ($1, decode(repeat('07', 32), 'hex'), '\\x00', false, '{}')",
+    )
+    .await;
+    set(
+        "INSERT INTO claim_entries (account_id, claim_key, step, generation, seq, op, proof) \
+         SELECT $1, decode(repeat('07', 32), 'hex'), i, 1, 10 + i, \
+         convert_to('{\"body\":\"e30\",\"sig\":\"AA\"}', 'UTF8'), \
+         convert_to('{\"body\":\"e30\",\"sig\":\"AA\"}', 'UTF8') \
+         FROM generate_series(0, 1) AS i",
+    )
+    .await;
+    let written = Some(vec![(0, 10), (1, 11)]);
+    assert_eq!(read(1, account.created_at_ms).await, written);
+    let mut txn = store.begin(ID_A).await.expect("begin").expect("account");
+    txn.continue_sequence(2).await.expect("continue");
+    txn.commit().await.expect("commit");
+    assert_eq!(read(1, account.created_at_ms).await, written);
+    assert_eq!(read(2, account.created_at_ms).await, written);
     assert_eq!(read(3, account.created_at_ms).await, None);
     assert_eq!(read(1, account.created_at_ms + 1).await, None);
     set("UPDATE accounts SET generation = 3, sequence_from = 3 WHERE id = $1").await;
     assert_eq!(read(1, account.created_at_ms).await, None);
     assert_eq!(read(2, account.created_at_ms).await, None);
-    assert_eq!(read(3, account.created_at_ms).await, Some(0));
+    assert!(read(3, account.created_at_ms).await.is_some());
     conn.close().await.expect("close");
     fx.finish().await;
 }
