@@ -1969,7 +1969,8 @@ impl App {
                     &fetched,
                     read.tx.pending_local(),
                     read.tx.pending_writes(),
-                );
+                )
+                .with_evidence_reference(self.evidence_reference());
                 let outcome = protocol.receive(&message, &mut cx);
                 (outcome, cx.into_writes())
             };

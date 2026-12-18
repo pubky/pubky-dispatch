@@ -193,6 +193,15 @@ pub enum Refusal {
         /// How many of the app's new deny entries don't fit.
         over: u64,
     },
+    /// An `attempt` on a claim this app keeps as finished SETTLED, within the bound it keeps
+    /// that evidence to (Dispatch spec 10.2; Dispatch wire 6.8 "Pinned deadline and
+    /// evidence"). Refused locally, without contacting the service; the obligation is done,
+    /// as [`super::App::claim_evidence`] shows. It ends when that evidence is dropped
+    /// ([`super::App::prune_claim_evidence`]).
+    ClaimAlreadySettled {
+        /// The claim key.
+        claim_key: [u8; 32],
+    },
 }
 
 /// Why [`super::App::queue_stored`] queued nothing ([`Refusal::WontDeliver`]).
@@ -293,6 +302,9 @@ impl std::fmt::Display for Refusal {
                 f,
                 "the new service's deny list has no room for {over} of the app's deny entries"
             ),
+            Refusal::ClaimAlreadySettled { .. } => {
+                f.write_str("the app keeps this claim as settled")
+            }
             Refusal::DutiesTooLarge { duty_events } => write!(
                 f,
                 "the backup would carry {duty_events} duty events not acknowledged, more than \

@@ -36,7 +36,7 @@ use super::batch::OpBatch;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::records::KeptOp;
-use super::state::{Tx, key};
+use super::state::{Tx, decode, key};
 use super::writer_certs::WriterCertCache;
 use super::{App, AppError};
 use crate::client::answers::{ChainItem, ClaimAnswer};
@@ -407,6 +407,66 @@ fn followed(kept: &KeptClaim, now: u64) -> bool {
     deletable.is_none_or(|from| now < from)
 }
 
+/// Whether the `attempt` `entry` on the claim `kept` holds is refused, judged at
+/// `reference` ([`App::evidence_reference`]): the one gate every path that sends an attempt
+/// goes by (Dispatch spec 10.2; Dispatch wire 6.8 "Pinned deadline and evidence": the
+/// evidence shows the obligation done, so the app doesn't attempt it again). `own_entry` is
+/// the entry the app keeps at the attempt's step (`clent/`), if any.
+///
+/// Refused while the kept view is a finished SETTLED claim, and the app keeps it to a bound
+/// that hasn't passed: the bound [`App::prune_claim_evidence`] drops it at, so the refusal
+/// ends when the evidence goes. Not refused:
+/// - an attempt the app already holds, in the view or as its kept entry at that step: it
+///   is sent again, and the service's answer tells it ([`App::write_claim`]);
+/// - evidence kept for good (an early pin, or a pin to "none" with no time known): a
+///   refusal always has an end.
+///
+/// Without a verified service time, evidence with a bound refuses.
+pub(crate) fn settled_attempt_refusal(
+    entry: &ClaimEntry,
+    kept: &KeptClaim,
+    own_entry: Option<&[u8]>,
+    reference: Option<u64>,
+) -> Option<Refusal> {
+    #[cfg(test)]
+    if tests::GATE_OFF.with(std::cell::Cell::get) {
+        return None;
+    }
+    let view = kept.view().ok()?;
+    let held = view
+        .attempts
+        .iter()
+        .any(|a| a.attempt_id == entry.attempt_id)
+        || own_entry.is_some_and(|bytes| holds_attempt(bytes, &entry.attempt_id));
+    if !finished(&view) || held {
+        return None;
+    }
+    let until = keep_until(&view, kept.own_deadline, kept.evidence_time_ms())?;
+    reference
+        .is_none_or(|reference| until >= reference)
+        .then_some(Refusal::ClaimAlreadySettled {
+            claim_key: entry.claim_key,
+        })
+}
+
+/// Whether `bytes`, a kept entry (`clent/`), is the `attempt` `attempt_id`.
+fn holds_attempt(bytes: &[u8], attempt_id: &[u8; 16]) -> bool {
+    decode::<KeptEntry>(bytes)
+        .ok()
+        .and_then(|kept| SignedOp::peek(&kept.op).ok())
+        .is_some_and(|op| match &op.body().kind {
+            OpKind::Claim(fields) => fields.check().is_ok_and(|entry| {
+                matches!(entry.kind, EntryKind::Attempt { .. }) && entry.attempt_id == *attempt_id
+            }),
+            _ => false,
+        })
+}
+
+/// The key of the entry the app keeps at `step` of a claim.
+pub(crate) fn kept_entry_key(claim_key: &[u8; 32], step: u64) -> String {
+    entry_key(claim_key, step)
+}
+
 fn finished_or_failed(view: &ClaimView) -> bool {
     let resolved = view
         .attempts
@@ -422,6 +482,42 @@ impl App {
         claim_key: &[u8; 32],
     ) -> Result<Option<KeptClaim>, AppError> {
         self.reader().get(&claim_key_of(claim_key)).await
+    }
+
+    /// Refuse the `attempt` `entry` while the app keeps its claim as finished SETTLED
+    /// ([`settled_attempt_refusal`]). Before it refuses, it takes a service time verified
+    /// now, when it can, so a refusal ends as soon as the service time passes the
+    /// evidence's bound.
+    pub(crate) async fn check_fresh_attempt(&mut self, entry: &ClaimEntry) -> Result<(), AppError> {
+        let Some(kept) = self.kept_claim(&entry.claim_key).await? else {
+            return Ok(());
+        };
+        let own_entry = self
+            .reader()
+            .get_raw(entry_key(&entry.claim_key, entry.expected_step).as_bytes())
+            .await?;
+        let refused = |app: &Self| {
+            settled_attempt_refusal(entry, &kept, own_entry.as_deref(), app.evidence_reference())
+        };
+        if refused(self).is_none() {
+            return Ok(());
+        }
+        // Without a fresh time the refusal stands: it keeps the evidence's protection.
+        let _ = self.fresh_service_time().await;
+        match refused(self) {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// The time the app judges its claim evidence at (Dispatch wire 6.8 "Pinned deadline and
+    /// evidence"): the highest verified service time, at most the device clock plus 24
+    /// hours; `None` without a verified service time.
+    pub(crate) fn evidence_reference(&self) -> Option<u64> {
+        self.state.service_time.map(|t| {
+            t.highest_ms
+                .min(self.now().saturating_add(SERVICE_AHEAD_BOUND_MS))
+        })
     }
 
     /// The evidence the app keeps for `claim_key`.
@@ -1071,10 +1167,9 @@ impl App {
     pub async fn prune_claim_evidence(&mut self) -> Result<u64, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let Some(service) = self.state.service_time.map(|t| t.highest_ms) else {
+            let Some(horizon) = self.evidence_reference() else {
                 return Ok(0);
             };
-            let horizon = service.min(self.now().saturating_add(SERVICE_AHEAD_BOUND_MS));
             let mut tx = self.tx()?;
             let mut dropped = 0u64;
             for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
@@ -1371,8 +1466,14 @@ pub fn claim_conflict(error: &AppError) -> Option<ClaimView> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Turns [`settled_attempt_refusal`] off, so a test can run the same steps as the
+        /// client without it.
+        pub(crate) static GATE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     use pubky_dispatch_core::claims::{AttemptView, ClaimStatus};
 
     const DAY: u64 = 86_400_000;

@@ -40,6 +40,8 @@ enum Mode {
     NeedAgain,
     /// Ask for more claims than one entry gets.
     NeedTooMany,
+    /// Open a fresh attempt on the obligation's claim, at the step the app keeps.
+    Attempt,
 }
 
 /// What one call of the receive step saw.
@@ -55,6 +57,8 @@ struct ReadsProtocol {
     items: ItemsProtocol,
     mode: Mutex<Mode>,
     seen: Mutex<Vec<Seen>>,
+    /// What each fresh attempt of [`Mode::Attempt`] was answered.
+    attempts: Mutex<Vec<Result<(), String>>>,
 }
 
 impl ReadsProtocol {
@@ -63,6 +67,7 @@ impl ReadsProtocol {
             items: ItemsProtocol::default(),
             mode: Mutex::new(mode),
             seen: Mutex::new(Vec::new()),
+            attempts: Mutex::new(Vec::new()),
         })
     }
 
@@ -153,6 +158,24 @@ impl Protocol for ReadsProtocol {
             Mode::NeedTooMany => {
                 let count = u8::try_from(MAX_CLAIM_READS + 1).unwrap();
                 Outcome::Need((0..count).map(|i| Need::Claim([i; 32])).collect())
+            }
+            Mode::Attempt => {
+                let step = cx
+                    .claim_view(&claim_key)
+                    .unwrap()
+                    .map_or(0, |view| view.step);
+                let attempt = ClaimOp::attempt(claim_key, step, [9; 16], 3600, None);
+                let result = cx.claim(attempt, Vec::new(), ObligationDeadline::NoDeadline);
+                self.attempts
+                    .lock()
+                    .unwrap()
+                    .push(result.as_ref().map(|_| ()).map_err(|e| format!("{e:?}")));
+                match result {
+                    Ok(()) => Outcome::Apply(Effect::default()),
+                    Err(error) => Outcome::Drop {
+                        reason: error.to_string(),
+                    },
+                }
             }
         }
     }
@@ -303,6 +326,56 @@ async fn test_receive_need_reads_the_claim_and_settles_it_with_the_cursor() {
     let read = wallet.read_claim(&claim_key).await.unwrap().unwrap();
     assert!(read.view.tombstone);
     assert!(read.entries.is_empty());
+}
+
+/// The phone opens an attempt on the obligation's claim and reports it done; returns the
+/// claim key.
+async fn settle_elsewhere(phone: &mut App) -> [u8; 32] {
+    let claim_key = attempt_elsewhere(phone).await;
+    let done = ClaimOp::done(claim_key, 1, ATTEMPT, Basis::Owner, None).unwrap();
+    phone
+        .submit_batch(OpBatch::new().op(done.kind()))
+        .await
+        .unwrap();
+    claim_key
+}
+
+#[tokio::test]
+async fn test_receive_attempt_on_a_claim_kept_settled_is_refused() {
+    // The wallet keeps the claim SETTLED: a receive step's fresh attempt on it is refused
+    // in the context, and nothing goes to the service (Dispatch wire 6.8).
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::Attempt);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    let claim_key = settle_elsewhere(&mut phone).await;
+    wallet.read_claim(&claim_key).await.unwrap().unwrap();
+    let before = claim_gets(&w);
+    w.note(wallet.app_id(), "receipt");
+    wallet.receive(None).await.unwrap();
+    let attempts = protocol.attempts.lock().unwrap().clone();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert!(
+        attempts[0]
+            .as_ref()
+            .is_err_and(|e| e.contains("ClaimAlreadySettled")),
+        "{attempts:?}"
+    );
+    assert_eq!(claim_gets(&w), before);
+}
+
+#[tokio::test]
+async fn test_receive_attempt_on_a_claim_not_kept_settled_goes() {
+    // The same attempt on a claim the wallet keeps nothing of goes with the cursor.
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::Attempt);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    let claim_key = wallet.blind(OBLIGATION);
+    w.note(wallet.app_id(), "receipt");
+    wallet.receive(None).await.unwrap();
+    let attempts = protocol.attempts.lock().unwrap().clone();
+    assert_eq!(attempts, vec![Ok(())]);
+    assert_eq!(w.dispatch.claim(&claim_key).unwrap().step, 1);
 }
 
 #[tokio::test]

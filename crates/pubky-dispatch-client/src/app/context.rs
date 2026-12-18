@@ -40,7 +40,10 @@ use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpKind};
 use pubky_dispatch_core::records::AppCert;
 
 use super::admission::{LISTS_AT, SenderDisposition, deny_key, flag_key};
-use super::claims::{ClaimOp, ClaimRead, KeptClaim, ObligationDeadline, claim_key_of};
+use super::claims::{
+    ClaimOp, ClaimRead, KeptClaim, ObligationDeadline, claim_key_of, kept_entry_key,
+    settled_attempt_refusal,
+};
 use super::error::Refusal;
 use super::protocol::{LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use super::protocols::{ProtocolSet, qualified_key, unqualify};
@@ -107,6 +110,8 @@ pub struct ReceiveContext<'a> {
     store: &'a dyn StateStore,
     ns: &'a str,
     may_attempt: bool,
+    /// The time the app judges its claim evidence at ([`super::App::evidence_reference`]).
+    evidence_reference: Option<u64>,
     fetched: &'a [([u8; 32], ClaimFetch)],
     /// The local writes of the entries processed before this one in the same read, not yet
     /// committed, qualified ([`super::protocols::qualify`]): every protocol's.
@@ -450,11 +455,18 @@ impl<'a> ReceiveContext<'a> {
             store,
             ns,
             may_attempt,
+            evidence_reference: None,
             fetched,
             pending,
             pending_app,
             writes: ContextWrites::default(),
         }
+    }
+
+    /// The time the app judges its claim evidence at, for an `attempt` ([`Self::claim`]).
+    pub(crate) fn with_evidence_reference(mut self, reference: Option<u64>) -> Self {
+        self.evidence_reference = reference;
+        self
     }
 
     pub(crate) fn into_writes(self) -> ContextWrites {
@@ -923,7 +935,8 @@ impl<'a> ReceiveContext<'a> {
     /// # Errors
     ///
     /// [`Refusal::Usage`] when the batch is full; [`Refusal::NotNow`] for an `attempt`
-    /// while the app may not attempt.
+    /// while the app may not attempt; [`Refusal::ClaimAlreadySettled`] for an `attempt` on a
+    /// claim the app keeps as finished SETTLED, judged with what the read staged before it.
     pub fn claim(
         &mut self,
         op: ClaimOp,
@@ -931,12 +944,27 @@ impl<'a> ReceiveContext<'a> {
         deadline: ObligationDeadline,
     ) -> Result<(), AppError> {
         self.room()?;
-        if matches!(op.entry().kind, EntryKind::Attempt { .. }) && !self.may_attempt {
-            return Err(
-                Refusal::NotNow("Dispatch spec 12.4: the app makes no attempt now".into()).into(),
-            );
-        }
         let claim_key = op.entry().claim_key;
+        if matches!(op.entry().kind, EntryKind::Attempt { .. }) {
+            if !self.may_attempt {
+                return Err(Refusal::NotNow(
+                    "Dispatch spec 12.4: the app makes no attempt now".into(),
+                )
+                .into());
+            }
+            let entry = op.entry();
+            if let Some(bytes) = self.app_get(&claim_key_of(&claim_key))?
+                && let Some(refusal) = settled_attempt_refusal(
+                    entry,
+                    &decode::<KeptClaim>(&bytes)?,
+                    self.app_get(&kept_entry_key(&claim_key, entry.expected_step))?
+                        .as_deref(),
+                    self.evidence_reference,
+                )
+            {
+                return Err(refusal.into());
+            }
+        }
         self.writes.ops.push((conditions, op.kind()));
         if !self.writes.claims.contains(&claim_key) {
             self.writes.claims.push(claim_key);
