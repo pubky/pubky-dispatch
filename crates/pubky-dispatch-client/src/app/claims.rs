@@ -202,21 +202,6 @@ impl KeptClaim {
     fn evidence_time_ms(&self) -> Option<u64> {
         self.last_entry_ms.or(self.observed_at_ms)
     }
-
-    /// Whether a replayed entry's own `deadline` keeps this evidence longer than the one
-    /// held, by [`keep_until`] for the held view and evidence time, kept for good the
-    /// longest; or as long, with none known yet. A replayed proof can predate a deadline
-    /// the app set since, or the deadline held can predate the batch: a replay never
-    /// shortens what the app keeps (Dispatch wire 6.8).
-    fn replay_keeps_longer(&self, deadline: ObligationDeadline) -> bool {
-        let Ok(view) = self.view() else {
-            return self.own_deadline == ObligationDeadline::NotKnown;
-        };
-        let time = self.evidence_time_ms();
-        let until = |own| keep_until(&view, own, time).unwrap_or(u64::MAX);
-        let (held, entry) = (until(self.own_deadline), until(deadline));
-        entry > held || (entry == held && self.own_deadline == ObligationDeadline::NotKnown)
-    }
 }
 
 /// `clent/<claim_key>/<step>`: a signed entry and its proof, as evidence for uploads.
@@ -466,7 +451,9 @@ impl App {
     }
 
     /// Set the deadline the app computes itself for the obligation of `claim_key` (Dispatch
-    /// wire 6.8).
+    /// wire 6.8). A kept batch not yet settled that carries a deadline for the claim carries
+    /// this one from now on, so its answer, however late, or its settlement from held proofs
+    /// doesn't bring back the earlier one.
     ///
     /// # Errors
     ///
@@ -484,6 +471,23 @@ impl App {
             kept.own_deadline = deadline;
             let mut tx = self.tx()?;
             tx.put(&claim_key_of(claim_key), &kept)?;
+            let key = b64(claim_key);
+            for (id, mut pending) in self
+                .reader()
+                .scan::<super::batch::PendingBatch>(super::batch::PENDING_PREFIX)
+                .await?
+            {
+                let mut carried = false;
+                for entry in pending.deadlines.iter_mut().filter(|entry| entry.0 == key) {
+                    entry.1 = deadline;
+                    carried = true;
+                }
+                if carried {
+                    let id = unb64_array::<16>(&id)
+                        .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+                    super::batch::put_kept(&mut tx, &id, &pending)?;
+                }
+            }
             self.commit(tx).await
         })
         .await
@@ -1317,9 +1321,9 @@ impl App {
     /// Keep a claim entry, its proof's view and the deadline it came with. A `replayed`
     /// entry, an earlier answer's proof held from claim reads, is older than what the app may
     /// hold since: it replaces only a view of an earlier step, or none, so one held at its
-    /// step stays with its flags (`orphaned` as of that later answer), its settled proof
-    /// moves only with the view, and its own deadline is taken only where it keeps the
-    /// evidence longer ([`KeptClaim::replay_keeps_longer`]) (Dispatch wire 6.8).
+    /// step stays with its flags (`orphaned` as of that later answer), and its settled
+    /// proof moves only with the view (Dispatch wire 6.8). The deadline is taken as given:
+    /// a batch carries the app's latest one ([`App::set_obligation_deadline`]).
     async fn keep_entry(
         &mut self,
         entry: &ClaimEntry,
@@ -1370,9 +1374,7 @@ impl App {
         if !preserve_settled {
             kept.last_entry_ms = Some(kept.last_entry_ms.map_or(at, |t| t.max(at)));
         }
-        if let Some(deadline) = deadline
-            && (!replayed || kept.replay_keeps_longer(deadline))
-        {
+        if let Some(deadline) = deadline {
             kept.own_deadline = deadline;
         }
         tx.put(&claim_key_of(&claim_key), &kept)?;
@@ -1475,58 +1477,6 @@ mod tests {
             keep_until(&v, ObligationDeadline::At(own), Some(0)),
             Some(own + RECONCILIATION_MS)
         );
-    }
-
-    #[test]
-    fn test_claims_replayed_deadline_never_shortens_retention() {
-        use ObligationDeadline::{At, NoDeadline, NotKnown};
-        let deadlines = [
-            NotKnown,
-            NoDeadline,
-            At(0),
-            At(DAY),
-            At(10 * DAY),
-            At(MAX_CLAIM_AGE_MS + DAY),
-        ];
-        let until = |kept: &KeptClaim| {
-            keep_until(
-                &kept.view().unwrap(),
-                kept.own_deadline,
-                kept.evidence_time_ms(),
-            )
-            .unwrap_or(u64::MAX)
-        };
-        for pin in [None, Some(DAY), Some(10 * DAY)] {
-            for time in [None, Some(0), Some(5 * DAY)] {
-                for held in deadlines {
-                    for entry in deadlines {
-                        let mut kept = KeptClaim {
-                            view: view(pin, ClaimStatus::Settled, Outcome::Done).to_value(),
-                            settled_proof: None,
-                            last_entry_ms: time,
-                            observed_at_ms: None,
-                            own_deadline: held,
-                        };
-                        let before = until(&kept);
-                        let takes = kept.replay_keeps_longer(entry);
-                        if takes {
-                            kept.own_deadline = entry;
-                        }
-                        let after = until(&kept);
-                        assert!(after >= before, "{pin:?} {time:?} {held:?} {entry:?}");
-                        // The longer one is taken, and a known deadline once none was.
-                        let entry_until = {
-                            kept.own_deadline = entry;
-                            until(&kept)
-                        };
-                        assert_eq!(after, before.max(entry_until));
-                        if held == NotKnown && entry_until >= before {
-                            assert!(takes, "{pin:?} {time:?} {entry:?}");
-                        }
-                    }
-                }
-            }
-        }
     }
 
     #[test]

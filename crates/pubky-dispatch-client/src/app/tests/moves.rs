@@ -13045,20 +13045,57 @@ async fn test_resume_settlement_keeps_a_later_settled_proof() {
     );
 }
 
+/// How the `done` of [`claim_after_settling`] gets its outcome.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DoneSettles {
+    /// Its answer arrives on time.
+    OnTime,
+    /// Its answer is lost; a resend inside the answer window gets the original one.
+    Resend,
+    /// Its answer is lost; on day 31 the resume settles it from the held proof.
+    Resume,
+    /// Its answer is lost; on day 31 a key change's switch settles it from the held proof.
+    KeyChange,
+}
+
+/// What the app keeps of the claim after a restart: its view, the step and state its
+/// settled proof shows, its own deadline and retention bound, its doubt, and whether the
+/// six entries and the settlement proof survive a prune at a verified service time and a
+/// second restart. The proof's bytes differ from one run to the next.
+#[derive(Debug, PartialEq)]
+struct ClaimAfter {
+    evidence: Option<(
+        pubky_dispatch_core::claims::ClaimView,
+        Option<(Option<u64>, serde_json::Value)>,
+        ObligationDeadline,
+        Option<u64>,
+    )>,
+    doubt: Option<crate::app::ClaimDoubt>,
+    kept: bool,
+}
+
+impl ClaimAfter {
+    fn own_deadline(&self) -> ObligationDeadline {
+        self.evidence.as_ref().unwrap().2
+    }
+
+    fn early_pin(&self) -> bool {
+        self.doubt.as_ref().unwrap().early_pin
+    }
+}
+
 /// Attempts A and B fail and C opens, each written by this app with its own deadline the
-/// ten-minute pin. The app sends `done` for A on evidence, `guarded` by a first-send
-/// deadline or not, with `entry` as the obligation's own deadline, and loses the answer; a
-/// claim read keeps its step-6 proof while C is open; then `held`, when given, is set as the
-/// own deadline; another device fails C and the claim is read again. On day 31 the batch
-/// settles from the held proof, at a key change's switch or, with `key_change` false, at
-/// the resume. Returns the app's own deadline then, and whether a verified service time on
-/// day 31, a prune and a restart keep the six entries and the settlement proof.
-async fn settled_from_held_proof(
-    key_change: bool,
+/// ten-minute pin. The app sends `done` for A on evidence, `guarded` by a first-send deadline
+/// or not, with `entry` as the obligation's own deadline, which settles as `settles` says; a
+/// claim read keeps its step-6 proof while C is open; then the app sets `later` as its own
+/// deadline, when given; another device fails C and the claim is read again. On day 31,
+/// after any settlement, a verified service time, a prune and a restart: what the app keeps.
+async fn claim_after_settling(
+    settles: DoneSettles,
     guarded: bool,
-    entry: u64,
-    held: Option<u64>,
-) -> (ObligationDeadline, bool) {
+    entry: ObligationDeadline,
+    later: Option<ObligationDeadline>,
+) -> ClaimAfter {
     let w = World::new();
     let router = Router::of(&w);
     let mut app = join_on(
@@ -13093,103 +13130,166 @@ async fn settled_from_held_proof(
     .unwrap();
     let mut batch = crate::app::OpBatch::new()
         .op(done.kind())
-        .obligation_deadline(CLAIM, ObligationDeadline::At(entry));
+        .obligation_deadline(CLAIM, entry);
     if guarded {
         batch = batch.first_send_before(pin);
     }
-    w.dispatch
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    let id = app
-        .submit_batch(batch)
-        .await
-        .unwrap_err()
-        .kept_batch()
-        .unwrap();
+    let id = if settles == DoneSettles::OnTime {
+        app.submit_batch(batch).await.unwrap();
+        None
+    } else {
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        Some(
+            app.submit_batch(batch)
+                .await
+                .unwrap_err()
+                .kept_batch()
+                .unwrap(),
+        )
+    };
     assert_eq!(app.read_claim(&CLAIM).await.unwrap().unwrap().view.step, 6);
-    if let Some(held) = held {
-        app.set_obligation_deadline(&CLAIM, ObligationDeadline::At(held))
-            .await
-            .unwrap();
+    if let Some(later) = later {
+        app.set_obligation_deadline(&CLAIM, later).await.unwrap();
     }
     w.dispatch
         .app_op(&app_keys("wallet"), ClaimOp::failed(CLAIM, 6, c).kind())
         .unwrap();
     assert_eq!(app.read_claim(&CLAIM).await.unwrap().unwrap().view.step, 7);
+    if settles == DoneSettles::Resend {
+        app.resume_batches().await.unwrap();
+        let status = app.kept_batch(id.unwrap()).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{guarded} {status:?}"
+        );
+    }
 
     w.clock.set_ms(start + 31 * DAY_MS);
-    if key_change {
-        change_key(&w, &router);
-        app.refresh_identity().await.unwrap();
-        app.follow_provider().await.unwrap();
-    } else {
-        app.resume_batches().await.unwrap();
+    match settles {
+        DoneSettles::KeyChange => {
+            change_key(&w, &router);
+            app.refresh_identity().await.unwrap();
+            app.follow_provider().await.unwrap();
+        }
+        DoneSettles::Resume => app.resume_batches().await.unwrap(),
+        DoneSettles::OnTime | DoneSettles::Resend => (),
     }
-    assert!(matches!(
-        app.kept_batch(id).await.unwrap(),
-        Some(crate::app::KeptBatchStatus::Applied { .. })
-    ));
-    let own = app
-        .claim_evidence(&CLAIM)
-        .await
-        .unwrap()
-        .unwrap()
-        .own_deadline;
+    if let Some(id) = id.filter(|_| settles != DoneSettles::Resend) {
+        let status = app.kept_batch(id).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{settles:?} {guarded} {status:?}"
+        );
+    }
+    drop(app);
+    let mut app = w_load(&w, &router).await;
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().map(|e| {
+        let proof = e.settled_proof.map(|p| {
+            let proof = pubky_dispatch_core::chain::TransitionProof::peek(&p).unwrap();
+            (proof.body().step, proof.body().state.clone())
+        });
+        (e.view, proof, e.own_deadline, e.keep_until_ms)
+    });
+    let doubt = app.claim_doubt(&CLAIM).await.unwrap();
     app.fresh_service_time().await.unwrap();
     assert!(app.state.service_time.unwrap().highest_ms >= start + 31 * DAY_MS);
     app.prune_claim_evidence().await.unwrap();
     drop(app);
     let app = w_load(&w, &router).await;
-    let evidence = app.shared_evidence().await.unwrap();
-    let kept = (evidence.ops.len(), evidence.proofs.len()) == (6, 1);
-    if kept {
-        let bound = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
-        assert_eq!(
-            bound.keep_until_ms,
-            Some(
-                entry.max(held.unwrap_or(0)).max(pin)
-                    + pubky_dispatch_core::claims::RECONCILIATION_MS
-            )
-        );
+    let shared = app.shared_evidence().await.unwrap();
+    ClaimAfter {
+        evidence,
+        doubt,
+        kept: (shared.ops.len(), shared.proofs.len()) == (6, 1),
     }
-    (own, kept)
+}
+
+/// Each way of settling the lost `done` leaves the claim exactly as the on-time answer
+/// followed by the app's later deadline does: its view, settled proof, own deadline, doubt
+/// and retention bound (Dispatch wire 6.8, spec 12.5 "Kept batches").
+async fn settles_as_on_time(
+    ways: &[DoneSettles],
+    guarded: bool,
+    entry: ObligationDeadline,
+    later: Option<ObligationDeadline>,
+) -> ClaimAfter {
+    let on_time = claim_after_settling(DoneSettles::OnTime, guarded, entry, later).await;
+    for way in ways {
+        let after = claim_after_settling(*way, guarded, entry, later).await;
+        assert_eq!(after, on_time, "{way:?}");
+    }
+    on_time
+}
+
+const REPLAYS: &[DoneSettles] = &[DoneSettles::Resume, DoneSettles::KeyChange];
+
+fn day(n: u64) -> ObligationDeadline {
+    ObligationDeadline::At(World::new().clock.now_ms() + n * DAY_MS)
 }
 
 #[tokio::test]
-async fn test_resume_settlement_takes_a_later_batch_deadline() {
-    // The batch's day 60 outlasts the ten-minute deadline held from before it: taken, so
-    // the evidence is kept to day 90 (Dispatch wire 6.8).
-    let day60 = World::new().clock.now_ms() + 60 * DAY_MS;
-    let (own, kept) = settled_from_held_proof(false, false, day60, None).await;
-    assert_eq!(own, ObligationDeadline::At(day60));
-    assert!(kept);
+async fn test_replayed_settlement_takes_a_later_batch_deadline() {
+    // A deadline held from before the batch, the ten-minute pin, and the batch's day 60:
+    // the batch's is the app's latest, kept to day 90.
+    let after = settles_as_on_time(REPLAYS, false, day(60), None).await;
+    assert_eq!(after.own_deadline(), day(60));
+    assert!(after.early_pin());
+    assert!(after.kept);
 }
 
 #[tokio::test]
-async fn test_key_change_settlement_takes_a_later_batch_deadline() {
-    let day60 = World::new().clock.now_ms() + 60 * DAY_MS;
-    let (own, kept) = settled_from_held_proof(true, false, day60, None).await;
-    assert_eq!(own, ObligationDeadline::At(day60));
-    assert!(kept);
+async fn test_replayed_settlement_keeps_a_later_set_deadline() {
+    // The batch's day 2, then day 60 set: day 60 stays.
+    let after = settles_as_on_time(REPLAYS, false, day(2), Some(day(60))).await;
+    assert_eq!(after.own_deadline(), day(60));
 }
 
 #[tokio::test]
-async fn test_resume_settlement_keeps_a_later_held_deadline_over_the_batch() {
-    // The reverse: day 60 set after the batch outlasts its day 2: the held one stays.
-    let start = World::new().clock.now_ms();
-    let (day2, day60) = (start + 2 * DAY_MS, start + 60 * DAY_MS);
-    for key_change in [false, true] {
-        let (own, kept) = settled_from_held_proof(key_change, false, day2, Some(day60)).await;
-        assert_eq!(own, ObligationDeadline::At(day60));
-        assert!(kept);
+async fn test_replayed_settlement_keeps_an_early_pin_doubt_set_later() {
+    // The batch carries no deadline; day 60 set later: the early pin stays doubtful.
+    let after = settles_as_on_time(
+        REPLAYS,
+        false,
+        ObligationDeadline::NoDeadline,
+        Some(day(60)),
+    )
+    .await;
+    assert!(after.early_pin());
+}
+
+#[tokio::test]
+async fn test_replayed_settlement_keeps_a_deadline_corrected_to_the_pin() {
+    // The batch carries day 60; the app later corrects it to the pin: no early pin doubt.
+    let pin = ObligationDeadline::At(World::new().clock.now_ms() + 600_000);
+    let after = settles_as_on_time(REPLAYS, false, day(60), Some(pin)).await;
+    assert_eq!(after.own_deadline(), pin);
+    assert!(!after.early_pin());
+    // Kept only to the pin's window, as on time.
+    assert!(!after.kept);
+}
+
+#[tokio::test]
+async fn test_late_answer_keeps_a_deadline_set_after_the_send() {
+    // A deadline set while the batch was kept stays, however its outcome arrives: the
+    // in-window resend's answer, and, with a first-send deadline, the resume past the window
+    // from held proofs (Dispatch wire 6.8).
+    let pin = ObligationDeadline::At(World::new().clock.now_ms() + 600_000);
+    for (entry, later) in [
+        (pin, day(60)),
+        (day(60), pin),
+        (ObligationDeadline::NoDeadline, day(60)),
+    ] {
+        settles_as_on_time(&[DoneSettles::Resend], false, entry, Some(later)).await;
+        settles_as_on_time(&[DoneSettles::Resend], true, entry, Some(later)).await;
+        settles_as_on_time(&[DoneSettles::Resume], true, entry, Some(later)).await;
     }
 }
 
 #[tokio::test]
 async fn test_guarded_resume_settlement_takes_the_entry_deadline() {
     // A batch with a first-send deadline settled from held proofs past its window is kept
-    // as any answer is, as before: the entry's own deadline is applied (Dispatch wire 6.8).
-    let day60 = World::new().clock.now_ms() + 60 * DAY_MS;
-    let (own, kept) = settled_from_held_proof(false, true, day60, None).await;
-    assert_eq!(own, ObligationDeadline::At(day60));
-    assert!(kept);
+    // as any answer is: the entry's own deadline is applied (Dispatch wire 6.8).
+    let after = settles_as_on_time(&[DoneSettles::Resume], true, day(60), None).await;
+    assert_eq!(after.own_deadline(), day(60));
 }
