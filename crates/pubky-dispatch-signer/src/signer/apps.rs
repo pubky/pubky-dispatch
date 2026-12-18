@@ -108,7 +108,7 @@ impl Signer {
                 app_id,
                 standing: match revoking {
                     Some(r) => AppStanding::Revoking {
-                        at_dispatch: r.taken,
+                        at_dispatch: self.state.revocation_taken(&r.app_id),
                     },
                     None => AppStanding::Listed,
                 },

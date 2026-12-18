@@ -675,6 +675,7 @@ impl App {
             Taken::Judged(judged) => (judged.record.clone(), Some(judged)),
             Taken::AsIs(record) => (record, None),
         };
+        self.retain_replaced_own_cert(&mut tx).await?;
         tx.put(key::CERT, cert.signed())?;
         tx.renewal = Some(Box::new(super::RenewalChanges {
             cursor: self.state.cursor,

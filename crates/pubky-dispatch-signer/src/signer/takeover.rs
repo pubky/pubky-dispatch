@@ -414,6 +414,9 @@ impl Signer {
         if let Ok(nearest) = super::version_size(&state, &delivery.doc, Some(delivery.prev)) {
             state.note_size(nearest.bytes, nearest.limit);
         }
+        // The Dispatch took it: a revocation it carries out is done (Dispatch spec 12.2).
+        let taken = crate::state::stored_identity(&delivery.doc, &state.identity)?;
+        state.revocations_done_in(&taken);
         state.newest = Some(Newest {
             account: Some(self.service()?),
             doc: delivery.doc,
