@@ -13058,18 +13058,22 @@ enum DoneSettles {
     KeyChange,
 }
 
+/// A claim's view, the step and state its settled proof shows, its own deadline and its
+/// retention bound.
+type KeptClaimSeen = (
+    pubky_dispatch_core::claims::ClaimView,
+    Option<(Option<u64>, serde_json::Value)>,
+    ObligationDeadline,
+    Option<u64>,
+);
+
 /// What the app keeps of the claim after a restart: its view, the step and state its
 /// settled proof shows, its own deadline and retention bound, its doubt, and whether the
 /// six entries and the settlement proof survive a prune at a verified service time and a
 /// second restart. The proof's bytes differ from one run to the next.
 #[derive(Debug, PartialEq)]
 struct ClaimAfter {
-    evidence: Option<(
-        pubky_dispatch_core::claims::ClaimView,
-        Option<(Option<u64>, serde_json::Value)>,
-        ObligationDeadline,
-        Option<u64>,
-    )>,
+    evidence: Option<KeptClaimSeen>,
     doubt: Option<crate::app::ClaimDoubt>,
     kept: bool,
 }
