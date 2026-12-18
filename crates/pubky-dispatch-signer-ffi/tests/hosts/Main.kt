@@ -144,6 +144,7 @@ fun main(args: Array<String>) = runBlocking {
     checkUpkeep()
     checkRestore()
     checkKeyRecovery()
+    checkHandOver()
     println("signer bindings: Kotlin host passed")
 }
 
