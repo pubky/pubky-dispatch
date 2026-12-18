@@ -24262,17 +24262,32 @@ async fn test_record_put_back_frozen_move_behind_a_checkpoint_keeps_an_applied_r
     .await;
 }
 
+/// After a prune at `prune_at` and a restart, the app still holds the claim's two entries
+/// and its settlement proof as shared evidence.
+async fn claim_evidence_survives(s: &Setup, mut app: App, prune_at: u64) {
+    s.w.clock.set_ms(prune_at);
+    app.prune_claim_evidence().await.unwrap();
+    let id = app.app_id();
+    drop(app);
+    let app = App::load(s.env(), s.protocol.clone(), World::config(), id)
+        .await
+        .unwrap();
+    let evidence = app.shared_evidence().await.unwrap();
+    assert_eq!((evidence.ops.len(), evidence.proofs.len()), (2, 1));
+}
+
 #[tokio::test]
-async fn test_claims_explicit_no_deadline_over_a_dated_one_keeps_the_evidence() {
-    // An own deadline the app first gave as a date, then as none: an early pin, kept for
-    // good, so pruning past the pinned deadline's window keeps it (Dispatch wire 6.8).
+async fn test_claims_no_deadline_over_a_date_on_a_pinned_claim_keeps_the_evidence() {
+    // A claim pinned ten minutes ahead, the own deadline the same date, then none on `done`:
+    // an early pin, kept for good, so a prune on day 31 and a restart keep its evidence
+    // (Dispatch wire 6.8).
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    let deadline = START + DAY_MS;
+    let pin = START + 600_000;
     app.write_claim(
-        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(deadline)),
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(pin)),
         vec![],
-        ObligationDeadline::At(deadline),
+        ObligationDeadline::At(pin),
     )
     .await
     .unwrap();
@@ -24286,15 +24301,13 @@ async fn test_claims_explicit_no_deadline_over_a_dated_one_keeps_the_evidence() 
     let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
     assert_eq!(evidence.own_deadline, ObligationDeadline::NoDeadline);
     assert_eq!(evidence.keep_until_ms, None);
-    s.w.clock.set_ms(deadline + RECONCILIATION_MS + HOUR);
-    assert_eq!(app.prune_claim_evidence().await.unwrap(), 0);
-    assert!(app.claim_evidence(&CLAIM).await.unwrap().is_some());
+    claim_evidence_survives(&s, app, START + 31 * DAY_MS).await;
 }
 
 #[tokio::test]
-async fn test_claims_dated_deadline_over_none_on_a_claim_pinned_to_none_keeps_the_evidence() {
-    // A claim pinned to none, its own deadline first none, then a date past the proof's
-    // 400 days: kept until that date's window ends (Dispatch wire 6.8).
+async fn test_claims_date_over_no_deadline_on_an_unpinned_claim_keeps_the_evidence() {
+    // A claim pinned to none, the own deadline none, then day 500 on `done`: kept through
+    // day 530, so a prune on day 401 and a restart keep its evidence (Dispatch wire 6.8).
     let s = Setup::new();
     let mut app = s.join("wallet").await;
     app.write_claim(
@@ -24315,24 +24328,22 @@ async fn test_claims_dated_deadline_over_none_on_a_claim_pinned_to_none_keeps_th
     let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
     assert_eq!(evidence.own_deadline, ObligationDeadline::At(own));
     assert_eq!(evidence.keep_until_ms, Some(own + RECONCILIATION_MS));
-    s.w.clock
-        .set_ms(START + pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + DAY_MS);
-    assert_eq!(app.prune_claim_evidence().await.unwrap(), 0);
-    assert!(app.claim_evidence(&CLAIM).await.unwrap().is_some());
+    claim_evidence_survives(&s, app, START + 401 * DAY_MS).await;
 }
 
 #[tokio::test]
-async fn test_claims_recreated_claim_settled_at_the_held_step_replaces_the_view() {
-    // A claim whose attempt failed, back to FREE at step 2, deleted past its window, then
-    // created again and settled at step 2 with a later pin: the settled view replaces the
-    // held one, with its proof and its pin (Dispatch spec 6.3, wire 6.8).
+async fn test_claims_recreated_claim_settled_at_the_held_step_keeps_its_evidence() {
+    // An attempt pinned ten minutes ahead fails, back to FREE at step 2; on day 31 the
+    // claim reads `404`. A new attempt at the same key, unpinned, settles at step 2, the own
+    // deadline never known: the settled view replaces the held one, so a prune and a restart
+    // keep its entries and settlement proof (Dispatch spec 6.3, wire 6.8).
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    let first = START + DAY_MS;
+    let pin = START + 600_000;
     app.write_claim(
-        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(first)),
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(pin)),
         vec![],
-        ObligationDeadline::At(first),
+        ObligationDeadline::NotKnown,
     )
     .await
     .unwrap();
@@ -24340,19 +24351,20 @@ async fn test_claims_recreated_claim_settled_at_the_held_step_replaces_the_view(
         .write_claim(
             ClaimOp::failed(CLAIM, 1, ATTEMPT),
             vec![],
-            ObligationDeadline::At(first),
+            ObligationDeadline::NotKnown,
         )
         .await
         .unwrap();
-    assert_eq!(failed.view.step, 2);
-    assert_eq!(failed.view.status, ClaimStatus::Free);
-    s.w.clock.set_ms(first + RECONCILIATION_MS + HOUR);
+    assert_eq!(
+        (failed.view.step, failed.view.status),
+        (2, ClaimStatus::Free)
+    );
+    s.w.clock.set_ms(START + 31 * DAY_MS);
     assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
-    let second = s.w.clock.now_ms() + DAY_MS;
     app.write_claim(
-        ClaimOp::attempt(CLAIM, 0, [7; 16], 3600, Some(second)),
+        ClaimOp::attempt(CLAIM, 0, [7; 16], 3600, None),
         vec![],
-        ObligationDeadline::At(second),
+        ObligationDeadline::NotKnown,
     )
     .await
     .unwrap();
@@ -24360,13 +24372,16 @@ async fn test_claims_recreated_claim_settled_at_the_held_step_replaces_the_view(
         .write_claim(
             ClaimOp::done(CLAIM, 1, [7; 16], Basis::Owner, None).unwrap(),
             vec![],
-            ObligationDeadline::At(second),
+            ObligationDeadline::NotKnown,
         )
         .await
         .unwrap();
-    assert_eq!(done.view.step, 2);
+    assert_eq!(
+        (done.view.step, done.view.status),
+        (2, ClaimStatus::Settled)
+    );
     let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
     assert_eq!(evidence.view.status, ClaimStatus::Settled);
     assert_eq!(evidence.settled_proof.as_ref(), Some(done.proof.signed()));
-    assert_eq!(evidence.keep_until_ms, Some(second + RECONCILIATION_MS));
+    claim_evidence_survives(&s, app, START + 31 * DAY_MS + HOUR).await;
 }
