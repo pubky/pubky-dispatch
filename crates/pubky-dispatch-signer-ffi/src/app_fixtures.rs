@@ -4,7 +4,7 @@ use crate::{
     HostHomeserver, HostStore, HostVault, Signer, SignerFfiError,
     environment::session,
     protocol,
-    signer::{app_id as app_id_bytes, bind_signer},
+    signer::{Opener, app_id as app_id_bytes, bind_signer},
 };
 use pubky_dispatch_client::{
     clock::TestClock,
@@ -87,7 +87,7 @@ impl FixtureApps {
             move |store| fixture.signer_env(store),
             store,
             vault,
-            Some(origin),
+            Opener::Create(origin),
         )
         .await?;
         signer.resume().await?;
