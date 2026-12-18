@@ -927,9 +927,11 @@ where
         });
         // A close answers this call at once, also while it waits for a thread: the
         // call's own thread sees the close too, and gives the signer back.
-        stop_first(entry.reached(|stage| stage != Stage::Open), async move {
-            running.await?
-        })
+        // Held on the heap: the call's thread and its wait are polled inside the caller's.
+        stop_first(
+            entry.reached(|stage| stage != Stage::Open),
+            Box::pin(async move { running.await? }),
+        )
         .await
     })
     .await
