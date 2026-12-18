@@ -5,8 +5,8 @@ use crate::vault::native_keyring;
 use crate::{HostVault, SignerEnvironment, SignerFfiError, runtime};
 use pubky_dispatch_client::store::{StoreError, StoreHandle};
 use pubky_dispatch_signer::{
-    IdentityKeyring, RecordsDiscarded, RestoreConfirmed, Signer as NativeSigner, SignerEnv,
-    SignerStatus as NativeStatus,
+    IdentityKeyring, KeyError, RecordsDiscarded, RestoreConfirmed, Signer as NativeSigner,
+    SignerEnv, SignerStatus as NativeStatus,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -579,6 +579,51 @@ pub(crate) trait StoreCall: Send + 'static {
         opening: Opening,
         run: SignerWork<'static, Self::Native>,
     ) -> SignerWork<'static, Self::Answer>;
+
+    /// What a survey read, which this call acts on: none for a call no survey leads to.
+    fn surveyed(&self) -> Option<&Surveyed> {
+        None
+    }
+}
+
+/// What a survey read that its recovery must find again: the identity whose key the vault
+/// held, and the store it read, as resolved (Dispatch spec 12.8). A recovery is confirmed for
+/// that survey only: on another identity, or on a store that resolves elsewhere, it would
+/// act under a confirmation the user never gave.
+#[derive(Clone)]
+pub(crate) struct Surveyed {
+    /// The identity's public key.
+    pub(crate) identity: [u8; 32],
+    /// The store, as the survey resolved it.
+    pub(crate) slot: StoreSlot,
+}
+
+/// The keyring `vault` opens for `call`. For a call a survey leads to, it must hold the key
+/// of the surveyed identity: another is refused with `KeyFailure::Mismatch` before the store
+/// or its key is touched.
+pub(crate) fn keyring_for<C: StoreCall>(
+    call: &C,
+    vault: Box<dyn HostVault>,
+) -> Result<IdentityKeyring, SignerFfiError> {
+    let keyring = native_keyring(vault)?;
+    match call.surveyed() {
+        Some(surveyed) if surveyed.identity != keyring.public_key() => {
+            Err(KeyError::Mismatch.into())
+        }
+        _ => Ok(keyring),
+    }
+}
+
+/// Refuse a call a survey leads to on a store that now resolves to another than the one the
+/// survey read, as a directory whose link was retargeted: nothing is opened.
+pub(crate) fn same_slot<C: StoreCall>(call: &C, slot: &StoreSlot) -> Result<(), SignerFfiError> {
+    match call.surveyed() {
+        Some(surveyed) if surveyed.slot != *slot => Err(SignerFfiError::InvalidInput {
+            reason: "the store resolves to another than the one the survey read: survey again"
+                .into(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 impl StoreCall for Opener {
@@ -663,6 +708,7 @@ pub(crate) async fn bind_on_host<C: StoreCall>(
     // Refused from inside a host callback before the host is asked anything.
     runtime::refuse_reentry()?;
     let id = store_id(host.as_ref()).map_err(StoreError::from)?;
+    same_slot(&call, &StoreSlot::Host(id.clone()))?;
     let (notice, released) = mpsc::unbounded_channel();
     let env = environment(blocking_store(host, Some(notice)));
     let opening = Opening::new(StoreSlot::Host(id), released);
@@ -692,8 +738,7 @@ async fn open_native<C: StoreCall>(
     let waiter = stop.clone();
     let opened = runtime::run_call_unless(
         async move {
-            let keyring =
-                native_keyring(vault).map_err(|failure| stop.or_closed(failure.into()))?;
+            let keyring = keyring_for(&call, vault).map_err(|failure| stop.or_closed(failure))?;
             stop.check()?;
             stop.unless_asked(call.run(env, keyring)).await
         },
@@ -728,18 +773,29 @@ impl Opening {
         StopAsked(self.entry.clone())
     }
 
+    /// The store this opening is of.
+    pub(crate) fn store_slot(&self) -> &StoreSlot {
+        &self.entry.store_slot
+    }
+
     /// What is needed to settle the entry or to open it, once.
     fn take(&mut self) -> Option<(Finish, Released)> {
         Some((self.finish.take()?, self.released.take()?))
     }
 
-    /// Record the outcome of the release of what the opening took.
-    async fn settle(entry: Arc<Entry>, finish: Finish, released: Released) {
+    /// Record the outcome of the release of what the opening took, and answer it.
+    async fn settle(
+        entry: Arc<Entry>,
+        finish: Finish,
+        released: Released,
+    ) -> Result<(), SignerFfiError> {
         #[cfg(test)]
         if let Some(id) = entry.store_slot.fault_key() {
             faults::settlement(id);
         }
-        finish.record(release_outcome(&entry.store_slot, released).await);
+        let outcome = release_outcome(&entry.store_slot, released).await;
+        finish.record(outcome.clone());
+        outcome
     }
 }
 
@@ -854,7 +910,11 @@ impl Drop for Opening {
         if let Some((finish, released)) = self.take() {
             let entry = self.entry.clone();
             // With no runtime, the settlement is dropped unrun, and its Finish records it.
-            let _ = runtime::spawn_on_thread(Self::settle(entry, finish, released));
+            // Nobody waits for this one: its outcome is the entry's, which a shutdown through
+            // the store answers.
+            let _ = runtime::spawn_on_thread(async move {
+                let _ = Self::settle(entry, finish, released).await;
+            });
         }
     }
 }
@@ -880,7 +940,9 @@ pub(crate) async fn open_entry(
     let signer = match opened {
         Ok(signer) => signer,
         Err(failure) => {
-            Opening::settle(entry, finish, released).await;
+            // The open's own failure is the answer; the release's outcome is the entry's,
+            // which a shutdown through the store answers.
+            let _ = Opening::settle(entry, finish, released).await;
             return Err(failure);
         }
     };
@@ -906,7 +968,9 @@ pub(crate) async fn open_entry(
 }
 
 /// Run `run`, which opens no signer, as the work of `opening`'s entry: it answers once the
-/// release of whatever `run` took has answered, and leaves [`OPEN`] then.
+/// release of whatever `run` took has answered, and leaves [`OPEN`] then. A release that
+/// fails is the answer when `run` succeeded, as for [`Signer::shutdown`]: the store's records
+/// are still held, and the release stays owed. When `run` failed, its own failure is.
 pub(crate) async fn settle_after<T>(
     mut opening: Opening,
     run: impl Future<Output = Result<T, SignerFfiError>>,
@@ -921,8 +985,10 @@ pub(crate) async fn settle_after<T>(
     let Some((finish, released)) = opening.take() else {
         return Err(SignerFfiError::RuntimeUnavailable);
     };
-    Opening::settle(entry, finish, released).await;
-    done
+    let release = Opening::settle(entry, finish, released).await;
+    let answer = done?;
+    release?;
+    Ok(answer)
 }
 
 /// The App ID's 16 bytes (Dispatch wire 1.3).

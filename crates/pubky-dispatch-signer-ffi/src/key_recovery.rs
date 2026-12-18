@@ -8,7 +8,7 @@
 //! reads differs (`KeyRecoveryStop::SurveyChanged`).
 
 use crate::signer::{
-    Opener, Opening, SignerRef, SignerWork, StoreCall, bind_on_host, settle_after,
+    Opener, Opening, SignerRef, SignerWork, StoreCall, Surveyed, bind_on_host, settle_after,
 };
 use crate::store::HostStore;
 use crate::vault::VaultFailure;
@@ -304,7 +304,11 @@ impl KeyRecovery {
     /// Recover with the identity key alone, in place, as this survey shows, once the user saw
     /// it and confirmed it, with `dropped` the 16-byte App IDs of listed apps the user chose to
     /// revoke too (Dispatch spec 12.8). Returns the version this install delivers as the
-    /// signer.
+    /// signer. `confirmation` is `UserConfirmation::ShownAndConfirmed`, the host's word that
+    /// the user saw this survey and confirmed it.
+    ///
+    /// A backup the service's copy matches, found by the time the recovery runs, is restored
+    /// from instead, as [`Signer::restore`] does, and `dropped` isn't applied then.
     ///
     /// Uses this handle's survey once the call enters its signer's turn. Refused with
     /// `KeyRecoveryStop::SurveyChanged` when what the signer reads now differs from the
@@ -339,8 +343,10 @@ impl KeyRecovery {
 pub(crate) struct SurveyNew(pub(crate) Option<String>);
 
 impl StoreCall for SurveyNew {
-    type Native = KeyRecoverySurvey;
-    type Answer = KeyRecoverySurvey;
+    /// The survey, with the identity it was read for.
+    type Native = (KeyRecoverySurvey, [u8; 32]);
+    /// The survey, with what it read that its recovery must find again.
+    type Answer = (KeyRecoverySurvey, Surveyed);
 
     #[cfg(feature = "sqlite-store")]
     fn origin(&self) -> Option<&str> {
@@ -352,33 +358,77 @@ impl StoreCall for SurveyNew {
         true
     }
 
-    fn run(
-        self,
-        env: SignerEnv,
-        keyring: IdentityKeyring,
-    ) -> SignerWork<'static, KeyRecoverySurvey> {
+    fn run(self, env: SignerEnv, keyring: IdentityKeyring) -> SignerWork<'static, Self::Native> {
         Box::pin(async move {
-            Ok(match self.0 {
+            let identity = keyring.public_key();
+            let survey = match self.0 {
                 None => NativeSigner::survey_key_recovery_new(env, keyring).await?,
                 Some(origin) => {
                     NativeSigner::survey_key_recovery_new_at(env, keyring, &origin).await?
                 }
-            })
+            };
+            Ok((survey, identity))
         })
     }
 
     #[cfg(feature = "sqlite-store")]
-    fn discard(
-        _: KeyRecoverySurvey,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    fn discard(_: Self::Native) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         Box::pin(async {})
     }
 
     fn finish(
         opening: Opening,
-        run: SignerWork<'static, KeyRecoverySurvey>,
-    ) -> SignerWork<'static, KeyRecoverySurvey> {
-        Box::pin(settle_after(opening, run))
+        run: SignerWork<'static, Self::Native>,
+    ) -> SignerWork<'static, Self::Answer> {
+        let slot = opening.store_slot().clone();
+        Box::pin(async move {
+            let (survey, identity) = settle_after(opening, run).await?;
+            Ok((survey, Surveyed { identity, slot }))
+        })
+    }
+}
+
+/// The recovery a survey leads to: `opener`, on the store and for the identity the survey
+/// read, which [`crate::signer::keyring_for`] and [`crate::signer::same_slot`] check.
+struct Recovery {
+    opener: Opener,
+    surveyed: Surveyed,
+}
+
+impl StoreCall for Recovery {
+    type Native = NativeSigner;
+    type Answer = Arc<Signer>;
+
+    #[cfg(feature = "sqlite-store")]
+    fn origin(&self) -> Option<&str> {
+        self.opener.origin()
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    fn starts_store(&self) -> bool {
+        self.opener.starts_store()
+    }
+
+    fn run(self, env: SignerEnv, keyring: IdentityKeyring) -> SignerWork<'static, NativeSigner> {
+        self.opener.run(env, keyring)
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    fn discard(
+        native: NativeSigner,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Opener::discard(native)
+    }
+
+    fn finish(
+        opening: Opening,
+        run: SignerWork<'static, NativeSigner>,
+    ) -> SignerWork<'static, Arc<Signer>> {
+        Opener::finish(opening, run)
+    }
+
+    fn surveyed(&self) -> Option<&Surveyed> {
+        Some(&self.surveyed)
     }
 }
 
@@ -401,7 +451,7 @@ impl HostVault for SharedVault {
 pub(crate) type Environment = Box<dyn FnOnce(StoreHandle) -> SignerEnv + Send + 'static>;
 
 /// The store a survey read, which its recovery takes.
-enum Surveyed {
+enum SurveyedStore {
     Host(Arc<dyn HostStore>),
     #[cfg(feature = "sqlite-store")]
     Sqlite {
@@ -413,8 +463,10 @@ enum Surveyed {
 /// What a recovery on a new store needs, held until it is used.
 struct Pending {
     survey: KeyRecoverySurvey,
+    /// The identity and the store the survey read.
+    surveyed: Surveyed,
     vault: Arc<dyn HostVault>,
-    store: Surveyed,
+    store: SurveyedStore,
     environment: Environment,
 }
 
@@ -454,7 +506,7 @@ impl NewKeyRecovery {
         let [survey_env, recovery_env] = environments;
         let vault: Arc<dyn HostVault> = Arc::from(vault);
         let store: Arc<dyn HostStore> = Arc::from(store);
-        let survey = bind_on_host(
+        let (survey, surveyed) = bind_on_host(
             survey_env,
             Arc::clone(&store),
             Box::new(SharedVault(Arc::clone(&vault))),
@@ -463,8 +515,9 @@ impl NewKeyRecovery {
         .await?;
         Ok(Self::held(
             survey,
+            surveyed,
             vault,
-            Surveyed::Host(store),
+            SurveyedStore::Host(store),
             recovery_env,
         ))
     }
@@ -481,7 +534,7 @@ impl NewKeyRecovery {
         let [survey_env, recovery_env] = environments;
         let vault: Arc<dyn HostVault> = Arc::from(vault);
         let store_key_vault: Arc<dyn HostVault> = Arc::from(store_key_vault);
-        let survey = crate::sqlite_store::bind_signer_sqlite(
+        let (survey, surveyed) = crate::sqlite_store::bind_signer_sqlite(
             survey_env,
             store_dir.clone(),
             Box::new(SharedVault(Arc::clone(&store_key_vault))),
@@ -489,22 +542,24 @@ impl NewKeyRecovery {
             SurveyNew(origin),
         )
         .await?;
-        let store = Surveyed::Sqlite {
+        let store = SurveyedStore::Sqlite {
             store_dir,
             store_key_vault,
         };
-        Ok(Self::held(survey, vault, store, recovery_env))
+        Ok(Self::held(survey, surveyed, vault, store, recovery_env))
     }
 
     fn held(
         survey: KeyRecoverySurvey,
+        surveyed: Surveyed,
         vault: Arc<dyn HostVault>,
-        store: Surveyed,
+        store: SurveyedStore,
         environment: Environment,
     ) -> Arc<Self> {
         Arc::new(Self {
             pending: Mutex::new(Some(Pending {
                 survey,
+                surveyed,
                 vault,
                 store,
                 environment,
@@ -512,16 +567,22 @@ impl NewKeyRecovery {
         })
     }
 
-    /// The signer `opener` restores on the surveyed store.
+    /// The signer `opener` restores on the surveyed store, for the surveyed identity: a vault
+    /// that now holds another identity's key, or a store that now resolves elsewhere, is
+    /// refused before the store is touched.
     fn bind(pending: Pending, opener: Opener) -> SignerWork<'static, Arc<Signer>> {
         Box::pin(async move {
             let vault = Box::new(SharedVault(pending.vault));
+            let opener = Recovery {
+                opener,
+                surveyed: pending.surveyed,
+            };
             match pending.store {
-                Surveyed::Host(store) => {
+                SurveyedStore::Host(store) => {
                     bind_on_host(pending.environment, store, vault, opener).await
                 }
                 #[cfg(feature = "sqlite-store")]
-                Surveyed::Sqlite {
+                SurveyedStore::Sqlite {
                     store_dir,
                     store_key_vault,
                 } => {
@@ -578,8 +639,8 @@ impl SignerEnvironment {
     /// [`SignerEnvironment::survey_key_recovery_new`] on the built-in encrypted SQLite store
     /// in `store_dir` (Dispatch spec 12.8). The store key follows
     /// [`SignerEnvironment::create_signer_sqlite`]: a directory with no database gets a
-    /// database and a fresh key, stored into `store_key_vault`, though the survey writes no
-    /// records.
+    /// database, with the valid key `store_key_vault` already holds or else a fresh key stored
+    /// into it, though the survey writes no records.
     pub async fn survey_key_recovery_new_sqlite(
         &self,
         vault: Box<dyn HostVault>,
@@ -612,8 +673,18 @@ impl NewKeyRecovery {
     /// Recover with the identity key alone on the surveyed store, which holds no records for
     /// the identity or such a recovery a crash left, as this survey shows, once the user saw
     /// it and confirmed it, with `dropped` the 16-byte App IDs of listed apps the user chose
-    /// to revoke too (Dispatch spec 12.8). A backup the service's copy matches is restored
-    /// from instead. Returns the open signer.
+    /// to revoke too (Dispatch spec 12.8). Returns the open signer. `confirmation` is
+    /// `UserConfirmation::ShownAndConfirmed`, the host's word that the user saw this survey and
+    /// confirmed it.
+    ///
+    /// A backup the service's copy matches, found by the time the recovery runs, is restored
+    /// from instead, and `dropped` isn't applied then.
+    ///
+    /// The recovery is for the identity and the store the survey read. A vault that now holds
+    /// another identity's key is refused with `KeyFailure::Mismatch`, and a store that now
+    /// resolves to another (a directory whose link leads elsewhere) with `InvalidInput`, before
+    /// the store or its key is touched; the handle is used, and the next step is a fresh
+    /// survey.
     ///
     /// Uses this handle's survey. Refused with `RefusalKind::AlreadySetUp` when the store now
     /// holds usable records, with `KeyRecoveryStop::SurveyChanged` when what the signer reads
@@ -657,11 +728,99 @@ impl NewKeyRecovery {
 mod tests {
     use super::*;
     use crate::restore::tests::{
-        CONFIRMED, DISCARDED, Home, ORIGIN, Vault, bounded, damage, enrolled, records, refused,
-        stopped,
+        CONFIRMED, DISCARDED, Home, ORIGIN, SEED, Vault, bounded, damage, enrolled, records,
+        refused, stopped,
     };
-    use crate::{KeyRecoveryStopKind, RefusalKind, SignerStatus, test_host::MemoryHost};
+    use crate::{
+        FixtureService, KeyFailure, KeyRecoveryStopKind, RefusalKind, SignerStatus, StoreErrorKind,
+        StoreFailure, release_owed_locks, test_host::MemoryHost,
+    };
+    use pubky_dispatch_client::store::{KeyValue, StateStore};
     use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+    use pubky_dispatch_signer::state::signer_namespace;
+
+    /// The seed of a second identity.
+    const SEED_B: [u8; 32] = [0x42; 32];
+
+    /// A vault whose key the test can replace, as a host's vault can change between calls.
+    #[derive(Clone)]
+    struct SwapVault(Arc<Mutex<[u8; 32]>>);
+
+    impl SwapVault {
+        fn new(seed: [u8; 32]) -> Self {
+            Self(Arc::new(Mutex::new(seed)))
+        }
+
+        fn hold(&self, seed: [u8; 32]) {
+            *self.0.lock().unwrap() = seed;
+        }
+    }
+
+    impl HostVault for SwapVault {
+        fn load(&self) -> Result<Option<Vec<u8>>, VaultFailure> {
+            Ok(Some(self.0.lock().unwrap().to_vec()))
+        }
+        fn add(&self, _: Vec<u8>) -> Result<VaultAddOutcome, VaultFailure> {
+            Err(VaultFailure::Locked)
+        }
+        fn delete(&self, _: Vec<u8>) -> Result<(), VaultFailure> {
+            Err(VaultFailure::Locked)
+        }
+    }
+
+    /// The signer's records the store holds for the identity of `seed`.
+    fn records_of(host: &MemoryHost, seed: [u8; 32]) -> Vec<KeyValue> {
+        let identity = pubky_dispatch_core::keys::IdentityKey::from_secret(seed).public();
+        host.state()
+            .records
+            .scan(&signer_namespace(&identity), b"", None, 1_000)
+            .unwrap()
+    }
+
+    /// A second identity, signing on a store of its own, with its own service and backup.
+    async fn enrolled_b(home: &Home) -> (Arc<FixtureService>, Arc<Signer>) {
+        let service = FixtureService::new(SEED_B.to_vec(), Box::new(home.clone())).unwrap();
+        let signer = service
+            .create_signer(
+                Box::new(SwapVault::new(SEED_B)),
+                MemoryHost::default().boxed(),
+                ORIGIN.into(),
+            )
+            .await
+            .unwrap();
+        signer.resume().await.unwrap();
+        (service, signer)
+    }
+
+    /// A survey for the test identity on `host` whose recovery runs at `recovery`'s service,
+    /// as one service and Homeserver that serve both identities would: the vault is `vault`.
+    async fn surveyed_for_a(
+        service: &FixtureService,
+        recovery: &FixtureService,
+        vault: &SwapVault,
+        host: &MemoryHost,
+    ) -> Arc<NewKeyRecovery> {
+        NewKeyRecovery::on_host(
+            [
+                Box::new(service.signer_env_factory()),
+                Box::new(recovery.signer_env_factory()),
+            ],
+            Box::new(vault.clone()),
+            host.boxed(),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn mismatch(result: Result<impl Sized, SignerFfiError>) -> bool {
+        matches!(
+            result,
+            Err(SignerFfiError::Key {
+                kind: KeyFailure::Mismatch
+            })
+        )
+    }
 
     /// Why a key recovery stopped, for a refusal that says.
     fn stop(result: Result<impl Sized, SignerFfiError>) -> Option<KeyRecoveryStopKind> {
@@ -995,6 +1154,158 @@ mod tests {
             assert_eq!(format!("{shown:?}"), "KeyRecoverySurveyView(..)");
             assert_eq!(format!("{:?}", shown.apps[0]), "AppFateEntry(..)");
             old.shutdown().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_recover_refuses_another_identitys_key_with_a_backup() {
+        bounded(async {
+            // The survey is of the test identity; then the vault holds another identity's
+            // key, whose backup the service's copy matches.
+            let home = Home::default();
+            let (service, old, _) = enrolled(&home).await;
+            home.take(SIGNER_BACKUP_PATH).unwrap();
+            let home_b = Home::default();
+            let (service_b, signer_b) = enrolled_b(&home_b).await;
+            let host = MemoryHost::default();
+            let files_b = home_b.files.lock().unwrap().clone();
+            // Both recoveries, each surveyed for the test identity and run with the other's
+            // key in the vault.
+            let (vault, over) = (SwapVault::new(SEED), SwapVault::new(SEED));
+            let recovery = surveyed_for_a(&service, &service_b, &vault, &host).await;
+            let recovery_over = surveyed_for_a(&service, &service_b, &over, &host).await;
+            vault.hold(SEED_B);
+            over.hold(SEED_B);
+            assert!(mismatch(recovery.recover(Vec::new(), CONFIRMED).await));
+            assert!(mismatch(
+                recovery_over
+                    .recover_over_unusable(Vec::new(), DISCARDED)
+                    .await
+            ));
+            // Nothing was restored or signed for either identity, and the store is free.
+            assert!(records_of(&host, SEED_B).is_empty());
+            assert!(records(&host).is_empty());
+            assert!(!host.held());
+            assert_eq!(*home_b.files.lock().unwrap(), files_b);
+            signer_b.apps().await.unwrap();
+            assert_eq!(signer_b.status().unwrap(), SignerStatus::Signing);
+            // The handle was used: the next step is a fresh survey.
+            assert!(used(recovery.survey()));
+            signer_b.shutdown().await.unwrap();
+            old.shutdown().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_recover_refuses_another_identitys_key_and_keeps_its_pending_recovery() {
+        bounded(async {
+            let home = Home::default();
+            let (service, old, _) = enrolled(&home).await;
+            home.take(SIGNER_BACKUP_PATH).unwrap();
+            // Another identity's recovery with the key alone, left pending on this store.
+            let home_b = Home::default();
+            let (service_b, signer_b) = enrolled_b(&home_b).await;
+            signer_b.shutdown().await.unwrap();
+            home_b.take(SIGNER_BACKUP_PATH).unwrap();
+            let host = MemoryHost::default();
+            let b_recovery = service_b
+                .survey_key_recovery_new(Box::new(SwapVault::new(SEED_B)), host.boxed(), None)
+                .await
+                .unwrap();
+            service_b.lose_next_enroll_answer();
+            assert!(b_recovery.recover(Vec::new(), CONFIRMED).await.is_err());
+            let pending_b = records_of(&host, SEED_B);
+            assert!(!pending_b.is_empty());
+            // The test identity's survey on the same store; then the vault holds the other
+            // identity's key.
+            let vault = SwapVault::new(SEED);
+            let recovery = surveyed_for_a(&service, &service_b, &vault, &host).await;
+            vault.hold(SEED_B);
+            assert!(mismatch(recovery.recover(Vec::new(), CONFIRMED).await));
+            // The other identity's pending recovery is as it was, and goes on.
+            assert_eq!(records_of(&host, SEED_B), pending_b);
+            assert!(records(&host).is_empty());
+            assert!(!host.held());
+            let pending = service_b
+                .open_signer(Box::new(SwapVault::new(SEED_B)), host.boxed())
+                .await
+                .unwrap();
+            assert_eq!(
+                pending.pending_key_recovery().await.unwrap().as_deref(),
+                Some(ORIGIN)
+            );
+            pending.shutdown().await.unwrap();
+            old.shutdown().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_survey_key_recovery_new_answers_a_release_that_failed() {
+        bounded(async {
+            let home = Home::default();
+            let (service, old, _) = enrolled(&home).await;
+            home.take(SIGNER_BACKUP_PATH).unwrap();
+            let host = MemoryHost::default();
+            host.state().fail_release = Some(StoreFailure::Unavailable);
+            // The survey read, but its release failed: the store is still held, and the
+            // call says so rather than answering the survey.
+            assert!(matches!(
+                service
+                    .survey_key_recovery_new(Box::new(Vault), host.boxed(), None)
+                    .await,
+                Err(SignerFfiError::Store {
+                    kind: StoreErrorKind::Unavailable,
+                    ..
+                })
+            ));
+            assert!(host.held());
+            // The release stays owed, and is retried as for any other call.
+            release_owed_locks(host.boxed()).await.unwrap();
+            assert!(!host.held());
+            let recovery = service
+                .survey_key_recovery_new(Box::new(Vault), host.boxed(), None)
+                .await
+                .unwrap();
+            assert!(!host.held());
+            recovery.survey().unwrap();
+            old.shutdown().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_key_recovery_handle_lets_its_store_go_when_the_signer_is_dropped() {
+        bounded(async {
+            let home = Home::default();
+            let (service, old, host) = enrolled(&home).await;
+            home.take(SIGNER_BACKUP_PATH).unwrap();
+            let other = MemoryHost::default();
+            let recovered = service
+                .survey_key_recovery_new(Box::new(Vault), other.boxed(), None)
+                .await
+                .unwrap()
+                .recover(Vec::new(), CONFIRMED)
+                .await
+                .unwrap();
+            stopped(&old, &recovered).await;
+            home.take(SIGNER_BACKUP_PATH).unwrap();
+            let recovery = old.survey_key_recovery().await.unwrap();
+            // The last handle of the signer goes; the survey's handle doesn't keep its store.
+            drop(old);
+            let reopened = service
+                .open_signer(Box::new(Vault), host.boxed())
+                .await
+                .unwrap();
+            recovery.survey().unwrap();
+            assert!(matches!(
+                recovery.recover(Vec::new(), CONFIRMED).await,
+                Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
+            ));
+            reopened.shutdown().await.unwrap();
+            recovered.shutdown().await.unwrap();
         })
         .await;
     }

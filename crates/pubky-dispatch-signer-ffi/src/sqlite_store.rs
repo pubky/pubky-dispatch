@@ -10,7 +10,6 @@ use crate::signer::{
     Opener, Opening, SHUTDOWN_WAIT, StopAsked, StoreCall, StoreSlot, close_slot_entries, closed,
 };
 use crate::store::StoreFailure;
-use crate::vault::native_keyring;
 use crate::{
     HostVault, KeyFailure, Signer, SignerEnvironment, SignerFfiError, StoreErrorKind,
     VaultAddOutcome, runtime,
@@ -226,11 +225,12 @@ impl SignerEnvironment {
 /// still being created or opened included (Dispatch spec 3.1).
 ///
 /// Use this before app suspension (for example to release file locks in an iOS App Group
-/// container) or after a cancelled `create_signer_sqlite` or `open_signer_sqlite`. Symlink
-/// aliases pointing to the same directory resolve to the same store slot.
+/// container) or after a cancelled `create_signer_sqlite`, `open_signer_sqlite`, restore,
+/// `survey_key_recovery_new_sqlite` or recovery from a `NewKeyRecovery`. Symlink aliases
+/// pointing to the same directory resolve to the same store slot.
 ///
-/// A restore on `store_dir` counts here as a create, and a restore over unusable records as an
-/// open. A create, open or checkpoint on `store_dir` called before this one stops before it
+/// A restore, a survey and a recovery on a new store on `store_dir` count here as a create,
+/// and a restore or a recovery over unusable records as an open. A create, open or checkpoint on `store_dir` called before this one stops before it
 /// opens the store, and answers as on a closed signer (a checkpoint answers `false`): a create
 /// or open checks right before it generates a store key and right before it opens the store, a
 /// checkpoint right before it opens the store, and a create or open still waiting for its place
@@ -362,6 +362,7 @@ pub(crate) async fn bind_signer_sqlite<C: StoreCall>(
     let vault = runtime::OffWorkers::new(vault);
     runtime::run(async move {
         let slot_dir = runtime::blocking(move || canonicalize_for_slot(&store_dir)).await??;
+        crate::signer::same_slot(&call, &StoreSlot::Sqlite(slot_dir.clone()))?;
         // The store and each lease it gives hold `notice`: it closes once the last of them
         // is gone, a store call a dropped open left running on a blocking thread included,
         // and only then does a failed open settle or a close answer (`Noticed`).
@@ -412,7 +413,7 @@ async fn open_native_sqlite<C: StoreCall>(
             // Everything before the store opens: the vault reads and the checks. A failure
             // here after a shutdown asked this signer to close answers as closed.
             let prepared = (|| {
-                let keyring = native_keyring(vault)?;
+                let keyring = crate::signer::keyring_for(&call, vault)?;
                 if let Some(origin) = call.origin() {
                     validate_origin(origin)?;
                 }
@@ -2774,6 +2775,51 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.status().unwrap(), SignerStatus::Signing);
         shutdown_sqlite_signers(dir).await.unwrap();
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_key_recovery_refuses_a_directory_that_resolves_elsewhere() {
+        use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+
+        let (service, home, id_vault) = restore_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
+        let _old = sqlite_enrolled(&service, &id_vault, &old_dir).await;
+        home.files.lock().unwrap().remove(SIGNER_BACKUP_PATH);
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let dir = link.to_string_lossy().into_owned();
+        let key_vault = Arc::new(TestVault::default());
+        let recovery = sqlite_survey(&service, &id_vault, &dir, &key_vault)
+            .await
+            .unwrap();
+        // The link now leads to another directory: the recovery confirmed for the first is
+        // refused, and the second is left as it was.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        assert!(matches!(
+            recovery.recover(Vec::new(), CONFIRMED).await,
+            Err(SignerFfiError::InvalidInput { reason }) if reason.contains("survey again")
+        ));
+        assert_eq!(std::fs::read_dir(&second).unwrap().count(), 0);
+        assert_eq!(
+            crate::signer::open_stages(&StoreSlot::Sqlite(canonicalize_for_slot(&dir).unwrap())),
+            0
+        );
+        // A fresh survey of the directory the link leads to now goes on.
+        let recovered = sqlite_survey(&service, &id_vault, &dir, &key_vault)
+            .await
+            .unwrap()
+            .recover(Vec::new(), CONFIRMED)
+            .await
+            .unwrap();
+        assert_eq!(recovered.status().unwrap(), SignerStatus::Signing);
+        shutdown_sqlite_signers(dir).await.unwrap();
+        shutdown_sqlite_signers(old_dir).await.unwrap();
     }
 
     #[cfg(feature = "test-fixtures")]
