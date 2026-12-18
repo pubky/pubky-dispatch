@@ -7,14 +7,18 @@
 //! [`HostVault`]).
 
 use crate::signer::{
-    Opening, SHUTDOWN_WAIT, StopAsked, StoreSlot, close_slot_entries, closed, open_entry,
+    Opener, Opening, SHUTDOWN_WAIT, StopAsked, StoreSlot, close_slot_entries, closed, open_entry,
 };
+use crate::store::StoreFailure;
 use crate::vault::native_keyring;
 use crate::{
     HostVault, KeyFailure, Signer, SignerEnvironment, SignerFfiError, StoreErrorKind,
     VaultAddOutcome, runtime,
 };
-use pubky_dispatch_client::store::StoreHandle;
+use pubky_dispatch_client::store::{
+    AcquireOutcome, CommitOutcome, KeyValue, StateStore, StoreError, StoreHandle, StoreLease,
+    StoreOwner, WriteBatch,
+};
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::is_origin;
 use pubky_dispatch_signer::{Refusal, Signer as NativeSigner, SignerEnv, SignerError};
@@ -185,7 +189,7 @@ impl SignerEnvironment {
             store_dir,
             store_key_vault,
             vault,
-            Some(origin),
+            Opener::Create(origin),
         )
         .await
     }
@@ -211,7 +215,7 @@ impl SignerEnvironment {
             store_dir,
             store_key_vault,
             vault,
-            None,
+            Opener::Open,
         )
         .await
     }
@@ -225,15 +229,16 @@ impl SignerEnvironment {
 /// container) or after a cancelled `create_signer_sqlite` or `open_signer_sqlite`. Symlink
 /// aliases pointing to the same directory resolve to the same store slot.
 ///
-/// A create, open or checkpoint on `store_dir` called before this one stops before it opens
-/// the store, and answers as on a closed signer (a checkpoint answers `false`): a create or
-/// open checks right before it generates a store key and right before it opens the store, a
-/// checkpoint right before it opens the store, and a create or open still waiting for its
-/// place among the signer calls stops at once. One that passed its last check when this
-/// began goes on: a create or open may then store a new store key, open the store and, for a
-/// create, commit its first records, and is closed right after; a running checkpoint ends.
-/// This waits for both, so once it answers success, nothing called before it holds or takes
-/// a lock in `store_dir`. While anything in `store_dir` is still closing it answers
+/// A restore on `store_dir` counts here as a create, and a restore over unusable records as an
+/// open. A create, open or checkpoint on `store_dir` called before this one stops before it
+/// opens the store, and answers as on a closed signer (a checkpoint answers `false`): a create
+/// or open checks right before it generates a store key and right before it opens the store, a
+/// checkpoint right before it opens the store, and a create or open still waiting for its place
+/// among the signer calls stops at once. One that passed its last check when this began goes
+/// on: a create or open may then store a new store key, open the store and, for a create,
+/// commit its first records, and is closed right after; a running checkpoint ends. This waits
+/// for both, so once it answers success, nothing called before it holds or takes a lock in
+/// `store_dir`. While anything in `store_dir` is still closing it answers
 /// [`SignerFfiError::Closing`]. Work on other directories doesn't hold it up.
 #[uniffi::export]
 pub async fn shutdown_sqlite_signers(store_dir: String) -> Result<(), SignerFfiError> {
@@ -344,11 +349,11 @@ pub(crate) async fn bind_signer_sqlite(
     store_dir: String,
     store_key_vault: Box<dyn HostVault>,
     vault: Box<dyn HostVault>,
-    origin: Option<String>,
+    opener: Opener,
 ) -> Result<Arc<Signer>, SignerFfiError> {
     runtime::refuse_reentry()?;
     validate_store_dir(&store_dir)?;
-    if let Some(origin) = origin.as_deref() {
+    if let Opener::Create(origin) = &opener {
         validate_origin(origin)?;
     }
     let tracked = Tracked::new();
@@ -356,10 +361,10 @@ pub(crate) async fn bind_signer_sqlite(
     let vault = runtime::OffWorkers::new(vault);
     runtime::run(async move {
         let slot_dir = runtime::blocking(move || canonicalize_for_slot(&store_dir)).await??;
-        // SqliteLease releases its OS file lock synchronously when dropped inside Signer::close,
-        // so no asynchronous host release callback is pending after close completes.
-        let (_notice, released) = mpsc::unbounded_channel();
-        drop(_notice);
+        // The store and each lease it gives hold `notice`: it closes once the last of them
+        // is gone, a store call a dropped open left running on a blocking thread included,
+        // and only then does a failed open settle or a close answer (`Noticed`).
+        let (notice, released) = mpsc::unbounded_channel();
         tracked.resolved(slot_dir.clone());
         let opening = tracked
             .start(|| Opening::new(StoreSlot::Sqlite(slot_dir.clone()), released))
@@ -374,7 +379,15 @@ pub(crate) async fn bind_signer_sqlite(
             .ok_or(SignerFfiError::RuntimeUnavailable)?;
         open_entry(
             opening,
-            open_native_sqlite(environment, slot_dir, store_key_vault, vault, origin, stop),
+            open_native_sqlite(
+                environment,
+                slot_dir,
+                store_key_vault,
+                vault,
+                opener,
+                stop,
+                notice,
+            ),
         )
         .await
     })
@@ -386,8 +399,9 @@ async fn open_native_sqlite(
     slot_dir: PathBuf,
     store_key_vault: Box<dyn HostVault>,
     vault: Box<dyn HostVault>,
-    origin: Option<String>,
+    opener: Opener,
     stop: StopAsked,
+    notice: Notice,
 ) -> Result<NativeSigner, SignerFfiError> {
     // While it waits for its place among the calls, a shutdown of the directory stops it
     // having started nothing, so that shutdown never waits for calls of other stores.
@@ -398,14 +412,17 @@ async fn open_native_sqlite(
             // here after a shutdown asked this signer to close answers as closed.
             let prepared = (|| {
                 let keyring = native_keyring(vault)?;
-                let store_key = match &origin {
-                    Some(origin) => {
-                        validate_origin(origin)?;
+                if let Opener::Create(origin) = &opener {
+                    validate_origin(origin)?;
+                }
+                let store_key = match &opener {
+                    // A set-up and a restore on a new store may start the database.
+                    Opener::Create(_) | Opener::RestoreNew(_) => {
                         check_store_dir(&slot_dir)?;
                         let db_exists = has_non_empty_db(&slot_dir)?;
                         load_or_create_store_key(store_key_vault.as_ref(), db_exists, &stop)?
                     }
-                    None => {
+                    Opener::Open | Opener::RestoreOverUnusable(_) => {
                         // A directory never set up answers that, whatever the key vault holds.
                         if !has_non_empty_db(&slot_dir)? {
                             return Err(SignerFfiError::from(SignerError::Refused(
@@ -422,18 +439,20 @@ async fn open_native_sqlite(
             stop.check()?;
             // The store opens only the directory the signer is registered under.
             same_directory(&slot_dir)?;
-            match origin {
-                Some(origin) => {
+            match opener {
+                opener @ (Opener::Create(_) | Opener::RestoreNew(_)) => {
                     // Once `store_key_vault.add` has published a generated key, never delete it on
                     // open failure: another caller may already have initialized `store.sqlite`
-                    // under it, and retries safely reuse the stored key.
+                    // under it, and retries safely reuse the stored key. A restore that fails
+                    // leaves the database as the signer left it: a retry, or an open, goes on
+                    // from the records it committed, if any.
                     let store =
                         SqliteStore::open(&slot_dir, store_key).map_err(map_sqlite_error)?;
-                    let env = environment(store_handle(store, &slot_dir)?);
-                    let signer = NativeSigner::create(env, keyring, &origin).await?;
+                    let env = environment(store_handle(store, &slot_dir, notice)?);
+                    let signer = stop.unless_asked(opener.bind(env, keyring)).await?;
                     owned_in_place(signer, &slot_dir).await
                 }
-                None => {
+                opener @ (Opener::Open | Opener::RestoreOverUnusable(_)) => {
                     let store = match SqliteStore::open_existing(&slot_dir, store_key) {
                         Ok(store) => store,
                         Err(SqliteStoreError::NotFound) => {
@@ -443,8 +462,8 @@ async fn open_native_sqlite(
                         }
                         Err(err) => return Err(map_sqlite_error(err)),
                     };
-                    let env = environment(store_handle(store, &slot_dir)?);
-                    let signer = NativeSigner::open(env, keyring).await?;
+                    let env = environment(store_handle(store, &slot_dir, notice)?);
+                    let signer = stop.unless_asked(opener.bind(env, keyring)).await?;
                     owned_in_place(signer, &slot_dir).await
                 }
             }
@@ -586,11 +605,79 @@ fn same_directory(slot_dir: &Path) -> Result<(), SignerFfiError> {
 }
 
 /// The handle of a store just opened, if the store resolved `slot_dir` to itself.
-fn store_handle(store: SqliteStore, slot_dir: &Path) -> Result<StoreHandle, SignerFfiError> {
+fn store_handle(
+    store: SqliteStore,
+    slot_dir: &Path,
+    notice: Notice,
+) -> Result<StoreHandle, SignerFfiError> {
     if store.directory() != slot_dir {
         return Err(store_unavailable());
     }
-    Ok(StoreHandle::blocking(Arc::new(store)))
+    Ok(StoreHandle::blocking(Arc::new(Noticed {
+        store,
+        _notice: notice,
+    })))
+}
+
+/// What a signer's open holds until the store is let go (`Noticed`).
+type Notice = mpsc::UnboundedSender<Result<(), StoreFailure>>;
+
+/// The built-in store as a signer reaches it. It, and each lease it gives, holds the open's
+/// notice, which closes once the last of them is gone: a store call left running on a
+/// blocking thread by an open dropped part way holds the store until it returns, and a
+/// lease it took holds its namespace's file lock until it is dropped, so the close of an
+/// entry, and a shutdown of the directory, answer only once neither is left.
+struct Noticed {
+    store: SqliteStore,
+    _notice: Notice,
+}
+
+/// A lease of the built-in store, held with the open's notice (`Noticed`). The lease is
+/// dropped, and its file lock released, before the notice.
+struct NoticedLease {
+    _lease: Arc<dyn StoreLease>,
+    _notice: Notice,
+}
+
+impl StoreLease for NoticedLease {}
+
+impl StateStore for Noticed {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.store.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<KeyValue>, StoreError> {
+        self.store.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        self.store.commit(batch)
+    }
+
+    fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+        Ok(match self.store.acquire(ns, owner)? {
+            AcquireOutcome::Acquired(lease) => AcquireOutcome::Acquired(Arc::new(NoticedLease {
+                _lease: lease,
+                _notice: self._notice.clone(),
+            })),
+            AcquireOutcome::Busy => AcquireOutcome::Busy,
+        })
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: StoreOwner,
+        batch: WriteBatch,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.store.commit_if(ns, owner, batch)
+    }
 }
 
 /// The signer, once it holds its records, if the directory still resolves to the one it is
@@ -849,6 +936,51 @@ mod tests {
     #[derive(Default)]
     struct TestHomeserver {
         files: Mutex<BTreeMap<String, Vec<u8>>>,
+        /// A path whose next read waits until it is dropped.
+        hold: Mutex<Option<String>>,
+        /// Told once a held read has begun.
+        entered: Notify,
+        /// A call, a write or not, of a path that answers on the same wake as a close of
+        /// the signers of a store directory.
+        #[cfg(feature = "test-fixtures")]
+        with_the_close: Mutex<Option<(bool, String, String)>>,
+        /// The paths of the writes begun, in order.
+        #[cfg(feature = "test-fixtures")]
+        begun: Mutex<Vec<String>>,
+        /// The thread of a shutdown a held read asked for.
+        #[cfg(feature = "test-fixtures")]
+        closing: crate::signer::Closing,
+    }
+
+    impl TestHomeserver {
+        /// Record a write as begun, and answer this call on the same wake as the close set
+        /// for it, if any.
+        #[cfg_attr(not(feature = "test-fixtures"), allow(clippy::unused_async))]
+        async fn with_the_close(&self, write: bool, path: &str) {
+            #[cfg(feature = "test-fixtures")]
+            {
+                if write {
+                    self.begun.lock().unwrap().push(path.to_owned());
+                }
+                let close = {
+                    let mut with_the_close = self.with_the_close.lock().unwrap();
+                    match with_the_close.take() {
+                        Some((on, held, dir)) if on == write && held == path => Some(dir),
+                        other => {
+                            *with_the_close = other;
+                            None
+                        }
+                    }
+                };
+                if let Some(dir) = close {
+                    let slot = StoreSlot::Sqlite(canonicalize_for_slot(&dir).unwrap());
+                    let shutdown = Box::pin(shutdown_sqlite_signers(dir));
+                    crate::signer::answer_with_the_close(slot, shutdown, &self.closing).await;
+                }
+            }
+            #[cfg(not(feature = "test-fixtures"))]
+            let _ = (write, path);
+        }
     }
 
     #[async_trait::async_trait]
@@ -858,10 +990,24 @@ mod tests {
             path: String,
             _limit: u64,
         ) -> Result<Option<Vec<u8>>, HomeserverFailure> {
+            let held = {
+                let mut hold = self.hold.lock().unwrap();
+                let held = hold.as_deref() == Some(path.as_str());
+                if held {
+                    *hold = None;
+                }
+                held
+            };
+            if held {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.with_the_close(false, &path).await;
             Ok(self.files.lock().unwrap().get(&path).cloned())
         }
 
         async fn put(&self, path: String, bytes: Vec<u8>) -> Result<(), HomeserverFailure> {
+            self.with_the_close(true, &path).await;
             self.files.lock().unwrap().insert(path, bytes);
             Ok(())
         }
@@ -2226,7 +2372,7 @@ mod tests {
             store_dir.clone(),
             key_vault.boxed(),
             id_vault.boxed(),
-            Some(ORIGIN.into()),
+            Opener::Create(ORIGIN.into()),
         )
         .await
         .unwrap();
@@ -2263,7 +2409,7 @@ mod tests {
             store_dir.clone(),
             key_vault.boxed(),
             id_vault.boxed(),
-            None,
+            Opener::Open,
         )
         .await
         .unwrap();
@@ -2271,5 +2417,475 @@ mod tests {
         assert_eq!(reopened.identity().unwrap(), identity);
         assert_eq!(reopened.install_id().unwrap(), install_id);
         shutdown_sqlite_signers(store_dir).await.unwrap();
+    }
+
+    /// A signing install on the built-in store in `dir`, at the scripted service.
+    #[cfg(feature = "test-fixtures")]
+    async fn sqlite_enrolled(
+        service: &crate::FixtureService,
+        id_vault: &Arc<TestVault>,
+        dir: &str,
+    ) -> (Arc<Signer>, Arc<TestVault>) {
+        let key_vault = Arc::new(TestVault::default());
+        let signer = bind_signer_sqlite(
+            service.signer_env_factory(),
+            dir.into(),
+            key_vault.boxed(),
+            id_vault.boxed(),
+            Opener::Create(ORIGIN.into()),
+        )
+        .await
+        .unwrap();
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status().unwrap(), SignerStatus::Signing);
+        (signer, key_vault)
+    }
+
+    /// The fixture service of a fresh identity, with its Homeserver.
+    #[cfg(feature = "test-fixtures")]
+    fn restore_fixture() -> (
+        Arc<crate::FixtureService>,
+        Arc<TestHomeserver>,
+        Arc<TestVault>,
+    ) {
+        protocol::sample().unwrap();
+        let seed = vec![0x42; 32];
+        let home = Arc::new(TestHomeserver::default());
+        let service = crate::FixtureService::new(seed.clone(), Box::new(home.clone())).unwrap();
+        (service, home, TestVault::with_bytes(seed))
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    async fn sqlite_restore(
+        service: &crate::FixtureService,
+        id_vault: &Arc<TestVault>,
+        dir: &str,
+        key_vault: &Arc<TestVault>,
+        opener: Opener,
+    ) -> Result<Arc<Signer>, SignerFfiError> {
+        bind_signer_sqlite(
+            service.signer_env_factory(),
+            dir.into(),
+            key_vault.boxed(),
+            id_vault.boxed(),
+            opener,
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    fn refusal(result: Result<Arc<Signer>, SignerFfiError>) -> crate::RefusalKind {
+        match result {
+            Err(SignerFfiError::Refused { kind, .. }) => kind,
+            Err(other) => panic!("not a refusal: {other:?}"),
+            Ok(_) => panic!("not refused"),
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    const CONFIRMED: crate::UserConfirmation = crate::UserConfirmation::ShownAndConfirmed;
+    #[cfg(feature = "test-fixtures")]
+    const DISCARDED: crate::RecordsDiscardedConfirmation =
+        crate::RecordsDiscardedConfirmation::ShownAndConfirmed;
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_restore_on_an_empty_directory() {
+        let (service, _, id_vault) = restore_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
+        let new_dir = tmp.path().join("new").to_string_lossy().into_owned();
+        let (old, _) = sqlite_enrolled(&service, &id_vault, &old_dir).await;
+        let key_vault = Arc::new(TestVault::default());
+        let restored = sqlite_restore(
+            &service,
+            &id_vault,
+            &new_dir,
+            &key_vault,
+            crate::restore::restore_new(CONFIRMED),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
+        assert_ne!(restored.install_id().unwrap(), old.install_id().unwrap());
+        let install = restored.install_id().unwrap();
+        assert_eq!(key_vault.held_bytes().map(|key| key.len()), Some(32));
+        shutdown_sqlite_signers(new_dir.clone()).await.unwrap();
+        let reopened = sqlite_restore(&service, &id_vault, &new_dir, &key_vault, Opener::Open)
+            .await
+            .unwrap();
+        assert_eq!(reopened.install_id().unwrap(), install);
+        assert_eq!(reopened.status().unwrap(), SignerStatus::Signing);
+        shutdown_sqlite_signers(new_dir).await.unwrap();
+        shutdown_sqlite_signers(old_dir).await.unwrap();
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_restore_that_fails_halfway_goes_on() {
+        use pubky_dispatch_client::testing::Fault;
+        use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+
+        let (service, home, id_vault) = restore_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
+        let new_dir = tmp.path().join("new").to_string_lossy().into_owned();
+        let (old, _) = sqlite_enrolled(&service, &id_vault, &old_dir).await;
+        let key_vault = Arc::new(TestVault::default());
+        let restore = || {
+            sqlite_restore(
+                &service,
+                &id_vault,
+                &new_dir,
+                &key_vault,
+                crate::restore::restore_new(CONFIRMED),
+            )
+        };
+
+        // Refused before it took anything: the store key and the database stay, and the
+        // opening is no longer registered.
+        let backup = home
+            .files
+            .lock()
+            .unwrap()
+            .remove(SIGNER_BACKUP_PATH)
+            .unwrap();
+        assert_eq!(refusal(restore().await), crate::RefusalKind::NoBackup);
+        let key = key_vault.held_bytes().unwrap();
+        let db = tmp.path().join("new").join(DB_FILENAME);
+        assert!(db.metadata().unwrap().len() > 0);
+        let slot = StoreSlot::Sqlite(canonicalize_for_slot(&new_dir).unwrap());
+        assert_eq!(crate::signer::open_stages(&slot), 0);
+
+        // Failing once the backup's records are committed, before its version is delivered:
+        // the records stay, the same call is refused as set up, and an open goes on.
+        home.files
+            .lock()
+            .unwrap()
+            .insert(SIGNER_BACKUP_PATH.into(), backup);
+        service.fail_next(Fault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        });
+        assert!(restore().await.is_err());
+        assert_eq!(key_vault.held_bytes().unwrap(), key);
+        assert_eq!(crate::signer::open_stages(&slot), 0);
+        assert_eq!(refusal(restore().await), crate::RefusalKind::AlreadySetUp);
+        let reopened = sqlite_restore(&service, &id_vault, &new_dir, &key_vault, Opener::Open)
+            .await
+            .unwrap();
+        reopened.resume().await.unwrap();
+        assert_eq!(reopened.status().unwrap(), SignerStatus::Signing);
+        assert_eq!(key_vault.held_bytes().unwrap(), key);
+        assert!(matches!(
+            old.set_record_max_age(Some(3_600)).await,
+            Err(SignerFfiError::NotNamed { install }) if install == reopened.install_id().unwrap()
+        ));
+        shutdown_sqlite_signers(new_dir).await.unwrap();
+        shutdown_sqlite_signers(old_dir).await.unwrap();
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_restore_on_a_store_set_up_is_refused_and_changes_nothing() {
+        let (service, _, id_vault) = restore_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("set-up").to_string_lossy().into_owned();
+        let (signer, key_vault) = sqlite_enrolled(&service, &id_vault, &dir).await;
+        let install = signer.install_id().unwrap();
+        let version = signer.identity_doc().await.unwrap().unwrap().version;
+        shutdown_sqlite_signers(dir.clone()).await.unwrap();
+        let key = key_vault.held_bytes().unwrap();
+        let result = sqlite_restore(
+            &service,
+            &id_vault,
+            &dir,
+            &key_vault,
+            crate::restore::restore_new(CONFIRMED),
+        )
+        .await;
+        assert_eq!(refusal(result), crate::RefusalKind::AlreadySetUp);
+        assert_eq!(key_vault.held_bytes().unwrap(), key);
+        let reopened = sqlite_restore(&service, &id_vault, &dir, &key_vault, Opener::Open)
+            .await
+            .unwrap();
+        assert_eq!(reopened.install_id().unwrap(), install);
+        assert_eq!(
+            reopened.identity_doc().await.unwrap().unwrap().version,
+            version
+        );
+        shutdown_sqlite_signers(dir).await.unwrap();
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_restore_over_unusable_replaces_damaged_records() {
+        use pubky_dispatch_client::store::{StateStore, WriteBatch};
+
+        let (service, _, id_vault) = restore_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("damaged").to_string_lossy().into_owned();
+        let (signer, key_vault) = sqlite_enrolled(&service, &id_vault, &dir).await;
+        let identity: [u8; 32] = signer.identity().unwrap().try_into().unwrap();
+        shutdown_sqlite_signers(dir.clone()).await.unwrap();
+        {
+            let store_key = take_store_key(&mut key_vault.held_bytes().unwrap()).unwrap();
+            let store = SqliteStore::open_existing(&dir, store_key).unwrap();
+            let mut batch = WriteBatch::new();
+            let ns = pubky_dispatch_signer::state::signer_namespace(&identity);
+            batch.put(&ns, b"state".to_vec(), b"{".to_vec()).unwrap();
+            store.commit(batch).unwrap();
+        }
+        assert!(
+            sqlite_restore(&service, &id_vault, &dir, &key_vault, Opener::Open)
+                .await
+                .is_err()
+        );
+        let restored = sqlite_restore(
+            &service,
+            &id_vault,
+            &dir,
+            &key_vault,
+            crate::restore::restore_over_unusable(DISCARDED),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
+        shutdown_sqlite_signers(dir).await.unwrap();
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_restore_over_unusable_refuses_a_missing_database_or_key() {
+        let (service, _, id_vault) = restore_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty").to_string_lossy().into_owned();
+        let over = |dir: String, key_vault: Arc<TestVault>| {
+            let (service, id_vault) = (service.clone(), id_vault.clone());
+            async move {
+                sqlite_restore(
+                    &service,
+                    &id_vault,
+                    &dir,
+                    &key_vault,
+                    crate::restore::restore_over_unusable(DISCARDED),
+                )
+                .await
+            }
+        };
+        let key_vault = Arc::new(TestVault::default());
+        let result = over(empty.clone(), key_vault.clone()).await;
+        assert_eq!(refusal(result), crate::RefusalKind::NotSetUp);
+        assert!(key_vault.held_bytes().is_none());
+        assert!(!tmp.path().join("empty").join(DB_FILENAME).exists());
+
+        let dir = tmp.path().join("set-up").to_string_lossy().into_owned();
+        sqlite_enrolled(&service, &id_vault, &dir).await;
+        shutdown_sqlite_signers(dir.clone()).await.unwrap();
+        assert!(matches!(
+            over(dir, Arc::new(TestVault::default())).await,
+            Err(SignerFfiError::StoreKey {
+                kind: KeyFailure::Missing
+            })
+        ));
+    }
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_shutdown_stops_a_restore_and_releases_its_lock() {
+        use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+
+        // A restore on a new directory, and one over the damaged records of the directory
+        // of an install that was shut down, each stopped where it reads the backup.
+        for over_unusable in [false, true] {
+            let RestoreCase {
+                service,
+                home,
+                id_vault,
+                tmp: _tmp,
+                old,
+                old_dir,
+                dir,
+                key_vault,
+                opener,
+            } = RestoreCase::new(over_unusable).await;
+            let files = home.files.lock().unwrap().clone();
+            *home.hold.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+            let restoring = tokio::spawn({
+                let (service, id_vault, key_vault, dir) = (
+                    service.clone(),
+                    id_vault.clone(),
+                    key_vault.clone(),
+                    dir.clone(),
+                );
+                async move { sqlite_restore(&service, &id_vault, &dir, &key_vault, opener()).await }
+            });
+            home.entered.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), shutdown_sqlite_signers(dir.clone()))
+                .await
+                .expect("the shutdown answered promptly")
+                .unwrap();
+            assert!(matches!(
+                restoring.await.unwrap(),
+                Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
+            ));
+            let slot = StoreSlot::Sqlite(canonicalize_for_slot(&dir).unwrap());
+            assert_eq!(crate::signer::open_stages(&slot), 0);
+            // Nothing was published, and an install that signs goes on signing.
+            assert_eq!(*home.files.lock().unwrap(), files);
+            if !over_unusable {
+                assert_eq!(old.status().unwrap(), SignerStatus::Signing);
+            }
+            // The namespace's file lock is free: the same restore takes it and runs to its
+            // end.
+            let restored = sqlite_restore(&service, &id_vault, &dir, &key_vault, opener())
+                .await
+                .unwrap();
+            assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
+            shutdown_sqlite_signers(dir).await.unwrap();
+            shutdown_sqlite_signers(old_dir).await.unwrap();
+        }
+    }
+
+    /// A restore on a new directory, or one over the damaged records of the directory of an
+    /// install that was shut down.
+    #[cfg(feature = "test-fixtures")]
+    struct RestoreCase {
+        service: Arc<crate::FixtureService>,
+        home: Arc<TestHomeserver>,
+        id_vault: Arc<TestVault>,
+        tmp: tempfile::TempDir,
+        old: Arc<Signer>,
+        old_dir: String,
+        dir: String,
+        key_vault: Arc<TestVault>,
+        opener: fn() -> Opener,
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    impl RestoreCase {
+        async fn new(over_unusable: bool) -> Self {
+            use pubky_dispatch_client::store::{StateStore, WriteBatch};
+
+            let (service, home, id_vault) = restore_fixture();
+            let tmp = tempfile::tempdir().unwrap();
+            let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
+            let (old, old_key_vault) = sqlite_enrolled(&service, &id_vault, &old_dir).await;
+            let (dir, key_vault, opener): (String, Arc<TestVault>, fn() -> Opener) =
+                if over_unusable {
+                    let identity: [u8; 32] = old.identity().unwrap().try_into().unwrap();
+                    shutdown_sqlite_signers(old_dir.clone()).await.unwrap();
+                    let store_key =
+                        take_store_key(&mut old_key_vault.held_bytes().unwrap()).unwrap();
+                    let store = SqliteStore::open_existing(&old_dir, store_key).unwrap();
+                    let mut batch = WriteBatch::new();
+                    let ns = pubky_dispatch_signer::state::signer_namespace(&identity);
+                    batch.put(&ns, b"state".to_vec(), b"{".to_vec()).unwrap();
+                    store.commit(batch).unwrap();
+                    (old_dir.clone(), old_key_vault, || {
+                        crate::restore::restore_over_unusable(DISCARDED)
+                    })
+                } else {
+                    let new_dir = tmp.path().join("new").to_string_lossy().into_owned();
+                    (new_dir, Arc::new(TestVault::default()), || {
+                        crate::restore::restore_new(CONFIRMED)
+                    })
+                };
+            Self {
+                service,
+                home,
+                id_vault,
+                tmp,
+                old,
+                old_dir,
+                dir,
+                key_vault,
+                opener,
+            }
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_shutdown_wins_over_a_homeserver_answer_ready_with_it() {
+        use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
+        const PROMPTLY: Duration = Duration::from_secs(5);
+
+        // As on a host store: each Homeserver answer a restore waits for is ready on the
+        // same wake as a close of the directory's signers, and the close wins, on a new
+        // directory and over unusable records.
+        for over_unusable in [false, true] {
+            for (write, path, there) in [
+                (false, SIGNER_BACKUP_PATH, true),
+                (false, SIGNER_BACKUP_PATH, false),
+                (true, SIGNER_BACKUP_PATH, true),
+                (true, IDENTITY_PATH, true),
+            ] {
+                let RestoreCase {
+                    service,
+                    home,
+                    id_vault,
+                    tmp: _tmp,
+                    old,
+                    old_dir,
+                    dir,
+                    key_vault,
+                    opener,
+                } = RestoreCase::new(over_unusable).await;
+                if !there {
+                    home.files
+                        .lock()
+                        .unwrap()
+                        .remove(SIGNER_BACKUP_PATH)
+                        .unwrap();
+                }
+                let files = home.files.lock().unwrap().clone();
+                home.begun.lock().unwrap().clear();
+                *home.with_the_close.lock().unwrap() = Some((write, path.into(), dir.clone()));
+                let answer = tokio::time::timeout(
+                    PROMPTLY,
+                    sqlite_restore(&service, &id_vault, &dir, &key_vault, opener()),
+                )
+                .await
+                .expect("the restore answered promptly");
+                let case =
+                    format!("over_unusable={over_unusable} {path} write={write} there={there}");
+                assert!(
+                    matches!(&answer, Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")),
+                    "{case}: {:?}",
+                    answer.as_ref().err()
+                );
+                // The shutdown the held call asked for answers once the restore let go of
+                // the store, its own thread included.
+                let closing = tokio::time::timeout(PROMPTLY, async {
+                    loop {
+                        if let Some(closing) = home.closing.lock().unwrap().take() {
+                            break closing;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the held call asked for the shutdown");
+                tokio::task::spawn_blocking(move || closing.join().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let slot = StoreSlot::Sqlite(canonicalize_for_slot(&dir).unwrap());
+                assert_eq!(crate::signer::open_stages(&slot), 0);
+                // No write began after the held call.
+                let begun = home.begun.lock().unwrap().clone();
+                if write {
+                    assert_eq!(begun.last().map(String::as_str), Some(path), "{case}");
+                } else {
+                    assert_eq!(begun, Vec::<String>::new(), "{case}");
+                    assert_eq!(*home.files.lock().unwrap(), files, "{case}");
+                    if !over_unusable {
+                        assert_eq!(old.status().unwrap(), SignerStatus::Signing);
+                    }
+                }
+                shutdown_sqlite_signers(dir).await.unwrap();
+                shutdown_sqlite_signers(old_dir).await.unwrap();
+            }
+        }
     }
 }

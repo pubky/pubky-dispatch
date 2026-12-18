@@ -2,10 +2,10 @@
 
 use crate::environment::session;
 use crate::environment_fixtures::{SAMPLE_EXTRA_PATH, SAMPLE_PAIRED_PATH};
-use crate::signer::bind_signer;
+use crate::signer::{Opener, bind_signer};
 use crate::{
-    AuthRequestInfo, HostHomeserver, HostStore, HostVault, SignedDocView, Signer, SignerFfiError,
-    protocol,
+    AuthRequestInfo, HostHomeserver, HostStore, HostVault, RecordsDiscardedConfirmation,
+    SignedDocView, Signer, SignerFfiError, UserConfirmation, protocol, restore,
 };
 use pubky_dispatch_client::{
     clock::{Clock, TestClock},
@@ -55,6 +55,12 @@ impl FixtureService {
             homeserver: self.homeserver.clone(),
             protocols: self.protocols.clone(),
         }
+    }
+
+    /// The service answers the next request matching `fault` as it says.
+    #[cfg(all(test, feature = "sqlite-store"))]
+    pub(crate) fn fail_next(&self, fault: Fault) {
+        self.service.fail_next(fault);
     }
 
     /// A `'static` factory for the signer's environment at the scripted service.
@@ -107,7 +113,13 @@ impl FixtureService {
         store: Box<dyn HostStore>,
         origin: String,
     ) -> Result<Arc<Signer>, SignerFfiError> {
-        bind_signer(|handle| self.signer_env(handle), store, vault, Some(origin)).await
+        bind_signer(
+            |handle| self.signer_env(handle),
+            store,
+            vault,
+            Opener::Create(origin),
+        )
+        .await
     }
 
     /// As [`FixtureService::create_signer`], with the signer's handle lost as a cancelled
@@ -131,7 +143,41 @@ impl FixtureService {
         vault: Box<dyn HostVault>,
         store: Box<dyn HostStore>,
     ) -> Result<Arc<Signer>, SignerFfiError> {
-        bind_signer(|handle| self.signer_env(handle), store, vault, None).await
+        bind_signer(|handle| self.signer_env(handle), store, vault, Opener::Open).await
+    }
+
+    /// Set up a signer from the signer backup on the Homeserver, on a store that holds no
+    /// records for the identity (Dispatch spec 12.8).
+    pub async fn restore_signer(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        confirmation: UserConfirmation,
+    ) -> Result<Arc<Signer>, SignerFfiError> {
+        bind_signer(
+            |handle| self.signer_env(handle),
+            store,
+            vault,
+            restore::restore_new(confirmation),
+        )
+        .await
+    }
+
+    /// Restore from the signer backup over records the restore proves unusable (Dispatch
+    /// spec 12.8).
+    pub async fn restore_signer_over_unusable(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        confirmation: RecordsDiscardedConfirmation,
+    ) -> Result<Arc<Signer>, SignerFfiError> {
+        bind_signer(
+            |handle| self.signer_env(handle),
+            store,
+            vault,
+            restore::restore_over_unusable(confirmation),
+        )
+        .await
     }
 
     /// The service applies the next enrollment and its answer is lost (Dispatch wire 7.4.1).
