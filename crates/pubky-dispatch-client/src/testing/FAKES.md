@@ -175,8 +175,9 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   agree;
   claims are deleted only when `GET /claims` finds them deletable; batch records are never
   dropped, where the service drops one once its proofs and its stubs are gone, and their
-  proofs go only when a retry finds them past `batch_proofs_ms`, which answers it `409
-  conflict` as the service's sweep does.
+  proofs go once past `batch_proofs_ms`, at the account's next request, with no per-minute
+  bound, so a retry is answered `409 conflict` and `proof_generations` no longer names
+  them, as after the service's sweep.
 - **Purge of removed apps** (Dispatch wire 9.1), in `dispatch/retention.rs` `purge_removed`, by
   the service's rule and at the service's requests: a revoked or departed app, or an App ID
   an enrollment named, that the newest `identity.json` lists in neither `apps` nor
