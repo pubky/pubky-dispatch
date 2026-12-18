@@ -13030,4 +13030,166 @@ async fn test_resume_settlement_keeps_a_later_settled_proof() {
             .iter()
             .any(|e| matches!(e, AppEvent::ClaimChanged { .. }))
     );
+    let held_proof = held.settled_proof.unwrap();
+    drop(app);
+    let app = w_load(&w, &router).await;
+    let evidence = app.shared_evidence().await.unwrap();
+    assert!(evidence.proofs.contains(&held_proof));
+    assert_eq!(
+        app.claim_evidence(&CLAIM)
+            .await
+            .unwrap()
+            .unwrap()
+            .settled_proof,
+        Some(held_proof)
+    );
+}
+
+/// Attempts A and B fail and C opens, each written by this app with its own deadline the
+/// ten-minute pin. The app sends `done` for A on evidence, `guarded` by a first-send
+/// deadline or not, with `entry` as the obligation's own deadline, and loses the answer; a
+/// claim read keeps its step-6 proof while C is open; then `held`, when given, is set as the
+/// own deadline; another device fails C and the claim is read again. On day 31 the batch
+/// settles from the held proof, at a key change's switch or, with `key_change` false, at
+/// the resume. Returns the app's own deadline then, and whether a verified service time on
+/// day 31, a prune and a restart keep the six entries and the settlement proof.
+async fn settled_from_held_proof(
+    key_change: bool,
+    guarded: bool,
+    entry: u64,
+    held: Option<u64>,
+) -> (ObligationDeadline, bool) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let start = w.clock.now_ms();
+    let pin = start + 600_000;
+    let (a, b, c) = ([1; 16], [2; 16], [3; 16]);
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin)),
+        ClaimOp::failed(CLAIM, 1, a),
+        ClaimOp::attempt(CLAIM, 2, b, 3600, Some(pin)),
+        ClaimOp::failed(CLAIM, 3, b),
+        ClaimOp::attempt(CLAIM, 4, c, 3600, Some(pin)),
+    ] {
+        app.write_claim(op, vec![], ObligationDeadline::At(pin))
+            .await
+            .unwrap();
+    }
+    let done = ClaimOp::done(
+        CLAIM,
+        5,
+        a,
+        pubky_dispatch_core::claims::Basis::Evidence,
+        Some([5; 32]),
+    )
+    .unwrap();
+    let mut batch = crate::app::OpBatch::new()
+        .op(done.kind())
+        .obligation_deadline(CLAIM, ObligationDeadline::At(entry));
+    if guarded {
+        batch = batch.first_send_before(pin);
+    }
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    assert_eq!(app.read_claim(&CLAIM).await.unwrap().unwrap().view.step, 6);
+    if let Some(held) = held {
+        app.set_obligation_deadline(&CLAIM, ObligationDeadline::At(held))
+            .await
+            .unwrap();
+    }
+    w.dispatch
+        .app_op(&app_keys("wallet"), ClaimOp::failed(CLAIM, 6, c).kind())
+        .unwrap();
+    assert_eq!(app.read_claim(&CLAIM).await.unwrap().unwrap().view.step, 7);
+
+    w.clock.set_ms(start + 31 * DAY_MS);
+    if key_change {
+        change_key(&w, &router);
+        app.refresh_identity().await.unwrap();
+        app.follow_provider().await.unwrap();
+    } else {
+        app.resume_batches().await.unwrap();
+    }
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    let own = app
+        .claim_evidence(&CLAIM)
+        .await
+        .unwrap()
+        .unwrap()
+        .own_deadline;
+    app.fresh_service_time().await.unwrap();
+    assert!(app.state.service_time.unwrap().highest_ms >= start + 31 * DAY_MS);
+    app.prune_claim_evidence().await.unwrap();
+    drop(app);
+    let app = w_load(&w, &router).await;
+    let evidence = app.shared_evidence().await.unwrap();
+    let kept = (evidence.ops.len(), evidence.proofs.len()) == (6, 1);
+    if kept {
+        let bound = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(
+            bound.keep_until_ms,
+            Some(
+                entry.max(held.unwrap_or(0)).max(pin)
+                    + pubky_dispatch_core::claims::RECONCILIATION_MS
+            )
+        );
+    }
+    (own, kept)
+}
+
+#[tokio::test]
+async fn test_resume_settlement_takes_a_later_batch_deadline() {
+    // The batch's day 60 outlasts the ten-minute deadline held from before it: taken, so
+    // the evidence is kept to day 90 (Dispatch wire 6.8).
+    let day60 = World::new().clock.now_ms() + 60 * DAY_MS;
+    let (own, kept) = settled_from_held_proof(false, false, day60, None).await;
+    assert_eq!(own, ObligationDeadline::At(day60));
+    assert!(kept);
+}
+
+#[tokio::test]
+async fn test_key_change_settlement_takes_a_later_batch_deadline() {
+    let day60 = World::new().clock.now_ms() + 60 * DAY_MS;
+    let (own, kept) = settled_from_held_proof(true, false, day60, None).await;
+    assert_eq!(own, ObligationDeadline::At(day60));
+    assert!(kept);
+}
+
+#[tokio::test]
+async fn test_resume_settlement_keeps_a_later_held_deadline_over_the_batch() {
+    // The reverse: day 60 set after the batch outlasts its day 2: the held one stays.
+    let start = World::new().clock.now_ms();
+    let (day2, day60) = (start + 2 * DAY_MS, start + 60 * DAY_MS);
+    for key_change in [false, true] {
+        let (own, kept) = settled_from_held_proof(key_change, false, day2, Some(day60)).await;
+        assert_eq!(own, ObligationDeadline::At(day60));
+        assert!(kept);
+    }
+}
+
+#[tokio::test]
+async fn test_guarded_resume_settlement_takes_the_entry_deadline() {
+    // A batch with a first-send deadline settled from held proofs past its window is kept
+    // as any answer is, as before: the entry's own deadline is applied (Dispatch wire 6.8).
+    let day60 = World::new().clock.now_ms() + 60 * DAY_MS;
+    let (own, kept) = settled_from_held_proof(false, true, day60, None).await;
+    assert_eq!(own, ObligationDeadline::At(day60));
+    assert!(kept);
 }

@@ -1034,8 +1034,19 @@ impl App {
             }
             if past {
                 // The answer can't decide any more, but complete signed evidence of the
-                // batch's application, kept from claim and record reads, still does.
-                if Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch)).await? {
+                // batch's application, kept from claim and record reads, still does. A batch
+                // with a first-send deadline settles so as any answer is kept; one without
+                // replays the held proofs ([`App::keep_entry`]).
+                if pending.first_send.is_some()
+                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch, false))
+                        .await?
+                {
+                    continue;
+                }
+                if pending.first_send.is_none()
+                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch, true))
+                        .await?
+                {
                     continue;
                 }
                 let mut tx = self.tx()?;
@@ -1070,7 +1081,8 @@ impl App {
                                 | crate::error::TransportError::FirstSendUnavailable
                         )
                     )
-                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch)).await?
+                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch, false))
+                        .await?
                 {
                     continue;
                 }
@@ -1904,14 +1916,14 @@ impl App {
             }
         };
         // Applied: an attempt learned of this way isn't carried out on this answer; the
-        // protocol reads its claim (Dispatch spec 12.5 "Kept batches"). The service just
-        // returned these proofs, so they are not replayed.
+        // protocol reads its claim (Dispatch spec 12.5 "Kept batches").
         self.commit_kept_application(id, pending, batch, &proofs, false)
             .await
     }
 
-    /// Commit a kept batch the service applied, by `proofs`: `replayed` exactly when they
-    /// were taken from evidence this app held, never when the service just returned them.
+    /// Commit a kept batch the service applied, by `proofs`, `replayed` only where an
+    /// unguarded batch past its answer window settles from evidence this app held
+    /// ([`App::keep_entry`]).
     async fn commit_kept_application(
         &mut self,
         id: &[u8; 16],
@@ -1940,12 +1952,12 @@ impl App {
         id: &[u8; 16],
         pending: &PendingBatch,
         batch: &Batch,
+        replayed: bool,
     ) -> Result<bool, AppError> {
         let Some(proofs) = self.shared_evidence_proofs(batch).await? else {
             return Ok(false);
         };
-        // Taken from evidence this app held: replayed.
-        self.commit_kept_application(id, pending, batch, &proofs, true)
+        self.commit_kept_application(id, pending, batch, &proofs, replayed)
             .await?;
         Ok(true)
     }

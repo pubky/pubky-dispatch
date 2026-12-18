@@ -89,7 +89,7 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   forgot the ID (Dispatch wire 6.4 step 5): the effect's entry is parked as uncertain, the
   batch dropped with its attempts, unsent, unless the signed operations and proofs the app
   holds from claim and record reads show the whole batch applied: then it settles as
-  applied from them, replayed (below).
+  applied from them, replayed when it has no first-send deadline (below).
 - **A refusal of a batch sent again tells only from the batch ID lookup on** (Dispatch wire
   6.4 step 5). One made before it is about the caller, such as `403 cert_expired`, or about
   these bytes, such as `400`. About the caller, it tells nothing of the batch: a kept effect
@@ -781,11 +781,13 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   switch, since the record and the newest key go in the re-registration. A kept
   `pending/effect` or `opq/<batch_id>` whose batch ID the old chain holds was applied: its
   outcome commits at the switch. So does a sent `opq/` batch past its answer window whose
-  complete signed operations and proofs the app holds from claim and record reads. Proofs
-  taken from what the app holds are replayed, wherever they settle a batch: a claim view
-  the app holds at their step or later stays, with its settled proof, and so does a known
-  own deadline. Proofs the service just returned, to a send or a resend, are kept as any
-  answer is. Otherwise
+  complete signed operations and proofs the app holds from claim and record reads. There,
+  and where the resume settles a batch with no first-send deadline past its window, the
+  held proofs are replayed: a claim view the app holds at their step or later stays, with
+  its settled proof, and of the held own deadline and the batch's the one that keeps the
+  evidence longer is kept. Everywhere else, a batch with a
+  first-send deadline settled from held proofs included, proofs are kept as any answer
+  is. Otherwise
   the effect goes, and its entry is read again; a kept `opq/` batch is signed again for the
   new generation, its bytes under a new wire batch ID, still kept under the ID it was first
   kept under, unless it holds an `attempt` in reconcile mode: that one is not signed. Inside

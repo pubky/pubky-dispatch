@@ -24477,8 +24477,24 @@ async fn test_claims_resent_date_over_no_deadline_on_an_unpinned_claim_keeps_the
     .await;
     let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
     assert_eq!(evidence.own_deadline, ObligationDeadline::At(own));
-    // Kept through day 530, past the proof's 400 days.
     assert_eq!(evidence.keep_until_ms, Some(own + RECONCILIATION_MS));
+    // Day 401 is past the certificate's year: the service's signed refusal still carries a
+    // verified time for the prune to judge by.
+    let prune_at = start + 401 * DAY_MS;
+    s.w.clock.set_ms(prune_at);
+    assert!(matches!(
+        app.fresh_service_time().await,
+        Err(AppError::Dispatch(ref e)) if e.code() == Some(ErrorCode::CertExpired)
+    ));
+    assert!(app.state.service_time.unwrap().highest_ms >= prune_at);
+    app.prune_claim_evidence().await.unwrap();
+    let id = app.app_id();
+    drop(app);
+    let app = App::load(s.env(), s.protocol.clone(), World::config(), id)
+        .await
+        .unwrap();
+    let evidence = app.shared_evidence().await.unwrap();
+    assert_eq!((evidence.ops.len(), evidence.proofs.len()), (2, 1));
 }
 
 #[tokio::test]
