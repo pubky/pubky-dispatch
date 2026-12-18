@@ -417,7 +417,7 @@ fn close(entry: &Arc<Entry>) {
 /// them; its [`Finish`] records an outcome however it ends.
 fn start_closer(entry: Arc<Entry>, released: Released) {
     let finish = Finish::new(entry.clone());
-    let closer = async move {
+    let closer = move || async move {
         let signer = loop {
             if let Some(signer) = entry.take_closing() {
                 break signer;
@@ -726,11 +726,7 @@ pub(crate) async fn bind_on_host<C: StoreCall>(
     let env = environment(blocking_store(host, Some(notice), Some(id.clone())));
     let opening = Opening::new(StoreSlot::Host(id), released);
     let stop = opening.stop_asked();
-    runtime::run(C::finish(
-        opening,
-        Box::pin(open_native(env, vault, call, stop)),
-    ))
-    .await
+    runtime::run(move || C::finish(opening, Box::pin(open_native(env, vault, call, stop)))).await
 }
 
 /// The native call, which sets up, opens or restores a signer or reads a survey, as one
@@ -925,7 +921,7 @@ impl Drop for Opening {
             // With no runtime, the settlement is dropped unrun, and its Finish records it.
             // Nobody waits for this one: its outcome is the entry's, which a shutdown through
             // the store answers.
-            let _ = runtime::spawn_on_thread(async move {
+            let _ = runtime::spawn_on_thread(move || async move {
                 let _ = Self::settle(entry, finish, released).await;
             });
         }
@@ -1085,7 +1081,7 @@ where
     // signer, and so stops the call. Its work can hold what the host lent, as a fixture's
     // does: until it runs, it is let go off the workers, also when it never gets its turn.
     let work = runtime::OffWorkers::new(work);
-    runtime::run(async move {
+    runtime::run(move || async move {
         #[cfg(test)]
         entry
             .waiting
@@ -1139,7 +1135,7 @@ impl Signer {
     /// [`Signer::shutdown`], waiting at most `wait` for the close.
     async fn shutdown_within(&self, wait: Duration) -> Result<(), SignerFfiError> {
         let entry = self.entry.clone();
-        runtime::run(async move {
+        runtime::run(move || async move {
             if entry.outcome().is_some() {
                 return Err(closed());
             }
@@ -1224,7 +1220,7 @@ async fn shutdown_signers_within(
 ) -> Result<(), SignerFfiError> {
     // Let go off the workers on every path, early returns included.
     let host = runtime::OffWorkers::new(Arc::<dyn HostStore>::from(store));
-    runtime::run(async move {
+    runtime::run(move || async move {
         let naming = Arc::clone(&host);
         let store_id = runtime::blocking(move || store_id(naming.as_ref()))
             .await?
@@ -2572,14 +2568,14 @@ mod tests {
                 entered(&vault.entered).await;
                 held.push((signer, resume, release));
             }
-            let timer = runtime::run(async {
+            let timer = runtime::run(|| async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 Ok(7)
             });
             assert_eq!(tokio::time::timeout(WAIT, timer).await.unwrap().unwrap(), 7);
             let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let begun = ran.clone();
-            let fifth = runtime::run(async move {
+            let fifth = runtime::run(move || async move {
                 let wait = Duration::from_millis(200);
                 runtime::run_call_within(wait, async move {
                     begun.store(true, std::sync::atomic::Ordering::SeqCst);

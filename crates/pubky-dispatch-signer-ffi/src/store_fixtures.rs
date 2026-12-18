@@ -33,7 +33,7 @@ impl StoreSession {
 async fn run_store<T: Send + 'static>(
     work: impl Future<Output = Result<T, StoreError>> + Send + 'static,
 ) -> Result<T, StoreFailure> {
-    runtime::run(async move { Ok(work.await) })
+    runtime::run(move || async move { Ok(work.await) })
         .await
         .map_err(|_| StoreFailure::Unknown)?
         .map_err(Into::into)
