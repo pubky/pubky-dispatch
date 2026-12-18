@@ -2713,3 +2713,88 @@ async fn test_records_alarm_repair_keeps_a_signed_removal_on_the_homeserver() {
         .unwrap();
     removed_from(&world, signer, id, at).await;
 }
+
+#[tokio::test]
+async fn test_records_alarm_repair_keeps_an_earlier_time_for_an_app_already_removed() {
+    // The newest version removes the app from T2; the Homeserver's older copy, another
+    // install's, removes it from T1, earlier. The alarm repair keeps T1, signing nothing.
+    // Once the alarm is cleared, the next removal pass owes T1 and delivers a version with
+    // it, and a hand-over is refused until then.
+    use pubky_dispatch_signer::{Alert, Source};
+
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let (t1, t2) = (START_MS - 3_600_000, START_MS - 1_800_000);
+    signer
+        .revoke(id, Some(t2), UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    let earlier = remote_copies(&world);
+    signer.set_record_max_age(Some(60)).await.unwrap();
+    let current = remote_copies(&world);
+    assert_eq!(
+        current
+            .0
+            .body()
+            .removed
+            .iter()
+            .find(|r| r.app_id == id)
+            .map(|r| r.distrust_from),
+        Some(t2)
+    );
+    world.dispatch.deliver_identity(&earlier.0).unwrap();
+    let SignerError::Alarm(
+        alarm @ Alert::Rollback {
+            source: Source::Dispatch,
+            ..
+        },
+    ) = signer.set_record_max_age(Some(61)).await.unwrap_err()
+    else {
+        panic!("expected the signer's Dispatch rollback alarm");
+    };
+    drop(signer);
+    world.dispatch.deliver_identity(&current.0).unwrap();
+    let mut body = current.0.body().clone();
+    body.version -= 1;
+    body.signer = [7; 16];
+    for removed in &mut body.removed {
+        if removed.app_id == id {
+            removed.distrust_from = t1;
+        }
+    }
+    let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    publish_copy(&world, &older);
+    let damaged = change(&snapshot(&world, &store), b"state", |state| {
+        state["newest"]["account"] = Value::Null;
+    });
+    replace(&world, &store, &damaged);
+    let signer = Signer::restore_over_unusable(
+        world.env(store.clone()),
+        world.keyring(),
+        discard_confirmed(),
+    )
+    .await
+    .unwrap();
+    drop(signer);
+    let mut signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    signer
+        .clear_alert(&occurrence(&signer, &alarm))
+        .await
+        .unwrap();
+    assert!(signer.complete_removals().await.unwrap());
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(
+        doc.body()
+            .removed
+            .iter()
+            .find(|r| r.app_id == id)
+            .map(|r| r.distrust_from),
+        Some(t1)
+    );
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), doc.hash());
+}

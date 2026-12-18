@@ -479,10 +479,13 @@ impl Signer {
     }
 
     /// The copies a restore checks before it signs the version naming this install (Dispatch
-    /// wire 3.13), checked again before the owed one (the caller's comment). The Homeserver's,
-    /// read once, is judged, and every removal it shows is kept in the records first, as the
-    /// restore keeps them ([`restore::VerifiedCopies`]): a restore stopped after its commit
-    /// signs no version listing an app a signed copy removed since.
+    /// wire 3.13), checked again before the owed one (the caller's comment). The Homeserver's
+    /// `identity.json` and the signer backup are each read once and judged, and every removal
+    /// either shows, a backup's revoked App IDs and picked times included, is kept in the
+    /// records first, as the restore keeps them ([`restore::VerifiedCopies`]): the version
+    /// signed next may still list such an app, but with its revocation pending and kept in
+    /// the backup written with it; a recovery's version the new service took is published
+    /// only once that revocation went to the service (Dispatch spec 12.6 step 1).
     async fn check_before_own_version(&mut self) -> Result<()> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(());
@@ -490,22 +493,24 @@ impl Signer {
         let published = self.published_identity().await?;
         self.judge_homeserver_copy(&newest, published.clone())
             .await?;
-        let mut state = self.state.clone();
-        restore::VerifiedCopies::of(published).keep_in(&mut state)?;
-        if state != self.state {
-            self.commit(state, self.flow.clone()).await?;
-        }
         let found = self
             .env
             .homeserver
             .get(SIGNER_BACKUP_PATH)
             .await
             .map_err(SignerError::Homeserver)?;
+        let mut verified = restore::VerifiedCopies::of(published);
         if let Some(found) = found.and_then(|bytes| self.open_backup(&bytes).transpose()) {
             let found = found?;
             if found.identity_doc.hash() != newest.hash() {
                 self.judge_backup(&found).await?;
             }
+            verified = verified.and_backup(found);
+        }
+        let mut state = self.state.clone();
+        verified.keep_in(&mut state)?;
+        if state != self.state {
+            self.commit(state, self.flow.clone()).await?;
         }
         Ok(())
     }

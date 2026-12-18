@@ -520,8 +520,17 @@ pub(crate) struct Revoking {
 }
 
 impl Revoking {
+    /// Whether the Dispatch at `here`, an account and generation, took this revocation: one
+    /// another account or generation took, or none took, is owed there
+    /// ([`Revoking::owed_again_at_service`]). [`SignerState::revocation_taken`] and a restore
+    /// ask this one question.
+    pub(crate) fn taken_by(&self, here: Option<&TakenAt>) -> bool {
+        here.is_some() && self.taken_at.as_ref() == here
+    }
+
     /// This revocation, owed again at the service, which serves the app again as if it never
-    /// took it, as one set back to an earlier copy of its database does: every field that
+    /// took it, as one set back to an earlier copy of its database does, or another account or
+    /// generation took it: every field that
     /// says the service did it is cleared, so the revocation is sent again and the version
     /// removing the app waits for its answer. The time it answered before still counts
     /// against the app: it goes into `distrust_from`, the earlier of the two (Dispatch spec
@@ -713,7 +722,7 @@ impl SignerState {
         };
         self.revoking
             .iter()
-            .any(|r| &r.app_id == app_id && r.taken_at.as_ref() == Some(&here))
+            .any(|r| &r.app_id == app_id && r.taken_by(Some(&here)))
     }
 
     /// Bring each [`Alert::RevocationPending`] that says the Dispatch took the revocation in

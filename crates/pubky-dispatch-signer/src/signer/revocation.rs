@@ -980,27 +980,37 @@ pub(super) fn remove_from_document(body: &mut IdentityBody, removing: &[RemovedA
     }
 }
 
-/// The earlier times the user picked to distrust apps from that `newest` removes from a later
-/// time: a revocation asked for again, with an earlier time, once the version removing the
-/// app was signed. The next version takes them: it only ever trusts the app less
-/// (Dispatch spec 12.2).
+/// The earlier times to distrust apps from that `newest` removes from a later time, the
+/// earliest for each app: a revocation asked for again, with an earlier time, once the version
+/// removing the app was signed, and a time a recovery, a provider loss, a restore or a repair
+/// found ([`SignerState::earlier_distrust`]). The next version takes them, as
+/// [`Signer::apply_earlier_distrust`] reads the same two: it only ever trusts the app less
+/// (Dispatch spec 12.2, 12.8). Every check of whether such a time is still owed asks this.
 pub(super) fn earlier_picks(state: &SignerState, newest: &IdentityDoc) -> Vec<RemovedApp> {
-    state
+    let kept = state
         .revoking
         .iter()
         .filter_map(|r| {
-            let picked = r.distrust_from?;
-            newest
-                .body()
-                .removed
-                .iter()
-                .any(|removed| removed.app_id == r.app_id && picked < removed.distrust_from)
-                .then_some(RemovedApp {
-                    app_id: r.app_id,
-                    distrust_from: picked,
-                })
+            r.distrust_from.map(|distrust_from| RemovedApp {
+                app_id: r.app_id,
+                distrust_from,
+            })
         })
-        .collect()
+        .chain(state.earlier_distrust.iter().copied());
+    let mut owed: Vec<RemovedApp> = Vec::new();
+    for time in kept {
+        let below = newest.body().removed.iter().any(|removed| {
+            removed.app_id == time.app_id && time.distrust_from < removed.distrust_from
+        });
+        if !below {
+            continue;
+        }
+        match owed.iter_mut().find(|o| o.app_id == time.app_id) {
+            Some(o) => o.distrust_from = o.distrust_from.min(time.distrust_from),
+            None => owed.push(time),
+        }
+    }
+    owed
 }
 
 /// The time a Dispatch reports for a removal: the earlier of a revocation and a departure,

@@ -51,7 +51,9 @@ use super::{Signer, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
 use crate::key::{BackupView, IdentityKeyring};
-use crate::state::{self, DeliverStep, Flow, Newest, RenewBatch, Revoking, Service, SignerState};
+use crate::state::{
+    self, DeliverStep, Flow, Newest, RenewBatch, Revoking, Service, SignerState, TakenAt,
+};
 
 impl BackupView {
     pub(super) fn holds_delivery(
@@ -822,9 +824,10 @@ impl Signer {
         if current.identity.as_ref() != Some(doc.signed()) {
             return Err(SignerError::Alarm(held));
         }
-        self.check_published_restore_doc(doc, None)
-            .await?
-            .keep_in(&mut state)?;
+        let verified = self.check_published_restore_doc(doc, None).await?;
+        let here = state.sending_to();
+        verified.and_backup(view.clone()).keep_in(&mut state)?;
+        owe_again_where_not_taken(&mut state, &current, doc, here.as_ref(), Some(doc));
         // No flow completed. Keep the saved approvals and certificates with their alarm, and
         // its alerts with their numbers, as read.
         state::save(&mut self.store, &mut state, None).await?;
@@ -943,7 +946,15 @@ impl Signer {
             .await?;
         // Before the renewal goes on: one renewing an app a verified copy removed is cut off,
         // and its removal is pending again (Dispatch spec 3.2, 12.2).
-        verified.keep_in(state)?;
+        verified.and_backup(view.clone()).keep_in(state)?;
+        let here = state.sending_to();
+        owe_again_where_not_taken(
+            state,
+            &answer,
+            predecessor,
+            here.as_ref(),
+            Some(predecessor),
+        );
         state
             .newest
             .as_mut()
@@ -1146,16 +1157,7 @@ impl Signer {
             held.as_ref(),
             true,
         )?;
-        for time in kept_earlier {
-            match state
-                .earlier_distrust
-                .iter_mut()
-                .find(|e| e.app_id == time.app_id)
-            {
-                Some(e) => e.distrust_from = e.distrust_from.min(time.distrust_from),
-                None => state.earlier_distrust.push(time),
-            }
-        }
+        keep_found_removals(&mut state, &doc, &[], &kept_earlier);
         let kept = local.as_ref().and_then(|local| local.state.as_ref());
         // A backup written mid-recovery holds the recovery's version, which the service it
         // names doesn't hold yet: the recovery is in progress again, delivered first, and
@@ -1299,6 +1301,7 @@ impl Signer {
         } else {
             Vec::new()
         };
+        let (service_origin, service_created) = (service.origin.clone(), service.created);
         let mut state = self.taken_records(view, answer, service, tombstones, cleanup);
         if let Some(local) = local {
             if let Some(epoch) = local.epoch_through {
@@ -1320,6 +1323,13 @@ impl Signer {
         }
         // The first commit must also tell a restart to finish taking over (Dispatch wire 3.13).
         state.owes_own_version = true;
+        // Where the restored records send to: the account restored, at the backup's version's
+        // generation.
+        let here = TakenAt {
+            origin: service_origin,
+            created: service_created,
+            generation: doc.generation(),
+        };
         // In place, the revocations this install asked for stay as they were, with their
         // alerts, and with where they were taken: one taken at another account or generation
         // is sent again ([`SignerState::revocation_taken`]); those only the backup names are
@@ -1351,29 +1361,9 @@ impl Signer {
                 } else {
                     state.revoking.push(carried.clone());
                 }
-                // A removal the service no longer shows, for an app it serves, is owed again
-                // there, wherever this install took it before: nothing kept says the service
-                // did it, and its alert says it is pending there.
-                let served = answer.apps.iter().any(|status| {
-                    status.app_id == app
-                        && status.current
-                        && status.revoked_at.is_none()
-                        && status.departed_at.is_none()
-                });
-                if served {
-                    if let Some(owed) = state.revoking.iter_mut().find(|r| r.app_id == app) {
-                        owed.owed_again_at_service();
-                    }
-                    state.alerts.retain(|alert| {
-                        !matches!(alert, Alert::RevocationPending { app_id, .. } if *app_id == app)
-                    });
-                    state.alert(Alert::RevocationPending {
-                        app_id: app,
-                        at_dispatch: false,
-                    });
-                }
             }
         }
+        owe_again_where_not_taken(&mut state, answer, doc, Some(&here), held);
         // An app `view`'s version lists and the one before it doesn't is one that version adds,
         // which the Dispatch never removed: only one neither lists is done.
         if let Some(held) = held {
@@ -1483,36 +1473,13 @@ impl Signer {
             .copied()
             .filter(|app| doc.listed_cert(app).is_none() && !state.cleanup.contains(app))
             .collect();
+        state.tombstones = tombstones;
         // A revocation the records named but no version carried out yet: its App ID is a
         // tombstone the document still lists. It is pending again, sent to the Dispatch and
         // completed by the version removing the app, its alert shown meanwhile (Dispatch spec
         // 12.2). The time the user picked to distrust it from comes with it; records written
         // without one give it the Dispatch's revocation time.
-        for app_id in view
-            .revoked_apps
-            .iter()
-            .copied()
-            .filter(|app| doc.listed_cert(app).is_some())
-        {
-            if !state.revoking.iter().any(|r| r.app_id == app_id) {
-                let picked = view
-                    .pending_distrust
-                    .iter()
-                    .find(|p| p.app_id == app_id)
-                    .map(|p| p.distrust_from);
-                state.revoking.push(Revoking {
-                    app_id,
-                    distrust_from: picked,
-                    revoked_at: None,
-                    taken_at: None,
-                });
-                state.alert(Alert::RevocationPending {
-                    app_id,
-                    at_dispatch: false,
-                });
-            }
-        }
-        state.tombstones = tombstones;
+        keep_found_removals(&mut state, doc, &view.revoked_apps, &view.pending_distrust);
         state
     }
 
@@ -1674,7 +1641,7 @@ impl Signer {
                 _ => None,
             })
             .chain(local.and_then(|local| local.flow_signed.as_deref()))
-            .chain(&verified.0)
+            .chain(&verified.docs)
             .collect();
         let (revoked, picked) = verified_removals(&doc, &copies, Some(&view), kept);
         // Every one is kept for good; only those the version lists are revoked again, with
@@ -1889,82 +1856,201 @@ pub(super) fn no_copy() -> AppsAnswer {
     }
 }
 
-/// Copies of `identity.json` the identity key signed that a restore's checks read and
-/// verified: the Homeserver's, and the service's when the restore adds it. Every removal they
-/// show is kept (Dispatch spec 12.2, 12.8), by [`Signer::keeping_verified_removals`] in the
-/// backup a restore takes, or by [`VerifiedCopies::keep_in`] in the records a repair or a
-/// resumed restore keeps. Those are its only uses: every path from a restore's checks to a
-/// version signed, a renewal sent or records saved goes through one of them.
+/// Copies the identity key signed that a restore's checks, a repair or a resumed restore
+/// read and verified: of `identity.json`, the Homeserver's, and the service's when the
+/// restore adds it, and a signer backup that opened. Every removal they show is kept
+/// (Dispatch spec 12.2, 12.8), by [`Signer::keeping_verified_removals`] in the backup a
+/// restore takes, or by [`VerifiedCopies::keep_in`] in the records a repair or a resumed
+/// restore keeps, before it signs a version, sends a renewal or saves records. A copy read
+/// later, when a version signed already is published or its backup written, isn't carried
+/// here.
 #[must_use = "every removal a verified copy shows is kept"]
-pub(super) struct VerifiedCopies(Vec<IdentityDoc>);
+pub(super) struct VerifiedCopies {
+    docs: Vec<IdentityDoc>,
+    backup: Option<BackupView>,
+}
 
 impl VerifiedCopies {
     /// The copy `copy`, verified by the caller, or none.
     pub(super) fn of(copy: Option<IdentityDoc>) -> Self {
-        Self(copy.into_iter().collect())
+        Self {
+            docs: copy.into_iter().collect(),
+            backup: None,
+        }
     }
 
     /// These copies and `copy`, verified by the caller.
     fn and(mut self, copy: Option<IdentityDoc>) -> Self {
-        self.0.extend(copy);
+        self.docs.extend(copy);
         self
     }
 
-    /// Keep every removal these copies show in `state`, records kept, by the rule a restore
-    /// takes a backup by ([`verified_removals`]): an app its newest version lists that one of
-    /// them removed is revoked again, its removal pending with its alert, from the earliest
-    /// time any picked; one it removes keeps an earlier time picked than its `removed`
-    /// entry's, for the version signed next. Its App ID is kept for good either way. Nothing
+    /// These copies and `backup`, a signer backup the caller opened and verified: its
+    /// version's `removed`, its `revoked_apps` and its `pending_distrust` are removals too
+    /// (Dispatch wire 3.13).
+    pub(super) fn and_backup(mut self, backup: BackupView) -> Self {
+        self.backup = Some(backup);
+        self
+    }
+
+    /// Keep every removal these copies show in `state`, records kept, by the one rule
+    /// [`keep_found_removals`], with the earliest times [`verified_removals`] finds. Nothing
     /// else in `state` changes, its alarms and binding included.
     pub(super) fn keep_in(self, state: &mut SignerState) -> Result<()> {
         let Some(newest) = state.newest_doc()? else {
             return Ok(());
         };
-        let docs: Vec<&IdentityDoc> = self.0.iter().collect();
-        let (revoked, picked) = verified_removals(&newest, &docs, None, state);
-        for app in revoked {
-            if state.tombstones.contains(&app) {
-                continue;
-            }
-            state.tombstones.push(app);
-            if newest.listed_cert(&app).is_some() && !state.revoking.iter().any(|r| r.app_id == app)
-            {
-                state.revoking.push(Revoking {
-                    app_id: app,
-                    distrust_from: None,
-                    revoked_at: None,
-                    taken_at: None,
-                });
-                state.alert(Alert::RevocationPending {
-                    app_id: app,
-                    at_dispatch: false,
-                });
-            }
-        }
-        for time in picked {
-            if let Some(revoking) = state.revoking.iter_mut().find(|r| r.app_id == time.app_id) {
-                revoking.distrust_from = Some(
-                    revoking
-                        .distrust_from
-                        .map_or(time.distrust_from, |own| own.min(time.distrust_from)),
-                );
-            } else if newest
-                .body()
-                .removed
-                .iter()
-                .any(|r| r.app_id == time.app_id && time.distrust_from < r.distrust_from)
-            {
-                match state
-                    .earlier_distrust
-                    .iter_mut()
-                    .find(|e| e.app_id == time.app_id)
-                {
-                    Some(e) => e.distrust_from = e.distrust_from.min(time.distrust_from),
-                    None => state.earlier_distrust.push(time),
-                }
-            }
-        }
+        let backup = self.backup.as_ref();
+        let docs: Vec<&IdentityDoc> = self
+            .docs
+            .iter()
+            .chain(backup.map(|view| &view.identity_doc))
+            .collect();
+        // The earliest times count every verified source, the records' own included; the
+        // App IDs found are those the copies remove and the backup revokes, never one the
+        // records alone hold, such as a removal only a service reported.
+        let (_, picked) = verified_removals(&newest, &docs, backup, state);
+        let found: Vec<[u8; 16]> = docs
+            .iter()
+            .flat_map(|copy| copy.body().removed.iter().map(|r| r.app_id))
+            .chain(
+                backup
+                    .into_iter()
+                    .flat_map(|view| view.revoked_apps.iter().copied()),
+            )
+            .collect();
+        keep_found_removals(state, &newest, &found, &picked);
         Ok(())
+    }
+}
+
+/// Keep in `state` the removals verified sources show, by one rule wherever they are found:
+/// a restore taking a backup ([`Signer::taken_records`], [`Signer::restore_from_copy`]) and
+/// records a repair or a resumed restore keeps ([`VerifiedCopies::keep_in`]). `newest` is the
+/// version the records build on, `found` the App IDs those sources remove or revoke, and
+/// `picked` the earliest time picked to distrust each from (Dispatch spec 12.2, 12.8).
+///
+/// - Each App ID found is kept for good: a tombstone, which only says the App ID is never
+///   listed again, not that its removal is done.
+/// - One `newest` lists is revoked again: a pending revocation, with its alert, unless one
+///   is pending already, whatever the tombstones hold. When `newest` is a recovery's version
+///   the new service took and isn't published yet, it is sent to that service before that
+///   version is published (`revoke_at_service`).
+/// - One `newest` no longer lists, newly kept, owes its record's deletion check, unless
+///   that deletion is owed already.
+/// - A time picked goes to the pending revocation of a listed app, the earliest kept; for an
+///   app `newest` removes from a later time, to `earlier_distrust`, for the next version.
+pub(super) fn keep_found_removals(
+    state: &mut SignerState,
+    newest: &IdentityDoc,
+    found: &[[u8; 16]],
+    picked: &[RemovedApp],
+) {
+    for &app in found {
+        let listed = newest.listed_cert(&app).is_some();
+        if !state.tombstones.contains(&app) {
+            state.tombstones.push(app);
+            if !listed && !state.cleanup.contains(&app) && !state.deletion_checks.contains(&app) {
+                state.deletion_checks.push(app);
+            }
+        }
+        if listed && !state.revoking.iter().any(|r| r.app_id == app) {
+            // A recovery's version the new service took and that isn't published yet: the
+            // revocation goes to that service before it is, which is how apps find the
+            // service, as for every revocation it lists (Dispatch spec 12.6 step 1;
+            // [`Signer::recovered_in`]).
+            if !state.recovering
+                && is_recovery_doc(newest)
+                && state.newest.as_ref().is_some_and(|kept| !kept.published)
+            {
+                state.revoke_at_service = true;
+            }
+            state.revoking.push(Revoking {
+                app_id: app,
+                distrust_from: None,
+                revoked_at: None,
+                taken_at: None,
+            });
+            state.alert(Alert::RevocationPending {
+                app_id: app,
+                at_dispatch: false,
+            });
+        }
+    }
+    for time in picked {
+        let listed = newest.listed_cert(&time.app_id).is_some();
+        if let Some(revoking) = state
+            .revoking
+            .iter_mut()
+            .find(|r| r.app_id == time.app_id)
+            .filter(|_| listed)
+        {
+            revoking.distrust_from = Some(
+                revoking
+                    .distrust_from
+                    .map_or(time.distrust_from, |own| own.min(time.distrust_from)),
+            );
+            continue;
+        }
+        if newest
+            .body()
+            .removed
+            .iter()
+            .any(|r| r.app_id == time.app_id && time.distrust_from < r.distrust_from)
+        {
+            match state
+                .earlier_distrust
+                .iter_mut()
+                .find(|e| e.app_id == time.app_id)
+            {
+                Some(e) => e.distrust_from = e.distrust_from.min(time.distrust_from),
+                None => state.earlier_distrust.push(*time),
+            }
+        }
+    }
+}
+
+/// The revocations in `state` owed again at the service the records send to, `here`: one
+/// whose app `answer`, that service's `GET /apps`, shows served, as a service set back to an
+/// earlier copy of its database does, and one of an app `doc` lists that another account or
+/// generation took, whatever `answer` lists, as a mid-recovery backup's restore, whose answer
+/// shows no apps, finds ([`Revoking::taken_by`]). Each is reset as
+/// [`Revoking::owed_again_at_service`] says, and its alert says it is pending, not at the
+/// service, when `doc` or `held`, the copy the service is known to hold, lists the app.
+fn owe_again_where_not_taken(
+    state: &mut SignerState,
+    answer: &AppsAnswer,
+    doc: &IdentityDoc,
+    here: Option<&TakenAt>,
+    held: Option<&IdentityDoc>,
+) {
+    let mut owed = Vec::new();
+    for revoking in &mut state.revoking {
+        let app = revoking.app_id;
+        let served = answer.apps.iter().any(|status| {
+            status.app_id == app
+                && status.current
+                && status.revoked_at.is_none()
+                && status.departed_at.is_none()
+        });
+        let elsewhere = doc.listed_cert(&app).is_some() && !revoking.taken_by(here);
+        if served || elsewhere {
+            revoking.owed_again_at_service();
+            owed.push(app);
+        }
+    }
+    for app in owed {
+        let listed = doc.listed_cert(&app).is_some()
+            || held.is_some_and(|held| held.listed_cert(&app).is_some());
+        state.alerts.retain(
+            |alert| !matches!(alert, Alert::RevocationPending { app_id, .. } if *app_id == app),
+        );
+        if listed {
+            state.alert(Alert::RevocationPending {
+                app_id: app,
+                at_dispatch: false,
+            });
+        }
     }
 }
 
