@@ -53,6 +53,7 @@ tempfile.workspace = true
 # A paused clock for the tests of waits.
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true
