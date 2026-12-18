@@ -1985,7 +1985,13 @@ impl App {
                     return Ok(self.dropped(entry.seq, 10, reason));
                 }
                 Outcome::Need(needs) => {
-                    match self.read_needs(&needs, &mut fetched, &mut read.tx).await? {
+                    // What the page staged goes first, as for a key fetch, so each claim
+                    // read commits on its own, in a bounded batch, and nothing staged hides
+                    // it or overwrites it at the page's commit.
+                    if entry.stored.is_none() {
+                        self.commit_read(read).await?;
+                    }
+                    match self.read_needs(&needs, &mut fetched).await? {
                         Needs::Read => continue,
                         Needs::Wait => return Ok(Step::Hold),
                         Needs::TooMany => {
@@ -2217,15 +2223,13 @@ impl App {
     }
 
     /// The reads a receive step asked for ([`Outcome::Need`]), added to `fetched`: each
-    /// claim read and checked as [`App::read_claim`] reads it, its view kept in `page`, the
-    /// page's transaction, so what the page staged of the claim before doesn't hide it or
-    /// overwrite it at the page's commit. At most [`MAX_CLAIM_READS`] claims for one entry,
-    /// and each once.
+    /// claim read and checked as [`App::read_claim`] reads it, its view kept in that call's
+    /// own commit, which records no cursor move. At most [`MAX_CLAIM_READS`] claims for one
+    /// entry, and each once.
     async fn read_needs(
         &mut self,
         needs: &[Need],
         fetched: &mut Vec<([u8; 32], ClaimFetch)>,
-        page: &mut Tx,
     ) -> Result<Needs, AppError> {
         let mut new: Vec<[u8; 32]> = Vec::new();
         for need in needs {
@@ -2241,7 +2245,7 @@ impl App {
             return Ok(Needs::TooMany);
         }
         for claim_key in new {
-            let fetch = match Box::pin(self.read_claim_into(&claim_key, Some(page))).await {
+            let fetch = match self.read_claim_inner(&claim_key).await {
                 Ok(lookup) => lookup.into_fetch(),
                 Err(error) => match &error {
                     AppError::Dispatch(_) => match refused_for_good(&error) {

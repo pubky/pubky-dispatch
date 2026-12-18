@@ -885,45 +885,6 @@ impl Tx {
         super::context::pending_app_get(self.batch.writes(), &self.ns, key.as_bytes())
     }
 
-    /// `committed`, the entries under `prefix` by the key's rest, with this transaction's
-    /// writes so far applied.
-    pub(crate) fn staged_scan(
-        &self,
-        prefix: &str,
-        committed: Vec<(String, Vec<u8>)>,
-    ) -> Vec<(String, Vec<u8>)> {
-        let mut values: BTreeMap<String, Vec<u8>> = committed.into_iter().collect();
-        for write in self.batch.writes() {
-            let (ns, key) = match write {
-                Write::Put { ns, key, .. } | Write::Delete { ns, key } => (ns, key),
-                Write::DeletePrefix { ns, prefix: gone } => {
-                    if ns == &self.ns {
-                        values.retain(|rest, _| {
-                            !format!("{prefix}{rest}").as_bytes().starts_with(gone)
-                        });
-                    }
-                    continue;
-                }
-            };
-            let Some(rest) = (ns == &self.ns)
-                .then(|| key.strip_prefix(prefix.as_bytes()))
-                .flatten()
-                .and_then(|rest| std::str::from_utf8(rest).ok())
-            else {
-                continue;
-            };
-            match write {
-                Write::Put { value, .. } => {
-                    values.insert(rest.to_owned(), value.clone());
-                }
-                _ => {
-                    values.remove(rest);
-                }
-            }
-        }
-        values.into_iter().collect()
-    }
-
     /// Append a completely staged transition, after checking its full contribution.
     pub(crate) fn append(&mut self, other: Self) -> Result<(), AppError> {
         other.batch.check_namespace(&self.ns)?;

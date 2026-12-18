@@ -1634,7 +1634,7 @@ impl App {
         let step = self
             .kept_claim(claim_key)
             .await?
-            .and_then(|kept| kept.view().ok().flatten())
+            .and_then(|kept| kept.view())
             .map_or(0, |view: ClaimView| view.step);
         Ok(Condition::ClaimStep {
             claim_key: *claim_key,

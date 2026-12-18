@@ -473,6 +473,109 @@ async fn test_receive_need_read_settled_after_an_entry_staged_earlier_in_the_rea
     assert_eq!(kept.view.status, ClaimStatus::Settled);
 }
 
+/// A store that records, for each commit, the keys it puts and its size.
+struct PutRecording {
+    inner: Arc<MemoryStore>,
+    commits: Mutex<Vec<(Vec<Vec<u8>>, u64)>>,
+}
+
+impl PutRecording {
+    fn record(&self, batch: &crate::store::WriteBatch) {
+        let puts = batch
+            .writes()
+            .iter()
+            .filter_map(|write| match write {
+                crate::store::Write::Put { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        self.commits.lock().unwrap().push((puts, batch.size()));
+    }
+}
+
+impl StateStore for PutRecording {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, crate::store::StoreError> {
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<crate::store::KeyValue>, crate::store::StoreError> {
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: crate::store::WriteBatch) -> Result<(), crate::store::StoreError> {
+        self.record(&batch);
+        self.inner.commit(batch)
+    }
+
+    fn acquire(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+    ) -> Result<crate::store::AcquireOutcome, crate::store::StoreError> {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+        batch: crate::store::WriteBatch,
+    ) -> Result<crate::store::CommitOutcome, crate::store::StoreError> {
+        self.record(&batch);
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+#[tokio::test]
+async fn test_receive_need_read_commits_apart_from_the_page_within_the_batch_bound() {
+    // What the page staged, the claim's entry among it, is committed with the cursor before
+    // the claim is read; the read commits in a batch of its own, which holds no write of
+    // the page, so the page's room in one batch never has to take a claim read.
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::NeedThenAttempt);
+    let store = Arc::new(PutRecording {
+        inner: Arc::new(MemoryStore::new()),
+        commits: Mutex::new(Vec::new()),
+    });
+    let mut wallet = join_on(&w, protocol.clone(), "wallet", store.clone()).await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    wallet.receive(None).await.unwrap();
+    let claim_key = phone.blind(OBLIGATION);
+    phone
+        .write_claim(
+            ClaimOp::attempt(claim_key, 0, ATTEMPT, 3600, None),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+    w.note(wallet.app_id(), "receipt");
+    store.commits.lock().unwrap().clear();
+    wallet.receive(None).await.unwrap();
+    let commits = store.commits.lock().unwrap().clone();
+    let claim = crate::app::claims::claim_key_of(&claim_key).into_bytes();
+    let cursor = crate::app::state::key::CURSOR.as_bytes();
+    let read_at = commits
+        .iter()
+        .position(|(puts, _)| puts.contains(&claim) && !puts.iter().any(|k| k == cursor))
+        .expect("the claim read commits on its own");
+    let flushed = commits[..read_at]
+        .iter()
+        .any(|(puts, _)| puts.contains(&claim) && puts.iter().any(|k| k == cursor));
+    assert!(flushed, "the page's entry of the claim goes first");
+    assert!(
+        commits
+            .iter()
+            .all(|(_, size)| *size <= crate::store::MAX_BATCH_BYTES)
+    );
+}
+
 #[tokio::test]
 async fn test_receive_need_of_an_absent_claim_applies_without_it() {
     let w = World::new();

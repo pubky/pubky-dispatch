@@ -666,10 +666,11 @@ impl<'a> ReceiveContext<'a> {
     /// A store failure, or a kept view that doesn't read.
     pub fn claim_view(&self, claim_key: &[u8; 32]) -> Result<Option<ClaimView>, AppError> {
         // As the read left it, with what earlier items of the page staged.
-        self.app_get(&claim_key_of(claim_key))?
-            .map(|bytes| decode::<KeptClaim>(&bytes)?.view())
-            .transpose()
-            .map(Option::flatten)
+        Ok(self
+            .app_get(&claim_key_of(claim_key))?
+            .map(|bytes| decode::<KeptClaim>(&bytes))
+            .transpose()?
+            .and_then(|kept| kept.view()))
     }
 
     /// A `claim_step` condition on the step of the claim view the app keeps, 0 when it keeps

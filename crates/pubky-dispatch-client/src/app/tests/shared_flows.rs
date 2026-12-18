@@ -7943,7 +7943,7 @@ async fn test_claims_old_entries_met_after_the_settled_read_recreate_nothing() {
     app.receive(None).await.unwrap();
     assert!(app.kept_batches().await.unwrap().is_empty());
     let kept = app.kept_claim(&CLAIM).await.unwrap().unwrap();
-    assert!(!kept.holds_recreated(), "{kept:?}");
+    assert_eq!(kept.settled_count(), 1, "{kept:?}");
     let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
     assert!(!doubt.recreated_after_settled, "{doubt:?}");
     let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
@@ -8256,12 +8256,13 @@ async fn test_claims_third_claim_entries_in_one_page_are_all_kept() {
         writer.write_claim(op, vec![], own).await.unwrap();
     }
     reader.receive(None).await.unwrap();
-    // The second claim's evidence takes the first's place once, with its entry, and the
-    // third claim's three entries are all kept.
+    // The second claim's evidence is the one shown, and once the first two are past their
+    // bounds and pruned, the third claim's three entries are all kept.
     let kept = reader.claim_evidence(&CLAIM).await.unwrap().unwrap();
     assert_eq!(kept.view.deadline, Some(second));
+    reader.prune_claim_evidence().await.unwrap();
     let held = reader.shared_evidence().await.unwrap();
-    assert_eq!(held.ops.len() as u64 + held.claim_entries_left_out, 4);
+    assert_eq!(held.ops.len() as u64 + held.claim_entries_left_out, 3);
 }
 
 #[tokio::test]
@@ -8299,13 +8300,14 @@ async fn test_claims_recreated_settled_behind_the_held_step_is_kept_beside_it() 
         (read.view.status, read.view.step),
         (ClaimStatus::Settled, 2)
     );
-    assert!(
+    assert_eq!(
         reader
             .kept_claim(&CLAIM)
             .await
             .unwrap()
             .unwrap()
-            .holds_recreated()
+            .settled_count(),
+        2
     );
     let kept = reader.claim_evidence(&CLAIM).await.unwrap().unwrap();
     assert_eq!(kept.view.deadline, Some(second));

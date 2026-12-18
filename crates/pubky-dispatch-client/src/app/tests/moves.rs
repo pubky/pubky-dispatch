@@ -9323,6 +9323,54 @@ async fn test_settled_claim_seen_before_a_loss_is_no_rollback_at_the_new_dispatc
 }
 
 #[tokio::test]
+async fn test_loss_claim_read_after_the_declaration_is_stamped_by_the_service_read() {
+    // The wallet takes the `identity.json` that declares the loss while it still follows the
+    // old service, and reads the claim SETTLED there. The view is the old service's: at the
+    // new Dispatch, which holds only uploads, a `404` is no rollback (Dispatch spec 12.6).
+    let store = Arc::new(MemoryStore::new());
+    let lost = lost_world_with(
+        Arc::clone(&store) as Arc<dyn StateStore>,
+        &Permission::ALL,
+        false,
+        true,
+    )
+    .await;
+    lost.w.dispatch.lock().not_hosted_unpinned = false;
+    let mut app = load_loss(&lost, Arc::clone(&store) as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    let pinned = lost.w.clock.now_ms() + DAY_MS;
+    let phone = app_keys("phone");
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(pinned)),
+        ClaimOp::done(
+            CLAIM,
+            1,
+            ATTEMPT,
+            pubky_dispatch_core::claims::Basis::Owner,
+            None,
+        )
+        .unwrap(),
+    ] {
+        lost.w.dispatch.app_op(&phone, op.kind()).unwrap();
+    }
+    app.refresh_identity().await.unwrap();
+    assert!(app.state.own_doc.generation() > app.state.meta.generation);
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert!(read.view.tombstone);
+    lost.w.dispatch.lock().not_hosted_unpinned = true;
+    drop(app);
+    let (mut app, _) = follow_loss(&lost, store as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    if app.reconcile_mode() {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    }
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
+    assert!(app.alarm().is_none(), "{:?}", app.alarm());
+}
+
+#[tokio::test]
 async fn test_gapped_claim_that_isnt_rebuilt_is_a_rollback_after_a_loss() {
     // Even at an identity that had a provider loss, a claim whose view isn't `rebuilt` and
     // whose step is past its last entry's contradicts the answer: a service that dropped its
