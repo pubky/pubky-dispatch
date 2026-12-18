@@ -239,7 +239,7 @@ pub(crate) mod tests {
         /// The paths of the writes that succeeded, in order.
         written: Arc<Mutex<Vec<String>>>,
         /// The thread of a shutdown a held call asked for.
-        closing: Arc<Mutex<Option<std::thread::JoinHandle<Result<(), SignerFfiError>>>>>,
+        closing: Arc<crate::signer::Closing>,
     }
 
     /// A Homeserver call that can be held.

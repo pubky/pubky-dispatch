@@ -934,19 +934,26 @@ mod tests {
         entered: Notify,
         /// A call, a write or not, of a path that answers on the same wake as a close of
         /// the signers of a store directory.
+        #[cfg(feature = "test-fixtures")]
         with_the_close: Mutex<Option<(bool, String, String)>>,
         /// The paths of the writes begun, in order.
+        #[cfg(feature = "test-fixtures")]
         begun: Mutex<Vec<String>>,
         /// The thread of a shutdown a held read asked for.
-        closing: Mutex<Option<std::thread::JoinHandle<Result<(), SignerFfiError>>>>,
+        #[cfg(feature = "test-fixtures")]
+        closing: crate::signer::Closing,
     }
 
     impl TestHomeserver {
-        /// Answer this call on the same wake as the close set for it, if any.
+        /// Record a write as begun, and answer this call on the same wake as the close set
+        /// for it, if any.
         #[cfg_attr(not(feature = "test-fixtures"), allow(clippy::unused_async))]
         async fn with_the_close(&self, write: bool, path: &str) {
             #[cfg(feature = "test-fixtures")]
             {
+                if write {
+                    self.begun.lock().unwrap().push(path.to_owned());
+                }
                 let close = {
                     let mut with_the_close = self.with_the_close.lock().unwrap();
                     match with_the_close.take() {
@@ -992,7 +999,6 @@ mod tests {
         }
 
         async fn put(&self, path: String, bytes: Vec<u8>) -> Result<(), HomeserverFailure> {
-            self.begun.lock().unwrap().push(path.clone());
             self.with_the_close(true, &path).await;
             self.files.lock().unwrap().insert(path, bytes);
             Ok(())
