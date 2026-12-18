@@ -46,6 +46,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 use super::SignerEnv;
 use super::clients::{RequestClient, Target};
 use super::key_recovery::{Found, KeyRecoveryConfirmed, RestoreConfirmed, verified_removals};
+use super::recovery::lost_generations_key;
 use super::{Signer, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
@@ -1049,6 +1050,7 @@ impl Signer {
             identity,
         };
         let mut serving = None;
+        let mut read = None;
         let answer = match RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
             .apps()
             .await
@@ -1076,10 +1078,13 @@ impl Signer {
             // service changed its key (Dispatch spec 12.5): the version names the new key, and
             // the service answers under the key it served with until it takes the version
             // (Dispatch wire 3.13, 7.4.1, 7.4.2).
+            // The Homeserver's copy is read once, for the key and as the restore's copy.
             Err(error @ ClientError::BadServiceSignature { .. }) if is_recovery(&view) => {
-                match self.serving_key_in_place(&view).await? {
+                let published = self.published_identity().await?;
+                match serving_key_in_place(&view, published.as_ref()) {
                     Some(key) => {
                         serving = Some(key);
+                        read = Some(published);
                         self.apps_under_serving_key(&view, key).await?
                     }
                     None => return Err(error.into()),
@@ -1092,7 +1097,7 @@ impl Signer {
                 return Err(error.into());
             }
         };
-        Box::pin(self.restore_from_copy(view, answer, local, serving, None)).await
+        Box::pin(self.restore_from_copy(view, answer, local, serving, read)).await
     }
 
     /// Restore the opened backup against the answer authenticated for its original account.
@@ -1317,24 +1322,10 @@ impl Signer {
         // that disagree never trust more than either asked (Dispatch wire 3.12).
         if let Some(kept) = kept {
             for carried in &kept.revoking {
-                if let Some(rebuilt) = state
-                    .revoking
-                    .iter_mut()
-                    .find(|r| r.app_id == carried.app_id)
-                {
+                let app = carried.app_id;
+                if let Some(rebuilt) = state.revoking.iter_mut().find(|r| r.app_id == app) {
                     let backed_up = rebuilt.distrust_from;
                     rebuilt.clone_from(carried);
-                    // A removal the service no longer shows, for an app it serves, is to be
-                    // taken again, wherever this install took it before.
-                    let served = answer.apps.iter().any(|status| {
-                        status.app_id == carried.app_id
-                            && status.current
-                            && status.revoked_at.is_none()
-                            && status.departed_at.is_none()
-                    });
-                    if served {
-                        rebuilt.taken_at = None;
-                    }
                     rebuilt.distrust_from = match (carried.distrust_from, backed_up) {
                         (Some(own), Some(theirs)) => Some(own.min(theirs)),
                         (own, theirs) => own.or(theirs),
@@ -1342,17 +1333,38 @@ impl Signer {
                     // The alert stays unless the records already show it pending at the
                     // service, which the restored alerts keep.
                     let at_service = Alert::RevocationPending {
-                        app_id: carried.app_id,
+                        app_id: app,
                         at_dispatch: true,
                     };
                     if kept.alerts.contains(&at_service) {
                         state.alerts.retain(|alert| {
                             !matches!(alert, Alert::RevocationPending { app_id, at_dispatch: false }
-                                if *app_id == carried.app_id)
+                                if *app_id == app)
                         });
                     }
                 } else {
                     state.revoking.push(carried.clone());
+                }
+                // A removal the service no longer shows, for an app it serves, is owed again
+                // there, wherever this install took it before: nothing kept says the service
+                // did it, and its alert says it is pending there.
+                let served = answer.apps.iter().any(|status| {
+                    status.app_id == app
+                        && status.current
+                        && status.revoked_at.is_none()
+                        && status.departed_at.is_none()
+                });
+                if served {
+                    if let Some(owed) = state.revoking.iter_mut().find(|r| r.app_id == app) {
+                        owed.owed_again_at_service();
+                    }
+                    state.alerts.retain(|alert| {
+                        !matches!(alert, Alert::RevocationPending { app_id, .. } if *app_id == app)
+                    });
+                    state.alert(Alert::RevocationPending {
+                        app_id: app,
+                        at_dispatch: false,
+                    });
                 }
             }
         }
@@ -1502,22 +1514,13 @@ impl Signer {
     /// when that recovery is in place, at the service that served it (Dispatch wire 3.13): the
     /// key a copy of `identity.json` names that the identity key signed at the lost
     /// generation, at the origin the backup's version names and below its version: the
-    /// Homeserver's copy. Any other key is never taken.
-    async fn serving_key_in_place(&self, view: &BackupView) -> Result<Option<[u8; 32]>> {
-        let doc = &view.identity_doc;
-        let Some(lost) = doc.body().recovery_from else {
-            return Ok(None);
-        };
-        self.lost_generations_key_on_homeserver(&doc.inbox().url, lost, doc.version())
-            .await
-    }
 
     /// `GET /apps` read again under `serving`, the key the recovery's service served the
-    /// lost generation with before it changed its key (Dispatch wire 3.13): its copy of the
-    /// lost generation, below the backup's version, and a signed `503 recovery_required`
-    /// naming the lost generation or the backup's show no copy, and the restore is that
-    /// recovery in progress again. Another copy is judged as every Dispatch's copy is, and
-    /// refuses the restore.
+    /// lost generation with before it changed its key (Dispatch wire 3.13). The answer is
+    /// returned whole: [`Signer::restore_from_copy`] takes its copy as a source of removals
+    /// and then leaves a copy of the lost generation out, as for every answer. A signed
+    /// `503 recovery_required` naming the lost generation or the backup's shows no copy, and
+    /// the restore is that recovery in progress again.
     async fn apps_under_serving_key(
         &self,
         view: &BackupView,
@@ -1536,7 +1539,7 @@ impl Signer {
             .apps()
             .await
         {
-            Ok(answer) => Ok(without_the_lost_copy(view, answer, &identity)),
+            Ok(answer) => Ok(answer),
             Err(ClientError::Dispatch {
                 code: ErrorCode::RecoveryRequired,
                 current,
@@ -1885,9 +1888,21 @@ pub(super) fn no_copy() -> AppsAnswer {
     }
 }
 
+/// The key the service a backup's recovery went to served the lost generation with, when
+/// that recovery is in place, at the service that served it (Dispatch wire 3.13): the key
+/// `published`, the Homeserver's verified copy, names at the lost generation, at the origin
+/// the backup's version names and below its version. Any other key is never taken.
+fn serving_key_in_place(view: &BackupView, published: Option<&IdentityDoc>) -> Option<[u8; 32]> {
+    let doc = &view.identity_doc;
+    let lost = doc.body().recovery_from?;
+    lost_generations_key(published, &doc.inbox().url, lost, doc.version())
+}
+
 /// `answer` with its copy left out when, under a backup of a recovery's version, that copy is
 /// the lost generation's, at the origin the version names and below its version: the service
 /// still serving there until it takes the version, a recovery in place (Dispatch wire 3.13).
+// Its one caller is `restore_from_copy`, after it has taken the verified copy as a source:
+// no path into the restore leaves the copy out before that.
 fn without_the_lost_copy(
     view: &BackupView,
     mut answer: AppsAnswer,

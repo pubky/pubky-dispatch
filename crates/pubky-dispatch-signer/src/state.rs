@@ -499,18 +499,42 @@ pub(crate) struct TakeOverDelivery {
 }
 
 /// A revocation asked for, until the version that removes the app is delivered.
+///
+/// `app_id` names it, and `distrust_from` is what the user asked. `revoked_at` and `taken_at`
+/// say what a service did: they hold only while that service still shows the revocation
+/// ([`Revoking::owed_again_at_service`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Revoking {
     /// The App ID.
     pub(crate) app_id: [u8; 16],
     /// An earlier `distrust_from` than the revocation time, which the user picked after a
-    /// compromise.
+    /// compromise. The user's: it is never cleared.
     pub(crate) distrust_from: Option<u64>,
     /// The revocation's time, from the proof of the Dispatch's answer (Dispatch wire 7.4.12).
+    /// The service's: it says the service revoked the app.
     pub(crate) revoked_at: Option<u64>,
     /// The account and generation whose Dispatch answered the revocation; `None` until one
-    /// did. Whether it still counts is [`SignerState::revocation_taken`]'s question.
+    /// did. Whether it still counts is [`SignerState::revocation_taken`]'s question. The
+    /// service's: it says the service took the revocation.
     pub(crate) taken_at: Option<TakenAt>,
+}
+
+impl Revoking {
+    /// This revocation, owed again at the service, which serves the app again as if it never
+    /// took it, as one set back to an earlier copy of its database does: every field that
+    /// says the service did it is cleared, so the revocation is sent again and the version
+    /// removing the app waits for its answer. The time it answered before still counts
+    /// against the app: it goes into `distrust_from`, the earlier of the two (Dispatch spec
+    /// 12.2).
+    pub(crate) fn owed_again_at_service(&mut self) {
+        if let Some(revoked_at) = self.revoked_at.take() {
+            self.distrust_from = Some(
+                self.distrust_from
+                    .map_or(revoked_at, |picked| picked.min(revoked_at)),
+            );
+        }
+        self.taken_at = None;
+    }
 }
 
 /// The account, by its origin and original creation, and the generation a request went to.

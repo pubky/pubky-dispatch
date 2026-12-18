@@ -2492,6 +2492,7 @@ async fn test_records_restore_keeps_a_removal_only_a_damaged_flow_signed() {
         .await;
     *world.homeserver.failing_puts.lock().unwrap() = false;
     drop(signer);
+    let revoked_at = world.dispatch.app(&id).revoked_at.unwrap();
     // The service forgets the revocation: only the flow's version shows it.
     world.dispatch.forget_removal(id);
     assert!(world.backup().identity_doc().listed_cert(&id).is_some());
@@ -2511,6 +2512,26 @@ async fn test_records_restore_keeps_a_removal_only_a_damaged_flow_signed() {
         app_id: id,
         at_dispatch: false,
     }));
+    removed_from(&world, signer, id, revoked_at).await;
+}
+
+/// `signer` completes its removals: the version it delivers removes `id` from `at`, and the
+/// backup it writes keeps `id` revoked.
+async fn removed_from(world: &World, mut signer: Signer, id: [u8; 16], at: u64) {
+    signer.complete_removals().await.unwrap();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert!(doc.listed_cert(&id).is_none());
+    assert_eq!(
+        doc.body()
+            .removed
+            .iter()
+            .find(|r| r.app_id == id)
+            .map(|r| r.distrust_from),
+        Some(at)
+    );
+    let backup = world.backup();
+    assert_eq!(backup.identity_doc().hash(), doc.hash());
+    assert!(backup.revoked_apps().contains(&id));
 }
 
 #[tokio::test]
@@ -2532,6 +2553,7 @@ async fn test_records_key_recovery_keeps_a_removal_only_a_damaged_flow_signed() 
         .await;
     *world.homeserver.failing_puts.lock().unwrap() = false;
     drop(signer);
+    let revoked_at = world.dispatch.app(&id).revoked_at.unwrap();
     // The service forgets the revocation: only the flow's version shows it.
     world.dispatch.forget_removal(id);
     let pending = snapshot(&world, &store);
@@ -2572,12 +2594,5 @@ async fn test_records_key_recovery_keeps_a_removal_only_a_damaged_flow_signed() 
             ..
         }))
     ));
-    let newest = signer.identity_doc().unwrap().unwrap();
-    assert!(
-        newest.listed_cert(&id).is_none()
-            || signer.alerts().iter().any(|alert| matches!(
-                alert,
-                Alert::RevocationPending { app_id, .. } if *app_id == id
-            ))
-    );
+    removed_from(&world, signer, id, revoked_at).await;
 }

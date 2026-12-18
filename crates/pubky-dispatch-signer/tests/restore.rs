@@ -2114,7 +2114,17 @@ async fn relisted_with(
     shown: bool,
     stuck: bool,
 ) -> (Signer, App, App, RemovedApp, IdentityDoc) {
-    let (mut signer, _) = world.enrolled().await;
+    let (signer, a, b, removal, removing, _) = relisted_on(world, shown, stuck).await;
+    (signer, a, b, removal, removing)
+}
+
+/// [`relisted_with`], with the install's store.
+async fn relisted_on(
+    world: &World,
+    shown: bool,
+    stuck: bool,
+) -> (Signer, App, App, RemovedApp, IdentityDoc, Arc<MemoryStore>) {
+    let (mut signer, store) = world.enrolled().await;
     let (a, b) = two_joined(world, &mut signer).await;
     let id = a.keys.app_id_bytes();
     let listing = signer.identity_doc().unwrap().unwrap();
@@ -2153,7 +2163,7 @@ async fn relisted_with(
     world
         .homeserver
         .set(IDENTITY_PATH, serde_json::to_vec(again.signed()).unwrap());
-    (signer, a, b, removal, removing)
+    (signer, a, b, removal, removing, store)
 }
 
 /// Once its removals are done, `signer`'s newest version removes `a` as `removal` did,
@@ -2587,4 +2597,117 @@ async fn test_restore_stopped_after_its_commit_keeps_the_earlier_time_over_unusa
             distrust_from: t1
         })
     );
+}
+
+#[tokio::test]
+async fn test_restore_mid_recovery_after_a_key_change_keeps_a_removal_the_services_copy_holds() {
+    // The backup holds a provider loss declared in place, whose version names the service's
+    // new key; the service still answers under the key it served the lost generation with.
+    // Its copy of that generation removes `a`, and the Homeserver's older copy still lists
+    // it, as does the recovery's version. The service's copy, which the identity key signed,
+    // is read under the earlier key and counts: `a` is kept revoked, and its removal is
+    // pending again.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, b) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    let lost = signer.identity_doc().unwrap().unwrap();
+    let removing = signer.revoke(id, None, confirmed()).await.unwrap();
+    drop(signer);
+    // Only the service's copy shows the removal: its app list no longer does.
+    world.dispatch.forget_removal(id);
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(lost.signed()).unwrap());
+    let new_key = pubky_dispatch_client::testing::ScriptedDispatch::unenrolled_at(
+        &world.key,
+        [0x5e; 32],
+        Arc::clone(&world.clock),
+        pubky_dispatch_client::testing::DISPATCH_ORIGIN,
+    )
+    .service_key();
+    let mut body = lost.body().clone();
+    body.version = removing.version() + 1;
+    body.generation = removing.generation() + 1;
+    body.recovery_from = Some(removing.generation());
+    body.inbox.service_key = new_key;
+    body.signer = [7; 16];
+    let recovering = IdentityDoc::sign(&world.key, body).unwrap();
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        backup_of(&world, &recovering, &[], &[&a, &b], &[]),
+    );
+    let signer = restored(&world).await.unwrap();
+    assert!(matches!(
+        signer.review(&a.request, &a.auth),
+        Err(SignerError::Refused(Refusal::AppRequest {
+            step: AppRequestStep::RemovedApp,
+            ..
+        }))
+    ));
+    assert!(signer.alerts().iter().any(|alert| matches!(
+        alert,
+        Alert::RevocationPending { app_id, .. } if *app_id == id
+    )));
+}
+
+#[tokio::test]
+async fn test_restore_in_place_owes_a_removal_again_until_the_service_takes_it() {
+    // As in the owed record deletion case, `a`'s removal is taken again in place: the
+    // service serves `a`, so nothing kept says it revoked `a`, its records' alert showing it
+    // pending at the service included. The revocation sent again fails once: `a` stays
+    // listed and pending, not at the service. Once it succeeds, `a` is removed from the time
+    // the service first answered.
+    use pubky_dispatch_client::store::{StateStore, WriteBatch};
+    for stale_alert in [false, true] {
+        let world = World::new();
+        let (signer, _, b, removal, _, store) = relisted_on(&world, false, true).await;
+        let id = removal.app_id;
+        drop(signer);
+        if stale_alert {
+            let ns = pubky_dispatch_signer::state::signer_namespace(&world.key.public());
+            let mut state: serde_json::Value =
+                serde_json::from_slice(&store.get(&ns, b"state").unwrap().unwrap()).unwrap();
+            let number = state["next_alert_number"].as_u64().unwrap();
+            state["alerts"].as_array_mut().unwrap().push(
+                serde_json::to_value(Alert::RevocationPending {
+                    app_id: id,
+                    at_dispatch: true,
+                })
+                .unwrap(),
+            );
+            state["alert_numbers"]
+                .as_array_mut()
+                .unwrap()
+                .push(number.into());
+            state["next_alert_number"] = (number + 1).into();
+            let mut batch = WriteBatch::new();
+            batch
+                .put(&ns, b"state".to_vec(), serde_json::to_vec(&state).unwrap())
+                .unwrap();
+            store.commit(batch).unwrap();
+        }
+        let mut signer = Signer::open(world.env(store), world.keyring())
+            .await
+            .unwrap();
+        signer.restore(confirmed()).await.unwrap();
+        let pending = |signer: &Signer, at_dispatch: bool| {
+            signer.alerts().contains(&Alert::RevocationPending {
+                app_id: id,
+                at_dispatch,
+            })
+        };
+        assert!(pending(&signer, false), "stale alert: {stale_alert}");
+        assert!(!pending(&signer, true), "stale alert: {stale_alert}");
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/revoke".into(),
+            after: 0,
+        });
+        let _ = signer.complete_removals().await;
+        let doc = signer.identity_doc().unwrap().unwrap();
+        assert!(doc.listed_cert(&id).is_some(), "stale alert: {stale_alert}");
+        assert!(pending(&signer, false), "stale alert: {stale_alert}");
+        assert!(!world.dispatch.app(&id).departed);
+        removed_again(&world, &mut signer, removal, &b).await;
+    }
 }

@@ -627,6 +627,17 @@ impl Signer {
         lost: u64,
         below: u64,
     ) -> Result<Option<[u8; 32]>> {
+        let published = self.published_identity().await?;
+        Ok(lost_generations_key(
+            published.as_ref(),
+            origin,
+            lost,
+            below,
+        ))
+    }
+
+    /// The Homeserver's copy of `identity.json`, when the identity key signed it.
+    pub(super) async fn published_identity(&self) -> Result<Option<IdentityDoc>> {
         let identity = self.state.identity;
         Ok(self
             .env
@@ -635,11 +646,7 @@ impl Signer {
             .await
             .map_err(SignerError::Homeserver)?
             .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
-            .and_then(|signed| IdentityDoc::verify(&signed, &identity).ok())
-            .filter(|copy| {
-                copy.generation() == lost && copy.version() < below && copy.inbox().url == origin
-            })
-            .map(|copy| copy.inbox().service_key))
+            .and_then(|signed| IdentityDoc::verify(&signed, &identity).ok()))
     }
 
     /// The key this install pinned for the service at `origin`: the enrolled service's, else
@@ -795,4 +802,20 @@ impl Signer {
         }
         Ok(())
     }
+}
+
+/// The key the service at `origin` served generation `lost` with, as `published`, the
+/// Homeserver's verified copy, names it: at that generation, naming that origin, below
+/// version `below` (Dispatch wire 3.13).
+pub(super) fn lost_generations_key(
+    published: Option<&IdentityDoc>,
+    origin: &str,
+    lost: u64,
+    below: u64,
+) -> Option<[u8; 32]> {
+    published
+        .filter(|copy| {
+            copy.generation() == lost && copy.version() < below && copy.inbox().url == origin
+        })
+        .map(|copy| copy.inbox().service_key)
 }
