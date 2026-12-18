@@ -611,7 +611,8 @@ async fn open_native(
         async move {
             let keyring =
                 native_keyring(vault).map_err(|failure| stop.or_closed(failure.into()))?;
-            opener.bind(env, keyring).await
+            stop.check()?;
+            stop.unless_asked(opener.bind(env, keyring)).await
         },
         async move { waiter.asked().await },
     );
@@ -688,12 +689,31 @@ impl StopAsked {
     }
 
     /// Answer as on a closed signer once a shutdown asked this one to close.
-    #[cfg(feature = "sqlite-store")]
     pub(crate) fn check(&self) -> Result<(), SignerFfiError> {
         if self.is_asked() {
             Err(closed())
         } else {
             Ok(())
+        }
+    }
+
+    /// `work`, unless a shutdown asks this signer to close first: then `work` is dropped
+    /// where it waits, and this answers as on a closed signer. The signer writes its records
+    /// only in single atomic commits, and a commit a blocking store has started lands whole
+    /// or not at all, so a drop leaves what a crash at that point would: records that
+    /// `open_signer` and the next restore or `resume` go on from (Dispatch spec 12.8).
+    /// What `work` held, its store lease included, is released once it is dropped.
+    pub(crate) async fn unless_asked<T>(
+        &self,
+        work: impl Future<Output = Result<T, SignerFfiError>>,
+    ) -> Result<T, SignerFfiError> {
+        // Held on the heap: a restore's future is large, and this one is polled inside
+        // others.
+        let work = Box::pin(work);
+        tokio::select! {
+            biased;
+            done = work => done,
+            () = self.asked() => Err(closed()),
         }
     }
 
@@ -1387,8 +1407,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_signer_shutdown_during_opening_wins() {
-        // A create held at the store's acquisition: a shutdown through the store waits for
-        // it, and the create answers as on a closed signer.
+        // A create held at the store's acquisition: the shutdown stops it there, waits for
+        // the acquisition it left running, and the create answers as on a closed signer.
         let environment = offline();
         let host = MemoryHost::default();
         let (acquiring, go) = host.gate(Held::Acquire);
@@ -1409,9 +1429,16 @@ mod tests {
         assert_closed(answer(create).await);
         answer(ending).await.unwrap();
         assert!(!host.held());
-        // The signer the create set up is the store's: it opens.
+        // It committed nothing: the store holds no signer, and the create runs again.
+        assert!(matches!(
+            environment.open_signer(vault(), host.boxed()).await,
+            Err(SignerFfiError::Refused {
+                kind: RefusalKind::NotSetUp,
+                ..
+            })
+        ));
         let signer = environment
-            .open_signer(vault(), host.boxed())
+            .create_signer(vault(), host.boxed(), ORIGIN.into())
             .await
             .unwrap();
         signer.shutdown().await.unwrap();
