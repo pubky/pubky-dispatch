@@ -1438,7 +1438,7 @@ impl Signer {
                 .alerts
                 .retain(|a| !matches!(a, Alert::FirstEnrollmentHeld { .. }));
         }
-        state.settle_revocation_alerts(flow.as_ref());
+        state.settle_revocation_alerts();
         state.number_alerts(&self.state);
         if flow.is_none() {
             // A flow that ended without its version delivered leaves no certificate or claim.
@@ -2165,15 +2165,19 @@ impl Signer {
             Ok(Verdict::AtMark) => {
                 // The Dispatch's own copy, authenticated with its pinned key and verified for
                 // the identity, is the mark's document: it confirms the Dispatch as a delivery
-                // does, once no alarm's alert is held (Dispatch spec 4.3).
+                // does, once no alarm's alert is held (Dispatch spec 4.3). It shows that the
+                // Dispatch holds the mark, so a revocation the mark carries out is done (Dispatch
+                // spec 12.2).
                 let mark = self.state.newest_doc()?.map(|doc| doc.hash());
-                let same = copy.as_ref().is_some_and(|c| Some(c.hash()) == mark);
-                if same
-                    && self.state.dispatch_unconfirmed
-                    && gate::held_alarm(&self.state).is_none()
-                {
-                    let mut state = self.state.clone();
+                let Some(copy) = copy.filter(|c| Some(c.hash()) == mark) else {
+                    return Ok(());
+                };
+                let mut state = self.state.clone();
+                state.revocations_done_in(&copy);
+                if state.dispatch_unconfirmed && gate::held_alarm(&state).is_none() {
                     state.dispatch_unconfirmed = false;
+                }
+                if state != self.state {
                     self.commit(state, self.flow.clone()).await?;
                 }
                 Ok(())
@@ -2478,6 +2482,8 @@ impl Signer {
             state.handover_outcome = false;
             state.handover_conflict = None;
         }
+        // The Dispatch took it: a revocation it carries out is done (Dispatch spec 12.2).
+        state.revocations_done_in(&delivered);
         state.newest = Some(Newest {
             account: Some(account),
             doc,
@@ -2665,6 +2671,10 @@ impl Signer {
                 .await;
         }
         let mut state = self.state.clone();
+        // The Dispatch's copy is one it holds; any other source's may be one it never took.
+        if source == Source::Dispatch {
+            state.revocations_done_in(&copy);
+        }
         state.handing_over = None;
         state.newest = Some(Newest {
             account: None,

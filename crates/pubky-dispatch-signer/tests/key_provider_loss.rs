@@ -2040,3 +2040,86 @@ async fn test_key_provider_loss_at_the_same_service_restore_in_place_sends_a_tak
             .is_some()
     );
 }
+
+/// A copy of the signer's records in `store`, as a device restored from an older copy holds.
+fn records_copy(world: &World, store: &MemoryStore) -> Arc<MemoryStore> {
+    let ns = signer_namespace(&world.key.public());
+    let copy = Arc::new(MemoryStore::new());
+    let mut batch = WriteBatch::new();
+    for (key, value) in store.scan(&ns, b"", None, u32::MAX).unwrap() {
+        batch.put(&ns, key, value).unwrap();
+    }
+    copy.commit(batch).unwrap();
+    copy
+}
+
+/// `app`'s revocation is asked for while the Dispatch can't be reached, and these records are
+/// kept. Later the revocation is taken, and the version removing `app` backed up but not
+/// delivered. The provider loss declared with the key alone over the kept records builds on
+/// that backup, and the new service can't be reached at `path`: no Dispatch took the removal,
+/// so the alert about `app` stays, also once the records are opened again. The recovery's
+/// version, once delivered, completes the revocation and the alert goes (Dispatch spec 12.2,
+/// 12.6 step 1).
+async fn key_provider_loss_over_an_undelivered_removal(path: &str) {
+    let world = World::new();
+    let (mut old, store) = world.enrolled().await;
+    let (app, _) = joined(&world, &mut old, 74).await;
+    let id = app.keys.app_id_bytes();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    old.revoke(id, None, confirmed()).await.unwrap_err();
+    drop(old);
+    let kept = records_copy(&world, &store);
+    let mut old = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    old.run_due().await.unwrap_err();
+    drop(old);
+    assert!(world.backup().identity_doc().listed_cert(&id).is_none());
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_some()
+    );
+    let pending = |signer: &Signer| {
+        signer
+            .alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::RevocationPending { app_id, .. } if *app_id == id))
+    };
+    let (service, router) = picked_service(&world);
+    service.fail_next(DispatchFault::Unreachable {
+        path: path.into(),
+        after: 0,
+    });
+    lost_with_key(&world, &kept, &router, &[])
+        .await
+        .unwrap_err();
+    let mut signer = Signer::open(env_on(&world, &kept, &router), world.keyring())
+        .await
+        .unwrap();
+    assert!(matches!(signer.status(), SignerStatus::Recovering { .. }));
+    assert!(pending(&signer), "{:?}", signer.alerts());
+    signer.resume().await.unwrap();
+    assert!(service.identity_doc().unwrap().listed_cert(&id).is_none());
+    assert!(!pending(&signer), "{:?}", signer.alerts());
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_keeps_a_revocation_alert_until_its_removal_is_delivered() {
+    key_provider_loss_over_an_undelivered_removal("/identity").await;
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_keeps_a_revocation_alert_when_its_enrollment_fails() {
+    key_provider_loss_over_an_undelivered_removal("/enroll").await;
+}

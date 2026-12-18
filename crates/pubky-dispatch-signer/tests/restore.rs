@@ -1724,13 +1724,13 @@ fn records_copy(world: &World, store: &MemoryStore) -> Arc<MemoryStore> {
     copy
 }
 
-#[tokio::test]
-async fn test_restore_keeps_a_revocation_alert_while_its_removal_is_delivered_first() {
-    // `a`'s revocation is asked for while the Dispatch can't be reached, and these records
-    // are kept. Later the revocation is taken, and the version removing `a` backed up but
-    // not delivered. Restored in place over the kept records, that version goes first, and
-    // its delivery fails before reaching the Dispatch: it isn't taken, so the alert about `a`
-    // stays (Dispatch spec 12.2).
+/// `a`'s revocation is asked for while the Dispatch can't be reached, and these records are
+/// kept. Later the revocation is taken, and the version removing `a` backed up but not
+/// delivered. Restored in place over the kept records, that version goes first, and the fault
+/// `fault` makes from the version listing `a` meets its delivery. Returns whether the alert
+/// about `a` is still shown, after checking that the Dispatch still holds the version listing
+/// `a`.
+async fn restore_an_undelivered_removal(fault: impl FnOnce(&IdentityDoc) -> DispatchFault) -> bool {
     let world = World::new();
     let (mut signer, memory) = world.enrolled().await;
     let (a, _) = two_joined(&world, &mut signer).await;
@@ -1754,7 +1754,7 @@ async fn test_restore_keeps_a_revocation_alert_while_its_removal_is_delivered_fi
     drop(signer);
     assert!(world.dispatch.app(&id).departed);
     assert!(world.backup().identity_doc().listed_cert(&id).is_none());
-    let mut signer = Signer::open(world.env(kept), world.keyring())
+    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
         .await
         .unwrap();
     let pending = |signer: &Signer| {
@@ -1764,14 +1764,145 @@ async fn test_restore_keeps_a_revocation_alert_while_its_removal_is_delivered_fi
             .any(|a| matches!(a, Alert::RevocationPending { app_id, .. } if *app_id == id))
     };
     assert!(pending(&signer));
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(fault(&listing));
     signer.restore(confirmed()).await.unwrap_err();
     assert_eq!(
         world.dispatch.identity_doc().unwrap().signed(),
         listing.signed()
     );
-    assert!(pending(&signer), "{:?}", signer.alerts());
+    let shown = pending(&signer);
+    drop(signer);
+    // The records say the same when opened again.
+    let signer = Signer::open(world.env(kept), world.keyring())
+        .await
+        .unwrap();
+    assert_eq!(pending(&signer), shown, "{:?}", signer.alerts());
+    shown
+}
+
+#[tokio::test]
+async fn test_restore_keeps_a_revocation_alert_while_its_removal_is_delivered_first() {
+    // The delivery fails before reaching the Dispatch: the removal isn't taken, so the alert
+    // about `a` stays (Dispatch spec 12.2).
+    assert!(
+        restore_an_undelivered_removal(|_| DispatchFault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        })
+        .await
+    );
+}
+
+#[tokio::test]
+async fn test_restore_keeps_a_revocation_alert_when_its_removal_is_refused() {
+    // The Dispatch refuses the removal for good: it still serves `a`, so the alert stays
+    // (Dispatch spec 12.2).
+    assert!(
+        restore_an_undelivered_removal(|_| DispatchFault::Error {
+            path: "/identity".into(),
+            code: ErrorCode::BadRequest,
+            current: serde_json::Value::Null,
+        })
+        .await
+    );
+}
+
+#[tokio::test]
+async fn test_restore_keeps_a_revocation_alert_when_the_dispatch_copy_is_unreadable() {
+    // The Dispatch answers `stale_identity` with a copy that doesn't verify: nothing shows
+    // that it took the removal, so the alert stays (Dispatch spec 12.2; Dispatch wire 7.4.2).
+    assert!(
+        restore_an_undelivered_removal(|_| DispatchFault::Error {
+            path: "/identity".into(),
+            code: ErrorCode::StaleIdentity,
+            current: serde_json::json!({ "identity": {} }),
+        })
+        .await
+    );
+}
+
+#[tokio::test]
+async fn test_restore_keeps_a_revocation_alert_when_its_removal_is_too_large() {
+    // `413 too_large` refuses the removal for good, as `400` does: the alert stays (Dispatch
+    // spec 12.2; Dispatch wire 7.1).
+    assert!(
+        restore_an_undelivered_removal(|_| DispatchFault::Error {
+            path: "/identity".into(),
+            code: ErrorCode::TooLarge,
+            current: serde_json::Value::Null,
+        })
+        .await
+    );
+}
+
+#[tokio::test]
+async fn test_restore_keeps_a_revocation_alert_when_its_removal_meets_a_rollback() {
+    // `stale_identity` with the version listing `a`, below the restored mark, is a rollback:
+    // the alarm ends the delivery, and the alert stays (Dispatch spec 4.3, 12.2).
+    assert!(
+        restore_an_undelivered_removal(|listing| DispatchFault::Error {
+            path: "/identity".into(),
+            code: ErrorCode::StaleIdentity,
+            current: serde_json::json!({ "identity": listing.signed() }),
+        })
+        .await
+    );
+}
+
+#[tokio::test]
+async fn test_restore_settles_a_revocation_alert_the_dispatch_completed() {
+    // As above, but the version removing `a` was delivered before the kept records are
+    // restored: the Dispatch's verified copy carries the removal, so the revocation is done,
+    // and its alert goes and stays gone (Dispatch spec 12.2).
+    let world = World::new();
+    let (mut signer, memory) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    drop(signer);
+    let kept = records_copy(&world, &memory);
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    signer.run_due().await.unwrap();
+    drop(signer);
+    let removal = world.dispatch.identity_doc().unwrap();
+    assert!(removal.listed_cert(&id).is_none());
+    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
+        .await
+        .unwrap();
+    let pending = |signer: &Signer| {
+        signer.alerts().iter().any(|a| {
+            matches!(a, Alert::RevocationPending { app_id, .. }
+                | Alert::RevocationUnconfirmed { app_id } if *app_id == id)
+        })
+    };
+    assert!(pending(&signer));
+    signer.restore(confirmed()).await.unwrap();
+    assert!(!pending(&signer), "{:?}", signer.alerts());
+    signer.run_due().await.unwrap();
+    assert!(!pending(&signer), "{:?}", signer.alerts());
+    drop(signer);
+    let signer = Signer::open(world.env(kept), world.keyring())
+        .await
+        .unwrap();
+    assert!(!pending(&signer), "{:?}", signer.alerts());
+}
+
+#[tokio::test]
+async fn test_restore_keeps_a_revocation_alert_when_the_dispatch_shows_no_copy() {
+    // `stale_identity` with no copy under a mark is a rollback too: the alert stays (Dispatch
+    // spec 4.3, 12.2).
+    assert!(
+        restore_an_undelivered_removal(|_| DispatchFault::Error {
+            path: "/identity".into(),
+            code: ErrorCode::StaleIdentity,
+            current: serde_json::Value::Null,
+        })
+        .await
+    );
 }

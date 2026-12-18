@@ -693,31 +693,13 @@ impl SignerState {
 
     /// Bring each [`Alert::RevocationPending`] that says the Dispatch took the revocation in
     /// line with the Dispatch these records send to now, as after a restore at another
-    /// service or an adopted copy of a later generation. Once the Dispatch accepted a version
-    /// that no longer lists the app, the revocation is done: its alerts go (Dispatch spec
-    /// 12.2). A newest version that `flow` still delivers, as a restore's first delivery, isn't
-    /// accepted yet: its alerts stay.
-    pub(crate) fn settle_revocation_alerts(&mut self, flow: Option<&Flow>) {
-        let delivering =
-            |newest: &Newest| matches!(flow, Some(Flow::Deliver { doc, .. }) if doc == &newest.doc);
-        let accepted = if self.newest.as_ref().is_some_and(delivering) {
-            None
-        } else {
-            self.newest_doc().ok().flatten()
-        };
-        let done = |app_id: &[u8; 16]| {
-            accepted
-                .as_ref()
-                .is_some_and(|doc| doc.listed_cert(app_id).is_none())
-        };
+    /// service or an adopted copy of a later generation. An alert is never dropped here: the
+    /// newest version may be one no Dispatch took yet, as a restore's backup, a key recovery's
+    /// copy or a refused delivery leaves it. Only a version the Dispatch is known to hold
+    /// settles a revocation ([`SignerState::revocations_done_in`]).
+    pub(crate) fn settle_revocation_alerts(&mut self) {
         let mut alerts = Vec::with_capacity(self.alerts.len());
         for alert in std::mem::take(&mut self.alerts) {
-            if let Alert::RevocationPending { app_id, .. } | Alert::RevocationUnconfirmed { app_id } =
-                &alert
-                && done(app_id)
-            {
-                continue;
-            }
             let alert = match alert {
                 Alert::RevocationPending {
                     app_id,
@@ -733,6 +715,18 @@ impl SignerState {
             }
         }
         self.alerts = alerts;
+    }
+
+    /// The Dispatch holds `held`: it answered its delivery with success, or served it as its
+    /// verified copy. A revocation whose app `held` no longer lists is done, so its alerts go
+    /// (Dispatch spec 12.2).
+    pub(crate) fn revocations_done_in(&mut self, held: &IdentityDoc) {
+        self.alerts.retain(|alert| match alert {
+            Alert::RevocationPending { app_id, .. } | Alert::RevocationUnconfirmed { app_id } => {
+                held.listed_cert(app_id).is_some()
+            }
+            _ => true,
+        });
     }
 
     /// The newest document, verified.
