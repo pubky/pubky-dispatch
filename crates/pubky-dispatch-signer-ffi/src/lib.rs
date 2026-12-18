@@ -90,6 +90,8 @@ mod alerts;
 #[cfg(feature = "test-fixtures")]
 mod app_fixtures;
 mod approval;
+#[cfg(test)]
+mod caller_stack;
 mod environment;
 #[cfg(feature = "test-fixtures")]
 mod environment_fixtures;
@@ -97,8 +99,10 @@ mod error;
 #[cfg(feature = "test-fixtures")]
 mod fixtures;
 mod identity;
+mod key_recovery;
 mod protocol;
 mod renewal;
+mod restore;
 mod runtime;
 mod signer;
 #[cfg(feature = "test-fixtures")]
@@ -129,8 +133,10 @@ pub use fixtures::{
     fixture_callback_outcome, redaction_fixture, redaction_fixture_failure,
 };
 pub use identity::{HostSecret, MAX_SECRET_BYTES, PublicIdentity};
+pub use key_recovery::*;
 pub use protocol::*;
 pub use renewal::*;
+pub use restore::*;
 pub use signer::*;
 #[cfg(feature = "test-fixtures")]
 pub use signer_fixtures::*;

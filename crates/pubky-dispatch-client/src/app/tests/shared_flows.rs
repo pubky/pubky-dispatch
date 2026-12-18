@@ -24541,3 +24541,169 @@ async fn test_claims_resent_recreated_claim_settled_at_the_held_step_keeps_its_e
     );
     claim_evidence_survives(&s, app, START + 31 * DAY_MS + HOUR).await;
 }
+
+/// The position of the signed head an answer was verified at, as the scripted Dispatch's
+/// chain tip gives it (Dispatch wire 6.7).
+fn tip_position(s: &Setup) -> crate::app::FeedPosition {
+    crate::app::FeedPosition {
+        generation: s.w.dispatch.generation(),
+        seq: s.w.dispatch.tip_seq(),
+    }
+}
+
+/// `allow_list_with_head` gives the position of the head its answer was verified at, not
+/// the app's cursor: it moves with the head, and two reads compare in feed order (Dispatch
+/// wire 6.7, 7.4.6; Dispatch spec 8.3).
+#[tokio::test]
+async fn test_admission_allow_list_with_head_gives_the_answers_head() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    app.keep_peer(&[21; 32]).await.unwrap();
+    let (_, first) = app.allow_list_with_head().await.unwrap();
+    let first = first.unwrap();
+    assert_eq!(first, tip_position(&s));
+    app.deny(&[22; 32]).await.unwrap();
+    let (list, second) = app.allow_list_with_head().await.unwrap();
+    let second = second.unwrap();
+    assert_eq!(list.deny, vec![[22; 32]]);
+    assert_eq!(second, tip_position(&s));
+    assert!(second.seq > first.seq);
+    // The app's own writes don't move its cursor: the position is the answer's head.
+    assert!(app.cursor().seq < second.seq);
+    assert_eq!(
+        app.received_order(first, second),
+        Some(std::cmp::Ordering::Less)
+    );
+    // `allow_list` reads the same lists.
+    assert_eq!(app.allow_list().await.unwrap(), list);
+}
+
+/// An answer verified at an earlier head gives that head's position, which compares
+/// before a later read's; an answer without a head gives none (Dispatch wire 6.7, 7.1).
+#[tokio::test]
+async fn test_admission_allow_list_with_head_earlier_head_compares_before() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    app.keep_peer(&[21; 32]).await.unwrap();
+    let earlier = tip_position(&s);
+    app.deny(&[22; 32]).await.unwrap();
+    s.w.dispatch.fail_next(Fault::Head {
+        path: "/allow".into(),
+        at: Some(earlier.seq),
+        forked: false,
+    });
+    let (_, old) = app.allow_list_with_head().await.unwrap();
+    assert_eq!(old, Some(earlier));
+    let (_, now) = app.allow_list_with_head().await.unwrap();
+    let now = now.unwrap();
+    assert_eq!(now, tip_position(&s));
+    assert_eq!(
+        app.received_order(earlier, now),
+        Some(std::cmp::Ordering::Less)
+    );
+    s.w.dispatch.fail_next(Fault::Head {
+        path: "/allow".into(),
+        at: None,
+        forked: false,
+    });
+    let (_, none) = app.allow_list_with_head().await.unwrap();
+    assert_eq!(none, None);
+    // Without lists.read: refused before anything is sent.
+    let mut plain = s.join_with("phone", &[Permission::ReplyAdd]).await;
+    let error = plain.allow_list_with_head().await.unwrap_err();
+    assert!(matches!(error, AppError::Refused(Refusal::Usage(_))));
+}
+
+/// A fresh record read gives the position of the head it was verified at, not the app's
+/// cursor; a read verified at an earlier head compares before a later one (Dispatch wire
+/// 6.7, 7.4.9; Dispatch spec 8.3).
+#[tokio::test]
+async fn test_records_read_fresh_with_head_gives_the_answers_head() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let target = s.target("n1");
+    wallet
+        .put_record(&target, &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    wallet
+        .put_record(&s.target("n2"), &value(&["b"]), vec![])
+        .await
+        .unwrap();
+    let earlier = tip_position(&s);
+    phone.receive(None).await.unwrap();
+    // A later write elsewhere moves the head past the phone's cursor.
+    wallet
+        .put_record(&s.target("n3"), &value(&["c"]), vec![])
+        .await
+        .unwrap();
+    // Verified at the head the phone last read, before the later write: that head's
+    // position.
+    s.w.dispatch.fail_next(Fault::Head {
+        path: "/records/".into(),
+        at: Some(earlier.seq),
+        forked: false,
+    });
+    let (read, old) = phone.read_record_fresh_with_head(&target).await.unwrap();
+    assert!(matches!(read, RecordRead::Fresh(_)), "{read:?}");
+    let old = old.unwrap();
+    assert_eq!(old, earlier);
+    let (read, now) = phone.read_record_fresh_with_head(&target).await.unwrap();
+    assert!(matches!(read, RecordRead::Fresh(_)), "{read:?}");
+    let now = now.unwrap();
+    assert_eq!(now, tip_position(&s));
+    assert!(now.seq > old.seq);
+    assert!(phone.cursor().seq < now.seq);
+    assert_eq!(
+        phone.received_order(old, now),
+        Some(std::cmp::Ordering::Less)
+    );
+    // `read_record_fresh` reads the same record.
+    assert_eq!(phone.read_record_fresh(&target).await.unwrap(), read);
+}
+
+/// A read that keeps the earlier copy gives no position: no answer read now dates it.
+#[tokio::test]
+async fn test_records_read_fresh_with_head_kept_read_gives_no_position() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let target = s.target("n1");
+    wallet
+        .put_record(&target, &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    phone.receive(None).await.unwrap();
+    let (read, head) = phone
+        .read_record_fresh_with_head(&s.target("absent"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            read,
+            RecordRead::Kept {
+                record: None,
+                reason: KeptReason::NotFound
+            }
+        ),
+        "{read:?}"
+    );
+    assert_eq!(head, None);
+    s.w.dispatch.fail_next(Fault::Unreachable {
+        path: "/records/".into(),
+        after: 0,
+    });
+    let (read, head) = phone.read_record_fresh_with_head(&target).await.unwrap();
+    assert!(
+        matches!(
+            read,
+            RecordRead::Kept {
+                record: Some(_),
+                reason: KeptReason::Unreachable(_)
+            }
+        ),
+        "{read:?}"
+    );
+    assert_eq!(head, None);
+}

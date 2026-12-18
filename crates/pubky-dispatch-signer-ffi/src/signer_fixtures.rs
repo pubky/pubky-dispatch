@@ -2,10 +2,12 @@
 
 use crate::environment::session;
 use crate::environment_fixtures::{SAMPLE_EXTRA_PATH, SAMPLE_PAIRED_PATH};
-use crate::signer::bind_signer;
+use crate::key_recovery::Environment;
+use crate::signer::{Opener, bind_signer};
 use crate::{
-    AuthRequestInfo, HostHomeserver, HostStore, HostVault, SignedDocView, Signer, SignerFfiError,
-    protocol,
+    AuthRequestInfo, HostHomeserver, HostStore, HostVault, NewKeyRecovery,
+    RecordsDiscardedConfirmation, SignedDocView, Signer, SignerFfiError, UserConfirmation,
+    protocol, restore,
 };
 use pubky_dispatch_client::{
     clock::{Clock, TestClock},
@@ -57,8 +59,13 @@ impl FixtureService {
         }
     }
 
-    /// A `'static` factory for the signer's environment at the scripted service.
+    /// The service answers the next request matching `fault` as it says.
     #[cfg(all(test, feature = "sqlite-store"))]
+    pub(crate) fn fail_next(&self, fault: Fault) {
+        self.service.fail_next(fault);
+    }
+
+    /// A `'static` factory for the signer's environment at the scripted service.
     pub(crate) fn signer_env_factory(
         &self,
     ) -> impl FnOnce(StoreHandle) -> SignerEnv + Send + 'static {
@@ -107,7 +114,13 @@ impl FixtureService {
         store: Box<dyn HostStore>,
         origin: String,
     ) -> Result<Arc<Signer>, SignerFfiError> {
-        bind_signer(|handle| self.signer_env(handle), store, vault, Some(origin)).await
+        bind_signer(
+            |handle| self.signer_env(handle),
+            store,
+            vault,
+            Opener::Create(origin),
+        )
+        .await
     }
 
     /// As [`FixtureService::create_signer`], with the signer's handle lost as a cancelled
@@ -131,7 +144,55 @@ impl FixtureService {
         vault: Box<dyn HostVault>,
         store: Box<dyn HostStore>,
     ) -> Result<Arc<Signer>, SignerFfiError> {
-        bind_signer(|handle| self.signer_env(handle), store, vault, None).await
+        bind_signer(|handle| self.signer_env(handle), store, vault, Opener::Open).await
+    }
+
+    /// Set up a signer from the signer backup on the Homeserver, on a store that holds no
+    /// records for the identity (Dispatch spec 12.8).
+    pub async fn restore_signer(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        confirmation: UserConfirmation,
+    ) -> Result<Arc<Signer>, SignerFfiError> {
+        bind_signer(
+            |handle| self.signer_env(handle),
+            store,
+            vault,
+            restore::restore_new(confirmation),
+        )
+        .await
+    }
+
+    /// Restore from the signer backup over records the restore proves unusable (Dispatch
+    /// spec 12.8).
+    pub async fn restore_signer_over_unusable(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        confirmation: RecordsDiscardedConfirmation,
+    ) -> Result<Arc<Signer>, SignerFfiError> {
+        bind_signer(
+            |handle| self.signer_env(handle),
+            store,
+            vault,
+            restore::restore_over_unusable(confirmation),
+        )
+        .await
+    }
+
+    /// [`crate::SignerEnvironment::survey_key_recovery_new`] at the scripted service.
+    pub async fn survey_key_recovery_new(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        origin: Option<String>,
+    ) -> Result<Arc<NewKeyRecovery>, SignerFfiError> {
+        let environments: [Environment; 2] = [
+            Box::new(self.signer_env_factory()),
+            Box::new(self.signer_env_factory()),
+        ];
+        NewKeyRecovery::on_host(environments, vault, store, origin).await
     }
 
     /// The service applies the next enrollment and its answer is lost (Dispatch wire 7.4.1).

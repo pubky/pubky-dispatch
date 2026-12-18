@@ -4,7 +4,10 @@ use crate::store::{self, HostStore, StoreFailure, blocking_store, store_id};
 use crate::vault::native_keyring;
 use crate::{HostVault, SignerEnvironment, SignerFfiError, runtime};
 use pubky_dispatch_client::store::{StoreError, StoreHandle};
-use pubky_dispatch_signer::{Signer as NativeSigner, SignerEnv, SignerStatus as NativeStatus};
+use pubky_dispatch_signer::{
+    IdentityKeyring, KeyError, RecordsDiscarded, RestoreConfirmed, Signer as NativeSigner,
+    SignerEnv, SignerStatus as NativeStatus,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
@@ -414,7 +417,7 @@ fn close(entry: &Arc<Entry>) {
 /// them; its [`Finish`] records an outcome however it ends.
 fn start_closer(entry: Arc<Entry>, released: Released) {
     let finish = Finish::new(entry.clone());
-    let closer = async move {
+    let closer = move || async move {
         let signer = loop {
             if let Some(signer) = entry.take_closing() {
                 break signer;
@@ -511,7 +514,13 @@ impl SignerEnvironment {
         store: Box<dyn HostStore>,
         origin: String,
     ) -> Result<Arc<Signer>, SignerFfiError> {
-        bind_signer(|handle| self.signer_env(handle), store, vault, Some(origin)).await
+        bind_signer(
+            |handle| self.signer_env(handle),
+            store,
+            vault,
+            Opener::Create(origin),
+        )
+        .await
     }
 
     /// The signer whose records the store holds for the identity the vault holds the key of
@@ -521,56 +530,226 @@ impl SignerEnvironment {
         vault: Box<dyn HostVault>,
         store: Box<dyn HostStore>,
     ) -> Result<Arc<Signer>, SignerFfiError> {
-        bind_signer(|handle| self.signer_env(handle), store, vault, None).await
+        bind_signer(|handle| self.signer_env(handle), store, vault, Opener::Open).await
     }
 }
 
-/// The signer whose records the store holds, or a new signer enrolling at `origin`
-/// (Dispatch spec 4.3). `environment` builds the signer's environment around the store.
+/// How a signer is bound to its store: set up, opened, or restored from the signer backup
+/// (Dispatch spec 4.3, 12.8).
+pub(crate) enum Opener {
+    /// A new signer enrolling at the origin ([`NativeSigner::create`]).
+    Create(String),
+    /// The signer whose records the store holds ([`NativeSigner::open`]).
+    Open,
+    /// A signer restored on a store that holds no records for the identity
+    /// ([`NativeSigner::restore_new`]).
+    RestoreNew(RestoreConfirmed),
+    /// A signer restored over records the restore proves unusable
+    /// ([`NativeSigner::restore_over_unusable`]).
+    RestoreOverUnusable(RecordsDiscarded),
+}
+
+/// A call that takes the store's records for the identity and the identity key: one that
+/// binds a signer to them, or reads a survey from them (Dispatch spec 4.3, 12.8).
+pub(crate) trait StoreCall: Send + 'static {
+    /// What the native call gives.
+    type Native: Send + 'static;
+    /// What the export answers.
+    type Answer: Send + 'static;
+
+    /// The origin a set-up enrolls at, checked before the host is asked anything.
+    #[cfg(feature = "sqlite-store")]
+    fn origin(&self) -> Option<&str>;
+
+    /// Whether the call may start the built-in store, its database and its key, as a set-up
+    /// does.
+    #[cfg(feature = "sqlite-store")]
+    fn starts_store(&self) -> bool;
+
+    /// The native call, on the store `env` holds, with the key `keyring` holds.
+    fn run(self, env: SignerEnv, keyring: IdentityKeyring) -> SignerWork<'static, Self::Native>;
+
+    /// Let go of what the native call gave, unused.
+    #[cfg(feature = "sqlite-store")]
+    fn discard(native: Self::Native) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// The answer once the native call `run` has answered, with the entry `opening`
+    /// registered for it.
+    fn finish(
+        opening: Opening,
+        run: SignerWork<'static, Self::Native>,
+    ) -> SignerWork<'static, Self::Answer>;
+
+    /// What a survey read, which this call acts on: none for a call no survey leads to.
+    fn surveyed(&self) -> Option<&Surveyed> {
+        None
+    }
+}
+
+/// What a survey read that its recovery must find again: the identity whose key the vault
+/// held, and the store it read, as resolved (Dispatch spec 12.8). A recovery is confirmed for
+/// that survey only: on another identity, or on a store that resolves elsewhere, it would
+/// act under a confirmation the user never gave.
+#[derive(Clone)]
+pub(crate) struct Surveyed {
+    /// The identity's public key.
+    pub(crate) identity: [u8; 32],
+    /// The store, as the survey resolved it.
+    pub(crate) slot: StoreSlot,
+}
+
+/// The keyring `vault` opens for `call`. For a call a survey leads to, it must hold the key
+/// of the surveyed identity: another is refused with `KeyFailure::Mismatch` before the store
+/// or its key is touched.
+pub(crate) fn keyring_for<C: StoreCall>(
+    call: &C,
+    vault: Box<dyn HostVault>,
+) -> Result<IdentityKeyring, SignerFfiError> {
+    let keyring = native_keyring(vault)?;
+    match call.surveyed() {
+        Some(surveyed) if surveyed.identity != keyring.public_key() => {
+            Err(KeyError::Mismatch.into())
+        }
+        _ => Ok(keyring),
+    }
+}
+
+/// Refuse an `origin` that isn't a Dispatch origin, before anything is read or made.
+pub(crate) fn validate_origin(origin: &str) -> Result<(), SignerFfiError> {
+    if !pubky_dispatch_core::records::is_origin(origin) {
+        return Err(
+            pubky_dispatch_signer::SignerError::from(pubky_dispatch_core::Error::Invalid(
+                "invalid Dispatch origin".into(),
+            ))
+            .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a call a survey leads to on a store that now resolves to another than the one the
+/// survey read, as a directory whose link was retargeted: nothing is opened.
+pub(crate) fn same_slot<C: StoreCall>(call: &C, slot: &StoreSlot) -> Result<(), SignerFfiError> {
+    match call.surveyed() {
+        Some(surveyed) if surveyed.slot != *slot => Err(SignerFfiError::InvalidInput {
+            reason: "the store resolves to another than the one the survey read: survey again"
+                .into(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+impl StoreCall for Opener {
+    type Native = NativeSigner;
+    type Answer = Arc<Signer>;
+
+    #[cfg(feature = "sqlite-store")]
+    fn origin(&self) -> Option<&str> {
+        match self {
+            Self::Create(origin) => Some(origin),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    fn starts_store(&self) -> bool {
+        matches!(self, Self::Create(_) | Self::RestoreNew(_))
+    }
+
+    fn run(self, env: SignerEnv, keyring: IdentityKeyring) -> SignerWork<'static, NativeSigner> {
+        Box::pin(self.bind(env, keyring))
+    }
+
+    #[cfg(feature = "sqlite-store")]
+    fn discard(signer: NativeSigner) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let _ = signer.close().await;
+        })
+    }
+
+    fn finish(
+        opening: Opening,
+        run: SignerWork<'static, NativeSigner>,
+    ) -> SignerWork<'static, Arc<Signer>> {
+        Box::pin(open_entry(opening, run))
+    }
+}
+
+impl Opener {
+    /// The native signer, bound to the store `env` holds.
+    pub(crate) async fn bind(
+        self,
+        env: SignerEnv,
+        keyring: IdentityKeyring,
+    ) -> Result<NativeSigner, SignerFfiError> {
+        Ok(match self {
+            Self::Create(origin) => NativeSigner::create(env, keyring, &origin).await?,
+            Self::Open => NativeSigner::open(env, keyring).await?,
+            Self::RestoreNew(confirmed) => {
+                Box::pin(NativeSigner::restore_new(env, keyring, confirmed)).await?
+            }
+            Self::RestoreOverUnusable(confirmed) => {
+                Box::pin(NativeSigner::restore_over_unusable(env, keyring, confirmed)).await?
+            }
+        })
+    }
+}
+
+/// The answer of `call` on the store: a signer set up, opened or restored, or a survey
+/// (Dispatch spec 4.3, 12.8). `environment` builds the signer's environment around the store.
 ///
 /// Before anything a cancel could leave running on its own, on the thread that runs the
 /// export's first poll (the host's, never one of the bindings'), the store's id is read and
 /// the entry is put in [`OPEN`]: a shutdown through the store from then on finds it. A
 /// failure after the store's records were taken answers once their release has.
-pub(crate) async fn bind_signer(
+pub(crate) async fn bind_signer<C: StoreCall>(
     environment: impl FnOnce(StoreHandle) -> SignerEnv,
     store: Box<dyn HostStore>,
     vault: Box<dyn HostVault>,
-    origin: Option<String>,
-) -> Result<Arc<Signer>, SignerFfiError> {
-    // Refused from inside a host callback before the host is asked anything.
-    runtime::refuse_reentry()?;
-    let host: Arc<dyn HostStore> = Arc::from(store);
-    let id = store_id(host.as_ref()).map_err(StoreError::from)?;
-    let (notice, released) = mpsc::unbounded_channel();
-    let env = environment(blocking_store(host, Some(notice)));
-    let opening = Opening::new(StoreSlot::Host(id), released);
-    let stop = opening.stop_asked();
-    runtime::run(open_entry(opening, open_native(env, vault, origin, stop))).await
+    call: C,
+) -> Result<C::Answer, SignerFfiError> {
+    bind_on_host(environment, Arc::from(store), vault, call).await
 }
 
-/// The native signer, created or opened, as one signer call: counted among the calls, with
-/// the vault read on the call's own thread. The environment, and with it the store's handle,
-/// is gone when this has answered a failure.
+/// [`bind_signer`] on a host store already shared.
+pub(crate) async fn bind_on_host<C: StoreCall>(
+    environment: impl FnOnce(StoreHandle) -> SignerEnv,
+    host: Arc<dyn HostStore>,
+    vault: Box<dyn HostVault>,
+    call: C,
+) -> Result<C::Answer, SignerFfiError> {
+    // Refused from inside a host callback before the host is asked anything.
+    runtime::refuse_reentry()?;
+    let id = store_id(host.as_ref()).map_err(StoreError::from)?;
+    same_slot(&call, &StoreSlot::Host(id.clone()))?;
+    let (notice, released) = mpsc::unbounded_channel();
+    let env = environment(blocking_store(host, Some(notice), Some(id.clone())));
+    let opening = Opening::new(StoreSlot::Host(id), released);
+    let stop = opening.stop_asked();
+    runtime::run(move || C::finish(opening, Box::pin(open_native(env, vault, call, stop)))).await
+}
+
+/// The native call, which sets up, opens or restores a signer or reads a survey, as one
+/// signer call: counted among the calls, with the vault read on the call's own thread. The
+/// environment, and with it the store's handle, is gone when this has answered a failure.
 ///
-/// While it waits for its place among the calls it stops, having started nothing, once a
-/// shutdown asks this signer to close, so that a shutdown never waits for calls of other
-/// stores; once it has its place it runs to its end.
-async fn open_native(
+/// A shutdown that asks this signer to close stops it at any point. While it waits for its
+/// place among the calls, it stops having started nothing, so that a shutdown never waits for
+/// calls of other stores. After the vault read, it checks once more. Once the call runs, the
+/// shutdown drops it at the next wait, and the close wins over an answer ready at the same
+/// time ([`StopAsked::unless_asked`]).
+async fn open_native<C: StoreCall>(
     env: SignerEnv,
     vault: Box<dyn HostVault>,
-    origin: Option<String>,
+    call: C,
     stop: StopAsked,
-) -> Result<NativeSigner, SignerFfiError> {
+) -> Result<C::Native, SignerFfiError> {
     let waiter = stop.clone();
     let opened = runtime::run_call_unless(
         async move {
-            let keyring =
-                native_keyring(vault).map_err(|failure| stop.or_closed(failure.into()))?;
-            Ok::<_, SignerFfiError>(match origin {
-                Some(origin) => NativeSigner::create(env, keyring, &origin).await?,
-                None => NativeSigner::open(env, keyring).await?,
-            })
+            let keyring = keyring_for(&call, vault).map_err(|failure| stop.or_closed(failure))?;
+            stop.check()?;
+            stop.unless_asked(call.run(env, keyring)).await
         },
         async move { waiter.asked().await },
     );
@@ -603,18 +782,29 @@ impl Opening {
         StopAsked(self.entry.clone())
     }
 
+    /// The store this opening is of.
+    pub(crate) fn store_slot(&self) -> &StoreSlot {
+        &self.entry.store_slot
+    }
+
     /// What is needed to settle the entry or to open it, once.
     fn take(&mut self) -> Option<(Finish, Released)> {
         Some((self.finish.take()?, self.released.take()?))
     }
 
-    /// Record the outcome of the release of what the opening took.
-    async fn settle(entry: Arc<Entry>, finish: Finish, released: Released) {
+    /// Record the outcome of the release of what the opening took, and answer it.
+    async fn settle(
+        entry: Arc<Entry>,
+        finish: Finish,
+        released: Released,
+    ) -> Result<(), SignerFfiError> {
         #[cfg(test)]
         if let Some(id) = entry.store_slot.fault_key() {
             faults::settlement(id);
         }
-        finish.record(release_outcome(&entry.store_slot, released).await);
+        let outcome = release_outcome(&entry.store_slot, released).await;
+        finish.record(outcome.clone());
+        outcome
     }
 }
 
@@ -625,13 +815,53 @@ pub(crate) fn open_stages(slot: &StoreSlot) -> usize {
 }
 
 /// Whether a shutdown asked an opening of `slot` to close, for the tests to see it asked.
-#[cfg(all(test, feature = "sqlite-store"))]
+#[cfg(all(test, any(feature = "sqlite-store", feature = "test-fixtures")))]
 pub(crate) fn close_asked_on(slot: &StoreSlot) -> bool {
     let open = open_signers();
     open.get(slot)
         .into_iter()
         .flatten()
         .any(|entry| entry.with(|state| matches!(state, State::Opening { close_asked: true })))
+}
+
+/// Where a test keeps the thread of a shutdown a host callback asked for.
+#[cfg(all(test, feature = "test-fixtures"))]
+pub(crate) type Closing = StdMutex<Option<std::thread::JoinHandle<Result<(), SignerFfiError>>>>;
+
+/// For a host callback in the tests: an answer that is ready on the same wake as a close of
+/// the signers of `slot`, as a host's answer that arrives with the close would be. At its
+/// first poll this asks for the close through `shutdown`, on a thread of its own, and waits:
+/// the close's wake polls the call again. Polled then, it answers, the close asked already.
+/// The shutdown's thread goes into `closing` as it starts, as the call can be dropped at its
+/// wait.
+#[cfg(all(test, feature = "test-fixtures"))]
+pub(crate) async fn answer_with_the_close(
+    slot: StoreSlot,
+    shutdown: std::pin::Pin<Box<dyn Future<Output = Result<(), SignerFfiError>> + Send>>,
+    closing: &Closing,
+) {
+    let mut shutdown = Some(shutdown);
+    std::future::poll_fn(|_| {
+        if let Some(shutdown) = shutdown.take() {
+            *closing.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|_| SignerFfiError::RuntimeUnavailable)?
+                        .block_on(shutdown)
+                }));
+            return std::task::Poll::Pending;
+        }
+        // Polled before the close is asked, as by a spurious wake, it waits on: the close's
+        // own wake polls it again.
+        if close_asked_on(&slot) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// Whether a shutdown asked an opening's signer to close (see [`Opening::stop_asked`]).
@@ -647,13 +877,29 @@ impl StopAsked {
     }
 
     /// Answer as on a closed signer once a shutdown asked this one to close.
-    #[cfg(feature = "sqlite-store")]
     pub(crate) fn check(&self) -> Result<(), SignerFfiError> {
         if self.is_asked() {
             Err(closed())
         } else {
             Ok(())
         }
+    }
+
+    /// `work`, unless a shutdown asks this signer to close first: then `work` is dropped
+    /// where it waits, and this answers as on a closed signer. The signer writes its records
+    /// only in single atomic commits, and a commit a blocking store has started lands whole
+    /// or not at all, so a drop leaves what a crash at that point would: records that
+    /// `open_signer` and the next restore or `resume` go on from (Dispatch spec 12.8).
+    /// What `work` held, its store lease included, is released once it is dropped. The close
+    /// comes first at each wake, as for a call ([`stop_first`]): an answer ready on the wake
+    /// that sees the close is never taken.
+    pub(crate) async fn unless_asked<T>(
+        &self,
+        work: impl Future<Output = Result<T, SignerFfiError>>,
+    ) -> Result<T, SignerFfiError> {
+        // Held on the heap: a restore's future is large, and this one is polled inside
+        // others.
+        stop_first(self.asked(), Box::pin(work)).await
     }
 
     /// A failure of the open before it took anything, such as a vault read: once a shutdown
@@ -673,7 +919,11 @@ impl Drop for Opening {
         if let Some((finish, released)) = self.take() {
             let entry = self.entry.clone();
             // With no runtime, the settlement is dropped unrun, and its Finish records it.
-            let _ = runtime::spawn_on_thread(Self::settle(entry, finish, released));
+            // Nobody waits for this one: its outcome is the entry's, which a shutdown through
+            // the store answers.
+            let _ = runtime::spawn_on_thread(move || async move {
+                let _ = Self::settle(entry, finish, released).await;
+            });
         }
     }
 }
@@ -699,7 +949,9 @@ pub(crate) async fn open_entry(
     let signer = match opened {
         Ok(signer) => signer,
         Err(failure) => {
-            Opening::settle(entry, finish, released).await;
+            // The open's own failure is the answer; the release's outcome is the entry's,
+            // which a shutdown through the store answers.
+            let _ = Opening::settle(entry, finish, released).await;
             return Err(failure);
         }
     };
@@ -722,6 +974,30 @@ pub(crate) async fn open_entry(
         identity,
         install_id,
     }))
+}
+
+/// Run `run`, which opens no signer, as the work of `opening`'s entry: it answers once the
+/// release of whatever `run` took has answered, and leaves [`OPEN`] then. A release that
+/// fails is the answer when `run` succeeded, as for [`Signer::shutdown`]: the store's records
+/// are still held, and the release stays owed. When `run` failed, its own failure is.
+pub(crate) async fn settle_after<T>(
+    mut opening: Opening,
+    run: impl Future<Output = Result<T, SignerFfiError>>,
+) -> Result<T, SignerFfiError> {
+    let entry = opening.entry.clone();
+    // As for an open: a signer of this store that is closing lets its records go first.
+    let until = tokio::time::Instant::now() + SHUTDOWN_WAIT;
+    for other in closing_beside(&entry) {
+        let _ = closed_by(&other, until).await;
+    }
+    let done = run.await;
+    let Some((finish, released)) = opening.take() else {
+        return Err(SignerFfiError::RuntimeUnavailable);
+    };
+    let release = Opening::settle(entry, finish, released).await;
+    let answer = done?;
+    release?;
+    Ok(answer)
 }
 
 /// The App ID's 16 bytes (Dispatch wire 1.3).
@@ -805,7 +1081,7 @@ where
     // signer, and so stops the call. Its work can hold what the host lent, as a fixture's
     // does: until it runs, it is let go off the workers, also when it never gets its turn.
     let work = runtime::OffWorkers::new(work);
-    runtime::run(async move {
+    runtime::run(move || async move {
         #[cfg(test)]
         entry
             .waiting
@@ -826,28 +1102,40 @@ where
             // The signer's own rule: a call whose future is dropped part way leaves its
             // records to be read again before the next step, and a store call it left
             // running is waited for at close (Dispatch spec 3.1).
-            tokio::select! {
-                biased;
-                () = call.reached(|stage| stage != Stage::Open) => Err(closed()),
-                answer = work(signer) => answer,
-            }
+            stop_first(call.reached(|stage| stage != Stage::Open), work(signer)).await
         });
         // A close answers this call at once, also while it waits for a thread: the
         // call's own thread sees the close too, and gives the signer back.
-        tokio::select! {
-            biased;
-            () = entry.reached(|stage| stage != Stage::Open) => Err(closed()),
-            answer = running => answer?,
-        }
+        // Held on the heap: the call's thread and its wait are polled inside the caller's.
+        stop_first(
+            entry.reached(|stage| stage != Stage::Open),
+            Box::pin(async move { running.await? }),
+        )
+        .await
     })
     .await
+}
+
+/// `work`, unless `stop` ends first: then `work` is dropped where it waits, and this answers
+/// as on a closed signer. `stop` is polled first at every wake, so a close asked by the time
+/// an answer `work` waits for is ready wins: once a wake sees the close, `work` takes no
+/// further step and starts no further write.
+pub(crate) async fn stop_first<T>(
+    stop: impl Future<Output = ()>,
+    work: impl Future<Output = Result<T, SignerFfiError>>,
+) -> Result<T, SignerFfiError> {
+    tokio::select! {
+        biased;
+        () = stop => Err(closed()),
+        done = work => done,
+    }
 }
 
 impl Signer {
     /// [`Signer::shutdown`], waiting at most `wait` for the close.
     async fn shutdown_within(&self, wait: Duration) -> Result<(), SignerFfiError> {
         let entry = self.entry.clone();
-        runtime::run(async move {
+        runtime::run(move || async move {
             if entry.outcome().is_some() {
                 return Err(closed());
             }
@@ -932,7 +1220,7 @@ async fn shutdown_signers_within(
 ) -> Result<(), SignerFfiError> {
     // Let go off the workers on every path, early returns included.
     let host = runtime::OffWorkers::new(Arc::<dyn HostStore>::from(store));
-    runtime::run(async move {
+    runtime::run(move || async move {
         let naming = Arc::clone(&host);
         let store_id = runtime::blocking(move || store_id(naming.as_ref()))
             .await?
@@ -1346,8 +1634,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_signer_shutdown_during_opening_wins() {
-        // A create held at the store's acquisition: a shutdown through the store waits for
-        // it, and the create answers as on a closed signer.
+        // A create held at the store's acquisition: the shutdown stops it there, waits for
+        // the acquisition it left running, and the create answers as on a closed signer.
         let environment = offline();
         let host = MemoryHost::default();
         let (acquiring, go) = host.gate(Held::Acquire);
@@ -1368,9 +1656,16 @@ mod tests {
         assert_closed(answer(create).await);
         answer(ending).await.unwrap();
         assert!(!host.held());
-        // The signer the create set up is the store's: it opens.
+        // It committed nothing: the store holds no signer, and the create runs again.
+        assert!(matches!(
+            environment.open_signer(vault(), host.boxed()).await,
+            Err(SignerFfiError::Refused {
+                kind: RefusalKind::NotSetUp,
+                ..
+            })
+        ));
         let signer = environment
-            .open_signer(vault(), host.boxed())
+            .create_signer(vault(), host.boxed(), ORIGIN.into())
             .await
             .unwrap();
         signer.shutdown().await.unwrap();
@@ -2273,14 +2568,14 @@ mod tests {
                 entered(&vault.entered).await;
                 held.push((signer, resume, release));
             }
-            let timer = runtime::run(async {
+            let timer = runtime::run(|| async {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 Ok(7)
             });
             assert_eq!(tokio::time::timeout(WAIT, timer).await.unwrap().unwrap(), 7);
             let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let begun = ran.clone();
-            let fifth = runtime::run(async move {
+            let fifth = runtime::run(move || async move {
                 let wait = Duration::from_millis(200);
                 runtime::run_call_within(wait, async move {
                     begun.store(true, std::sync::atomic::Ordering::SeqCst);
