@@ -217,6 +217,61 @@ mod tests {
         assert_eq!(config.limits.app_limit, 32);
     }
 
+    fn trusted(entries: &str) -> Result<Vec<String>, ConfigError> {
+        let config = Config::from_toml(&format!("[server.proxy]\ntrusted = [{entries}]\n"))?;
+        Ok(config
+            .server
+            .proxy
+            .trusted
+            .iter()
+            .map(ToString::to_string)
+            .collect())
+    }
+
+    #[test]
+    fn test_config_proxy_trusted_takes_addresses_and_networks() {
+        // An address is the network of that one host; a network is kept as written.
+        assert_eq!(
+            trusted(r#""10.1.2.3", "::1", "10.0.0.0/8", "2001:db8::/32", "192.0.2.7/32""#)
+                .expect("trusted"),
+            [
+                "10.1.2.3/32",
+                "::1/128",
+                "10.0.0.0/8",
+                "2001:db8::/32",
+                "192.0.2.7/32"
+            ]
+        );
+        // What a check-config prints reads back the same.
+        let config = Config::from_toml("[server.proxy]\ntrusted = [\"10.1.2.3\", \"::1\"]\n")
+            .expect("config");
+        let text = config.to_toml().expect("serialize");
+        assert_eq!(Config::from_toml(&text).expect("parse"), config);
+    }
+
+    #[test]
+    fn test_config_proxy_trusted_refuses_what_isnt_an_address() {
+        for entry in [
+            r#""proxy.internal""#,
+            r#""10.1.2""#,
+            r#""10.1.2.3/33""#,
+            r#""::1/129""#,
+            r#""10.1.2.3:8080""#,
+            r#""""#,
+        ] {
+            let Err(ConfigError::Parse(error)) = trusted(entry) else {
+                panic!("{entry} is taken");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("is neither an IP address nor a network"),
+                "{entry}: {error}"
+            );
+        }
+        assert!(matches!(trusted("10"), Err(ConfigError::Parse(_))));
+    }
+
     #[test]
     fn test_config_refuses_unknown_settings() {
         assert!(matches!(
