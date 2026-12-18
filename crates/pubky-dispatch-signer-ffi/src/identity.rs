@@ -62,7 +62,7 @@ impl HostSecret {
         // Taken before the runtime is reached, so a runtime that fails, or a wait the host
         // stops, still uses the secret up and wipes it.
         let bytes = self.take()?;
-        runtime::run(async move {
+        runtime::run(move || async move {
             let secret = IdentitySecret::from_slice(&bytes)?;
             drop(bytes);
             // The core's key zeroizes itself on drop, as the signer's secret does.

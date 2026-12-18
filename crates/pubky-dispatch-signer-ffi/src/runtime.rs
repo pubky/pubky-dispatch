@@ -71,19 +71,30 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, SignerFfiError> {
     Ok(RUNTIME.get_or_init(|| built))
 }
 
-/// Run `work` on the bindings' runtime and wait for its answer. A host that stops waiting
-/// only stops this wait: `work` runs on, to its end or until its signer is shut down.
+/// Run the work `start` makes on the bindings' runtime and wait for its answer. A host that
+/// stops waiting only stops this wait: the work runs on, to its end or until its signer is
+/// shut down.
+///
+/// `start` is called on the runtime, and the work's future lives on the heap from then on.
+/// The host's thread, which polls the export, holds and moves only `start` and a small task,
+/// never the work's future: a debug build gives that future its full size in every frame that
+/// builds or moves it, and a host's thread may have as little as 512 KiB of stack, as a Swift
+/// concurrency worker has.
 ///
 /// A call started from inside a host callback is refused ([`refuse_reentry`]) before
-/// `work` starts. An export that takes any state before it gets here, such as a secret
+/// the work starts. An export that takes any state before it gets here, such as a secret
 /// used once, calls [`refuse_reentry`] first, so a refused call changes nothing.
-pub(crate) async fn run<F, T>(work: F) -> Result<T, SignerFfiError>
+pub(crate) async fn run<S, F, T>(start: S) -> Result<T, SignerFfiError>
 where
+    S: FnOnce() -> F + Send + 'static,
     F: Future<Output = Result<T, SignerFfiError>> + Send + 'static,
     T: Send + 'static,
 {
     refuse_reentry()?;
-    runtime()?.spawn(work).await.map_err(stopped)?
+    runtime()?
+        .spawn(async move { Box::pin(start()).await })
+        .await
+        .map_err(stopped)?
 }
 
 /// Let `value` go at once, but not here: on a thread of its own, since what it holds may be
@@ -135,19 +146,24 @@ impl<T: Send + 'static> Drop for OffWorkers<T> {
     }
 }
 
-/// Run `work`, which must end even when nobody waits for it, on a thread of its own, outside
-/// the runtime's blocking pool, which drives it; host code it calls, and the host objects
-/// it drops, never run on a worker. It never waits for a thread, isn't counted among the
-/// signer calls, and holds no thread of the pool while it waits, as for a release that
-/// needs one. One thread for each, which ends when `work` does. From any thread.
-pub(crate) fn spawn_on_thread(
-    work: impl Future<Output = ()> + Send + 'static,
-) -> Result<(), SignerFfiError> {
+/// Run the work `start` makes, which must end even when nobody waits for it, on a thread of
+/// its own, outside the runtime's blocking pool, which drives it; host code it calls, and the
+/// host objects it drops, never run on a worker. It never waits for a thread, isn't counted
+/// among the signer calls, and holds no thread of the pool while it waits, as for a release
+/// that needs one. One thread for each, which ends when the work does. From any thread, a
+/// host's included: `start` is called on the new thread, so the work's future is never
+/// built or moved on the caller's stack ([`run`]).
+pub(crate) fn spawn_on_thread<F>(
+    start: impl FnOnce() -> F + Send + 'static,
+) -> Result<(), SignerFfiError>
+where
+    F: Future<Output = ()>,
+{
     let runtime = runtime()?.handle().clone();
     std::thread::Builder::new()
         .name("pubky-dispatch-signer".into())
         .stack_size(THREAD_STACK_BYTES)
-        .spawn(move || own_thread(|| runtime.block_on(work)))
+        .spawn(move || own_thread(|| runtime.block_on(start())))
         .map(drop)
         .map_err(|_| SignerFfiError::RuntimeUnavailable)
 }
@@ -420,7 +436,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_runtime_runs_work_on_its_own_threads() {
         let caller = std::thread::current().id();
-        let (thread, name) = run(async {
+        let (thread, name) = run(|| async {
             let here = std::thread::current();
             Ok((here.id(), here.name().map(str::to_owned)))
         })
@@ -432,13 +448,13 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_runtime_passes_a_failure_through() {
-        let failed = run(async { Err::<(), _>(SignerFfiError::RuntimeUnavailable) }).await;
+        let failed = run(|| async { Err::<(), _>(SignerFfiError::RuntimeUnavailable) }).await;
         assert!(matches!(failed, Err(SignerFfiError::RuntimeUnavailable)));
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn test_runtime_panic_is_the_unknown_failure() {
-        let failed = run(async {
+        let failed = run(|| async {
             if std::hint::black_box(true) {
                 panic!("a defect");
             }
@@ -455,7 +471,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_runtime_refuses_a_call_from_inside_a_callback() {
         let refused = in_callback(|| {
-            let mut call = Box::pin(run(async { Ok(()) }));
+            let mut call = Box::pin(run(|| async { Ok(()) }));
             let waker = std::task::Waker::noop();
             call.as_mut()
                 .poll(&mut std::task::Context::from_waker(waker))
@@ -465,7 +481,7 @@ mod tests {
             std::task::Poll::Ready(Err(SignerFfiError::InvalidInput { .. }))
         ));
         // The mark goes with the callback: a call after it runs.
-        run(async { Ok(()) }).await.unwrap();
+        run(|| async { Ok(()) }).await.unwrap();
     }
 
     /// A runtime with one blocking thread, so a test fills it without touching the

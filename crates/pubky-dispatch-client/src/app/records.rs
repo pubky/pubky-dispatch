@@ -353,6 +353,10 @@ pub(super) enum RecordAnswer {
     NotHosted(Box<ClientError>),
 }
 
+/// A key read current at the generation the app follows: the record's installed version,
+/// its application and the position of the answer's signed head (Dispatch wire 6.7, 7.4.9).
+type CurrentRead = (RecordVersion, ApplicationRef, FeedPosition);
+
 /// What a read of one record key came to ([`App::fetch_record`]).
 #[derive(Debug)]
 pub(crate) enum Fetched {
@@ -1810,7 +1814,7 @@ impl App {
         key: &[u8; 32],
         collection: &Collection,
         natural_key: Option<&[u8]>,
-    ) -> Result<(Fetched, Option<(RecordVersion, ApplicationRef)>), AppError> {
+    ) -> Result<(Fetched, Option<CurrentRead>), AppError> {
         let uploads = self.record_uploads(key, collection).await?;
         let record = match Box::pin(self.record_answer(key, uploads)).await? {
             RecordAnswer::View(record) => record,
@@ -1844,14 +1848,21 @@ impl App {
         self.commit(tx).await?;
         // A view can still supply historical write evidence after a provider change.
         // Only the service generation the app follows can report this key as fresh now.
-        let current =
-            matches!(record.at, CurrentAt::Answer(v) if v.generation == self.state.meta.generation);
-        Ok(if current && record.covers_uploads {
-            let version = RecordVersion::new(record.view.generation, record.view.version);
-            (Fetched::Read(read), Some((version, record.view.revision)))
-        } else {
-            (Fetched::Read(WriteRead::Unordered), None)
-        })
+        // The answer's head is current at its own `seq` ([`CurrentAt::of`]).
+        let head = match record.at {
+            CurrentAt::Answer(v) if v.generation == self.state.meta.generation => {
+                Some(position(v.generation, v.version))
+            }
+            _ => None,
+        };
+        let Some(head) = head.filter(|_| record.covers_uploads) else {
+            return Ok((Fetched::Read(WriteRead::Unordered), None));
+        };
+        let version = RecordVersion::new(record.view.generation, record.view.version);
+        Ok((
+            Fetched::Read(read),
+            Some((version, record.view.revision, head)),
+        ))
     }
 
     /// [`App::read_record`], telling a copy read now from an earlier one the app keeps
@@ -1871,34 +1882,61 @@ impl App {
         &mut self,
         target: &RecordTarget,
     ) -> Result<RecordRead, AppError> {
+        Ok(self.read_record_fresh_with_head(target).await?.0)
+    }
+
+    /// [`Self::read_record_fresh`], with the position of the signed head a
+    /// [`RecordRead::Fresh`] read was verified at (Dispatch wire 6.7, 7.4.9): its
+    /// `generation` and `seq`. An app compares the positions of two reads with
+    /// [`Self::received_order`] (Dispatch spec 8.3) to tell whether one reflects an earlier
+    /// state than the other, and reads again. `None` with [`RecordRead::Kept`]: no answer
+    /// read now confirmed the copy, so no head dates it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_record_fresh`].
+    pub async fn read_record_fresh_with_head(
+        &mut self,
+        target: &RecordTarget,
+    ) -> Result<(RecordRead, Option<FeedPosition>), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             let key = self.record_key(target)?;
-            let reason = match self
-                .fetch_record(&key, &target.collection, Some(&target.natural_key))
-                .await
+            let reason = match Box::pin(self.fetch_record_application(
+                &key,
+                &target.collection,
+                Some(&target.natural_key),
+            ))
+            .await
             {
-                Ok(Fetched::Read(WriteRead::Taken | WriteRead::Equal)) => {
+                Ok((Fetched::Read(WriteRead::Taken | WriteRead::Equal), Some((_, _, head)))) => {
                     if let Some(record) = self
                         .shared_record_for(&key, Some(&target.natural_key))
                         .await?
                     {
-                        return Ok(RecordRead::Fresh(record));
+                        return Ok((RecordRead::Fresh(record), Some(head)));
                     }
                     KeptReason::Refused
                 }
-                Ok(Fetched::Read(WriteRead::Older(write))) => KeptReason::Older(write),
-                Ok(Fetched::Read(WriteRead::Overtaken(write, current_at))) => {
+                Ok((Fetched::Read(WriteRead::Older(write)), _)) => KeptReason::Older(write),
+                Ok((Fetched::Read(WriteRead::Overtaken(write, current_at)), _)) => {
                     KeptReason::Overtaken { write, current_at }
                 }
-                Ok(Fetched::Read(WriteRead::Refused | WriteRead::Waits | WriteRead::Unordered)) => {
-                    KeptReason::Refused
-                }
-                Ok(Fetched::Absent) => KeptReason::NotFound,
+                Ok((
+                    Fetched::Read(
+                        WriteRead::Refused
+                        | WriteRead::Waits
+                        | WriteRead::Unordered
+                        | WriteRead::Taken
+                        | WriteRead::Equal,
+                    ),
+                    _,
+                )) => KeptReason::Refused,
+                Ok((Fetched::Absent, _)) => KeptReason::NotFound,
                 // A Dispatch that doesn't host the identity says nothing of the record: it
                 // reads as unreachable (Dispatch spec 10.3.1 "Absence", 12.7 step 5).
-                Ok(Fetched::NotHosted(error)) => {
+                Ok((Fetched::NotHosted(error), _)) => {
                     KeptReason::Unreachable(AppError::Dispatch(*error).to_string())
                 }
                 Err(AppError::Dispatch(ClientError::Dispatch { code, .. }))
@@ -1911,12 +1949,10 @@ impl App {
                 }
                 Err(error) => return Err(error),
             };
-            Ok(RecordRead::Kept {
-                record: self
-                    .shared_record_for(&key, Some(&target.natural_key))
-                    .await?,
-                reason,
-            })
+            let record = self
+                .shared_record_for(&key, Some(&target.natural_key))
+                .await?;
+            Ok((RecordRead::Kept { record, reason }, None))
         })
         .await
     }
@@ -1937,7 +1973,7 @@ impl App {
         let key = self.record_key(target)?;
         let (
             Fetched::Read(WriteRead::Taken | WriteRead::Equal),
-            Some((installed_version, application)),
+            Some((installed_version, application, _)),
         ) = Box::pin(self.fetch_record_application(
             &key,
             &target.collection,

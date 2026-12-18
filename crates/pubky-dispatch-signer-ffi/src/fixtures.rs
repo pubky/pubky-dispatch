@@ -136,7 +136,7 @@ pub trait FixtureCallbackAsync: Send + Sync {
 pub async fn fixture_callback_async_outcome(
     callback: Box<dyn FixtureCallbackAsync>,
 ) -> Result<FixtureCallbackOutcome, SignerFfiError> {
-    runtime::run(async move { Ok(callback.call().await.into()) }).await
+    runtime::run(move || async move { Ok(callback.call().await.into()) }).await
 }
 
 #[cfg(test)]

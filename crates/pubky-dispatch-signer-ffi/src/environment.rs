@@ -242,8 +242,7 @@ impl SignerEnvironment {
     }
 
     /// Build a `'static` factory that pairs this environment with a store opened on a worker
-    /// or blocking thread (Dispatch wire 2.1).
-    #[cfg(feature = "sqlite-store")]
+    /// or blocking thread, or later (Dispatch wire 2.1).
     pub(crate) fn signer_env_factory(
         &self,
     ) -> impl FnOnce(StoreHandle) -> SignerEnv + Send + 'static {
