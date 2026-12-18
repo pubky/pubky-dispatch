@@ -131,7 +131,7 @@ pub(super) const KEPT_NEXT: &str = "keptn";
 /// kept them in, by their creation number ([`PendingBatch::queued_n`]), whether or not they
 /// were sent before. A batch's creation number never changes, so its place holds through a
 /// first send, a signing again and a provider change.
-fn kept_order((id, pending): &([u8; 16], PendingBatch)) -> (u64, [u8; 16]) {
+pub(super) fn kept_order((id, pending): &([u8; 16], PendingBatch)) -> (u64, [u8; 16]) {
     (pending.queued_n, *id)
 }
 
@@ -248,13 +248,16 @@ impl OpBatch {
         self
     }
 
-    /// The deadline the app computes itself for the obligation of `claim_key`, kept with
-    /// the claim's evidence once the Dispatch takes the batch (Dispatch wire 6.8).
+    /// The deadline the app computes itself for the obligation of `claim_key`, set on the
+    /// claim's row in the commit that keeps the batch, whatever its answer
+    /// ([`App::set_obligation_deadline`], Dispatch wire 6.8). A later call for the same claim
+    /// replaces it.
     pub fn obligation_deadline(
         mut self,
         claim_key: [u8; 32],
         deadline: ObligationDeadline,
     ) -> Self {
+        self.deadlines.retain(|(key, _)| *key != claim_key);
         self.deadlines.push((claim_key, deadline));
         self
     }
@@ -338,7 +341,6 @@ pub(crate) struct PendingBatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) record_deletion: Option<super::records::DeleteBase>,
     pub(crate) invites: Vec<InviteNote>,
-    pub(crate) deadlines: Vec<(String, ObligationDeadline)>,
     /// The protocol's local writes, qualified under its prefix
     /// ([`super::protocols::qualify`]), committed with the answer, kept in base64
     /// ([`super::state::kept_local`]).
@@ -370,17 +372,6 @@ pub(crate) struct PendingBatch {
     /// move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cursor_seq: Option<u64>,
-}
-
-impl PendingBatch {
-    /// The own deadline the batch carries for the obligation of `claim_key`, if any.
-    fn deadline_of(&self, claim_key: &[u8]) -> Option<ObligationDeadline> {
-        let claim_key = b64(claim_key);
-        self.deadlines
-            .iter()
-            .find(|(key, _)| *key == claim_key)
-            .map(|(_, deadline)| *deadline)
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -767,11 +758,6 @@ impl App {
             record_deletion: None,
             cursor_seq: None,
             invites: batch.invites,
-            deadlines: batch
-                .deadlines
-                .iter()
-                .map(|(claim_key, deadline)| (b64(claim_key), *deadline))
-                .collect(),
             local,
             protocol: batch.protocol,
             queued,
@@ -783,6 +769,11 @@ impl App {
         let mut tx = self.tx()?;
         self.stage_kept_batch(&id, &mut pending, &signed, &mut tx)
             .await?;
+        // The app's own deadlines, set as the batch is kept: they are its knowledge of the
+        // obligations, whatever the batch's answer (Dispatch wire 6.8).
+        for (claim_key, deadline) in &batch.deadlines {
+            self.put_own_deadline(claim_key, *deadline, &mut tx).await?;
+        }
         if let Some(key) = marker {
             tx.local(&[LocalWrite::Put {
                 key,
@@ -1553,18 +1544,11 @@ impl App {
                     self.cache_own_write(op, proof, tx).await?;
                 }
             }
-            OpKind::Claim(fields) => {
+            OpKind::Claim(_) => {
                 let Some(proof) = proof else {
                     return Ok(());
                 };
-                let claim_key = b64(&fields.claim_key);
-                let deadline = pending
-                    .deadlines
-                    .iter()
-                    .find(|(key, _)| *key == claim_key)
-                    .map(|(_, deadline)| *deadline);
-                self.keep_claim_proof(op, proof, deadline, false, tx)
-                    .await?;
+                self.keep_claim_proof(op, proof, false, tx).await?;
             }
             OpKind::InviteCodePut(put) => {
                 let hash = b64(&put.code_hash);
@@ -1974,7 +1958,7 @@ impl App {
             return Ok(false);
         };
         let mut tx = self.tx()?;
-        self.settle_replayed_batch(id, pending, batch, &proofs, &mut tx)
+        self.settle_replayed_batch(id, pending, batch, &proofs, false, &mut tx)
             .await?;
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
@@ -2087,24 +2071,28 @@ impl App {
 
     /// A kept batch that proofs held from claim and record reads show applied: what it
     /// settles, into `tx`, its claim proofs replayed, so they keep what the app holds
-    /// from since their answer ([`App::keep_entry`]).
+    /// from since their answer ([`App::keep_entry`]). At a provider change (`switch`)
+    /// only what the app holds is used: its other operations settle without their proofs,
+    /// as one the old chain shows applied does ([`App::settle_kept_batch`]), so no read
+    /// or commit runs inside the switch; the reads after it take their records.
     pub(super) async fn settle_replayed_batch(
         &mut self,
         id: &[u8; 16],
         pending: &PendingBatch,
         batch: &Batch,
         proofs: &[TransitionProof],
+        switch: bool,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         for (index, op) in batch.ops().iter().enumerate() {
-            if let OpKind::Claim(fields) = &op.body().kind
+            if let OpKind::Claim(_) = &op.body().kind
                 && let Some(proof) = proofs.get(index)
             {
-                let deadline = pending.deadline_of(&fields.claim_key);
-                self.keep_claim_proof(op, proof, deadline, true, tx).await?;
+                self.keep_claim_proof(op, proof, true, tx).await?;
                 continue;
             }
-            self.settle_op(op, proofs.get(index), pending, tx).await?;
+            let proof = proofs.get(index).filter(|_| !switch);
+            self.settle_op(op, proof, pending, tx).await?;
         }
         self.settle_kept_writes(pending, tx).await?;
         self.end_kept_batch(id, pending, Ended::Applied, tx)
@@ -2185,7 +2173,6 @@ mod tests {
                 code_hash: "h".into(),
                 code: "secret-code".into(),
             }],
-            deadlines: Vec::new(),
             ..PendingBatch::default()
         };
         let text = format!("{pending:?} {:?}", pending.invites);

@@ -1495,7 +1495,11 @@ impl App {
                 self.attempts_dropped(&Batch::from_body(pending.body.clone())?, to, tx)?;
             }
         }
-        for (id, pending) in self.kept_batches().await? {
+        // In the order they were kept, as the resume sends them: two settled from held
+        // proofs for one claim keep the later one's view.
+        let mut batches = self.kept_batches().await?;
+        batches.sort_by_key(super::batch::kept_order);
+        for (id, pending) in batches {
             let kept = Batch::from_body(pending.body.clone())?;
             // The chain holds the batch ID its bytes carry, which signing it again changed;
             // it stays kept under the ID it was first kept under (`kept.rs`).
@@ -1517,8 +1521,11 @@ impl App {
                 && !answer_decides(pending.kept_ms)
                 && let Some(proofs) = self.shared_evidence_proofs(&kept).await?
             {
-                self.settle_replayed_batch(&id, &pending, &kept, &proofs, tx)
+                // Its events go out once the switch commits, with the others.
+                let raised = self.events.len();
+                self.settle_replayed_batch(&id, &pending, &kept, &proofs, true, tx)
                     .await?;
+                events.extend(self.events.drain(raised..));
                 events.push(AppEvent::KeptBatchApplied { batch_id: id });
                 continue;
             }
@@ -1540,13 +1547,14 @@ impl App {
                 self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
                 continue;
             }
-            // No attempt is signed in reconcile mode (Dispatch spec 12.4). Inside its answer
-            // window the chain read to its end shows the batch not applied, and the frozen
-            // service applies nothing more: it is kept as never sent, unsigned, so the
+            // No attempt is signed while the app may not attempt (`App::may_attempt`: reconcile
+            // mode, an open restore question, a leave, an alarm; Dispatch spec 12.4). Inside its
+            // answer window the chain read to its end shows the batch not applied, and the
+            // frozen service applies nothing more: it is kept as never sent, unsigned, so the
             // ordinary resume drops it unsent while the app may not attempt, or sends it as a
             // first send once it may. Past the window the chain can't tell: it goes as
             // uncertain, in the switch's commit.
-            if attempts && self.reconcile_mode() {
+            if attempts && self.may_attempt(false).is_err() {
                 if never_sent {
                     continue;
                 }

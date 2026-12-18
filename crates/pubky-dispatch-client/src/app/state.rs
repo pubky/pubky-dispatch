@@ -623,10 +623,6 @@ pub(crate) struct PendingEffect {
     /// The local ID of the entry when it was stored locally before: removing it from
     /// `parked` is part of the outcome.
     pub(crate) stored: Option<u64>,
-    /// The deadlines the app computes itself for the claims the batch writes, kept with
-    /// their evidence once it is applied (Dispatch wire 6.8), by claim key (base64url).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) deadlines: Vec<(String, super::claims::ObligationDeadline)>,
     /// When it was kept, before its first send, app clock.
     pub(crate) kept_ms: u64,
     /// The keys of the processed pairs the step forgets, deleted with the outcome, as its
@@ -1253,14 +1249,6 @@ mod tests {
             past_held: true,
             generation: u64::MAX,
             stored: Some(u64::MAX),
-            deadlines: (0..7)
-                .map(|n| {
-                    (
-                        b64(&[n; 32]),
-                        super::super::claims::ObligationDeadline::At(u64::MAX),
-                    )
-                })
-                .collect(),
             kept_ms: u64::MAX,
             forget: Vec::new(),
             entry: KeptEntry {

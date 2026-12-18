@@ -130,6 +130,9 @@ pub(crate) struct SampleProtocol {
     pub(crate) failing_deny: Mutex<u32>,
     /// The deny list gaps handed over.
     pub(crate) deny_gaps: Mutex<Vec<crate::app::DenyListGap>>,
+    /// A claim entry, with the app's own deadline for it, the next received message's
+    /// effect writes beside the sample's.
+    pub(crate) claim_effect: Mutex<Option<(super::ClaimOp, super::ObligationDeadline)>>,
 }
 
 impl SampleProtocol {
@@ -219,6 +222,9 @@ impl Protocol for SampleProtocol {
             message.message.msg_id.clone(),
             message.conflict.is_some(),
         ));
+        if let Some((op, deadline)) = self.claim_effect.lock().unwrap().take() {
+            cx.claim(op, vec![], deadline).unwrap();
+        }
         let local = vec![LocalWrite::Put {
             key: format!("notes/{}", message.message.msg_id).into_bytes(),
             value: text.as_bytes().to_vec(),

@@ -193,6 +193,24 @@ pub(crate) struct KeptClaim {
 }
 
 impl KeptClaim {
+    /// A row for a claim the app hasn't seen: no view, no evidence, only the own deadline
+    /// set before (Dispatch wire 6.8).
+    fn unseen() -> Self {
+        Self {
+            view: Value::Null,
+            settled_proof: None,
+            last_entry_ms: None,
+            observed_at_ms: None,
+            own_deadline: ObligationDeadline::NotKnown,
+        }
+    }
+
+    /// Whether the app has seen the claim: a row without a view holds an own deadline only,
+    /// and is never evidence.
+    pub(crate) fn seen(&self) -> bool {
+        !self.view.is_null()
+    }
+
     pub(crate) fn view(&self) -> Result<ClaimView, AppError> {
         Ok(ClaimView::from_value(&self.view)?)
     }
@@ -416,12 +434,17 @@ fn finished_or_failed(view: &ClaimView) -> bool {
 }
 
 impl App {
-    /// What the app keeps of a claim.
+    /// What the app keeps of a claim it has seen; a row holding only an own deadline is
+    /// none ([`KeptClaim::seen`]).
     pub(crate) async fn kept_claim(
         &self,
         claim_key: &[u8; 32],
     ) -> Result<Option<KeptClaim>, AppError> {
-        self.reader().get(&claim_key_of(claim_key)).await
+        Ok(self
+            .reader()
+            .get::<KeptClaim>(&claim_key_of(claim_key))
+            .await?
+            .filter(KeptClaim::seen))
     }
 
     /// The evidence the app keeps for `claim_key`.
@@ -451,11 +474,12 @@ impl App {
     }
 
     /// Set the deadline the app computes itself for the obligation of `claim_key` (Dispatch
-    /// wire 6.8). A kept batch not yet settled that carries a deadline for the claim carries
-    /// this one from now on, so its answer, however late, or its settlement from held proofs
-    /// doesn't bring back the earlier one; this holds when the batch is the first the app
-    /// wrote for the claim and it keeps no claim yet. The call sets nothing for a claim the
-    /// app neither keeps nor has a kept batch for. It reads every kept batch.
+    /// wire 6.8). It is the app's knowledge of the obligation, kept on the claim's row
+    /// (`claim/`) whether or not the app has seen the claim yet: a row it hasn't seen is never
+    /// evidence, and goes once no kept batch or effect writes the claim
+    /// ([`App::prune_claim_evidence`]). A write that carries a deadline sets it so when it is
+    /// kept ([`OpBatch::obligation_deadline`], [`super::ReceiveContext::claim`]); no answer,
+    /// late or replayed, sets one.
     ///
     /// # Errors
     ///
@@ -468,30 +492,28 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             let mut tx = self.tx()?;
-            if let Some(mut kept) = self.kept_claim(claim_key).await? {
-                kept.own_deadline = deadline;
-                tx.put(&claim_key_of(claim_key), &kept)?;
-            }
-            let key = b64(claim_key);
-            for (id, mut pending) in self
-                .reader()
-                .scan::<super::batch::PendingBatch>(super::batch::PENDING_PREFIX)
-                .await?
-            {
-                let mut carried = false;
-                for entry in pending.deadlines.iter_mut().filter(|entry| entry.0 == key) {
-                    entry.1 = deadline;
-                    carried = true;
-                }
-                if carried {
-                    let id = unb64_array::<16>(&id)
-                        .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-                    super::batch::put_kept(&mut tx, &id, &pending)?;
-                }
-            }
+            self.put_own_deadline(claim_key, deadline, &mut tx).await?;
             self.commit(tx).await
         })
         .await
+    }
+
+    /// Write `deadline` as the app's own deadline for the obligation of `claim_key` into
+    /// `tx`, on the claim's row as `tx` leaves it, or on a row with no view yet (Dispatch wire
+    /// 6.8). The one place the own deadline is written: it has no other copy.
+    pub(crate) async fn put_own_deadline(
+        &self,
+        claim_key: &[u8; 32],
+        deadline: ObligationDeadline,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        let key = claim_key_of(claim_key);
+        let mut row = self
+            .read_in::<KeptClaim>(&key, tx)
+            .await?
+            .unwrap_or_else(KeptClaim::unseen);
+        row.own_deadline = deadline;
+        tx.put(&key, &row)
     }
 
     /// Write one claim entry, with `conditions`, in a batch of its own (Dispatch wire 6.2), and
@@ -759,13 +781,11 @@ impl App {
             Err(reason) => return Err(self.raise(Alarm::Rollback { reason }).await),
         };
         let mut tx = self.tx()?;
-        let mut kept = self.kept_claim(claim_key).await?.unwrap_or(KeptClaim {
-            view: Value::Null,
-            settled_proof: None,
-            last_entry_ms: None,
-            observed_at_ms: None,
-            own_deadline: ObligationDeadline::NotKnown,
-        });
+        // The row as held, one with only an own deadline included: the deadline stays.
+        let mut kept = self
+            .read_in::<KeptClaim>(&claim_key_of(claim_key), &tx)
+            .await?
+            .unwrap_or_else(KeptClaim::unseen);
         let held_view = kept.view();
         let held_settled = held_view
             .as_ref()
@@ -851,7 +871,7 @@ impl App {
             let at = self.now();
             let mut tx = self.tx()?;
             for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
-                if !marked.contains(&rest) && followed(&kept, now) {
+                if kept.seen() && !marked.contains(&rest) && followed(&kept, now) {
                     tx.put(&format!("{REREAD_PREFIX}{rest}"), &at)?;
                 }
             }
@@ -1083,7 +1103,9 @@ impl App {
     /// Drop the evidence whose retention has passed (Dispatch wire 6.8): every bound lies
     /// before the earlier of the highest verified service time and the device clock plus 24
     /// hours. Returns how many claims' evidence went. Without a verified service time
-    /// nothing goes.
+    /// nothing goes. A row holding only an own deadline, for a claim the app hasn't seen,
+    /// goes once no kept batch and no kept effect writes the claim: the deadline was for
+    /// those writes, and none can be applied any more.
     ///
     /// # Errors
     ///
@@ -1097,7 +1119,22 @@ impl App {
             let horizon = service.min(self.now().saturating_add(SERVICE_AHEAD_BOUND_MS));
             let mut tx = self.tx()?;
             let mut dropped = 0u64;
+            let mut written: Option<std::collections::BTreeSet<Vec<u8>>> = None;
             for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
+                if !kept.seen() {
+                    if written.is_none() {
+                        written = Some(self.claims_kept_writes_write().await?);
+                    }
+                    let claim_key = unb64_array::<32>(&rest)
+                        .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+                    if written
+                        .as_ref()
+                        .is_some_and(|written| !written.contains(claim_key.as_slice()))
+                    {
+                        tx.delete(&claim_key_of(&claim_key))?;
+                    }
+                    continue;
+                }
                 let Ok(view) = kept.view() else {
                     continue;
                 };
@@ -1121,6 +1158,30 @@ impl App {
             Ok(dropped)
         })
         .await
+    }
+
+    /// The claim keys the kept `opq/` batches and the kept received effect write.
+    async fn claims_kept_writes_write(
+        &self,
+    ) -> Result<std::collections::BTreeSet<Vec<u8>>, AppError> {
+        use super::batch::{PENDING_PREFIX, PendingBatch};
+        let mut bodies: Vec<Vec<u8>> = self
+            .reader()
+            .scan::<PendingBatch>(PENDING_PREFIX)
+            .await?
+            .into_iter()
+            .map(|(_, pending)| pending.body)
+            .collect();
+        bodies.extend(self.state.pending_effect.as_ref().map(|e| e.body.clone()));
+        let mut written = std::collections::BTreeSet::new();
+        for body in bodies {
+            for op in crate::client::Batch::from_body(body)?.ops() {
+                if let OpKind::Claim(fields) = &op.body().kind {
+                    written.insert(fields.claim_key.clone());
+                }
+            }
+        }
+        Ok(written)
     }
 
     /// The doubtful and orphaned rules for `claim_key`, from the view and entries the app
@@ -1255,13 +1316,11 @@ impl App {
 
     /// An own claim entry the Dispatch answered: its proof and view kept. A `replayed` one
     /// is an earlier answer's proof held from claim reads, settling a kept batch whose answer
-    /// was lost: it keeps a view or deadline the app holds from since then
-    /// ([`App::keep_entry`]).
+    /// was lost: it keeps a view the app holds from since then ([`App::keep_entry`]).
     pub(crate) async fn keep_claim_proof(
         &mut self,
         op: &SignedOp,
         proof: &TransitionProof,
-        deadline: Option<ObligationDeadline>,
         replayed: bool,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
@@ -1271,7 +1330,7 @@ impl App {
         let Ok(entry) = fields.check() else {
             return Ok(());
         };
-        self.keep_entry(&entry, op.signed(), proof, deadline, replayed, tx)
+        self.keep_entry(&entry, op.signed(), proof, replayed, tx)
             .await
     }
 
@@ -1315,22 +1374,19 @@ impl App {
                 })
                 .await);
         }
-        self.keep_entry(&entry, &item.item, &proof, None, false, tx)
-            .await
+        self.keep_entry(&entry, &item.item, &proof, false, tx).await
     }
 
-    /// Keep a claim entry, its proof's view and the deadline it came with. A `replayed`
-    /// entry, an earlier answer's proof held from claim reads, is older than what the app may
+    /// Keep a claim entry and its proof's view; the own deadline the claim's row holds
+    /// stays, whatever the entry's answer (Dispatch wire 6.8). A `replayed` entry, an earlier answer's proof held from claim reads, is older than what the app may
     /// hold since: it replaces only a view of an earlier step, or none, so one held at its
     /// step stays with its flags (`orphaned` as of that later answer), and its settled
-    /// proof moves only with the view (Dispatch wire 6.8). The deadline is taken as given:
-    /// a batch carries the app's latest one ([`App::set_obligation_deadline`]).
+    /// proof moves only with the view (Dispatch wire 6.8).
     async fn keep_entry(
         &mut self,
         entry: &ClaimEntry,
         op: &SignedDoc,
         proof: &TransitionProof,
-        deadline: Option<ObligationDeadline>,
         replayed: bool,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
@@ -1338,13 +1394,12 @@ impl App {
             return Ok(());
         };
         let claim_key = entry.claim_key;
-        let mut kept = self.kept_claim(&claim_key).await?.unwrap_or(KeptClaim {
-            view: Value::Null,
-            settled_proof: None,
-            last_entry_ms: None,
-            observed_at_ms: None,
-            own_deadline: ObligationDeadline::NotKnown,
-        });
+        // The row as `tx` leaves it, an earlier entry of the same commit's included, and one
+        // holding only an own deadline, which stays.
+        let mut kept = self
+            .read_in::<KeptClaim>(&claim_key_of(&claim_key), tx)
+            .await?
+            .unwrap_or_else(KeptClaim::unseen);
         let held = (kept.view.clone(), kept.settled_proof.clone());
         let held_view = kept.view();
         let held_settled = held_view
@@ -1374,9 +1429,6 @@ impl App {
         let at = proof.envelope().server_time;
         if !preserve_settled {
             kept.last_entry_ms = Some(kept.last_entry_ms.map_or(at, |t| t.max(at)));
-        }
-        if let Some(deadline) = deadline {
-            kept.own_deadline = deadline;
         }
         tx.put(&claim_key_of(&claim_key), &kept)?;
         tx.put(
