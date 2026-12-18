@@ -87,7 +87,11 @@ identity lists and store the hand-over at the Dispatch, then signs nothing but i
 take-back until the hand-over ends (Dispatch spec 12.8, Dispatch wire 3.12):
 
 - `resume` sends a hand-over whose answer was lost again, and finds when it has taken effect: the
-  key and the records are deleted, and every call answers `SignerFfiError.HandedOver`;
+  key and the records are deleted, and that call and every later one that runs a step answer
+  `SignerFfiError.HandedOver`. Until the handle is shut down, what it answers at once is what an
+  install another one replaced shows while it keeps its key: `status()` is `ManagedBy` naming
+  the new install, the identifiers still answer, and `identityDoc()` the last version it knew.
+  `HandedOver` is what tells them apart: keep that the key is gone, and shut the handle down;
 - `Signer.abortHandOver(confirmation)` ends it while the Dispatch still holds the version handed
   over, and answers `HandOverAbortOutcome.Aborted` or, when the new signer won first,
   `SucceededBy`;
@@ -96,9 +100,13 @@ take-back until the hand-over ends (Dispatch spec 12.8, Dispatch wire 3.12):
 
 The new install calls `SignerEnvironment.receiveHandOver(vault, store, appKeysVault, app)` with an
 empty identity vault and the app's public facts (`ReceivingAppInfo`). The identity secret goes
-into the vault only once its first delivery has won. When a failure interrupts it, the take-over
-stays in the store, and `SignerEnvironment.resumeTakeOver(vault, store, appKeysVault, identity)`
-goes on with it. Both answer `TakeOverError`: `AppKeys` for the app-keys vault, and `Failed` with
+into the vault only once its first delivery has won. The take-over is kept in the store once the
+hand-over was fetched and checked. A failure before then, such as a fetch that timed out, keeps
+nothing: call `receiveHandOver` again (`resumeTakeOver` answers `RefusalKind.NotSetUp`; on the
+built-in store the key and a database without the identity's records may be left, and the next
+call uses them). When a
+later failure interrupts it, the take-over stays in the store, and
+`SignerEnvironment.resumeTakeOver(vault, store, appKeysVault, identity)` goes on with it. Both answer `TakeOverError`: `AppKeys` for the app-keys vault, and `Failed` with
 the `SignerFfiError` any other call would give. `receiveHandOver` compares the keys with the
 certificate, its signing key and its bundle key, and answers `AppKeys` with `Mismatch` before
 anything is taken or sent; `resumeTakeOver` has no certificate to compare, so keys of another app

@@ -426,6 +426,9 @@ async fn open_native_sqlite<C: StoreCall>(
             // here after a shutdown asked this signer to close answers as closed.
             let prepared = (|| {
                 let key = call.call_key(vault)?;
+                // That read may have waited on the user: a shutdown asked meanwhile stops the
+                // call before the store key's vault is read, which may wait on the user too.
+                stop.check()?;
                 if let Some(origin) = call.origin() {
                     validate_origin(origin)?;
                 }
@@ -3356,6 +3359,159 @@ mod tests {
             old.resume().await.unwrap_err(),
             SignerFfiError::HandedOver { .. }
         ));
+        shutdown_sqlite_signers(dir).await.unwrap();
+    }
+
+    /// A shutdown of the directory while a take-over's app-key read waits on the user
+    /// stops it once the read returns, before the store key's vault is read (Dispatch wire
+    /// 3.12): a second prompt never holds the shutdown up.
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test]
+    async fn test_sqlite_take_over_shutdown_during_the_app_key_read_reads_no_store_key() {
+        use crate::hand_over::tests as fixture;
+        use crate::test_host::MemoryHost;
+        use crate::{TakeOverError, UserConfirmation};
+
+        let wait = Duration::from_secs(10);
+        let (service, _, old_vault) = fixture::world();
+        let old = service
+            .create_signer_with_joined_apps(
+                old_vault.boxed(),
+                MemoryHost::default().boxed(),
+                ORIGIN.into(),
+                1,
+            )
+            .await
+            .unwrap();
+        let app_id = service.joined_app_ids()[0].clone();
+        old.hand_over_to(app_id, UserConfirmation::ShownAndConfirmed)
+            .await
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("new").to_string_lossy().into_owned();
+        let key_vault = fixture::TestVault::empty();
+        let vault = fixture::TestVault::empty();
+        let (app_keys_vault, entered, release) = fixture::HeldVault::new();
+        let receiving = {
+            let (service, dir) = (service.clone(), dir.clone());
+            let (key_vault, vault) = (key_vault.clone(), vault.clone());
+            let app = service.joined_app_receiving(0).unwrap();
+            tokio::spawn(async move {
+                let call =
+                    crate::hand_over::Receiving::receive(app, Box::new(app_keys_vault)).unwrap();
+                crate::hand_over::bind_receiving_sqlite(
+                    service.signer_env_factory(),
+                    dir,
+                    key_vault.boxed(),
+                    vault.boxed(),
+                    call,
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(wait, entered.notified())
+            .await
+            .unwrap();
+        let shutdown = tokio::spawn(shutdown_sqlite_signers(dir.clone()));
+        let slot = StoreSlot::Sqlite(canonicalize_for_slot(&dir).unwrap());
+        let until = std::time::Instant::now() + wait;
+        while !crate::signer::close_asked_on(&slot) {
+            assert!(
+                std::time::Instant::now() < until,
+                "the shutdown never asked"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release.send(()).unwrap();
+        tokio::time::timeout(wait, shutdown)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let stopped = tokio::time::timeout(wait, receiving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(stopped, Err(TakeOverError::Failed { .. })));
+        assert_eq!(key_vault.loads(), 0, "the store key's vault wasn't read");
+        assert_eq!(key_vault.held(), None);
+        assert_eq!(vault.held(), None);
+    }
+
+    /// A take-over on the built-in store whose fetch of the hand-over fails keeps nothing to
+    /// resume, though the store key and the database may be made (Dispatch wire 3.12): a
+    /// resume answers `NotSetUp`, and receiving it again takes the identity over.
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_take_over_fetch_failure_is_received_again() {
+        use crate::hand_over::{self, tests as fixture};
+        use crate::test_host::MemoryHost;
+        use crate::{TakeOverError, UserConfirmation};
+        use pubky_dispatch_client::testing::Fault;
+
+        let (service, _, old_vault) = fixture::world();
+        let old = service
+            .create_signer_with_joined_apps(
+                old_vault.boxed(),
+                MemoryHost::default().boxed(),
+                ORIGIN.into(),
+                1,
+            )
+            .await
+            .unwrap();
+        let app_id = service.joined_app_ids()[0].clone();
+        old.hand_over_to(app_id, UserConfirmation::ShownAndConfirmed)
+            .await
+            .unwrap();
+        let identity = old.identity().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("new").to_string_lossy().into_owned();
+        let key_vault = fixture::TestVault::empty();
+        let vault = fixture::TestVault::empty();
+        let app_keys = || fixture::TestVault::holding(fixture::app_keys(0)).boxed();
+        let receive = || {
+            hand_over::bind_receiving_sqlite(
+                service.signer_env_factory(),
+                dir.clone(),
+                key_vault.boxed(),
+                vault.boxed(),
+                hand_over::Receiving::receive(service.joined_app_receiving(0).unwrap(), app_keys())
+                    .unwrap(),
+            )
+        };
+
+        service.fail_next(Fault::Unreachable {
+            path: "/handover".into(),
+            after: 0,
+        });
+        assert!(matches!(
+            receive().await.unwrap_err(),
+            TakeOverError::Failed { .. }
+        ));
+        assert!(key_vault.held().is_some(), "the store key was made");
+        let db = std::path::Path::new(&dir).join(DB_FILENAME);
+        assert!(db.exists(), "the database was made");
+        let resumed = hand_over::bind_receiving_sqlite(
+            service.signer_env_factory(),
+            dir.clone(),
+            key_vault.boxed(),
+            vault.boxed(),
+            hand_over::Receiving::resume(identity, app_keys()).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            resumed,
+            TakeOverError::Failed {
+                error: SignerFfiError::Refused {
+                    kind: crate::RefusalKind::NotSetUp,
+                    ..
+                }
+            }
+        ));
+        let new = receive().await.unwrap();
+        assert_eq!(new.status().unwrap(), SignerStatus::Signing);
+        assert_eq!(vault.held(), Some(fixture::SEED.to_vec()));
         shutdown_sqlite_signers(dir).await.unwrap();
     }
 

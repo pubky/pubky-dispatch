@@ -6,8 +6,12 @@
 //! [`Signer::abort_hand_over`] ends it while the Dispatch still holds the version handed over,
 //! and [`Signer::take_back`] takes the identity back from a new signer lost before it proved
 //! it holds the key. `resume` sends an unanswered hand-over again, and finds when it has taken
-//! effect: the key and the records are deleted then, and every call answers
-//! [`SignerFfiError::HandedOver`].
+//! effect: the key and the records are deleted then, and that call, and every later one that
+//! runs a step, answers [`SignerFfiError::HandedOver`]. What the handle answers at once is
+//! what an install another one replaced shows, which keeps its key: `status` is
+//! `SignerStatus::ManagedBy` naming the new install, the identifiers still answer, and
+//! `identity_doc` the last version this install knew. `HandedOver` is what tells the two
+//! apart: the host keeps that the key is gone and shuts the handle down.
 //!
 //! The new signer's side binds a signer to a store as a set-up does:
 //! [`SignerEnvironment::receive_hand_over`] fetches and checks the hand-over and delivers the
@@ -409,9 +413,12 @@ impl SignerEnvironment {
     /// another identity's secret, `InvalidData` for a hand-over that fails its checks,
     /// `RefusalKind::StaleHandOver` when the Dispatch or the Homeserver moved past the
     /// version handed over, and `RefusalKind::TakeOverCancelled` when the delivery lost.
-    /// Anything else, such as a Dispatch that didn't answer, leaves the take-over in the
-    /// store: [`SignerEnvironment::resume_take_over`] goes on with it. A signer call, as
-    /// `open_signer` is.
+    /// The take-over is kept in the store only once the hand-over was fetched and passed
+    /// checks 1 and 2: a failure before then, such as a Dispatch that didn't answer the fetch,
+    /// keeps nothing, and the host calls this again, while
+    /// [`SignerEnvironment::resume_take_over`] answers `RefusalKind::NotSetUp`. Any other
+    /// failure after that leaves the take-over in the store, and `resume_take_over` goes on
+    /// with it. A signer call, as `open_signer` is.
     pub async fn receive_hand_over(
         &self,
         vault: Box<dyn HostVault>,
@@ -429,8 +436,9 @@ impl SignerEnvironment {
     /// already opens as `open_signer` would, with the key `vault` holds. `app_keys_vault` is
     /// as for `receive_hand_over`.
     ///
-    /// Refused with `RefusalKind::NotSetUp` for a store with no records for the identity,
-    /// and `RefusalKind::NotTakingOver` for one whose records hold no take-over; otherwise
+    /// Refused with `RefusalKind::NotSetUp` for a store with no records for the identity, as
+    /// after a receipt that failed before it kept the take-over: receive it again then; and
+    /// `RefusalKind::NotTakingOver` for one whose records hold no take-over; otherwise
     /// as `receive_hand_over`. The certificate is the store's here, so keys of another app
     /// aren't `AppKeys`: they fail to open the hand-over the store holds, and answer
     /// `Failed` with `InvalidData`, the store's records let go and nothing sent.
@@ -453,8 +461,10 @@ impl SignerEnvironment {
     /// `store_dir` (Dispatch wire 3.12). The store key follows
     /// [`SignerEnvironment::create_signer_sqlite`]: a fresh key, stored into
     /// `store_key_vault`, only when that vault is empty and the directory holds no database
-    /// with records. A take-over that fails part way leaves the key and the database:
-    /// [`SignerEnvironment::resume_take_over_sqlite`] goes on with it.
+    /// with records. A take-over that fails part way leaves the key and the database. Once
+    /// the take-over is kept, [`SignerEnvironment::resume_take_over_sqlite`] goes on with it;
+    /// before then the database holds no records for it, `resume_take_over_sqlite` answers
+    /// `RefusalKind::NotSetUp`, and this is called again, with the same key.
     pub async fn receive_hand_over_sqlite(
         &self,
         vault: Box<dyn HostVault>,
@@ -588,11 +598,12 @@ pub(crate) mod tests {
     pub(crate) const ORIGIN: &str = "https://dispatch.example";
     pub(crate) const CONFIRMED: UserConfirmation = UserConfirmation::ShownAndConfirmed;
 
-    /// A host vault in memory, which can fail every call.
+    /// A host vault in memory, which can fail every call, and counts its reads.
     #[derive(Default)]
     pub(crate) struct TestVault {
         held: Mutex<Option<Vec<u8>>>,
         failing: Mutex<bool>,
+        loads: std::sync::atomic::AtomicUsize,
     }
 
     impl TestVault {
@@ -618,6 +629,12 @@ pub(crate) mod tests {
             self.held.lock().unwrap().clone()
         }
 
+        /// How many times the vault was read.
+        #[cfg(feature = "sqlite-store")]
+        pub(crate) fn loads(&self) -> usize {
+            self.loads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
         pub(crate) fn boxed(self: &Arc<Self>) -> Box<dyn HostVault> {
             Box::new(self.clone())
         }
@@ -632,6 +649,7 @@ pub(crate) mod tests {
 
     impl HostVault for Arc<TestVault> {
         fn load(&self) -> Result<Option<Vec<u8>>, VaultFailure> {
+            self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.fail()?;
             Ok(self.held())
         }
@@ -762,6 +780,20 @@ pub(crate) mod tests {
             other => panic!("not handed over: {other:?}"),
         }
         assert_eq!(old_vault.held(), None, "the old install deleted the key");
+        // Until the handle is shut down, what it answers at once is what an install another
+        // one replaced shows: only a call that runs a step answers `HandedOver` again.
+        assert_eq!(
+            old.status().unwrap(),
+            SignerStatus::ManagedBy {
+                install: install.clone()
+            }
+        );
+        assert_eq!(old.identity_doc().await.unwrap().unwrap(), handed);
+        assert!(matches!(
+            old.resume().await.unwrap_err(),
+            SignerFfiError::HandedOver { .. }
+        ));
+        old.shutdown().await.unwrap();
         new.set_record_max_age(Some(60)).await.unwrap();
     }
 
@@ -972,9 +1004,22 @@ pub(crate) mod tests {
     }
 
     /// A vault of the app's keys whose read waits for the test.
-    struct HeldVault {
+    pub(crate) struct HeldVault {
         entered: Arc<tokio::sync::Notify>,
         release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl HeldVault {
+        /// The vault, what tells the test its read has begun, and what lets the read go.
+        pub(crate) fn new() -> (Self, Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>) {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let (release, held) = std::sync::mpsc::channel();
+            let vault = Self {
+                entered: entered.clone(),
+                release: Mutex::new(held),
+            };
+            (vault, entered, release)
+        }
     }
 
     impl HostVault for HeldVault {
@@ -1005,12 +1050,7 @@ pub(crate) mod tests {
         let (old, _) = old_signer(&service, &old_vault, 1).await;
         let app_id = service.joined_app_ids()[0].clone();
         old.hand_over_to(app_id, CONFIRMED).await.unwrap();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let (release, held) = std::sync::mpsc::channel();
-        let app_keys_vault = HeldVault {
-            entered: entered.clone(),
-            release: Mutex::new(held),
-        };
+        let (app_keys_vault, entered, release) = HeldVault::new();
         let store = MemoryHost::default();
         let vault = TestVault::empty();
         let receiving = {
