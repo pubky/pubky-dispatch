@@ -214,11 +214,14 @@ impl HostStore for MemoryHost {
     }
 }
 
+// Only the tests with a scripted service use it.
+#[cfg(feature = "test-fixtures")]
 /// A host whose store the test can change between two calls, as a host that serves its
 /// active store behind one object would: every call goes to the store active at that call.
 #[derive(Clone)]
 pub(crate) struct SwitchingHost(Arc<StdMutex<MemoryHost>>);
 
+#[cfg(feature = "test-fixtures")]
 impl SwitchingHost {
     pub(crate) fn new(active: &MemoryHost) -> Self {
         Self(Arc::new(StdMutex::new(active.clone())))
@@ -237,6 +240,7 @@ impl SwitchingHost {
     }
 }
 
+#[cfg(feature = "test-fixtures")]
 impl HostStore for SwitchingHost {
     fn store_id(&self) -> Result<String, StoreFailure> {
         self.active().store_id()
@@ -272,9 +276,13 @@ impl HostStore for SwitchingHost {
     }
 }
 
+// Only the tests with a scripted service use it.
+#[cfg(feature = "test-fixtures")]
 /// What a [`LoadHook`] runs.
 type Hook = Box<dyn FnOnce() + Send>;
 
+// Only the tests with a scripted service use it.
+#[cfg(feature = "test-fixtures")]
 /// A vault holding `seed` that runs the action the test set, once, at its next read.
 #[derive(Clone)]
 pub(crate) struct LoadHook {
@@ -282,6 +290,7 @@ pub(crate) struct LoadHook {
     then: Arc<StdMutex<Option<Hook>>>,
 }
 
+#[cfg(feature = "test-fixtures")]
 impl LoadHook {
     pub(crate) fn new(seed: [u8; 32]) -> Self {
         Self {
@@ -299,6 +308,7 @@ impl LoadHook {
     }
 }
 
+#[cfg(feature = "test-fixtures")]
 impl crate::HostVault for LoadHook {
     fn load(&self) -> Result<Option<Vec<u8>>, crate::VaultFailure> {
         let action = self.then.lock().unwrap().take();
