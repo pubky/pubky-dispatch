@@ -45,9 +45,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use super::SignerEnv;
 use super::clients::{RequestClient, Target};
-use super::key_recovery::{
-    Found, KeyRecoveryConfirmed, KeyRecoveryKind, RestoreConfirmed, revoked_for_good,
-};
+use super::key_recovery::{Found, KeyRecoveryConfirmed, RestoreConfirmed, verified_removals};
 use super::{Signer, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
@@ -1107,8 +1105,8 @@ impl Signer {
         let (first, published) = self
             .check_restore(&view, answer.identity.as_ref(), local.as_ref())
             .await?;
-        let (view, earlier) =
-            self.keeping_verified_removals(view, &answer, local.as_ref(), published.as_ref())?;
+        let (view, kept_earlier) =
+            self.keeping_verified_removals(view, local.as_ref(), published.as_ref());
         // Verified by `check_restore`: the backup's version or the one before it.
         let held = answer
             .identity
@@ -1123,7 +1121,7 @@ impl Signer {
             held.as_ref(),
             true,
         )?;
-        state.earlier_distrust.extend(earlier);
+        state.earlier_distrust.extend(kept_earlier);
         let kept = local.as_ref().and_then(|local| local.state.as_ref());
         // A backup written mid-recovery holds the recovery's version, which the service it
         // names doesn't hold yet: the recovery is in progress again, delivered first, and
@@ -1589,7 +1587,7 @@ impl Signer {
     /// `view`, the backup a restore takes, keeping every removal a verified source shows: the
     /// backup itself, the published copy `published`, and in place the store's own records and
     /// copies (Dispatch spec 12.2, 12.8). These are the sources a recovery with the key alone
-    /// takes its removals from, by the same rule ([`revoked_for_good`]). An app the backup's
+    /// takes its removals from, by the same rule ([`verified_removals`]). An app the backup's
     /// version lists that one of them removed or revoked is revoked again, from the earliest
     /// time any of them picked. For an app that version removes, an earlier time picked than
     /// its `removed` entry's is returned, for the version signed next.
@@ -1601,10 +1599,9 @@ impl Signer {
     fn keeping_verified_removals(
         &self,
         mut view: BackupView,
-        answer: &AppsAnswer,
         local: Option<&RestoreLocal>,
         published: Option<&IdentityDoc>,
-    ) -> Result<(BackupView, Vec<RemovedApp>)> {
+    ) -> (BackupView, Vec<RemovedApp>) {
         let doc = view.identity_doc.clone();
         let fresh;
         let kept = match local.and_then(|local| local.state.as_ref()) {
@@ -1623,14 +1620,7 @@ impl Signer {
             })
             .chain(published)
             .collect();
-        let (revoked, picked) = revoked_for_good(
-            &doc,
-            &copies,
-            Some(&view),
-            kept,
-            answer,
-            KeyRecoveryKind::AtService,
-        )?;
+        let (revoked, picked) = verified_removals(&doc, &copies, Some(&view), kept);
         for app in revoked
             .into_iter()
             .filter(|app| doc.listed_cert(app).is_some())
@@ -1659,7 +1649,7 @@ impl Signer {
                 earlier.push(time);
             }
         }
-        Ok((view, earlier))
+        (view, earlier)
     }
 
     /// Write the backup a restore owes, holding the newest version, once its delivery has won

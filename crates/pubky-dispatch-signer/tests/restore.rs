@@ -2269,3 +2269,37 @@ async fn test_restore_lists_an_app_no_verified_copy_removes() {
     assert!(doc.listed_cert(&id).is_some());
     assert!(!world.dispatch.app(&id).departed);
 }
+
+#[tokio::test]
+async fn test_restore_takes_no_removal_from_the_dispatch_for_apps_no_copy_lists() {
+    // The Dispatch shows many App IDs revoked or departed that no copy lists or removes. The
+    // restore takes the service's word only for apps the backup's version lists, as before:
+    // nothing new is revoked, the listed apps stay, and the restore isn't refused.
+    let world = World::new();
+    let (mut old, _) = world.enrolled().await;
+    let (a, b) = two_joined(&world, &mut old).await;
+    drop(old);
+    let unknown: Vec<[u8; 16]> = (0..200u8).map(|i| [i; 16]).collect();
+    for (i, id) in unknown.iter().enumerate() {
+        if i % 2 == 0 {
+            world.dispatch.revoke(*id).unwrap();
+        } else {
+            world.dispatch.leave(*id).unwrap();
+        }
+    }
+    let mut signer = restored(&world).await.unwrap();
+    assert!(
+        !signer
+            .alerts()
+            .iter()
+            .any(|alert| matches!(alert, Alert::RevocationPending { .. }))
+    );
+    signer.complete_removals().await.unwrap();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert!(doc.listed_cert(&a.keys.app_id_bytes()).is_some());
+    assert!(doc.listed_cert(&b.keys.app_id_bytes()).is_some());
+    assert!(doc.body().removed.is_empty());
+    let kept = world.backup();
+    assert_eq!(kept.identity_doc().hash(), doc.hash());
+    assert!(!unknown.iter().any(|id| kept.revoked_apps().contains(id)));
+}

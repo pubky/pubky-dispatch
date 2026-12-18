@@ -1998,11 +1998,11 @@ fn unknown_in(signed: &serde_json::Value, read: &serde_json::Value) -> bool {
 }
 
 /// The App IDs revoked for good, ascending, and the earliest time picked to distrust each
-/// listed one from (Dispatch spec 12.2, 12.8): every copy's `removed`, the backup's revoked
-/// App IDs and picked times, the records `kept`, and the IDs the Dispatch shows revoked,
-/// departed, or kept with no record of an app, that `copy` neither lists nor removes, as many
-/// as a move's enrollment carrying `copy` can still hold.
-pub(super) fn revoked_for_good(
+/// listed one from (Dispatch spec 12.2, 12.8): the removals [`verified_removals`] gathers,
+/// and the IDs the Dispatch shows revoked, departed, or kept with no record of an app, that
+/// `copy` neither lists nor removes, as many as a move's enrollment carrying `copy` can still
+/// hold.
+fn revoked_for_good(
     copy: &IdentityDoc,
     docs: &[&IdentityDoc],
     backed_up: Option<&BackupView>,
@@ -2010,6 +2010,46 @@ pub(super) fn revoked_for_good(
     answer: &AppsAnswer,
     kind: KeyRecoveryKind,
 ) -> Result<(Vec<[u8; 16]>, Vec<RemovedApp>)> {
+    let listed = |app: &[u8; 16]| copy.listed_cert(app).is_some();
+    let (mut revoked, picked) = verified_removals(copy, docs, backed_up, kept);
+    let mut extras: Vec<[u8; 16]> = answer
+        .apps
+        .iter()
+        .filter(|s| !listed(&s.app_id) && !revoked.contains(&s.app_id))
+        .filter(|s| {
+            s.revoked_at.is_some()
+                || s.departed_at.is_some()
+                || (!s.current && s.record_cert.is_none() && s.last_seen.is_none())
+        })
+        .map(|s| s.app_id)
+        .collect();
+    extras.sort_unstable();
+    extras.dedup();
+    let mut carried: Vec<[u8; 16]> = revoked
+        .iter()
+        .copied()
+        .chain(copy.body().apps.iter().map(|a| a.app_id))
+        .collect();
+    carried.sort_unstable();
+    carried.dedup();
+    extras.truncate(enrollment_room(copy, &carried, &extras, kind)?);
+    revoked.extend(extras);
+    revoked.sort_unstable();
+    revoked.dedup();
+    Ok((revoked, picked))
+}
+
+/// The App IDs every verified source shows revoked for good, unsorted and possibly repeated,
+/// and the earliest time picked to distrust each one `copy` lists or removes from (Dispatch
+/// spec 12.2, 12.8): every copy's `removed`, the backup's revoked App IDs and picked times,
+/// and the records `kept`. Each source is a document the identity key signed or the
+/// install's own records: nothing else removes an app.
+pub(super) fn verified_removals(
+    copy: &IdentityDoc,
+    docs: &[&IdentityDoc],
+    backed_up: Option<&BackupView>,
+    kept: &SignerState,
+) -> (Vec<[u8; 16]>, Vec<RemovedApp>) {
     let listed = |app: &[u8; 16]| copy.listed_cert(app).is_some();
     let mut revoked: Vec<[u8; 16]> = kept.tombstones.clone();
     let mut times: Vec<RemovedApp> = kept
@@ -2043,31 +2083,7 @@ pub(super) fn revoked_for_good(
             None => picked.push(time),
         }
     }
-    let mut extras: Vec<[u8; 16]> = answer
-        .apps
-        .iter()
-        .filter(|s| !listed(&s.app_id) && !revoked.contains(&s.app_id))
-        .filter(|s| {
-            s.revoked_at.is_some()
-                || s.departed_at.is_some()
-                || (!s.current && s.record_cert.is_none() && s.last_seen.is_none())
-        })
-        .map(|s| s.app_id)
-        .collect();
-    extras.sort_unstable();
-    extras.dedup();
-    let mut carried: Vec<[u8; 16]> = revoked
-        .iter()
-        .copied()
-        .chain(copy.body().apps.iter().map(|a| a.app_id))
-        .collect();
-    carried.sort_unstable();
-    carried.dedup();
-    extras.truncate(enrollment_room(copy, &carried, &extras, kind)?);
-    revoked.extend(extras);
-    revoked.sort_unstable();
-    revoked.dedup();
-    Ok((revoked, picked))
+    (revoked, picked)
 }
 
 /// How many of `extras`, the first ones, a move's enrollment carrying `copy` and the App IDs
