@@ -1105,8 +1105,20 @@ impl Signer {
         let first = self
             .check_restore(&view, answer.identity.as_ref(), local.as_ref())
             .await?;
-        let mut state =
-            self.rebuilt_records(&view, &answer, service.clone(), local.as_ref(), true)?;
+        // Verified by `check_restore`: the backup's version or the one before it.
+        let held = answer
+            .identity
+            .as_ref()
+            .map(|signed| IdentityDoc::verify(signed, &identity))
+            .transpose()?;
+        let mut state = self.rebuilt_records(
+            &view,
+            &answer,
+            service.clone(),
+            local.as_ref(),
+            held.as_ref(),
+            true,
+        )?;
         let kept = local.as_ref().and_then(|local| local.state.as_ref());
         // A backup written mid-recovery holds the recovery's version, which the service it
         // names doesn't hold yet: the recovery is in progress again, delivered first, and
@@ -1221,12 +1233,18 @@ impl Signer {
     /// caller sets `newest`; the version naming this install is owed. With `epochs_bound`,
     /// local epochs past the one after `view`'s refuse it as stale; a provider loss, which
     /// builds on the highest copy there is, keeps them as its floor instead.
+    ///
+    /// `held` is the copy the Dispatch of `service` is known to hold, verified: `view`'s
+    /// version or the one it builds on. A revocation of an app neither lists is done, and its
+    /// alerts go (Dispatch spec 12.2). Any other copy, the Homeserver's, a backup's, or one of
+    /// a lost generation, is no proof of that, and is never passed here.
     pub(super) fn rebuilt_records(
         &self,
         view: &BackupView,
         answer: &AppsAnswer,
         service: Service,
         local: Option<&RestoreLocal>,
+        held: Option<&IdentityDoc>,
         epochs_bound: bool,
     ) -> Result<SignerState> {
         let doc = &view.identity_doc;
@@ -1293,6 +1311,17 @@ impl Signer {
                     state.revoking.push(carried.clone());
                 }
             }
+        }
+        // An app `view`'s version lists and the one before it doesn't is one that version adds,
+        // which the Dispatch never removed: only one neither lists is done.
+        if let Some(held) = held {
+            state.alerts.retain(|alert| match alert {
+                Alert::RevocationPending { app_id, .. }
+                | Alert::RevocationUnconfirmed { app_id } => {
+                    held.listed_cert(app_id).is_some() || doc.listed_cert(app_id).is_some()
+                }
+                _ => true,
+            });
         }
         Ok(state)
     }

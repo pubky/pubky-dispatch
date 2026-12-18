@@ -17,12 +17,12 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::records::AppRequestStep;
 use pubky_dispatch_core::records::{
-    IDENTITY_PATH, IdentityDoc, Limits, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords,
-    app_record_path,
+    IDENTITY_PATH, IdentityDoc, Limits, RemovedApp, SIGNER_BACKUP_PATH, SignerBackup,
+    SignerRecords, app_record_path,
 };
 use pubky_dispatch_signer::{
-    Alert, BackupFound, CertChange, KeyRecoveryConfirmed, Refusal, Signer, SignerError,
-    SignerStatus, UserConfirmed,
+    Alert, AppStanding, BackupFound, CertChange, KeyRecoveryConfirmed, Refusal, Signer,
+    SignerError, SignerStatus, UserConfirmed,
 };
 
 fn confirmed() -> UserConfirmed {
@@ -1849,11 +1849,186 @@ async fn test_restore_keeps_a_revocation_alert_when_its_removal_meets_a_rollback
     );
 }
 
+/// `a`'s revocation is asked for while the Dispatch can't be reached, and these records are
+/// kept. Later the version removing `a` is delivered and backed up. Returns the kept records,
+/// the records that delivered the removal, and `a`'s App ID; opened, the kept records still
+/// show the alert.
+async fn kept_over_a_delivered_removal(
+    world: &World,
+) -> (Arc<MemoryStore>, Arc<MemoryStore>, [u8; 16]) {
+    let (mut signer, memory) = world.enrolled().await;
+    let (a, _) = two_joined(world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    drop(signer);
+    let kept = records_copy(world, &memory);
+    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
+        .await
+        .unwrap();
+    signer.run_due().await.unwrap();
+    drop(signer);
+    let removal = world.dispatch.identity_doc().unwrap();
+    assert!(removal.listed_cert(&id).is_none());
+    assert_eq!(world.backup().identity_doc().signed(), removal.signed());
+    let signer = Signer::open(world.env(kept.clone()), world.keyring())
+        .await
+        .unwrap();
+    assert!(revocation_alert(&signer, &id));
+    (kept, memory, id)
+}
+
+/// Whether `signer` holds an alert that `id`'s revocation is pending or unconfirmed.
+fn revocation_alert(signer: &Signer, id: &[u8; 16]) -> bool {
+    signer.alerts().iter().any(|a| {
+        matches!(a, Alert::RevocationPending { app_id, .. }
+            | Alert::RevocationUnconfirmed { app_id } if app_id == id)
+    })
+}
+
+/// `signer` shows `id` removed and no alert about its revocation, and so do its records
+/// `store` when opened again.
+async fn assert_removed_without_an_alert(
+    world: &World,
+    signer: Signer,
+    store: &Arc<MemoryStore>,
+    id: &[u8; 16],
+) {
+    let check = |signer: &Signer| {
+        let apps = signer.apps().unwrap();
+        let app = apps.iter().find(|app| app.app_id == *id).unwrap();
+        assert_eq!(app.standing, AppStanding::Removed);
+        assert!(!revocation_alert(signer, id), "{:?}", signer.alerts());
+    };
+    check(&signer);
+    drop(signer);
+    let signer = Signer::open(world.env(store.clone()), world.keyring())
+        .await
+        .unwrap();
+    check(&signer);
+}
+
 #[tokio::test]
 async fn test_restore_settles_a_revocation_alert_the_dispatch_completed() {
     // As above, but the version removing `a` was delivered before the kept records are
     // restored: the Dispatch's verified copy carries the removal, so the revocation is done,
     // and its alert goes and stays gone (Dispatch spec 12.2).
+    let world = World::new();
+    let (kept, _, id) = kept_over_a_delivered_removal(&world).await;
+    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
+        .await
+        .unwrap();
+    signer.restore(confirmed()).await.unwrap();
+    assert!(!revocation_alert(&signer, &id), "{:?}", signer.alerts());
+    signer.run_due().await.unwrap();
+    assert!(!revocation_alert(&signer, &id), "{:?}", signer.alerts());
+    drop(signer);
+    let signer = Signer::open(world.env(kept), world.keyring())
+        .await
+        .unwrap();
+    assert!(!revocation_alert(&signer, &id), "{:?}", signer.alerts());
+}
+
+#[tokio::test]
+async fn test_restore_settles_a_revocation_alert_when_its_own_version_isnt_delivered() {
+    // The same, but the restore's own version can't reach the Dispatch: the copy the restore
+    // verified already carries the removal, so the alert goes with the restored records, not
+    // with a later delivery (Dispatch spec 12.2).
+    let world = World::new();
+    let (kept, _, id) = kept_over_a_delivered_removal(&world).await;
+    let removal = world.dispatch.identity_doc().unwrap();
+    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.restore(confirmed()).await.unwrap_err();
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        removal.signed()
+    );
+    assert_removed_without_an_alert(&world, signer, &kept, &id).await;
+}
+
+#[tokio::test]
+async fn test_restore_with_the_key_alone_settles_a_revocation_alert_the_dispatch_completed() {
+    // The backup is gone, and the kept records are recovered in place with the key alone at
+    // the same service. The copy the recovery builds on, the Dispatch's, carries the removal:
+    // the alert goes with the recovered records, though the recovery's version can't reach
+    // the Dispatch (Dispatch spec 12.2, 12.8).
+    let world = World::new();
+    let (kept, _, id) = kept_over_a_delivered_removal(&world).await;
+    let removal = world.dispatch.identity_doc().unwrap();
+    world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH);
+    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
+        .await
+        .unwrap();
+    let shown = signer.survey_key_recovery().await.unwrap();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        removal.signed()
+    );
+    assert_removed_without_an_alert(&world, signer, &kept, &id).await;
+}
+
+#[tokio::test]
+async fn test_restore_settles_a_revocation_alert_when_the_dispatch_holds_the_backups_predecessor() {
+    // After the removal, a change of settings is backed up but not delivered: the backup is
+    // one version ahead, and the Dispatch holds the removal it builds on. Neither lists `a`,
+    // so the revocation is done, though the backup's version can't reach the Dispatch
+    // (Dispatch spec 12.2; Dispatch wire 3.13).
+    let world = World::new();
+    let (kept, memory, id) = kept_over_a_delivered_removal(&world).await;
+    let removal = world.dispatch.identity_doc().unwrap();
+    let mut other = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    other.set_record_max_age(Some(60)).await.unwrap_err();
+    drop(other);
+    assert_eq!(world.backup().prev(), Some(removal.hash()));
+    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.restore(confirmed()).await.unwrap_err();
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        removal.signed()
+    );
+    assert_removed_without_an_alert(&world, signer, &kept, &id).await;
+}
+
+#[tokio::test]
+async fn test_restore_settles_a_revocation_alert_another_install_completed_at_a_later_generation() {
+    // `a`'s revocation is pending in the kept records. Another install signs the next
+    // generation without `a`, and the Dispatch, the Homeserver and the backup hold it. The
+    // kept records restore from it, and their own version can't reach the Dispatch: the
+    // Dispatch's verified copy removes `a`, so the alert goes (Dispatch spec 12.2).
     let world = World::new();
     let (mut signer, memory) = world.enrolled().await;
     let (a, _) = two_joined(&world, &mut signer).await;
@@ -1863,34 +2038,48 @@ async fn test_restore_settles_a_revocation_alert_the_dispatch_completed() {
         after: 0,
     });
     signer.revoke(id, None, confirmed()).await.unwrap_err();
+    assert!(revocation_alert(&signer, &id));
+    let listing = signer.identity_doc().unwrap().unwrap();
+    assert!(listing.listed_cert(&id).is_some());
     drop(signer);
-    let kept = records_copy(&world, &memory);
-    let mut signer = Signer::open(world.env(memory), world.keyring())
+    let mut body = listing.body().clone();
+    body.version += 1;
+    body.recovery_from = Some(body.generation);
+    body.generation += 1;
+    body.signer = [7; 16];
+    body.apps.retain(|app| app.app_id != id);
+    body.removed.push(RemovedApp {
+        app_id: id,
+        distrust_from: START_MS,
+    });
+    let theirs = IdentityDoc::sign(&world.key, body).unwrap();
+    let held = world.backup();
+    let records = SignerRecords::new(
+        IdentityKey::from_secret(SECRET),
+        theirs.clone(),
+        held.account_created(),
+        &[],
+        held.certs(),
+        Limits::default(),
+        &[],
+        None,
+    )
+    .unwrap();
+    let backup = serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap();
+    everywhere(&world, &theirs, backup);
+    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
         .await
         .unwrap();
-    signer.run_due().await.unwrap();
-    drop(signer);
-    let removal = world.dispatch.identity_doc().unwrap();
-    assert!(removal.listed_cert(&id).is_none());
-    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
-        .await
-        .unwrap();
-    let pending = |signer: &Signer| {
-        signer.alerts().iter().any(|a| {
-            matches!(a, Alert::RevocationPending { app_id, .. }
-                | Alert::RevocationUnconfirmed { app_id } if *app_id == id)
-        })
-    };
-    assert!(pending(&signer));
-    signer.restore(confirmed()).await.unwrap();
-    assert!(!pending(&signer), "{:?}", signer.alerts());
-    signer.run_due().await.unwrap();
-    assert!(!pending(&signer), "{:?}", signer.alerts());
-    drop(signer);
-    let signer = Signer::open(world.env(kept), world.keyring())
-        .await
-        .unwrap();
-    assert!(!pending(&signer), "{:?}", signer.alerts());
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.restore(confirmed()).await.unwrap_err();
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        theirs.signed()
+    );
+    assert_removed_without_an_alert(&world, signer, &memory, &id).await;
 }
 
 #[tokio::test]
