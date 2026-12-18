@@ -376,7 +376,7 @@ It prints JSON lines: one object per line that needs attention (every one with `
 
 ### Changing the service key
 
-`pubky-dispatch change-service-key` changes the service key (Dispatch spec 12.5). The outgoing key is kept in `earlier/`: each account goes on being answered with the key its newest `identity.json` names, its proofs and heads with it, for as long as it needs, and its webhooks go on. An account moves to the new key when its signer enrolls again, which answers with the new key, and delivers the next generation naming it, without `recovery_from`, and naming the outgoing key in `service_keys` for the proofs the account keeps (Dispatch wire 3.3, 7.4.2). The account keeps everything: its creation, state, sequence, chain, cursors, unread entries and kept proofs; its later items, proofs and heads are the new key's, and its mark takes the new key once the delivery is durable (Dispatch wire 7.3, Table 3). Telling signers to follow is outside the service.
+`pubky-dispatch change-service-key` changes the service key (Dispatch spec 12.5). The outgoing key is kept in `earlier/`: each account goes on being answered with the key its newest `identity.json` names, its proofs and heads with it, for as long as it needs, and its webhooks go on. An account moves to the new key when its signer enrolls again, which answers with the new key, and delivers the next generation naming it, with the `recovery_from` of the version before it (null, or the generation an earlier loss declared lost: a `recovery_from` naming the generation that ends declares that generation lost instead), and naming the outgoing key in `service_keys` for the proofs the account keeps (Dispatch wire 3.3, 7.4.2). The account keeps everything: its creation, state, sequence, chain, cursors, unread entries and kept proofs; its later items, proofs and heads are the new key's, and its mark takes the new key once the delivery is durable (Dispatch wire 7.3, Table 3). Telling signers to follow is outside the service.
 
 To change it:
 
@@ -386,7 +386,13 @@ To change it:
 4. Back up the key store's service keys again, and start the service.
 5. Watch the accounts move with `pubky-dispatch check-marks --all`: its summary lists, for each service key, how many accounts name it in their newest `identity.json` (`documents`) and how many marks hold it (`marks`), and each line names the account's `named_key` and `mark_key`.
 
-Each step is durable before the next: the next key is written to `next-service-key`, the current one is copied to `earlier/`, and `next-service-key` is renamed onto `service-key`. A crash or a failure before the rename leaves `next-service-key` in place; the service then refuses to start, and running the command again finishes the change with the same next key. Once the command has printed the new key the change is done: running it again changes the key once more.
+Each step is durable before the next: the next key is written to `next-service-key`, the current one is copied to `earlier/`, and `next-service-key` is renamed onto `service-key`. What a crash or a failure leaves depends on how far the change got:
+
+- Before `next-service-key` is durable, nothing changed: the service starts with its key, and the command, run again, starts the change afresh with another next key.
+- From then until the rename is durable, `next-service-key` stays: the service refuses to start, with `a service key change is unfinished: run change-service-key again`, and running the command again finishes the change with the same next key.
+- Once the rename is durable, the change is done, whether or not the command printed the key: the service starts with the new key. The command prints the key only then.
+
+If the command printed nothing, run `pubky-dispatch check-marks` before running it again: its summary's `service_keys` lists the current key first. Running the command after a finished change changes the key once more.
 
 Keep an earlier key while anything names it: an account whose newest `identity.json` names it, or whose mark holds it, is answered with it until it follows (Dispatch spec 12.5; wire 7.3, Table 2). Nothing in the service drops one. To drop one:
 

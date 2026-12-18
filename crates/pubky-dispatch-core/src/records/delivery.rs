@@ -446,6 +446,38 @@ mod tests {
     }
 
     #[test]
+    fn test_delivery_generation_change_after_a_loss() {
+        // After a loss at 2 (`recovery_from: 1`), the next generation in place is a key change
+        // when it keeps `recovery_from: 1`, and a loss of 2 when it names 2; dropping the
+        // field, or naming another generation, is no change the rules allow (Dispatch wire
+        // 3.3).
+        let mut held = body(2);
+        held.generation = 2;
+        held.recovery_from = Some(1);
+        let held = sign(held);
+        let at = account(Some(&held));
+        let mut next = body(3);
+        next.generation = 3;
+        next.inbox.service_key = [9; 32];
+        for (recovery_from, change) in [
+            (Some(1), Ok(GenerationChange::KeyRotation)),
+            (Some(2), Ok(GenerationChange::ProviderLoss)),
+            (None, Err(())),
+            (Some(0), Err(())),
+        ] {
+            next.recovery_from = recovery_from;
+            let answer = check_delivery(&at, &sign(next.clone()), Some(&held.hash()));
+            match change {
+                Ok(change) => assert_eq!(answer, Ok(Delivery::New(Some(change)))),
+                Err(()) => assert!(
+                    matches!(answer, Err(DeliveryRefusal::BadRequest(_))),
+                    "{recovery_from:?} {answer:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
     fn test_delivery_generation_changes() {
         let v1 = sign(body(1));
         let mut next = body(2);

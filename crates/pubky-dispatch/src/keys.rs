@@ -506,8 +506,9 @@ impl FileKeyStore {
     /// 2. the current key is written to `earlier/`;
     /// 3. `next-service-key` is renamed onto `service-key`.
     ///
-    /// Until step 3 lands, the store refuses to open, and running the change again finishes
-    /// it with the same next key. After it, the change is done.
+    /// A crash before step 1 is durable changes nothing. From then until step 3 is durable,
+    /// the store refuses to open, and running the change again finishes it with the same
+    /// next key. After it, the change is done, and the new key is returned only then.
     pub fn change_key(
         root: impl AsRef<Path>,
         _lock: &KeyDirLock,
