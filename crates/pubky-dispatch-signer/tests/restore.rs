@@ -1710,3 +1710,68 @@ async fn test_restore_delivering_anothers_open_reduction_first_beside_a_revocati
         signer.alerts()
     );
 }
+
+/// A copy of the signer's records in `store`, as a device restored from an older copy holds.
+fn records_copy(world: &World, store: &MemoryStore) -> Arc<MemoryStore> {
+    use pubky_dispatch_client::store::{StateStore, WriteBatch};
+    let ns = pubky_dispatch_signer::state::signer_namespace(&world.key.public());
+    let copy = Arc::new(MemoryStore::new());
+    let mut batch = WriteBatch::new();
+    for (key, value) in store.scan(&ns, b"", None, u32::MAX).unwrap() {
+        batch.put(&ns, key, value).unwrap();
+    }
+    copy.commit(batch).unwrap();
+    copy
+}
+
+#[tokio::test]
+async fn test_restore_keeps_a_revocation_alert_while_its_removal_is_delivered_first() {
+    // `a`'s revocation is asked for while the Dispatch can't be reached, and these records
+    // are kept. Later the revocation is taken, and the version removing `a` backed up but
+    // not delivered. Restored in place over the kept records, that version goes first, and
+    // its delivery fails before reaching the Dispatch: it isn't taken, so the alert about `a`
+    // stays (Dispatch spec 12.2).
+    let world = World::new();
+    let (mut signer, memory) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    let listing = signer.identity_doc().unwrap().unwrap();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    drop(signer);
+    let kept = records_copy(&world, &memory);
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.run_due().await.unwrap_err();
+    drop(signer);
+    assert!(world.dispatch.app(&id).departed);
+    assert!(world.backup().identity_doc().listed_cert(&id).is_none());
+    let mut signer = Signer::open(world.env(kept), world.keyring())
+        .await
+        .unwrap();
+    let pending = |signer: &Signer| {
+        signer
+            .alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::RevocationPending { app_id, .. } if *app_id == id))
+    };
+    assert!(pending(&signer));
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.restore(confirmed()).await.unwrap_err();
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        listing.signed()
+    );
+    assert!(pending(&signer), "{:?}", signer.alerts());
+}

@@ -618,19 +618,23 @@ impl Signer {
     /// was asked for: a closing this install signed on its own newest version, sent first or
     /// again with the same document (Dispatch wire 3.8). A restore's delivery is none until it
     /// has won and its backup is written: the backup's version and the version on it are
-    /// another install's records until then (Dispatch wire 3.13).
+    /// another install's records until then (Dispatch wire 3.13). Nor is a recovery's version,
+    /// of the next generation: the revocations go to its service once it lands (Dispatch spec
+    /// 12.6 step 1).
     fn closes_for_a_revocation(&self, doc: &SignedDoc, prev: Option<[u8; 32]>) -> Result<bool> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(false);
         };
-        if self.state.backup_owed
+        let closing = crate::state::stored_identity(doc, &self.state.identity)?;
+        if self.state.recovering
+            || closing.generation() != newest.generation()
+            || self.state.backup_owed
             || newest.body().signer != self.state.install
             || prev != Some(newest.hash())
             || self.check_named().is_err()
         {
             return Ok(false);
         }
-        let closing = crate::state::stored_identity(doc, &self.state.identity)?;
         Ok(self.owed_in(&newest)?.iter().any(|app| {
             closing.listed_cert(app).is_some()
                 && self.state.revoking.iter().any(|r| &r.app_id == app)
@@ -1426,7 +1430,7 @@ impl Signer {
                 .alerts
                 .retain(|a| !matches!(a, Alert::FirstEnrollmentHeld { .. }));
         }
-        state.settle_revocation_alerts();
+        state.settle_revocation_alerts(flow.as_ref());
         state.number_alerts(&self.state);
         if flow.is_none() {
             // A flow that ended without its version delivered leaves no certificate or claim.

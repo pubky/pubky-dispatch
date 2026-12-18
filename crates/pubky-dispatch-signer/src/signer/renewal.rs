@@ -598,12 +598,18 @@ impl Signer {
             })
     }
 
-    /// Whether `doc` renews an app that has been cut off locally (Dispatch spec 3.2, 12.2).
+    /// Whether `doc` renews an app that has been cut off locally (Dispatch spec 3.2, 12.2). A
+    /// recovery's version, of the next generation, is none: it carries what its base listed,
+    /// is delivered as signed, and the revocations asked for meanwhile complete at the
+    /// service once it lands (Dispatch spec 12.6 step 1).
     pub(super) fn renewal_doc_cut_off(&self, doc: &SignedDoc) -> Result<bool> {
         let pending = crate::state::stored_identity(doc, &self.state.identity)?;
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(false);
         };
+        if self.state.recovering || pending.generation() != newest.generation() {
+            return Ok(false);
+        }
         Ok(pending.body().apps.iter().any(|app| {
             newest.listed_cert(&app.app_id) != Some(app.cert) && self.cut_off(&app.app_id)
         }))

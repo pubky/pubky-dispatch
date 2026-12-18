@@ -4726,3 +4726,103 @@ async fn test_provider_loss_nearly_full_document_with_longer_origin_succeeds_and
     );
     drop(store);
 }
+
+/// An enrolled signer with an app approved, whose renewal is in flight: signed and backed
+/// up, its delivery's answer lost, the service holding it with `landed`, not otherwise.
+/// Returns the signer, its store, and the app's App ID.
+async fn renewal_in_flight(world: &World, landed: bool) -> (Signer, Arc<MemoryStore>, [u8; 16]) {
+    let store = Arc::new(MemoryStore::new());
+    let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    signer.resume().await.unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    world.dispatch.fail_next(if landed {
+        Fault::LoseAnswer {
+            path: "/identity".into(),
+        }
+    } else {
+        Fault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        }
+    });
+    signer
+        .renew(
+            id,
+            pubky_dispatch_signer::CertChange {
+                scopes: None,
+                expires_at: Some(world.clock.now_ms() + 400 * 86_400_000),
+            },
+        )
+        .await
+        .unwrap_err();
+    (signer, store, id)
+}
+
+#[tokio::test]
+async fn test_provider_loss_delivers_its_version_beside_a_revoked_renewed_app_at_a_new_service() {
+    // The recovery is built on a renewal in flight, and its delivery fails. The renewed app
+    // is revoked meanwhile. The recovery's version is no cut-off renewal: resuming delivers it
+    // as signed at the new service, which can't answer `GET /apps` before it, and the next
+    // run completes the revocation there (Dispatch spec 12.6 step 1, 12.2).
+    let world = World::new();
+    let (signer, store, id) = renewal_in_flight(&world, false).await;
+    drop(signer);
+    let (service, router) = new_service(&world);
+    router.remove(DISPATCH_ORIGIN);
+    let mut signer = reopened(&world, store, &router, notes()).await;
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    let recovery = world.backup().identity_doc().clone();
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    signer.resume().await.unwrap();
+    assert_eq!(service.identity_doc().unwrap().signed(), recovery.signed());
+    signer.run_due().await.unwrap();
+    let held = service.identity_doc().unwrap();
+    assert_eq!(held.generation(), recovery.generation());
+    assert!(held.listed_cert(&id).is_none(), "revoked after it landed");
+    assert!(service.app(&id).departed);
+    assert_eq!(signer.status(), SignerStatus::Signing);
+}
+
+#[tokio::test]
+async fn test_provider_loss_delivers_its_version_beside_a_revoked_renewed_app_at_the_same_service()
+{
+    // The renewal landed at the service, its answer lost, and the recovery declared at that
+    // same service is built on it; its delivery fails, and the renewed app is revoked
+    // meanwhile. Resuming delivers the recovery's version as signed, with no records-behind
+    // stop over its own base, and the next run completes the revocation (Dispatch spec
+    // 12.6 step 1, 12.2).
+    let world = World::new();
+    let (mut signer, _, id) = renewal_in_flight(&world, true).await;
+    world.dispatch.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .declare_provider_loss(DISPATCH_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    let recovery = world.backup().identity_doc().clone();
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    signer.resume().await.unwrap();
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        recovery.signed()
+    );
+    signer.run_due().await.unwrap();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert_eq!(held.generation(), recovery.generation());
+    assert!(held.listed_cert(&id).is_none(), "revoked after it landed");
+    assert!(world.dispatch.app(&id).departed);
+    assert_eq!(signer.status(), SignerStatus::Signing);
+}

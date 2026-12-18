@@ -695,9 +695,16 @@ impl SignerState {
     /// line with the Dispatch these records send to now, as after a restore at another
     /// service or an adopted copy of a later generation. Once the Dispatch accepted a version
     /// that no longer lists the app, the revocation is done: its alerts go (Dispatch spec
-    /// 12.2).
-    pub(crate) fn settle_revocation_alerts(&mut self) {
-        let accepted = self.newest_doc().ok().flatten();
+    /// 12.2). A newest version that `flow` still delivers, as a restore's first delivery, isn't
+    /// accepted yet: its alerts stay.
+    pub(crate) fn settle_revocation_alerts(&mut self, flow: Option<&Flow>) {
+        let delivering =
+            |newest: &Newest| matches!(flow, Some(Flow::Deliver { doc, .. }) if doc == &newest.doc);
+        let accepted = if self.newest.as_ref().is_some_and(delivering) {
+            None
+        } else {
+            self.newest_doc().ok().flatten()
+        };
         let done = |app_id: &[u8; 16]| {
             accepted
                 .as_ref()
