@@ -1486,6 +1486,9 @@ impl Signer {
             .chain(doc.body().removed.iter().map(|r| r.app_id))
             .collect();
         keep_found_removals(&mut state, doc, &found, &view.pending_distrust);
+        // In App ID order, as a restore has always kept them: the owed checks run in it.
+        state.tombstones.sort_unstable();
+        state.deletion_checks.sort_unstable();
         state
     }
 
