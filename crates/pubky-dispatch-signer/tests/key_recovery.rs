@@ -5317,6 +5317,57 @@ async fn test_key_recovery_pending_takes_an_earlier_time_over_a_successor_backup
 }
 
 #[tokio::test]
+async fn test_key_recovery_pending_takes_an_earlier_time_from_the_services_copy() {
+    // As above, but the earlier time is only in the service's copy: it removes X from T1,
+    // and the backup holds the version after it, removing X from T2. The Homeserver has no
+    // copy. The backup is taken, and the service's copy, which the identity key signed,
+    // counts: the version signed next removes X from T1.
+    for at in [Pending::NewStore, Pending::InPlace] {
+        let world = World::new();
+        let (store, mut signer, x, before) = pending_with_x(&world, at, false).await;
+        let created = world.backup().account_created();
+        let (t1, t2) = (START_MS - 7_200_000, START_MS - 3_600_000);
+        let removing = |version: u64, distrust_from: u64| {
+            let mut body = before.body().clone();
+            body.version = version;
+            body.apps.retain(|app| app.app_id != x);
+            body.removed.push(RemovedApp {
+                app_id: x,
+                distrust_from,
+            });
+            IdentityDoc::sign(&world.key, body).unwrap()
+        };
+        let served = removing(before.version() + 1, t1);
+        let successor = removing(before.version() + 2, t2);
+        world.dispatch.deliver_identity(&served).unwrap();
+        drop(world.homeserver.files.lock().unwrap().remove(IDENTITY_PATH));
+        world.homeserver.set(
+            SIGNER_BACKUP_PATH,
+            backup_after(&world, &successor, created, Some(served.hash()), &[x]),
+        );
+        let shown = pending_survey(&world, &store, signer.as_mut())
+            .await
+            .unwrap();
+        assert_eq!(shown.backup, BackupFound::Matches);
+        let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+        let restored = pending_restore(&world, store, signer, confirmation)
+            .await
+            .unwrap();
+        let doc = restored.identity_doc().unwrap().unwrap();
+        assert!(doc.version() > successor.version());
+        assert_eq!(
+            doc.body().removed.iter().find(|r| r.app_id == x),
+            Some(&RemovedApp {
+                app_id: x,
+                distrust_from: t1
+            }),
+            "pending in place: {}",
+            at == Pending::InPlace
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_key_recovery_pending_goes_on_past_a_backup_of_another_account() {
     // Over a recovery pending on a store of its own or in place, the backup holds the
     // service's copy, but of an account created at another time: it isn't this account's
