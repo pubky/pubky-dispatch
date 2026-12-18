@@ -78,15 +78,39 @@ fn through_relay(url: &str, port: u16) -> String {
     url.into()
 }
 
-/// A relay to the test database server that holds back the first client bytes carrying a
-/// `LISTEN` command: `held` is notified when they arrive, and they go on once `release` is.
-struct ListenHold {
+/// A relay to the test database server that counts the `LISTEN` commands sent through it,
+/// `UNLISTEN` aside, and, when asked to, holds back the first one: `held` is notified when it
+/// arrives, and it goes on once `release` is.
+struct ListenRelay {
     port: u16,
+    listens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     held: std::sync::Arc<tokio::sync::Notify>,
     release: std::sync::Arc<tokio::sync::Notify>,
 }
 
-async fn hold_listen() -> ListenHold {
+impl ListenRelay {
+    fn listens(&self) -> usize {
+        self.listens.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The `LISTEN` commands in `bytes`, `UNLISTEN` aside, that end past `seen`: the bytes before
+/// it were counted with the read before.
+fn listens_in(bytes: &[u8], seen: usize) -> usize {
+    bytes
+        .windows(6)
+        .enumerate()
+        .filter(|(at, word)| {
+            *word == b"LISTEN" && at + 6 > seen && (*at == 0 || bytes[at - 1] != b'N')
+        })
+        .count()
+}
+
+async fn listen_relay(hold_first: bool) -> ListenRelay {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let base = std::env::var(TEST_DATABASE_URL_ENV).expect("test database URL");
     let base = url::Url::parse(&base).expect("a database URL");
@@ -98,13 +122,20 @@ async fn hold_listen() -> ListenHold {
         .await
         .expect("bind");
     let port = relay.local_addr().expect("address").port();
-    let held = std::sync::Arc::new(tokio::sync::Notify::new());
-    let release = std::sync::Arc::new(tokio::sync::Notify::new());
-    let (on_held, on_release) = (held.clone(), release.clone());
+    let listens = Arc::new(AtomicUsize::new(0));
+    let held = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let armed = Arc::new(AtomicBool::new(hold_first));
+    let (counted, on_held, on_release) = (listens.clone(), held.clone(), release.clone());
     tokio::spawn(async move {
         while let Ok((client, _)) = relay.accept().await {
             let server = server.clone();
-            let (on_held, on_release) = (on_held.clone(), on_release.clone());
+            let (counted, on_held, on_release, armed) = (
+                counted.clone(),
+                on_held.clone(),
+                on_release.clone(),
+                armed.clone(),
+            );
             tokio::spawn(async move {
                 let Ok(upstream) =
                     tokio::net::TcpStream::connect((server.0.as_str(), server.1)).await
@@ -117,14 +148,23 @@ async fn hold_listen() -> ListenHold {
                     let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
                 });
                 let mut buffer = vec![0u8; 16 * 1024];
+                // The last bytes of the read before, so a command split across reads is seen.
+                let mut tail: Vec<u8> = Vec::new();
                 loop {
                     let read = match from_client.read(&mut buffer).await {
                         Ok(0) | Err(_) => return,
                         Ok(read) => read,
                     };
-                    if buffer[..read].windows(6).any(|bytes| bytes == b"LISTEN") {
-                        on_held.notify_one();
-                        on_release.notified().await;
+                    let seen = tail.len();
+                    tail.extend_from_slice(&buffer[..read]);
+                    let found = listens_in(&tail, seen);
+                    tail.drain(..tail.len().saturating_sub(7));
+                    if found > 0 {
+                        counted.fetch_add(found, Ordering::SeqCst);
+                        if armed.swap(false, Ordering::SeqCst) {
+                            on_held.notify_one();
+                            on_release.notified().await;
+                        }
                     }
                     if to_server.write_all(&buffer[..read]).await.is_err() {
                         return;
@@ -133,8 +173,9 @@ async fn hold_listen() -> ListenHold {
             });
         }
     });
-    ListenHold {
+    ListenRelay {
         port,
+        listens,
         held,
         release,
     }
@@ -276,15 +317,20 @@ impl Running {
     /// open, unread from then on.
     fn wait_until_serving_piped(&mut self) -> std::process::ChildStdout {
         let stdout = self.child.stdout.take().expect("piped stdout");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let (served, wait_served) = std::sync::mpsc::channel();
+        let log = captured.clone();
         std::thread::spawn(move || {
             let mut lines = std::io::BufReader::new(stdout);
-            let mut log = String::new();
+            let mut line = String::new();
             loop {
-                match std::io::BufRead::read_line(&mut lines, &mut log) {
+                line.clear();
+                match std::io::BufRead::read_line(&mut lines, &mut line) {
                     Ok(read) if read > 0 => {}
                     _ => return,
                 }
+                let Ok(mut log) = log.lock() else { return };
+                log.push_str(&line);
                 if let Some(ports) = logged_ports(&log) {
                     let _ = served.send((ports, lines.into_inner()));
                     return;
@@ -296,7 +342,10 @@ impl Running {
                 (self.api_port, self.admin_port) = (api, admin);
                 stdout
             }
-            Err(_) => panic!("not serving: {}", self.log()),
+            Err(_) => {
+                let stdout = captured.lock().map(|log| log.clone()).unwrap_or_default();
+                panic!("not serving: {stdout} {}", self.log())
+            }
         }
     }
 
@@ -352,7 +401,10 @@ impl Running {
 /// Lock `erasure_outcomes` on a connection of its own, start the binary, and wait until its
 /// startup waits on the lock, before any listener is up. `ROLLBACK` on the connection
 /// releases it.
-async fn start_on_a_held_table(db: &TestDatabase) -> (sqlx::PgConnection, Running) {
+async fn start_on_a_held_table(
+    db: &TestDatabase,
+    options: &Options,
+) -> (sqlx::PgConnection, Running) {
     let mut holder = sqlx::PgConnection::connect_with(db.options())
         .await
         .expect("connection");
@@ -365,7 +417,7 @@ async fn start_on_a_held_table(db: &TestDatabase) -> (sqlx::PgConnection, Runnin
             .await
             .expect("lock");
     }
-    let mut running = Running::spawn(db, &DEFAULT);
+    let mut running = Running::spawn(db, options);
     let mut watcher = sqlx::PgConnection::connect_with(db.options())
         .await
         .expect("connection");
@@ -482,7 +534,7 @@ async fn test_shutdown_deadline_ends_a_stalled_start() {
     // Startup waits on a table another session holds locked, before any listener is up. The
     // signal still starts the deadline, which ends the process with status 1.
     let Some(db) = database().await else { return };
-    let (mut holder, mut running) = start_on_a_held_table(&db).await;
+    let (mut holder, mut running) = start_on_a_held_table(&db, &DEFAULT).await;
     let (status, took) = running.terminate(DEADLINE + Duration::from_secs(20));
     assert_eq!(status.code(), Some(1), "{}", running.log());
     assert!(took >= DEADLINE - Duration::from_millis(500), "{took:?}");
@@ -496,12 +548,20 @@ async fn test_shutdown_deadline_ends_a_stalled_start() {
     db.drop_database().await.expect("drop");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_shutdown_stop_during_startup_binds_no_listener() {
     // The signal comes while startup waits; then startup can go on. It stops instead of
-    // binding a listener, and the stop is clean.
+    // opening the change listener's connection or binding a listener, and the stop is clean.
     let Some(db) = database().await else { return };
-    let (mut holder, mut running) = start_on_a_held_table(&db).await;
+    let relay = listen_relay(false).await;
+    let (mut holder, mut running) = start_on_a_held_table(
+        &db,
+        &Options {
+            relay_port: Some(relay.port),
+            ..DEFAULT
+        },
+    )
+    .await;
     let sent = running.send_terminate();
     running.wait_for_log("shutting down").await;
     sqlx::query("ROLLBACK")
@@ -514,6 +574,7 @@ async fn test_shutdown_stop_during_startup_binds_no_listener() {
     assert!(log.contains("shutting down"), "{log}");
     assert!(!log.contains("serving the API"), "{log}");
     assert!(!log.contains("pubky-dispatch started"), "{log}");
+    assert_eq!(relay.listens(), 0, "{log}");
     drop(holder);
     drop(running);
     db.drop_database().await.expect("drop");
@@ -524,7 +585,7 @@ async fn test_shutdown_stop_while_listening_for_changes_binds_no_listener() {
     // The signal comes while startup waits on the change notifications' `LISTEN`, its last
     // wait; then the `LISTEN` goes on. Startup stops instead of binding a listener.
     let Some(db) = database().await else { return };
-    let hold = hold_listen().await;
+    let hold = listen_relay(true).await;
     let mut running = Running::spawn(
         &db,
         &Options {
@@ -574,6 +635,21 @@ async fn test_shutdown_deadline_ends_a_stalled_runtime() {
     assert!(took < DEADLINE + Duration::from_secs(10), "{took:?}");
     drop(running);
     db.drop_database().await.expect("drop");
+}
+
+#[test]
+fn test_shutdown_relay_counts_listen_split_across_reads_and_not_unlisten() {
+    let query = b"Q\0\0\0\x1fLISTEN \"changes\"\0";
+    assert_eq!(listens_in(query, 0), 1);
+    // Split across two reads, with the last 7 bytes of the first kept: counted once.
+    let (first, second) = query.split_at(9);
+    assert_eq!(listens_in(first, 0), 0);
+    let kept = &first[first.len() - 7..];
+    let joined = [kept, second].concat();
+    assert_eq!(listens_in(&joined, kept.len()), 1);
+    // Counted with the first read, not again with the bytes kept from it.
+    assert_eq!(listens_in(b"\x1fLISTEN", 7), 0);
+    assert_eq!(listens_in(b"Q\0\0\0\x0eUNLISTEN *\0", 0), 0);
 }
 
 #[test]

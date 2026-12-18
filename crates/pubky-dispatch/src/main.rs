@@ -465,10 +465,17 @@ async fn serve(
                 .started()
                 .await,
             );
+            // A stop during the startup passes ends startup here, before it opens another
+            // connection.
+            if *stopped.borrow() {
+                service.shutdown().await;
+                store.close().await;
+                return Ok(());
+            }
             // Changes made by any instance wake the feed reads waiting here.
             let changes = ChangeListener::connect(&store).await?;
-            // The last wait of startup is over: a stop during it, or during the passes
-            // before it, ends startup before the API listener binds.
+            // A stop during the listener's connection ends startup before the API listener
+            // binds.
             if *stopped.borrow() {
                 drop(changes);
                 service.shutdown().await;
