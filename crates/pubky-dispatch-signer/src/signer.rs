@@ -479,12 +479,22 @@ impl Signer {
     }
 
     /// The copies a restore checks before it signs the version naming this install (Dispatch
-    /// wire 3.13), checked again before the owed one (the caller's comment).
+    /// wire 3.13), checked again before the owed one (the caller's comment). The Homeserver's,
+    /// read once, is judged, and every removal it shows is kept in the records first, as the
+    /// restore keeps them ([`restore::VerifiedCopies`]): a restore stopped after its commit
+    /// signs no version listing an app a signed copy removed since.
     async fn check_before_own_version(&mut self) -> Result<()> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(());
         };
-        self.judge_homeserver(&newest).await?;
+        let published = self.published_identity().await?;
+        self.judge_homeserver_copy(&newest, published.clone())
+            .await?;
+        let mut state = self.state.clone();
+        restore::VerifiedCopies::of(published).keep_in(&mut state)?;
+        if state != self.state {
+            self.commit(state, self.flow.clone()).await?;
+        }
         let found = self
             .env
             .homeserver
@@ -1069,17 +1079,19 @@ impl Signer {
     /// The steps of [`Signer::judge_homeserver`], which boxes them.
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn judge_homeserver_steps(&mut self, mine: &IdentityDoc) -> Result<bool> {
-        let held = self
-            .env
-            .homeserver
-            .get(IDENTITY_PATH)
-            .await
-            .map_err(SignerError::Homeserver)?;
+        let copy = self.published_identity().await?;
+        self.judge_homeserver_copy(mine, copy).await
+    }
+
+    /// [`Signer::judge_homeserver`] on `copy`, the Homeserver's copy as just read and
+    /// verified.
+    async fn judge_homeserver_copy(
+        &mut self,
+        mine: &IdentityDoc,
+        copy: Option<IdentityDoc>,
+    ) -> Result<bool> {
         // A copy that doesn't verify is written over.
-        let Some(copy) = held
-            .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
-            .and_then(|signed| IdentityDoc::verify(&signed, &self.state.identity).ok())
-        else {
+        let Some(copy) = copy else {
             return Ok(false);
         };
         // For a hand-over's take-over (`v + 1`) or abort (`v + 2`), another install's
