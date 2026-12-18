@@ -1530,7 +1530,7 @@ impl Signer {
     /// What the call in progress may still do: a full budget when none was taken.
     pub(crate) fn allowance(&self) -> Allowance {
         let run = self.run.lock().unwrap_or_else(PoisonError::into_inner);
-        run.clone().unwrap_or(Allowance::RUN)
+        run.unwrap_or(Allowance::RUN)
     }
 
     /// Spend from the call's budget.
@@ -3022,7 +3022,7 @@ impl Drop for BudgetGuard {
 }
 
 /// What one run, or one call outside a run, may still do (design note, section 4.5).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Allowance {
     /// Certificates renewed by themselves.
     pub(crate) renewals: usize,
@@ -3032,8 +3032,6 @@ pub(crate) struct Allowance {
     pub(crate) deletions: usize,
     /// Owed deletions checked, or tried.
     pub(crate) checks: usize,
-    /// Apps a `POST /revoke` was sent for, answered or not: one each per run.
-    pub(crate) revoked: Vec<[u8; 16]>,
 }
 
 impl Allowance {
@@ -3043,7 +3041,6 @@ impl Allowance {
         full_bundles: FULL_BUNDLES_PER_RUN,
         deletions: RECORD_DELETIONS_PER_RUN,
         checks: DELETION_CHECKS_PER_RUN,
-        revoked: Vec::new(),
     };
 }
 

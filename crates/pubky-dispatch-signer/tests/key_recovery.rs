@@ -1828,6 +1828,152 @@ async fn test_key_recovery_waits_for_a_removal_time_before_removing() {
     );
 }
 
+/// Whether `signer` holds [`Alert::RevocationPending`] for `app`.
+fn revocation_pending(signer: &Signer, app: &[u8; 16]) -> bool {
+    signer
+        .alerts()
+        .iter()
+        .any(|a| matches!(a, Alert::RevocationPending { app_id, .. } if app_id == app))
+}
+
+#[tokio::test]
+async fn test_key_recovery_run_returns_the_dispatch_error_of_its_revocation() {
+    // The recovery's revocation of the app whose certificate wasn't found doesn't reach the
+    // Dispatch. In a later run the Dispatch can't be reached for it, rate limits it, or
+    // refuses it: the run returns the Dispatch's error, not one about a missing time, and the
+    // app stays listed with its revocation pending (Dispatch spec 12.2 step 1, 12.8).
+    let faults: [fn() -> DispatchFault; 3] = [
+        || DispatchFault::Unreachable {
+            path: "/revoke".into(),
+            after: 0,
+        },
+        || DispatchFault::Error {
+            path: "/revoke".into(),
+            code: ErrorCode::RateLimited,
+            current: serde_json::Value::Null,
+        },
+        || DispatchFault::Error {
+            path: "/revoke".into(),
+            code: ErrorCode::BadRequest,
+            current: serde_json::Value::Null,
+        },
+    ];
+    for fault in faults {
+        let world = World::new();
+        let (_kept, lost, _) = two_apps(&world).await;
+        let id = lost.keys.app_id_bytes();
+        world
+            .homeserver
+            .files
+            .lock()
+            .unwrap()
+            .remove(SIGNER_BACKUP_PATH);
+        // Both sends of the revocation the recovery makes.
+        for _ in 0..2 {
+            world.dispatch.fail_next(DispatchFault::Unreachable {
+                path: "/revoke".into(),
+                after: 0,
+            });
+        }
+        let store = Arc::new(MemoryStore::new());
+        let shown = survey(&world, &store).await.unwrap();
+        Signer::restore_new(
+            world.env(store.clone()),
+            world.keyring(),
+            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+        )
+        .await
+        .unwrap_err();
+        let mut signer = Signer::open(world.env(store), world.keyring())
+            .await
+            .unwrap();
+        // Every send of it in the run.
+        for _ in 0..16 {
+            world.dispatch.fail_next(fault());
+        }
+        let error = signer.run_due().await.unwrap_err();
+        assert!(matches!(error, SignerError::Dispatch(_)), "{error:?}");
+        assert!(
+            signer
+                .identity_doc()
+                .unwrap()
+                .unwrap()
+                .listed_cert(&id)
+                .is_some()
+        );
+        assert!(revocation_pending(&signer, &id), "{:?}", signer.alerts());
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_removal_waits_for_a_revocation_the_dispatch_refuses_again() {
+    // The recovery's revocation of the app whose certificate wasn't found is taken with its
+    // time, and the version removing the app is refused for good. The Dispatch then loses the
+    // revocation and serves the app again, and refuses it when it is sent again: the earlier
+    // time doesn't remove the app while the Dispatch serves it, and the revocation stays
+    // pending (Dispatch spec 12.2 step 1, 12.8).
+    let world = World::new();
+    let (_kept, lost, _) = two_apps(&world).await;
+    let id = lost.keys.app_id_bytes();
+    world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH);
+    // The recovery's version goes through; the removal after it doesn't.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 1,
+    });
+    let store = Arc::new(MemoryStore::new());
+    let shown = survey(&world, &store).await.unwrap();
+    Signer::restore_new(
+        world.env(store.clone()),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap_err();
+    assert!(world.dispatch.app(&id).departed);
+    let mut signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/identity".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.resume().await.unwrap_err();
+    let listed = |signer: &Signer| {
+        signer
+            .identity_doc()
+            .unwrap()
+            .unwrap()
+            .listed_cert(&id)
+            .is_some()
+    };
+    assert!(listed(&signer));
+    world.dispatch.forget_removal(id);
+    // Every send of the revocation and every delivery in the run.
+    for _ in 0..16 {
+        world.dispatch.fail_next(DispatchFault::Error {
+            path: "/revoke".into(),
+            code: ErrorCode::BadRequest,
+            current: serde_json::Value::Null,
+        });
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        });
+    }
+    let error = signer.run_due().await.unwrap_err();
+    assert!(matches!(error, SignerError::Dispatch(_)), "{error:?}");
+    assert!(!world.dispatch.app(&id).departed);
+    assert!(listed(&signer));
+    assert!(revocation_pending(&signer, &id), "{:?}", signer.alerts());
+}
+
 #[tokio::test]
 async fn test_key_recovery_removes_past_an_epoch_a_given_up_rotation_sent() {
     // A reduction's rotation stored the next epoch's keys and its version never arrived; the

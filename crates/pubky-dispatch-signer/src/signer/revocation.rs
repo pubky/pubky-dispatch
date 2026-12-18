@@ -545,19 +545,17 @@ impl Signer {
     /// One the Dispatch took without a time kept is sent again: the Dispatch's list may show
     /// the app served still, and nothing else would cut it off. So is one whose app the
     /// verified `GET /apps` shows current again, or whose status it can't read, as from a
-    /// Dispatch that lost it. Within a run, each goes out once, answered or not (design
-    /// note, section 4.5).
+    /// Dispatch that lost it.
     async fn send_revocations(&mut self) -> Result<Vec<([u8; 16], SignerError)>> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(Vec::new());
         };
-        let sent = self.allowance().revoked;
         let listed: Vec<[u8; 16]> = self
             .state
             .revoking
             .iter()
             .map(|r| r.app_id)
-            .filter(|app| newest.listed_cert(app).is_some() && !sent.contains(app))
+            .filter(|app| newest.listed_cert(app).is_some())
             .collect();
         if listed.is_empty() {
             return Ok(Vec::new());
@@ -594,7 +592,6 @@ impl Signer {
         let client = self.account_client(&service)?;
         let mut failures = Vec::new();
         for app_id in &pending {
-            self.spend(|run| run.revoked.push(*app_id));
             let answer = match client.revoke(&named, app_id).await {
                 Ok(answer) => answer,
                 Err(error) => {

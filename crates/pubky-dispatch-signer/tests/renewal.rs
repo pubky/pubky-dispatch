@@ -4371,10 +4371,11 @@ fn unreachable(path: &str) -> DispatchFault {
 }
 
 #[tokio::test]
-async fn test_renewal_a_refused_revocation_is_sent_once_in_a_run() {
+async fn test_renewal_a_refused_revocation_stays_pending_through_a_run() {
     // A reduction's answer is lost, and the app is revoked while the Dispatch is unreachable.
-    // In the next run the Dispatch refuses every `POST /revoke`: the run sends it once, and
-    // the next run tries again (design note, section 4.5).
+    // In the next run the Dispatch refuses every `POST /revoke`: the app stays listed, served,
+    // with its revocation pending, and nothing in the run takes the refusal for a revocation
+    // done (Dispatch spec 12.2 step 1).
     let world = World::new();
     let (mut signer, _) = world.enrolled().await;
     let app = App::new(&["notes", "notes_tags"], None, [41; 32]);
@@ -4390,16 +4391,25 @@ async fn test_renewal_a_refused_revocation_is_sent_once_in_a_run() {
         .revoke(id, None, UserConfirmed::shown_and_confirmed())
         .await
         .unwrap_err();
-    for _ in 0..4 {
+    // Every send of it in the run.
+    for _ in 0..16 {
         world.dispatch.fail_next(DispatchFault::Error {
             path: "/revoke".into(),
             code: ErrorCode::Unavailable,
             current: serde_json::Value::Null,
         });
     }
-    let requests = world.transport.requests().len();
     let _ = signer.run_due().await;
-    world.assert_request_attempts(requests, "POST", "/revoke", 1);
+    assert!(!world.dispatch.app(&id).departed);
+    assert!(
+        signer
+            .identity_doc()
+            .unwrap()
+            .unwrap()
+            .listed_cert(&id)
+            .is_some()
+    );
+    assert_eq!(revocation_pending(&signer, &id), Some(false));
 }
 
 #[tokio::test]
