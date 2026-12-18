@@ -814,7 +814,7 @@ impl Signer {
         if current.identity.as_ref() != Some(doc.signed()) {
             return Err(SignerError::Alarm(held));
         }
-        self.check_published_restore_doc(doc).await?;
+        self.check_published_restore_doc(doc, None).await?;
         // No flow completed. Keep the saved approvals and certificates with their alarm, and
         // its alerts with their numbers, as read.
         state::save(&mut self.store, &mut state, None).await?;
@@ -928,7 +928,7 @@ impl Signer {
             }
             confirm_rotation(state, &view, &successor, batches, *sent, &answer)?;
         }
-        self.check_restore(&view, answer.identity.as_ref(), Some(&local))
+        self.check_restore(&view, answer.identity.as_ref(), Some(&local), None)
             .await?;
         state
             .newest
@@ -1085,7 +1085,7 @@ impl Signer {
                 return Err(error.into());
             }
         };
-        Box::pin(self.restore_from_copy(view, answer, local, serving)).await
+        Box::pin(self.restore_from_copy(view, answer, local, serving, None)).await
     }
 
     /// Restore the opened backup against the answer authenticated for its original account.
@@ -1095,18 +1095,25 @@ impl Signer {
         answer: AppsAnswer,
         mut local: Option<RestoreLocal>,
         serving: Option<[u8; 32]>,
+        read: Option<Option<IdentityDoc>>,
     ) -> Result<IdentityDoc> {
         let identity = self.state.identity;
         let doc = view.identity_doc.clone();
         let service = view.service();
+        // The service's copy, verified, before a lost generation's is set aside below: either
+        // is a copy the identity key signed, whose removals count.
+        let served = answer
+            .identity
+            .as_ref()
+            .and_then(|signed| IdentityDoc::verify(signed, &identity).ok());
         // In place, the service still serves the lost generation until it takes the version:
         // its copy of that generation counts as no copy (Dispatch wire 3.13).
         let answer = without_the_lost_copy(&view, answer, &identity);
         let (first, published) = self
-            .check_restore(&view, answer.identity.as_ref(), local.as_ref())
+            .check_restore(&view, answer.identity.as_ref(), local.as_ref(), read)
             .await?;
-        let (view, kept_earlier) =
-            self.keeping_verified_removals(view, local.as_ref(), published.as_ref());
+        let verified: Vec<&IdentityDoc> = published.iter().chain(&served).collect();
+        let (view, kept_earlier) = self.keeping_verified_removals(view, local.as_ref(), &verified);
         // Verified by `check_restore`: the backup's version or the one before it.
         let held = answer
             .identity
@@ -1121,7 +1128,16 @@ impl Signer {
             held.as_ref(),
             true,
         )?;
-        state.earlier_distrust.extend(kept_earlier);
+        for time in kept_earlier {
+            match state
+                .earlier_distrust
+                .iter_mut()
+                .find(|e| e.app_id == time.app_id)
+            {
+                Some(e) => e.distrust_from = e.distrust_from.min(time.distrust_from),
+                None => state.earlier_distrust.push(time),
+            }
+        }
         let kept = local.as_ref().and_then(|local| local.state.as_ref());
         // A backup written mid-recovery holds the recovery's version, which the service it
         // names doesn't hold yet: the recovery is in progress again, delivered first, and
@@ -1301,15 +1317,33 @@ impl Signer {
                 {
                     let backed_up = rebuilt.distrust_from;
                     rebuilt.clone_from(carried);
+                    // A removal the service no longer shows, for an app it serves, is to be
+                    // taken again, wherever this install took it before.
+                    let served = answer.apps.iter().any(|status| {
+                        status.app_id == carried.app_id
+                            && status.current
+                            && status.revoked_at.is_none()
+                            && status.departed_at.is_none()
+                    });
+                    if served {
+                        rebuilt.taken_at = None;
+                    }
                     rebuilt.distrust_from = match (carried.distrust_from, backed_up) {
                         (Some(own), Some(theirs)) => Some(own.min(theirs)),
                         (own, theirs) => own.or(theirs),
                     };
-                    state.alerts.retain(|alert| {
-                        !matches!(alert, Alert::RevocationPending { app_id, at_dispatch: false }
-                            if *app_id == carried.app_id)
-                            || kept.alerts.contains(alert)
-                    });
+                    // The alert stays unless the records already show it pending at the
+                    // service, which the restored alerts keep.
+                    let at_service = Alert::RevocationPending {
+                        app_id: carried.app_id,
+                        at_dispatch: true,
+                    };
+                    if kept.alerts.contains(&at_service) {
+                        state.alerts.retain(|alert| {
+                            !matches!(alert, Alert::RevocationPending { app_id, at_dispatch: false }
+                                if *app_id == carried.app_id)
+                        });
+                    }
                 } else {
                     state.revoking.push(carried.clone());
                 }
@@ -1517,12 +1551,13 @@ impl Signer {
     /// - The Dispatch's copy, `held`, is the backup's version, or the one it builds on, or
     ///   none under a backup of the account's first version.
     /// - The Homeserver's copy is neither newer than the backup's version nor another
-    ///   document at it.
+    ///   document at it: `read` when the caller read and verified it already in this call.
     async fn check_restore(
         &self,
         view: &BackupView,
         held: Option<&SignedDoc>,
         local: Option<&RestoreLocal>,
+        read: Option<Option<IdentityDoc>>,
     ) -> Result<(Option<Option<[u8; 32]>>, Option<IdentityDoc>)> {
         let identity = self.state.identity;
         let doc = &view.identity_doc;
@@ -1557,22 +1592,29 @@ impl Signer {
             (None, None) => Some(None),
             _ => return Err(Refusal::StaleBackup.into()),
         };
-        let published = self.check_published_restore_doc(doc).await?;
+        let published = self.check_published_restore_doc(doc, read).await?;
         Ok((first, published))
     }
 
-    /// The Homeserver's copy of `identity.json`, verified, if there is one: refused when it is
-    /// past the backup's version `doc`.
-    async fn check_published_restore_doc(&self, doc: &IdentityDoc) -> Result<Option<IdentityDoc>> {
-        if let Some(copy) = self
-            .env
-            .homeserver
-            .get(IDENTITY_PATH)
-            .await
-            .map_err(SignerError::Homeserver)?
-            .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
-            .and_then(|signed| IdentityDoc::verify(&signed, &self.state.identity).ok())
-        {
+    /// The Homeserver's copy of `identity.json`, verified, if there is one, read now unless
+    /// `read` holds it already: refused when it is past the backup's version `doc`.
+    async fn check_published_restore_doc(
+        &self,
+        doc: &IdentityDoc,
+        read: Option<Option<IdentityDoc>>,
+    ) -> Result<Option<IdentityDoc>> {
+        let read = match read {
+            Some(read) => read,
+            None => self
+                .env
+                .homeserver
+                .get(IDENTITY_PATH)
+                .await
+                .map_err(SignerError::Homeserver)?
+                .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
+                .and_then(|signed| IdentityDoc::verify(&signed, &self.state.identity).ok()),
+        };
+        if let Some(copy) = read {
             let past = copy.version() > doc.version()
                 || copy.generation() > doc.generation()
                 || (copy.version() == doc.version() && copy.hash() != doc.hash());
@@ -1585,12 +1627,14 @@ impl Signer {
     }
 
     /// `view`, the backup a restore takes, keeping every removal a verified source shows: the
-    /// backup itself, the published copy `published`, and in place the store's own records and
-    /// copies (Dispatch spec 12.2, 12.8). These are the sources a recovery with the key alone
+    /// backup itself, the copies the identity key signed in `verified` (the Homeserver's and
+    /// the service's), and in place the store's own records and copies (Dispatch spec 12.2,
+    /// 12.8). These are the sources a recovery with the key alone
     /// takes its removals from, by the same rule ([`verified_removals`]). An app the backup's
     /// version lists that one of them removed or revoked is revoked again, from the earliest
-    /// time any of them picked. For an app that version removes, an earlier time picked than
-    /// its `removed` entry's is returned, for the version signed next.
+    /// time any of them picked; one it neither lists nor removes stays revoked for good. For
+    /// an app that version removes, an earlier time picked than its `removed` entry's is
+    /// returned, for the version signed next.
     ///
     /// Only documents the identity key signed and the store's own records count: nothing the
     /// Homeserver or the service serves unsigned removes an app. An older signed removal is
@@ -1600,7 +1644,7 @@ impl Signer {
         &self,
         mut view: BackupView,
         local: Option<&RestoreLocal>,
-        published: Option<&IdentityDoc>,
+        verified: &[&IdentityDoc],
     ) -> (BackupView, Vec<RemovedApp>) {
         let doc = view.identity_doc.clone();
         let fresh;
@@ -1618,13 +1662,12 @@ impl Signer {
                 KeptCopy::Verified(copy) => Some(copy.as_ref()),
                 _ => None,
             })
-            .chain(published)
+            .chain(verified.iter().copied())
             .collect();
         let (revoked, picked) = verified_removals(&doc, &copies, Some(&view), kept);
-        for app in revoked
-            .into_iter()
-            .filter(|app| doc.listed_cert(app).is_some())
-        {
+        // Every one is kept for good; only those the version lists are revoked again, with
+        // their alerts ([`Signer::taken_records`]).
+        for app in revoked {
             if !view.revoked_apps.contains(&app) {
                 view.revoked_apps.push(app);
             }
