@@ -170,10 +170,26 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo test -p pubky-dispatch-client -p pubky-dispatch-core --all-features --locked
       - name: Check vector regeneration
+        env:
+          CARGO_TERM_COLOR: never
         run: |
+          unset PUBKY_DISPATCH_WRITE_VECTORS
+          if ! git diff --quiet -- spec/vectors || [ -n "$(git ls-files --others --exclude-standard -- spec/vectors)" ]; then
+            echo "this CI regeneration check requires a clean checkout"
+            exit 1
+          fi
           case_name=generation::regenerate_vectors
           cargo test -p pubky-dispatch-core --test vectors --locked -- --ignored --exact "$case_name" | tee "$RUNNER_TEMP/vector-regeneration.log"
           grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/vector-regeneration.log"
+          if ! git diff --quiet -- spec/vectors || [ -n "$(git ls-files --others --exclude-standard -- spec/vectors)" ]; then
+            echo "vector regeneration changed spec/vectors"
+            git status --short -- spec/vectors
+            git diff -- spec/vectors
+            while IFS= read -r -d '' file; do
+              git diff --no-index -- /dev/null "$file" || true
+            done < <(git ls-files --others --exclude-standard -z -- spec/vectors)
+            exit 1
+          fi
         shell: bash
       - name: Check the default client store mode
         run: |
@@ -214,6 +230,22 @@ jobs:
             echo "a production build exports the test fixtures"
             exit 1
           fi
+      - name: Check a production sqlite-store build generates bindings
+        run: |
+          cargo build --locked --release -p pubky-dispatch-signer-ffi --features bindgen,sqlite-store \
+            --lib --bin pubky-dispatch-signer-bindgen
+          mkdir -p "$OUT/production-sqlite/lib"
+          cp target/release/libpubky_dispatch_signer_ffi.so "$OUT/production-sqlite/lib/"
+          crates/pubky-dispatch-signer-ffi/generate-bindings.sh target/release/pubky-dispatch-signer-bindgen \
+            "$OUT/production-sqlite/lib/libpubky_dispatch_signer_ffi.so" "$OUT/production-sqlite"
+          if grep -r -i -l 'fixture' "$OUT/production-sqlite"; then
+            echo "a production sqlite-store build exports the test fixtures"
+            exit 1
+          fi
+          for sym in createSignerSqlite openSignerSqlite shutdownSqliteSigners checkpointSqliteStore; do
+            grep -q "$sym" "$OUT/production-sqlite/kotlin/pubky/dispatch/signer/pubky_dispatch_signer_ffi.kt"
+            grep -q "$sym" "$OUT/production-sqlite/swift/PubkyDispatchSigner.swift"
+          done
       - name: Build the library and generate the bindings
         run: |
           cargo build --locked --release -p pubky-dispatch-signer-ffi --features bindgen,test-fixtures \

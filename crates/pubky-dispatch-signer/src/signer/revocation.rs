@@ -132,6 +132,10 @@ impl Signer {
             held.and_then(|r| r.revoked_at),
             held.is_some_and(|r| r.taken),
         );
+        let distrust_from = match (held.and_then(|r| r.distrust_from), distrust_from) {
+            (Some(earlier), Some(retry)) => Some(earlier.min(retry)),
+            (earlier, retry) => earlier.or(retry),
+        };
         state.revoking.retain(|r| r.app_id != app_id);
         state.revoking.push(Revoking {
             app_id,
@@ -219,8 +223,15 @@ impl Signer {
             self.commit(state, None).await?;
         }
         if found.apps.is_empty() {
+            // An earlier time the user picked once the version removing the app was signed
+            // goes into the next version, after that one (Dispatch spec 12.2).
+            let owed = !earlier_picks(&self.state, &newest).is_empty();
+            if owed {
+                self.removal_version(&newest, &statuses, answered_at, found)
+                    .await?;
+            }
             self.drop_revoked_requests().await?;
-            return Ok((false, failures));
+            return Ok((owed, failures));
         }
         // A rotation goes to the epoch after the newest version's, completing first an
         // epoch a given-up rotation sent keys for (Dispatch spec 3.2, 3.5).
@@ -321,6 +332,8 @@ impl Signer {
         let batches = self.sign_batches(&key, newest.generation(), ops)?;
         let mut before_sizing = 0;
         let next = self.next_version_closing(&key, |body| {
+            // The earlier times picked go in as every version takes them
+            // ([`Signer::apply_earlier_distrust`]).
             remove_from_document(body, &removing);
             body.renewed.retain(|r| held.contains(&r.cert));
             before_sizing = body.renewed.len();
@@ -396,7 +409,14 @@ impl Signer {
                 apps.push(*app_id);
             }
         }
-        // A held warning keeps its place, its count brought up to date; new ones go last.
+        // A held warning keeps its place, its count brought up to date; new ones go last, and
+        // only for an app still listed: once removed, one the user cleared isn't raised again.
+        let newest = self.state.newest_doc()?;
+        let listed = |app_id: &[u8; 16]| {
+            newest
+                .as_ref()
+                .is_some_and(|n| n.listed_cert(app_id).is_some())
+        };
         let mut state = self.state.clone();
         for app_id in apps {
             let count = open_attempts_of(statuses, &app_id);
@@ -409,10 +429,12 @@ impl Signer {
             });
             match held {
                 Some(open_attempts) => *open_attempts = count,
-                None if count > 0 => state.alert(Alert::RevokedWithOpenAttempts {
-                    app_id,
-                    open_attempts: count,
-                }),
+                None if count > 0 && listed(&app_id) => {
+                    state.alert(Alert::RevokedWithOpenAttempts {
+                        app_id,
+                        open_attempts: count,
+                    })
+                }
                 None => {}
             }
         }
@@ -436,6 +458,12 @@ impl Signer {
     /// also when an alarm stops the rest, since it signs nothing new and cutting an app off is
     /// the safe step.
     pub(super) async fn revoke_at_dispatch(&mut self) -> Result<Vec<([u8; 16], SignerError)>> {
+        Box::pin(self.revoke_at_dispatch_steps()).await
+    }
+
+    /// The steps of [`Signer::revoke_at_dispatch`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn revoke_at_dispatch_steps(&mut self) -> Result<Vec<([u8; 16], SignerError)>> {
         // An erasure in progress sends nothing else: revocations pending from before it stay
         // pending, and go out if it ends without erasing (Dispatch spec 12.7 step 5).
         if matches!(self.flow, Some(Flow::Erase { .. })) {
@@ -634,15 +662,17 @@ impl Signer {
         found
     }
 
-    /// Forget the revocations asked for whose app the newest version no longer lists.
+    /// Forget the revocations asked for whose app the newest version no longer lists, but for
+    /// one whose earlier time picked it doesn't carry yet ([`earlier_picks`]).
     async fn drop_revoked_requests(&mut self) -> Result<()> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(());
         };
+        let owed = earlier_picks(&self.state, &newest);
         let mut state = self.state.clone();
-        state
-            .revoking
-            .retain(|r| newest.listed_cert(&r.app_id).is_some());
+        state.revoking.retain(|r| {
+            newest.listed_cert(&r.app_id).is_some() || owed.iter().any(|e| e.app_id == r.app_id)
+        });
         if state.revoking != self.state.revoking {
             self.commit(state, self.flow.clone()).await?;
         }
@@ -652,6 +682,12 @@ impl Signer {
     /// Delete the Homeserver record of each app the newest version removed, and ask the
     /// user to revoke its grant (Dispatch spec 12.2 step 4; design note, decision 4).
     pub(super) async fn clean_up_removed(&mut self) -> Result<()> {
+        Box::pin(self.clean_up_removed_steps()).await
+    }
+
+    /// The steps of [`Signer::clean_up_removed`], which boxes them.
+    /// It is awaited in many flows: a small future keeps their stack frames small.
+    async fn clean_up_removed_steps(&mut self) -> Result<()> {
         // Only the signer writes the identity's Homeserver; an install that took over owes
         // these deletions again from its own records.
         if self.check_named().is_err() || self.state.cleanup.is_empty() {
@@ -695,8 +731,10 @@ impl Signer {
         }
         let tried = done.len().min(allowed);
         self.spend(|run| run.deletions = run.deletions.saturating_sub(tried));
+        let owed = earlier_picks(&self.state, &newest);
         // A deletion that fails stays owed and goes behind the others, so a record that keeps
-        // failing holds back no other app's.
+        // failing holds back no other app's. A revocation whose earlier time picked the newest
+        // version doesn't carry yet stays until a version does.
         for app_id in done.into_iter().take(allowed) {
             let deleted = self
                 .env
@@ -707,7 +745,9 @@ impl Signer {
             let mut state = self.state.clone();
             state.cleanup.retain(|a| *a != app_id);
             if deleted {
-                state.revoking.retain(|r| r.app_id != app_id);
+                if !owed.iter().any(|e| e.app_id == app_id) {
+                    state.revoking.retain(|r| r.app_id != app_id);
+                }
                 state.grant_reminded.retain(|a| *a != app_id);
             } else {
                 state.cleanup.push(app_id);
@@ -912,6 +952,29 @@ pub(super) fn remove_from_document(body: &mut IdentityBody, removing: &[RemovedA
             .retain(|r| r.app_id != removed.app_id || r.until.is_some());
         body.removed.push(*removed);
     }
+}
+
+/// The earlier times the user picked to distrust apps from that `newest` removes from a later
+/// time: a revocation asked for again, with an earlier time, once the version removing the
+/// app was signed. The next version takes them: it only ever trusts the app less
+/// (Dispatch spec 12.2).
+pub(super) fn earlier_picks(state: &SignerState, newest: &IdentityDoc) -> Vec<RemovedApp> {
+    state
+        .revoking
+        .iter()
+        .filter_map(|r| {
+            let picked = r.distrust_from?;
+            newest
+                .body()
+                .removed
+                .iter()
+                .any(|removed| removed.app_id == r.app_id && picked < removed.distrust_from)
+                .then_some(RemovedApp {
+                    app_id: r.app_id,
+                    distrust_from: picked,
+                })
+        })
+        .collect()
 }
 
 /// The time a Dispatch reports for a removal: the earlier of a revocation and a departure,

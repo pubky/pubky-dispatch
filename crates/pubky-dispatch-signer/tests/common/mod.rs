@@ -81,6 +81,10 @@ pub struct TestHomeserver {
     /// happens between a check and the step after it.
     #[allow(clippy::type_complexity)]
     pub after_get: Mutex<Option<(String, usize, Box<dyn FnOnce() + Send>)>>,
+    /// Run once, right after a successful write to this path: something that happens between
+    /// a backup write and its post-write read-back.
+    #[allow(clippy::type_complexity)]
+    pub after_put: Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>,
 }
 
 impl TestHomeserver {
@@ -139,6 +143,17 @@ impl Homeserver for TestHomeserver {
                     .unwrap()
                     .push((path.to_owned(), bytes.clone()));
                 self.set(path, bytes);
+                let hook = {
+                    let mut hook = self.after_put.lock().unwrap();
+                    if hook.as_ref().is_some_and(|(at, _)| at == path) {
+                        hook.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((_, run)) = hook {
+                    run();
+                }
                 if self.losing_path.lock().unwrap().as_deref() == Some(path) {
                     Err(TransportError::Connect("answer lost".into()))
                 } else {

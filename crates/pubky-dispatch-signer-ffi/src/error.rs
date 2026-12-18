@@ -24,6 +24,12 @@ pub enum SignerFfiError {
         /// Which key failure (Dispatch spec 3.1).
         kind: KeyFailure,
     },
+    /// The built-in store's encryption key or its vault failed (Dispatch spec 3.1).
+    #[error("store key: {kind:?}")]
+    StoreKey {
+        /// Which key failure (Dispatch spec 3.1).
+        kind: KeyFailure,
+    },
     /// The host passed something the call can't take, such as a secret already used (Dispatch spec 3.1).
     #[error("invalid input: {reason}")]
     InvalidInput {
@@ -424,8 +430,9 @@ failure_kinds! {
         /// newest `identity.json` lists for it (Dispatch wire 3.12, 7.4.17). What to do: [signer
         /// host guide, 2.12 Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
         TargetNotCurrent,
-        /// A revocation is asked for whose version isn't delivered yet: no hand-over until it
-        /// is (Dispatch spec 12.2, Dispatch wire 3.12). What to do: [signer host guide, 2.12
+        /// A revocation is asked for whose version isn't delivered yet, or an earlier time the
+        /// user picked to distrust a removed app from isn't in a version yet: no hand-over until
+        /// it is (Dispatch spec 12.2, Dispatch wire 3.12). What to do: [signer host guide, 2.12
         /// Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
         RevocationOwed,
         /// A reduction's closing delivery is owed: no hand-over until it is made (Dispatch wire

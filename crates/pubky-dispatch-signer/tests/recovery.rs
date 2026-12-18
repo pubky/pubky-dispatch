@@ -3479,6 +3479,81 @@ async fn test_provider_loss_refused_after_the_pre_read_names_the_origin_declared
     );
 }
 
+/// The time the user picked to distrust `app_id` from, as `signer`'s summary of the pending
+/// revocation shows it.
+fn picked_distrust(signer: &Signer, app_id: [u8; 16]) -> Option<u64> {
+    signer
+        .apps()
+        .unwrap()
+        .into_iter()
+        .find(|app| app.app_id == app_id)
+        .and_then(|app| app.distrust_from)
+}
+
+#[tokio::test]
+async fn test_restore_in_place_takes_an_earlier_time_after_another_install_removed_the_app() {
+    // This install picked a time to distrust the app from, but its revocation didn't reach the
+    // Dispatch. Another install, restored from a backup that doesn't carry it, removed the app
+    // from a later time. Restored in place, this install carries its earlier time into the
+    // next version (Dispatch spec 12.2; Dispatch wire 3.12).
+    let world = World::new();
+    let (mut first, first_store) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut first, &app).await;
+    let id = app.keys.app_id_bytes();
+    let earlier = world.clock.now_ms() - 5_000;
+    world.dispatch.fail_next(Fault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    first
+        .revoke(id, Some(earlier), confirmed())
+        .await
+        .unwrap_err();
+    drop(first);
+    let mut other = Signer::restore_new(
+        world.env(Arc::new(MemoryStore::new())),
+        world.keyring(),
+        confirmed(),
+    )
+    .await
+    .unwrap();
+    let later = world.clock.now_ms() - 2_000;
+    other.revoke(id, Some(later), confirmed()).await.unwrap();
+    drop(other);
+    let removed = |doc: &pubky_dispatch_core::records::IdentityDoc| {
+        doc.body()
+            .removed
+            .iter()
+            .find(|r| r.app_id == id)
+            .map(|r| r.distrust_from)
+    };
+    assert_eq!(
+        removed(&world.dispatch.identity_doc().unwrap()),
+        Some(later)
+    );
+    let mut first = Signer::open(world.env(first_store), world.keyring())
+        .await
+        .unwrap();
+    assert_eq!(picked_distrust(&first, id), Some(earlier));
+    first.restore(confirmed()).await.unwrap();
+    // The restore's own version carries it already, and so does its backup.
+    let restored = first.identity_doc().unwrap().unwrap();
+    assert_eq!(removed(&restored), Some(earlier));
+    assert_eq!(
+        removed(&world.dispatch.identity_doc().unwrap()),
+        Some(earlier)
+    );
+    assert_eq!(world.backup().identity_doc().signed(), restored.signed());
+    first.run_due().await.unwrap();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert_eq!(removed(&held), Some(earlier));
+    assert_eq!(
+        first.identity_doc().unwrap().unwrap().signed(),
+        held.signed()
+    );
+}
+
 #[tokio::test]
 async fn test_restore_in_place_keeps_the_earlier_picked_distrust_time() {
     // In place, where this install's user and another install's backup both picked a time
@@ -3496,12 +3571,15 @@ async fn test_restore_in_place_keeps_the_earlier_picked_distrust_time() {
         } else {
             (later, earlier)
         };
+        // The version first signs goes before its revocation, so the backup the other install
+        // restores from doesn't carry the time first picked: each install holds its own.
+        first.set_record_max_age(Some(9)).await.unwrap();
         world.dispatch.fail_next(Fault::Unreachable {
             path: "/revoke".into(),
             after: 0,
         });
         first.revoke(id, Some(own), confirmed()).await.unwrap_err();
-        first.set_record_max_age(Some(9)).await.unwrap();
+        assert_eq!(picked_distrust(&first, id), Some(own));
         drop(first);
         let mut other = Signer::restore_new(
             world.env(Arc::new(MemoryStore::new())),
@@ -3518,11 +3596,13 @@ async fn test_restore_in_place_keeps_the_earlier_picked_distrust_time() {
             .revoke(id, Some(theirs), confirmed())
             .await
             .unwrap_err();
+        assert_eq!(picked_distrust(&other, id), Some(theirs));
         other.set_record_max_age(Some(10)).await.unwrap();
         drop(other);
         let mut first = Signer::open(world.env(first_store), world.keyring())
             .await
             .unwrap();
+        assert_eq!(picked_distrust(&first, id), Some(own));
         first.restore(confirmed()).await.unwrap();
         assert!(first.complete_removals().await.unwrap());
         let held = world.dispatch.identity_doc().unwrap();
@@ -4596,4 +4676,133 @@ async fn test_provider_loss_explicit_recovery_replaces_only_the_enrollment() {
     );
     assert_eq!(world.dispatch.created(), new_created);
     assert_eq!(world.backup().account_created(), new_created);
+}
+
+#[tokio::test]
+async fn test_provider_loss_nearly_full_document_with_longer_origin_succeeds_and_alerts() {
+    // A provider-loss version is judged only by its own enrollment and `PUT /identity`
+    // delivery caps, not by reserved removal room (Dispatch spec 12.6 step 1, 19 question 26).
+    // When a nearly full document declares a provider loss to a longer origin that uses up
+    // removal room while its own delivery (`prev: None`) still fits 256 KiB, the declaration
+    // succeeds and raises `Alert::IdentityNearLimit`.
+    use pubky_dispatch_core::http::{IdentityDelivery, body_cap};
+    use pubky_dispatch_core::records::{IdentityDoc, RenewedCert};
+
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    let app_id = app.keys.app_id_bytes();
+    world.approve(&mut signer, &app).await;
+    let base = signer.identity_doc().unwrap().unwrap();
+    drop(signer);
+
+    // Pad `renewed` on the base document so that a version at `DISPATCH_ORIGIN` sits right
+    // below the `LeaveRemovalRoom` delivery budget, while a longer replacement origin crosses
+    // `LeaveRemovalRoom` yet still fits its own `PUT /identity` delivery (`prev: None`).
+    let limit = body_cap("PUT", "/v1/id/identity").unwrap();
+    let mut padded = base.body().clone();
+    padded.version += 1;
+    let mut i = 1u64;
+    loop {
+        let mut h = [0u8; 32];
+        h[..8].copy_from_slice(&i.to_be_bytes());
+        padded.renewed.push(RenewedCert {
+            app_id,
+            cert: h,
+            until: Some(START_MS + i),
+        });
+        let doc = IdentityDoc::sign(&world.key, padded.clone()).unwrap();
+        let bytes = IdentityDelivery {
+            identity: doc.signed().clone(),
+            prev: None,
+        }
+        .to_json()
+        .len();
+        // Leave ~80 bytes under 256 KiB for `prev: None` delivery: plenty for a +40-byte
+        // longer origin, while a future removal carrying a 43-char `prev` + 16-byte headroom
+        // + wide counters exceeds 256 KiB.
+        if bytes + 90 >= limit {
+            if bytes + 60 > limit {
+                padded.renewed.pop();
+            }
+            break;
+        }
+        i += 1;
+    }
+    let full_doc = IdentityDoc::sign(&world.key, padded).unwrap();
+    world.dispatch.deliver_identity(&full_doc).unwrap();
+    world.homeserver.set(
+        IDENTITY_PATH,
+        serde_json::to_vec(full_doc.signed()).unwrap(),
+    );
+
+    // The longest replacement origin whose recovery version still fits its own delivery.
+    let delivery = |doc: &IdentityDoc, prev: Option<[u8; 32]>| {
+        IdentityDelivery {
+            identity: doc.signed().clone(),
+            prev,
+        }
+        .to_json()
+        .len()
+    };
+    let origin = |length: usize| {
+        let labels = vec!["z".repeat(length / 4); 4].join(".");
+        format!("https://{labels}{}.example", "y".repeat(length % 4))
+    };
+    let fits = |length: &usize| {
+        let mut body = full_doc.body().clone();
+        body.version += 1;
+        body.generation += 1;
+        body.recovery_from = Some(full_doc.generation());
+        body.inbox.url = origin(*length);
+        let doc = IdentityDoc::sign(&world.key, body).unwrap();
+        delivery(&doc, None) <= limit
+    };
+    let longest = (40..200).take_while(fits).last().unwrap();
+    assert!(longest < 199, "the origin uses the delivery up");
+    let longer_origin = origin(longest);
+    let replacement = ScriptedDispatch::unenrolled_at(
+        &world.key,
+        [0x5e; 32],
+        Arc::clone(&world.clock),
+        &longer_origin,
+    );
+    let router = Arc::new(Router::new());
+    router.add_dispatch(&longer_origin, &replacement);
+
+    // Declare provider loss with the key onto the longer replacement origin; the declaration
+    // builds on the nearly full `full_doc` from the Homeserver, passes `measured_recovery`
+    // because its own `PUT /identity` delivery (`prev: None`) fits 256 KiB, and raises
+    // `Alert::IdentityNearLimit` on delivery because no removal room remains.
+    let fresh_store = Arc::new(MemoryStore::new());
+    let mut env = world.env_with(fresh_store.clone(), notes());
+    env.transport = router.clone();
+    let survey = Signer::survey_provider_loss_with_key(env, world.keyring(), &longer_origin)
+        .await
+        .unwrap();
+    let mut env = world.env_with(fresh_store, notes());
+    env.transport = router;
+    let recovered_signer = Signer::declare_provider_loss_with_key(
+        env,
+        world.keyring(),
+        pubky_dispatch_signer::KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]),
+    )
+    .await
+    .unwrap();
+    let recovered = recovered_signer.identity_doc().unwrap().unwrap();
+    assert_eq!(recovered.inbox().url, longer_origin);
+    assert_eq!(recovered.generation(), full_doc.generation() + 1);
+    // It fits as delivered, and leaves no removal room: a full `prev` and the 16 bytes of
+    // headroom alone pass the cap.
+    assert!(delivery(&recovered, None) <= limit);
+    assert!(delivery(&recovered, Some([0xff; 32])) + 16 > limit);
+    assert!(
+        recovered_signer
+            .alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::IdentityNearLimit { .. })),
+        "expected IdentityNearLimit after provider loss left no removal room, got {:?}",
+        recovered_signer.alerts()
+    );
+    drop(store);
 }

@@ -135,10 +135,11 @@ pub struct AppReview {
 
 /// The reviewed terms and selected paths that the host saves after user confirmation.
 /// Keep this in device-bound storage with the original requests until delivery (Dispatch spec 12.1).
-/// It binds the signer's identity, the request, and every term the review showed. A
-/// renewal's consent doesn't name which listed certificate it renews: the renewed
-/// certificate is the one the user confirmed for that request. A stored consent that no
-/// longer reads is discarded, and the host shows a fresh review.
+/// It binds the signer's identity, the request, and every term the review showed. A renewal's
+/// consent also names the listed certificate it renews, so the same choice cannot authorize a
+/// second renewal after the first completes; a first approval's names none, written as `null`.
+/// A stored consent that no longer reads, one without that member included, is discarded, and
+/// the host shows a fresh review.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ApprovalConsent {
     identity: [u8; 32],
@@ -150,7 +151,19 @@ pub struct ApprovalConsent {
     asked_caps: String,
     grant_paths: Vec<GrantPath>,
     renews: bool,
+    // Always written, `null` for a first approval, and required when read, so the consent
+    // reads back in any format and one without it is refused.
+    #[serde(deserialize_with = "required_listed_cert")]
+    listed_cert: Option<[u8; 32]>,
     declined: Vec<String>,
+}
+
+/// Read `listed_cert` as a member that must be present: unlike a plain `Option`, one left out
+/// is an error, not `None`.
+fn required_listed_cert<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<[u8; 32]>, D::Error> {
+    <Option<[u8; 32]> as serde::Deserialize>::deserialize(deserializer)
 }
 
 impl ApprovalConsent {
@@ -363,6 +376,7 @@ impl Signer {
             asked_caps: body.caps.clone(),
             grant_paths: grant_paths.clone(),
             renews,
+            listed_cert: doc.listed_cert(&body.app_id),
             declined: Vec::new(),
         };
         Ok(AppReview {
