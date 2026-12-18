@@ -17,7 +17,7 @@ use pubky_dispatch_client::testing::{Fault as DispatchFault, Router, ScriptedDis
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::{
-    AppCert, AppRecord, AppRecordBody, IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH,
+    AppCert, AppRecord, AppRecordBody, IDENTITY_PATH, IdentityDoc, RemovedApp, SIGNER_BACKUP_PATH,
     app_record_path,
 };
 use pubky_dispatch_signer::state::signer_namespace;
@@ -4554,4 +4554,242 @@ async fn test_key_recovery_pending_goes_on_past_a_backup_whose_records_are_too_l
             .is_none()
     );
     assert_eq!(signer.pending_key_recovery(), None);
+}
+
+/// A backup holding `doc`, for the account created at `created`, with `issued` its
+/// certificates.
+fn sealed_backup(world: &World, doc: &IdentityDoc, created: u64, issued: &[AppCert]) -> Vec<u8> {
+    let records = pubky_dispatch_core::records::SignerRecords::new(
+        pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
+        doc.clone(),
+        created,
+        &[],
+        issued,
+        pubky_dispatch_core::records::Limits::default(),
+        &[],
+        None,
+    )
+    .unwrap();
+    let backup = pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
+    serde_json::to_vec(&backup).unwrap()
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_goes_on_to_the_account_the_user_confirmed() {
+    // A recovery is left pending at the account's first service, A, with app X listed.
+    // Another install then moves the account to B by a provider loss and revokes X there. A
+    // is still online with the backup that matches its copy, and the Homeserver holds that
+    // backup and no `identity.json`. The user surveys at B and confirms that survey: the
+    // restore acts on nothing else. It answers that the survey changed, as with no backup,
+    // and signs nothing at A.
+    for over_unusable in [false, true] {
+        let world = World::new();
+        let (mut first, enrolled) = world.enrolled().await;
+        let (x, _) = joined(&world, &mut first, 3).await;
+        let x = x.keys.app_id_bytes();
+        drop(first);
+        let backup = world
+            .homeserver
+            .files
+            .lock()
+            .unwrap()
+            .remove(SIGNER_BACKUP_PATH)
+            .unwrap();
+        let b = ScriptedDispatch::unenrolled_at(
+            &world.key,
+            [0x6e; 32],
+            Arc::clone(&world.clock),
+            CURRENT,
+        );
+        let router = Arc::new(Router::new());
+        router.add_dispatch(
+            pubky_dispatch_client::testing::DISPATCH_ORIGIN,
+            &world.dispatch,
+        );
+        router.add_dispatch(CURRENT, &b);
+        let store = Arc::new(MemoryStore::new());
+        world.dispatch.fail_next(DispatchFault::LoseAnswer {
+            path: "/enroll".into(),
+        });
+        let shown = survey(&world, &store).await.unwrap();
+        Signer::restore_new(
+            world.env(store.clone()),
+            world.keyring(),
+            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+        )
+        .await
+        .unwrap_err();
+        let mut other = Signer::open(routed(&world, &enrolled, &router), world.keyring())
+            .await
+            .unwrap();
+        other
+            .declare_provider_loss(CURRENT, confirmed())
+            .await
+            .unwrap();
+        other.revoke(x, None, confirmed()).await.unwrap();
+        drop(other);
+        let at_a = world.dispatch.identity_doc().unwrap();
+        world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+        world.homeserver.files.lock().unwrap().remove(IDENTITY_PATH);
+        let shown = Signer::survey_key_recovery_new_at(
+            routed(&world, &store, &router),
+            world.keyring(),
+            CURRENT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shown.origin, CURRENT);
+        assert!(shown.generation > at_a.generation());
+        let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+        let result = if over_unusable {
+            Signer::restore_over_unusable(
+                routed(&world, &store, &router),
+                world.keyring(),
+                RecordsDiscarded::shown_and_confirmed().and_key_recovery(confirmation),
+            )
+            .await
+        } else {
+            Signer::restore_new(
+                routed(&world, &store, &router),
+                world.keyring(),
+                confirmation,
+            )
+            .await
+        };
+        assert_eq!(
+            result.unwrap_err(),
+            refused(KeyRecoveryStop::SurveyChanged),
+            "over unusable: {over_unusable}"
+        );
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), at_a.hash());
+    }
+}
+
+/// An install with app X listed that then revoked X for good; after that, the account's
+/// service holds a newer version, signed by another install, that lists X again, and the
+/// Homeserver holds the backup and copy of that version. Returns the install and X.
+async fn revoked_then_listed_again(world: &World) -> (Signer, RemovedApp) {
+    let (mut signer, _) = world.enrolled().await;
+    let (x, cert) = joined(world, &mut signer, 3).await;
+    let x = x.keys.app_id_bytes();
+    let listing = signer.identity_doc().unwrap().unwrap();
+    signer.revoke(x, None, confirmed()).await.unwrap();
+    let revoked = signer.identity_doc().unwrap().unwrap();
+    let removed = *revoked
+        .body()
+        .removed
+        .iter()
+        .find(|r| r.app_id == x)
+        .unwrap();
+    let mut body = listing.body().clone();
+    body.version = revoked.version() + 1;
+    body.signer = [7; 16];
+    let again = IdentityDoc::sign(&world.key, body).unwrap();
+    world.dispatch.deliver_identity(&again).unwrap();
+    // A removal signed from now on would distrust it later.
+    world.clock.advance_ms(60_000);
+    let created = world.backup().account_created();
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        sealed_backup(world, &again, created, &[cert]),
+    );
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(again.signed()).unwrap());
+    (signer, removed)
+}
+
+/// `signer`'s newest version neither lists X nor distrusts it later than `revoked` did.
+fn still_revoked(signer: &Signer, revoked: RemovedApp) {
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert!(doc.listed_cert(&revoked.app_id).is_none());
+    assert_eq!(
+        doc.body()
+            .removed
+            .iter()
+            .find(|r| r.app_id == revoked.app_id),
+        Some(&revoked)
+    );
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_in_place_keeps_an_app_it_revoked() {
+    // Over a recovery pending in place, the backup lists an app this install revoked for
+    // good: taking it would serve that app again, so the recovery goes on, and the version
+    // it signs doesn't list it.
+    let world = World::new();
+    let (mut signer, revoked) = revoked_then_listed_again(&world).await;
+    let backup = world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH)
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/enroll".into(),
+    });
+    let shown = signer.survey_key_recovery().await.unwrap();
+    signer
+        .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+        .await
+        .unwrap_err();
+    assert!(signer.pending_key_recovery().is_some());
+    world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+    let shown = signer.survey_key_recovery().await.unwrap();
+    signer
+        .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+        .await
+        .unwrap();
+    still_revoked(&signer, revoked);
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_goes_on_past_a_backup_older_than_the_survey() {
+    // The user confirmed a survey of the recovery's own service, which then serves a copy
+    // older than the one the survey built on, one the backup matches: restoring it would
+    // restore less than the user was shown, losing X, so the recovery goes on, keeping it.
+    let world = World::new();
+    let (mut first, _) = world.enrolled().await;
+    let older = first.identity_doc().unwrap().unwrap();
+    let older_backup = world.homeserver.files.lock().unwrap()[SIGNER_BACKUP_PATH].clone();
+    let (x, _) = joined(&world, &mut first, 3).await;
+    drop(first);
+    world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH);
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/enroll".into(),
+    });
+    let store = Arc::new(MemoryStore::new());
+    let shown = survey(&world, &store).await.unwrap();
+    Signer::restore_new(
+        world.env(store.clone()),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap_err();
+    world.homeserver.set(SIGNER_BACKUP_PATH, older_backup);
+    let shown = survey(&world, &store).await.unwrap();
+    assert!(shown.version > older.version());
+    world.dispatch.fail_next(DispatchFault::Replace {
+        path: "/apps".into(),
+        member: "identity".into(),
+        value: serde_json::to_value(older.signed()).unwrap(),
+    });
+    let signer = Signer::restore_new(
+        world.env(store),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap();
+    assert!(signer.pending_key_recovery().is_none());
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert!(doc.listed_cert(&x.keys.app_id_bytes()).is_some());
+    assert!(doc.version() > shown.version);
 }

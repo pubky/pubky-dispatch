@@ -772,7 +772,7 @@ impl Signer {
             };
         }
         let mut signer = Self::restore_target(env, keyring, store)?;
-        match (signer.restore_records(None, key.is_some()).await, key) {
+        match (signer.restore_records(None, key.as_ref()).await, key) {
             (Err(error), Some(key)) if backup_refused(&error) => {
                 Box::pin(signer.recover_with_key(Found::Fresh(None), key)).await?;
             }
@@ -855,7 +855,7 @@ impl Signer {
             }) {
             Box::pin(signer.repair_alarmed_account(state)).await
         } else {
-            Box::pin(signer.restore_records(Some(local), confirmed.0.is_some()))
+            Box::pin(signer.restore_records(Some(local), confirmed.0.as_ref()))
                 .await
                 .map(drop)
         };
@@ -1089,7 +1089,7 @@ impl Signer {
             self.flow.as_ref().is_some_and(Flow::blocks_restore),
         )?;
         let local = RestoreLocal::intact(self.state.clone())?;
-        match (self.restore_records(Some(local), key.is_some()).await, key) {
+        match (self.restore_records(Some(local), key.as_ref()).await, key) {
             (Err(error), Some(key)) if backup_refused(&error) => {
                 Box::pin(self.recover_with_key(Found::InPlace, key)).await
             }
@@ -1108,7 +1108,9 @@ impl Signer {
     /// nothing committed. Otherwise the recovery goes on under `confirmed`, as it would with
     /// no backup: when it may not stop, when local records allow no restore, when the backup
     /// names another service than the one the recovery enrolls at (refused before any
-    /// request to it; a service that changed its key counts as another), and when it is
+    /// request to it; a service that changed its key counts as another), when `confirmed` is
+    /// for another account or saw a newer copy than the service holds, when the backup lists
+    /// an app these records revoked for good, and when it is
     /// refused, or the service holds no copy it matches, before its records replace the
     /// recovery's, so a backup never holds the key holder back.
     pub(super) async fn restore_or_key_recovery(
@@ -1128,7 +1130,7 @@ impl Signer {
                     .and_then(|()| RestoreLocal::intact(self.state.clone()).map(Some))
             };
             if let Ok(local) = local {
-                match Box::pin(self.restore_records(local, true)).await {
+                match Box::pin(self.restore_records(local, Some(&confirmed))).await {
                     Ok(doc) => return Ok(doc),
                     // The backup's records replaced the recovery's: the next call goes on
                     // from them, as after any restore that stopped part way. Or the backup
@@ -1160,7 +1162,7 @@ impl Signer {
     async fn restore_records(
         &mut self,
         local: Option<RestoreLocal>,
-        key_confirmed: bool,
+        key_confirmed: Option<&KeyRecoveryConfirmed>,
     ) -> Result<IdentityDoc> {
         let identity = self.state.identity;
         let bytes = self
@@ -1184,8 +1186,10 @@ impl Signer {
         // whatever that service answers, or if it never does, the backup neither replaces
         // the recovery nor holds it back ([`Signer::key_recovery_at`]). At the recovery's own
         // service and account, every read is at a party the recovery needs too.
-        let pending = key_confirmed && matches!(self.flow, Some(Flow::KeyRecover { .. }));
-        if pending && !self.key_recovery_at(&service)? {
+        let pending = key_confirmed.filter(|_| matches!(self.flow, Some(Flow::KeyRecover { .. })));
+        if let Some(confirmed) = pending
+            && !self.key_recovery_at(&view, confirmed)?
+        {
             return Err(Refusal::StaleBackup.into());
         }
         let target = Target {
@@ -1203,7 +1207,7 @@ impl Signer {
             // Over the pending recovery, at its own service: only an answer that settles the
             // backup refuses it, and the recovery goes on; any other failure is the error,
             // and the same call settles it. No failure there reads as no copy.
-            Err(error) if pending => {
+            Err(error) if pending.is_some() => {
                 return Err(if settles_the_backup(&error) {
                     Refusal::StaleBackup.into()
                 } else {
@@ -1242,12 +1246,26 @@ impl Signer {
                 }
             }
             Err(error) => {
-                if key_confirmed && self.unchecked_backup(&view, &error, local.as_ref()).await? {
+                if key_confirmed.is_some()
+                    && self.unchecked_backup(&view, &error, local.as_ref()).await?
+                {
                     return Err(Refusal::StaleBackup.into());
                 }
                 return Err(error.into());
             }
         };
+        // Nor does it under a confirmation that saw a newer copy than the service holds now:
+        // the backup that copy matches would restore less than the user was shown.
+        if let Some(confirmed) = pending {
+            let held = answer
+                .identity
+                .as_ref()
+                .map(|signed| IdentityDoc::verify(signed, &identity))
+                .transpose()?;
+            if !held.is_some_and(|held| confirmed.saw_no_newer_than(&held)) {
+                return Err(Refusal::StaleBackup.into());
+            }
+        }
         Box::pin(self.restore_from_copy(view, answer, local, serving)).await
     }
 
@@ -1369,7 +1387,13 @@ impl Signer {
     /// holds none of this one's copies: a backup naming another never matches there. A service
     /// that changed its key since the backup counts as another, and the recovery goes on,
     /// holding nobody back.
-    fn key_recovery_at(&self, service: &Service) -> Result<bool> {
+    ///
+    /// It replaces the recovery only under `confirmed` for that same account
+    /// ([`KeyRecoveryConfirmed::covers`]): the signer never acts on another target than the
+    /// one the user confirmed. And it loses nothing these records hold that the restore
+    /// doesn't carry: an app they revoked for good that the backup's version lists again
+    /// would be served again (Dispatch spec 12.2).
+    fn key_recovery_at(&self, view: &BackupView, confirmed: &KeyRecoveryConfirmed) -> Result<bool> {
         let Some(Flow::KeyRecover {
             origin, enrollment, ..
         }) = &self.flow
@@ -1377,9 +1401,17 @@ impl Signer {
             return Ok(false);
         };
         let (observed, _) = enrollment.existing(&self.state.identity, origin)?;
+        let service = view.service();
+        let doc = &view.identity_doc;
         Ok(observed.body().origin == service.origin
             && observed.body().service_key == service.service_key
-            && observed.body().created == Some(service.created))
+            && observed.body().created == Some(service.created)
+            && confirmed.covers(origin, &observed)
+            && !self
+                .state
+                .tombstones
+                .iter()
+                .any(|app| doc.listed_cert(app).is_some()))
     }
 
     /// Whether the backup `view` can't be checked at the service it names, which answered

@@ -109,6 +109,8 @@ pub struct KeyRecoverySurvey {
     copy: [u8; 32],
     /// What the account discovery at `origin` showed: its association and creation.
     discovery: Vec<u8>,
+    /// The creation that discovery showed.
+    created: Option<u64>,
     /// The earlier certificates in `renewed` that go, by document hash.
     certs_dropped: Vec<[u8; 32]>,
     /// For apps the copy removes, the earlier times picked to distrust them from, which the
@@ -212,6 +214,13 @@ pub struct KeyRecoveryConfirmed {
     shown: Option<Carried>,
     /// The origin the user gave for the survey, if they gave one.
     asked: Option<String>,
+    /// The account the survey selected: its origin, service key and creation.
+    origin: String,
+    service_key: [u8; 32],
+    created: Option<u64>,
+    /// The generation and version of the copy the survey builds on.
+    generation: u64,
+    version: u64,
 }
 
 impl KeyRecoveryConfirmed {
@@ -219,6 +228,22 @@ impl KeyRecoveryConfirmed {
     /// [`Signer::declare_provider_loss_with_key`] carries out.
     pub(super) fn is_provider_loss(&self) -> bool {
         self.to.is_some()
+    }
+
+    /// Whether it confirms a recovery at the service of the account at `origin` that
+    /// `observed` shows: the only confirmation a backup may replace the recovery pending there
+    /// under (Dispatch spec 12.8). Any other is for another target.
+    pub(super) fn covers(&self, origin: &str, observed: &AccountObservation) -> bool {
+        self.to.is_none()
+            && self.origin == origin
+            && self.service_key == observed.body().service_key
+            && self.created == observed.body().created
+    }
+
+    /// Whether the copy the survey built on is no newer than `held`, the copy the service
+    /// holds now: nothing the user was shown is newer than what a backup it matches restores.
+    pub(super) fn saw_no_newer_than(&self, held: &IdentityDoc) -> bool {
+        self.generation <= held.generation() && self.version <= held.version()
     }
 
     /// Made by the host only after showing `survey` and what it loses, with `dropped` the
@@ -234,6 +259,11 @@ impl KeyRecoveryConfirmed {
                 KeyRecoveryKind::ProviderLoss { .. } => Some(survey.origin.clone()),
             },
             asked: survey.origin_supplied.then(|| survey.origin.clone()),
+            origin: survey.origin.clone(),
+            service_key: survey.service_key,
+            created: survey.created,
+            generation: survey.generation,
+            version: survey.version,
         }
     }
 }
@@ -382,6 +412,7 @@ impl KeyRecoverySurvey {
             identity: copy.body().identity,
             copy: copy.hash(),
             discovery: discovery_of(observation),
+            created: observation.body().created,
             certs_dropped: fates.certs_dropped.clone(),
             earlier: fates.earlier.clone(),
             versions,
@@ -1802,6 +1833,7 @@ impl Signer {
                 identity,
                 copy: [0; 32],
                 discovery: discovery_of(&observation),
+                created: observation.body().created,
                 certs_dropped: Vec::new(),
                 earlier: Vec::new(),
                 versions: versions.max(floor),
@@ -2377,6 +2409,7 @@ mod tests {
             identity: [11; 32],
             copy: [7; 32],
             discovery: vec![0],
+            created: None,
             certs_dropped: vec![[12; 32]],
             earlier: vec![RemovedApp {
                 app_id: [16; 16],
