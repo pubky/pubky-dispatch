@@ -479,23 +479,38 @@ impl Signer {
     }
 
     /// The copies a restore checks before it signs the version naming this install (Dispatch
-    /// wire 3.13), checked again before the owed one (the caller's comment).
+    /// wire 3.13), checked again before the owed one (the caller's comment). The Homeserver's
+    /// `identity.json` and the signer backup are each read once and judged, and every removal
+    /// either shows, a backup's revoked App IDs and picked times included, is kept in the
+    /// records first, as the restore keeps them ([`restore::VerifiedCopies`]): the version
+    /// signed next may still list such an app, but with its revocation pending and kept in
+    /// the backup written with it; a recovery's version the new service took is published
+    /// only once that revocation went to the service (Dispatch spec 12.6 step 1).
     async fn check_before_own_version(&mut self) -> Result<()> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(());
         };
-        self.judge_homeserver(&newest).await?;
+        let published = self.published_identity().await?;
+        self.judge_homeserver_copy(&newest, published.clone())
+            .await?;
         let found = self
             .env
             .homeserver
             .get(SIGNER_BACKUP_PATH)
             .await
             .map_err(SignerError::Homeserver)?;
+        let mut verified = restore::VerifiedCopies::of(published);
         if let Some(found) = found.and_then(|bytes| self.open_backup(&bytes).transpose()) {
             let found = found?;
             if found.identity_doc.hash() != newest.hash() {
                 self.judge_backup(&found).await?;
             }
+            verified = verified.and_backup(found);
+        }
+        let mut state = self.state.clone();
+        verified.keep_in(&mut state)?;
+        if state != self.state {
+            self.commit(state, self.flow.clone()).await?;
         }
         Ok(())
     }
@@ -1060,17 +1075,19 @@ impl Signer {
     /// The steps of [`Signer::judge_homeserver`], which boxes them.
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn judge_homeserver_steps(&mut self, mine: &IdentityDoc) -> Result<bool> {
-        let held = self
-            .env
-            .homeserver
-            .get(IDENTITY_PATH)
-            .await
-            .map_err(SignerError::Homeserver)?;
+        let copy = self.published_identity().await?;
+        self.judge_homeserver_copy(mine, copy).await
+    }
+
+    /// [`Signer::judge_homeserver`] on `copy`, the Homeserver's copy as just read and
+    /// verified.
+    async fn judge_homeserver_copy(
+        &mut self,
+        mine: &IdentityDoc,
+        copy: Option<IdentityDoc>,
+    ) -> Result<bool> {
         // A copy that doesn't verify is written over.
-        let Some(copy) = held
-            .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
-            .and_then(|signed| IdentityDoc::verify(&signed, &self.state.identity).ok())
-        else {
+        let Some(copy) = copy else {
             return Ok(false);
         };
         // For a hand-over's take-over (`v + 1`) or abort (`v + 2`), another install's

@@ -13,6 +13,7 @@ use common::*;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router, ScriptedDispatch};
+use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
@@ -4905,4 +4906,157 @@ async fn test_provider_loss_delivers_its_version_beside_a_revoked_renewed_app_at
     assert!(held.listed_cert(&id).is_none(), "revoked after it landed");
     assert!(world.dispatch.app(&id).departed);
     assert_eq!(signer.status(), SignerStatus::Signing);
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_mid_recovery_revokes_a_removal_found_on_resume_first() {
+    // A restore of a backup written mid-recovery, whose delivery to the new service fails.
+    // The Homeserver then shows an older copy, another install's, removing the app. Resumed,
+    // the install delivers the recovery's version, keeps that removal and signs its own
+    // version: the revocation reaches the new service before any version naming it is
+    // published (Dispatch spec 12.6 step 1).
+    let world = World::new();
+    let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
+    let lost = signer.identity_doc().unwrap().unwrap();
+    let id = lost.body().apps[0].app_id;
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    drop(signer);
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
+    env.transport = router.clone();
+    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.status(),
+        SignerStatus::Recovering {
+            origin: NEW_ORIGIN.into()
+        }
+    );
+    let mut body = lost.body().clone();
+    body.version -= 1;
+    body.signer = [7; 16];
+    body.apps.retain(|app| app.app_id != id);
+    body.removed.push(pubky_dispatch_core::records::RemovedApp {
+        app_id: id,
+        distrust_from: world.clock.now_ms() - 3_600_000,
+    });
+    let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let (log, at_publication) = (Arc::clone(&router), Arc::clone(&seen));
+    *world.homeserver.after_put.lock().unwrap() = Some((
+        IDENTITY_PATH.to_owned(),
+        Box::new(move || *at_publication.lock().unwrap() = Some(log.log())),
+    ));
+    restored.resume().await.unwrap();
+    let sent = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("a version was published");
+    assert!(
+        sent.iter().any(|line| line.starts_with("POST")
+            && line.contains(NEW_ORIGIN)
+            && line.contains("/revoke")),
+        "{sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_in_place_owes_again_a_revocation_the_lost_service_took() {
+    // The lost service took the app's revocation and refused the version removing it. A
+    // provider loss is declared at another service, which refuses the recovery's version
+    // after its backup. Restored in place from that backup, whose answer shows no copy, the
+    // revocation is owed again at the new service: the lost service's time goes into the
+    // time picked, and its alert says it is pending, not at the service. When the new
+    // service's revocation then fails, the app stays listed there (Dispatch spec 12.2, 12.6
+    // step 1).
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::with_keys(
+        AppKeys::from_secrets([3; 32], [4; 32]),
+        &["notes"],
+        None,
+        [9; 32],
+    );
+    world.approve(&mut signer, &app).await;
+    let other = App::with_keys(
+        AppKeys::from_secrets([5; 32], [6; 32]),
+        &["notes"],
+        None,
+        [10; 32],
+    );
+    world.approve(&mut signer, &other).await;
+    let id = app.keys.app_id_bytes();
+    world.dispatch.fail_next(Fault::Error {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    let revoked_at = world.dispatch.app(&id).revoked_at.unwrap();
+    assert_eq!(picked_distrust(&signer, id), None);
+    drop(signer);
+    let (service, router) = new_service(&world);
+    router.remove(DISPATCH_ORIGIN);
+    let mut signer = reopened(&world, store, &router, notes()).await;
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    assert!(world.backup().identity_doc().body().recovery_from.is_some());
+    service.fail_next(Fault::Error {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.resume().await.unwrap_err();
+    assert_eq!(
+        signer.status(),
+        SignerStatus::RecoveryRefused {
+            origin: NEW_ORIGIN.into()
+        }
+    );
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.restore(confirmed()).await.unwrap();
+    assert_eq!(picked_distrust(&signer, id), Some(revoked_at));
+    assert!(signer.alerts().contains(&Alert::RevocationPending {
+        app_id: id,
+        at_dispatch: false,
+    }));
+    for _ in 0..2 {
+        service.fail_next(Fault::Unreachable {
+            path: "/revoke".into(),
+            after: 0,
+        });
+    }
+    signer.resume().await.unwrap();
+    assert!(!signer.complete_removals().await.unwrap());
+    let held = service.identity_doc().unwrap();
+    assert!(held.body().recovery_from.is_some());
+    assert!(held.listed_cert(&id).is_some());
+    assert!(signer.alerts().contains(&Alert::RevocationPending {
+        app_id: id,
+        at_dispatch: false,
+    }));
 }

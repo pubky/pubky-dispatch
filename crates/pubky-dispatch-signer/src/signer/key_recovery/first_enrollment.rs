@@ -125,9 +125,11 @@ impl Signer {
         if current != *shown {
             return Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into());
         }
-        if let Some(view) = backup {
+        if let Some((view, published)) = backup {
             let local = RestoreLocal::intact(self.state.clone())?;
-            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None)).await?;
+            // The Homeserver's copy as this call read and verified it, not read again.
+            let read = Some(published);
+            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None, read)).await?;
         } else {
             let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&current.recovery, dropped);
             let marks = marks_of(&self.state)?;
@@ -148,7 +150,11 @@ impl Signer {
     async fn serving_first_account(
         &self,
         original: &Enrollment,
-    ) -> Result<(FirstEnrollmentRestore, KeyPlan, Option<BackupView>)> {
+    ) -> Result<(
+        FirstEnrollmentRestore,
+        KeyPlan,
+        Option<(BackupView, Option<IdentityDoc>)>,
+    )> {
         if let Some(error) = gate::refusal(&self.state) {
             return Err(error);
         }
@@ -175,7 +181,7 @@ impl Signer {
             {
                 return Err(Refusal::StaleBackup.into());
             }
-            Some(view)
+            Some((view, sources.published.clone()))
         } else {
             None
         };
