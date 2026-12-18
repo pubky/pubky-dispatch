@@ -131,7 +131,7 @@ pub(super) const KEPT_NEXT: &str = "keptn";
 /// kept them in, by their creation number ([`PendingBatch::queued_n`]), whether or not they
 /// were sent before. A batch's creation number never changes, so its place holds through a
 /// first send, a signing again and a provider change.
-fn kept_order((id, pending): &([u8; 16], PendingBatch)) -> (u64, [u8; 16]) {
+pub(super) fn kept_order((id, pending): &([u8; 16], PendingBatch)) -> (u64, [u8; 16]) {
     (pending.queued_n, *id)
 }
 
@@ -248,13 +248,16 @@ impl OpBatch {
         self
     }
 
-    /// The deadline the app computes itself for the obligation of `claim_key`, kept with
-    /// the claim's evidence once the Dispatch takes the batch (Dispatch wire 6.8).
+    /// The deadline the app computes itself for the obligation of `claim_key`, set on the
+    /// claim's row in the commit that keeps the batch, whatever its answer
+    /// ([`App::set_obligation_deadline`], Dispatch wire 6.8). A later call for the same claim
+    /// replaces it.
     pub fn obligation_deadline(
         mut self,
         claim_key: [u8; 32],
         deadline: ObligationDeadline,
     ) -> Self {
+        self.deadlines.retain(|(key, _)| *key != claim_key);
         self.deadlines.push((claim_key, deadline));
         self
     }
@@ -338,7 +341,6 @@ pub(crate) struct PendingBatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) record_deletion: Option<super::records::DeleteBase>,
     pub(crate) invites: Vec<InviteNote>,
-    pub(crate) deadlines: Vec<(String, ObligationDeadline)>,
     /// The protocol's local writes, qualified under its prefix
     /// ([`super::protocols::qualify`]), committed with the answer, kept in base64
     /// ([`super::state::kept_local`]).
@@ -756,11 +758,6 @@ impl App {
             record_deletion: None,
             cursor_seq: None,
             invites: batch.invites,
-            deadlines: batch
-                .deadlines
-                .iter()
-                .map(|(claim_key, deadline)| (b64(claim_key), *deadline))
-                .collect(),
             local,
             protocol: batch.protocol,
             queued,
@@ -772,6 +769,11 @@ impl App {
         let mut tx = self.tx()?;
         self.stage_kept_batch(&id, &mut pending, &signed, &mut tx)
             .await?;
+        // The app's own deadlines, set as the batch is kept: they are its knowledge of the
+        // obligations, whatever the batch's answer (Dispatch wire 6.8).
+        for (claim_key, deadline) in &batch.deadlines {
+            self.put_own_deadline(claim_key, *deadline, &mut tx).await?;
+        }
         if let Some(key) = marker {
             tx.local(&[LocalWrite::Put {
                 key,
@@ -998,9 +1000,7 @@ impl App {
             // no window, and goes out as a first send would, an attempt in it only while the
             // app may attempt (Dispatch spec 12.4).
             if pending.kept_ms.is_none() {
-                if !super::provider::attempts_in(&batch).is_empty()
-                    && self.may_attempt(false).is_err()
-                {
+                if !self.unsent_attempts_may_go(&batch) {
                     let mut tx = self.tx()?;
                     self.kept_batch_dropped(&id, &pending, &batch, &mut tx)
                         .await?;
@@ -1024,8 +1024,16 @@ impl App {
                 past = !self.answer_decides(pending.kept_ms);
             }
             if past {
+                // The answer can't decide any more, but complete signed evidence of the
+                // batch's application, kept from claim and record reads, still does.
                 if pending.first_send.is_some()
                     && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch)).await?
+                {
+                    continue;
+                }
+                // One without a first-send deadline replays the held proofs.
+                if pending.first_send.is_none()
+                    && Box::pin(self.replay_shared_evidence(&id, &pending, &batch)).await?
                 {
                     continue;
                 }
@@ -1538,15 +1546,21 @@ impl App {
             }
             OpKind::Claim(fields) => {
                 let Some(proof) = proof else {
+                    // Applied without its proof, as the old chain shows a batch: the claim
+                    // is read again at the end of the next read, so the row holding the
+                    // app's own deadline takes its view before a prune can take the row
+                    // ([`App::reread_claims`]). No read runs here.
+                    if let Ok(claim_key) = <[u8; 32]>::try_from(fields.claim_key.as_slice())
+                        && self
+                            .state
+                            .cert
+                            .has_permission(pubky_dispatch_core::scopes::Permission::ClaimsRead)
+                    {
+                        tx.put(&super::claims::reread_key(&claim_key), &self.now())?;
+                    }
                     return Ok(());
                 };
-                let claim_key = b64(&fields.claim_key);
-                let deadline = pending
-                    .deadlines
-                    .iter()
-                    .find(|(key, _)| *key == claim_key)
-                    .map(|(_, deadline)| *deadline);
-                self.keep_claim_proof(op, proof, deadline, tx).await?;
+                self.keep_claim_proof(op, proof, false, tx).await?;
             }
             OpKind::InviteCodePut(put) => {
                 let hash = b64(&put.code_hash);
@@ -1782,9 +1796,10 @@ impl App {
     /// stale_generation` shows it never applied: its operations are signed again for the
     /// generation followed, their bytes under a new wire batch ID while the batch stays kept
     /// under its first one (`kept.rs`), and sent, but only while the answer can
-    /// tell: one kept longer than the service holds batch IDs is dropped instead, and
-    /// reported with each `attempt` in it. Another refusal for good drops it; any other
-    /// failure keeps it, and is the caller's error.
+    /// tell and the app may make any attempt in it. In reconcile mode an attempt-containing
+    /// batch is instead dropped unsent and reported with its attempts. One kept longer than
+    /// the service holds batch IDs is dropped instead, and reported with each `attempt` in it.
+    /// Another refusal for good drops it; any other failure keeps it, and is the caller's error.
     pub(crate) fn resend_earlier<'a>(
         &'a mut self,
         id: &'a [u8; 16],
@@ -1793,6 +1808,14 @@ impl App {
     ) -> crate::transport::BoxFuture<'a, Result<(), AppError>> {
         // Boxed, as `App::receive_inner` says.
         Box::pin(self.resend_earlier_body(id, pending, batch))
+    }
+
+    /// Whether a kept batch may go out as new bytes, a first send of them, with the
+    /// `attempt`s it holds: every path that sends a kept attempt anew, unsent or signed again
+    /// after `409 stale_generation`, asks this one gate (Dispatch spec 12.4). A batch
+    /// without an attempt always may.
+    pub(crate) fn unsent_attempts_may_go(&self, batch: &Batch) -> bool {
+        super::provider::attempts_in(batch).is_empty() || self.may_attempt(false).is_ok()
     }
 
     async fn resend_earlier_body(
@@ -1830,6 +1853,15 @@ impl App {
                     return self
                         .kept_batch_refused(id, pending, ErrorCode::StaleGeneration)
                         .await;
+                }
+                if !self.unsent_attempts_may_go(batch) {
+                    let unsent = PendingBatch {
+                        kept_ms: None,
+                        ..pending.clone()
+                    };
+                    let mut tx = self.tx()?;
+                    self.kept_batch_dropped(id, &unsent, batch, &mut tx).await?;
+                    return self.commit(tx).await;
                 }
                 let ops = batch
                     .ops()
@@ -1918,8 +1950,46 @@ impl App {
         pending: &PendingBatch,
         batch: &Batch,
     ) -> Result<bool, AppError> {
-        let Some(generation) = super::batch_generation(batch) else {
+        let Some(proofs) = self.shared_evidence_proofs(batch).await? else {
             return Ok(false);
+        };
+        self.commit_kept_application(id, pending, batch, &proofs)
+            .await?;
+        Ok(true)
+    }
+
+    /// As [`App::settle_from_shared_evidence`], for a batch with no first-send deadline past
+    /// its answer window: the held proofs are replayed ([`App::settle_replayed_batch`]).
+    async fn replay_shared_evidence(
+        &mut self,
+        id: &[u8; 16],
+        pending: &PendingBatch,
+        batch: &Batch,
+    ) -> Result<bool, AppError> {
+        let Some(proofs) = self.shared_evidence_proofs(batch).await? else {
+            return Ok(false);
+        };
+        let mut tx = self.tx()?;
+        self.settle_replayed_batch(id, pending, batch, &proofs, false, &mut tx)
+            .await?;
+        if let Some(chain) = self.state.chain.as_mut() {
+            chain.write(&mut tx)?;
+        }
+        self.commit(tx).await?;
+        self.events
+            .push(AppEvent::KeptBatchApplied { batch_id: *id });
+        Ok(true)
+    }
+
+    /// The proofs that show the old service applied the complete batch, bound to its
+    /// operations, from the signed operations and proofs held after claim and record reads;
+    /// `None` when they don't show it ([`App::settle_from_shared_evidence`]).
+    pub(super) async fn shared_evidence_proofs(
+        &self,
+        batch: &Batch,
+    ) -> Result<Option<Vec<TransitionProof>>, AppError> {
+        let Some(generation) = super::batch_generation(batch) else {
+            return Ok(None);
         };
         let identity = self.identity();
         let writer = self.app_id();
@@ -1930,10 +2000,10 @@ impl App {
                 || body.generation != generation
                 || !matches!(body.kind, OpKind::RecordPut(_) | OpKind::Claim(_))
         }) {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(service) = self.service_key_of(generation).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let evidence = self.shared_evidence().await?;
         let signed: Option<Vec<_>> = batch
@@ -1949,12 +2019,12 @@ impl App {
             })
             .collect();
         let Some(signed) = signed else {
-            return Ok(false);
+            return Ok(None);
         };
         let Ok(proofs) =
             pubky_dispatch_core::chain::bind_answer(batch.ops(), &signed, &service, &identity)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut previous: Option<&TransitionProof> = None;
         for (op, proof) in batch.ops().iter().zip(&proofs) {
@@ -1964,18 +2034,18 @@ impl App {
                     || prev.body().chain.chain_hash != stub.prev_chain_hash
                     || prev.envelope().server_time > stub.server_time
             }) {
-                return Ok(false);
+                return Ok(None);
             }
             previous = Some(proof);
             if op.body().conditions.iter().any(|condition| matches!(
                 condition, Condition::ServerTimeIn { start, end }
                     if start.is_some_and(|at| stub.server_time < at) || end.is_some_and(|at| stub.server_time >= at)
             )) {
-                return Ok(false);
+                return Ok(None);
             }
             if let OpKind::Claim(fields) = &op.body().kind {
                 let Ok(entry) = fields.check() else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if matches!(entry.kind, EntryKind::Attempt { .. })
                     && pubky_dispatch_core::chain::check_attempt_proof(
@@ -1983,13 +2053,11 @@ impl App {
                     )
                     .is_err()
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
-        self.commit_kept_application(id, pending, batch, &proofs)
-            .await?;
-        Ok(true)
+        Ok(Some(proofs))
     }
 
     /// A kept batch the old service applied, though its answer was lost: what it settles
@@ -2008,6 +2076,35 @@ impl App {
             } else {
                 self.settle_op(op, None, pending, tx).await?;
             }
+        }
+        self.settle_kept_writes(pending, tx).await?;
+        self.end_kept_batch(id, pending, Ended::Applied, tx)
+    }
+
+    /// A kept batch that proofs held from claim and record reads show applied: what it
+    /// settles, into `tx`, its claim proofs replayed, so they keep what the app holds
+    /// from since their answer ([`App::keep_entry`]). At a provider change (`switch`)
+    /// only what the app holds is used: its other operations settle without their proofs,
+    /// as one the old chain shows applied does ([`App::settle_kept_batch`]), so no read
+    /// or commit runs inside the switch; the reads after it take their records.
+    pub(super) async fn settle_replayed_batch(
+        &mut self,
+        id: &[u8; 16],
+        pending: &PendingBatch,
+        batch: &Batch,
+        proofs: &[TransitionProof],
+        switch: bool,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        for (index, op) in batch.ops().iter().enumerate() {
+            if let OpKind::Claim(_) = &op.body().kind
+                && let Some(proof) = proofs.get(index)
+            {
+                self.keep_claim_proof(op, proof, true, tx).await?;
+                continue;
+            }
+            let proof = proofs.get(index).filter(|_| !switch);
+            self.settle_op(op, proof, pending, tx).await?;
         }
         self.settle_kept_writes(pending, tx).await?;
         self.end_kept_batch(id, pending, Ended::Applied, tx)
@@ -2088,7 +2185,6 @@ mod tests {
                 code_hash: "h".into(),
                 code: "secret-code".into(),
             }],
-            deadlines: Vec::new(),
             ..PendingBatch::default()
         };
         let text = format!("{pending:?} {:?}", pending.invites);

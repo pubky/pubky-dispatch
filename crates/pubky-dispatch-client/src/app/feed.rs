@@ -2381,11 +2381,6 @@ impl App {
             past_held,
             generation: entry.generation,
             stored: entry.stored,
-            deadlines: written
-                .deadlines
-                .iter()
-                .map(|(claim_key, deadline)| (pubky_dispatch_core::enc::b64(claim_key), *deadline))
-                .collect(),
             kept_ms: self.kept_stamp(),
             forget: written.forget.to_vec(),
             entry: KeptEntry {
@@ -2414,8 +2409,14 @@ impl App {
         {
             return Ok(Sent::TooLarge);
         }
-        // Commit the read so far with the saved batch before sending it.
+        // Commit the read so far with the saved batch before sending it, and the app's own
+        // deadlines for the claims it writes, set as it is kept: they are its knowledge of
+        // the obligations, whatever the effect's answer (Dispatch wire 6.8).
         read.tx.put(key::PENDING_EFFECT, &pending)?;
+        for (claim_key, deadline) in written.deadlines {
+            self.put_own_deadline(claim_key, *deadline, &mut read.tx)
+                .await?;
+        }
         read.tx.put(key::CURSOR, &self.state.cursor)?;
         let tx = std::mem::replace(&mut read.tx, self.tx()?);
         self.state.pending_effect = Some(pending.clone());
@@ -2523,10 +2524,7 @@ impl App {
     ) -> Result<(), AppError> {
         let now = self.now();
         let mut tx = self.tx()?;
-        let settles = PendingBatch {
-            deadlines: pending.deadlines.clone(),
-            ..PendingBatch::default()
-        };
+        let settles = PendingBatch::default();
         for (index, op) in batch.ops().iter().enumerate() {
             if let Some(plan) = historical
                 && let Some(write) = plan.get(op, index)

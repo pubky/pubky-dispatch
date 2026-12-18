@@ -24216,6 +24216,332 @@ async fn test_delete_forbidden_does_not_alarm_on_removed_writers_pre_removal_del
     );
 }
 
+#[tokio::test]
+async fn test_record_put_back_frozen_move_behind_a_checkpoint_keeps_an_applied_replacement() {
+    // Applied at generation 1, its answer lost; another device of the app moves the shared
+    // cursor on and the service checkpoints past the replacement's stub. A frozen move read
+    // to its end can't see it applied: sent again unchanged, the import answers it applied
+    // against its batch record, and the cursor it carried stays sent (Dispatch spec 8.3,
+    // 12.5 "Kept batches").
+    Box::pin(async {
+        let (s, mut reader, _, _, key, batch_id) = replacement_sent(vec![
+            Fault::LoseAnswer { path: "ops".into() },
+            Fault::Unreachable {
+                path: "feed".into(),
+                after: 0,
+            },
+        ])
+        .await;
+        reader.set_multi_device(true).await.unwrap();
+        let sent = reader.state.cursor.sent;
+        let me = reader.app_id();
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            cursor_hold_ms: 0,
+            at_head: true,
+            per_request: 1000,
+        }));
+        let mut last = 0;
+        for n in 0..4 {
+            last = super::moves::note_at(&s.w, &s.w.dispatch, me, &format!("later {n}"));
+        }
+        s.w.dispatch.move_cursor(me, last).unwrap();
+        let next = move_frozen(&s);
+        let events = read_put_back_events(&mut reader, 6).await;
+        assert_eq!(reader.cursor().generation, 2, "{events:?}");
+        assert!(replacement_at(&reader, &key).is_none());
+        let status = reader.kept_batch(batch_id).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{status:?} {events:?}"
+        );
+        assert!(reader.state.cursor.sent >= sent);
+        assert!(!next.applied().iter().any(|op| op.body().generation == 2
+            && matches!(&op.body().kind, OpKind::RecordPut(put) if put.key == key)));
+    })
+    .await;
+}
+
+/// The wallet's certificate renewed at `at`, so it still holds past its first year.
+async fn renew_the_wallet(s: &Setup, app: &mut App, at: u64) {
+    s.w.clock.set_ms(at);
+    let original = app.cert().clone();
+    let renewed = renewed_cert(s, "wallet", &["sample-a"]);
+    s.w.next_doc(|body| list_renewal(body, &original, &renewed, None));
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cert(), &renewed);
+}
+
+/// After a prune at `prune_at` and a restart, the app still holds the claim's two entries
+/// and its settlement proof as shared evidence.
+async fn claim_evidence_survives(s: &Setup, mut app: App, prune_at: u64) {
+    s.w.clock.set_ms(prune_at);
+    // The prune judges by a service time verified at `prune_at`.
+    app.fresh_service_time().await.unwrap();
+    assert!(app.state.service_time.unwrap().highest_ms >= prune_at);
+    app.prune_claim_evidence().await.unwrap();
+    let id = app.app_id();
+    drop(app);
+    let app = App::load(s.env(), s.protocol.clone(), World::config(), id)
+        .await
+        .unwrap();
+    let evidence = app.shared_evidence().await.unwrap();
+    assert_eq!((evidence.ops.len(), evidence.proofs.len()), (2, 1));
+}
+
+#[tokio::test]
+async fn test_claims_no_deadline_over_a_date_on_a_pinned_claim_keeps_the_evidence() {
+    // A claim pinned ten minutes ahead, the own deadline the same date, then none on `done`:
+    // an early pin, kept for good, so a prune on day 31 and a restart keep its evidence
+    // (Dispatch wire 6.8).
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let pin = START + 600_000;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(pin)),
+        vec![],
+        ObligationDeadline::At(pin),
+    )
+    .await
+    .unwrap();
+    app.write_claim(
+        ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+        vec![],
+        ObligationDeadline::NoDeadline,
+    )
+    .await
+    .unwrap();
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.own_deadline, ObligationDeadline::NoDeadline);
+    assert_eq!(evidence.keep_until_ms, None);
+    claim_evidence_survives(&s, app, START + 31 * DAY_MS).await;
+}
+
+#[tokio::test]
+async fn test_claims_date_over_no_deadline_on_an_unpinned_claim_keeps_the_evidence() {
+    // A claim pinned to none, the own deadline none, then day 500 on `done`: kept through
+    // day 530, so a prune on day 401 and a restart keep its evidence, the days counted from
+    // the write (Dispatch wire 6.8).
+    let s = Setup::new();
+    let start = START;
+    let mut app = s.join("wallet").await;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+        vec![],
+        ObligationDeadline::NoDeadline,
+    )
+    .await
+    .unwrap();
+    let own = start + 500 * DAY_MS;
+    app.write_claim(
+        ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+        vec![],
+        ObligationDeadline::At(own),
+    )
+    .await
+    .unwrap();
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.own_deadline, ObligationDeadline::At(own));
+    assert_eq!(evidence.keep_until_ms, Some(own + RECONCILIATION_MS));
+    renew_the_wallet(&s, &mut app, start + 300 * DAY_MS).await;
+    claim_evidence_survives(&s, app, start + 401 * DAY_MS).await;
+}
+
+#[tokio::test]
+async fn test_claims_recreated_claim_settled_at_the_held_step_keeps_its_evidence() {
+    // An attempt pinned ten minutes ahead fails, back to FREE at step 2; on day 31 the
+    // claim reads `404`. A new attempt at the same key, unpinned, settles at step 2, the own
+    // deadline never known: the settled view replaces the held one, so a prune and a restart
+    // keep its entries and settlement proof (Dispatch spec 6.3, wire 6.8).
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let pin = START + 600_000;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(pin)),
+        vec![],
+        ObligationDeadline::NotKnown,
+    )
+    .await
+    .unwrap();
+    let failed = app
+        .write_claim(
+            ClaimOp::failed(CLAIM, 1, ATTEMPT),
+            vec![],
+            ObligationDeadline::NotKnown,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (failed.view.step, failed.view.status),
+        (2, ClaimStatus::Free)
+    );
+    s.w.clock.set_ms(START + 31 * DAY_MS);
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, [7; 16], 3600, None),
+        vec![],
+        ObligationDeadline::NotKnown,
+    )
+    .await
+    .unwrap();
+    let done = app
+        .write_claim(
+            ClaimOp::done(CLAIM, 1, [7; 16], Basis::Owner, None).unwrap(),
+            vec![],
+            ObligationDeadline::NotKnown,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (done.view.step, done.view.status),
+        (2, ClaimStatus::Settled)
+    );
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.view.status, ClaimStatus::Settled);
+    assert_eq!(evidence.settled_proof.as_ref(), Some(done.proof.signed()));
+    claim_evidence_survives(&s, app, START + 31 * DAY_MS + HOUR).await;
+}
+
+/// `op` written with `deadline`, its answer lost; then the service key changes in place and
+/// the app resumes inside the answer window: the resend's answer is the service's stored
+/// original one, which settles the kept batch (Dispatch spec 12.5 "Kept batches").
+async fn write_answered_after_a_key_change(
+    s: &Setup,
+    app: &mut App,
+    op: ClaimOp,
+    deadline: ObligationDeadline,
+) {
+    s.w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .write_claim(op, vec![], deadline)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    change_the_key_in_place(s);
+    app.refresh_identity().await.unwrap();
+    app.follow_provider().await.unwrap();
+    app.resume_batches().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_claims_resent_no_deadline_over_a_date_on_a_pinned_claim_keeps_the_evidence() {
+    // As a fresh write: the resend's answer stores the write's own deadline (Dispatch wire
+    // 6.8).
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let pin = START + 600_000;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(pin)),
+        vec![],
+        ObligationDeadline::At(pin),
+    )
+    .await
+    .unwrap();
+    write_answered_after_a_key_change(
+        &s,
+        &mut app,
+        ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+        ObligationDeadline::NoDeadline,
+    )
+    .await;
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.own_deadline, ObligationDeadline::NoDeadline);
+    claim_evidence_survives(&s, app, START + 31 * DAY_MS).await;
+}
+
+#[tokio::test]
+async fn test_claims_resent_date_over_no_deadline_on_an_unpinned_claim_keeps_the_evidence() {
+    let s = Setup::new();
+    let start = START;
+    let mut app = s.join("wallet").await;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+        vec![],
+        ObligationDeadline::NoDeadline,
+    )
+    .await
+    .unwrap();
+    let own = start + 500 * DAY_MS;
+    write_answered_after_a_key_change(
+        &s,
+        &mut app,
+        ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+        ObligationDeadline::At(own),
+    )
+    .await;
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.own_deadline, ObligationDeadline::At(own));
+    assert_eq!(evidence.keep_until_ms, Some(own + RECONCILIATION_MS));
+    // Day 401 is past the certificate's year: the service's signed refusal still carries a
+    // verified time for the prune to judge by.
+    let prune_at = start + 401 * DAY_MS;
+    s.w.clock.set_ms(prune_at);
+    assert!(matches!(
+        app.fresh_service_time().await,
+        Err(AppError::Dispatch(ref e)) if e.code() == Some(ErrorCode::CertExpired)
+    ));
+    assert!(app.state.service_time.unwrap().highest_ms >= prune_at);
+    app.prune_claim_evidence().await.unwrap();
+    let id = app.app_id();
+    drop(app);
+    let app = App::load(s.env(), s.protocol.clone(), World::config(), id)
+        .await
+        .unwrap();
+    let evidence = app.shared_evidence().await.unwrap();
+    assert_eq!((evidence.ops.len(), evidence.proofs.len()), (2, 1));
+}
+
+#[tokio::test]
+async fn test_claims_resent_recreated_claim_settled_at_the_held_step_keeps_its_evidence() {
+    // The recreated claim's `done` answered only by a resend after a key change: its settled
+    // view replaces the expired FREE one held at the same step (Dispatch spec 6.3, wire 6.8).
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let pin = START + 600_000;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(pin)),
+        vec![],
+        ObligationDeadline::NotKnown,
+    )
+    .await
+    .unwrap();
+    app.write_claim(
+        ClaimOp::failed(CLAIM, 1, ATTEMPT),
+        vec![],
+        ObligationDeadline::NotKnown,
+    )
+    .await
+    .unwrap();
+    s.w.clock.set_ms(START + 31 * DAY_MS);
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, [7; 16], 3600, None),
+        vec![],
+        ObligationDeadline::NotKnown,
+    )
+    .await
+    .unwrap();
+    write_answered_after_a_key_change(
+        &s,
+        &mut app,
+        ClaimOp::done(CLAIM, 1, [7; 16], Basis::Owner, None).unwrap(),
+        ObligationDeadline::NotKnown,
+    )
+    .await;
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(
+        (evidence.view.step, evidence.view.status),
+        (2, ClaimStatus::Settled)
+    );
+    claim_evidence_survives(&s, app, START + 31 * DAY_MS + HOUR).await;
+}
+
 /// The position of the signed head an answer was verified at, as the scripted Dispatch's
 /// chain tip gives it (Dispatch wire 6.7).
 fn tip_position(s: &Setup) -> crate::app::FeedPosition {

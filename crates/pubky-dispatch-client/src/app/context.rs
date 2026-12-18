@@ -659,6 +659,7 @@ impl<'a> ReceiveContext<'a> {
     /// A store failure, or a kept view that doesn't read.
     pub fn claim_view(&self, claim_key: &[u8; 32]) -> Result<Option<ClaimView>, AppError> {
         self.get::<KeptClaim>(&claim_key_of(claim_key))?
+            .filter(KeptClaim::seen)
             .map(|kept| kept.view())
             .transpose()
     }
