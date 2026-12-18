@@ -1515,17 +1515,24 @@ impl App {
             // generation, and sent as a first send, its old bytes never resent.
             let never_sent = pending.kept_ms.is_none();
             // Past its answer window the chain no longer holds the batch's ID (Dispatch spec
-            // 13.5), but complete signed evidence held from claim and record reads can still
-            // show it applied: then it settles as applied, never sent or signed again.
+            // 13.5): the rule of `App::settle_or_drop_unanswered`, in the switch's commit,
+            // settles it from complete held evidence. Not after a provider loss, where a kept
+            // attempt of the lost generation is dropped and the other batches are signed
+            // again (Dispatch spec 12.5 "Kept batches", 12.6 step 5).
             if !never_sent
+                && carry != Carry::AfterLoss
                 && !answer_decides(pending.kept_ms)
                 && let Some(proofs) = self.shared_evidence_proofs(&kept).await?
             {
-                // Its events go out once the switch commits, with the others.
+                // Its events go out once the switch commits, with the others; none if the
+                // settlement fails.
                 let raised = self.events.len();
-                self.settle_replayed_batch(&id, &pending, &kept, &proofs, true, tx)
-                    .await?;
-                events.extend(self.events.drain(raised..));
+                let settled = self
+                    .settle_replayed_batch(&id, &pending, &kept, &proofs, true, tx)
+                    .await;
+                let raised: Vec<AppEvent> = self.events.drain(raised..).collect();
+                settled?;
+                events.extend(raised);
                 events.push(AppEvent::KeptBatchApplied { batch_id: id });
                 continue;
             }
@@ -1547,14 +1554,16 @@ impl App {
                 self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
                 continue;
             }
-            // No attempt is signed while the app may not attempt (`App::may_attempt`: reconcile
-            // mode, an open restore question, a leave, an alarm; Dispatch spec 12.4). Inside its
+            // No attempt is signed while the app may not attempt for a reason the switch leaves
+            // in place (reconcile mode, an open restore question, a leave, an alarm, a
+            // rollback; Dispatch spec 12.4): the old generation's notice and display read,
+            // which the switch's commit clears, hold nothing here. Inside its
             // answer window the chain read to its end shows the batch not applied, and the
             // frozen service applies nothing more: it is kept as never sent, unsigned, so the
             // ordinary resume drops it unsent while the app may not attempt, or sends it as a
             // first send once it may. Past the window the chain can't tell: it goes as
             // uncertain, in the switch's commit.
-            if attempts && self.may_attempt(false).is_err() {
+            if attempts && self.attempts_held_past_the_switch() {
                 if never_sent {
                     continue;
                 }
@@ -1582,6 +1591,17 @@ impl App {
             });
         }
         Ok(events)
+    }
+
+    /// Whether the app may not attempt for a reason a switch leaves in place: what
+    /// [`App::may_attempt`] checks but the old generation's recovery notice and pending
+    /// display read, which [`App::commit_followed_generation`] clears.
+    fn attempts_held_past_the_switch(&self) -> bool {
+        self.client.own_reads.as_ref().is_some_and(|r| r.rollback())
+            || self.state.alarm.is_some()
+            || self.state.leave.is_some()
+            || !self.restore_question().is_empty()
+            || self.reconcile_mode()
     }
 
     /// A kept batch dropped unsent, never to go again: no longer kept, its end written

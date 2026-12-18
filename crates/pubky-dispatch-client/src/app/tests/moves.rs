@@ -8589,6 +8589,65 @@ async fn test_never_sent_carry_ignores_expiry() {
     }
 }
 
+#[tokio::test]
+async fn test_loss_drops_an_expired_attempt_its_held_proofs_show_applied() {
+    // An attempt batch applied at the service later lost, its answer lost, and a claim read
+    // holding the complete proof of it; the loss is declared past its answer window. The
+    // attempt of the lost generation is dropped and reported, never settled from those
+    // proofs, and its local write is not made (Dispatch spec 12.5 "Kept batches", 12.6
+    // step 5).
+    let store = Arc::new(MemoryStore::new());
+    let lost = lost_world_with(
+        Arc::clone(&store) as Arc<dyn StateStore>,
+        &Permission::ALL,
+        false,
+        true,
+    )
+    .await;
+    lost.w.dispatch.lock().not_hosted_unpinned = false;
+    let mut app = load_lost(&lost, Arc::clone(&store) as Arc<dyn StateStore>).await;
+    lost.w
+        .dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let batch = crate::app::OpBatch::for_protocol("sample")
+        .op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind())
+        .local(LocalWrite::Put {
+            key: b"paid".to_vec(),
+            value: b"1".to_vec(),
+        });
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    app.read_claim(&CLAIM).await.unwrap();
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let kept = crate::client::Batch::from_body(pending.body).unwrap();
+    assert!(app.shared_evidence_proofs(&kept).await.unwrap().is_some());
+    drop(app);
+    lost.w
+        .clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + 1);
+    lost.w.dispatch.lock().not_hosted_unpinned = true;
+    let (mut app, events) = follow_loss(&lost, store as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    assert!(!has(&events, |event| matches!(
+        event,
+        AppEvent::KeptBatchApplied { .. }
+    )));
+    dropped_with_its_attempt(&mut app).await;
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Uncertain,
+            ..
+        })
+    ));
+    assert_eq!(app.protocol_get("sample", b"paid").await.unwrap(), None);
+}
+
 async fn expired_after_loss(attempt: bool) {
     let store = Arc::new(MemoryStore::new());
     let lost = lost_world(Arc::clone(&store) as Arc<dyn StateStore>).await;
@@ -9015,7 +9074,11 @@ async fn expired_carry_settles_from_shared_proofs(guarded: bool) {
     ));
 }
 
-async fn non_reconcile_hold_carry(display: bool) {
+/// An attempt batch sent unanswered, then a move with a pending display read (`display`)
+/// or a recovery notice of the old generation, which the switch clears; with `expired` the
+/// move is published past the batch's answer window. Either way the batch is signed again
+/// and applied once at the new generation.
+async fn non_reconcile_hold_carry(display: bool, expired: bool) {
     let w = World::new();
     let router = Router::of(&w);
     let mut app = join_on(
@@ -9070,6 +9133,10 @@ async fn non_reconcile_hold_carry(display: bool) {
     assert!(!app.reconcile_mode());
     assert!(app.may_attempt(false).is_err());
     app.take_events();
+    if expired {
+        w.clock
+            .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + 1);
+    }
     publish_at(
         &w,
         &next,
@@ -9119,12 +9186,16 @@ async fn non_reconcile_hold_carry(display: bool) {
 
 #[tokio::test]
 async fn test_non_reconcile_recovery_notice_does_not_drop_carried_attempt() {
-    non_reconcile_hold_carry(false).await;
+    for expired in [false, true] {
+        non_reconcile_hold_carry(false, expired).await;
+    }
 }
 
 #[tokio::test]
 async fn test_non_reconcile_display_read_does_not_drop_carried_attempt() {
-    non_reconcile_hold_carry(true).await;
+    for expired in [false, true] {
+        non_reconcile_hold_carry(true, expired).await;
+    }
 }
 
 #[tokio::test]
@@ -13768,6 +13839,76 @@ async fn test_claims_kept_batch_keeps_its_deadline_only_row_through_a_prune() {
     assert!(claim_row(&app).await.is_some_and(|row| !row.seen()));
 }
 
+#[tokio::test]
+async fn test_claims_prune_keeps_the_deadline_a_kept_write_set_on_an_expired_row() {
+    // The claim, pinned ten minutes ahead, failed a month ago and its evidence is past
+    // retention; the key is used again by a batch whose answer is lost, carrying its own
+    // deadline. The prune drops the expired view and entries but keeps the row, with that
+    // deadline, while the batch is kept, and takes it once the batch goes.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    let pin = w.clock.now_ms() + 600_000;
+    let a = [1; 16];
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin)),
+        vec![],
+        ObligationDeadline::At(pin),
+    )
+    .await
+    .unwrap();
+    app.write_claim(
+        ClaimOp::failed(CLAIM, 1, a),
+        vec![],
+        ObligationDeadline::At(pin),
+    )
+    .await
+    .unwrap();
+    w.clock.advance_ms(31 * DAY_MS);
+    app.fresh_service_time().await.unwrap();
+    let expired = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert!(
+        expired
+            .keep_until_ms
+            .is_some_and(|until| until < w.clock.now_ms())
+    );
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    // The obligation's own date, the pin: retention ends with the old view's.
+    let deadline = ObligationDeadline::At(pin);
+    let batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt(CLAIM, 2, [2; 16], 3600, None).kind())
+        .obligation_deadline(CLAIM, deadline);
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    assert_eq!(app.prune_claim_evidence().await.unwrap(), 1);
+    let row = claim_row(&app).await.unwrap();
+    assert!(!row.seen());
+    assert_eq!(row.own_deadline, deadline);
+    assert!(app.shared_evidence().await.unwrap().ops.is_empty());
+    assert!(app.claim_evidence(&CLAIM).await.unwrap().is_none());
+    // Kept while the batch is; taken by the first prune once the batch goes.
+    assert_eq!(app.prune_claim_evidence().await.unwrap(), 0);
+    assert!(
+        claim_row(&app)
+            .await
+            .is_some_and(|row| row.own_deadline == deadline)
+    );
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let kept = crate::client::Batch::from_body(pending.body.clone()).unwrap();
+    let mut tx = app.tx().unwrap();
+    app.kept_batch_dropped(&id, &pending, &kept, &mut tx)
+        .await
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    assert!(claim_row(&app).await.is_none());
+}
+
 /// Attempt A, pinned ten minutes ahead, is kept with no deadline of its own: with `lost`,
 /// its answer is lost and its resends fail to connect; otherwise it is answered on time.
 /// The app sets day 60, then another device fails A, and the app learns it by a claim read
@@ -14066,47 +14207,102 @@ async fn test_claims_deadline_survives_a_move_confirming_its_first_write_without
 #[tokio::test]
 async fn test_claims_write_applied_without_its_proof_is_read_before_its_row_goes() {
     // A kept batch the old chain shows applied settles with no proof: the claim is marked
-    // for a read, a prune keeps the deadline's row while the mark stands, and the read at
-    // the end of the next feed read gives the row its view, the deadline kept.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = claims_app(&w, &router).await;
-    w.dispatch
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    let id = app
-        .submit_batch(
-            crate::app::OpBatch::new()
-                .op(ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, None).kind())
-                .obligation_deadline(CLAIM, day(60)),
+    // for a read, in the commit that gives it a row when its batch carried no deadline, a
+    // prune keeps the row while the mark stands, and the read at the end of the next feed
+    // read gives the row its view, the deadline kept.
+    for deadline in [Some(day(60)), None] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = claims_app(&w, &router).await;
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        let mut batch =
+            crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, None).kind());
+        if let Some(deadline) = deadline {
+            batch = batch.obligation_deadline(CLAIM, deadline);
+        }
+        let id = app
+            .submit_batch(batch)
+            .await
+            .unwrap_err()
+            .kept_batch()
+            .unwrap();
+        let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+        let mut tx = app.tx().unwrap();
+        app.settle_kept_batch(
+            &id,
+            &pending,
+            &crate::app::list_settlement::OldListWrites::default(),
+            &mut tx,
         )
         .await
-        .unwrap_err()
-        .kept_batch()
         .unwrap();
-    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
-    let mut tx = app.tx().unwrap();
-    app.settle_kept_batch(
-        &id,
-        &pending,
-        &crate::app::list_settlement::OldListWrites::default(),
-        &mut tx,
-    )
-    .await
-    .unwrap();
-    app.commit(tx).await.unwrap();
-    assert!(app.kept_batches().await.unwrap().is_empty());
-    assert!(
-        app.reader()
-            .exists(&crate::app::claims::reread_key(&CLAIM))
+        app.commit(tx).await.unwrap();
+        assert!(app.kept_batches().await.unwrap().is_empty());
+        assert!(
+            app.reader()
+                .exists(&crate::app::claims::reread_key(&CLAIM))
+                .await
+                .unwrap()
+        );
+        app.fresh_service_time().await.unwrap();
+        app.prune_claim_evidence().await.unwrap();
+        assert!(claim_row(&app).await.is_some_and(|row| !row.seen()));
+        app.receive(None).await.unwrap();
+        let seen = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(
+            (seen.view.step, seen.own_deadline),
+            (1, deadline.unwrap_or(ObligationDeadline::NotKnown))
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_kept_batch_unanswered_with_held_proofs_settles_as_applied() {
+    // Applied with its answer lost, its complete proof held from a claim read: a resend
+    // refused before the lookup for its own bytes, or about the caller past the window,
+    // settles it as applied with its local write (Dispatch spec 12.5 "Kept batches").
+    for (code, past) in [(ErrorCode::TooLarge, false), (ErrorCode::CertExpired, true)] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = claims_app(&w, &router).await;
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        let batch = crate::app::OpBatch::for_protocol("sample")
+            .op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind())
+            .local(LocalWrite::Put {
+                key: b"paid".to_vec(),
+                value: b"1".to_vec(),
+            });
+        let id = app
+            .submit_batch(batch)
             .await
-            .unwrap()
-    );
-    app.fresh_service_time().await.unwrap();
-    app.prune_claim_evidence().await.unwrap();
-    assert!(claim_row(&app).await.is_some_and(|row| !row.seen()));
-    app.receive(None).await.unwrap();
-    let seen = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
-    assert_eq!((seen.view.step, seen.own_deadline), (1, day(60)));
+            .unwrap_err()
+            .kept_batch()
+            .unwrap();
+        app.read_claim(&CLAIM).await.unwrap();
+        let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+        let batch = crate::client::Batch::from_body(pending.body.clone()).unwrap();
+        if past {
+            w.clock
+                .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
+        }
+        app.kept_refused_before_lookup(&id, &pending, &batch, refused(code))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                app.kept_batch(id).await.unwrap(),
+                Some(crate::app::KeptBatchStatus::Applied { .. })
+            ),
+            "{code:?}"
+        );
+        assert_eq!(
+            app.protocol_get("sample", b"paid").await.unwrap(),
+            Some(b"1".to_vec()),
+            "{code:?}"
+        );
+    }
 }
 
 /// A provider change.

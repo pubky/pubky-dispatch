@@ -507,13 +507,48 @@ impl App {
         deadline: ObligationDeadline,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        let key = claim_key_of(claim_key);
-        let mut row = self
-            .read_in::<KeptClaim>(&key, tx)
-            .await?
-            .unwrap_or_else(KeptClaim::unseen);
+        let mut row = self.claim_row_in(claim_key, tx).await?;
         row.own_deadline = deadline;
-        tx.put(&key, &row)
+        tx.put(&claim_key_of(claim_key), &row)
+    }
+
+    /// The row a writer of `claim/<K>` starts from in `tx`, the one rule every writer of
+    /// the row follows: the newer of the row `tx` stages and the row the store holds, a
+    /// SETTLED view first, then the higher step, the staged one on a tie, with the own
+    /// deadline `tx` stages, since a transaction's own writes are the latest; a row with no
+    /// view when neither holds one (Dispatch wire 6.8).
+    /// So a commit that wrote the row while `tx` was open, such as a claim read a receive
+    /// step asked for during a feed page, is never undone by an older row `tx` staged
+    /// before it, and a writer then moves the row on only as its own rules allow.
+    pub(crate) async fn claim_row_in(
+        &self,
+        claim_key: &[u8; 32],
+        tx: &Tx,
+    ) -> Result<KeptClaim, AppError> {
+        let key = claim_key_of(claim_key);
+        let committed = self.reader().get::<KeptClaim>(&key).await?;
+        let staged = match tx.pending_get::<KeptClaim>(&key)? {
+            None => return Ok(committed.unwrap_or_else(KeptClaim::unseen)),
+            // Deleted in `tx`: nothing of the store's row stays.
+            Some(None) => return Ok(KeptClaim::unseen()),
+            Some(Some(staged)) => staged,
+        };
+        let Some(committed) = committed else {
+            return Ok(staged);
+        };
+        let rank = |row: &KeptClaim| {
+            row.view()
+                .ok()
+                .map(|view| (view.status == ClaimStatus::Settled, view.step))
+        };
+        Ok(if rank(&committed) > rank(&staged) {
+            KeptClaim {
+                own_deadline: staged.own_deadline,
+                ..committed
+            }
+        } else {
+            staged
+        })
     }
 
     /// Write one claim entry, with `conditions`, in a batch of its own (Dispatch wire 6.2), and
@@ -782,10 +817,7 @@ impl App {
         };
         let mut tx = self.tx()?;
         // The row as held, one with only an own deadline included: the deadline stays.
-        let mut kept = self
-            .read_in::<KeptClaim>(&claim_key_of(claim_key), &tx)
-            .await?
-            .unwrap_or_else(KeptClaim::unseen);
+        let mut kept = self.claim_row_in(claim_key, &tx).await?;
         let held_view = kept.view();
         let held_settled = held_view
             .as_ref()
@@ -1105,10 +1137,12 @@ impl App {
     /// Drop the evidence whose retention has passed (Dispatch wire 6.8): every bound lies
     /// before the earlier of the highest verified service time and the device clock plus 24
     /// hours. Returns how many claims' evidence went. Without a verified service time
-    /// nothing goes. A row holding only an own deadline, for a claim the app hasn't seen,
-    /// goes once no kept batch and no kept effect writes the claim and no read of it is
-    /// marked: the deadline was for those writes, none can be applied any more, and none
-    /// the old chain showed applied without its proof waits for its read.
+    /// nothing goes. The row is the own deadline's one home, so it goes only once nothing
+    /// needs that deadline any more: no kept batch and no kept effect writes the claim and
+    /// no read of it is marked (a write the old chain showed applied without its proof).
+    /// While something does, an expired view goes with its entries and the row stays with
+    /// the deadline alone, as a row for a claim the app hasn't seen; such a row goes at the
+    /// first prune that finds nothing needing it.
     ///
     /// # Errors
     ///
@@ -1124,17 +1158,10 @@ impl App {
             let mut dropped = 0u64;
             let mut written: Option<std::collections::BTreeSet<Vec<u8>>> = None;
             for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
+                let claim_key = unb64_array::<32>(&rest)
+                    .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
                 if !kept.seen() {
-                    if written.is_none() {
-                        written = Some(self.claims_kept_writes_write().await?);
-                    }
-                    let claim_key = unb64_array::<32>(&rest)
-                        .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-                    if written
-                        .as_ref()
-                        .is_some_and(|written| !written.contains(claim_key.as_slice()))
-                        && !self.reader().exists(&reread_key(&claim_key)).await?
-                    {
+                    if !self.deadline_needed(&claim_key, &mut written).await? {
                         tx.delete(&claim_key_of(&claim_key))?;
                     }
                     continue;
@@ -1150,11 +1177,16 @@ impl App {
                     continue;
                 };
                 if until < horizon {
-                    let claim_key = unb64_array::<32>(&rest)
-                        .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-                    tx.delete(&claim_key_of(&claim_key))?;
                     tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(&claim_key)))?;
-                    tx.delete(&reread_key(&claim_key))?;
+                    if self.deadline_needed(&claim_key, &mut written).await? {
+                        // The deadline a kept write set stays, with its read's mark.
+                        let mut home = KeptClaim::unseen();
+                        home.own_deadline = kept.own_deadline;
+                        tx.put(&claim_key_of(&claim_key), &home)?;
+                    } else {
+                        tx.delete(&claim_key_of(&claim_key))?;
+                        tx.delete(&reread_key(&claim_key))?;
+                    }
                     dropped = dropped.saturating_add(1);
                 }
             }
@@ -1162,6 +1194,22 @@ impl App {
             Ok(dropped)
         })
         .await
+    }
+
+    /// Whether a kept write or a marked read still needs the own deadline of `claim_key`;
+    /// `written` caches the claim keys the kept writes write, read once per prune.
+    async fn deadline_needed(
+        &self,
+        claim_key: &[u8; 32],
+        written: &mut Option<std::collections::BTreeSet<Vec<u8>>>,
+    ) -> Result<bool, AppError> {
+        if written.is_none() {
+            *written = Some(self.claims_kept_writes_write().await?);
+        }
+        Ok(written
+            .as_ref()
+            .is_some_and(|written| written.contains(claim_key.as_slice()))
+            || self.reader().exists(&reread_key(claim_key)).await?)
     }
 
     /// The claim keys the kept `opq/` batches and the kept received effect write.
@@ -1398,12 +1446,10 @@ impl App {
             return Ok(());
         };
         let claim_key = entry.claim_key;
-        // The row as `tx` leaves it, an earlier entry of the same commit's included, and one
-        // holding only an own deadline, which stays.
-        let mut kept = self
-            .read_in::<KeptClaim>(&claim_key_of(&claim_key), tx)
-            .await?
-            .unwrap_or_else(KeptClaim::unseen);
+        // The newer of the row `tx` stages, an earlier entry of the same commit's included,
+        // and the row the store holds ([`App::claim_row_in`]); one holding only an own
+        // deadline included, which stays.
+        let mut kept = self.claim_row_in(&claim_key, tx).await?;
         let held = (kept.view.clone(), kept.settled_proof.clone());
         let held_view = kept.view();
         let held_settled = held_view

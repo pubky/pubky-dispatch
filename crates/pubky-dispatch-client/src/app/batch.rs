@@ -1024,23 +1024,7 @@ impl App {
                 past = !self.answer_decides(pending.kept_ms);
             }
             if past {
-                // The answer can't decide any more, but complete signed evidence of the
-                // batch's application, kept from claim and record reads, still does.
-                if pending.first_send.is_some()
-                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch)).await?
-                {
-                    continue;
-                }
-                // One without a first-send deadline replays the held proofs.
-                if pending.first_send.is_none()
-                    && Box::pin(self.replay_shared_evidence(&id, &pending, &batch)).await?
-                {
-                    continue;
-                }
-                let mut tx = self.tx()?;
-                self.kept_batch_dropped(&id, &pending, &batch, &mut tx)
-                    .await?;
-                self.commit(tx).await?;
+                Box::pin(self.settle_or_drop_unanswered(&id, &pending, &batch)).await?;
                 continue;
             }
             let result = if super::batch_generation(&batch)
@@ -1261,10 +1245,9 @@ impl App {
     /// A kept batch sent again and refused before the service looked at its batch ID, which
     /// tells nothing of whether it was applied ([`RefusalPlace`]). Refused about the caller,
     /// it stays kept, to go again unchanged once the cause is gone, and the error is the
-    /// caller's; past the window in which a resend tells, it is dropped and reported with
-    /// its attempts instead (Dispatch spec 12.5 "Kept batches"). Refused about these bytes,
-    /// which will be refused again, it is dropped and reported so at once, and the next
-    /// kept batch goes on.
+    /// caller's; past the window in which a resend tells, it will not be answered instead
+    /// ([`App::settle_or_drop_unanswered`]). Refused about these bytes, which will be
+    /// refused again, it will not be answered either, and the next kept batch goes on.
     pub(crate) async fn kept_refused_before_lookup(
         &mut self,
         id: &[u8; 16],
@@ -1275,6 +1258,39 @@ impl App {
         if refused_at(&error) == Some(RefusalPlace::Caller) && self.answer_decides(pending.kept_ms)
         {
             return Err(error);
+        }
+        Box::pin(self.settle_or_drop_unanswered(id, pending, batch)).await
+    }
+
+    /// A kept batch sent and past its answer window, or refused before the batch ID lookup,
+    /// is settled as applied, never sent or signed again, when the complete signed
+    /// operations and proofs the app holds from claim and record reads show it applied, and
+    /// is otherwise dropped, the app telling its protocol.
+    ///
+    /// This is Dispatch spec 12.5 "Kept batches", in the same words. None of it holds after
+    /// a provider loss (12.6 step 5): the switch drops every kept attempt of the lost generation and signs the
+    /// other batches again, never sent, so none comes here. Every place that finds a sent
+    /// kept batch unanswered comes here: the resume past the window, a refusal before the
+    /// lookup ([`App::kept_refused_before_lookup`]), a resend's `409 stale_generation` past
+    /// the window; a provider switch applies the same rule in its own commit
+    /// (`App::carry_kept_writes`). A batch with a first-send deadline commits the held
+    /// proofs as its answer; one without replays them ([`App::settle_replayed_batch`]).
+    /// Outside the rule: a batch never sent, or one an answer shows not applied, goes as
+    /// unsent; a record replacement waiting on a protected deletion is settled from the
+    /// record it observes.
+    pub(crate) async fn settle_or_drop_unanswered(
+        &mut self,
+        id: &[u8; 16],
+        pending: &PendingBatch,
+        batch: &Batch,
+    ) -> Result<(), AppError> {
+        let settled = if pending.first_send.is_some() {
+            self.settle_from_shared_evidence(id, pending, batch).await?
+        } else {
+            self.replay_shared_evidence(id, pending, batch).await?
+        };
+        if settled {
+            return Ok(());
         }
         let mut tx = self.tx()?;
         self.kept_batch_dropped(id, pending, batch, &mut tx).await?;
@@ -1557,6 +1573,10 @@ impl App {
                             .has_permission(pubky_dispatch_core::scopes::Permission::ClaimsRead)
                     {
                         tx.put(&super::claims::reread_key(&claim_key), &self.now())?;
+                        // A first write that carried no deadline has no row yet: the read
+                        // needs one to read the claim into.
+                        let row = self.claim_row_in(&claim_key, tx).await?;
+                        tx.put(&super::claims::claim_key_of(&claim_key), &row)?;
                     }
                     return Ok(());
                 };
@@ -1839,11 +1859,8 @@ impl App {
                 ..
             })) if !self.answer_decides(pending.kept_ms) => {
                 // The service may have forgotten a batch it applied: past the window the
-                // answer decides nothing, and the batch goes (Dispatch spec 12.5 "Kept
-                // batches"), reported in the commit that drops it.
-                let mut tx = self.tx()?;
-                self.kept_batch_dropped(id, pending, batch, &mut tx).await?;
-                return self.commit(tx).await;
+                // answer decides nothing (Dispatch spec 12.5 "Kept batches").
+                return Box::pin(self.settle_or_drop_unanswered(id, pending, batch)).await;
             }
             Err(AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::StaleGeneration,

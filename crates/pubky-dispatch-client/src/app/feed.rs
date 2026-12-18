@@ -1984,7 +1984,10 @@ impl App {
                     return Ok(self.dropped(entry.seq, 10, reason));
                 }
                 Outcome::Need(needs) => match self.read_needs(&needs, &mut fetched).await? {
-                    Needs::Read => continue,
+                    Needs::Read => {
+                        self.restage_claims_read(&needs, read).await?;
+                        continue;
+                    }
                     Needs::Wait => return Ok(Step::Hold),
                     Needs::TooMany => {
                         self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
@@ -2201,6 +2204,21 @@ impl App {
             read.push((*claim_key, self.read_claim_inner(claim_key).await?));
         }
         Ok(read)
+    }
+
+    /// After the claim reads a receive step asked for committed, the rows of those claims
+    /// the page's transaction stages are staged again from the newer of the two
+    /// ([`App::claim_row_in`]), so the page's commit doesn't undo what a read kept.
+    async fn restage_claims_read(&self, needs: &[Need], read: &mut Read) -> Result<(), AppError> {
+        for need in needs {
+            let Need::Claim(claim_key) = need;
+            let key = super::claims::claim_key_of(claim_key);
+            if read.tx.pending_state(&key) == Some(true) {
+                let row = self.claim_row_in(claim_key, &read.tx).await?;
+                read.tx.put(&key, &row)?;
+            }
+        }
+        Ok(())
     }
 
     /// The reads a receive step asked for ([`Outcome::Need`]), added to `fetched`: each
