@@ -932,6 +932,40 @@ mod tests {
         hold: Mutex<Option<String>>,
         /// Told once a held read has begun.
         entered: Notify,
+        /// A call, a write or not, of a path that answers on the same wake as a close of
+        /// the signers of a store directory.
+        with_the_close: Mutex<Option<(bool, String, String)>>,
+        /// The paths of the writes begun, in order.
+        begun: Mutex<Vec<String>>,
+        /// The thread of a shutdown a held read asked for.
+        closing: Mutex<Option<std::thread::JoinHandle<Result<(), SignerFfiError>>>>,
+    }
+
+    impl TestHomeserver {
+        /// Answer this call on the same wake as the close set for it, if any.
+        #[cfg_attr(not(feature = "test-fixtures"), allow(clippy::unused_async))]
+        async fn with_the_close(&self, write: bool, path: &str) {
+            #[cfg(feature = "test-fixtures")]
+            {
+                let close = {
+                    let mut with_the_close = self.with_the_close.lock().unwrap();
+                    match with_the_close.take() {
+                        Some((on, held, dir)) if on == write && held == path => Some(dir),
+                        other => {
+                            *with_the_close = other;
+                            None
+                        }
+                    }
+                };
+                if let Some(dir) = close {
+                    let slot = StoreSlot::Sqlite(canonicalize_for_slot(&dir).unwrap());
+                    let shutdown = Box::pin(shutdown_sqlite_signers(dir));
+                    crate::signer::answer_with_the_close(slot, shutdown, &self.closing).await;
+                }
+            }
+            #[cfg(not(feature = "test-fixtures"))]
+            let _ = (write, path);
+        }
     }
 
     #[async_trait::async_trait]
@@ -953,10 +987,13 @@ mod tests {
                 self.entered.notify_one();
                 std::future::pending::<()>().await;
             }
+            self.with_the_close(false, &path).await;
             Ok(self.files.lock().unwrap().get(&path).cloned())
         }
 
         async fn put(&self, path: String, bytes: Vec<u8>) -> Result<(), HomeserverFailure> {
+            self.begun.lock().unwrap().push(path.clone());
+            self.with_the_close(true, &path).await;
             self.files.lock().unwrap().insert(path, bytes);
             Ok(())
         }
@@ -2736,36 +2773,22 @@ mod tests {
     #[cfg(feature = "test-fixtures")]
     #[tokio::test(flavor = "current_thread")]
     async fn test_sqlite_shutdown_stops_a_restore_and_releases_its_lock() {
-        use pubky_dispatch_client::store::{StateStore, WriteBatch};
         use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
 
         // A restore on a new directory, and one over the damaged records of the directory
         // of an install that was shut down, each stopped where it reads the backup.
         for over_unusable in [false, true] {
-            let (service, home, id_vault) = restore_fixture();
-            let tmp = tempfile::tempdir().unwrap();
-            let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
-            let (old, old_key_vault) = sqlite_enrolled(&service, &id_vault, &old_dir).await;
-            let (dir, key_vault, opener): (String, Arc<TestVault>, fn() -> Opener) =
-                if over_unusable {
-                    let identity: [u8; 32] = old.identity().unwrap().try_into().unwrap();
-                    shutdown_sqlite_signers(old_dir.clone()).await.unwrap();
-                    let store_key =
-                        take_store_key(&mut old_key_vault.held_bytes().unwrap()).unwrap();
-                    let store = SqliteStore::open_existing(&old_dir, store_key).unwrap();
-                    let mut batch = WriteBatch::new();
-                    let ns = pubky_dispatch_signer::state::signer_namespace(&identity);
-                    batch.put(&ns, b"state".to_vec(), b"{".to_vec()).unwrap();
-                    store.commit(batch).unwrap();
-                    (old_dir.clone(), old_key_vault, || {
-                        crate::restore::restore_over_unusable(DISCARDED)
-                    })
-                } else {
-                    let new_dir = tmp.path().join("new").to_string_lossy().into_owned();
-                    (new_dir, Arc::new(TestVault::default()), || {
-                        crate::restore::restore_new(CONFIRMED)
-                    })
-                };
+            let RestoreCase {
+                service,
+                home,
+                id_vault,
+                tmp: _tmp,
+                old,
+                old_dir,
+                dir,
+                key_vault,
+                opener,
+            } = RestoreCase::new(over_unusable).await;
             let files = home.files.lock().unwrap().clone();
             *home.hold.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
             let restoring = tokio::spawn({
@@ -2801,6 +2824,149 @@ mod tests {
             assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
             shutdown_sqlite_signers(dir).await.unwrap();
             shutdown_sqlite_signers(old_dir).await.unwrap();
+        }
+    }
+
+    /// A restore on a new directory, or one over the damaged records of the directory of an
+    /// install that was shut down.
+    #[cfg(feature = "test-fixtures")]
+    struct RestoreCase {
+        service: Arc<crate::FixtureService>,
+        home: Arc<TestHomeserver>,
+        id_vault: Arc<TestVault>,
+        tmp: tempfile::TempDir,
+        old: Arc<Signer>,
+        old_dir: String,
+        dir: String,
+        key_vault: Arc<TestVault>,
+        opener: fn() -> Opener,
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    impl RestoreCase {
+        async fn new(over_unusable: bool) -> Self {
+            use pubky_dispatch_client::store::{StateStore, WriteBatch};
+
+            let (service, home, id_vault) = restore_fixture();
+            let tmp = tempfile::tempdir().unwrap();
+            let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
+            let (old, old_key_vault) = sqlite_enrolled(&service, &id_vault, &old_dir).await;
+            let (dir, key_vault, opener): (String, Arc<TestVault>, fn() -> Opener) =
+                if over_unusable {
+                    let identity: [u8; 32] = old.identity().unwrap().try_into().unwrap();
+                    shutdown_sqlite_signers(old_dir.clone()).await.unwrap();
+                    let store_key =
+                        take_store_key(&mut old_key_vault.held_bytes().unwrap()).unwrap();
+                    let store = SqliteStore::open_existing(&old_dir, store_key).unwrap();
+                    let mut batch = WriteBatch::new();
+                    let ns = pubky_dispatch_signer::state::signer_namespace(&identity);
+                    batch.put(&ns, b"state".to_vec(), b"{".to_vec()).unwrap();
+                    store.commit(batch).unwrap();
+                    (old_dir.clone(), old_key_vault, || {
+                        crate::restore::restore_over_unusable(DISCARDED)
+                    })
+                } else {
+                    let new_dir = tmp.path().join("new").to_string_lossy().into_owned();
+                    (new_dir, Arc::new(TestVault::default()), || {
+                        crate::restore::restore_new(CONFIRMED)
+                    })
+                };
+            Self {
+                service,
+                home,
+                id_vault,
+                tmp,
+                old,
+                old_dir,
+                dir,
+                key_vault,
+                opener,
+            }
+        }
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_shutdown_wins_over_a_homeserver_answer_ready_with_it() {
+        use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
+        const PROMPTLY: Duration = Duration::from_secs(5);
+
+        // As on a host store: each Homeserver answer a restore waits for is ready on the
+        // same wake as a close of the directory's signers, and the close wins, on a new
+        // directory and over unusable records.
+        for over_unusable in [false, true] {
+            for (write, path, there) in [
+                (false, SIGNER_BACKUP_PATH, true),
+                (false, SIGNER_BACKUP_PATH, false),
+                (true, SIGNER_BACKUP_PATH, true),
+                (true, IDENTITY_PATH, true),
+            ] {
+                let RestoreCase {
+                    service,
+                    home,
+                    id_vault,
+                    tmp: _tmp,
+                    old,
+                    old_dir,
+                    dir,
+                    key_vault,
+                    opener,
+                } = RestoreCase::new(over_unusable).await;
+                if !there {
+                    home.files
+                        .lock()
+                        .unwrap()
+                        .remove(SIGNER_BACKUP_PATH)
+                        .unwrap();
+                }
+                let files = home.files.lock().unwrap().clone();
+                home.begun.lock().unwrap().clear();
+                *home.with_the_close.lock().unwrap() = Some((write, path.into(), dir.clone()));
+                let answer = tokio::time::timeout(
+                    PROMPTLY,
+                    sqlite_restore(&service, &id_vault, &dir, &key_vault, opener()),
+                )
+                .await
+                .expect("the restore answered promptly");
+                let case =
+                    format!("over_unusable={over_unusable} {path} write={write} there={there}");
+                assert!(
+                    matches!(&answer, Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")),
+                    "{case}: {:?}",
+                    answer.as_ref().err()
+                );
+                // The shutdown the held call asked for answers once the restore let go of
+                // the store, its own thread included.
+                let closing = tokio::time::timeout(PROMPTLY, async {
+                    loop {
+                        if let Some(closing) = home.closing.lock().unwrap().take() {
+                            break closing;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the held call asked for the shutdown");
+                tokio::task::spawn_blocking(move || closing.join().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let slot = StoreSlot::Sqlite(canonicalize_for_slot(&dir).unwrap());
+                assert_eq!(crate::signer::open_stages(&slot), 0);
+                // No write began after the held call.
+                let begun = home.begun.lock().unwrap().clone();
+                if write {
+                    assert_eq!(begun.last().map(String::as_str), Some(path), "{case}");
+                } else {
+                    assert_eq!(begun, Vec::<String>::new(), "{case}");
+                    assert_eq!(*home.files.lock().unwrap(), files, "{case}");
+                    if !over_unusable {
+                        assert_eq!(old.status().unwrap(), SignerStatus::Signing);
+                    }
+                }
+                shutdown_sqlite_signers(dir).await.unwrap();
+                shutdown_sqlite_signers(old_dir).await.unwrap();
+            }
         }
     }
 }
