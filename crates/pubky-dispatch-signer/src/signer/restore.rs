@@ -1287,13 +1287,12 @@ impl Signer {
         epochs_bound: bool,
     ) -> Result<SignerState> {
         let doc = &view.identity_doc;
-        // Revoked for good: the backup's, `identity_doc`'s `removed`, what the Dispatch shows,
-        // and, in place, this install's own, with the revocations it asked for and the
-        // deletions it owes: one whose record is gone already still owes its grant reminder,
-        // which `deletion_checks`, finding no record, wouldn't raise.
-        let mut tombstones = view.revoked_apps.clone();
-        tombstones.extend(doc.body().removed.iter().map(|r| r.app_id));
-        tombstones.extend(removed_at_dispatch(answer, doc));
+        // Revoked for good besides what the backup removes, which [`Signer::taken_records`]
+        // keeps: what the Dispatch shows and, in place, this install's own, with the
+        // revocations it asked for and the deletions it owes: one whose record is gone already
+        // still owes its grant reminder, which `deletion_checks`, finding no record, wouldn't
+        // raise.
+        let mut tombstones: Vec<[u8; 16]> = removed_at_dispatch(answer, doc).collect();
         let kept = local.and_then(|local| local.state.as_ref());
         let cleanup = if let Some(kept) = kept {
             tombstones.extend(kept.tombstones.iter().copied());
@@ -1478,8 +1477,15 @@ impl Signer {
         // tombstone the document still lists. It is pending again, sent to the Dispatch and
         // completed by the version removing the app, its alert shown meanwhile (Dispatch spec
         // 12.2). The time the user picked to distrust it from comes with it; records written
-        // without one give it the Dispatch's revocation time.
-        keep_found_removals(&mut state, doc, &view.revoked_apps, &view.pending_distrust);
+        // without one give it the Dispatch's revocation time. The version's own removals are
+        // kept by the same rule.
+        let found: Vec<[u8; 16]> = view
+            .revoked_apps
+            .iter()
+            .copied()
+            .chain(doc.body().removed.iter().map(|r| r.app_id))
+            .collect();
+        keep_found_removals(&mut state, doc, &found, &view.pending_distrust);
         state
     }
 
