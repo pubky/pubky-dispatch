@@ -1456,9 +1456,10 @@ impl App {
     ///   settles commits and it goes; otherwise its operations are signed again for the new
     ///   generation, their bytes under a new wire batch ID, and stay kept under the ID the
     ///   batch was first kept under (`kept.rs`), sent with the next write. In reconcile mode
-    ///   one holding an `attempt` stays as it is instead, for the ordinary resume (Dispatch
-    ///   spec 12.4). After a loss, one holding an `attempt` goes instead: no automatic attempt
-    ///   is made on an obligation from before the loss (Dispatch spec 12.6 step 5).
+    ///   one holding an `attempt` is not signed: inside its answer window it is kept as never
+    ///   sent, past it as it is, for the ordinary resume (Dispatch spec 12.4). After a loss,
+    ///   one holding an `attempt` goes instead: no automatic attempt is made on an
+    ///   obligation from before the loss (Dispatch spec 12.6 step 5).
     /// - **With [`Carry::ResendFirst`],** a kept batch or effect the chain doesn't show
     ///   applied stays as it is, to be sent again unchanged, and its answer decides (Dispatch
     ///   spec 12.5 "Kept batches"). One kept longer than the service holds batch IDs, 30
@@ -1535,10 +1536,18 @@ impl App {
                 self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
                 continue;
             }
-            // No attempt is signed in reconcile mode (Dispatch spec 12.4): the batch stays as
-            // it is, and the ordinary resume drops it while the app may not attempt, or sends
-            // it once it may.
+            // No attempt is signed in reconcile mode (Dispatch spec 12.4). Inside its answer
+            // window the chain read to its end shows the batch not applied, and the frozen
+            // service applies nothing more: it is kept as never sent, unsigned, so the
+            // ordinary resume drops it unsent while the app may not attempt, or sends it as a
+            // first send once it may. Past the window the chain can't tell, and it stays as
+            // it is: the resume drops it as uncertain.
             if attempts && self.reconcile_mode() {
+                if !never_sent && answer_decides(pending.kept_ms) {
+                    let mut unsent = pending.clone();
+                    unsent.kept_ms = None;
+                    Self::keep_signed_again(&id, &unsent, tx)?;
+                }
                 continue;
             }
             let signed = self.sign_ops(ops, None)?;

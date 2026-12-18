@@ -782,8 +782,11 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   complete signed operations and proofs the app holds from claim and record reads. Otherwise
   the effect goes, and its entry is read again; a kept `opq/` batch is signed again for the
   new generation, its bytes under a new wire batch ID, still kept under the ID it was first
-  kept under, unless it holds an `attempt` in reconcile mode: that one stays as it is, and
-  the ordinary resume drops it while the app may not attempt. A
+  kept under, unless it holds an `attempt` in reconcile mode: that one is not signed. Inside
+  its answer window, which the chain read to its end shows it not applied in, its record
+  loses its send time, so the ordinary resume drops it unsent while the app may not attempt
+  and sends it as a first send once it may; past the window it stays as it is, and the
+  resume drops it as uncertain. A
   frozen service's `410 moved` keeps them for the switch. A move the app never saw frozen,
   or a key change in place, didn't read the old feed to its end: its kept batches and
   effect stay unchanged and go again first, and the answer decides (original proofs or

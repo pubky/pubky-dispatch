@@ -11974,6 +11974,15 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
 /// Hold the app behind a checkpoint until its chain has a continuity gap (Dispatch spec 8.3):
 /// a batch kept unanswered holds its cursor while later entries pass the checkpoint.
 async fn gapped(w: &World, app: &mut App) {
+    gapped_holding(w, app, || Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    })
+    .await;
+}
+
+/// As [`gapped`], the kept batch's sends failing with `fault`.
+async fn gapped_holding(w: &World, app: &mut App, fault: impl Fn() -> Fault) {
     app.set_multi_device(true).await.unwrap();
     w.dispatch.set_retention(Some(crate::testing::Retention {
         checkpoint_behind: 1,
@@ -11985,10 +11994,7 @@ async fn gapped(w: &World, app: &mut App) {
         w.note(app.app_id(), "hidden by the checkpoint");
     }
     for _ in 0..6 {
-        w.dispatch.fail_next(Fault::Unanswered {
-            path: "ops".into(),
-            after: 0,
-        });
+        w.dispatch.fail_next(fault());
         app.receive(None).await.unwrap();
         if app.chain_gap() {
             break;
@@ -12471,4 +12477,170 @@ async fn test_key_change_settles_a_proved_claim_before_a_restart_and_loss() {
             .iter()
             .all(|op| !matches!(op.body().kind, OpKind::Claim(_)))
     );
+}
+
+/// How an attempt batch kept at generation 1 stands when its app moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AttemptSent {
+    /// Its sends never reached the service.
+    Never,
+    /// Sent and unanswered, inside its answer window.
+    InWindow,
+    /// Sent and unanswered, past its answer window.
+    Expired,
+}
+
+/// An attempt batch kept at generation 1 as `sent`, `guarded` by a first-send deadline or
+/// not, while a continuity gap puts the app in reconcile mode; then a cooperative move read
+/// to its end, its last send at the frozen service unanswered too, by an app with
+/// `lists.read` or not, reconciliation `ended` between the switch and the resume or not.
+/// Following the move, the resume, reading and a later write all go. Returns how the batch
+/// ended and how many claims the next service applied.
+async fn reconcile_attempt_move(
+    sent: AttemptSent,
+    guarded: bool,
+    ended: bool,
+    lists_read: bool,
+) -> (crate::app::KeptBatchStatus, usize) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let permissions: Vec<Permission> = Permission::ALL
+        .iter()
+        .copied()
+        .filter(|p| lists_read || *p != Permission::ListsRead)
+        .collect();
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &permissions,
+    )
+    .await;
+    let fault = move || match sent {
+        AttemptSent::Never => Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        },
+        AttemptSent::InWindow | AttemptSent::Expired => Fault::Unanswered {
+            path: "ops".into(),
+            after: 0,
+        },
+    };
+    w.dispatch.fail_next(fault());
+    let mut batch =
+        crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind());
+    if guarded {
+        batch = batch.first_send_before(w.clock.now_ms() + 3 * DAY_MS);
+    }
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    gapped_holding(&w, &mut app, fault).await;
+    assert!(app.reconcile_mode());
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    assert_eq!(pending.kept_ms.is_none(), sent == AttemptSent::Never);
+    if sent == AttemptSent::Expired {
+        w.clock
+            .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    }
+
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    // Past its window the read drops the batch without sending it.
+    if sent != AttemptSent::Expired {
+        w.dispatch.fail_next(fault());
+    }
+    assert!(app.receive(None).await.unwrap().stopped);
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    app.follow_provider().await.unwrap();
+    assert_eq!(app.cursor().generation, 2);
+    if ended {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    }
+    app.resume_batches().await.unwrap();
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::Current
+    );
+    app.receive(None).await.unwrap();
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    app.submit_batch(crate::app::OpBatch::new().op(OpKind::DenyPut { pubky: dave }))
+        .await
+        .unwrap();
+    let claims = next
+        .applied()
+        .iter()
+        .filter(|op| matches!(op.body().kind, OpKind::Claim(_)))
+        .count();
+    (app.kept_batch(id).await.unwrap().unwrap(), claims)
+}
+
+/// Every case of [`reconcile_attempt_move`] for `sent`: none blocks the app, and the batch
+/// ends as `expected` says for (`ended`, `lists_read`).
+async fn reconcile_attempt_moves(
+    sent: AttemptSent,
+    expected: impl Fn(bool, bool) -> (Option<crate::app::KeptBatchDrop>, usize),
+) {
+    for guarded in [true, false] {
+        for ended in [false, true] {
+            for lists_read in [true, false] {
+                let (status, claims) =
+                    reconcile_attempt_move(sent, guarded, ended, lists_read).await;
+                let ended_as = match status {
+                    crate::app::KeptBatchStatus::Dropped { reason, .. } => Some(reason),
+                    crate::app::KeptBatchStatus::Applied { .. } => None,
+                    other => panic!("{sent:?} {guarded} {ended} {lists_read}: {other:?}"),
+                };
+                assert_eq!(
+                    (ended_as, claims),
+                    expected(ended, lists_read),
+                    "{sent:?} guarded {guarded} ended {ended} lists.read {lists_read}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_move_drops_a_never_sent_attempt_unsent() {
+    reconcile_attempt_moves(AttemptSent::Never, |_, _| {
+        (Some(crate::app::KeptBatchDrop::Unsent), 0)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_reconcile_move_keeps_an_unanswered_attempt_as_never_sent() {
+    // Not applied by the chain read to its end, the batch is dropped unsent while the app
+    // may not attempt, or applied once by its first send at the new generation after
+    // reconciliation ends before the resume, which an app with `lists.read` runs at the
+    // switch.
+    reconcile_attempt_moves(AttemptSent::InWindow, |ended, lists_read| {
+        if ended && !lists_read {
+            (None, 1)
+        } else {
+            (Some(crate::app::KeptBatchDrop::Unsent), 0)
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_reconcile_move_drops_an_expired_attempt_uncertain() {
+    reconcile_attempt_moves(AttemptSent::Expired, |_, _| {
+        (Some(crate::app::KeptBatchDrop::Uncertain), 0)
+    })
+    .await;
 }
