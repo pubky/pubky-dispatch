@@ -105,8 +105,11 @@ func checkHandOver() async {
                 _ = try await service.receiveHandOver(vault: newVault, store: FileStore(dirs[1]),
                                                       appKeysVault: MemoryVault(), app: app)
                 check(false, "a take-over without the app's keys succeeded")
-            } catch TakeOverError.AppKeys(let kind) {
+            } catch let failure as TakeOverError {
+                guard case .AppKeys(let kind) = failure else { throw failure }
                 verify(kind == .missing, "the app's missing keys are named as such")
+                verify(String(describing: failure).lowercased().contains("missing"),
+                       "the app-key failure is described")
             }
             service.loseNextIdentityAnswer()
             do {
@@ -159,7 +162,7 @@ func checkHandOver() async {
             verify(try old.status() == .signing, "the old install signs again")
             try await signerEnd(old)
         }
-        check(completed == 18, "every hand-over check ran")
+        check(completed == 19, "every hand-over check ran")
     } catch {
         check(false, "unexpected hand-over failure: \(refusalKind(error).map { "\($0)" } ?? "untyped")")
     }

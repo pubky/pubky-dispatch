@@ -284,7 +284,7 @@ impl FixtureService {
         app_keys_vault: Box<dyn HostVault>,
         app: ReceivingAppInfo,
     ) -> Result<Arc<Signer>, TakeOverError> {
-        let call = hand_over::receiving(app, app_keys_vault).await?;
+        let call = hand_over::Receiving::receive(app, app_keys_vault)?;
         hand_over::bind_receiving(|handle| self.signer_env(handle), store, vault, call).await
     }
 
@@ -296,7 +296,7 @@ impl FixtureService {
         app_keys_vault: Box<dyn HostVault>,
         identity: Vec<u8>,
     ) -> Result<Arc<Signer>, TakeOverError> {
-        let call = hand_over::resuming(identity, app_keys_vault).await?;
+        let call = hand_over::Receiving::resume(identity, app_keys_vault)?;
         hand_over::bind_receiving(|handle| self.signer_env(handle), store, vault, call).await
     }
 

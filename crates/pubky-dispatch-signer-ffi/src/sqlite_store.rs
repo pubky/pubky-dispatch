@@ -413,7 +413,7 @@ async fn open_native_sqlite<C: StoreCall>(
     slot_dir: PathBuf,
     store_key_vault: Box<dyn HostVault>,
     vault: Box<dyn HostVault>,
-    call: C,
+    mut call: C,
     stop: StopAsked,
     notice: Notice,
 ) -> Result<C::Native, SignerFfiError> {
@@ -3286,9 +3286,9 @@ mod tests {
         let app_keys = || fixture::TestVault::holding(fixture::app_keys(0)).boxed();
 
         service.lose_next_identity_answer();
-        let receive = hand_over::receiving(service.joined_app_receiving(0).unwrap(), app_keys())
-            .await
-            .unwrap();
+        let receive =
+            hand_over::Receiving::receive(service.joined_app_receiving(0).unwrap(), app_keys())
+                .unwrap();
         let interrupted = hand_over::bind_receiving_sqlite(
             service.signer_env_factory(),
             dir.clone(),
@@ -3308,13 +3308,13 @@ mod tests {
         shutdown_sqlite_signers(dir.clone()).await.unwrap();
 
         // The encrypted store doesn't open without its key, and is left as it was.
-        let resume = || hand_over::resuming(identity.clone(), app_keys());
+        let resume = || hand_over::Receiving::resume(identity.clone(), app_keys());
         let without_key = hand_over::bind_receiving_sqlite(
             service.signer_env_factory(),
             dir.clone(),
             fixture::TestVault::empty().boxed(),
             vault.boxed(),
-            resume().await.unwrap(),
+            resume().unwrap(),
         )
         .await
         .unwrap_err();
@@ -3332,7 +3332,7 @@ mod tests {
             dir.clone(),
             key_vault.boxed(),
             vault.boxed(),
-            resume().await.unwrap(),
+            resume().unwrap(),
         )
         .await
         .unwrap();

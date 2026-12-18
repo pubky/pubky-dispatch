@@ -26,7 +26,9 @@ refused review keeps none. The host's own array is untouched: the host clears it
 The keys of an app taking the identity over (`SignerEnvironment.receiveHandOver` and
 `resumeTakeOver`) are a secret too. They cross only as what the host's `appKeysVault` loads: 64
 bytes, the app's 32-byte signing seed then its 32-byte bundle secret. The bindings only read that
-vault and wipe what it loaded once the keys are built.
+vault and wipe what it loaded once the keys are built. They read it as they read the identity's
+vault, once the call is registered for shutdown: a read that waits on the user is stopped by
+`shutdownSigners` or `shutdownSqliteSigners`.
 
 A handle is used only through its own methods, which the bindings guard against a handle the
 host closed. `prepare-bindings.py` refuses generated Kotlin in which an exported object isn't on
@@ -97,7 +99,10 @@ empty identity vault and the app's public facts (`ReceivingAppInfo`). The identi
 into the vault only once its first delivery has won. When a failure interrupts it, the take-over
 stays in the store, and `SignerEnvironment.resumeTakeOver(vault, store, appKeysVault, identity)`
 goes on with it. Both answer `TakeOverError`: `AppKeys` for the app-keys vault, and `Failed` with
-the `SignerFfiError` any other call would give.
+the `SignerFfiError` any other call would give. `receiveHandOver` compares the keys with the
+certificate, its signing key and its bundle key, and answers `AppKeys` with `Mismatch` before
+anything is taken or sent; `resumeTakeOver` has no certificate to compare, so keys of another app
+answer `Failed` with `InvalidData` once they fail to open the hand-over the store holds.
 
 ## Optional built-in SQLite store
 

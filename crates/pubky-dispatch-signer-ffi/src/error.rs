@@ -209,8 +209,10 @@ impl std::fmt::Debug for SignerFfiError {
 pub enum TakeOverError {
     /// The receiving app's keys or the host's vault that holds them failed, never the
     /// identity's (Dispatch spec 3.1): `Missing` for an empty vault, `Malformed` for keys
-    /// that aren't 64 bytes, `Mismatch` for keys that aren't the certificate's app's, and
-    /// `Vault` for a vault that failed. Nothing was sent, and the store wasn't touched.
+    /// that aren't 64 bytes, `Mismatch` for keys that aren't the certificate's app's, its
+    /// signing key and its bundle key, and `Vault` for a vault that failed. Nothing was sent,
+    /// and the store's records weren't taken. A take-over resumed has no certificate to
+    /// compare: keys of another app answer `Failed` with `InvalidData` there.
     #[error("app keys: {kind:?}")]
     AppKeys {
         /// Which key failure (Dispatch spec 3.1).

@@ -328,7 +328,11 @@ fn probe(name: &str, stack: usize) -> Option<()> {
             #[cfg(feature = "test-fixtures")]
             fixture_probe("restore_signer_from_backup", stack);
         }
-        _ => return sqlite_probe(name, &host, stack).or_else(|| fixture_probe(name, stack)),
+        _ => {
+            return sqlite_probe(name, &host, stack)
+                .or_else(|| take_over_probe(name, stack))
+                .or_else(|| fixture_probe(name, stack));
+        }
     }
     Some(())
 }
@@ -507,6 +511,8 @@ fn exports() -> Vec<&'static str> {
     }
     if cfg!(feature = "test-fixtures") {
         names.extend([
+            "receive_hand_over",
+            "resume_take_over",
             "review",
             "restore_signer_from_backup",
             "restore_signer_over_unusable",
@@ -514,7 +520,11 @@ fn exports() -> Vec<&'static str> {
             "recover_over_unusable",
         ]);
         if cfg!(feature = "sqlite-store") {
-            names.push("restore_signer_sqlite_from_backup");
+            names.extend([
+                "receive_hand_over_sqlite",
+                "resume_take_over_sqlite",
+                "restore_signer_sqlite_from_backup",
+            ]);
         }
     }
     names
@@ -611,6 +621,107 @@ fn fixture_probe(name: &str, stack: usize) -> Option<()> {
 
 #[cfg(not(feature = "test-fixtures"))]
 fn fixture_probe(_: &str, _: usize) -> Option<()> {
+    None
+}
+
+/// A take-over of a hand-over the scripted service holds, received or resumed, on a host store
+/// or the built-in one, as its export runs it: the form checks on the caller's thread, then
+/// the certificate's check and the app's keys read on the call's own. The set-up, an old
+/// signer that hands over, and for a resume a first take-over whose answer is lost, and the
+/// clean-up run out of the measure.
+#[cfg(feature = "test-fixtures")]
+fn take_over_probe(name: &str, stack: usize) -> Option<()> {
+    use crate::hand_over::tests::{CONFIRMED, TestVault, app_keys, old_signer, world};
+    use crate::hand_over::{Receiving, bind_receiving};
+    use crate::{Signer, TakeOverError};
+
+    let (resume, sqlite) = match name {
+        "receive_hand_over" => (false, false),
+        "resume_take_over" => (true, false),
+        "receive_hand_over_sqlite" => (false, true),
+        "resume_take_over_sqlite" => (true, true),
+        _ => return None,
+    };
+    if sqlite && !cfg!(feature = "sqlite-store") {
+        return None;
+    }
+    let (service, _, old_vault) = world();
+    let (old, identity, app) = on_thread("set-up", SET_UP_STACK, {
+        let service = service.clone();
+        move || {
+            block_on(async {
+                let (old, _) = old_signer(&service, &old_vault, 1).await;
+                let app_id = service.joined_app_ids()[0].clone();
+                old.hand_over_to(app_id, CONFIRMED).await.unwrap();
+                let identity = old.identity().unwrap();
+                (old, identity, service.joined_app_receiving(0).unwrap())
+            })
+        }
+    });
+    // Kept to the end of the probe, past the clean-up.
+    #[cfg(feature = "sqlite-store")]
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(feature = "sqlite-store")]
+    let (store_dir, key_vault) = (
+        dir.path().join("new").to_string_lossy().into_owned(),
+        TestVault::empty(),
+    );
+    let store = MemoryHost::default();
+    let vault = TestVault::empty();
+    let losing = service.clone();
+    #[cfg(feature = "sqlite-store")]
+    let shutting = store_dir.clone();
+    // The export, from the call's form checks to its answer.
+    let take_over = Arc::new(move |resume: bool| -> Result<Arc<Signer>, TakeOverError> {
+        let app_keys_vault = TestVault::holding(app_keys(0)).boxed();
+        let call = if resume {
+            Receiving::resume(identity.clone(), app_keys_vault)?
+        } else {
+            Receiving::receive(app.clone(), app_keys_vault)?
+        };
+        #[cfg(feature = "sqlite-store")]
+        if sqlite {
+            return block_on(crate::hand_over::bind_receiving_sqlite(
+                service.signer_env_factory(),
+                store_dir.clone(),
+                key_vault.boxed(),
+                vault.boxed(),
+                call,
+            ));
+        }
+        block_on(bind_receiving(
+            |handle| service.signer_env(handle),
+            store.boxed(),
+            vault.boxed(),
+            call,
+        ))
+    });
+    if resume {
+        let interrupting = take_over.clone();
+        on_thread("set-up", SET_UP_STACK, move || {
+            losing.lose_next_identity_answer();
+            assert!(matches!(
+                interrupting(false),
+                Err(TakeOverError::Failed { .. })
+            ));
+            // As a host whose take-over failed: its signers are shut down before it goes on.
+            #[cfg(feature = "sqlite-store")]
+            if sqlite {
+                block_on(crate::shutdown_sqlite_signers(shutting)).unwrap();
+            }
+        });
+    }
+    let new = on_thread(name, stack, move || take_over(resume).unwrap());
+    on_thread("set-up", SET_UP_STACK, move || {
+        assert_eq!(new.status().unwrap(), SignerStatus::Signing);
+        block_on(new.shutdown()).unwrap();
+        drop(old);
+    });
+    Some(())
+}
+
+#[cfg(not(feature = "test-fixtures"))]
+fn take_over_probe(_: &str, _: usize) -> Option<()> {
     None
 }
 

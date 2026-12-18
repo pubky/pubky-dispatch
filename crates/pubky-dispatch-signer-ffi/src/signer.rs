@@ -571,7 +571,7 @@ pub(crate) trait StoreCall: Send + 'static {
 
     /// The key the call runs with, from the host's `vault`: by default the keyring of the
     /// key the vault holds ([`keyring_for`]). A vault read: called on the call's own thread.
-    fn call_key(&self, vault: Box<dyn HostVault>) -> Result<CallKey, SignerFfiError>
+    fn call_key(&mut self, vault: Box<dyn HostVault>) -> Result<CallKey, SignerFfiError>
     where
         Self: Sized,
     {
@@ -611,8 +611,8 @@ pub(crate) enum CallKey {
     /// The keyring of the key the host's vault holds.
     Keyring(IdentityKeyring),
     /// A take-over's: the identity's vault, empty until the take-over has won (Dispatch wire
-    /// 3.12). The receiving app's keys, which open the identity secret from the hand-over,
-    /// travel with the call.
+    /// 3.12), with the take-over itself, its certificate checked and the receiving app's keys,
+    /// which open the identity secret from the hand-over, read on the call's own thread.
     Receiving(crate::hand_over::ReceivingKey),
 }
 
@@ -789,7 +789,7 @@ pub(crate) async fn bind_on_host<C: StoreCall>(
 async fn open_native<C: StoreCall>(
     env: SignerEnv,
     vault: Box<dyn HostVault>,
-    call: C,
+    mut call: C,
     stop: StopAsked,
 ) -> Result<C::Native, SignerFfiError> {
     let waiter = stop.clone();

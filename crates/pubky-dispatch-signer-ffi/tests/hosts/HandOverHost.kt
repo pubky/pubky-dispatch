@@ -101,9 +101,10 @@ suspend fun checkHandOver() {
                     service.receiveHandOver(newVault, FileStore(dirs[1]), MemoryVault(), app)
                     null
                 } catch (failure: TakeOverException.AppKeys) {
-                    failure.kind
+                    failure
                 }
-                verify(missing == KeyFailure.MISSING, "the app's missing keys are named as such")
+                verify(missing?.kind == KeyFailure.MISSING, "the app's missing keys are named as such")
+                verify(missing.toString().lowercase().contains("missing"), "the app-key failure is described")
                 service.loseNextIdentityAnswer()
                 val interrupted = try {
                     service.receiveHandOver(newVault, FileStore(dirs[1]), appKeysVault(0), app)
@@ -165,7 +166,7 @@ suspend fun checkHandOver() {
                 }
             }
         }
-        require(completed == 18, "every hand-over check ran")
+        require(completed == 19, "every hand-over check ran")
     } finally {
         root.toFile().deleteRecursively()
     }
