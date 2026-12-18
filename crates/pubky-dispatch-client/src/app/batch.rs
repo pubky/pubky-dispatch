@@ -1024,9 +1024,9 @@ impl App {
                 past = !self.answer_decides(pending.kept_ms);
             }
             if past {
-                if pending.first_send.is_some()
-                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch)).await?
-                {
+                // The answer can't decide any more, but complete signed evidence of the
+                // batch's application, kept from claim and record reads, still does.
+                if Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch)).await? {
                     continue;
                 }
                 let mut tx = self.tx()?;

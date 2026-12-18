@@ -4150,6 +4150,28 @@ impl App {
                 return Err(Refusal::RestoreQuestionOpen.into());
             }
             self.refuse_before_upload().await?;
+            // Reconciliation doesn't prove the missing chain continuous (Dispatch spec 8.3):
+            // a later move still can't tell from it whether what was sent before now was
+            // applied. That is kept, added to what an earlier gap may still hide; with
+            // nothing sent, nothing is.
+            let crossed = if self.state.chain.as_ref().is_some_and(|c| c.gap.is_some()) {
+                let mut crossed = self
+                    .reader()
+                    .get::<GapCrossed>(key::GAP_CROSSED)
+                    .await?
+                    .unwrap_or_default();
+                for (id, pending) in self.kept_batches().await? {
+                    if pending.kept_ms.is_some() && !crossed.batches.contains(&id) {
+                        crossed.batches.push(id);
+                    }
+                }
+                if let Some(effect) = &self.state.pending_effect {
+                    crossed.effect = Some(effect.hash);
+                }
+                Some(crossed)
+            } else {
+                None
+            };
             let mut tx = self.tx()?;
             // With its key check done and nothing left to ask, the restore is over: its
             // record goes, and no registration is judged by the restore rule again.
@@ -4161,12 +4183,13 @@ impl App {
                 restore.reconcile = false;
                 tx.put(key::RESTORE, restore)?;
             }
+            if let Some(crossed) = crossed
+                && (!crossed.batches.is_empty() || crossed.effect.is_some())
+            {
+                tx.put(key::GAP_CROSSED, &crossed)?;
+            }
             if let Some(chain) = self.state.chain.as_mut() {
-                // Reconciliation doesn't prove the missing chain continuous (Dispatch spec
-                // 8.3): a later move still can't tell from it what the gap hid.
-                if chain.gap.take().is_some() {
-                    tx.put(key::GAP_CROSSED, &true)?;
-                }
+                chain.gap = None;
                 chain.write(&mut tx)?;
             }
             tx.delete(key::RECONCILED)?;
@@ -5725,4 +5748,16 @@ fn next_stored_id(kept: Option<u64>, parked: &BTreeMap<u64, ParkedEntry>) -> u64
         .next_back()
         .map_or(FIRST_STORED_ID, |id| id.saturating_add(1));
     kept.unwrap_or(FIRST_STORED_ID).max(past)
+}
+
+/// `gapx` ([`key::GAP_CROSSED`]): what a continuity gap a reconciliation ended may still
+/// hide, as kept then: the kept batches sent before it ended, by the ID they are kept
+/// under, and the effect then pending, by its hash. A move carries these as after a move
+/// never seen frozen; once none of them is kept, the record goes (Dispatch spec 8.3, 12.5
+/// "Kept batches").
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GapCrossed {
+    pub(crate) batches: Vec<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effect: Option<[u8; 32]>,
 }

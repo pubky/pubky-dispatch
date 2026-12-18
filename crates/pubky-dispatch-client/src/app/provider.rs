@@ -1630,15 +1630,34 @@ impl App {
         retained: &[([u8; 16], super::batch::PendingBatch)],
         tx: &mut Tx,
     ) -> Result<bool, AppError> {
-        let sent = self.state.pending_effect.is_some()
-            || retained
-                .iter()
-                .any(|(_, pending)| pending.kept_ms.is_some());
-        if !sent {
+        let sent: Vec<&[u8; 16]> = retained
+            .iter()
+            .filter(|(_, pending)| pending.kept_ms.is_some())
+            .map(|(id, _)| id)
+            .collect();
+        let effect = self.state.pending_effect.as_ref().map(|effect| effect.hash);
+        if sent.is_empty() && effect.is_none() {
             tx.delete(key::GAP_CROSSED)?;
             return Ok(false);
         }
-        Ok(self.chain_gap() || self.reader().exists(key::GAP_CROSSED).await?)
+        if self.chain_gap() {
+            return Ok(true);
+        }
+        // Only what was sent before the reconciliation ended the gap can be hidden by it:
+        // what was sent since applied after its checkpoint, where the chain shows it.
+        let Some(crossed) = self
+            .reader()
+            .get::<super::GapCrossed>(key::GAP_CROSSED)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let hidden = sent.iter().any(|id| crossed.batches.contains(id))
+            || effect.is_some_and(|hash| crossed.effect == Some(hash));
+        if !hidden {
+            tx.delete(key::GAP_CROSSED)?;
+        }
+        Ok(hidden)
     }
 
     /// Whether the old service's chain, as the app verified it, holds batch `id`.
