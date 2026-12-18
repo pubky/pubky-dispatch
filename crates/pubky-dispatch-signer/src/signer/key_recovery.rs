@@ -128,11 +128,19 @@ pub struct KeyRecoverySurvey {
 /// enrollment or a recovery with the key alone (Dispatch spec 12.8).
 fn matching_backup(sources: &PublishedCopies, plan: &KeyPlan) -> Option<BackupView> {
     let view = sources.opened.as_ref()?.as_ref()?;
-    (plan.survey.backup == BackupFound::Matches
-        && view.account_created == plan.created
-        && view.identity_doc.inbox() == plan.copy.inbox()
-        && view.identity_doc.generation() == plan.copy.generation())
-    .then(|| view.clone())
+    (plan.survey.backup == BackupFound::Matches && backup_matches(view, &plan.copy, plan.created))
+        .then(|| view.clone())
+}
+
+/// Whether the backup `view` matches `copy`, the copy of the service that serves the account
+/// created at `created`: it holds that copy or the version after it, for that account, at
+/// that service and generation (Dispatch spec 12.8). The survey shows a backup matching only
+/// by this, and a restore takes only such a backup.
+fn backup_matches(view: &BackupView, copy: &IdentityDoc, created: u64) -> bool {
+    (view.identity_doc.hash() == copy.hash() || view.prev == Some(copy.hash()))
+        && view.account_created == created
+        && view.identity_doc.inbox() == copy.inbox()
+        && view.identity_doc.generation() == copy.generation()
 }
 
 /// What a provider loss's survey read ([`LossPlan`]), carried to the declaration with the
@@ -605,8 +613,9 @@ impl Signer {
         else {
             return Err(Refusal::FlowInProgress.into());
         };
-        if !Box::pin(self.key_recovery_may_stop()).await? {
-            return Box::pin(self.continue_key_recovery(confirmed, None)).await;
+        let (may_stop, answered) = Box::pin(self.key_recovery_may_stop()).await?;
+        if !may_stop {
+            return Box::pin(self.continue_key_recovery(confirmed, None, answered)).await;
         }
         // Records made for the recovery hold nothing that binds the restore; this install's
         // own records bind it as they bind any restore in place.
@@ -618,7 +627,7 @@ impl Signer {
         };
         // Under a held alarm, the recovery refuses as it would.
         let (Ok(local), None) = (local, gate::held_alarm(&self.state)) else {
-            return Box::pin(self.continue_key_recovery(confirmed, None)).await;
+            return Box::pin(self.continue_key_recovery(confirmed, None, None)).await;
         };
         let (observed, _) = enrollment.existing(&self.state.identity, &origin)?;
         let marks = marks_of(&self.state)?;
@@ -647,7 +656,9 @@ impl Signer {
             && plan.survey.backup == BackupFound::Matches
         {
             let mut view = matching_backup(&sources, plan).ok_or(Refusal::StaleBackup)?;
-            // What the recovery would revoke for good stays revoked, from the times picked.
+            // What the recovery would revoke for good stays revoked, from the times picked:
+            // the survey's removals join the backup's, and the restore judges them all against
+            // the backup's version, by the one rule an ordinary restore uses.
             let mut revoked = plan.view.revoked_apps.clone();
             revoked.retain(|app| !view.revoked_apps.contains(app));
             view.revoked_apps.extend(revoked);
@@ -661,18 +672,30 @@ impl Signer {
                     None => view.pending_distrust.push(*picked),
                 }
             }
-            let (answer, earlier) = (plan.answer.clone(), &plan.survey.earlier);
-            return Box::pin(self.restore_from_copy(view, answer, local, None, earlier)).await;
+            let answer = plan.answer.clone();
+            let restored = Box::pin(self.restore_from_copy(view, answer, local, None)).await?;
+            if self.state.revoking.is_empty() {
+                return Ok(restored);
+            }
+            // The revocations it carries are made now, as the recovery in whose place it
+            // runs makes them ([`Signer::complete_removals`]).
+            Box::pin(self.complete_removals()).await?;
+            return self
+                .state
+                .newest_doc()?
+                .ok_or_else(|| RecordsFault::Invariant("the restored version is gone").into());
         }
-        Box::pin(self.continue_key_recovery(confirmed, Some(planned))).await
+        Box::pin(self.continue_key_recovery(confirmed, Some(planned), None)).await
     }
 
     /// Go on with the recovery with the key alone in progress, now under `confirmed`, with
-    /// its survey `planned` when it was read already.
+    /// its survey `planned` and its enrollment's answer `answered` when they were read
+    /// already in this call.
     async fn continue_key_recovery(
         &mut self,
         confirmed: KeyRecoveryConfirmed,
         planned: Option<Result<KeyPlan>>,
+        answered: Option<EnrollmentAnswer>,
     ) -> Result<IdentityDoc> {
         let Some(Flow::KeyRecover {
             origin,
@@ -693,7 +716,7 @@ impl Signer {
             fresh,
         };
         self.commit(self.state.clone(), Some(flow)).await?;
-        if let Some(planned) = planned {
+        if planned.is_some() || answered.is_some() {
             let held = if fresh { Held::Fresh } else { Held::InPlace };
             let marks = marks_of(&self.state)?;
             Box::pin(self.key_recover(
@@ -703,7 +726,8 @@ impl Signer {
                 &confirmed.dropped,
                 held,
                 &marks,
-                Some(planned),
+                planned,
+                answered,
             ))
             .await?;
         }
@@ -778,6 +802,7 @@ impl Signer {
                 held,
                 marks,
                 None,
+                None,
             ))
             .await?;
         } else {
@@ -828,12 +853,13 @@ impl Signer {
     }
 
     /// Send the same signed `existing` enrollment and read the survey again using the
-    /// verified local copies in `marks`, unless `planned` is that survey read already, in
-    /// the same call (Dispatch spec 12.8). If the survey still matches the confirmation,
-    /// commit the version naming this install, built on the service's copy. A definite
-    /// refusal before that commit ends the recovery as [`Signer::end_key_recovery`] says.
-    // `planned` is only for the restore that read the survey first, so that it isn't read
-    // twice; grouping it with `marks` would add a type for one caller.
+    /// verified local copies in `marks`, unless `planned` is that survey and `answered` that
+    /// enrollment's answer, read already in the same call (Dispatch spec 12.8). If the survey
+    /// still matches the confirmation, commit the version naming this install, built on the
+    /// service's copy. A definite refusal before that commit ends the recovery as
+    /// [`Signer::end_key_recovery`] says.
+    // `planned` and `answered` are only for the restore that read them first, so that
+    // neither is read twice; grouping them with `marks` would add a type for one caller.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn key_recover(
         &mut self,
@@ -844,9 +870,14 @@ impl Signer {
         held: Held,
         marks: &[IdentityDoc],
         planned: Option<Result<KeyPlan>>,
+        answered: Option<EnrollmentAnswer>,
     ) -> Result<()> {
         let (observed, signed) = enrollment.existing(&self.state.identity, origin)?;
-        let answer = match self.key_enrollment_answer(&observed, &signed, held).await {
+        let read = match answered {
+            Some(answer) => Ok(answer),
+            None => self.key_enrollment_answer(&observed, &signed, held).await,
+        };
+        let answer = match read {
             Ok(answer) => answer,
             Err(SignerError::Dispatch(error))
                 if held == Held::Unusable && !matches!(error, ClientError::Transport(_)) =>
@@ -1097,11 +1128,7 @@ impl Signer {
         let backup = match opened {
             None => BackupFound::Missing,
             Some(None) => BackupFound::Unreadable,
-            Some(Some(view))
-                if view.identity_doc.hash() == copy.hash() || view.prev == Some(copy.hash()) =>
-            {
-                BackupFound::Matches
-            }
+            Some(Some(view)) if backup_matches(view, &copy, created) => BackupFound::Matches,
             Some(Some(view)) => BackupFound::Stale {
                 version: view.identity_doc.version(),
             },

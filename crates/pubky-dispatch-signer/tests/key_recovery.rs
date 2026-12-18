@@ -11,9 +11,11 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use pubky_dispatch_client::ClientError;
 use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, WriteBatch};
-use pubky_dispatch_client::testing::{Fault as DispatchFault, Router, ScriptedDispatch};
+use pubky_dispatch_client::testing::{
+    DISPATCH_ORIGIN, Fault as DispatchFault, Router, ScriptedDispatch,
+};
+use pubky_dispatch_client::{ClientError, StoreError};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::{
@@ -4229,7 +4231,7 @@ async fn test_key_recovery_pending_settles_its_enrollment_once_before_the_backup
         ("sending", 1, "taken"),
         ("unsent", 0, "taken"),
         ("applied", 0, "taken"),
-        ("another key", 2, "goes on"),
+        ("another key", 1, "goes on"),
         ("not hosted", 1, "answered"),
         ("erased", 1, "ended"),
         ("store before", 1, "answered"),
@@ -4502,7 +4504,10 @@ async fn test_key_recovery_pending_answers_a_backup_the_store_refuses_then_takes
     let error = Signer::restore_new(world.env(faulty), world.keyring(), confirmation.clone())
         .await
         .unwrap_err();
-    assert!(matches!(error, SignerError::Store(_)), "{error:?}");
+    assert!(
+        matches!(error, SignerError::Store(StoreError::TooLarge { .. })),
+        "{error:?}"
+    );
     only_settled(&world, &store, &pending);
     let mut signer = Signer::restore_new(world.env(store), world.keyring(), confirmation)
         .await
@@ -4698,7 +4703,7 @@ async fn test_key_recovery_pending_in_place_keeps_an_app_it_revoked() {
         .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
         .await
         .unwrap();
-    signer.complete_removals().await.unwrap();
+    // The restore made the revocation itself, as the recovery would have.
     still_revoked(&signer, revoked);
 }
 
@@ -4750,7 +4755,6 @@ async fn test_key_recovery_pending_on_a_new_store_keeps_an_app_published_as_remo
     )
     .await
     .unwrap();
-    signer.complete_removals().await.unwrap();
     still_revoked(&signer, revoked);
 }
 
@@ -5047,7 +5051,6 @@ async fn test_key_recovery_pending_in_place_takes_a_backup_over_an_unfinished_re
         .await
         .unwrap();
     assert_eq!(signer.pending_key_recovery(), None);
-    signer.complete_removals().await.unwrap();
     let doc = signer.identity_doc().unwrap().unwrap();
     assert!(doc.listed_cert(&x).is_some());
     assert!(doc.listed_cert(&y).is_none());
@@ -5185,4 +5188,226 @@ async fn test_key_recovery_pending_answers_one_older_reply_then_takes_the_backup
         .await
         .unwrap();
     restored_from_the_backup(&world, &mut signer, x, &before).await;
+}
+
+/// A backup of the account created at `created`, holding `doc`, which follows the copy whose
+/// hash is `prev`, with the certificates of the apps `doc` lists.
+fn backup_after(
+    world: &World,
+    doc: &IdentityDoc,
+    created: u64,
+    prev: Option<[u8; 32]>,
+    revoked: &[[u8; 16]],
+) -> Vec<u8> {
+    let issued: Vec<AppCert> = doc
+        .body()
+        .apps
+        .iter()
+        .map(|app| world.dispatch.app(&app.app_id).cert.unwrap())
+        .collect();
+    let records = pubky_dispatch_core::records::SignerRecords::new(
+        pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
+        doc.clone(),
+        created,
+        revoked,
+        &issued,
+        pubky_dispatch_core::records::Limits::default(),
+        &[],
+        prev,
+    )
+    .unwrap();
+    let backup = pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
+    serde_json::to_vec(&backup).unwrap()
+}
+
+/// The survey on the store a recovery is pending on, in place when `signer` is.
+async fn pending_survey(
+    world: &World,
+    store: &Arc<MemoryStore>,
+    signer: Option<&mut Signer>,
+) -> Result<KeyRecoverySurvey, SignerError> {
+    match signer {
+        Some(signer) => signer.survey_key_recovery().await,
+        None => survey(world, store).await,
+    }
+}
+
+/// The restore under `confirmation` on the store a recovery is pending on, in place when
+/// `signer` is; the install after it.
+async fn pending_restore(
+    world: &World,
+    store: Arc<MemoryStore>,
+    signer: Option<Signer>,
+    confirmation: KeyRecoveryConfirmed,
+) -> Result<Signer, SignerError> {
+    match signer {
+        Some(mut signer) => signer.restore(confirmation).await.map(|_| signer),
+        None => Signer::restore_new(world.env(store), world.keyring(), confirmation).await,
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_takes_an_earlier_time_over_a_successor_backup() {
+    // Over a recovery pending on a store of its own or in place, the backup holds the version
+    // after the service's copy, which removes X from T2, and an older copy the identity key
+    // signed removes X from T1, earlier. The survey shows X revoked from T1; the backup is
+    // taken, and the version signed next removes X from T1.
+    for at in [Pending::NewStore, Pending::InPlace] {
+        let world = World::new();
+        let (store, mut signer, x, before) = pending_with_x(&world, at, false).await;
+        let created = world.backup().account_created();
+        let (t1, t2) = (START_MS - 7_200_000, START_MS - 3_600_000);
+        let removing = |version: u64, distrust_from: u64| {
+            let mut body = before.body().clone();
+            body.version = version;
+            body.apps.retain(|app| app.app_id != x);
+            body.removed.push(RemovedApp {
+                app_id: x,
+                distrust_from,
+            });
+            IdentityDoc::sign(&world.key, body).unwrap()
+        };
+        let older = removing(before.version() - 1, t1);
+        let successor = removing(before.version() + 1, t2);
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+        world.homeserver.set(
+            SIGNER_BACKUP_PATH,
+            backup_after(&world, &successor, created, Some(before.hash()), &[x]),
+        );
+        let shown = pending_survey(&world, &store, signer.as_mut())
+            .await
+            .unwrap();
+        assert_eq!(shown.backup, BackupFound::Matches);
+        assert!(shown.apps.contains(&(
+            x,
+            AppFate::RevocationPending {
+                distrust_from: Some(t1)
+            }
+        )));
+        let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+        let restored = pending_restore(&world, store, signer, confirmation)
+            .await
+            .unwrap();
+        let doc = restored.identity_doc().unwrap().unwrap();
+        assert!(doc.version() > successor.version());
+        assert_eq!(
+            doc.body().removed.iter().find(|r| r.app_id == x),
+            Some(&RemovedApp {
+                app_id: x,
+                distrust_from: t1
+            }),
+            "pending in place: {}",
+            at == Pending::InPlace
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_goes_on_past_a_backup_of_another_account() {
+    // Over a recovery pending on a store of its own or in place, the backup holds the
+    // service's copy, but of an account created at another time: it isn't this account's
+    // backup. The survey shows it stale, and the recovery completes as with no backup.
+    for at in [Pending::NewStore, Pending::InPlace] {
+        let world = World::new();
+        let (store, mut signer, x, before) = pending_with_x(&world, at, false).await;
+        let created = world.backup().account_created();
+        world.homeserver.set(
+            SIGNER_BACKUP_PATH,
+            backup_after(&world, &before, created - 1, None, &[]),
+        );
+        let shown = pending_survey(&world, &store, signer.as_mut())
+            .await
+            .unwrap();
+        assert_eq!(
+            shown.backup,
+            BackupFound::Stale {
+                version: before.version()
+            }
+        );
+        let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+        let mut restored = pending_restore(&world, store, signer, confirmation)
+            .await
+            .unwrap();
+        assert_eq!(restored.pending_key_recovery(), None);
+        let doc = restored.identity_doc().unwrap().unwrap();
+        assert!(doc.version() > before.version());
+        assert!(doc.listed_cert(&x).is_some());
+        signs_on(&world, &mut restored).await;
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_stops_at_a_backup_of_a_later_generation_or_service() {
+    // The backup holds a version after the service's copy, at the next generation or at
+    // another service: it isn't this account's backup there, so the survey doesn't show it
+    // matching. It is newer than the copy, so the service is behind, as for any such backup.
+    for later_generation in [true, false] {
+        let world = World::new();
+        let (store, _, _, before) = pending_with_x(&world, Pending::NewStore, false).await;
+        let created = world.backup().account_created();
+        let mut body = before.body().clone();
+        body.version += 1;
+        if later_generation {
+            body.generation += 1;
+        } else {
+            body.inbox.url = "https://other.example".into();
+        }
+        let next = IdentityDoc::sign(&world.key, body).unwrap();
+        world.homeserver.set(
+            SIGNER_BACKUP_PATH,
+            backup_after(&world, &next, created, Some(before.hash()), &[]),
+        );
+        assert_eq!(
+            survey(&world, &store).await.unwrap_err(),
+            refused(KeyRecoveryStop::ServiceBehind {
+                dispatch_version: before.version(),
+                seen_version: next.version(),
+            }),
+            "later generation: {later_generation}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_first_enrollment_goes_on_past_a_backup_of_another_account() {
+    // The first creation's answer was lost, and the account exists at the service. The backup
+    // holds the service's copy, but of an account created at another time: the survey shows
+    // it stale, and the restore recovers with the key alone instead of refusing it.
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut first = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/v1/enroll".into(),
+        after: 0,
+    });
+    first.resume().await.unwrap_err();
+    let (serving, _) = world.enrolled().await;
+    let doc = serving.identity_doc().unwrap().unwrap();
+    drop(serving);
+    let created = world.backup().account_created();
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        backup_after(&world, &doc, created - 1, None, &[]),
+    );
+    let shown = first
+        .survey_first_enrollment_restore(DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    assert_eq!(
+        shown.recovery.backup,
+        BackupFound::Stale {
+            version: doc.version()
+        }
+    );
+    first
+        .restore_first_enrollment(&shown, &[], confirmed())
+        .await
+        .unwrap();
+    assert_eq!(first.pending_key_recovery(), None);
+    assert!(first.identity_doc().unwrap().unwrap().version() > doc.version());
+    signs_on(&world, &mut first).await;
 }

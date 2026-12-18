@@ -1114,19 +1114,16 @@ impl Signer {
                 return Err(error.into());
             }
         };
-        Box::pin(self.restore_from_copy(view, answer, local, serving, &[])).await
+        Box::pin(self.restore_from_copy(view, answer, local, serving)).await
     }
 
     /// Restore the opened backup against the answer authenticated for its original account.
-    /// In a key recovery's place, `earlier` holds the times its survey picked to distrust the
-    /// apps the version removes from, earlier than its `removed` entries' (Dispatch spec 12.8).
     pub(super) async fn restore_from_copy(
         &mut self,
         view: BackupView,
         answer: AppsAnswer,
         mut local: Option<RestoreLocal>,
         serving: Option<[u8; 32]>,
-        earlier: &[RemovedApp],
     ) -> Result<IdentityDoc> {
         let identity = self.state.identity;
         let doc = view.identity_doc.clone();
@@ -1154,7 +1151,6 @@ impl Signer {
             true,
         )?;
         state.earlier_distrust.extend(kept_earlier);
-        state.earlier_distrust.extend_from_slice(earlier);
         let kept = local.as_ref().and_then(|local| local.state.as_ref());
         // A backup written mid-recovery holds the recovery's version, which the service it
         // names doesn't hold yet: the recovery is in progress again, delivered first, and

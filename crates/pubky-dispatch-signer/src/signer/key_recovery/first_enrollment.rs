@@ -127,7 +127,7 @@ impl Signer {
         }
         if let Some(view) = backup {
             let local = RestoreLocal::intact(self.state.clone())?;
-            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None, &[])).await?;
+            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None)).await?;
         } else {
             let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&current.recovery, dropped);
             let marks = marks_of(&self.state)?;

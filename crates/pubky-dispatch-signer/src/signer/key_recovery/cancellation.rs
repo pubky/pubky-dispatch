@@ -69,8 +69,12 @@ impl Signer {
     /// account the service says it doesn't host is refused as the recovery refuses it: with
     /// the selected account's erasure shown completed, the recovery ends there, as it would
     /// itself, with this one send; with none shown, nothing else is committed, since a
-    /// service whose mark is lost answers so too (Dispatch account binding 2-3).
-    pub(crate) async fn key_recovery_may_stop(&mut self) -> Result<bool> {
+    /// service whose mark is lost answers so too (Dispatch account binding 2-3). An answer
+    /// under another key is returned with the `false`, for the recovery that goes on to take
+    /// rather than send its enrollment again.
+    pub(crate) async fn key_recovery_may_stop(
+        &mut self,
+    ) -> Result<(bool, Option<EnrollmentAnswer>)> {
         let Some(Flow::KeyRecover {
             origin,
             enrollment,
@@ -79,15 +83,16 @@ impl Signer {
             ..
         }) = self.flow.clone()
         else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if !matches!(step, KeyEnrollmentStep::Sending) {
-            return Ok(true);
+            return Ok((true, None));
         }
         let (observed, signed) = enrollment.existing(&self.state.identity, &origin)?;
         let held = if fresh { Held::Fresh } else { Held::InPlace };
         match self.key_enrollment_answer(&observed, &signed, held).await {
-            Ok(answer) => Ok(answer.service_key == observed.body().service_key),
+            Ok(answer) if answer.service_key == observed.body().service_key => Ok((true, None)),
+            Ok(answer) => Ok((false, Some(answer))),
             Err(SignerError::Dispatch(error)) if error.is_not_hosted() => {
                 let refused = stop(KeyRecoveryStop::NotServing);
                 Err(if self.selected_account_erased(&observed).await? {
