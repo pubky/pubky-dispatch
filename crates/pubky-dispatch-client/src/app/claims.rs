@@ -37,6 +37,7 @@ use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::records::KeptOp;
 use super::state::{Tx, key};
+use super::writer_certs::WriterCertCache;
 use super::{App, AppError};
 use crate::client::answers::{ChainItem, ClaimAnswer};
 use crate::error::ClientError;
@@ -1829,7 +1830,7 @@ impl App {
         &self,
         mut details: Option<&mut super::LossInventoryDetails>,
     ) -> Result<(Vec<KeptOp>, Vec<SignedDoc>, u64), AppError> {
-        let identity = self.state.meta.identity;
+        let mut cache = WriterCertCache::default();
         let mut ops = Vec::new();
         let mut left_out = 0u64;
         let mut omit = |entry: KeptEntry| {
@@ -1841,34 +1842,24 @@ impl App {
                 });
             }
         };
-        {
-            for (_, entry) in self.reader().scan::<KeptEntry>(ENTRY_PREFIX).await? {
-                let Some(writer) = SignedOp::peek(&entry.op)
-                    .ok()
-                    .and_then(|op| op.body().app_id)
-                else {
-                    omit(entry);
-                    continue;
-                };
-                // Only a certificate whose key verifies the entry: a Dispatch that forged an
-                // entry in a writer's name gets nothing uploaded for it.
-                let verifies = |cert: &AppCert| {
-                    SignedOp::verify(&entry.op, &cert.signing_key(), &identity, Some(&writer))
-                        .is_ok()
-                };
-                let cert = self
-                    .writer_certs_held(&writer)
-                    .await?
-                    .into_iter()
-                    .find(|cert| verifies(cert));
-                match cert {
-                    Some(cert) => ops.push(KeptOp {
-                        op: entry.op,
-                        cert: cert.signed().clone(),
-                        proof: Some(entry.proof),
-                    }),
-                    None => omit(entry),
-                }
+        for (_, entry) in self.reader().scan::<KeptEntry>(ENTRY_PREFIX).await? {
+            let Some(writer) = SignedOp::peek(&entry.op)
+                .ok()
+                .and_then(|op| op.body().app_id)
+            else {
+                omit(entry);
+                continue;
+            };
+            let cert = self
+                .entry_writer_cert(&entry.op, &writer, &mut cache)
+                .await?;
+            match cert {
+                Some(cert) => ops.push(KeptOp {
+                    op: entry.op,
+                    cert: cert.signed().clone(),
+                    proof: Some(entry.proof),
+                }),
+                None => omit(entry),
             }
         }
         let mut proofs = Vec::new();
