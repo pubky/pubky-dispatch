@@ -24,6 +24,12 @@ pub enum SignerFfiError {
         /// Which key failure (Dispatch spec 3.1).
         kind: KeyFailure,
     },
+    /// The built-in store's encryption key or its vault failed (Dispatch spec 3.1).
+    #[error("store key: {kind:?}")]
+    StoreKey {
+        /// Which key failure (Dispatch spec 3.1).
+        kind: KeyFailure,
+    },
     /// The host passed something the call can't take, such as a secret already used (Dispatch spec 3.1).
     #[error("invalid input: {reason}")]
     InvalidInput {

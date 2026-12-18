@@ -240,6 +240,24 @@ impl SignerEnvironment {
             protocols: self.protocols.clone(),
         }
     }
+
+    /// Build a `'static` factory that pairs this environment with a store opened on a worker
+    /// or blocking thread (Dispatch wire 2.1).
+    #[cfg(feature = "sqlite-store")]
+    pub(crate) fn signer_env_factory(
+        &self,
+    ) -> impl FnOnce(StoreHandle) -> SignerEnv + Send + 'static {
+        let transport = self.transport.clone();
+        let homeserver = self.homeserver.clone();
+        let protocols = self.protocols.clone();
+        move |store| SignerEnv {
+            store,
+            clock: Arc::new(SystemClock),
+            transport,
+            homeserver,
+            protocols,
+        }
+    }
 }
 
 #[cfg(test)]

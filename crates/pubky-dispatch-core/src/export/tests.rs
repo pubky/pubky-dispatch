@@ -12,8 +12,8 @@ use crate::chain::{
     TransitionProof, item_hash,
 };
 use crate::claims::{
-    Basis, Claim, ClaimFields, ClaimLimits, ClaimTally, ClaimType, EntryContext, Outcome, Pin,
-    apply_entry,
+    Attempt, Basis, Claim, ClaimFields, ClaimLimits, ClaimTally, ClaimType, EntryContext, Outcome,
+    Pin, apply_entry,
 };
 use crate::enc::{b64, pubky_id, zbase32_encode};
 use crate::http::ErrorCode;
@@ -3936,6 +3936,132 @@ fn test_activation_keeps_the_pending_entry_invite_hash() {
     let chunks = pack(&altered, DEFAULT_CHUNK_TARGET).unwrap();
     let bytes: Vec<_> = chunks.iter().map(|(_, data)| data.as_slice()).collect();
     assert_eq!(verified.read_parts(&bytes).unwrap_err().status(), 409);
+}
+
+fn run_tombstone(f: &Fixture, attempts: Vec<AttemptState>) -> Result<Import, Refusal> {
+    let creator = attempts.first().map(|a| a.owner);
+    let step = 2 * attempts.len() as u64;
+    let parts = f.with(|parts| {
+        parts.push(Part::Tombstone(TombstonePart {
+            claim_key: [30; 32],
+            tombstone: TombstoneState {
+                step,
+                attempts,
+                deadline_ms: Some(DEADLINE),
+                creator,
+                last_entry_ms: Some(START + 1),
+            },
+        }));
+    });
+    f.run_with(&sorted(parts))
+}
+
+#[test]
+fn test_activation_tombstone_rejects_empty_attempts() {
+    refused(
+        run_tombstone(&fixture(), Vec::new()),
+        ErrorCode::Conflict,
+        "a tombstone must hold a done attempt",
+    );
+}
+
+#[test]
+fn test_activation_tombstone_rejects_failed_only_attempts() {
+    let attempts = vec![attempt_state([31; 16], Outcome::Failed, START, false)];
+    refused(
+        run_tombstone(&fixture(), attempts),
+        ErrorCode::Conflict,
+        "a tombstone must hold a done attempt",
+    );
+}
+
+#[test]
+fn test_activation_tombstone_rejects_open_only_attempts() {
+    let attempts = vec![attempt_state([31; 16], Outcome::Open, START, false)];
+    refused(
+        run_tombstone(&fixture(), attempts),
+        ErrorCode::Conflict,
+        "a tombstone must hold a done attempt",
+    );
+}
+
+#[test]
+fn test_activation_tombstone_rejects_unknown_only_attempts() {
+    let attempts = vec![attempt_state([31; 16], Outcome::Unknown, START, false)];
+    refused(
+        run_tombstone(&fixture(), attempts),
+        ErrorCode::Conflict,
+        "a tombstone must hold a done attempt",
+    );
+}
+
+#[test]
+fn test_activation_tombstone_rejects_done_and_open_attempts() {
+    let attempts = vec![
+        attempt_state([31; 16], Outcome::Done, START, false),
+        attempt_state([32; 16], Outcome::Open, START, false),
+    ];
+    refused(
+        run_tombstone(&fixture(), attempts),
+        ErrorCode::Conflict,
+        "a tombstone's attempts must all be done or failed",
+    );
+}
+
+#[test]
+fn test_activation_tombstone_rejects_done_and_unknown_attempts() {
+    let attempts = vec![
+        attempt_state([31; 16], Outcome::Done, START, false),
+        attempt_state([32; 16], Outcome::Unknown, START, false),
+    ];
+    refused(
+        run_tombstone(&fixture(), attempts),
+        ErrorCode::Conflict,
+        "a tombstone's attempts must all be done or failed",
+    );
+}
+
+#[test]
+fn test_activation_tombstone_accepts_done_and_failed_attempts() {
+    let attempts = vec![
+        attempt_state([31; 16], Outcome::Done, START, false),
+        attempt_state([32; 16], Outcome::Failed, START, false),
+    ];
+    let import = run_tombstone(&fixture(), attempts.clone()).unwrap();
+    assert_eq!(import.tombstones.len(), 1);
+    let claim = &import.tombstones[0].claim;
+    assert!(claim.settled && claim.tombstone);
+    let expected: Vec<Attempt> = attempts
+        .iter()
+        .map(|a| Attempt {
+            attempt_id: a.attempt_id,
+            owner: a.owner,
+            outcome: a.outcome,
+            opened_at: a.opened_at_ms,
+            orphan_after: a.orphan_after_s,
+            possibly_duplicate: a.possibly_duplicate,
+            duplicate: a.duplicate,
+            resolved_by: a.resolved_by,
+            from_upload: a.from_upload,
+        })
+        .collect();
+    assert_eq!(claim.attempts, expected);
+}
+
+#[test]
+fn test_activation_tombstone_accepts_failed_then_done_attempts() {
+    // A failed attempt first and a later one done: the claim settled on the second
+    // (Dispatch spec 10.2, Dispatch wire 6.8).
+    let attempts = vec![
+        attempt_state([31; 16], Outcome::Failed, START, false),
+        attempt_state([32; 16], Outcome::Done, START, false),
+    ];
+    let import = run_tombstone(&fixture(), attempts).unwrap();
+    assert_eq!(import.tombstones.len(), 1);
+    let claim = &import.tombstones[0].claim;
+    assert!(claim.settled && claim.tombstone);
+    let outcomes: Vec<Outcome> = claim.attempts.iter().map(|a| a.outcome).collect();
+    assert_eq!(outcomes, vec![Outcome::Failed, Outcome::Done]);
 }
 
 #[test]
