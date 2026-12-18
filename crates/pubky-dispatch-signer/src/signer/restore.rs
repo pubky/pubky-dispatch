@@ -45,7 +45,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use super::SignerEnv;
 use super::clients::{RequestClient, Target};
-use super::key_recovery::{Found, KeyRecoveryConfirmed, RestoreConfirmed};
+use super::key_recovery::{Found, KeyRecoveryConfirmed, RestoreConfirmed, verified_removals};
 use super::{Signer, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
@@ -1134,9 +1134,11 @@ impl Signer {
         // In place, the service still serves the lost generation until it takes the version:
         // its copy of that generation counts as no copy (Dispatch wire 3.13).
         let answer = without_the_lost_copy(&view, answer, &identity);
-        let first = self
+        let (first, published) = self
             .check_restore(&view, answer.identity.as_ref(), local.as_ref())
             .await?;
+        let (view, kept_earlier) =
+            self.keeping_verified_removals(view, local.as_ref(), published.as_ref());
         // Verified by `check_restore`: the backup's version or the one before it.
         let held = answer
             .identity
@@ -1151,6 +1153,7 @@ impl Signer {
             held.as_ref(),
             true,
         )?;
+        state.earlier_distrust.extend(kept_earlier);
         state.earlier_distrust.extend_from_slice(earlier);
         let kept = local.as_ref().and_then(|local| local.state.as_ref());
         // A backup written mid-recovery holds the recovery's version, which the service it
@@ -1553,7 +1556,7 @@ impl Signer {
         view: &BackupView,
         held: Option<&SignedDoc>,
         local: Option<&RestoreLocal>,
-    ) -> Result<Option<Option<[u8; 32]>>> {
+    ) -> Result<(Option<Option<[u8; 32]>>, Option<IdentityDoc>)> {
         let identity = self.state.identity;
         let doc = &view.identity_doc;
         if let Some(local) = local {
@@ -1587,11 +1590,13 @@ impl Signer {
             (None, None) => Some(None),
             _ => return Err(Refusal::StaleBackup.into()),
         };
-        self.check_published_restore_doc(doc).await?;
-        Ok(first)
+        let published = self.check_published_restore_doc(doc).await?;
+        Ok((first, published))
     }
 
-    async fn check_published_restore_doc(&self, doc: &IdentityDoc) -> Result<()> {
+    /// The Homeserver's copy of `identity.json`, verified, if there is one: refused when it is
+    /// past the backup's version `doc`.
+    async fn check_published_restore_doc(&self, doc: &IdentityDoc) -> Result<Option<IdentityDoc>> {
         if let Some(copy) = self
             .env
             .homeserver
@@ -1607,8 +1612,77 @@ impl Signer {
             if past {
                 return Err(Refusal::StaleBackup.into());
             }
+            return Ok(Some(copy));
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// `view`, the backup a restore takes, keeping every removal a verified source shows: the
+    /// backup itself, the published copy `published`, and in place the store's own records and
+    /// copies (Dispatch spec 12.2, 12.8). These are the sources a recovery with the key alone
+    /// takes its removals from, by the same rule ([`verified_removals`]). An app the backup's
+    /// version lists that one of them removed or revoked is revoked again, from the earliest
+    /// time any of them picked. For an app that version removes, an earlier time picked than
+    /// its `removed` entry's is returned, for the version signed next.
+    ///
+    /// Only documents the identity key signed and the store's own records count: nothing the
+    /// Homeserver or the service serves unsigned removes an app. An older signed removal is
+    /// still true, since a removed App ID is never listed again (Dispatch spec 12.2; Dispatch
+    /// wire 3.3 "Lists").
+    fn keeping_verified_removals(
+        &self,
+        mut view: BackupView,
+        local: Option<&RestoreLocal>,
+        published: Option<&IdentityDoc>,
+    ) -> (BackupView, Vec<RemovedApp>) {
+        let doc = view.identity_doc.clone();
+        let fresh;
+        let kept = match local.and_then(|local| local.state.as_ref()) {
+            Some(kept) => kept,
+            None => {
+                fresh = SignerState::new(self.state.identity, self.state.install);
+                &fresh
+            }
+        };
+        let copies: Vec<&IdentityDoc> = local
+            .into_iter()
+            .flat_map(|local| &local.copies)
+            .filter_map(|copy| match copy {
+                KeptCopy::Verified(copy) => Some(copy.as_ref()),
+                _ => None,
+            })
+            .chain(published)
+            .collect();
+        let (revoked, picked) = verified_removals(&doc, &copies, Some(&view), kept);
+        for app in revoked
+            .into_iter()
+            .filter(|app| doc.listed_cert(app).is_some())
+        {
+            if !view.revoked_apps.contains(&app) {
+                view.revoked_apps.push(app);
+            }
+        }
+        let mut earlier = Vec::new();
+        for time in picked {
+            if doc.listed_cert(&time.app_id).is_some() {
+                match view
+                    .pending_distrust
+                    .iter_mut()
+                    .find(|p| p.app_id == time.app_id)
+                {
+                    Some(p) => p.distrust_from = p.distrust_from.min(time.distrust_from),
+                    None => view.pending_distrust.push(time),
+                }
+            } else if doc
+                .body()
+                .removed
+                .iter()
+                .any(|r| r.app_id == time.app_id && time.distrust_from < r.distrust_from)
+            {
+                earlier.push(time);
+            }
+        }
+        (view, earlier)
     }
 
     /// Write the backup a restore owes, holding the newest version, once its delivery has won
