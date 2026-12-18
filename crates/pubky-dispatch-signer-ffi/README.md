@@ -100,17 +100,29 @@ take-back until the hand-over ends (Dispatch spec 12.8, Dispatch wire 3.12):
 
 The new install calls `SignerEnvironment.receiveHandOver(vault, store, appKeysVault, app)` with an
 empty identity vault and the app's public facts (`ReceivingAppInfo`). The identity secret goes
-into the vault only once its first delivery has won. The take-over is kept in the store once the
-hand-over was fetched and checked. A failure before then, such as a fetch that timed out, keeps
-nothing: call `receiveHandOver` again (`resumeTakeOver` answers `RefusalKind.NotSetUp`; on the
-built-in store the key and a database without the identity's records may be left, and the next
-call uses them). When a
-later failure interrupts it, the take-over stays in the store, and
-`SignerEnvironment.resumeTakeOver(vault, store, appKeysVault, identity)` goes on with it. Both answer `TakeOverError`: `AppKeys` for the app-keys vault, and `Failed` with
-the `SignerFfiError` any other call would give. `receiveHandOver` compares the keys with the
-certificate, its signing key and its bundle key, and answers `AppKeys` with `Mismatch` before
-anything is taken or sent; `resumeTakeOver` has no certificate to compare, so keys of another app
-answer `Failed` with `InvalidData` once they fail to open the hand-over the store holds.
+into the vault only once its first delivery has won. Both it and
+`SignerEnvironment.resumeTakeOver(vault, store, appKeysVault, identity)` answer `TakeOverError`:
+`AppKeys` for the app-keys vault, and `Failed` wrapping the `SignerFfiError` any other call would
+give, such as a refusal (`TakeOverException.Failed` and its `error` in Kotlin,
+`TakeOverError.Failed(let error)` in Swift).
+
+What a failure leaves decides the next step:
+
+- Before the hand-over was fetched and checked, such as a fetch that timed out, nothing is kept:
+  call `receiveHandOver` again. `resumeTakeOver` answers `RefusalKind.NotSetUp` then; on the
+  built-in store the key and a database without the identity's records may be left, and the next
+  call uses them.
+- `RefusalKind.StaleHandOver` (the Dispatch or the Homeserver moved past the version handed over)
+  and `RefusalKind.TakeOverCancelled` (another version won the delivery) end the attempt: the
+  take-over is deleted, and a resume answers `NotSetUp`. If the user still wants the identity on
+  this install, the current signer hands it over again and this install receives that.
+- Any other failure once the take-over is kept, such as a delivery whose answer was lost, leaves
+  it in the store: `resumeTakeOver` goes on with it.
+
+`receiveHandOver` compares the keys with the certificate, its signing key and its bundle key, and
+answers `AppKeys` with `Mismatch` before anything is taken or sent; `resumeTakeOver` has no
+certificate to compare, so keys of another app answer `Failed` with `InvalidData` once they fail
+to open the hand-over the store holds.
 
 ## Optional built-in SQLite store
 

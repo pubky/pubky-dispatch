@@ -416,9 +416,12 @@ impl SignerEnvironment {
     /// The take-over is kept in the store only once the hand-over was fetched and passed
     /// checks 1 and 2: a failure before then, such as a Dispatch that didn't answer the fetch,
     /// keeps nothing, and the host calls this again, while
-    /// [`SignerEnvironment::resume_take_over`] answers `RefusalKind::NotSetUp`. Any other
-    /// failure after that leaves the take-over in the store, and `resume_take_over` goes on
-    /// with it. A signer call, as `open_signer` is.
+    /// [`SignerEnvironment::resume_take_over`] answers `RefusalKind::NotSetUp`. Once it is
+    /// kept, `StaleHandOver` and `TakeOverCancelled` end it: the take-over and its records
+    /// are deleted, and a resume answers `NotSetUp` too. The attempt is over then, and if the
+    /// user still wants the identity here, the current signer hands it over again and this
+    /// install receives that. Any other failure after the take-over is kept leaves it in the
+    /// store, and `resume_take_over` goes on with it. A signer call, as `open_signer` is.
     pub async fn receive_hand_over(
         &self,
         vault: Box<dyn HostVault>,
@@ -436,8 +439,9 @@ impl SignerEnvironment {
     /// already opens as `open_signer` would, with the key `vault` holds. `app_keys_vault` is
     /// as for `receive_hand_over`.
     ///
-    /// Refused with `RefusalKind::NotSetUp` for a store with no records for the identity, as
-    /// after a receipt that failed before it kept the take-over: receive it again then; and
+    /// Refused with `RefusalKind::NotSetUp` for a store with no records for the identity: after
+    /// a receipt that failed before it kept the take-over, receive it again; after
+    /// `StaleHandOver` or `TakeOverCancelled`, which end it, the attempt is over. Refused with
     /// `RefusalKind::NotTakingOver` for one whose records hold no take-over; otherwise
     /// as `receive_hand_over`. The certificate is the store's here, so keys of another app
     /// aren't `AppKeys`: they fail to open the hand-over the store holds, and answer
@@ -462,7 +466,8 @@ impl SignerEnvironment {
     /// [`SignerEnvironment::create_signer_sqlite`]: a fresh key, stored into
     /// `store_key_vault`, only when that vault is empty and the directory holds no database
     /// with records. A take-over that fails part way leaves the key and the database. Once
-    /// the take-over is kept, [`SignerEnvironment::resume_take_over_sqlite`] goes on with it;
+    /// the take-over is kept, [`SignerEnvironment::resume_take_over_sqlite`] goes on with it,
+    /// unless `StaleHandOver` or `TakeOverCancelled` ended it, as for `receive_hand_over`;
     /// before then the database holds no records for it, `resume_take_over_sqlite` answers
     /// `RefusalKind::NotSetUp`, and this is called again, with the same key.
     pub async fn receive_hand_over_sqlite(
