@@ -175,6 +175,9 @@ pub(super) struct RestoreLocal {
     pub(super) first_account_origin: Option<String>,
     pub(super) signed_through: Option<u64>,
     pub(super) epoch_through: Option<u64>,
+    /// The version a damaged flow signed, when it verifies: a source of removals only. It
+    /// may never have reached a service, so it is no floor for a backup or a copy.
+    pub(super) flow_signed: Option<Box<IdentityDoc>>,
 }
 
 impl RestoreLocal {
@@ -194,6 +197,7 @@ impl RestoreLocal {
             pending_delivery: None,
             repair_on_install: None,
             first_account_origin: None,
+            flow_signed: None,
         };
         for copy in &local.copies {
             if let KeptCopy::Verified(doc) = copy {
@@ -294,7 +298,9 @@ impl RestoreLocal {
             .and_then(Flow::first_account_origin)
             .map(str::to_owned);
         // A valid signed version in an otherwise unusable flow still spent that version
-        // and may have sent its epoch's keys. It is not proof that a service accepted it.
+        // and may have sent its epoch's keys. It is not proof that a service accepted it. Its
+        // removals, which the identity key signed, count all the same: the state that held
+        // them may be the part that no longer reads.
         let signed = match &flow {
             Some(Flow::Renew { doc, .. } | Flow::Deliver { doc, .. }) => Some(doc),
             Some(Flow::TakingOver { delivery, .. }) => delivery.as_ref().map(|d| &d.doc),
@@ -305,6 +311,7 @@ impl RestoreLocal {
         {
             local.signed_through = Some(local.signed_through.unwrap_or(0).max(doc.version()));
             local.epoch_through = Some(local.epoch_through.unwrap_or(0).max(doc.data_epoch()));
+            local.flow_signed = Some(Box::new(doc));
         }
         if pending
             && local.state.as_ref().is_none_or(|state| {
@@ -1662,6 +1669,7 @@ impl Signer {
                 KeptCopy::Verified(copy) => Some(copy.as_ref()),
                 _ => None,
             })
+            .chain(local.and_then(|local| local.flow_signed.as_deref()))
             .chain(verified.iter().copied())
             .collect();
         let (revoked, picked) = verified_removals(&doc, &copies, Some(&view), kept);

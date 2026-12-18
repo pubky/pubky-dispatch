@@ -2208,6 +2208,23 @@ fn fresh_records(
             .cloned()
             .collect();
     }
+    // The removals of a version a damaged flow signed, kept as the records' own: as removed
+    // App IDs and their times, never as a copy a service must have reached.
+    if let Some(signed) = &local.flow_signed {
+        for removed in &signed.body().removed {
+            if !state.tombstones.contains(&removed.app_id) {
+                state.tombstones.push(removed.app_id);
+            }
+            match state
+                .earlier_distrust
+                .iter_mut()
+                .find(|r| r.app_id == removed.app_id)
+            {
+                Some(r) => r.distrust_from = r.distrust_from.min(removed.distrust_from),
+                None => state.earlier_distrust.push(*removed),
+            }
+        }
+    }
     state
 }
 

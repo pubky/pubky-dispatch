@@ -2469,3 +2469,115 @@ async fn test_signer_recovery_defers_later_listed_revocations() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_records_restore_keeps_a_removal_only_a_damaged_flow_signed() {
+    // A revocation signed the version removing `a`, but its backup write failed, so the
+    // delivery is still to go and the backup on the Homeserver lists `a`. Then the flow's
+    // sealed backup and the state both stop reading, and the service forgets the revocation.
+    // The version the flow signed still verifies: the restore takes its removal, and `a` is
+    // revoked again.
+    use pubky_dispatch_signer::Alert;
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let (a, _) = approve_two_keyed_apps(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    *world.homeserver.failing_puts.lock().unwrap() = true;
+    let _ = signer
+        .revoke(
+            id,
+            None,
+            pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
+        )
+        .await;
+    *world.homeserver.failing_puts.lock().unwrap() = false;
+    drop(signer);
+    // The service forgets the revocation: only the flow's version shows it.
+    world.dispatch.forget_removal(id);
+    assert!(world.backup().identity_doc().listed_cert(&id).is_some());
+    let pending = snapshot(&world, &store);
+    let damaged = unreadable_state(&change(&pending, b"flow", |flow| {
+        break_signature(flow.pointer_mut("/Deliver/backup").unwrap())
+    }));
+    replace(&world, &store, &damaged);
+    let signer = Box::pin(Signer::restore_over_unusable(
+        world.env(store),
+        world.keyring(),
+        discard_confirmed(),
+    ))
+    .await
+    .unwrap();
+    assert!(signer.alerts().contains(&Alert::RevocationPending {
+        app_id: id,
+        at_dispatch: false,
+    }));
+}
+
+#[tokio::test]
+async fn test_records_key_recovery_keeps_a_removal_only_a_damaged_flow_signed() {
+    // As above, with the backup gone: the recovery with the key alone over the unusable
+    // records takes the removal the flow's version signed, and `a` is revoked again.
+    use pubky_dispatch_signer::{Alert, AppFate, KeyRecoveryConfirmed};
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let (a, _) = approve_two_keyed_apps(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    *world.homeserver.failing_puts.lock().unwrap() = true;
+    let _ = signer
+        .revoke(
+            id,
+            None,
+            pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
+        )
+        .await;
+    *world.homeserver.failing_puts.lock().unwrap() = false;
+    drop(signer);
+    // The service forgets the revocation: only the flow's version shows it.
+    world.dispatch.forget_removal(id);
+    let pending = snapshot(&world, &store);
+    let damaged = unreadable_state(&change(&pending, b"flow", |flow| {
+        break_signature(flow.pointer_mut("/Deliver/backup").unwrap())
+    }));
+    replace(&world, &store, &damaged);
+    drop(
+        world
+            .homeserver
+            .files
+            .lock()
+            .unwrap()
+            .remove(pubky_dispatch_core::records::SIGNER_BACKUP_PATH),
+    );
+    let shown = Signer::survey_key_recovery_new(world.env(store.clone()), world.keyring())
+        .await
+        .unwrap();
+    assert!(
+        shown
+            .apps
+            .iter()
+            .any(|(app, fate)| *app == id && matches!(fate, AppFate::RevocationPending { .. }))
+    );
+    let signer = Box::pin(Signer::restore_over_unusable(
+        world.env(store),
+        world.keyring(),
+        discard_confirmed()
+            .and_key_recovery(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[])),
+    ))
+    .await
+    .unwrap();
+    // Its App ID is kept for good, and the newest version no longer lists it.
+    assert!(matches!(
+        signer.review(&a.request, &a.auth),
+        Err(SignerError::Refused(Refusal::AppRequest {
+            step: AppRequestStep::RemovedApp,
+            ..
+        }))
+    ));
+    let newest = signer.identity_doc().unwrap().unwrap();
+    assert!(
+        newest.listed_cert(&id).is_none()
+            || signer.alerts().iter().any(|alert| matches!(
+                alert,
+                Alert::RevocationPending { app_id, .. } if *app_id == id
+            ))
+    );
+}
