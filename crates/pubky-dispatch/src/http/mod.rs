@@ -389,7 +389,11 @@ mod tests {
     use crate::http::{error::ApiError, route::Call};
     use axum::{body::to_bytes, extract::connect_info::MockConnectInfo, http::Request};
     use parking_lot::Mutex;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        time::Duration,
+    };
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
     use tower::ServiceExt;
 
     /// A handled request: its call, path and query, body length and source.
@@ -544,6 +548,64 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(recorder.handled.lock()[0].2, 65_536);
+    }
+
+    #[tokio::test]
+    async fn test_http_graceful_shutdown_waits_for_withheld_body() {
+        let recorder = Arc::new(Recorder::default());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let request_started = Arc::new(tokio::sync::Notify::new());
+        let started = request_started.clone();
+        let router =
+            router(recorder.clone(), ProxyConfig::default()).layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let started = started.clone();
+                    async move {
+                        started.notify_one();
+                        next.run(request).await
+                    }
+                },
+            ));
+        let mut server = tokio::spawn(serve(listener, router, async move {
+            let _ = shutdown_rx.await;
+        }));
+
+        let mut client = timeout(
+            Duration::from_secs(1),
+            tokio::net::TcpStream::connect(address),
+        )
+        .await
+        .expect("connect deadline")
+        .expect("connect");
+        client
+            .write_all(
+                b"POST /v1/enroll HTTP/1.1\r\nHost: dispatch\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("headers");
+        timeout(Duration::from_secs(1), request_started.notified())
+            .await
+            .expect("request start");
+        shutdown_tx.send(()).expect("shutdown");
+
+        assert!(
+            timeout(Duration::from_millis(100), &mut server)
+                .await
+                .is_err(),
+            "graceful shutdown finished with a request body still pending"
+        );
+        assert!(recorder.handled.lock().is_empty());
+
+        drop(client);
+        timeout(Duration::from_secs(1), server)
+            .await
+            .expect("server cleanup deadline")
+            .expect("server task")
+            .expect("server");
     }
 
     #[tokio::test]
