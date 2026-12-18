@@ -950,6 +950,14 @@ impl ScriptedDispatch {
             })
             .collect();
         next.dropped_through = inner.dropped_through;
+        // A key change in place continues the sequence, and a recovery it began with goes on
+        // (Dispatch wire 7.4.14); a move's next service holds none.
+        if keep_proofs {
+            next.recovery_from = inner.recovery_from;
+            next.recovery_declared_at = inner.recovery_declared_at;
+            next.any_first_n = inner.any_first_n;
+            next.admission_staged = inner.admission_staged;
+        }
         next.staged = true;
         next.shared = inner.shared.clone();
         next.peers = inner.peers.clone();

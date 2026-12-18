@@ -384,6 +384,59 @@ async fn test_store_chain_head_refuses_a_seq_given_before_a_key_change() {
 }
 
 #[tokio::test]
+async fn test_store_recovery_lasts_through_a_key_change_in_place() {
+    // A key change in place continues the sequence a recovery began, so the recovery and its
+    // staged admission go on: an app that follows the loss late still registers any first `n`
+    // and uploads (Dispatch wire 7.4.14). An account whose sequence began with no recovery
+    // has none after a key change either.
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    fx.account(ID_B).await;
+    let at = T0 + 3_000;
+    let recovery = Some(Recovery {
+        recovery_from: 1,
+        declared_at_ms: at,
+        admission_staged: true,
+    });
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.start_afresh(2, 1, at, true).await.expect("afresh");
+    append(&mut txn, 1);
+    txn.commit().await.expect("commit");
+    for generation in [3, 4] {
+        let mut txn = fx
+            .store()
+            .begin(ID_A)
+            .await
+            .expect("begin")
+            .expect("account");
+        txn.continue_sequence(generation).await.expect("continue");
+        assert_eq!(txn.recovery().await.expect("recovery"), recovery);
+        txn.commit().await.expect("commit");
+        assert_eq!(
+            fx.store().recovery_from_of(ID_A).await.expect("lost"),
+            Some(1)
+        );
+    }
+    let mut txn = fx
+        .store()
+        .begin(ID_B)
+        .await
+        .expect("begin")
+        .expect("account");
+    let next = txn.head().generation + 1;
+    txn.continue_sequence(next).await.expect("continue");
+    assert_eq!(txn.recovery().await.expect("recovery"), None);
+    txn.commit().await.expect("commit");
+    assert_eq!(fx.store().recovery_from_of(ID_B).await.expect("lost"), None);
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn test_store_dropped_request_leaves_no_trace() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
