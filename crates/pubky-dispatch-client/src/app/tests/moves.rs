@@ -11071,3 +11071,63 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
     );
     assert_eq!(ops_at_next(&router), 0);
 }
+
+/// [`lost_world`], then `changes` service key changes in place at the recovering service
+/// before the app returns: each a generation above the last, its document keeping
+/// `recovery_from: 1`. Returns the world and the service now serving.
+async fn lost_then_key_changes(
+    store: Arc<dyn StateStore>,
+    changes: u64,
+) -> (Lost, Arc<ScriptedDispatch>) {
+    let lost = lost_world(store).await;
+    // The recovering service serves at `NEXT`, where a key change in place keeps it.
+    lost.next.lock().origin = NEXT.to_owned();
+    let mut serving = Arc::clone(&lost.next);
+    for change in 0..changes {
+        let generation = 3 + change;
+        let key = SigningKey::from_bytes(&seed(&format!("service/next/change/{change}")));
+        let changed = serving.change_key_into(key.to_bytes());
+        lost.router.add(NEXT, &changed);
+        publish_at(
+            &lost.w,
+            &changed,
+            Inbox::new(NEXT, key.verifying_key().to_bytes()),
+            generation,
+            Some(1),
+        );
+        serving = changed;
+    }
+    (lost, serving)
+}
+
+async fn assert_loss_followed_across_key_changes(changes: u64) {
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let (lost, serving) = lost_then_key_changes(Arc::clone(&store), changes).await;
+    let followed = follow_loss(&lost, store).await;
+    let (mut app, events) = followed.unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+    let me = app.app_id();
+    assert!(app.alarm().is_none(), "{:?} {events:?}", app.alarm());
+    assert!(has(&events, |e| matches!(
+        e,
+        AppEvent::ProviderRecovered { .. }
+    )));
+    assert_eq!(app.cursor().generation, 2 + changes);
+    assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+    // The sequence's items from the recovery record on are verified, and later calls work.
+    let seq = note_at(&lost.w, &serving, me, "after the key changes");
+    let report = app.receive(None).await.unwrap();
+    assert!(received(&report.events, seq), "{:?}", report.events);
+    assert!(app.alarm().is_none());
+}
+
+#[tokio::test]
+async fn test_loss_followed_after_a_key_change_starts_at_the_recovery_record() {
+    // Offline since generation 1; the loss at 2 and a key change at 3 keeping
+    // `recovery_from: 1`: the sequence starts at generation 2, not at the one followed.
+    assert_loss_followed_across_key_changes(1).await;
+}
+
+#[tokio::test]
+async fn test_loss_followed_after_two_key_changes_starts_at_the_recovery_record() {
+    assert_loss_followed_across_key_changes(2).await;
+}
