@@ -680,7 +680,8 @@ impl Store {
 
     /// The first `steps` entries of claim `claim_key` at account `id`, `generation` and
     /// `created_at_ms`, by step, read without the account's lock (Dispatch wire 7.4.8). `None`
-    /// when the account no longer has that generation and creation time.
+    /// when the account no longer has that creation time, or `generation` is no longer in its
+    /// sequence, which a key change in place continues (Dispatch spec 12.5).
     pub async fn claim_entries_before_at_generation(
         &self,
         id: &str,

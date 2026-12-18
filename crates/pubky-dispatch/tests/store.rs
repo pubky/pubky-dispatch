@@ -2185,6 +2185,46 @@ async fn test_store_stub_hash_at_reads_a_stub_of_an_earlier_generation_of_the_se
 }
 
 #[tokio::test]
+async fn test_store_claim_entries_read_within_the_sequence_of_their_generation() {
+    // A claim read captured at generation 1 still reads its entries once a key change in
+    // place continued the sequence under generation 2 (Dispatch spec 12.5; wire 3.3, 7.4.8);
+    // once a recovery began another sequence, or under another creation time, it reads none.
+    let Some(fx) = fixture().await else { return };
+    let account = fx.account(ID_A).await;
+    let store = fx.store();
+    let key = [7u8; 32];
+    let read = async |generation: u64, created: u64| {
+        store
+            .claim_entries_before_at_generation(ID_A, &key, 1, generation, created)
+            .await
+            .expect("read")
+            .map(|entries| entries.len())
+    };
+    assert_eq!(read(1, account.created_at_ms).await, Some(0));
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    let mut set = async |sql: &str| {
+        sqlx::query(sql)
+            .bind(ID_A)
+            .execute(&mut conn)
+            .await
+            .expect("update");
+    };
+    set("UPDATE accounts SET generation = 2 WHERE id = $1").await;
+    assert_eq!(read(1, account.created_at_ms).await, Some(0));
+    assert_eq!(read(2, account.created_at_ms).await, Some(0));
+    assert_eq!(read(3, account.created_at_ms).await, None);
+    assert_eq!(read(1, account.created_at_ms + 1).await, None);
+    set("UPDATE accounts SET generation = 3, sequence_from = 3 WHERE id = $1").await;
+    assert_eq!(read(1, account.created_at_ms).await, None);
+    assert_eq!(read(2, account.created_at_ms).await, None);
+    assert_eq!(read(3, account.created_at_ms).await, Some(0));
+    conn.close().await.expect("close");
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn test_store_kept_stubs_name_their_own_generation() {
     // After a key change in place the chain holds stubs of more than one generation of the
     // sequence; each kept stub names the generation it was chained under, which a checkpoint

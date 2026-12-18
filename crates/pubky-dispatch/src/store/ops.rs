@@ -1467,7 +1467,9 @@ pub(super) async fn claim_entries_before(
 }
 
 /// The first `steps` entries of a claim at one account lifetime, by step (Dispatch wire 7.4.8).
-/// `None` when the account no longer has that generation and creation time.
+/// `None` when the account no longer has that creation time, or `generation` is no longer
+/// in its sequence: a key change in place continues the sequence and its claims (Dispatch
+/// spec 12.5; wire 3.3), and a recovery or a start afresh begins another.
 pub(super) async fn claim_entries_before_at_generation(
     pool: &sqlx::PgPool,
     id: &str,
@@ -1480,7 +1482,8 @@ pub(super) async fn claim_entries_before_at_generation(
         "SELECT e.step, e.seq, e.op, e.proof FROM accounts a \
          LEFT JOIN claim_entries e ON e.account_id = a.id \
          AND e.claim_key = $2 AND e.step < $3 \
-         WHERE a.id = $1 AND a.generation = $4 AND a.created_at_ms = $5 ORDER BY e.step",
+         WHERE a.id = $1 AND a.sequence_from <= $4 AND a.generation >= $4 \
+         AND a.created_at_ms = $5 ORDER BY e.step",
     )
     .bind(id)
     .bind(claim_key.as_slice())
