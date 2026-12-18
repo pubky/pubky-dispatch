@@ -243,6 +243,7 @@ jobs:
             exit 1
           fi
           for sym in createSignerSqlite openSignerSqlite restoreSignerSqlite restoreSignerOverUnusableSqlite \
+            surveyKeyRecoveryNewSqlite \
             shutdownSqliteSigners checkpointSqliteStore; do
             grep -q "$sym" "$OUT/production-sqlite/kotlin/pubky/dispatch/signer/pubky_dispatch_signer_ffi.kt"
             grep -q "$sym" "$OUT/production-sqlite/swift/PubkyDispatchSigner.swift"
