@@ -812,7 +812,10 @@ fn check_records(
     let m = cx.manifest.body();
     let identity = m.identity;
     let invalid_address = || conflict("Dispatch wire 10.5: a shared record has an invalid address");
+    let mut divergent_ops = Vec::with_capacity(g.divergent.len());
+    let mut wanted_stubs = HashSet::new();
     for (key, uploads) in &g.divergent {
+        let mut ops = Vec::with_capacity(uploads.len());
         for upload in uploads {
             let op = SignedOp::peek(upload).map_err(|_| invalid_address())?;
             let OpKind::RecordPut(put) = &op.body().kind else {
@@ -821,11 +824,37 @@ fn check_records(
             if put.key != *key || put.check_address().is_err() {
                 return Err(invalid_address());
             }
+            let item = op.item_hash().map_err(|_| {
+                bad_signature(
+                    "Dispatch wire 10.5: a divergent record.put isn't its writer's: its signature doesn't decode",
+                )
+            })?;
+            let lookup = (item, op.body().generation, op.body().batch);
+            wanted_stubs.insert(lookup);
+            ops.push((op.body().app_id, lookup));
         }
+        divergent_ops.push(ops);
     }
-    // Every `record.put` the chain parts hold with its document, by key: its `seq`s.
+    // Every `record.put` the chain parts hold with its document, by key: its `seq`s. When
+    // divergent writes exist, index operation stubs by the identity of their signed operation.
     let mut puts: HashMap<[u8; 32], Vec<u64>> = HashMap::new();
+    let mut operation_stubs = HashMap::new();
     for chained in facts.at.values() {
+        if chained.envelope.item_type == ItemType::Op
+            && let Some(batch) = chained.envelope.batch
+        {
+            let lookup = (
+                chained.envelope.item_hash,
+                chained.envelope.generation,
+                batch,
+            );
+            if wanted_stubs.contains(&lookup) {
+                operation_stubs
+                    .entry(lookup)
+                    .or_insert_with(Vec::new)
+                    .push(chained);
+            }
+        }
         if let Some(op) = chained.op()?
             && let OpKind::RecordPut(put) = &op.body().kind
         {
@@ -843,6 +872,76 @@ fn check_records(
                 .entry((key, proof.envelope().item_hash))
                 .or_insert_with(Vec::new)
                 .push(proof);
+        }
+    }
+    let app_certs: HashMap<[u8; 16], &AppCert> = apps
+        .iter()
+        .filter_map(|app| {
+            app.record
+                .as_ref()
+                .map(|record| (app.part.app_id, record.cert()))
+        })
+        .collect();
+    let mut grants = HashMap::new();
+    // A divergent part carries no certificate: use the verified record in the writer's app
+    // part, and date the write only with evidence bound to that signed operation.
+    for ((key, uploads), ops) in g.divergent.iter().zip(divergent_ops) {
+        for (upload, (writer, lookup)) in uploads.iter().zip(ops) {
+            let fail =
+                |why: &str| conflict(format!("Dispatch wire 10.5: a divergent record.put: {why}"));
+            let writer = writer.ok_or_else(|| fail("its operation has no app writer"))?;
+            let cert = app_certs
+                .get(&writer)
+                .copied()
+                .ok_or_else(|| fail("no certificate in the writer's app part"))?;
+            let not_its_writers = |why: &str| {
+                bad_signature(format!(
+                    "Dispatch wire 10.5: a divergent record.put isn't its writer's: {why}"
+                ))
+            };
+            let op =
+                SignedOp::verify_with_cert(upload, cert, &identity).map_err(|e| match e.code {
+                    ErrorCode::BadSignature => {
+                        not_its_writers("it doesn't verify with its writer's certificate")
+                    }
+                    _ => fail(&format!("its operation doesn't verify: {}", e.reason)),
+                })?;
+            let OpKind::RecordPut(put) = &op.body().kind else {
+                return Err(fail("its operation isn't a record.put"));
+            };
+            if op.body().generation >= m.generation {
+                return Err(fail(
+                    "its operation is of the manifest generation or a later generation",
+                ));
+            }
+            crate::ops::check_shape(op.body()).map_err(|r| fail(&r.reason))?;
+            if crate::recovery::UploadVersion::bound(op.body().generation, put.expected_version)
+                .is_none()
+            {
+                return Err(fail("its operation has no admissible upload version"));
+            }
+            if !put.allows_writer(cert) {
+                return Err(fail(
+                    "the writer's certificate lacks the required record scope",
+                ));
+            }
+            let item = lookup.0;
+            let stubs: &[&Chained<'_>] = operation_stubs.get(&lookup).map_or(&[], Vec::as_slice);
+            let date = divergent_record_time(
+                &op,
+                put.expected_version,
+                item,
+                stubs,
+                facts,
+                floor,
+                receipts.get(&(*key, item)).map_or(&[], Vec::as_slice),
+            )?;
+            let grant = cached_grant(&mut grants, doc, &writer, cert);
+            if !divergent_grant_holds(grant, cert, put.policy.has_operation_scopes(), date) {
+                return Err(fail(
+                    "the writer's certificate was not in force at the write",
+                ));
+            }
         }
     }
     let lost = |generation: u64| {
@@ -933,6 +1032,9 @@ fn check_records(
         {
             return Err(fail("a member isn't its operation's"));
         }
+        if RecordVersion::new(r.generation, r.version) <= put.expected_version {
+            return Err(fail("its version is not above the signed base"));
+        }
         let key_puts = puts.get(&r.key).map(Vec::as_slice).unwrap_or_default();
         if r.from_upload {
             if generation >= m.generation {
@@ -1000,15 +1102,13 @@ fn check_records(
             receipts.get(&(r.key, item)).map_or(&[], Vec::as_slice),
         )?;
         if scoped
-            && date.is_some_and(|at| match doc.standing(&r.writer, &cert.hash()) {
-                removed @ crate::records::Standing::Removed { .. } => {
-                    !cert.valid_at(at) || !removed.counts_for_write_at(at)
-                }
-                crate::records::Standing::Listed
-                | crate::records::Standing::RenewedOpen
-                | crate::records::Standing::RenewedClosed { .. }
-                | crate::records::Standing::None => !cert.granted_at(at, &doc.body().renewed),
-            })
+            && date.is_some()
+            && !record_grant_holds(
+                cached_grant(&mut grants, doc, &r.writer, &cert),
+                &cert,
+                scoped,
+                date,
+            )
         {
             return Err(fail(
                 "the writer's certificate was not in force at the write",
@@ -1033,6 +1133,62 @@ fn check_records(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+struct GrantFacts {
+    standing: crate::records::Standing,
+    closed_until: Option<u64>,
+}
+
+fn cached_grant(
+    cache: &mut HashMap<([u8; 16], [u8; 32]), GrantFacts>,
+    doc: &IdentityDoc,
+    writer: &[u8; 16],
+    cert: &AppCert,
+) -> GrantFacts {
+    *cache
+        .entry((*writer, cert.hash()))
+        .or_insert_with(|| GrantFacts {
+            standing: doc.standing(writer, &cert.hash()),
+            closed_until: crate::records::RenewedCert::closed_until(
+                &doc.body().renewed,
+                writer,
+                &cert.hash(),
+            ),
+        })
+}
+
+/// Whether the writer's certificate grant covers an operation-specific write when its date is
+/// authenticated (Dispatch wire 6.2, 7.4.14, 10.5). An undated write still needs its scopes.
+fn record_grant_holds(grant: GrantFacts, cert: &AppCert, scoped: bool, date: Option<u64>) -> bool {
+    !scoped
+        || date.is_none_or(|at| match grant.standing {
+            removed @ crate::records::Standing::Removed { .. } => {
+                cert.valid_at(at) && removed.counts_for_write_at(at)
+            }
+            _ => {
+                cert.valid_at(at)
+                    && grant.closed_until.is_none_or(|until| {
+                        crate::records::Standing::RenewedClosed { until }.counts_for_write_at(at)
+                    })
+            }
+        })
+}
+
+/// Recovery uploads of a removed writer need an authenticated date under every policy (Dispatch
+/// wire 7.4.14). Certificate validity additionally bounds operation-specific writes.
+fn divergent_grant_holds(
+    grant: GrantFacts,
+    cert: &AppCert,
+    scoped: bool,
+    date: Option<u64>,
+) -> bool {
+    if let removed @ crate::records::Standing::Removed { .. } = grant.standing {
+        return date
+            .is_some_and(|at| removed.counts_for_write_at(at) && (!scoped || cert.valid_at(at)));
+    }
+    record_grant_holds(grant, cert, scoped, date)
+}
+
 /// The original write's time across the import and the evidence uploaded before
 /// activation (Dispatch wire 10.5). The later upload transition never dates its contents.
 fn proved_record_time(
@@ -1044,7 +1200,21 @@ fn proved_record_time(
     receipt: Option<&TransitionProof>,
     uploaded: &[&TransitionProof],
 ) -> std::result::Result<Option<u64>, Refusal> {
-    let mut time = facts
+    let OpKind::RecordPut(put) = &op.body().kind else {
+        return Err(conflict(
+            "Dispatch wire 10.5: a shared record's operation isn't a record.put",
+        ));
+    };
+    if let Some(receipt) = receipt
+        && crate::recovery::proved_version(receipt, op.body().generation, put.expected_version)
+            .is_none()
+    {
+        return Err(conflict(format!(
+            "Dispatch wire 10.5: record.proof at seq {} is not above the signed base",
+            receipt.envelope().seq
+        )));
+    }
+    let time = facts
         .at
         .get(&record.version)
         .filter(|c| {
@@ -1054,10 +1224,56 @@ fn proved_record_time(
         })
         .map(|c| c.envelope.server_time)
         .or_else(|| receipt.map(|p| p.envelope().server_time));
+    uploaded_record_time(op, put.expected_version, item, facts, floor, time, uploaded)
+}
+
+/// A divergent write's original time from matching imported operation stubs and uploaded
+/// receipts. Every application must follow its signed base, and repeated stubs must agree on
+/// its date (Dispatch wire 6.2, 10.5).
+fn divergent_record_time(
+    op: &SignedOp,
+    built_on: RecordVersion,
+    item: [u8; 32],
+    stubs: &[&Chained<'_>],
+    facts: &ChainFacts<'_>,
+    floor: u64,
+    uploaded: &[&TransitionProof],
+) -> std::result::Result<Option<u64>, Refusal> {
+    let mut time = None;
+    for chained in stubs {
+        if RecordVersion::new(op.body().generation, chained.part.seq) <= built_on {
+            return Err(conflict(format!(
+                "Dispatch wire 10.5: record evidence at seq {} is not above the signed base",
+                chained.part.seq
+            )));
+        }
+        if time.is_some_and(|at| at != chained.envelope.server_time) {
+            return Err(off_chain_record(chained.part.seq));
+        }
+        time = Some(chained.envelope.server_time);
+    }
+    uploaded_record_time(op, built_on, item, facts, floor, time, uploaded)
+}
+
+/// The time established by uploaded evidence of one signed operation, with every receipt bound
+/// to that operation and to the imported chain (Dispatch wire 10.5).
+fn uploaded_record_time(
+    op: &SignedOp,
+    built_on: RecordVersion,
+    item: [u8; 32],
+    facts: &ChainFacts<'_>,
+    floor: u64,
+    mut time: Option<u64>,
+    uploaded: &[&TransitionProof],
+) -> std::result::Result<Option<u64>, Refusal> {
     for proof in uploaded {
-        proof
-            .check_binds(op)
-            .map_err(|e| conflict(format!("Dispatch wire 10.5: {e}")))?;
+        check_uploaded_binds(proof, op, item)?;
+        if crate::recovery::proved_version(proof, op.body().generation, built_on).is_none() {
+            return Err(conflict(format!(
+                "Dispatch wire 10.5: record.proof at seq {} is not above the signed base",
+                proof.envelope().seq
+            )));
+        }
         let env = proof.envelope();
         if (env.seq >= floor
             && facts.verifier.chain_hash_at(env.seq) != Some(proof.body().chain.chain_hash))
@@ -1068,6 +1284,45 @@ fn proved_record_time(
         time = Some(env.server_time);
     }
     Ok(time)
+}
+
+/// `TransitionProof::check_binds` with the operation's item hash already computed.
+fn check_uploaded_binds(
+    proof: &TransitionProof,
+    op: &SignedOp,
+    item: [u8; 32],
+) -> std::result::Result<(), Refusal> {
+    let body = op.body();
+    let env = proof.envelope();
+    if env.item_type != ItemType::Op || env.item_hash != item {
+        return Err(conflict(
+            "Dispatch wire 10.5: Dispatch wire 6.5: the proof's stub isn't the operation's",
+        ));
+    }
+    if env.batch != Some(body.batch) || env.generation != body.generation {
+        return Err(conflict(
+            "Dispatch wire 10.5: Dispatch wire 6.6: the proof's stub isn't in the operation's batch",
+        ));
+    }
+    if body.kind.proof_object(body.app_id.as_ref()).as_deref() != Some(proof.body().object.as_str())
+    {
+        return Err(conflict(
+            "Dispatch wire 10.5: Dispatch wire 6.5: the proof names another object",
+        ));
+    }
+    if let OpKind::RecordPut(put) = &body.kind {
+        proof
+            .record_revision()
+            .map_err(|e| conflict(format!("Dispatch wire 10.5: {e}")))?;
+        if proof.body().state.get("deleted").and_then(Value::as_bool)
+            != Some(put.value_sealed.looks_like_delete())
+        {
+            return Err(conflict(
+                "Dispatch wire 10.5: Dispatch wire 6.5: the record state doesn't describe its write",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn off_chain_record(seq: u64) -> Refusal {
