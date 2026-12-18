@@ -221,6 +221,8 @@ pub struct KeyRecoveryConfirmed {
     /// The generation and version of the copy the survey builds on.
     generation: u64,
     version: u64,
+    /// Whether the survey showed a backup the service's copy matches.
+    backup_matched: bool,
 }
 
 impl KeyRecoveryConfirmed {
@@ -246,6 +248,12 @@ impl KeyRecoveryConfirmed {
         self.generation <= held.generation() && self.version <= held.version()
     }
 
+    /// Whether the survey showed a matching backup, which a restore then finding none
+    /// contradicts.
+    pub(super) fn backup_matched(&self) -> bool {
+        self.backup_matched
+    }
+
     /// Made by the host only after showing `survey` and what it loses, with `dropped` the
     /// apps of the survey the user chose to revoke too.
     #[must_use]
@@ -264,6 +272,7 @@ impl KeyRecoveryConfirmed {
             created: survey.created,
             generation: survey.generation,
             version: survey.version,
+            backup_matched: survey.backup == BackupFound::Matches,
         }
     }
 }

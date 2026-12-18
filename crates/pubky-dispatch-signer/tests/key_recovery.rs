@@ -4667,8 +4667,9 @@ async fn test_key_recovery_pending_goes_on_to_the_account_the_user_confirmed() {
 
 /// An install with app X listed that then revoked X for good; after that, the account's
 /// service holds a newer version, signed by another install, that lists X again, and the
-/// Homeserver holds the backup and copy of that version. Returns the install and X.
-async fn revoked_then_listed_again(world: &World) -> (Signer, RemovedApp) {
+/// Homeserver holds the backup and copy of that version. Returns the install, X's removal
+/// and the version that removed it.
+async fn revoked_then_listed_again(world: &World) -> (Signer, RemovedApp, IdentityDoc) {
     let (mut signer, _) = world.enrolled().await;
     let (x, cert) = joined(world, &mut signer, 3).await;
     let x = x.keys.app_id_bytes();
@@ -4686,6 +4687,8 @@ async fn revoked_then_listed_again(world: &World) -> (Signer, RemovedApp) {
     body.signer = [7; 16];
     let again = IdentityDoc::sign(&world.key, body).unwrap();
     world.dispatch.deliver_identity(&again).unwrap();
+    // A replacement service started from before the revocation: it no longer shows it.
+    world.dispatch.forget_removal(x);
     // A removal signed from now on would distrust it later.
     world.clock.advance_ms(60_000);
     let created = world.backup().account_created();
@@ -4696,7 +4699,7 @@ async fn revoked_then_listed_again(world: &World) -> (Signer, RemovedApp) {
     world
         .homeserver
         .set(IDENTITY_PATH, serde_json::to_vec(again.signed()).unwrap());
-    (signer, removed)
+    (signer, removed, revoked)
 }
 
 /// `signer`'s newest version neither lists X nor distrusts it later than `revoked` did.
@@ -4718,7 +4721,7 @@ async fn test_key_recovery_pending_in_place_keeps_an_app_it_revoked() {
     // good: taking it would serve that app again, so the recovery goes on, and the version
     // it signs doesn't list it.
     let world = World::new();
-    let (mut signer, revoked) = revoked_then_listed_again(&world).await;
+    let (mut signer, revoked, _) = revoked_then_listed_again(&world).await;
     let backup = world
         .homeserver
         .files
@@ -4792,4 +4795,93 @@ async fn test_key_recovery_pending_goes_on_past_a_backup_older_than_the_survey()
     let doc = signer.identity_doc().unwrap().unwrap();
     assert!(doc.listed_cert(&x.keys.app_id_bytes()).is_some());
     assert!(doc.version() > shown.version);
+}
+
+/// [`revoked_then_listed_again`] seen from a store of its own: only the published copy, the
+/// version removing X, records the revocation. A recovery is left pending there, with the
+/// backup gone, and the backup is then put back. Returns the store and X's removal.
+async fn revoked_then_listed_again_on_a_new_store(world: &World) -> (Arc<MemoryStore>, RemovedApp) {
+    let (signer, revoked, revoking) = revoked_then_listed_again(world).await;
+    drop(signer);
+    world.homeserver.set(
+        IDENTITY_PATH,
+        serde_json::to_vec(revoking.signed()).unwrap(),
+    );
+    let backup = world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH)
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/enroll".into(),
+    });
+    let store = Arc::new(MemoryStore::new());
+    let shown = survey(world, &store).await.unwrap();
+    Signer::restore_new(
+        world.env(store.clone()),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap_err();
+    world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+    (store, revoked)
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_on_a_new_store_keeps_an_app_published_as_removed() {
+    // Over a recovery pending on a store of its own, the backup lists an app that only the
+    // published copy removes: taking it would serve that app again, so the recovery goes on,
+    // and the version it signs removes it with the time picked.
+    let world = World::new();
+    let (store, revoked) = revoked_then_listed_again_on_a_new_store(&world).await;
+    let shown = survey(&world, &store).await.unwrap();
+    let mut signer = Signer::restore_new(
+        world.env(store),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap();
+    signer.complete_removals().await.unwrap();
+    still_revoked(&signer, revoked);
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_stops_for_a_backup_back_between_its_reads() {
+    // The user confirmed a survey showing the backup matching, with X dropped. The restore's
+    // read finds no backup, and it is back right after: the call contradicts what the user
+    // was shown, so it stops, dropping nothing, and the next call takes the backup.
+    let world = World::new();
+    let (store, _, x, before) = pending_with_x(&world, Pending::NewStore, false).await;
+    let confirmation = dropping_x(&world, &store, None, x, true).await;
+    let backup = world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH)
+        .unwrap();
+    let homeserver = Arc::clone(&world.homeserver);
+    *world.homeserver.after_get.lock().unwrap() = Some((
+        SIGNER_BACKUP_PATH.to_owned(),
+        1,
+        Box::new(move || homeserver.set(SIGNER_BACKUP_PATH, backup)),
+    ));
+    let pending = pending_records(&world, &store);
+    let error = Signer::restore_new(
+        world.env(store.clone()),
+        world.keyring(),
+        confirmation.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error, refused(KeyRecoveryStop::SurveyChanged));
+    only_settled(&world, &store, &pending);
+    let mut signer = Signer::restore_new(world.env(store), world.keyring(), confirmation)
+        .await
+        .unwrap();
+    restored_from_the_backup(&world, &mut signer, x, &before).await;
 }

@@ -1110,9 +1110,12 @@ impl Signer {
     /// names another service than the one the recovery enrolls at (refused before any
     /// request to it; a service that changed its key counts as another), when `confirmed` is
     /// for another account or saw a newer copy than the service holds, when the backup lists
-    /// an app these records revoked for good, and when it is
+    /// an app these records or a verified copy revoked for good, and when it is
     /// refused, or the service holds no copy it matches, before its records replace the
     /// recovery's, so a backup never holds the key holder back.
+    /// One exception: when `confirmed` showed a matching backup and none is found, the call
+    /// answers [`KeyRecoveryStop::SurveyChanged`] with nothing applied, since a backup back
+    /// before the recovery reads it would otherwise be passed over with its drops applied.
     pub(super) async fn restore_or_key_recovery(
         &mut self,
         confirmed: KeyRecoveryConfirmed,
@@ -1140,6 +1143,13 @@ impl Signer {
                             || backup_unknown(&error) =>
                     {
                         return Err(error);
+                    }
+                    // The user was shown a matching backup and this read found none: going
+                    // on would apply the drops that backup made needless, should it be back
+                    // when the recovery reads it. Nothing is applied, and a new survey shows
+                    // what is there.
+                    Err(SignerError::Refused(Refusal::NoBackup)) if confirmed.backup_matched() => {
+                        return Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into());
                     }
                     Err(_) => {}
                 }
@@ -1766,7 +1776,7 @@ impl Signer {
                     let below = doc.version() < mark.version()
                         || doc.generation() < mark.generation()
                         || (doc.version() == mark.version() && doc.body_hash() != mark.body_hash());
-                    if below {
+                    if below || self.relists_over_key_recovery(mark, doc) {
                         return Err(Refusal::StaleBackup.into());
                     }
                 }
@@ -1798,11 +1808,24 @@ impl Signer {
             let past = copy.version() > doc.version()
                 || copy.generation() > doc.generation()
                 || (copy.version() == doc.version() && copy.hash() != doc.hash());
-            if past {
+            if past || self.relists_over_key_recovery(&copy, doc) {
                 return Err(Refusal::StaleBackup.into());
             }
         }
         Ok(())
+    }
+
+    /// Whether, over a pending key recovery, the backup's version `doc` lists an app that
+    /// `copy`, a verified copy of this identity, removes: taking it would serve that app
+    /// again, so the recovery, which takes every copy's removals, goes on (Dispatch spec 12.2,
+    /// 12.8).
+    fn relists_over_key_recovery(&self, copy: &IdentityDoc, doc: &IdentityDoc) -> bool {
+        matches!(self.flow, Some(Flow::KeyRecover { .. }))
+            && copy
+                .body()
+                .removed
+                .iter()
+                .any(|removed| doc.listed_cert(&removed.app_id).is_some())
     }
 
     /// Write the backup a restore owes, holding the newest version, once its delivery has won
