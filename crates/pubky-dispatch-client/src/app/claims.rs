@@ -1332,12 +1332,15 @@ impl App {
         let held_settled = held_view
             .as_ref()
             .is_ok_and(|v| v.status == ClaimStatus::Settled);
-        let held_step = held_view.map_or(0, |v| v.step);
+        let held_step = held_view.as_ref().ok().map(|v| v.step);
         // Once this app holds a SETTLED view for the claim, a non-SETTLED entry must not
         // overwrite the kept SETTLED view or advance `last_entry_ms`, while still recording
         // the entry, `own_deadline`, and writer (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
         let preserve_settled = held_settled && view.status != ClaimStatus::Settled;
-        if !preserve_settled && view.step >= held_step {
+        // An entry's proof shows the claim as its entry left it, the first observation at
+        // that step: a view held at the same step was observed then or later, with its
+        // `orphaned` flags as of that later answer, and stays (Dispatch wire 6.8).
+        if !preserve_settled && held_step.is_none_or(|held| view.step > held) {
             kept.view = view.to_value();
         }
         if view.status == ClaimStatus::Settled {

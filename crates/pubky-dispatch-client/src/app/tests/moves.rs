@@ -12906,3 +12906,45 @@ async fn test_resume_settlement_keeps_the_own_claim_deadline() {
     settled_claim_survives_pruning(false, true).await;
     settled_claim_survives_pruning(false, false).await;
 }
+
+#[tokio::test]
+async fn test_resume_settlement_keeps_a_later_orphaned_view() {
+    // An attempt whose answer was lost, its proof read, then the claim read again at the
+    // same step once the attempt was orphaned. Past the answer window the batch settles from
+    // the held proof: the claim as that entry left it, observed earlier, doesn't replace
+    // the orphaned view (Dispatch wire 6.8).
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind()),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let first = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert!(!first.view.attempts[0].orphaned);
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    let later = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(later.view.step, first.view.step);
+    assert!(later.view.attempts[0].orphaned);
+    app.resume_batches().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert!(evidence.view.attempts[0].orphaned);
+}

@@ -998,9 +998,7 @@ impl App {
             // no window, and goes out as a first send would, an attempt in it only while the
             // app may attempt (Dispatch spec 12.4).
             if pending.kept_ms.is_none() {
-                if !super::provider::attempts_in(&batch).is_empty()
-                    && self.may_attempt(false).is_err()
-                {
+                if !self.unsent_attempts_may_go(&batch) {
                     let mut tx = self.tx()?;
                     self.kept_batch_dropped(&id, &pending, &batch, &mut tx)
                         .await?;
@@ -1808,6 +1806,14 @@ impl App {
         Box::pin(self.resend_earlier_body(id, pending, batch))
     }
 
+    /// Whether a kept batch may go out as new bytes, a first send of them, with the
+    /// `attempt`s it holds: every path that sends a kept attempt anew, unsent or signed again
+    /// after `409 stale_generation`, asks this one gate (Dispatch spec 12.4). A batch
+    /// without an attempt always may.
+    pub(crate) fn unsent_attempts_may_go(&self, batch: &Batch) -> bool {
+        super::provider::attempts_in(batch).is_empty() || self.may_attempt(false).is_ok()
+    }
+
     async fn resend_earlier_body(
         &mut self,
         id: &[u8; 16],
@@ -1844,9 +1850,7 @@ impl App {
                         .kept_batch_refused(id, pending, ErrorCode::StaleGeneration)
                         .await;
                 }
-                if !super::provider::attempts_in(batch).is_empty()
-                    && self.may_attempt(false).is_err()
-                {
+                if !self.unsent_attempts_may_go(batch) {
                     let unsent = PendingBatch {
                         kept_ms: None,
                         ..pending.clone()
