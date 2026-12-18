@@ -4748,7 +4748,7 @@ async fn test_key_recovery_pending_on_a_new_store_keeps_an_app_published_as_remo
     let world = World::new();
     let (store, revoked) = revoked_then_listed_again_on_a_new_store(&world).await;
     let shown = survey(&world, &store).await.unwrap();
-    let mut signer = Signer::restore_new(
+    let signer = Signer::restore_new(
         world.env(store),
         world.keyring(),
         KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
