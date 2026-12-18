@@ -32,7 +32,7 @@ use super::batch::OpBatch;
 use super::error::Refusal;
 use super::feed::DENY_GAP;
 use super::state::Tx;
-use super::{App, AppError};
+use super::{App, AppError, FeedPosition};
 use crate::client::answers::{AllowList, ConnectList, ObservedAllowList};
 use crate::error::{ClientError, StoreError};
 
@@ -412,6 +412,22 @@ impl App {
     /// [`Refusal::Usage`] without `lists.read`; a failed call or commit;
     /// [`StoreError::TooLarge`] for lists too large for one commit.
     pub async fn allow_list(&mut self) -> Result<AllowList, AppError> {
+        Ok(self.allow_list_with_head().await?.0)
+    }
+
+    /// [`Self::allow_list`], with the position of the signed head the answer was verified
+    /// at (Dispatch wire 6.7, 7.1): its `generation` and `seq`. An app compares the positions
+    /// of two reads with [`Self::received_order`] (Dispatch spec 8.3) to tell whether one
+    /// reflects an earlier state than the other, and reads again. `None` only for an answer
+    /// that carried no `Dispatch-Head`, which an own app's answer always carries (Dispatch
+    /// wire 7.1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::allow_list`].
+    pub async fn allow_list_with_head(
+        &mut self,
+    ) -> Result<(AllowList, Option<FeedPosition>), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
@@ -426,7 +442,11 @@ impl App {
             self.note_deny_gap(cursor.generation, cursor.seq, &mut tx)
                 .await?;
             self.commit(tx).await?;
-            self.take_lists(&list).await.map(|()| list.list)
+            let head = list.position.map(|at| FeedPosition {
+                generation: at.generation,
+                seq: at.seq,
+            });
+            self.take_lists(&list).await.map(|()| (list.list, head))
         })
         .await
     }
