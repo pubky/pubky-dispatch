@@ -3,8 +3,8 @@
 
 use super::{
     AccountObservation, Enrollment, EnrollmentAnswer, Flow, Held, KeyEnrollmentStep,
-    KeyRecoveryStop, RecordsFault, Refusal, RequestClient, Result, Signer, Target, UserConfirmed,
-    gate, stop,
+    KeyRecoveryStop, RecordsFault, Refusal, RequestClient, Result, Signer, SignerError, Target,
+    UserConfirmed, gate, stop,
 };
 
 impl Signer {
@@ -59,6 +59,35 @@ impl Signer {
             return self.commit(self.state.clone(), Some(flow)).await;
         }
         self.clear_key_recovery(held).await
+    }
+
+    /// Whether the pending recovery may stop now (Dispatch spec 12.8, "Stopping an interrupted
+    /// recovery with the key alone at the serving account"): before the first possible send
+    /// of its enrollment, or once that enrollment's success from the selected service key is
+    /// recorded, its exact bytes sent again to learn it. An outcome still unknown is the
+    /// error, with nothing else committed. An answer under another key, or an account the
+    /// service no longer hosts, which the recovery itself goes on to meet, can't stop it.
+    pub(crate) async fn key_recovery_may_stop(&mut self) -> Result<bool> {
+        let Some(Flow::KeyRecover {
+            origin,
+            enrollment,
+            step,
+            fresh,
+            ..
+        }) = self.flow.clone()
+        else {
+            return Ok(false);
+        };
+        if !matches!(step, KeyEnrollmentStep::Sending) {
+            return Ok(true);
+        }
+        let (observed, signed) = enrollment.existing(&self.state.identity, &origin)?;
+        let held = if fresh { Held::Fresh } else { Held::InPlace };
+        match self.key_enrollment_answer(&observed, &signed, held).await {
+            Ok(answer) => Ok(answer.service_key == observed.body().service_key),
+            Err(SignerError::Dispatch(error)) if error.is_not_hosted() => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Persist possible dispatch before HTTP and a verified success before another survey.

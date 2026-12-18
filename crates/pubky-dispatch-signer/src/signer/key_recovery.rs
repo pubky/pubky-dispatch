@@ -562,7 +562,7 @@ impl Signer {
             return Err(Refusal::AlreadySetUp.into());
         }
         let mut signer = Self::open_owned(env, keyring, store).await?;
-        Box::pin(signer.continue_key_recovery(confirmed)).await?;
+        Box::pin(signer.restore_or_key_recovery(confirmed)).await?;
         Ok(signer)
     }
 

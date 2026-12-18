@@ -991,7 +991,7 @@ impl Signer {
             return Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into());
         }
         if let (Some(key), Some(Flow::KeyRecover { .. })) = (&key, &self.flow) {
-            return Box::pin(self.continue_key_recovery(key.clone())).await;
+            return Box::pin(self.restore_or_key_recovery(key.clone())).await;
         }
         check_local_restore(
             &self.state,
@@ -1004,6 +1004,38 @@ impl Signer {
             }
             (result, _) => result,
         }
+    }
+
+    /// A restore confirmed for a recovery with the key alone, `confirmed`, with one pending on
+    /// this store: one place for each entry (Dispatch spec 12.8, "Restoring the signer" and
+    /// "Stopping an interrupted recovery with the key alone at the serving account").
+    /// Its enrollment is settled first, as a stop settles it, with nothing of `confirmed`
+    /// committed. Once the recovery may stop, a backup the Dispatch's copy matches is
+    /// restored from in its place, losing nothing whatever `confirmed` drops, and its records
+    /// replace the recovery's as a restore replaces any. Only a refused backup, or a recovery
+    /// that may not stop, goes on under `confirmed`.
+    pub(super) async fn restore_or_key_recovery(
+        &mut self,
+        confirmed: KeyRecoveryConfirmed,
+    ) -> Result<IdentityDoc> {
+        let Some(Flow::KeyRecover { fresh, .. }) = self.flow else {
+            return Err(Refusal::FlowInProgress.into());
+        };
+        if Box::pin(self.key_recovery_may_stop()).await? {
+            // Records made for the recovery hold nothing that binds the restore; this
+            // install's own records bind it as they bind any restore in place.
+            let local = if fresh {
+                None
+            } else {
+                check_local_restore(&self.state, false)?;
+                Some(RestoreLocal::intact(self.state.clone())?)
+            };
+            match Box::pin(self.restore_records(local, true)).await {
+                Err(error) if backup_refused(&error) => {}
+                restored => return restored,
+            }
+        }
+        Box::pin(self.continue_key_recovery(confirmed)).await
     }
 
     /// The restore from the backup, the doc of [`Signer::restore`]. Under the user's
