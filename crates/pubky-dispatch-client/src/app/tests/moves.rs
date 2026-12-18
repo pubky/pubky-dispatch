@@ -13112,6 +13112,46 @@ enum DoneSettles {
     Resume,
     /// Its answer is lost; on day 31 a key change's switch settles it from the held proof.
     KeyChange,
+    /// Its answer is lost; on day 31, the old chain no longer holding its ID, a cooperative
+    /// move's switch settles it from the held proof.
+    Move,
+}
+
+/// On day 31, a kept batch whose answer was lost settles as `settles` says.
+async fn settle_on_day_31(w: &World, router: &Router, app: &mut App, settles: DoneSettles) {
+    match settles {
+        DoneSettles::KeyChange => {
+            change_key(w, router);
+            app.refresh_identity().await.unwrap();
+            app.follow_provider().await.unwrap();
+        }
+        DoneSettles::Move => move_cooperatively(w, router, app).await,
+        DoneSettles::Resume => app.resume_batches().await.unwrap(),
+        DoneSettles::OnTime | DoneSettles::Resend => (),
+    }
+}
+
+/// The app's provider freezes its account and the next imports it; the app reads to the
+/// old chain's end and follows the move to generation 2.
+async fn move_cooperatively(w: &World, router: &Router, app: &mut App) {
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    assert!(app.receive(None).await.unwrap().stopped);
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    publish_at(
+        w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cursor().generation, 2);
 }
 
 /// A claim's view, the step and state its settled proof shows, its own deadline and its
@@ -13226,15 +13266,7 @@ async fn claim_after_settling(
     }
 
     w.clock.set_ms(start + 31 * DAY_MS);
-    match settles {
-        DoneSettles::KeyChange => {
-            change_key(&w, &router);
-            app.refresh_identity().await.unwrap();
-            app.follow_provider().await.unwrap();
-        }
-        DoneSettles::Resume => app.resume_batches().await.unwrap(),
-        DoneSettles::OnTime | DoneSettles::Resend => (),
-    }
+    settle_on_day_31(&w, &router, &mut app, settles).await;
     if let Some(id) = id.filter(|_| settles != DoneSettles::Resend) {
         let status = app.kept_batch(id).await.unwrap();
         assert!(
@@ -13414,15 +13446,7 @@ async fn first_entry_after_settling(
         );
     }
     w.clock.set_ms(start + 31 * DAY_MS);
-    match settles {
-        DoneSettles::KeyChange => {
-            change_key(&w, &router);
-            app.refresh_identity().await.unwrap();
-            app.follow_provider().await.unwrap();
-        }
-        DoneSettles::Resume => app.resume_batches().await.unwrap(),
-        DoneSettles::OnTime | DoneSettles::Resend => (),
-    }
+    settle_on_day_31(&w, &router, &mut app, settles).await;
     if let Some(id) = id.filter(|_| settles != DoneSettles::Resend) {
         let status = app.kept_batch(id).await.unwrap();
         assert!(
@@ -13575,15 +13599,7 @@ async fn claim_after_an_effect(
     assert_eq!((held.view.step, held.own_deadline), (2, effect));
 
     w.clock.set_ms(start + 31 * DAY_MS);
-    match settles {
-        DoneSettles::KeyChange => {
-            change_key(&w, &router);
-            app.refresh_identity().await.unwrap();
-            app.follow_provider().await.unwrap();
-        }
-        DoneSettles::Resume => app.resume_batches().await.unwrap(),
-        DoneSettles::OnTime | DoneSettles::Resend => (),
-    }
+    settle_on_day_31(&w, &router, &mut app, settles).await;
     if let Some(id) = id {
         let status = app.kept_batch(id).await.unwrap();
         assert!(
@@ -13615,7 +13631,8 @@ async fn claim_after_an_effect(
     (after, (shared.ops.len(), shared.proofs.len()))
 }
 
-/// A lost batch settled on day 31 by a replay, at the resume and at a key change, leaves
+/// A lost batch settled on day 31 by a replay, at the resume, at a key change and at a
+/// cooperative move after the old chain forgot its ID, leaves
 /// the claim as its answer on time followed by the received effect does: the effect's
 /// deadline is the app's latest (Dispatch wire 6.8).
 async fn effect_settles_as_on_time(
@@ -13623,7 +13640,11 @@ async fn effect_settles_as_on_time(
     effect: ObligationDeadline,
 ) -> ClaimAfter {
     let on_time = claim_after_an_effect(DoneSettles::OnTime, entry, effect).await;
-    for way in [DoneSettles::Resume, DoneSettles::KeyChange] {
+    for way in [
+        DoneSettles::Resume,
+        DoneSettles::KeyChange,
+        DoneSettles::Move,
+    ] {
         let after = claim_after_an_effect(way, entry, effect).await;
         assert_eq!(after, on_time, "{way:?}");
     }
@@ -13750,8 +13771,9 @@ async fn test_claims_kept_batch_keeps_its_deadline_only_row_through_a_prune() {
 /// Attempt A, pinned ten minutes ahead, is kept with no deadline of its own: with `lost`,
 /// its answer is lost and its resends fail to connect; otherwise it is answered on time.
 /// The app sets day 60, then another device fails A, and the app learns it by a claim read
-/// or, with `by_feed`, from its feed. On day 31, after a restart, a verified service time
-/// and a prune: what the app keeps of the claim, and whether its entries survive.
+/// or, with `by_feed`, from its feed. On day 31, after a restart, a verified service time,
+/// a prune and the resume of a kept batch: what the app keeps of the claim, and whether
+/// its entries survive.
 async fn deadline_before_the_claim(lost: bool, by_feed: bool) -> (Option<KeptClaimSeen>, bool) {
     let w = World::new();
     let router = Router::of(&w);
@@ -13761,13 +13783,14 @@ async fn deadline_before_the_claim(lost: bool, by_feed: bool) -> (Option<KeptCla
     let a = [1; 16];
     let batch =
         crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin)).kind());
-    if lost {
+    let id = if lost {
         w.dispatch
             .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        app.submit_batch(batch).await.unwrap_err();
+        app.submit_batch(batch).await.unwrap_err().kept_batch()
     } else {
         app.submit_batch(batch).await.unwrap();
-    }
+        None
+    };
     app.set_obligation_deadline(&CLAIM, day(60)).await.unwrap();
     w.dispatch
         .app_op(&app_keys("wallet"), ClaimOp::failed(CLAIM, 1, a).kind())
@@ -13798,6 +13821,14 @@ async fn deadline_before_the_claim(lost: bool, by_feed: bool) -> (Option<KeptCla
     let mut app = w_load(&w, &router).await;
     app.fresh_service_time().await.unwrap();
     app.prune_claim_evidence().await.unwrap();
+    // The lost answer is recovered after the prune, from the evidence it kept.
+    if let Some(id) = id {
+        app.resume_batches().await.unwrap();
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Applied { .. })
+        ));
+    }
     let evidence = app.claim_evidence(&CLAIM).await.unwrap().map(|e| {
         let proof = e.settled_proof.map(|p| {
             let proof = pubky_dispatch_core::chain::TransitionProof::peek(&p).unwrap();
@@ -13959,4 +13990,121 @@ async fn test_key_change_switch_failing_its_commit_reports_no_settlement() {
         app.kept_batch(id).await.unwrap(),
         Some(crate::app::KeptBatchStatus::Applied { .. })
     ));
+}
+
+#[tokio::test]
+async fn test_claims_deadline_survives_a_move_confirming_its_first_write_without_a_proof() {
+    // Attempt A's answer is lost and the app sets day 60 before any claim read. After a
+    // restart, a cooperative move finds the batch's ID in the old chain: applied, with no
+    // proof. The row keeps day 60 whichever read gives it the claim's view, and `failed`
+    // for A, sent with no deadline of its own,
+    // settles under day 60: on day 31 a prune and a restart keep the settlement.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    let start = w.clock.now_ms();
+    let pin = start + 600_000;
+    let a = [1; 16];
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin)).kind())
+                .obligation_deadline(CLAIM, ObligationDeadline::At(pin)),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    app.set_obligation_deadline(&CLAIM, day(60)).await.unwrap();
+    drop(app);
+    let mut app = w_load(&w, &router).await;
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    assert!(app.receive(None).await.unwrap().stopped);
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cursor().generation, 2);
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    assert_eq!(claim_row(&app).await.unwrap().own_deadline, day(60));
+    let seen = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!((seen.view.step, seen.own_deadline), (1, day(60)));
+    app.submit_batch(crate::app::OpBatch::new().op(ClaimOp::failed(CLAIM, 1, a).kind()))
+        .await
+        .unwrap();
+    w.clock.set_ms(start + 31 * DAY_MS);
+    drop(app);
+    let mut app = w_load(&w, &router).await;
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    drop(app);
+    let app = w_load(&w, &router).await;
+    let kept = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!((kept.view.step, kept.own_deadline), (2, day(60)));
+    assert_eq!(kept.keep_until_ms, Some(start + 90 * DAY_MS));
+    assert_eq!(app.shared_evidence().await.unwrap().ops.len(), 2);
+}
+
+#[tokio::test]
+async fn test_claims_write_applied_without_its_proof_is_read_before_its_row_goes() {
+    // A kept batch the old chain shows applied settles with no proof: the claim is marked
+    // for a read, a prune keeps the deadline's row while the mark stands, and the read at
+    // the end of the next feed read gives the row its view, the deadline kept.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, None).kind())
+                .obligation_deadline(CLAIM, day(60)),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let mut tx = app.tx().unwrap();
+    app.settle_kept_batch(
+        &id,
+        &pending,
+        &crate::app::list_settlement::OldListWrites::default(),
+        &mut tx,
+    )
+    .await
+    .unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(app.kept_batches().await.unwrap().is_empty());
+    assert!(
+        app.reader()
+            .exists(&crate::app::claims::reread_key(&CLAIM))
+            .await
+            .unwrap()
+    );
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    assert!(claim_row(&app).await.is_some_and(|row| !row.seen()));
+    app.receive(None).await.unwrap();
+    let seen = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!((seen.view.step, seen.own_deadline), (1, day(60)));
 }

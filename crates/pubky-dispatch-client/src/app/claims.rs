@@ -189,7 +189,7 @@ pub(crate) struct KeptClaim {
     #[serde(default)]
     observed_at_ms: Option<u64>,
     /// The deadline the app computes itself.
-    own_deadline: ObligationDeadline,
+    pub(crate) own_deadline: ObligationDeadline,
 }
 
 impl KeptClaim {
@@ -889,7 +889,9 @@ impl App {
                 .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
             let held = |kept: Option<KeptClaim>| kept.map(|kept| (kept.view, kept.settled_proof));
             let before = held(self.kept_claim(&claim_key).await?);
-            if before.is_none() {
+            // A row with only the app's own deadline is read too: its write applied without
+            // a proof ([`App::settle_op`]), and the read gives the row its view.
+            if before.is_none() && !self.reader().exists(&claim_key_of(&claim_key)).await? {
                 // No longer held: its evidence went.
                 let mut tx = self.tx()?;
                 tx.delete(&reread_key(&claim_key))?;
@@ -1104,8 +1106,9 @@ impl App {
     /// before the earlier of the highest verified service time and the device clock plus 24
     /// hours. Returns how many claims' evidence went. Without a verified service time
     /// nothing goes. A row holding only an own deadline, for a claim the app hasn't seen,
-    /// goes once no kept batch and no kept effect writes the claim: the deadline was for
-    /// those writes, and none can be applied any more.
+    /// goes once no kept batch and no kept effect writes the claim and no read of it is
+    /// marked: the deadline was for those writes, none can be applied any more, and none
+    /// the old chain showed applied without its proof waits for its read.
     ///
     /// # Errors
     ///
@@ -1130,6 +1133,7 @@ impl App {
                     if written
                         .as_ref()
                         .is_some_and(|written| !written.contains(claim_key.as_slice()))
+                        && !self.reader().exists(&reread_key(&claim_key)).await?
                     {
                         tx.delete(&claim_key_of(&claim_key))?;
                     }

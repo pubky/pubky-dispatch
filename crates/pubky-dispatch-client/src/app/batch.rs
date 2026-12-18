@@ -1544,8 +1544,20 @@ impl App {
                     self.cache_own_write(op, proof, tx).await?;
                 }
             }
-            OpKind::Claim(_) => {
+            OpKind::Claim(fields) => {
                 let Some(proof) = proof else {
+                    // Applied without its proof, as the old chain shows a batch: the claim
+                    // is read again at the end of the next read, so the row holding the
+                    // app's own deadline takes its view before a prune can take the row
+                    // ([`App::reread_claims`]). No read runs here.
+                    if let Ok(claim_key) = <[u8; 32]>::try_from(fields.claim_key.as_slice())
+                        && self
+                            .state
+                            .cert
+                            .has_permission(pubky_dispatch_core::scopes::Permission::ClaimsRead)
+                    {
+                        tx.put(&super::claims::reread_key(&claim_key), &self.now())?;
+                    }
                     return Ok(());
                 };
                 self.keep_claim_proof(op, proof, false, tx).await?;
