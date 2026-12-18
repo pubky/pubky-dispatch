@@ -3526,3 +3526,39 @@ async fn test_key_recovery_pending_whose_enrollment_is_refused_keeps_it() {
         .unwrap();
     restored_from_the_backup(&world, &mut signer, x, &before).await;
 }
+
+#[tokio::test]
+async fn test_key_recovery_pending_goes_on_when_the_backup_cant_be_taken() {
+    // The read that would check the backup doesn't arrive: nothing of the backup was taken,
+    // so it doesn't hold the recovery, which ends, the same call made again if need be, as
+    // with no backup: the app the user dropped is removed.
+    let world = World::new();
+    let (store, _, x, _) = pending_with_x(&world, Pending::NewStore, false).await;
+    let confirmation = dropping_x(&world, &store, None, x, true).await;
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    let first = Signer::restore_new(
+        world.env(store.clone()),
+        world.keyring(),
+        confirmation.clone(),
+    )
+    .await;
+    let mut signer = match first {
+        Ok(signer) => signer,
+        Err(_) => Signer::restore_new(world.env(store), world.keyring(), confirmation)
+            .await
+            .unwrap(),
+    };
+    assert!(
+        signer
+            .identity_doc()
+            .unwrap()
+            .unwrap()
+            .listed_cert(&x)
+            .is_none()
+    );
+    assert_eq!(signer.pending_key_recovery(), None);
+    signs_on(&world, &mut signer).await;
+}

@@ -1012,8 +1012,10 @@ impl Signer {
     /// Its enrollment is settled first, as a stop settles it, with nothing of `confirmed`
     /// committed. Once the recovery may stop, a backup the Dispatch's copy matches is
     /// restored from in its place, losing nothing whatever `confirmed` drops, and its records
-    /// replace the recovery's as a restore replaces any. Only a refused backup, or a recovery
-    /// that may not stop, goes on under `confirmed`.
+    /// replace the recovery's as a restore replaces any. Otherwise the recovery goes on under
+    /// `confirmed`, as it would with no backup: when it may not stop, when local records
+    /// allow no restore, and when the backup is refused or can't be taken before its records
+    /// replace the recovery's, so a backup never holds the key holder back.
     pub(super) async fn restore_or_key_recovery(
         &mut self,
         confirmed: KeyRecoveryConfirmed,
@@ -1025,14 +1027,21 @@ impl Signer {
             // Records made for the recovery hold nothing that binds the restore; this
             // install's own records bind it as they bind any restore in place.
             let local = if fresh {
-                None
+                Ok(None)
             } else {
-                check_local_restore(&self.state, false)?;
-                Some(RestoreLocal::intact(self.state.clone())?)
+                check_local_restore(&self.state, false)
+                    .and_then(|()| RestoreLocal::intact(self.state.clone()).map(Some))
             };
-            match Box::pin(self.restore_records(local, true)).await {
-                Err(error) if backup_refused(&error) => {}
-                restored => return restored,
+            if let Ok(local) = local {
+                match Box::pin(self.restore_records(local, true)).await {
+                    Ok(doc) => return Ok(doc),
+                    // The backup's records replaced the recovery's: the next call goes on
+                    // from them, as after any restore that stopped part way.
+                    Err(error) if !matches!(self.flow, Some(Flow::KeyRecover { .. })) => {
+                        return Err(error);
+                    }
+                    Err(_) => {}
+                }
             }
         }
         Box::pin(self.continue_key_recovery(confirmed)).await
