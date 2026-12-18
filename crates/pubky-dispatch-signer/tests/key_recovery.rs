@@ -3527,30 +3527,135 @@ async fn test_key_recovery_pending_whose_enrollment_is_refused_keeps_it() {
     restored_from_the_backup(&world, &mut signer, x, &before).await;
 }
 
+/// A recovery left pending on a store of its own with the backup back: under `fault`, set
+/// before each call, the call is answered with the error twice, the first settling the
+/// enrollment as a stop does and the second keeping every record byte for byte. With no
+/// fault, the same call takes the backup.
+async fn answered_then_taken(world: &World, fault: impl Fn(), clear: impl Fn()) {
+    let (store, _, x, before) = pending_with_x(world, Pending::NewStore, false).await;
+    let confirmation = dropping_x(world, &store, None, x, true).await;
+    let mut kept = None;
+    for _ in 0..2 {
+        fault();
+        let error = Signer::restore_new(
+            world.env(store.clone()),
+            world.keyring(),
+            confirmation.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            SignerError::Dispatch(_) | SignerError::Homeserver(_)
+        ));
+        let now = records(world, &store);
+        if let Some(kept) = &kept {
+            assert_eq!(&now, kept);
+        }
+        kept = Some(now);
+    }
+    clear();
+    let mut signer = Signer::restore_new(world.env(store), world.keyring(), confirmation)
+        .await
+        .unwrap();
+    restored_from_the_backup(world, &mut signer, x, &before).await;
+}
+
 #[tokio::test]
-async fn test_key_recovery_pending_goes_on_when_the_backup_cant_be_taken() {
-    // The read that would check the backup doesn't arrive: nothing of the backup was taken,
-    // so it doesn't hold the recovery, which ends, the same call made again if need be, as
-    // with no backup: the app the user dropped is removed.
+async fn test_key_recovery_pending_answers_its_own_service_failing_for_now() {
+    // The backup names the service the recovery enrolls at, whose `GET /apps` doesn't
+    // arrive: whether the backup matches is unknown, and the recovery needs that service
+    // too, so the error is the answer, and the backup is taken once it arrives.
     let world = World::new();
-    let (store, _, x, _) = pending_with_x(&world, Pending::NewStore, false).await;
-    let confirmation = dropping_x(&world, &store, None, x, true).await;
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    let first = Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        confirmation.clone(),
+    answered_then_taken(
+        &world,
+        || {
+            world.dispatch.fail_next(DispatchFault::Unreachable {
+                path: "/apps".into(),
+                after: 0,
+            });
+        },
+        || {},
     )
     .await;
-    let mut signer = match first {
-        Ok(signer) => signer,
-        Err(_) => Signer::restore_new(world.env(store), world.keyring(), confirmation)
-            .await
-            .unwrap(),
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_answers_its_own_service_limiting_its_rate() {
+    let world = World::new();
+    answered_then_taken(
+        &world,
+        || {
+            world.dispatch.fail_next(DispatchFault::Error {
+                path: "/apps".into(),
+                code: ErrorCode::RateLimited,
+                current: serde_json::Value::Null,
+            });
+        },
+        || {},
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_answers_the_homeserver_failing_for_now() {
+    // One read of the backup fails: the recovery reads the Homeserver too, so the error is
+    // the answer, and the backup is taken on the next call.
+    let world = World::new();
+    answered_then_taken(
+        &world,
+        || {
+            let homeserver = Arc::clone(&world.homeserver);
+            *homeserver.failing_read_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+            *world.homeserver.after_get.lock().unwrap() = Some((
+                SIGNER_BACKUP_PATH.into(),
+                1,
+                Box::new(move || *homeserver.failing_read_path.lock().unwrap() = None),
+            ));
+        },
+        || {},
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_goes_on_past_a_backup_at_a_service_it_doesnt_use() {
+    // The backup names a service gone for good, the newest copy it reads naming it too,
+    // while the recovery is pending at another service: that backup holds nothing back,
+    // and the recovery ends on the first call, the app the user dropped removed.
+    let world = World::new();
+    let (store, _, x, before) = pending_with_x(&world, Pending::NewStore, false).await;
+    let mut body = before.body().clone();
+    body.inbox = pubky_dispatch_core::records::Inbox::new(
+        "https://gone.example",
+        before.inbox().service_key,
+    );
+    body.apps.clear();
+    body.renewed.clear();
+    let former = IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(SIGNER_BACKUP_PATH, backup_holding(&world, &former, &[]));
+    let router = Arc::new(Router::new());
+    router.add_dispatch(
+        pubky_dispatch_client::testing::DISPATCH_ORIGIN,
+        &world.dispatch,
+    );
+    let env = || {
+        let mut env = world.env(store.clone());
+        env.transport = router.clone();
+        env
     };
+    let shown = Signer::survey_key_recovery_new(env(), world.keyring())
+        .await
+        .unwrap();
+    let mut signer = Signer::restore_new(
+        env(),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[x]),
+    )
+    .await
+    .unwrap();
     assert!(
         signer
             .identity_doc()
