@@ -407,64 +407,67 @@ fn followed(kept: &KeptClaim, now: u64) -> bool {
     deletable.is_none_or(|from| now < from)
 }
 
-/// Whether the `attempt` `entry` on the claim `kept` holds is refused, judged at
-/// `reference` ([`App::evidence_reference`]): the one gate every path that sends an attempt
-/// goes by (Dispatch spec 10.2; Dispatch wire 6.8 "Pinned deadline and evidence": the
-/// evidence shows the obligation done, so the app doesn't attempt it again). `own_entry` is
-/// the entry the app keeps at the attempt's step (`clent/`), if any.
+/// Whether the `attempt` `entry` on the claim `kept` holds is refused at `reference`, the
+/// service time its send was checked at ([`App::settled_refusal`]) (Dispatch spec 10.2;
+/// Dispatch wire 6.8 "Pinned deadline and evidence": the evidence shows the obligation
+/// done, so the app doesn't attempt it again). `first_entry` is the entry the app keeps at
+/// step 0 of the claim (`clent/`), if any.
 ///
-/// Refused while the kept view is a finished SETTLED claim, and the app keeps it to a bound
-/// that hasn't passed: the bound [`App::prune_claim_evidence`] drops it at, so the refusal
-/// ends when the evidence goes. Not refused:
-/// - an attempt the app already holds, in the view or as its kept entry at that step: it
-///   is sent again, and the service's answer tells it ([`App::write_claim`]);
-/// - evidence kept for good (an early pin, or a pin to "none" with no time known): a
-///   refusal always has an end.
+/// Refused while the kept view is a finished SETTLED claim with a `done` attempt, and its
+/// bound hasn't passed: the bound [`App::prune_claim_evidence`] drops the evidence at, or
+/// for evidence kept for good with a pinned deadline (an early pin), the pin plus the
+/// reconciliation window. Not refused:
+/// - once the app keeps the first entry of a later claim under the same key, an `attempt`
+///   the settled view doesn't list: the service deleted the settled claim, and the later
+///   one is the service's to judge;
+/// - a pin to "none" with no time known: a refusal always has an end.
 ///
-/// Without a verified service time, evidence with a bound refuses.
+/// # Errors
+///
+/// A kept view that doesn't read: the attempt isn't sent.
 pub(crate) fn settled_attempt_refusal(
     entry: &ClaimEntry,
     kept: &KeptClaim,
-    own_entry: Option<&[u8]>,
-    reference: Option<u64>,
-) -> Option<Refusal> {
+    first_entry: Option<&[u8]>,
+    reference: u64,
+) -> Result<Option<Refusal>, AppError> {
     #[cfg(test)]
     if tests::GATE_OFF.with(std::cell::Cell::get) {
-        return None;
+        return Ok(None);
     }
-    let view = kept.view().ok()?;
-    let held = view
-        .attempts
-        .iter()
-        .any(|a| a.attempt_id == entry.attempt_id)
-        || own_entry.is_some_and(|bytes| holds_attempt(bytes, &entry.attempt_id));
-    if !finished(&view) || held {
-        return None;
+    let view = kept.view()?;
+    let done = view.attempts.iter().any(|a| a.outcome == Outcome::Done);
+    if !finished(&view) || !done || first_entry.is_some_and(|bytes| later_claim(bytes, &view)) {
+        return Ok(None);
     }
-    let until = keep_until(&view, kept.own_deadline, kept.evidence_time_ms())?;
-    reference
-        .is_none_or(|reference| until >= reference)
+    let until = keep_until(&view, kept.own_deadline, kept.evidence_time_ms()).or_else(|| {
+        pin_of(&view)
+            .flatten()
+            .map(|p| p.saturating_add(RECONCILIATION_MS))
+    });
+    Ok(until
+        .is_some_and(|until| until >= reference)
         .then_some(Refusal::ClaimAlreadySettled {
             claim_key: entry.claim_key,
-        })
+        }))
 }
 
-/// Whether `bytes`, a kept entry (`clent/`), is the `attempt` `attempt_id`.
-fn holds_attempt(bytes: &[u8], attempt_id: &[u8; 16]) -> bool {
+/// Whether `bytes`, the entry kept at step 0 of a claim, is an `attempt` `view` doesn't
+/// list: the first entry of a claim created after the one `view` shows.
+fn later_claim(bytes: &[u8], view: &ClaimView) -> bool {
     decode::<KeptEntry>(bytes)
         .ok()
         .and_then(|kept| SignedOp::peek(&kept.op).ok())
         .is_some_and(|op| match &op.body().kind {
             OpKind::Claim(fields) => fields.check().is_ok_and(|entry| {
-                matches!(entry.kind, EntryKind::Attempt { .. }) && entry.attempt_id == *attempt_id
+                matches!(entry.kind, EntryKind::Attempt { .. })
+                    && !view
+                        .attempts
+                        .iter()
+                        .any(|a| a.attempt_id == entry.attempt_id)
             }),
             _ => false,
         })
-}
-
-/// The key of the entry the app keeps at `step` of a claim.
-pub(crate) fn kept_entry_key(claim_key: &[u8; 32], step: u64) -> String {
-    entry_key(claim_key, step)
 }
 
 fn finished_or_failed(view: &ClaimView) -> bool {
@@ -484,29 +487,61 @@ impl App {
         self.reader().get(&claim_key_of(claim_key)).await
     }
 
-    /// Refuse the `attempt` `entry` while the app keeps its claim as finished SETTLED
-    /// ([`settled_attempt_refusal`]). Before it refuses, it takes a service time verified
-    /// now, when it can, so a refusal ends as soon as the service time passes the
-    /// evidence's bound.
-    pub(crate) async fn check_fresh_attempt(&mut self, entry: &ClaimEntry) -> Result<(), AppError> {
-        let Some(kept) = self.kept_claim(&entry.claim_key).await? else {
-            return Ok(());
+    /// The refusal of the first `attempt` among `kinds` on a claim the app keeps as finished
+    /// SETTLED ([`settled_attempt_refusal`]). Called where a send has made sure of its
+    /// service time, after the read it may take ([`App::stamp_service_time`],
+    /// [`App::fresh_service_time`]), so the judgement adds no request: without a verified
+    /// service time nothing is refused. `staged` are writes of a read not committed yet,
+    /// which the app's state shows after the store.
+    pub(crate) async fn settled_refusal(
+        &self,
+        kinds: &[&OpKind],
+        staged: &[crate::store::Write],
+    ) -> Result<Option<Refusal>, AppError> {
+        let Some(reference) = self.evidence_reference() else {
+            return Ok(None);
         };
-        let own_entry = self
-            .reader()
-            .get_raw(entry_key(&entry.claim_key, entry.expected_step).as_bytes())
-            .await?;
-        let refused = |app: &Self| {
-            settled_attempt_refusal(entry, &kept, own_entry.as_deref(), app.evidence_reference())
-        };
-        if refused(self).is_none() {
-            return Ok(());
+        for kind in kinds {
+            let OpKind::Claim(fields) = *kind else {
+                continue;
+            };
+            let Ok(entry) = fields.check() else {
+                continue;
+            };
+            if !matches!(entry.kind, EntryKind::Attempt { .. }) {
+                continue;
+            }
+            // Judged on the claim as the read staged it and as the store holds it: a claim
+            // read a receive step asked for commits at once, under a view an earlier item
+            // of the page staged.
+            for staged in [staged, &[]] {
+                let Some(bytes) = self
+                    .staged_get(staged, &claim_key_of(&entry.claim_key))
+                    .await?
+                else {
+                    continue;
+                };
+                let first = self
+                    .staged_get(staged, &entry_key(&entry.claim_key, 0))
+                    .await?;
+                if let Some(refusal) =
+                    settled_attempt_refusal(&entry, &decode(&bytes)?, first.as_deref(), reference)?
+                {
+                    return Ok(Some(refusal));
+                }
+            }
         }
-        // Without a fresh time the refusal stands: it keeps the evidence's protection.
-        let _ = self.fresh_service_time().await;
-        match refused(self) {
-            Some(refusal) => Err(refusal.into()),
-            None => Ok(()),
+        Ok(None)
+    }
+
+    async fn staged_get(
+        &self,
+        staged: &[crate::store::Write],
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, AppError> {
+        match super::context::pending_app_get(staged, &self.ns, key.as_bytes()) {
+            Some(value) => Ok(value),
+            None => self.reader().get_raw(key.as_bytes()).await,
         }
     }
 

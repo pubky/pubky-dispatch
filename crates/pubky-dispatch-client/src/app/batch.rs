@@ -534,9 +534,6 @@ impl App {
             .collect();
         if !attempts.is_empty() {
             self.may_attempt(false)?;
-            for (_, entry) in &attempts {
-                self.check_fresh_attempt(entry).await?;
-            }
         }
         // A batch with sealed record writes is kept unsigned too, to be sealed again after
         // `409 stale_epoch` (below).
@@ -999,11 +996,10 @@ impl App {
             let batch = self.without_stale_cursor(Batch::from_body(pending.body.clone())?)?;
             // Never sent, as its record shows: no answer of it can be ambiguous, so it has
             // no window, and goes out as a first send would, an attempt in it only while the
-            // app may attempt (Dispatch spec 12.4) and doesn't keep its claim as settled.
+            // app may attempt (Dispatch spec 12.4).
             if pending.kept_ms.is_none() {
-                if (!super::provider::attempts_in(&batch).is_empty()
-                    && self.may_attempt(false).is_err())
-                    || self.settled_attempt_in(&batch).await?
+                if !super::provider::attempts_in(&batch).is_empty()
+                    && self.may_attempt(false).is_err()
                 {
                     let mut tx = self.tx()?;
                     self.kept_batch_dropped(&id, &pending, &batch, &mut tx)
@@ -1073,24 +1069,6 @@ impl App {
             }
         }
         Ok(left)
-    }
-
-    /// Whether a batch that goes out as a first send holds an attempt on a claim the app
-    /// keeps as settled ([`App::check_fresh_attempt`]): such a batch is dropped unsent,
-    /// never applied.
-    async fn settled_attempt_in(&mut self, batch: &Batch) -> Result<bool, AppError> {
-        let attempts = batch.ops().iter().filter_map(|op| match &op.body().kind {
-            OpKind::Claim(fields) if fields.kind == ClaimType::Attempt => fields.check().ok(),
-            _ => None,
-        });
-        for attempt in attempts {
-            match self.check_fresh_attempt(&attempt).await {
-                Ok(()) => {}
-                Err(AppError::Refused(Refusal::ClaimAlreadySettled { .. })) => return Ok(true),
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(false)
     }
 
     /// The own attempts of a batch sent again, or of a received message's effect: their
@@ -1236,6 +1214,7 @@ impl App {
             };
         match self.run_pending(id, &pending, &batch, true).await {
             Ok(submitted) => self.check_attempts_of(&batch, &submitted).await,
+            Err(AppError::Refused(Refusal::ClaimAlreadySettled { .. })) => Ok(()),
             Err(error) if refused_at(&error) == Some(RefusalPlace::Caller) => Err(error),
             Err(error) => match refused_for_good(&error) {
                 Some(code) => self.kept_batch_refused(id, &pending, code).await,
@@ -1407,6 +1386,29 @@ impl App {
         let first_send = pending.kept_ms.is_none();
         let pending = if first_send {
             self.stamp_service_time().await?;
+            // An attempt on a claim the app keeps as settled isn't sent (Dispatch wire 6.8),
+            // judged at a service time read in this call, as a kept batch's age is: the
+            // stamp's may be a day old. A read that fails leaves the batch kept and unsent,
+            // as the stamp's does. Refused, the batch ends as never sent: the caller's error
+            // for its own, reported as dropped for one kept before.
+            let kinds: Vec<&OpKind> = batch.ops().iter().map(|op| &op.body().kind).collect();
+            let mut refused = self.settled_refusal(&kinds, &[]).await?;
+            if refused.is_some() {
+                self.fresh_service_time().await?;
+                refused = self.settled_refusal(&kinds, &[]).await?;
+            }
+            if let Some(refusal) = refused {
+                let mut tx = self.tx()?;
+                if resent {
+                    self.kept_batch_dropped(id, unsent, batch, &mut tx).await?;
+                } else {
+                    self.end_dropped_holds(id, unsent, &mut tx).await?;
+                    let ended = Ended::Dropped(KeptBatchDrop::Unsent);
+                    self.end_kept_batch(id, unsent, ended, &mut tx)?;
+                }
+                self.commit(tx).await?;
+                return Err(refusal.into());
+            }
             stamped = PendingBatch {
                 kept_ms: Some(self.kept_stamp()),
                 ..pending.clone()
@@ -1853,18 +1855,6 @@ impl App {
                         .kept_batch_refused(id, pending, ErrorCode::StaleGeneration)
                         .await;
                 }
-                // Never applied: signed again, it is a first send, and an attempt in it goes
-                // only as a first send's would; one that may not goes unsent (Dispatch spec
-                // 10.2, 12.5).
-                if self.settled_attempt_in(batch).await? {
-                    let unsent = PendingBatch {
-                        kept_ms: None,
-                        ..pending.clone()
-                    };
-                    let mut tx = self.tx()?;
-                    self.kept_batch_dropped(id, &unsent, batch, &mut tx).await?;
-                    return self.commit(tx).await;
-                }
                 let ops = batch
                     .ops()
                     .iter()
@@ -1892,6 +1882,7 @@ impl App {
                 // commit, as a kept batch's refusal does; no caller waits for this one.
                 let submitted = match self.run_pending(id, &renewed, &signed, true).await {
                     Ok(submitted) => submitted,
+                    Err(AppError::Refused(Refusal::ClaimAlreadySettled { .. })) => return Ok(()),
                     Err(error) if refused_at(&error) == Some(RefusalPlace::Caller) => {
                         return Err(error);
                     }

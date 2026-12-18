@@ -7190,8 +7190,7 @@ async fn test_claims_attempt_then_done_keeps_the_settled_proof() {
     let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
     assert_eq!(evidence.settled_proof.as_ref(), Some(done.proof.signed()));
     assert_eq!(evidence.keep_until_ms, Some(deadline + RECONCILIATION_MS));
-    // A second attempt on a claim the app keeps as settled is refused locally, without
-    // contacting the service.
+    // A second attempt on a claim the app keeps as settled isn't sent.
     let applied = s.w.dispatch.applied().len();
     let error = app
         .write_claim(
@@ -7247,8 +7246,8 @@ async fn test_claims_settled_refusal_ends_at_the_bound_the_app_keeps_evidence_to
         .unwrap_err();
     assert!(already_settled(&error), "{error:?}");
     s.w.clock.set_ms(bound + HOUR);
-    // The service deleted the tombstone on time; the app's own time isn't fresh, and the
-    // gate takes a fresh one before it refuses.
+    // The service deleted the tombstone on time; the service time the app holds is from
+    // before the bound, and a refusal is judged at one read in the call.
     s.w.dispatch.lock().shared.claims.remove(&CLAIM);
     let written = app
         .write_claim(attempt(), vec![], ObligationDeadline::At(later))
@@ -7268,6 +7267,8 @@ async fn test_claims_batch_attempt_on_a_claim_kept_settled_is_refused() {
         .unwrap_err();
     assert!(already_settled(&error), "{error:?}");
     assert_eq!(s.w.dispatch.applied().len(), applied);
+    // Nothing of it stays kept to go later.
+    assert!(app.kept_batches().await.unwrap().is_empty());
     // An attempt on another claim goes.
     let other = [8; 32];
     app.submit_batch(OpBatch::new().op(ClaimOp::attempt(other, 0, [7; 16], 3600, None).kind()))
@@ -7364,6 +7365,19 @@ enum Step {
     Prune,
     /// The wallet attempts: directly, in a batch, or kept unsent and resumed by a read.
     Attempt(Via),
+    /// The wallet attempts directly with the attempt ID of the phone's last attempt.
+    Reuse,
+    /// The wallet attempts directly, computing a deadline ten days ahead.
+    AttemptDue,
+    /// The wallet reports its last attempt failed.
+    FailOwn,
+    /// The next empty feed read, the read of a service time, fails in transport.
+    TimeReadFails,
+    /// The next empty feed read is refused with a service time below the one held: the
+    /// alarm that stops the app.
+    TimeReadGoesBack,
+    /// The wallet is loaded again from its store.
+    Reload,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -7374,7 +7388,7 @@ enum Via {
 }
 
 /// What a step came to, as both runs compare it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Came {
     Done,
     Refused,
@@ -7385,22 +7399,77 @@ fn came<T>(result: Result<T, AppError>) -> Came {
     match result {
         Ok(_) => Came::Done,
         Err(error) if already_settled(&error) => Came::Refused,
-        Err(error) => Came::Failed(format!("{:?}", error.code())),
+        Err(error) => {
+            // Kept or behind a kept batch, the error the call met, without its batch ID.
+            let text = format!("{error:?}");
+            Came::Failed(if text.contains("Alarm(") {
+                "alarm".into()
+            } else if text.contains("Transport(") {
+                "transport".into()
+            } else {
+                format!("{:?}", error.code())
+            })
+        }
+    }
+}
+
+/// What a step came to, with the service's applied operations, the wallet's batches still
+/// kept, its evidence bound and its highest service time, after it, and whether a read of
+/// a service time met the fault a step set for it.
+type After = (
+    Came,
+    Vec<String>,
+    usize,
+    Option<Option<u64>>,
+    Option<u64>,
+    bool,
+);
+
+/// The faults set for a read of a service time, not yet met.
+fn time_faults(s: &Setup) -> usize {
+    s.w.dispatch
+        .lock()
+        .faults
+        .iter()
+        .filter(|fault| match fault {
+            Fault::Unreachable { path, .. } | Fault::Error { path, .. } => path == "limit=0",
+            _ => false,
+        })
+        .count()
+}
+
+/// Turns the refusal off while it lives, and back on when dropped, a failing test's
+/// included.
+struct GateOff;
+
+impl GateOff {
+    fn new(off: bool) -> Self {
+        crate::app::claims::tests::GATE_OFF.with(|gate| gate.set(off));
+        GateOff
+    }
+}
+
+impl Drop for GateOff {
+    fn drop(&mut self) {
+        crate::app::claims::tests::GATE_OFF.with(|gate| gate.set(false));
     }
 }
 
 /// Run `steps` from a fresh world, with the refusal or without it; returns what each step
-/// came to and, after it, the service's applied operations and the wallet's evidence bound.
-async fn run_steps(steps: &[Step], gate: bool) -> Vec<(Came, usize, Option<Option<u64>>)> {
-    // The bound is that of the app the step is of: the phone's for its own steps.
-    crate::app::claims::tests::GATE_OFF.with(|off| off.set(!gate));
+/// came to ([`After`]).
+async fn run_steps(steps: &[Step], gate: bool) -> Vec<After> {
+    let _gate = GateOff::new(!gate);
     let s = Setup::new();
     let mut app = s.join("wallet").await;
+    let me = app.app_id();
     let mut phone = s.join("phone").await;
+    let mut phone_id = [0x1f; 16];
+    let mut own_id = None;
     let mut out = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         let step_now = s.w.dispatch.claim(&CLAIM).map_or(0, |c| c.step);
         let id = [u8::try_from(index).unwrap() + 0x20; 16];
+        let faults = time_faults(&s);
         let result = match *step {
             Step::PhoneOpens | Step::PhoneSettles(_) => {
                 let pin = match *step {
@@ -7410,6 +7479,9 @@ async fn run_steps(steps: &[Step], gate: bool) -> Vec<(Came, usize, Option<Optio
                 let deadline = pin.map_or(ObligationDeadline::NoDeadline, ObligationDeadline::At);
                 let attempt = ClaimOp::attempt(CLAIM, step_now, id, 3600, pin);
                 let mut result = came(phone.write_claim(attempt, vec![], deadline).await);
+                if result == Came::Done {
+                    phone_id = id;
+                }
                 if result == Came::Done && matches!(*step, Step::PhoneSettles(_)) {
                     let done = ClaimOp::done(CLAIM, step_now + 1, id, Basis::Owner, None).unwrap();
                     result = came(phone.write_claim(done, vec![], deadline).await);
@@ -7426,8 +7498,48 @@ async fn run_steps(steps: &[Step], gate: bool) -> Vec<(Came, usize, Option<Optio
                 Came::Done
             }
             Step::Prune => came(app.prune_claim_evidence().await),
+            Step::Reuse | Step::AttemptDue => {
+                let (id, deadline) = match *step {
+                    Step::Reuse => (phone_id, ObligationDeadline::NoDeadline),
+                    _ => (id, ObligationDeadline::At(s.w.clock.now_ms() + 10 * DAY_MS)),
+                };
+                let attempt = ClaimOp::attempt(CLAIM, step_now, id, 3600, None);
+                own_id = Some((id, deadline));
+                came(app.write_claim(attempt, vec![], deadline).await)
+            }
+            Step::FailOwn => match own_id {
+                Some((id, deadline)) => {
+                    let failed = ClaimOp::failed(CLAIM, step_now, id);
+                    came(app.write_claim(failed, vec![], deadline).await)
+                }
+                None => Came::Done,
+            },
+            Step::TimeReadFails => {
+                s.w.dispatch.fail_next(Fault::Unreachable {
+                    path: "limit=0".into(),
+                    after: 0,
+                });
+                Came::Done
+            }
+            Step::TimeReadGoesBack => {
+                s.w.dispatch.lock().stamped_ms = START - 1;
+                s.w.dispatch.fail_next(Fault::Error {
+                    path: "limit=0".into(),
+                    code: ErrorCode::BadSignature,
+                    current: json!(null),
+                });
+                Came::Done
+            }
+            Step::Reload => {
+                drop(app);
+                app = App::load(s.env(), s.protocol.clone(), World::config(), me)
+                    .await
+                    .unwrap();
+                Came::Done
+            }
             Step::Attempt(via) => {
                 let attempt = ClaimOp::attempt(CLAIM, step_now, id, 3600, None);
+                own_id = Some((id, ObligationDeadline::NoDeadline));
                 match via {
                     Via::Direct => came(
                         app.write_claim(attempt, vec![], ObligationDeadline::NoDeadline)
@@ -7442,7 +7554,10 @@ async fn run_steps(steps: &[Step], gate: bool) -> Vec<(Came, usize, Option<Optio
                         let written = app
                             .write_claim(attempt, vec![], ObligationDeadline::NoDeadline)
                             .await;
-                        s.w.dispatch.lock().faults.clear();
+                        s.w.dispatch
+                            .lock()
+                            .faults
+                            .retain(|fault| !matches!(fault, Fault::Unreachable { path, .. } if path == "ops"));
                         if written.as_ref().is_err_and(already_settled) {
                             Came::Refused
                         } else {
@@ -7481,16 +7596,78 @@ async fn run_steps(steps: &[Step], gate: bool) -> Vec<(Came, usize, Option<Optio
             .ok()
             .flatten()
             .map(|evidence| evidence.keep_until_ms);
-        out.push((result, s.w.dispatch.applied().len(), bound));
+        let kept = app.kept_batches().await.map_or(0, |kept| kept.len());
+        let time = app.highest_service_time();
+        let met = time_faults(&s) < faults;
+        let applied = s.w.dispatch.applied();
+        // The claim entries in full; another operation by its kind, whose signed bytes
+        // differ between runs.
+        let applied = applied.iter().map(|op| match &op.body().kind {
+            OpKind::Claim(fields) => format!("{fields:?}"),
+            other => format!("{other:?}")
+                .split([' ', '(', '{'])
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        });
+        out.push((result, applied.collect(), kept, bound, time, met));
     }
-    crate::app::claims::tests::GATE_OFF.with(|off| off.set(false));
     out
 }
 
-/// Every sequence of up to three steps, run with the refusal and without it: every
-/// refusal comes while the app keeps the evidence to a bound (a refusal always has an
-/// end), and up to the first refusal both runs come to the same at every step, so the
-/// client is the one without the refusal, plus the refusal.
+/// Compare `steps` run with the refusal and without it, up to the first step where they
+/// differ, which is the refusal's: there the run with it is refused, while the app keeps
+/// evidence with a bound (a refusal always has an end), or failed on the service time read
+/// it took before refusing, as a send whose time read fails does, and nothing kept was
+/// dropped. A reload keeps the service time the run held, wherever the run without the
+/// refusal keeps it. Returns the step the runs first differ at and what the run with the
+/// refusal came to there, if they differ.
+async fn compare_runs(steps: &[Step]) -> Option<(usize, Came)> {
+    let with = run_steps(steps, true).await;
+    let without = run_steps(steps, false).await;
+    assert!(
+        without.iter().all(|(came, ..)| *came != Came::Refused),
+        "refused without the gate: {steps:?}"
+    );
+    for index in 1..steps.len() {
+        if matches!(steps[index], Step::Reload) && without[index].4 == without[index - 1].4 {
+            assert_eq!(
+                with[index].4,
+                with[index - 1].4,
+                "time lost: {steps:?} {with:?}"
+            );
+        }
+    }
+    // Every refusal of the run with the refusal, the later ones included, has an end.
+    for (came, _, _, bound, ..) in &with {
+        if *came == Came::Refused {
+            assert!(
+                matches!(bound, Some(Some(_))),
+                "refused for good: {steps:?} {with:?}"
+            );
+        }
+    }
+    for (index, (after, after_without)) in with.iter().zip(&without).enumerate() {
+        let (came, applied, kept, _, _, met) = after;
+        let (came_without, applied_without, kept_without, ..) = after_without;
+        if *came == Came::Refused {
+            return Some((index, came.clone()));
+        }
+        if (came, applied, kept) != (came_without, applied_without, kept_without) {
+            let before = index.checked_sub(1).map_or(0, |i| with[i].2);
+            assert!(
+                matches!(came, Came::Failed(_)) && *met && !after_without.5,
+                "differs, not by the refusal: {steps:?}\n{with:?}\n{without:?}"
+            );
+            assert!(*kept >= before, "a kept batch dropped: {steps:?} {with:?}");
+            return Some((index, came.clone()));
+        }
+    }
+    None
+}
+
+/// Every sequence of up to three steps, run with the refusal and without it
+/// ([`compare_runs`]): the client is the one without the refusal, plus the refusal.
 #[tokio::test]
 async fn test_claims_settled_refusal_over_every_short_sequence() {
     let alphabet = [
@@ -7505,6 +7682,10 @@ async fn test_claims_settled_refusal_over_every_short_sequence() {
         Step::Attempt(Via::Direct),
         Step::Attempt(Via::Batch),
         Step::Attempt(Via::Queued),
+        Step::Reuse,
+        Step::TimeReadFails,
+        Step::TimeReadGoesBack,
+        Step::Reload,
     ];
     let mut sequences: Vec<Vec<Step>> = vec![Vec::new()];
     for _ in 0..3 {
@@ -7521,32 +7702,185 @@ async fn test_claims_settled_refusal_over_every_short_sequence() {
     }
     let mut refusals = 0;
     for steps in &sequences {
-        let with = run_steps(steps, true).await;
-        let without = run_steps(steps, false).await;
-        assert!(
-            without.iter().all(|(came, ..)| *came != Came::Refused),
-            "refused without the gate: {steps:?}"
-        );
-        for (index, ((came, applied, _), (came_without, applied_without, _))) in
-            with.iter().zip(&without).enumerate()
-        {
-            if *came == Came::Refused {
-                refusals += 1;
-                // The evidence that refuses has a bound, which ends the refusal.
-                assert!(
-                    matches!(with[index].2, Some(Some(_))),
-                    "refused for good: {steps:?} {with:?}"
-                );
-                break;
-            }
-            assert_eq!(
-                (came, applied),
-                (came_without, applied_without),
-                "differs before any refusal: {steps:?}"
-            );
+        if let Some((_, Came::Refused)) = compare_runs(steps).await {
+            refusals += 1;
         }
     }
     assert!(refusals > 0);
+}
+
+#[tokio::test]
+async fn test_claims_settled_refusal_over_longer_sequences() {
+    use Step::*;
+    let settled_read = [PhoneSettles(true), Read];
+    // Each case and the step the run with the refusal comes to: `None` where it comes to
+    // what the run without it does, all through.
+    let cases: [(Vec<Step>, Option<Came>); 5] = [
+        // Recreated after its evidence passed the bound; its first attempt fails; a second
+        // fresh attempt goes, as the service judges it.
+        (
+            [
+                &settled_read[..],
+                &[
+                    Advance(32 * DAY_MS),
+                    Delete,
+                    AttemptDue,
+                    FailOwn,
+                    AttemptDue,
+                ],
+            ]
+            .concat(),
+            None,
+        ),
+        // An attempt ID of the settled view, used again once the tombstone is gone, is
+        // refused while the evidence is kept.
+        (
+            [&settled_read[..], &[Advance(2 * DAY_MS), Delete, Reuse]].concat(),
+            Some(Came::Refused),
+        ),
+        // Past the bound by the device clock, not by the service time held: the read of a
+        // service time the refusal takes fails, and the batch stays kept.
+        (
+            vec![
+                PhoneSettles(true),
+                Advance(31 * DAY_MS - HOUR),
+                Read,
+                Advance(2 * HOUR),
+                Delete,
+                TimeReadFails,
+                Attempt(Via::Direct),
+            ],
+            Some(Came::Failed("transport".into())),
+        ),
+        // That read raises the alarm that stops the app: nothing is sent.
+        (
+            [
+                &settled_read[..],
+                &[Advance(HOUR), TimeReadGoesBack, Attempt(Via::Direct)],
+            ]
+            .concat(),
+            Some(Came::Failed("alarm".into())),
+        ),
+        // The time the refusal read is kept across a reload.
+        (
+            [
+                &settled_read[..],
+                &[Advance(2 * DAY_MS), Attempt(Via::Direct), Reload],
+            ]
+            .concat(),
+            Some(Came::Refused),
+        ),
+    ];
+    for (steps, expected) in cases {
+        let at = compare_runs(&steps).await;
+        assert_eq!(at.map(|(_, came)| came), expected, "{steps:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_claims_settled_refusal_reads_the_committed_claim_under_a_staged_one() {
+    // A feed page stages an older view of the claim while a claim read of the same page
+    // commits the SETTLED one: the effect's attempt is judged on both.
+    let s = Setup::new();
+    let (app, _) = settled(&s).await;
+    let ns = crate::store::client_namespace(&app.app_id());
+    let key = format!("claim/{}", pubky_dispatch_core::enc::b64(&CLAIM));
+    let mut kept: Value =
+        serde_json::from_slice(&s.w.store.get(&ns, key.as_bytes()).unwrap().unwrap()).unwrap();
+    let mut view = ClaimView::from_value(&kept["d"]["view"]).unwrap();
+    view.status = ClaimStatus::Attempting;
+    view.attempts[0].outcome = pubky_dispatch_core::claims::Outcome::Open;
+    view.attempts[0].resolved_by = None;
+    kept["d"]["view"] = view.to_value();
+    let staged = [crate::store::Write::Put {
+        ns,
+        key: key.into_bytes(),
+        value: serde_json::to_vec(&kept).unwrap(),
+    }];
+    let attempt = ClaimOp::attempt(CLAIM, 2, [7; 16], 3600, None).kind();
+    let refused = app.settled_refusal(&[&attempt], &staged).await.unwrap();
+    assert!(
+        matches!(refused, Some(Refusal::ClaimAlreadySettled { claim_key }) if claim_key == CLAIM),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_claims_settled_refusal_by_the_kept_record() {
+    // The kept record of another claim, as `settled` keeps it, changed one member at a time:
+    // a SETTLED view with no `done` attempt refuses nothing; an early pin (pinned, with no
+    // deadline computed) refuses up to the pin plus the window; a view that doesn't read
+    // fails the send.
+    let s = Setup::new();
+    let (app, deadline) = settled(&s).await;
+    let ns = crate::store::client_namespace(&app.app_id());
+    let kept: Value = serde_json::from_slice(
+        &s.w.store
+            .get(
+                &ns,
+                format!("claim/{}", pubky_dispatch_core::enc::b64(&CLAIM)).as_bytes(),
+            )
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let other = [8; 32];
+    let judge = |kept: Value| {
+        let staged = [crate::store::Write::Put {
+            ns: ns.clone(),
+            key: format!("claim/{}", pubky_dispatch_core::enc::b64(&other)).into_bytes(),
+            value: serde_json::to_vec(&kept).unwrap(),
+        }];
+        let attempt = ClaimOp::attempt(other, 2, [7; 16], 3600, None).kind();
+        let app = &app;
+        async move { app.settled_refusal(&[&attempt], &staged).await }
+    };
+    assert!(judge(kept.clone()).await.unwrap().is_some());
+    let mut failed = kept.clone();
+    let mut view = ClaimView::from_value(&failed["d"]["view"]).unwrap();
+    view.attempts[0].outcome = pubky_dispatch_core::claims::Outcome::Failed;
+    failed["d"]["view"] = view.to_value();
+    assert!(judge(failed).await.unwrap().is_none());
+    let mut early = kept.clone();
+    early["d"]["own_deadline"] = serde_json::to_value(ObligationDeadline::NoDeadline).unwrap();
+    assert_eq!(
+        app.claim_evidence(&CLAIM)
+            .await
+            .unwrap()
+            .unwrap()
+            .keep_until_ms,
+        Some(deadline + RECONCILIATION_MS)
+    );
+    assert!(judge(early.clone()).await.unwrap().is_some());
+    s.w.clock.set_ms(deadline + RECONCILIATION_MS + HOUR);
+    let mut app_later = app;
+    app_later.read_claim(&[99; 32]).await.unwrap();
+    let staged = [crate::store::Write::Put {
+        ns: ns.clone(),
+        key: format!("claim/{}", pubky_dispatch_core::enc::b64(&other)).into_bytes(),
+        value: serde_json::to_vec(&early).unwrap(),
+    }];
+    let attempt = ClaimOp::attempt(other, 2, [7; 16], 3600, None).kind();
+    assert!(
+        app_later
+            .settled_refusal(&[&attempt], &staged)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut broken = kept;
+    broken["d"]["view"] = json!({ "status": 7 });
+    let staged = [crate::store::Write::Put {
+        ns,
+        key: format!("claim/{}", pubky_dispatch_core::enc::b64(&other)).into_bytes(),
+        value: serde_json::to_vec(&broken).unwrap(),
+    }];
+    assert!(
+        app_later
+            .settled_refusal(&[&attempt], &staged)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -9218,13 +9552,28 @@ async fn test_claims_repeated_entry_needs_the_conflict_to_show_it() {
     let me = app.app_id();
     attempt_as(&mut app, CLAIM, 0, ATTEMPT).await;
     let attempting = app.claim_evidence(&CLAIM).await.unwrap().unwrap().view;
-    report_as(&mut app, CLAIM, 1, ATTEMPT, true).await;
-    let settled = app.claim_evidence(&CLAIM).await.unwrap().unwrap().view;
     let conflict = |view: &ClaimView| Fault::Error {
         path: "ops".into(),
         code: ErrorCode::Conflict,
         current: json!({ "claim": view.to_value() }),
     };
+    // The own attempt is held at the step asked for, but the conflict shows another owner.
+    // Asked while the claim is open: once the app keeps it settled, an attempt isn't sent.
+    let mut theirs = attempting.clone();
+    theirs.owner = Some([0x55; 16]);
+    assert_ne!(theirs.owner, Some(me));
+    s.w.dispatch.fail_next(conflict(&theirs));
+    let error = app
+        .write_claim(
+            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Conflict));
+    report_as(&mut app, CLAIM, 1, ATTEMPT, true).await;
+    let settled = app.claim_evidence(&CLAIM).await.unwrap().unwrap().view;
     // The own done is held at the step asked for, but the conflict shows the attempt still
     // open: not that done's outcome.
     let mut open = settled.clone();
@@ -9235,20 +9584,6 @@ async fn test_claims_repeated_entry_needs_the_conflict_to_show_it() {
     let error = app
         .write_claim(
             ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
-            vec![],
-            ObligationDeadline::NoDeadline,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Some(ErrorCode::Conflict));
-    // The own attempt is held at the step asked for, but the conflict shows another owner.
-    let mut theirs = attempting.clone();
-    theirs.owner = Some([0x55; 16]);
-    assert_ne!(theirs.owner, Some(me));
-    s.w.dispatch.fail_next(conflict(&theirs));
-    let error = app
-        .write_claim(
-            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
             vec![],
             ObligationDeadline::NoDeadline,
         )

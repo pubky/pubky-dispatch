@@ -7105,9 +7105,10 @@ async fn kept_attempt_then_settled_elsewhere(
 }
 
 #[tokio::test]
-async fn test_key_change_kept_attempt_on_a_claim_kept_settled_isnt_signed_again() {
-    // `409 stale_generation` shows the batch never applied: signed again it would be a fresh
-    // attempt on a claim the app keeps SETTLED, so it goes unsent (Dispatch wire 6.8).
+async fn test_key_change_kept_attempt_on_a_claim_kept_settled_isnt_sent_again() {
+    // `409 stale_generation` shows the batch never applied: signed again, it is a first
+    // send of a fresh attempt on a claim the app keeps SETTLED, so it goes unsent (Dispatch
+    // wire 6.8).
     let w = World::new();
     let router = Router::of(&w);
     let (mut app, kept, changed) = kept_attempt_then_settled_elsewhere(&w, &router, true).await;
@@ -7119,10 +7120,7 @@ async fn test_key_change_kept_attempt_on_a_claim_kept_settled_isnt_signed_again(
         }
     }
     assert!(
-        !has(&events, |e| matches!(
-            e,
-            AppEvent::KeptBatchSignedAgain { .. }
-        )),
+        has(&events, |e| matches!(e, AppEvent::AttemptDropped { .. })),
         "{events:?}"
     );
     assert!(changed.applied().iter().all(|op| op.body().generation != 2));
@@ -7141,7 +7139,7 @@ async fn test_key_change_kept_attempt_on_a_claim_not_kept_settled_is_signed_agai
     // and sent, as without the refusal; the service answers for the claim.
     let w = World::new();
     let router = Router::of(&w);
-    let (mut app, _, _) = kept_attempt_then_settled_elsewhere(&w, &router, false).await;
+    let (mut app, kept, _) = kept_attempt_then_settled_elsewhere(&w, &router, false).await;
     let mut events = Vec::new();
     for _ in 0..3 {
         match app.receive(None).await {
@@ -7155,6 +7153,15 @@ async fn test_key_change_kept_attempt_on_a_claim_not_kept_settled_is_signed_agai
             AppEvent::KeptBatchSignedAgain { .. }
         )),
         "{events:?}"
+    );
+    // Sent, and refused by the service, which holds the settled claim.
+    let status = app.kept_batch(kept).await.unwrap();
+    assert!(
+        matches!(&status, Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Refused { code },
+            ..
+        }) if code == ErrorCode::Conflict.as_str()),
+        "{status:?} {events:?}"
     );
 }
 
