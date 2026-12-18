@@ -39,28 +39,146 @@ async fn database() -> Option<TestDatabase> {
 }
 
 /// The URL of the test database `name`, on the server `base` names, with `base`'s other
-/// parameters: a `dbname` parameter would name another database, so it is left out.
+/// parameters: a `dbname` parameter, however it is encoded, would name another database, so
+/// it is left out.
 fn child_database_url(base: &str, name: &str) -> String {
-    let (main, query) = base.split_once('?').unwrap_or((base, ""));
-    let authority = main.find("://").expect("a URL") + 3;
-    let server = match main[authority..].find('/') {
-        Some(path) => &main[..authority + path],
-        None => main,
-    };
-    let query: Vec<&str> = query
-        .split('&')
-        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some("dbname"))
+    let mut url = url::Url::parse(base).expect("a database URL");
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "dbname")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect();
-    if query.is_empty() {
-        format!("{server}/{name}")
-    } else {
-        format!("{server}/{name}?{}", query.join("&"))
+    url.set_path(&format!("/{name}"));
+    url.set_query(None);
+    if !kept.is_empty() {
+        url.query_pairs_mut().extend_pairs(kept);
     }
+    url.into()
 }
 
 fn database_url(name: &str) -> String {
     let base = std::env::var(TEST_DATABASE_URL_ENV).expect("test database URL");
     child_database_url(&base, name)
+}
+
+/// `url`, sent to the relay on `port` in plain text, so the relay can read it.
+fn through_relay(url: &str, port: u16) -> String {
+    let mut url = url::Url::parse(url).expect("a database URL");
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| !["sslmode", "host", "hostaddr", "port"].contains(&key.as_ref()))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.set_host(Some("127.0.0.1")).expect("host");
+    url.set_port(Some(port)).expect("port");
+    url.set_query(None);
+    url.query_pairs_mut()
+        .extend_pairs(kept)
+        .append_pair("sslmode", "disable");
+    url.into()
+}
+
+/// A relay to the test database server that counts the `LISTEN` commands sent through it,
+/// `UNLISTEN` aside, and, when asked to, holds back the first one: `held` is notified when it
+/// arrives, and it goes on once `release` is.
+struct ListenRelay {
+    port: u16,
+    listens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    held: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl ListenRelay {
+    fn listens(&self) -> usize {
+        self.listens.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The `LISTEN` commands in `bytes`, `UNLISTEN` aside, that end past `seen`: the bytes before
+/// it were counted with the read before.
+fn listens_in(bytes: &[u8], seen: usize) -> usize {
+    bytes
+        .windows(6)
+        .enumerate()
+        .filter(|(at, word)| {
+            *word == b"LISTEN" && at + 6 > seen && (*at == 0 || bytes[at - 1] != b'N')
+        })
+        .count()
+}
+
+async fn listen_relay(hold_first: bool) -> ListenRelay {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let base = std::env::var(TEST_DATABASE_URL_ENV).expect("test database URL");
+    let base = url::Url::parse(&base).expect("a database URL");
+    let server = (
+        base.host_str().expect("a database host").to_string(),
+        base.port().unwrap_or(5432),
+    );
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = relay.local_addr().expect("address").port();
+    let listens = Arc::new(AtomicUsize::new(0));
+    let held = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let armed = Arc::new(AtomicBool::new(hold_first));
+    let (counted, on_held, on_release) = (listens.clone(), held.clone(), release.clone());
+    tokio::spawn(async move {
+        while let Ok((client, _)) = relay.accept().await {
+            let server = server.clone();
+            let (counted, on_held, on_release, armed) = (
+                counted.clone(),
+                on_held.clone(),
+                on_release.clone(),
+                armed.clone(),
+            );
+            tokio::spawn(async move {
+                let Ok(upstream) =
+                    tokio::net::TcpStream::connect((server.0.as_str(), server.1)).await
+                else {
+                    return;
+                };
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = upstream.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+                });
+                let mut buffer = vec![0u8; 16 * 1024];
+                // The last bytes of the read before, so a command split across reads is seen.
+                let mut tail: Vec<u8> = Vec::new();
+                loop {
+                    let read = match from_client.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => read,
+                    };
+                    let seen = tail.len();
+                    tail.extend_from_slice(&buffer[..read]);
+                    let found = listens_in(&tail, seen);
+                    tail.drain(..tail.len().saturating_sub(7));
+                    if found > 0 {
+                        counted.fetch_add(found, Ordering::SeqCst);
+                        if armed.swap(false, Ordering::SeqCst) {
+                            on_held.notify_one();
+                            on_release.notified().await;
+                        }
+                    }
+                    if to_server.write_all(&buffer[..read]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    ListenRelay {
+        port,
+        listens,
+        held,
+        release,
+    }
 }
 
 /// The API and admin ports the binary logged, once it logged both.
@@ -94,12 +212,15 @@ struct Options {
     piped_stdout: bool,
     /// Its runtime's worker threads, when set.
     worker_threads: Option<usize>,
+    /// It reaches the database through the relay on this port, when set.
+    relay_port: Option<u16>,
 }
 
 const DEFAULT: Options = Options {
     log_filter: "info",
     piped_stdout: false,
     worker_threads: None,
+    relay_port: None,
 };
 
 /// The binary, serving on a test database and a fresh key store.
@@ -147,7 +268,13 @@ impl Running {
         command
             .arg("--config")
             .arg(&config_path)
-            .env("PUBKY_DISPATCH_DATABASE_URL", database_url(db.name()))
+            .env(
+                "PUBKY_DISPATCH_DATABASE_URL",
+                match options.relay_port {
+                    Some(port) => through_relay(&database_url(db.name()), port),
+                    None => database_url(db.name()),
+                },
+            )
             .env(LOG_FILTER_ENV, options.log_filter)
             .stdin(Stdio::null());
         if options.piped_stdout {
@@ -186,18 +313,55 @@ impl Running {
         }
     }
 
-    /// Read the piped log until the binary serves, and keep the pipe open, unread from then on.
+    /// Read the piped log until the binary serves, at most 60 seconds, and keep the pipe
+    /// open, unread from then on.
     fn wait_until_serving_piped(&mut self) -> std::process::ChildStdout {
         let stdout = self.child.stdout.take().expect("piped stdout");
-        let mut lines = std::io::BufReader::new(stdout);
-        let mut log = String::new();
-        loop {
-            let read = std::io::BufRead::read_line(&mut lines, &mut log).expect("log");
-            assert!(read > 0, "the binary closed its log: {log} {}", self.log());
-            if let Some((api, admin)) = logged_ports(&log) {
-                (self.api_port, self.admin_port) = (api, admin);
-                return lines.into_inner();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (served, wait_served) = std::sync::mpsc::channel();
+        let log = captured.clone();
+        std::thread::spawn(move || {
+            let mut lines = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match std::io::BufRead::read_line(&mut lines, &mut line) {
+                    Ok(read) if read > 0 => {}
+                    _ => return,
+                }
+                let Ok(mut log) = log.lock() else { return };
+                log.push_str(&line);
+                if let Some(ports) = logged_ports(&log) {
+                    let _ = served.send((ports, lines.into_inner()));
+                    return;
+                }
             }
+        });
+        match wait_served.recv_timeout(Duration::from_secs(60)) {
+            Ok(((api, admin), stdout)) => {
+                (self.api_port, self.admin_port) = (api, admin);
+                stdout
+            }
+            Err(_) => {
+                let stdout = captured.lock().map(|log| log.clone()).unwrap_or_default();
+                panic!("not serving: {stdout} {}", self.log())
+            }
+        }
+    }
+
+    /// Wait at most 60 seconds until the log holds `text`.
+    async fn wait_for_log(&mut self, text: &str) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !self.log().contains(text) {
+            if let Some(status) = self.child.try_wait().expect("status") {
+                panic!("the binary exited, {status}: {}", self.log());
+            }
+            assert!(
+                Instant::now() < until,
+                "never logged {text}: {}",
+                self.log()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -237,7 +401,10 @@ impl Running {
 /// Lock `erasure_outcomes` on a connection of its own, start the binary, and wait until its
 /// startup waits on the lock, before any listener is up. `ROLLBACK` on the connection
 /// releases it.
-async fn start_on_a_held_table(db: &TestDatabase) -> (sqlx::PgConnection, Running) {
+async fn start_on_a_held_table(
+    db: &TestDatabase,
+    options: &Options,
+) -> (sqlx::PgConnection, Running) {
     let mut holder = sqlx::PgConnection::connect_with(db.options())
         .await
         .expect("connection");
@@ -250,7 +417,7 @@ async fn start_on_a_held_table(db: &TestDatabase) -> (sqlx::PgConnection, Runnin
             .await
             .expect("lock");
     }
-    let mut running = Running::spawn(db, &DEFAULT);
+    let mut running = Running::spawn(db, options);
     let mut watcher = sqlx::PgConnection::connect_with(db.options())
         .await
         .expect("connection");
@@ -367,7 +534,7 @@ async fn test_shutdown_deadline_ends_a_stalled_start() {
     // Startup waits on a table another session holds locked, before any listener is up. The
     // signal still starts the deadline, which ends the process with status 1.
     let Some(db) = database().await else { return };
-    let (mut holder, mut running) = start_on_a_held_table(&db).await;
+    let (mut holder, mut running) = start_on_a_held_table(&db, &DEFAULT).await;
     let (status, took) = running.terminate(DEADLINE + Duration::from_secs(20));
     assert_eq!(status.code(), Some(1), "{}", running.log());
     assert!(took >= DEADLINE - Duration::from_millis(500), "{took:?}");
@@ -381,14 +548,22 @@ async fn test_shutdown_deadline_ends_a_stalled_start() {
     db.drop_database().await.expect("drop");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_shutdown_stop_during_startup_binds_no_listener() {
     // The signal comes while startup waits; then startup can go on. It stops instead of
-    // binding a listener, and the stop is clean.
+    // opening the change listener's connection or binding a listener, and the stop is clean.
     let Some(db) = database().await else { return };
-    let (mut holder, mut running) = start_on_a_held_table(&db).await;
+    let relay = listen_relay(false).await;
+    let (mut holder, mut running) = start_on_a_held_table(
+        &db,
+        &Options {
+            relay_port: Some(relay.port),
+            ..DEFAULT
+        },
+    )
+    .await;
     let sent = running.send_terminate();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    running.wait_for_log("shutting down").await;
     sqlx::query("ROLLBACK")
         .execute(&mut holder)
         .await
@@ -399,7 +574,36 @@ async fn test_shutdown_stop_during_startup_binds_no_listener() {
     assert!(log.contains("shutting down"), "{log}");
     assert!(!log.contains("serving the API"), "{log}");
     assert!(!log.contains("pubky-dispatch started"), "{log}");
+    assert_eq!(relay.listens(), 0, "{log}");
     drop(holder);
+    drop(running);
+    db.drop_database().await.expect("drop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_shutdown_stop_while_listening_for_changes_binds_no_listener() {
+    // The signal comes while startup waits on the change notifications' `LISTEN`, its last
+    // wait; then the `LISTEN` goes on. Startup stops instead of binding a listener.
+    let Some(db) = database().await else { return };
+    let hold = listen_relay(true).await;
+    let mut running = Running::spawn(
+        &db,
+        &Options {
+            relay_port: Some(hold.port),
+            ..DEFAULT
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(60), hold.held.notified())
+        .await
+        .unwrap_or_else(|_| panic!("startup never listened: {}", running.log()));
+    let sent = running.send_terminate();
+    running.wait_for_log("shutting down").await;
+    hold.release.notify_one();
+    let (status, _) = running.wait_for_exit(sent, DEADLINE + Duration::from_secs(20));
+    assert_eq!(status.code(), Some(0), "{}", running.log());
+    let log = running.log();
+    assert!(!log.contains("serving the API"), "{log}");
+    assert!(!log.contains("pubky-dispatch started"), "{log}");
     drop(running);
     db.drop_database().await.expect("drop");
 }
@@ -417,6 +621,7 @@ async fn test_shutdown_deadline_ends_a_stalled_runtime() {
             log_filter: "debug",
             piped_stdout: true,
             worker_threads: Some(1),
+            relay_port: None,
         },
     );
     let _unread = running.wait_until_serving_piped();
@@ -433,12 +638,29 @@ async fn test_shutdown_deadline_ends_a_stalled_runtime() {
 }
 
 #[test]
+fn test_shutdown_relay_counts_listen_split_across_reads_and_not_unlisten() {
+    let query = b"Q\0\0\0\x1fLISTEN \"changes\"\0";
+    assert_eq!(listens_in(query, 0), 1);
+    // Split across two reads, with the last 7 bytes of the first kept: counted once.
+    let (first, second) = query.split_at(9);
+    assert_eq!(listens_in(first, 0), 0);
+    let kept = &first[first.len() - 7..];
+    let joined = [kept, second].concat();
+    assert_eq!(listens_in(&joined, kept.len()), 1);
+    // Counted with the first read, not again with the bytes kept from it.
+    assert_eq!(listens_in(b"\x1fLISTEN", 7), 0);
+    assert_eq!(listens_in(b"Q\0\0\0\x0eUNLISTEN *\0", 0), 0);
+}
+
+#[test]
 fn test_shutdown_child_database_url_names_the_test_database() {
     for base in [
         "postgres://user:secret@db:5432/main",
         "postgres://user:secret@db:5432/main?dbname=other",
         "postgres://user@db/main?sslmode=disable&dbname=other&application_name=tests",
         "postgres://db?dbname=other",
+        "postgres://db/main?db%6Eame=other",
+        "postgres://localhost#local",
     ] {
         let url = child_database_url(base, "named");
         let options: sqlx::postgres::PgConnectOptions = url.parse().expect("a database URL");

@@ -28,6 +28,7 @@ kotlin {
             "RenewalHost.kt",
             "ApprovalHost.kt",
             "UpkeepHost.kt",
+            "RestoreHost.kt",
             "Watchdog.kt",
             "pubky/dispatch/signer/pubky_dispatch_signer_ffi.kt",
         )
