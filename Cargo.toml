@@ -30,6 +30,7 @@ publish = false
 pubky-dispatch-core = { path = "crates/pubky-dispatch-core" }
 pubky-dispatch-client = { path = "crates/pubky-dispatch-client" }
 pubky-dispatch-signer = { path = "crates/pubky-dispatch-signer" }
+pubky-dispatch-store-sqlite = { path = "crates/pubky-dispatch-store-sqlite" }
 pubky-dispatch = { path = "crates/pubky-dispatch" }
 
 axum = "0.8"

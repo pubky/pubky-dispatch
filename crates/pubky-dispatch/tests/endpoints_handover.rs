@@ -3,10 +3,10 @@
 //! version drops it.
 //!
 //! The vectors' Dispatch is at `seq` 41, past what `chain.json` replays here, so their answers
-//! are compared byte for byte but for `Dispatch-Head`, that Dispatch's head, and the response
-//! signature, which covers it: the signature is checked with the vector's service key over
-//! the head this Dispatch sends (Dispatch wire 7.1). Set `PUBKY_DISPATCH_TEST_DATABASE_URL` to run
-//! them; see `store::testing`.
+//! are compared with the vectors except for `Dispatch-Head`, that Dispatch's head, the response
+//! signature, which covers it, and the successful GET's additional `Cache-Control: no-store`.
+//! The signature is checked with the vector's service key over the head this Dispatch sends
+//! (Dispatch wire 7.1). Set `PUBKY_DISPATCH_TEST_DATABASE_URL` to run them; see `store::testing`.
 
 // Test helpers fail the test on any error.
 #![allow(clippy::expect_used, clippy::panic)]
@@ -63,9 +63,9 @@ fn fetch_request() -> Value {
     )
 }
 
-/// The answer to `request` matches the vector byte for byte, its status, body and server
-/// time, but for `Dispatch-Head`, which is the vectors' Dispatch's, and the signature over it,
-/// which verifies with the vector's service key (module doc).
+/// The answer to `request` matches the vector's status, body, server time and expected headers,
+/// except for `Dispatch-Head` and its signature as the module doc describes. The successful GET's
+/// additional `Cache-Control: no-store` is asserted by its caller.
 fn assert_matches_but_the_head(answer: &DispatchResponse, request: &Value, expected: &Value) {
     let name = expected["name"].as_str().expect("name");
     assert_eq!(
@@ -326,6 +326,8 @@ async fn test_handover_vectors_store_and_fetch() {
         &store_request(),
         &http_case("responses", "signer: the hand-over stored for the phone"),
     );
+    // Only a successful read returns the sealed secret, so only it is marked `no-store`.
+    assert_eq!(header_text(&stored, "cache-control"), None);
     let expected = http_case(
         "responses",
         "own app: the hand-over the dispatch stores for the phone",
@@ -342,6 +344,7 @@ async fn test_handover_vectors_store_and_fetch() {
         .await;
     assert_matches_but_the_head(&fetched, &fetch_request(), &expected);
     assert_eq!(fetched.body, phone_body());
+    assert_eq!(header_text(&fetched, "cache-control"), Some("no-store"));
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -356,10 +359,12 @@ async fn test_handover_only_the_target_and_the_signer_read_it() {
     let signer = get(&replay, "signer").await;
     assert_eq!(signer.status, 200);
     assert_eq!(signer.body, phone_body());
+    assert_eq!(header_text(&signer, "cache-control"), Some("no-store"));
     for other in ["wallet", "executor"] {
         let answer = get(&replay, other).await;
         assert_eq!(code_of(&answer), (404, json!("not_found")), "{other}");
         assert!(header_text(&answer, header::HEAD).is_some());
+        assert_eq!(header_text(&answer, "cache-control"), None, "{other}");
     }
     let shop = replay
         .service
