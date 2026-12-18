@@ -2129,6 +2129,62 @@ async fn test_store_stub_hash_at_reads_the_held_stub() {
 }
 
 #[tokio::test]
+async fn test_store_stub_hash_at_reads_a_stub_of_an_earlier_generation_of_the_sequence() {
+    // A key change in place continues the sequence (Dispatch spec 12.5; wire 3.3): a position
+    // taken under generation 3 names the stub chained at its seq under generation 2. A
+    // generation outside the account's sequence, or one before the stub was chained, names
+    // none (Dispatch wire 7.3, Table 1).
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    sqlx::query(
+        "UPDATE accounts SET generation = 3, sequence_from = 2, last_seq = 2 WHERE id = $1",
+    )
+    .bind(ID_A)
+    .execute(&mut conn)
+    .await
+    .expect("continued sequence");
+    for (generation, seq, hash) in [(2i64, 1i64, 1u8), (3, 2, 2)] {
+        sqlx::query(
+            "INSERT INTO chain_items (account_id, generation, seq, item_type, envelope, \
+             chain_hash, server_time_ms) VALUES ($1, $2, $3, 'op', '\\x7b7d', $4, 0)",
+        )
+        .bind(ID_A)
+        .bind(generation)
+        .bind(seq)
+        .bind([hash; 32].as_slice())
+        .execute(&mut conn)
+        .await
+        .expect("chain item");
+    }
+    conn.close().await.expect("close");
+    let store = fx.store();
+    for (generation, seq, hash) in [(3, 1, 1u8), (2, 1, 1), (3, 2, 2)] {
+        assert_eq!(
+            store
+                .stub_hash_at(ID_A, generation, seq)
+                .await
+                .expect("stub"),
+            Some([hash; 32]),
+            "({generation}, {seq})"
+        );
+    }
+    for (generation, seq) in [(2, 2), (1, 1), (4, 1), (3, 3)] {
+        assert_eq!(
+            store
+                .stub_hash_at(ID_A, generation, seq)
+                .await
+                .expect("stub"),
+            None,
+            "({generation}, {seq})"
+        );
+    }
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn test_store_kept_stubs_name_their_own_generation() {
     // After a key change in place the chain holds stubs of more than one generation of the
     // sequence; each kept stub names the generation it was chained under, which a checkpoint
