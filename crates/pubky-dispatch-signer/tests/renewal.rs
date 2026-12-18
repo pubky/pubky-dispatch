@@ -28,7 +28,7 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     Alert, CertChange, Protocol, Protocols, RecordsDiscarded, Refusal, RenewalSkip, ScopeDef,
-    Signer, SignerEnv, SignerError, UserConfirmed,
+    Signer, SignerEnv, SignerError, SignerStatus, UserConfirmed,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -3862,4 +3862,718 @@ async fn test_renewal_resumed_after_local_revocation_of_another_app_still_comple
         after_remove.listed_cert(&id_a),
         after_resume.listed_cert(&id_a)
     );
+}
+
+#[tokio::test]
+async fn test_renewal_lost_reply_then_offline_revoke_closes_then_removes_with_one_revoke() {
+    // A renewal's PUT /identity succeeds at the Dispatch with its reply lost, then the app is
+    // revoked while the Dispatch is unreachable. Resuming must recognise the Dispatch's copy
+    // as its own delivery (never RecordsBehind), raise no RenewalRefused, close the reduction,
+    // and let run_due remove the app cleanly, sending the revocation once.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [21; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let before_renewal_version = world.dispatch.identity_doc().unwrap().version();
+
+    // Lose the PUT /identity answer so the Dispatch holds v+1 while the signer stays at
+    // DeliverStep::BackupWritten.
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    let renewed_version = world.dispatch.identity_doc().unwrap().version();
+    assert_eq!(renewed_version, before_renewal_version + 1);
+
+    // Revoke while the Dispatch is unreachable so the first revoke fails and stays pending.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(!world.dispatch.app(&id).departed);
+
+    // Resuming accepts v+1 from the Dispatch without entering RecordsBehind. The pending
+    // revocation goes to the Dispatch first; the closing the reduction owes follows, before
+    // any publication, delivered and published (Dispatch wire 3.8), so the removal keeps its
+    // cutoff.
+    let requests = world.transport.requests().len();
+    signer.resume().await.unwrap();
+    assert!(!matches!(
+        signer.status(),
+        SignerStatus::RecordsBehind { .. }
+    ));
+    assert!(refused_renewals(&signer).is_empty());
+    assert!(world.dispatch.app(&id).departed);
+    let published_after_resume = world.published().unwrap();
+    assert_eq!(published_after_resume.version(), renewed_version + 1);
+    assert!(
+        renewals(&published_after_resume, &id)
+            .iter()
+            .all(Option::is_some)
+    );
+
+    // run_due revokes the app at the Dispatch, delivers the removal version, and publishes it.
+    signer.run_due().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert!(world.dispatch.app(&id).departed);
+    assert!(refused_renewals(&signer).is_empty());
+    let final_dispatch = world.dispatch.identity_doc().unwrap();
+    assert!(final_dispatch.listed_cert(&id).is_none());
+    assert!(final_dispatch.version() > renewed_version);
+    let final_published = world.published().unwrap();
+    assert_eq!(final_published.version(), final_dispatch.version());
+    assert!(final_published.listed_cert(&id).is_none());
+    // The Dispatch took the revocation in `resume`: `run_due` doesn't send it again.
+    world.assert_request_attempts(requests, "POST", "/revoke", 1);
+}
+
+#[tokio::test]
+async fn test_renewal_lost_reply_then_offline_revoke_with_apps_read_failing_keeps_flow_and_revokes()
+{
+    // Same lost-reply renewal + offline revoke, except GET /apps fails when resuming. The
+    // flow must stay in place, run_due's error path still sends the revocation to the
+    // Dispatch, status never becomes RecordsBehind, and the next run removes the app.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [22; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(!world.dispatch.app(&id).departed);
+
+    // First run_due fails GET /apps during resume's cut-off check; the flow stays in place
+    // so run_due's error path sends POST /apps/{id}/revoke without hitting RecordsBehind.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer.run_due().await.unwrap_err();
+    assert!(world.dispatch.app(&id).departed);
+    assert!(!matches!(
+        signer.status(),
+        SignerStatus::RecordsBehind { .. }
+    ));
+
+    // Next run_due resolves the cut-off delivery and removes the app cleanly.
+    signer.run_due().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_none()
+    );
+    assert!(refused_renewals(&signer).is_empty());
+}
+
+#[tokio::test]
+async fn test_renewal_lost_reply_then_offline_revoke_stops_not_named_on_other_installs_version() {
+    // If another install delivered a newer version by the time the cut-off BackupWritten
+    // delivery resumes, confirm_copy adopts it and stops this install as NotNamed.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [23; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+
+    // Stop at BackupWritten without reaching the Dispatch, then revoke locally while offline.
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+
+    // Another install delivers a newer version to the Dispatch.
+    let other_install = [0x99; 16];
+    let current = world.dispatch.identity_doc().unwrap();
+    let mut next_body = current.body().clone();
+    next_body.version += 1;
+    next_body.signer = other_install;
+    let next_doc = IdentityDoc::sign(&world.key, next_body).unwrap();
+    world.dispatch.deliver_identity(&next_doc).unwrap();
+
+    let err = signer.resume().await.unwrap_err();
+    assert!(matches!(
+        err,
+        SignerError::NotNamed { install } if install == other_install
+    ));
+    assert_eq!(
+        signer.status(),
+        SignerStatus::ManagedBy {
+            install: other_install
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_records_behind_with_pending_revocation_restores_in_place_and_removes_app() {
+    // An install whose records fell behind its own newer version while holding a local
+    // pending revocation (at_dispatch: false) recovers by restoring in place from the
+    // Homeserver backup: the pending revocation survives the restore, reaches the Dispatch,
+    // and the app is removed.
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [24; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+
+    // Snapshot the store before advancing to a newer version (simulating restored old records).
+    let old_store = Arc::new(MemoryStore::new());
+    let ns = signer_namespace(&world.key.public());
+    let rows = store.scan(&ns, b"", None, 1000).unwrap();
+    let mut batch = WriteBatch::new();
+    for (k, v) in rows {
+        batch.put(&ns, k, v).unwrap();
+    }
+    old_store.commit(batch).unwrap();
+
+    // Advance the live signer to a newer version (writing its Homeserver backup).
+    signer.set_record_max_age(Some(86_400)).await.unwrap();
+    drop(signer);
+
+    // Open the behind store and revoke `id`: the revocation is kept locally, the signer
+    // sees its own newer version and stops with RecordsBehind before sending the revocation.
+    let mut behind = Signer::open(world.env(old_store), world.keyring())
+        .await
+        .unwrap();
+    let err = behind
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SignerError::Refused(Refusal::RecordsBehind { .. })
+    ));
+    assert!(!world.dispatch.app(&id).departed);
+    assert!(matches!(
+        behind.status(),
+        SignerStatus::RecordsBehind { .. }
+    ));
+    assert!(behind.alerts().iter().any(|a| {
+        matches!(
+            a,
+            Alert::RevocationPending {
+                app_id,
+                at_dispatch: false,
+            } if *app_id == id
+        )
+    }));
+
+    // Restoring in place keeps the pending revocation and lets run_due revoke and remove it.
+    behind
+        .restore(UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    behind.run_due().await.unwrap();
+    assert_eq!(behind.status(), SignerStatus::Signing);
+    assert!(world.dispatch.app(&id).departed);
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_none()
+    );
+}
+
+/// The message times around a reduction that a revocation follows before its closing: just
+/// before the renewing delivery, and between it and the revocation.
+fn around_the_reduction(reduced_at: u64) -> (u64, u64) {
+    (reduced_at - 1, reduced_at + 30 * 60_000)
+}
+
+/// Check the removal `doc` of `id` as a recipient does (Dispatch wire 3.8 check 5, 5.1 check
+/// 7): the earlier certificate `old` counts for a message accepted before the reduction and
+/// not for one accepted after it, before the revocation; the reduced `new` one counts for both.
+fn assert_removal_keeps_the_cutoff(
+    doc: &IdentityDoc,
+    id: &[u8; 16],
+    old: &[u8; 32],
+    new: &[u8; 32],
+    reduced_at: u64,
+) {
+    let (before, between) = around_the_reduction(reduced_at);
+    assert!(doc.listed_cert(id).is_none());
+    assert!(doc.lists_removed(id));
+    assert_eq!(renewals(doc, id), [Some(reduced_at + CLOCK_TOLERANCE_MS)]);
+    // The revocation came later: `distrust_from` alone would let the message in between count.
+    let removed = doc.body().removed.iter().find(|r| &r.app_id == id).unwrap();
+    assert!(between + CLOCK_TOLERANCE_MS <= removed.distrust_from);
+    assert!(doc.counts_at(id, old, before));
+    assert!(!doc.counts_at(id, old, between));
+    assert!(doc.counts_at(id, new, before));
+    assert!(doc.counts_at(id, new, between));
+}
+
+#[tokio::test]
+async fn test_renewal_a_revocation_after_a_lost_reducing_answer_keeps_the_cutoff() {
+    // A reduction's renewing answer is lost, and an hour later the app is revoked while the
+    // Dispatch is unreachable, before the closing delivery. The removal drops open renewals
+    // and keeps closed ones (Dispatch wire 3.3), so the closing still comes first, at the
+    // renewing delivery's time (Dispatch wire 3.8): a message the app sent in between under
+    // the earlier certificate is refused, and one from before the reduction still counts.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [25; 32]);
+    let prior = world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let old = prior.listed_cert(&id).unwrap();
+    world.clock.advance_ms(DAY_MS);
+    let reduced_at = world.clock.now_ms();
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    let renewing = world.dispatch.identity_doc().unwrap();
+    let new = renewing.listed_cert(&id).unwrap();
+    assert_eq!(renewals(&renewing, &id), [None]);
+
+    world.clock.advance_ms(3_600_000);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(!world.dispatch.app(&id).departed);
+
+    signer.run_due().await.unwrap();
+    assert!(world.dispatch.app(&id).departed);
+    let removal = world.dispatch.identity_doc().unwrap();
+    assert_removal_keeps_the_cutoff(&removal, &id, &old, &new, reduced_at);
+    assert_eq!(world.published().unwrap().signed(), removal.signed());
+    world.assert_no_version_sent_twice();
+}
+
+#[tokio::test]
+async fn test_renewal_a_revocation_before_an_unsent_closing_keeps_the_cutoff() {
+    // The renewing delivery's answer arrives, but the closing is refused, so the closing stays
+    // owed with no flow in progress. An hour later the user revokes the app: the revocation
+    // reaches the Dispatch at once, and a new closing goes before the removal, so the removal
+    // keeps the reduction's cutoff.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [26; 32]);
+    let prior = world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let old = prior.listed_cert(&id).unwrap();
+    world.clock.advance_ms(DAY_MS);
+    let reduced_at = world.clock.now_ms();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 1,
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    let renewing = world.dispatch.identity_doc().unwrap();
+    let new = renewing.listed_cert(&id).unwrap();
+    world.dispatch.fail_next(refusal("/identity"));
+    signer.resume().await.unwrap_err();
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        renewing.signed()
+    );
+    assert_eq!(renewals(&renewing, &id), [None]);
+
+    world.clock.advance_ms(3_600_000);
+    let removal = signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    assert!(world.dispatch.app(&id).departed);
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        removal.signed()
+    );
+    assert_removal_keeps_the_cutoff(&removal, &id, &old, &new, reduced_at);
+    world.assert_no_version_sent_twice();
+}
+
+#[tokio::test]
+async fn test_renewal_lost_extension_answer_is_published_while_the_revocation_is_refused() {
+    // A renewal that only extends the expiry is taken by the Dispatch with its answer lost,
+    // then the app is revoked while the Dispatch is unreachable. Next the Dispatch serves
+    // reads but refuses the revocation. The accepted version is published like any other
+    // (Dispatch wire 3.3 "Deliver, then publish"), and the revocation stays pending until
+    // the Dispatch takes it.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [27; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    world.clock.advance_ms(DAY_MS);
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer
+        .renew(
+            id,
+            CertChange {
+                scopes: None,
+                expires_at: Some(START_MS + 400 * DAY_MS),
+            },
+        )
+        .await
+        .unwrap_err();
+    let renewing = world.dispatch.identity_doc().unwrap();
+    assert_eq!(renewals(&renewing, &id), [None]);
+    assert_ne!(world.published().unwrap().signed(), renewing.signed());
+
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+
+    world.dispatch.fail_next(refusal("/revoke"));
+    let _ = signer.run_due().await;
+    assert!(!world.dispatch.app(&id).departed);
+    assert_eq!(world.published().unwrap().signed(), renewing.signed());
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        renewing.signed()
+    );
+    assert!(signer.alerts().contains(&Alert::RevocationPending {
+        app_id: id,
+        at_dispatch: false,
+    }));
+    assert!(refused_renewals(&signer).is_empty());
+
+    signer.run_due().await.unwrap();
+    assert!(world.dispatch.app(&id).departed);
+    let removal = world.dispatch.identity_doc().unwrap();
+    assert!(removal.listed_cert(&id).is_none());
+    assert!(removal.lists_removed(&id));
+    assert_eq!(world.published().unwrap().signed(), removal.signed());
+    assert_eq!(signer.status(), SignerStatus::Signing);
+}
+
+#[tokio::test]
+async fn test_renewal_a_failing_publication_doesnt_hold_back_a_revoked_apps_closing_or_removal() {
+    // A reduction's renewing answer is lost and the app is revoked offline. The Homeserver
+    // then refuses `identity.json` writes: the revocation, the closing and the removal still
+    // reach the Dispatch, and only publication waits (Dispatch wire 3.3, 3.8; spec 12.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [28; 32]);
+    let prior = world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let old = prior.listed_cert(&id).unwrap();
+    world.clock.advance_ms(DAY_MS);
+    let reduced_at = world.clock.now_ms();
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    let new = world
+        .dispatch
+        .identity_doc()
+        .unwrap()
+        .listed_cert(&id)
+        .unwrap();
+
+    world.clock.advance_ms(3_600_000);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps/".into(),
+        after: 0,
+    });
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+
+    *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.into());
+    let error = signer.run_due().await.unwrap_err();
+    assert!(matches!(error, SignerError::Homeserver(_)), "{error:?}");
+    assert!(world.dispatch.app(&id).departed);
+    let removal = world.dispatch.identity_doc().unwrap();
+    assert_removal_keeps_the_cutoff(&removal, &id, &old, &new, reduced_at);
+
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    signer.run_due().await.unwrap();
+    assert_eq!(world.published().unwrap().signed(), removal.signed());
+}
+
+/// Whether `signer` shows a pending revocation of `id`, and if so with which `at_dispatch`.
+fn revocation_pending(signer: &Signer, id: &[u8; 16]) -> Option<bool> {
+    signer.alerts().iter().find_map(|a| match a {
+        Alert::RevocationPending {
+            app_id,
+            at_dispatch,
+        } if app_id == id => Some(*at_dispatch),
+        _ => None,
+    })
+}
+
+fn unreachable(path: &str) -> DispatchFault {
+    DispatchFault::Unreachable {
+        path: path.into(),
+        after: 0,
+    }
+}
+
+#[tokio::test]
+async fn test_renewal_a_refused_revocation_stays_pending_through_a_run() {
+    // A reduction's answer is lost, and the app is revoked while the Dispatch is unreachable.
+    // In the next run the Dispatch refuses every `POST /revoke`: the app stays listed, served,
+    // with its revocation pending, and nothing in the run takes the refusal for a revocation
+    // done (Dispatch spec 12.2 step 1).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [41; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    world.dispatch.fail_next(unreachable("/apps/"));
+    world.dispatch.fail_next(unreachable("/apps"));
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    // Every send of it in the run.
+    for _ in 0..16 {
+        world.dispatch.fail_next(DispatchFault::Error {
+            path: "/revoke".into(),
+            code: ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+    }
+    let _ = signer.run_due().await;
+    assert!(!world.dispatch.app(&id).departed);
+    assert!(
+        signer
+            .identity_doc()
+            .unwrap()
+            .unwrap()
+            .listed_cert(&id)
+            .is_some()
+    );
+    assert_eq!(revocation_pending(&signer, &id), Some(false));
+}
+
+#[tokio::test]
+async fn test_renewal_a_revocation_the_dispatch_forgot_is_sent_again() {
+    // The Dispatch takes a revocation with its proof, but the removal can't be delivered.
+    // Then the Dispatch forgets the revocation and serves the app again: the next run sends
+    // it again, since its verified list shows the app current (Dispatch spec 12.2 step 1).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [42; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    world.dispatch.fail_next(unreachable("/identity"));
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(world.dispatch.app(&id).departed);
+    world.dispatch.forget_removal(id);
+    for _ in 0..4 {
+        world.dispatch.fail_next(unreachable("/identity"));
+    }
+    let _ = signer.run_due().await;
+    assert!(world.dispatch.app(&id).departed);
+}
+
+#[tokio::test]
+async fn test_renewal_a_finished_revocation_leaves_no_pending_alert() {
+    // The Dispatch takes a revocation, the removal's first delivery fails, and the next run
+    // delivers it: the app is gone from the newest version, and no alert says otherwise.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [43; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    world.dispatch.fail_next(unreachable("/identity"));
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    signer.run_due().await.unwrap();
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_none()
+    );
+    assert_eq!(revocation_pending(&signer, &id), None);
+    signer.run_due().await.unwrap();
+    assert_eq!(revocation_pending(&signer, &id), None);
+}
+
+#[tokio::test]
+async fn test_renewal_a_queued_closing_waits_for_the_revocation() {
+    // A reduction is taken, but its closing's delivery fails and stays in progress. The app
+    // is revoked while the Dispatch is unreachable. Resuming sends the revocation before the
+    // closing: the app is cut off before any version is delivered (Dispatch spec 12.2 step 1).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [44; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    world.clock.advance_ms(DAY_MS);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 1,
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    let renewing = world.dispatch.identity_doc().unwrap();
+    world.dispatch.fail_next(unreachable("/apps/"));
+    world.dispatch.fail_next(unreachable("/apps"));
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(!world.dispatch.app(&id).departed);
+    let requests = world.transport.requests().len();
+    let _ = signer.resume().await;
+    assert!(world.dispatch.app(&id).departed);
+    let sent: Vec<_> = world
+        .transport
+        .requests()
+        .into_iter()
+        .skip(requests)
+        .filter(|r| {
+            (r.method == "POST" && r.path_and_query.ends_with("/revoke"))
+                || (r.method == "PUT" && r.path_and_query.ends_with("/identity"))
+        })
+        .map(|r| r.method)
+        .collect();
+    assert_eq!(sent.first().map(String::as_str), Some("POST"), "{sent:?}");
+    assert_ne!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        renewing.signed()
+    );
+}
+
+/// A reduction of `a` taken and its closing in progress, `a`'s revocation asked for while the
+/// Dispatch couldn't be reached. Returns the signer, `a`'s App ID, and the version before the
+/// reduction and the reduction.
+async fn closing_queued_beside_a_revocation(
+    world: &World,
+) -> (Signer, [u8; 16], IdentityDoc, IdentityDoc) {
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes", "notes_tags"], None, [44; 32]);
+    world.approve(&mut signer, &app).await;
+    let id = app.keys.app_id_bytes();
+    let before = signer.identity_doc().unwrap().unwrap();
+    world.clock.advance_ms(DAY_MS);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 1,
+    });
+    signer.renew(id, reduce(&["notes"])).await.unwrap_err();
+    let renewing = world.dispatch.identity_doc().unwrap();
+    world.dispatch.fail_next(unreachable("/apps/"));
+    world.dispatch.fail_next(unreachable("/apps"));
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    (signer, id, before, renewing)
+}
+
+/// Resuming `signer` while the Dispatch holds `copy` raises an alarm before the closing goes
+/// out, and the closing isn't delivered after it.
+async fn assert_closing_held_by_an_alarm(world: &World, signer: &mut Signer, copy: &IdentityDoc) {
+    world.dispatch.deliver_identity(copy).unwrap();
+    let requests = world.transport.requests().len();
+    let error = signer.resume().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SignerError::Alarm(Alert::Rollback { .. } | Alert::Equivocation { .. })
+        ),
+        "{error:?}"
+    );
+    world.assert_request_attempts(requests, "PUT", "/identity", 0);
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        copy.signed()
+    );
+}
+
+#[tokio::test]
+async fn test_renewal_a_rollback_seen_before_the_closing_holds_it_back() {
+    // The Dispatch went back to the version before the reduction: the read before the
+    // revocation raises a rollback alarm, which ends the flow, and the closing isn't sent.
+    let world = World::new();
+    let (mut signer, _, before, _) = closing_queued_beside_a_revocation(&world).await;
+    assert_closing_held_by_an_alarm(&world, &mut signer, &before).await;
+}
+
+#[tokio::test]
+async fn test_renewal_an_equivocation_seen_before_the_closing_holds_it_back() {
+    // The Dispatch holds another body at the reduction's version: the read before the
+    // revocation raises an equivocation alarm, which ends the flow, and the closing isn't
+    // sent.
+    let world = World::new();
+    let (mut signer, _, _, renewing) = closing_queued_beside_a_revocation(&world).await;
+    let mut body = renewing.body().clone();
+    body.record_max_age = Some(3_600);
+    let forked = IdentityDoc::sign(&world.key, body).unwrap();
+    assert_closing_held_by_an_alarm(&world, &mut signer, &forked).await;
 }

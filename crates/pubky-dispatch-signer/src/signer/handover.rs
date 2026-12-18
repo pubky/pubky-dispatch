@@ -522,7 +522,7 @@ impl Signer {
             // The take-back this install signed lost to the new signer's later version: it
             // stops as one that isn't named, keeping the key (Dispatch wire 3.12).
             if self.take_back_lost(&copy, Source::Dispatch)? {
-                self.named_elsewhere(&copy).await?;
+                self.named_elsewhere(&copy, Source::Dispatch).await?;
             }
             if !open {
                 return Err(Refusal::NothingToTakeBack.into());
@@ -611,7 +611,7 @@ impl Signer {
             .as_ref()
             .is_some_and(|handing| handing.take_back.is_some())
         {
-            return self.named_elsewhere(copy).await;
+            return self.named_elsewhere(copy, Source::Dispatch).await;
         }
         let install = copy.body().signer;
         let mut state = self.state.clone();

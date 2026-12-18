@@ -507,8 +507,20 @@ pub(crate) struct Revoking {
     pub(crate) distrust_from: Option<u64>,
     /// The revocation's time, from the proof of the Dispatch's answer (Dispatch wire 7.4.12).
     pub(crate) revoked_at: Option<u64>,
-    /// Whether the Dispatch answered the revocation, so it serves the app no more.
-    pub(crate) taken: bool,
+    /// The account and generation whose Dispatch answered the revocation; `None` until one
+    /// did. Whether it still counts is [`SignerState::revocation_taken`]'s question.
+    pub(crate) taken_at: Option<TakenAt>,
+}
+
+/// The account, by its origin and original creation, and the generation a request went to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TakenAt {
+    /// The Dispatch origin.
+    pub(crate) origin: String,
+    /// The account's original creation.
+    pub(crate) created: u64,
+    /// The generation of the records' newest version when the request was sent.
+    pub(crate) generation: u64,
 }
 
 /// A full-bundle request the Dispatch refused an answer to, by the time the app asked.
@@ -652,6 +664,69 @@ impl SignerState {
     /// This installation has neither selected an account nor spent a document version.
     pub(crate) fn before_first_version(&self) -> bool {
         self.service.is_none() && self.newest.is_none() && self.signed_through == 0
+    }
+
+    /// The account and generation these records send to now: the Dispatch they name and
+    /// their newest version's generation. `None` while they name no Dispatch or version.
+    pub(crate) fn sending_to(&self) -> Option<TakenAt> {
+        let service = self.service.as_ref()?;
+        let newest = self.newest.as_ref()?;
+        let doc = stored_identity(&newest.doc, &self.identity).ok()?;
+        Some(TakenAt {
+            origin: service.origin.clone(),
+            created: service.created,
+            generation: doc.generation(),
+        })
+    }
+
+    /// Whether the Dispatch these records send to now took the revocation of `app_id`, so it
+    /// serves the app no more: one another account or generation took is sent again
+    /// (Dispatch spec 12.2 step 1, 12.6 step 1).
+    pub(crate) fn revocation_taken(&self, app_id: &[u8; 16]) -> bool {
+        let Some(here) = self.sending_to() else {
+            return false;
+        };
+        self.revoking
+            .iter()
+            .any(|r| &r.app_id == app_id && r.taken_at.as_ref() == Some(&here))
+    }
+
+    /// Bring each [`Alert::RevocationPending`] that says the Dispatch took the revocation in
+    /// line with the Dispatch these records send to now, as after a restore at another
+    /// service or an adopted copy of a later generation. An alert is never dropped here: the
+    /// newest version may be one no Dispatch took yet, as a restore's backup, a key recovery's
+    /// copy or a refused delivery leaves it. Only a version the Dispatch is known to hold
+    /// settles a revocation ([`SignerState::revocations_done_in`]).
+    pub(crate) fn settle_revocation_alerts(&mut self) {
+        let mut alerts = Vec::with_capacity(self.alerts.len());
+        for alert in std::mem::take(&mut self.alerts) {
+            let alert = match alert {
+                Alert::RevocationPending {
+                    app_id,
+                    at_dispatch: true,
+                } if !self.revocation_taken(&app_id) => Alert::RevocationPending {
+                    app_id,
+                    at_dispatch: false,
+                },
+                other => other,
+            };
+            if !alerts.contains(&alert) {
+                alerts.push(alert);
+            }
+        }
+        self.alerts = alerts;
+    }
+
+    /// The Dispatch holds `held`: it answered its delivery with success, or served it as its
+    /// verified copy. A revocation whose app `held` no longer lists is done, so its alerts go
+    /// (Dispatch spec 12.2).
+    pub(crate) fn revocations_done_in(&mut self, held: &IdentityDoc) {
+        self.alerts.retain(|alert| match alert {
+            Alert::RevocationPending { app_id, .. } | Alert::RevocationUnconfirmed { app_id } => {
+                held.listed_cert(app_id).is_some()
+            }
+            _ => true,
+        });
     }
 
     /// The newest document, verified.
