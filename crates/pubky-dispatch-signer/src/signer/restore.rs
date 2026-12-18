@@ -106,7 +106,7 @@ pub(super) fn backup_refused(error: &SignerError) -> bool {
 /// unknown whether a matching backup exists at a party the recovery needs too, so that
 /// answering it can never hold the key holder back (Dispatch spec 12.8): the Homeserver, the
 /// identity key, the store, and the service the recovery enrolls at failing for now. A
-/// service the recovery doesn't use failing is refused as stale before this
+/// backup at a service the recovery doesn't use is refused before any request to it
 /// ([`Signer::restore_records`]).
 fn backup_unknown(error: &SignerError) -> bool {
     match error {
@@ -1046,9 +1046,11 @@ impl Signer {
     /// replace the recovery's as a restore replaces any. A failure that leaves it unknown
     /// whether that backup exists, at a party the recovery needs too, is the error, with
     /// nothing committed. Otherwise the recovery goes on under `confirmed`, as it would with
-    /// no backup: when it may not stop, when local records allow no restore, and when the
-    /// backup is refused, or unreachable at a service the recovery doesn't use, before its
-    /// records replace the recovery's, so a backup never holds the key holder back.
+    /// no backup: when it may not stop, when local records allow no restore, when the backup
+    /// names another service than the one the recovery enrolls at (refused before any
+    /// request to it; a service that changed its key counts as another), and when it is
+    /// refused, or the service holds no copy it matches, before its records replace the
+    /// recovery's, so a backup never holds the key holder back.
     pub(super) async fn restore_or_key_recovery(
         &mut self,
         confirmed: KeyRecoveryConfirmed,
@@ -1091,7 +1093,9 @@ impl Signer {
     /// service or key than the newest copy the install reads, as a backup from before a move
     /// does. The service that copy names failing for now fails the recovery too: that error
     /// is returned, and the restore tried again. Over a key recovery pending on this store,
-    /// the service it enrolls at stands for that copy's.
+    /// only a backup at the service that recovery enrolls at is read, and only once that
+    /// service's copy matches it does it go on to replace the recovery
+    /// ([`Signer::restore_or_key_recovery`]).
     async fn restore_records(
         &mut self,
         local: Option<RestoreLocal>,
@@ -1114,6 +1118,15 @@ impl Signer {
                 .ok_or(Refusal::UnreadableBackup)?,
         };
         let service = view.service();
+        // Over a key recovery pending on this store (Dispatch spec 12.8), a backup at another
+        // service than the one the recovery enrolls at is refused before any request to it:
+        // whatever that service answers, or if it never does, the backup neither replaces
+        // the recovery nor holds it back. At the recovery's own service, every read is at a
+        // party the recovery needs too.
+        let pending = key_confirmed && matches!(self.flow, Some(Flow::KeyRecover { .. }));
+        if pending && !self.key_recovery_at(&service)? {
+            return Err(Refusal::StaleBackup.into());
+        }
         let target = Target {
             origin: &service.origin,
             pinned: Some(service.service_key),
@@ -1126,6 +1139,15 @@ impl Signer {
             .await
         {
             Ok(answer) => answer,
+            // Over the pending recovery, that service failing for now is the error, and the
+            // same call settles it; any other answer refuses the backup, which only a copy
+            // that service holds can let replace the recovery.
+            Err(error) if pending => {
+                if for_now(&error) {
+                    return Err(error.into());
+                }
+                return Err(Refusal::StaleBackup.into());
+            }
             // A backup written mid-recovery names the service the recovery went to, which
             // holds a staged account and no document until it takes that version, or which
             // can't be reached: it shows no copy, so the version is delivered first, and the
@@ -1157,16 +1179,6 @@ impl Signer {
                     None => return Err(error.into()),
                 }
             }
-            // Over a key recovery pending on this store, the service it enrolls at failing
-            // for now fails the recovery too: that error is returned. Any other failure, or
-            // one at a service the recovery doesn't use, which may be gone for good, refuses
-            // the backup (Dispatch spec 12.8).
-            Err(error) if key_confirmed && matches!(self.flow, Some(Flow::KeyRecover { .. })) => {
-                if for_now(&error) && self.key_recovery_at(&service)? {
-                    return Err(error.into());
-                }
-                return Err(Refusal::StaleBackup.into());
-            }
             Err(error) => {
                 if key_confirmed && self.unchecked_backup(&view, &error, local.as_ref()).await? {
                     return Err(Refusal::StaleBackup.into());
@@ -1194,6 +1206,12 @@ impl Signer {
         let first = self
             .check_restore(&view, answer.identity.as_ref(), local.as_ref())
             .await?;
+        // A key recovery pending on this store gives way only to a backup the service's copy
+        // matches, its version or the one it builds on (Dispatch spec 12.8): one the service
+        // holds no copy of goes no further, and the recovery goes on.
+        if first == Some(None) && matches!(self.flow, Some(Flow::KeyRecover { .. })) {
+            return Err(Refusal::StaleBackup.into());
+        }
         // Verified by `check_restore`: the backup's version or the one before it.
         let held = answer
             .identity
