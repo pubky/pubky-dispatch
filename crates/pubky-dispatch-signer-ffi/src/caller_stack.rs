@@ -10,9 +10,9 @@
 
 use crate::test_host::MemoryHost;
 use crate::{
-    HomeserverFailure, HostHomeserver, HostSecret, HostVault,
-    SignerEnvironment, TransportOptions, UserConfirmation, VaultAddOutcome, VaultFailure,
-    create_keyring, open_keyring, protocol, release_owed_locks, shutdown_signers,
+    HomeserverFailure, HostHomeserver, HostSecret, HostVault, SignerEnvironment, TransportOptions,
+    UserConfirmation, VaultAddOutcome, VaultFailure, create_keyring, open_keyring, protocol,
+    release_owed_locks, shutdown_signers,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -128,15 +128,18 @@ impl HostHomeserver for Arc<Home> {
     }
 }
 
-/// What a host holds: an environment, an identity vault with its seed, a store key vault, a
-/// store directory and a host store, each new.
+/// What a host holds: an environment, an identity vault with its seed and a host store, and
+/// for the built-in store a store key vault and a store directory, each new.
 struct Host {
     env: Arc<SignerEnvironment>,
     vault: Vault,
-    key_vault: Vault,
     store: MemoryHost,
-    _dir: tempfile::TempDir,
+    #[cfg(feature = "sqlite-store")]
+    key_vault: Vault,
+    #[cfg(feature = "sqlite-store")]
     store_dir: String,
+    #[cfg(feature = "sqlite-store")]
+    _dir: tempfile::TempDir,
 }
 
 impl Host {
@@ -144,23 +147,26 @@ impl Host {
         protocol::sample().unwrap();
         let home = Arc::new(Home::default());
         let env = SignerEnvironment::new(Box::new(home), TransportOptions::default()).unwrap();
+        #[cfg(feature = "sqlite-store")]
         let dir = tempfile::tempdir().unwrap();
-        let store_dir = dir.path().join("store").to_string_lossy().into_owned();
         Self {
             env,
             vault: Vault::seeded(),
-            key_vault: Vault::default(),
             store: MemoryHost::default(),
+            #[cfg(feature = "sqlite-store")]
+            key_vault: Vault::default(),
+            #[cfg(feature = "sqlite-store")]
+            store_dir: dir.path().join("store").to_string_lossy().into_owned(),
+            #[cfg(feature = "sqlite-store")]
             _dir: dir,
-            store_dir,
         }
     }
 }
 
-/// One export, called as a foreign caller calls it, on a thread of `stack` bytes; with `warm`
-/// the bindings' runtime is built first, as by an earlier call, and the set-up and the
-/// clean-up run out of the measure. An export a host can't reach in this build, or a name
-/// no export has, is `None`.
+/// One export, called as a foreign caller calls it, on a thread of `stack` bytes, in a process
+/// whose runtime isn't built yet unless the export needs a signer first: then the set-up
+/// builds it, and the set-up and the clean-up run out of the measure. An export a host can't
+/// reach in this build, or a name no export has, is `None`.
 fn probe(name: &str, stack: usize) -> Option<()> {
     let host = Host::new();
     let env = host.env.clone();
@@ -265,6 +271,47 @@ fn probe(name: &str, stack: usize) -> Option<()> {
         "release_owed_locks" => measured(Box::new(move || {
             block_on(release_owed_locks(store.boxed())).unwrap();
         })),
+        // The lifecycle a host runs first on its own store, from a process whose runtime
+        // isn't built yet: each call on a thread of its own of `stack` bytes.
+        "host_store_lifecycle" => {
+            let call = |step: &str, work: Box<dyn FnOnce() + Send>| on_thread(step, stack, work);
+            let (first, again, surveying) = (env.clone(), env.clone(), env.clone());
+            let (id, held) = (vault.clone(), store.clone());
+            let signer = on_thread("create_signer", stack, move || {
+                block_on(first.create_signer(id.boxed(), held.boxed(), ORIGIN.into())).unwrap()
+            });
+            call(
+                "shutdown",
+                Box::new(move || block_on(signer.shutdown()).unwrap()),
+            );
+            let (id, held) = (vault.clone(), store.clone());
+            let reopened = on_thread("open_signer", stack, move || {
+                block_on(again.open_signer(id.boxed(), held.boxed())).unwrap()
+            });
+            call(
+                "shutdown",
+                Box::new(move || block_on(reopened.shutdown()).unwrap()),
+            );
+            let (id, fresh) = (vault.clone(), MemoryHost::default());
+            call(
+                "survey_key_recovery_new",
+                Box::new(move || {
+                    drop(block_on(surveying.survey_key_recovery_new(
+                        id.boxed(),
+                        fresh.boxed(),
+                        None,
+                    )));
+                }),
+            );
+            call(
+                "shutdown_signers",
+                Box::new(move || block_on(shutdown_signers(store.boxed())).unwrap()),
+            );
+            call(
+                "open_keyring",
+                Box::new(move || drop(block_on(open_keyring(vault.boxed())).unwrap())),
+            );
+        }
         _ => return sqlite_probe(name, &host, stack),
     }
     Some(())
@@ -484,6 +531,17 @@ fn test_caller_stack_probe() {
     let (name, stack) = asked.split_once('=').unwrap();
     let stack: usize = stack.parse().unwrap();
     probe(name, stack).unwrap_or_else(|| panic!("no probe {name}"));
+}
+
+#[test]
+fn test_caller_stack_host_store_lifecycle_fits_a_swift_worker() {
+    let passed = passes("host_store_lifecycle", SWIFT_WORKER_STACK);
+    assert_eq!(
+        passed,
+        Ok(()),
+        "a host store's lifecycle overflows a {} KiB caller thread",
+        SWIFT_WORKER_STACK / 1024
+    );
 }
 
 #[cfg(feature = "sqlite-store")]
