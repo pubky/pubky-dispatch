@@ -2384,6 +2384,8 @@ async fn test_restore_new_keeps_a_removal_the_backup_no_longer_carries() {
         alert,
         Alert::RevocationPending { app_id, .. } if *app_id == id
     )));
+    // The backup the restore wrote keeps it too.
+    assert!(world.backup().revoked_apps().contains(&id));
 }
 
 #[tokio::test]
