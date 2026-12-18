@@ -86,7 +86,8 @@ pub enum KeptBatchStatus {
         /// whether those earlier bytes applied there can't be told. An `attempt` batch
         /// carried in reconcile mode by a move read to its end is not signed again: it keeps
         /// its earlier bytes and `wire_batch_id`, and `None` here, since the chain shows
-        /// those bytes not applied.
+        /// those bytes not applied. A chain that went on from a checkpoint can't show a
+        /// batch applied behind it, so there the earlier bytes may have applied after all.
         sent_at_ms: Option<u64>,
     },
     /// Applied: what it settles is committed.
@@ -118,7 +119,9 @@ pub enum KeptBatchDrop {
     /// stale_generation` showed the service never applied it, when the app may not sign
     /// an `attempt` in it again; or, holding an `attempt` in reconcile mode, after a move
     /// whose old chain, read to its end, showed it not applied (Dispatch spec 12.4, 12.5
-    /// "Kept batches") ([`super::AppEvent::KeptBatchDropped`]).
+    /// "Kept batches") ([`super::AppEvent::KeptBatchDropped`]). In that last case a chain
+    /// that went on from a checkpoint after its send can't show a batch applied behind
+    /// it: there an operation from it may have run.
     Unsent,
     /// Dropped after a send whose answer can't tell whether it was applied, such as one
     /// past the window in which a resend tells (Dispatch spec 12.5 "Kept batches"): the

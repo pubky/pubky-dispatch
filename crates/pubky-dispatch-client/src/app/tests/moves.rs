@@ -12888,6 +12888,8 @@ async fn settled_claim_survives_pruning(key_change: bool, carried: bool) {
         app.kept_batch(id).await.unwrap(),
         Some(crate::app::KeptBatchStatus::Applied { .. })
     ));
+    app.fresh_service_time().await.unwrap();
+    assert!(app.state.service_time.unwrap().highest_ms >= start + 31 * DAY_MS);
     app.prune_claim_evidence().await.unwrap();
     drop(app);
     let app = w_load(&w, &router).await;
@@ -12951,4 +12953,81 @@ async fn test_resume_settlement_keeps_a_later_orphaned_view() {
     ));
     let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
     assert!(evidence.view.attempts[0].orphaned);
+}
+
+#[tokio::test]
+async fn test_resume_settlement_keeps_a_later_settled_proof() {
+    // Attempts A and B fail and C opens at step 5. This app's `done` for A settles the
+    // claim at step 6, its answer lost; another device's `done` for B settles it again at
+    // step 7 while C stays open, and this app reads it. Past the answer window the batch
+    // settles from the held step-6 proof: the step-7 view and settled proof stay, and the
+    // claim isn't reported changed (Dispatch wire 6.8).
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let other = app_keys("wallet");
+    let (a, b, c) = ([1; 16], [2; 16], [3; 16]);
+    for (step, op) in [
+        (0, ClaimOp::attempt(CLAIM, 0, a, 3600, None)),
+        (1, ClaimOp::failed(CLAIM, 1, a)),
+        (2, ClaimOp::attempt(CLAIM, 2, b, 3600, None)),
+        (3, ClaimOp::failed(CLAIM, 3, b)),
+        (4, ClaimOp::attempt(CLAIM, 4, c, 3600, None)),
+    ] {
+        assert_eq!(op.entry().expected_step, step);
+        w.dispatch.app_op(&other, op.kind()).unwrap();
+    }
+    // Each `done` settles a failed attempt on evidence (Dispatch wire 6.8 row 3).
+    let basis = pubky_dispatch_core::claims::Basis::Evidence;
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new().op(ClaimOp::done(CLAIM, 5, a, basis, Some([5; 32]))
+                .unwrap()
+                .kind()),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    w.dispatch
+        .app_op(
+            &other,
+            ClaimOp::done(CLAIM, 6, b, basis, Some([6; 32]))
+                .unwrap()
+                .kind(),
+        )
+        .unwrap();
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(read.view.step, 7);
+    assert_eq!(
+        read.view.status,
+        pubky_dispatch_core::claims::ClaimStatus::Settled
+    );
+    let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert!(held.settled_proof.is_some());
+    app.take_events();
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    app.resume_batches().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.view.step, 7);
+    assert_eq!(evidence.settled_proof, held.settled_proof);
+    assert!(
+        !app.take_events()
+            .iter()
+            .any(|e| matches!(e, AppEvent::ClaimChanged { .. }))
+    );
 }

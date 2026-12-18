@@ -1904,22 +1904,23 @@ impl App {
             }
         };
         // Applied: an attempt learned of this way isn't carried out on this answer; the
-        // protocol reads its claim (Dispatch spec 12.5 "Kept batches").
-        self.commit_kept_application(id, pending, batch, &proofs)
+        // protocol reads its claim (Dispatch spec 12.5 "Kept batches"). The service just
+        // returned these proofs, so they are not replayed.
+        self.commit_kept_application(id, pending, batch, &proofs, false)
             .await
     }
 
+    /// Commit a kept batch the service applied, by `proofs`: `replayed` exactly when they
+    /// were taken from evidence this app held, never when the service just returned them.
     async fn commit_kept_application(
         &mut self,
         id: &[u8; 16],
         pending: &PendingBatch,
         batch: &Batch,
         proofs: &[TransitionProof],
+        replayed: bool,
     ) -> Result<(), AppError> {
         let mut tx = self.tx()?;
-        // A guarded batch settled so as before; an unguarded one, which only the past-window
-        // resume settles from held evidence, replays its proofs.
-        let replayed = pending.first_send.is_none();
         self.settle_kept_batch_proved(id, pending, batch, proofs, replayed, &mut tx)
             .await?;
         if let Some(chain) = self.state.chain.as_mut() {
@@ -1943,7 +1944,8 @@ impl App {
         let Some(proofs) = self.shared_evidence_proofs(batch).await? else {
             return Ok(false);
         };
-        self.commit_kept_application(id, pending, batch, &proofs)
+        // Taken from evidence this app held: replayed.
+        self.commit_kept_application(id, pending, batch, &proofs, true)
             .await?;
         Ok(true)
     }

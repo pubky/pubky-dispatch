@@ -87,7 +87,9 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   already, the device clock or the service time held, needs no reading. Past it a retry
   would get `409 conflict` once the service dropped its proofs, or be taken as new once it
   forgot the ID (Dispatch wire 6.4 step 5): the effect's entry is parked as uncertain, the
-  batch dropped with its attempts, unsent.
+  batch dropped with its attempts, unsent, unless the signed operations and proofs the app
+  holds from claim and record reads show the whole batch applied: then it settles as
+  applied from them, replayed (below).
 - **A refusal of a batch sent again tells only from the batch ID lookup on** (Dispatch wire
   6.4 step 5). One made before it is about the caller, such as `403 cert_expired`, or about
   these bytes, such as `400`. About the caller, it tells nothing of the batch: a kept effect
@@ -779,9 +781,11 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   switch, since the record and the newest key go in the re-registration. A kept
   `pending/effect` or `opq/<batch_id>` whose batch ID the old chain holds was applied: its
   outcome commits at the switch. So does a sent `opq/` batch past its answer window whose
-  complete signed operations and proofs the app holds from claim and record reads; those
-  replayed proofs keep a claim view the app holds at their step and a known own deadline,
-  as at the past-window resume of a batch with no first-send deadline. Otherwise
+  complete signed operations and proofs the app holds from claim and record reads. Proofs
+  taken from what the app holds are replayed, wherever they settle a batch: a claim view
+  the app holds at their step or later stays, with its settled proof, and so does a known
+  own deadline. Proofs the service just returned, to a send or a resend, are kept as any
+  answer is. Otherwise
   the effect goes, and its entry is read again; a kept `opq/` batch is signed again for the
   new generation, its bytes under a new wire batch ID, still kept under the ID it was first
   kept under, unless it holds an `attempt` in reconcile mode: that one is not signed. Inside
@@ -795,7 +799,8 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   frozen service's `410 moved` keeps them for the switch. A move the app never saw frozen,
   or a key change in place, didn't read the old feed to its end: its kept batches and
   effect stay unchanged and go again first, and the answer decides (original proofs or
-  `409 conflict`: applied; `409 stale_generation`: signed again). Past 30 days less the
+  `409 conflict`: applied; `409 stale_generation`: signed again, or, holding an `attempt`
+  the app may not sign now, dropped unsent). Past 30 days less the
   clock tolerance from when it was kept, at the switch or at any later resend, or with no
   time kept, `409 stale_generation` decides nothing: a batch goes, reported as dropped,
   and an effect's entry is parked in the commit that drops the effect, never applied
@@ -843,7 +848,7 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 | `lc/lists_at` | the service time of the `GET /allow` answer the copy of the lists was last replaced from, written in that commit; absent until the first, after a restore, from the commit that starts a provider loss, which keeps `lc/flag/`, from the commit of a renewal that adds `lists.read`, from the commit of every gap noted (`App::note_deny_gap`, `App::allow_list`'s own commit before it replaces the copy) and from the commit that tells a gap without the list; while it is absent the copy isn't known to be complete, and a read by an app with `lists.read` notes a deny list gap at the cursor (`dgap`), outside a move or a loss in progress, and tells it after the owed calls, the copy taken from the same answer: the copy and the protocol are set from one list. `App::allow_list` commits a gap at the cursor first, then replaces the copy, so whatever stops between them the protocol is owed the list | |
 | `lc/too_large` | the service time of the last `GET /allow` answer whose lists didn't fit one commit, in a commit of its own; while it is less than `LISTS_TOO_LARGE_RETRY_MS` (a day) old by the highest service time verified, which each read's page moves on, a read doesn't note the gap a copy not known complete owes; a gap owed is still told with the lists read for it, which tries the copy once more; `allow_list()` always fetches them; a refresh that fits, a provider change (the commit that switches the service, or that starts a loss), a restore and a renewal that adds `lists.read` remove it | |
 | `invite/<code_hash>` | the code of an invite code the app registered, to show it again | yes |
-| `opq/<batch_id>` | a batch of operations, signed and kept before it is sent, under the batch ID it was first kept under, whatever batch ID its body carries once signed again, with what its answer settles and, from its first send on, when that left (`kept_ms`, absent while never sent): the protocol's local writes, kept in base64 as in `pending/effect`, and the signed messages it puts in the outbox; it goes with its answer or a refusal for good, and stays through anything else, except that one never sent that holds an `attempt` goes unsent, reported as dropped with its attempts, when it would be sent while the app may not attempt (reconcile mode, Dispatch spec 12.4). All of them together take at most `MAX_KEPT_BATCHES_BYTES` (12 MiB), so a provider change carries them in its one commit: `submit_batch` keeps no batch past it, and a record replacement a move or a key change in place would keep with no room left is dropped, of unknown outcome. A record replacement's batch keeps the cursor move its first send carried (`cursor_seq`) | the messages' |
+| `opq/<batch_id>` | a batch of operations, signed and kept before it is sent, under the batch ID it was first kept under, whatever batch ID its body carries once signed again, with what its answer settles and, from its first send on, when that left (`kept_ms`, absent while never sent): the protocol's local writes, kept in base64 as in `pending/effect`, and the signed messages it puts in the outbox; it goes with its answer or a refusal for good, and stays through anything else, except that one holding an `attempt` goes unsent, reported as dropped with its attempts, when it would be sent as a first send, or signed again after `409 stale_generation`, while the app may not attempt (reconcile mode, Dispatch spec 12.4); a move read to its end in reconcile mode keeps such a batch unsigned and as never sent inside its answer window, and drops it uncertain past it. All of them together take at most `MAX_KEPT_BATCHES_BYTES` (12 MiB), so a provider change carries them in its one commit: `submit_batch` keeps no batch past it, and a record replacement a move or a key change in place would keep with no room left is dropped, of unknown outcome. A record replacement's batch keeps the cursor move its first send carried (`cursor_seq`) | the messages' |
 | `opqm/<batch_id>` | the cursor move (`cursor_seq`) of a kept record replacement, written with its `opq/` entry and removed when the batch ends, so the furthest position sent is read without decoding kept batches | |
 | `keptn` | the next creation number of a kept batch (`queued_n` in `opq/`, written in the commit that keeps the batch): kept batches go in that order, whether sent before or not, so no write overtakes an earlier one. A write sends at most one kept batch again before its own (`KEPT_RESENDS_PER_WRITE`); with more kept, its own is kept unsent behind them (`Refusal::KeptBatchesAhead`) | |
 | `kb/<batch_id>` | the end of a batch kept under `opq/`, written in the commit that applies or drops it: when (app clock), applied or dropped and why (refused for good with its code, dropped never sent, or dropped once sent, uncertain), and the `msg_id`s and attempts it named; `App::kept_batch` answers it until `SENT_RETENTION_MS` (30 days) from that time, and the next `flush_outbox` after forgets it with `kbt/` and the `kbm/` and `kba/` entries still naming it | |

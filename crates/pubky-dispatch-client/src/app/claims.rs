@@ -1302,8 +1302,9 @@ impl App {
     /// Keep a claim entry, its proof's view and the deadline it came with. A `replayed`
     /// entry, an earlier answer's proof held from claim reads, is older than what the app may
     /// hold since: it replaces only a view of an earlier step, or none, so one held at its
-    /// step stays with its flags (`orphaned` as of that later answer), and it sets the own
-    /// deadline only where none is known (Dispatch wire 6.8).
+    /// step stays with its flags (`orphaned` as of that later answer), its settled proof
+    /// moves only with the view, and it sets the own deadline only where none is known
+    /// (Dispatch wire 6.8).
     async fn keep_entry(
         &mut self,
         entry: &ClaimEntry,
@@ -1343,7 +1344,8 @@ impl App {
         if !preserve_settled && newer {
             kept.view = view.to_value();
         }
-        if view.status == ClaimStatus::Settled {
+        // A replayed proof moves the settled proof with the view, or not at all.
+        if view.status == ClaimStatus::Settled && (!replayed || newer) {
             kept.settled_proof = Some(proof.signed().clone());
         }
         // Raised when what the app holds changed: an entry it already kept, met again (a
