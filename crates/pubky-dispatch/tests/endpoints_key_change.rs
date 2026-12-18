@@ -226,13 +226,65 @@ fn seqs(page: &Value) -> Vec<u64> {
 }
 
 /// alice serving at generation 1 with the vectors' chain through the phone's revocation:
-/// records, a claim, retained batch proofs and an inbox entry, all of generation 1. The
-/// service key and the time after.
+/// records, a claim, retained batch proofs and the `seq` an inbox entry takes (no entry:
+/// [`unread_entry_at`] keeps one there), all of generation 1. The service key and the time
+/// after.
 async fn serving(replay: &Replay) -> ([u8; 32], u64) {
     replay_chain_through_revoke(replay).await;
     let at = replay.clock.now_ms() + 60_000;
     set_time(&replay.clock, &rfc3339(at));
     (service_public(replay), at)
+}
+
+/// An unread inbox entry for the wallet at `seq`, a `seq` given out for it (the fixture's
+/// seq 5): kept as an append keeps one (Dispatch wire 7.4.3).
+async fn unread_entry_at(replay: &Replay, seq: u64) {
+    let keys = vectors("keys.json");
+    let wallet: [u8; 16] = hex::decode(
+        app(&keys, "wallet")["app_id_bytes_hex"]
+            .as_str()
+            .expect("hex"),
+    )
+    .expect("hex")
+    .try_into()
+    .expect("16 bytes");
+    let cert = held(replay).await.signed().clone();
+    let envelope = vec![7u8; 64];
+    let mut txn = replay
+        .db
+        .store()
+        .begin(&alice_id())
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.add_entry(&pubky_dispatch::store::NewEntry {
+        seq,
+        entry_id: [5; 16],
+        sender: [6; 32],
+        sender_app: [7; 16],
+        cert: &cert,
+        accepted_at_ms: replay.clock.now_ms(),
+        envelope: &envelope,
+        envelope_hash: *blake3::hash(&envelope).as_bytes(),
+        targets: &[wallet],
+        invite_code_hash: None,
+        answer: b"{}",
+        quota_bytes: 64,
+    })
+    .await
+    .expect("entry");
+    txn.commit().await.expect("commit");
+}
+
+/// The `seq`s of a feed page's inbox entries.
+fn entry_seqs(page: &Value) -> Vec<u64> {
+    page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["type"] == "entry")
+        .map(|item| item["seq"].as_u64().expect("seq"))
+        .collect()
 }
 
 #[tokio::test]
@@ -241,11 +293,13 @@ async fn test_key_change_continues_the_sequence_under_the_new_key() {
         return;
     };
     let (outgoing, at) = serving(&replay).await;
+    unread_entry_at(&replay, 5).await;
     let before = held(&replay).await;
     let chain_before = chain(&replay).await;
     let page_before = feed(&replay, "1:0", &outgoing, at).await;
-    // Every chain item the wallet reads, of generation 1.
-    assert_eq!(seqs(&page_before), [1, 2, 3, 4, 6, 7, 8, 9]);
+    // Every item the wallet reads, of generation 1: the chain's and the unread entry at 5.
+    assert_eq!(seqs(&page_before), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(entry_seqs(&page_before), [5]);
     let last_seq: i64 = query(&replay, "SELECT last_seq FROM accounts WHERE id = $1").await;
 
     let incoming = replay.change_service_key(Limits::default());
@@ -338,6 +392,16 @@ async fn test_key_change_continues_the_sequence_under_the_new_key() {
     let mut expected = seqs(&page_before);
     expected.push(u64::try_from(last_seq + 1).expect("seq"));
     assert_eq!(seqs(&page), expected);
+    assert_eq!(entry_seqs(&page), [5]);
+    assert_eq!(entry_seqs(&feed(&replay, "2:4", &incoming, at).await), [5]);
+    assert_eq!(
+        query::<i64>(
+            &replay,
+            "SELECT count(*) FROM inbox_entries WHERE account_id = $1 AND generation = 1"
+        )
+        .await,
+        1
+    );
     assert_eq!(
         seqs(&feed(&replay, "1:4", &incoming, at).await),
         seqs(&feed(&replay, "2:4", &incoming, at).await)
@@ -706,6 +770,19 @@ async fn test_key_change_first_document_names_the_staged_accounts_key() {
     replay.db.drop_database().await.expect("drop");
 }
 
+/// Until a feed read is held, waiting on the account's changes: what a delivery made after
+/// this wakes (Dispatch wire 7.4.4). Fails after 10 seconds.
+async fn held_read_waits(replay: &Replay) {
+    let started = std::time::Instant::now();
+    while replay.service.changes().waiting() == 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "no read held"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn test_key_change_long_poll_across_the_change_answers_under_the_new_key() {
     // A read held while the signer's key change is taken answers as the account stands
@@ -720,8 +797,9 @@ async fn test_key_change_long_poll_across_the_change_answers_under_the_new_key()
     assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
     let (stop, task) = listen(&replay).await;
     let after = format!("1:{last_seq}");
+    let started = std::time::Instant::now();
     let ((answer, sent), ()) = tokio::join!(poll(&replay, &after, 10, at), async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        held_read_waits(&replay).await;
         let (changed, _) = deliver(
             &replay,
             key_change(&before, incoming, Some(outgoing)),
@@ -737,6 +815,9 @@ async fn test_key_change_long_poll_across_the_change_answers_under_the_new_key()
         seqs(&json_of(&answer)),
         [u64::try_from(last_seq + 1).expect("seq")]
     );
+    // Woken by the change, not by the end of its wait.
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(replay.service.changes().waiting(), 0);
     let _ = stop.send(());
     task.await.expect("listener");
     replay.db.drop_database().await.expect("drop");
@@ -757,8 +838,9 @@ async fn test_key_change_long_poll_refused_after_a_recovery_answers_under_the_ne
     assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
     let (stop, task) = listen(&replay).await;
     let after = format!("1:{last_seq}");
+    let started = std::time::Instant::now();
     let ((answer, sent), ()) = tokio::join!(poll(&replay, &after, 10, at), async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        held_read_waits(&replay).await;
         let loss = next_version(&before, |body| {
             body.generation = 2;
             body.recovery_from = Some(1);
@@ -771,6 +853,8 @@ async fn test_key_change_long_poll_refused_after_a_recovery_answers_under_the_ne
     assert!(header_text(&answer, pubky_dispatch_core::http::header::HEAD).is_none());
     assert!(signed_with(&answer, &incoming, &sent));
     assert!(!signed_with(&answer, &outgoing, &sent));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(replay.service.changes().waiting(), 0);
     let _ = stop.send(());
     task.await.expect("listener");
     replay.db.drop_database().await.expect("drop");
