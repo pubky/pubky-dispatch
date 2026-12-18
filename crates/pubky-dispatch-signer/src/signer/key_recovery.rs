@@ -589,9 +589,10 @@ impl Signer {
     /// the recovery's own survey is read, as the recovery reads it. When it is the survey
     /// `confirmed` binds and shows the backup matching the service's copy, for the same
     /// account, the backup is restored from in the recovery's place, as a first enrollment
-    /// takes one: losing nothing, whatever `confirmed` drops, and keeping what the survey
-    /// keeps removed and from when; failing to take it is the error, and the recovery doesn't
-    /// run in its place. Otherwise the recovery goes on under `confirmed` with that survey,
+    /// takes one: losing nothing, whatever `confirmed` drops, and keeping the removals and
+    /// earliest times of the sources it can verify, as any restore keeps them
+    /// ([`Signer::take_backup_over_recovery`]); failing to take it is the error, and the
+    /// recovery doesn't run in its place. Otherwise the recovery goes on under `confirmed` with that survey,
     /// which it doesn't read twice. A read that may pass on the same call is the error, with
     /// nothing of `confirmed` kept.
     pub(super) async fn restore_or_key_recovery(
@@ -670,10 +671,13 @@ impl Signer {
             }
             Held::Unusable => return Ok(None),
         };
-        // The backup is taken as it is: the restore keeps the removals of the sources it can
-        // verify, judged against the backup's own version (`keeping_verified_removals`). The
-        // recovery's survey also takes App IDs the service alone shows removed, judged against
-        // the service's copy; those never revoke an app the backup lists.
+        // How the takeover and the recovery differ: both take the removals and earliest times
+        // of the verified sources by one rule, `verified_removals`, but the takeover judges
+        // them against the backup's own version, through the restore's
+        // `keeping_verified_removals`, the service's copy among the sources. It never takes the
+        // App IDs the service alone shows removed, nor a listed app whose certificate the
+        // survey didn't find: those are the recovery's, sized to its enrollment, and the
+        // backup holds every certificate it lists.
         let answer = plan.answer.clone();
         let restored = Box::pin(self.restore_from_copy(view, answer, local, None, None)).await?;
         if self.state.revoking.is_empty() {

@@ -1015,7 +1015,8 @@ impl Signer {
     /// ([`Signer::survey_key_recovery`]), and such a recovery in progress goes on with it; a
     /// backup the Dispatch's copy matches is restored from as without it. Over a recovery in
     /// progress, that backup is restored from in its place when the recovery's own survey is
-    /// the one confirmed and shows it matching, keeping what that survey keeps removed.
+    /// the one confirmed and shows it matching, keeping every removal and earliest time a
+    /// source it can verify shows, as any restore keeps them.
     pub async fn restore(&mut self, confirmed: impl Into<RestoreConfirmed>) -> Result<IdentityDoc> {
         self.refresh().await?;
         let key = confirmed.into().0;
