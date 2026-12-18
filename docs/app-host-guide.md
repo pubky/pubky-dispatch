@@ -293,7 +293,7 @@ Keep the local batch ID returned in `AppError::Kept`. Look it up with `kept_batc
 | Case | What happened and what to do |
 |---|---|
 | `AppError::Kept` | The call's own batch is saved, possibly still unsent. Show pending, save its ID and read again. Building a replacement could apply the same work twice. |
-| `AppError::Ahead` | An older batch could not be settled first. Nothing from this new write was kept or sent. Call `receive` to let the client try the older batch first. When the client reaches a sent batch whose answer window has closed, it drops that batch. Check the outcome before deciding whether the new write is still needed. |
+| `AppError::Ahead` | An older batch could not be settled first. Nothing from this new write was kept or sent. Call `receive` to let the client try the older batch first. When the client reaches a sent batch whose answer window has closed, it settles it as applied when the signed operations and proofs it holds from claim and record reads show it applied, and otherwise drops it. Check the outcome before deciding whether the new write is still needed. |
 | `Refusal::KeptBatchesAhead` | Earlier saved batches still need to go first. Inside a kept error, this call's batch is already queued behind them. Let reads drain the queue. The count and oldest ID can help diagnose a delay. |
 | `KeptBatchStatus::Kept` | The batch is still outstanding. `wire_batch_id` names its current bytes. An absent send stamp means those bytes are unsent. If the client reseals record writes after `409 stale_epoch`, the original ID shows the dropped batch. Track the new local ID if the replacement is kept. |
 | `KeptBatchStatus::Applied` | The client has committed the batch's outcome. Use its local effects and stop retrying. |

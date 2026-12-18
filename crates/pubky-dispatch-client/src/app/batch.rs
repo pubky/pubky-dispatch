@@ -1236,7 +1236,7 @@ impl App {
         let reason = KeptBatchDrop::Refused {
             code: code.as_str().to_owned(),
         };
-        self.end_dropped_holds(id, pending, None, &mut tx).await?;
+        self.end_dropped_holds(id, pending, &mut tx).await?;
         self.end_kept_batch(id, pending, Ended::Dropped(reason), &mut tx)?;
         let to = self.batch_owners(pending);
         self.keep_duty_for(
@@ -1426,7 +1426,7 @@ impl App {
                         code: code.as_str().to_owned(),
                     };
                     let mut tx = self.tx()?;
-                    self.end_dropped_holds(id, pending, None, &mut tx).await?;
+                    self.end_dropped_holds(id, pending, &mut tx).await?;
                     self.end_kept_batch(id, pending, Ended::Dropped(reason), &mut tx)?;
                     self.commit(tx).await?;
                 }
@@ -1664,23 +1664,16 @@ impl App {
         &self,
         batch_id: &[u8; 16],
         pending: &PendingBatch,
-        retained: Option<&[([u8; 16], PendingBatch)]>,
         tx: &mut super::state::Tx,
     ) -> Result<(), AppError> {
         // A batch that queued no message holds none.
         if pending.queued.is_empty() {
             return Ok(());
         }
-        let owned;
-        let retained = match retained {
-            Some(retained) => retained,
-            None => {
-                owned = self.kept_batches().await?;
-                &owned
-            }
-        };
-        let others: Vec<&PendingBatch> = retained
-            .iter()
+        let others: Vec<PendingBatch> = self
+            .kept_batches()
+            .await?
+            .into_iter()
             .filter(|(id, _)| id != batch_id && tx.pending_state(&pending_key(id)) != Some(false))
             .map(|(_, other)| other)
             .collect();
@@ -1913,12 +1906,8 @@ impl App {
         proofs: &[TransitionProof],
     ) -> Result<(), AppError> {
         let mut tx = self.tx()?;
-        for (index, op) in batch.ops().iter().enumerate() {
-            self.settle_op(op, proofs.get(index), pending, &mut tx)
-                .await?;
-        }
-        self.settle_kept_writes(pending, &mut tx).await?;
-        self.end_kept_batch(id, pending, Ended::Applied, &mut tx)?;
+        self.settle_kept_batch_proved(id, pending, batch, proofs, &mut tx)
+            .await?;
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
         }
@@ -1937,8 +1926,23 @@ impl App {
         pending: &PendingBatch,
         batch: &Batch,
     ) -> Result<bool, AppError> {
-        let Some(generation) = super::batch_generation(batch) else {
+        let Some(proofs) = self.shared_evidence_proofs(batch).await? else {
             return Ok(false);
+        };
+        self.commit_kept_application(id, pending, batch, &proofs)
+            .await?;
+        Ok(true)
+    }
+
+    /// The proofs that show the old service applied the complete batch, bound to its
+    /// operations, from the signed operations and proofs held after claim and record reads;
+    /// `None` when they don't show it ([`App::settle_from_shared_evidence`]).
+    pub(super) async fn shared_evidence_proofs(
+        &self,
+        batch: &Batch,
+    ) -> Result<Option<Vec<TransitionProof>>, AppError> {
+        let Some(generation) = super::batch_generation(batch) else {
+            return Ok(None);
         };
         let identity = self.identity();
         let writer = self.app_id();
@@ -1949,10 +1953,10 @@ impl App {
                 || body.generation != generation
                 || !matches!(body.kind, OpKind::RecordPut(_) | OpKind::Claim(_))
         }) {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(service) = self.service_key_of(generation).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let evidence = self.shared_evidence().await?;
         let signed: Option<Vec<_>> = batch
@@ -1968,12 +1972,12 @@ impl App {
             })
             .collect();
         let Some(signed) = signed else {
-            return Ok(false);
+            return Ok(None);
         };
         let Ok(proofs) =
             pubky_dispatch_core::chain::bind_answer(batch.ops(), &signed, &service, &identity)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let mut previous: Option<&TransitionProof> = None;
         for (op, proof) in batch.ops().iter().zip(&proofs) {
@@ -1983,18 +1987,18 @@ impl App {
                     || prev.body().chain.chain_hash != stub.prev_chain_hash
                     || prev.envelope().server_time > stub.server_time
             }) {
-                return Ok(false);
+                return Ok(None);
             }
             previous = Some(proof);
             if op.body().conditions.iter().any(|condition| matches!(
                 condition, Condition::ServerTimeIn { start, end }
                     if start.is_some_and(|at| stub.server_time < at) || end.is_some_and(|at| stub.server_time >= at)
             )) {
-                return Ok(false);
+                return Ok(None);
             }
             if let OpKind::Claim(fields) = &op.body().kind {
                 let Ok(entry) = fields.check() else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if matches!(entry.kind, EntryKind::Attempt { .. })
                     && pubky_dispatch_core::chain::check_attempt_proof(
@@ -2002,13 +2006,11 @@ impl App {
                     )
                     .is_err()
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
-        self.commit_kept_application(id, pending, batch, &proofs)
-            .await?;
-        Ok(true)
+        Ok(Some(proofs))
     }
 
     /// A kept batch the old service applied, though its answer was lost: what it settles
@@ -2027,6 +2029,22 @@ impl App {
             } else {
                 self.settle_op(op, None, pending, tx).await?;
             }
+        }
+        self.settle_kept_writes(pending, tx).await?;
+        self.end_kept_batch(id, pending, Ended::Applied, tx)
+    }
+
+    /// A kept batch `proofs` show the service applied: what it settles, into `tx`.
+    pub(super) async fn settle_kept_batch_proved(
+        &mut self,
+        id: &[u8; 16],
+        pending: &PendingBatch,
+        batch: &Batch,
+        proofs: &[TransitionProof],
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        for (index, op) in batch.ops().iter().enumerate() {
+            self.settle_op(op, proofs.get(index), pending, tx).await?;
         }
         self.settle_kept_writes(pending, tx).await?;
         self.end_kept_batch(id, pending, Ended::Applied, tx)
