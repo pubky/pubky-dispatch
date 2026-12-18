@@ -1190,15 +1190,23 @@ impl Signer {
     }
 
     fn apply_earlier_distrust(state: &SignerState, body: &mut IdentityBody) {
-        // A removed app's earlier time a recovery with the key alone found is taken: it only
-        // ever trusts the app less (Dispatch spec 12.8).
+        // A removed app's earlier time is taken, whichever version is built: one a recovery
+        // with the key alone found, and one the user picked in a revocation asked for again
+        // once the version removing the app was signed. It only ever trusts the app less
+        // (Dispatch spec 12.2, 12.8).
         for removed in &mut body.removed {
-            if let Some(earlier) = state
+            let found = state
                 .earlier_distrust
                 .iter()
-                .find(|e| e.app_id == removed.app_id)
-            {
-                removed.distrust_from = removed.distrust_from.min(earlier.distrust_from);
+                .filter(|e| e.app_id == removed.app_id)
+                .map(|e| e.distrust_from);
+            let picked = state
+                .revoking
+                .iter()
+                .filter(|r| r.app_id == removed.app_id)
+                .filter_map(|r| r.distrust_from);
+            if let Some(earliest) = found.chain(picked).min() {
+                removed.distrust_from = removed.distrust_from.min(earliest);
             }
         }
     }

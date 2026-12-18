@@ -90,7 +90,8 @@ impl Signer {
     ///
     /// As [`Signer::set_record_max_age`] before anything is sealed; [`Refusal::ClosingOwed`]
     /// while a reduction's closing delivery is owed; [`Refusal::RevocationOwed`] while a
-    /// revocation's version isn't delivered; [`Refusal::NotListed`] when the newest
+    /// revocation's version isn't delivered, or an earlier time the user picked to distrust a
+    /// removed app from isn't in a version yet; [`Refusal::NotListed`] when the newest
     /// version doesn't list the app; [`Refusal::TargetNotCurrent`] when the Dispatch doesn't
     /// show it current, or it is being revoked; then the Dispatch's error, the hand-over kept
     /// and sent again by [`Signer::resume`].
@@ -102,15 +103,18 @@ impl Signer {
         if !self.owed()?.is_empty() {
             return Err(Refusal::ClosingOwed.into());
         }
-        // A revocation whose version isn't delivered: the app is still listed. One that only
-        // owes its record's deletion is in the sealed records as a tombstone, and the new
-        // signer owes that deletion again from them.
+        // A revocation whose version isn't delivered: the app is still listed. So is an earlier
+        // time the user picked that no version carries yet: the sealed records carry picks only
+        // for listed apps, so the new signer would never learn it. One that only owes its
+        // record's deletion is in the sealed records as a tombstone, and the new signer owes
+        // that deletion again from them (Dispatch spec 12.2, Dispatch wire 3.12).
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
         if self
             .state
             .revoking
             .iter()
             .any(|r| newest.listed_cert(&r.app_id).is_some())
+            || !super::revocation::earlier_picks(&self.state, &newest).is_empty()
         {
             return Err(Refusal::RevocationOwed.into());
         }

@@ -298,9 +298,11 @@ pub enum Refusal {
     /// `identity.json` lists for it (Dispatch wire 3.12, 7.4.17).
     #[error("refused: the hand-over's target isn't current")]
     TargetNotCurrent,
-    /// A revocation is asked for whose version isn't delivered yet: no hand-over until it is.
+    /// A revocation is asked for whose version isn't delivered yet, or an earlier time the user
+    /// picked to distrust a removed app from isn't in a version yet: no hand-over until it is.
     /// The hand-over carries the records, not a revocation in progress, so one the Dispatch
-    /// hadn't taken would never be sent (Dispatch spec 12.2, Dispatch wire 3.12).
+    /// hadn't taken would never be sent, nor that time kept (Dispatch spec 12.2, Dispatch wire
+    /// 3.12). [`crate::Signer::run_due`] completes either.
     #[error("refused: a revocation is owed")]
     RevocationOwed,
     /// A reduction's closing delivery is owed: no hand-over until it is made (Dispatch wire
