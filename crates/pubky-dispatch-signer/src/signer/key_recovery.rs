@@ -1728,7 +1728,7 @@ impl Signer {
         let versions = seen
             .iter()
             .map(IdentityDoc::version)
-            .fold(found.kept.spent_through(), u64::max);
+            .fold(found.kept.signed_through, u64::max);
         // The answer of the service holding the base, else of the first that answered, with
         // the revocations and departures every service shows: none of them is dropped.
         let holding = reads

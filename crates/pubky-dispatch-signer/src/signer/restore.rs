@@ -187,7 +187,7 @@ impl RestoreLocal {
             None => [KeptCopy::Unusable, KeptCopy::Unusable],
         };
         let mut local = Self {
-            signed_through: state.as_ref().map(SignerState::spent_through),
+            signed_through: state.as_ref().map(|state| state.signed_through),
             epoch_through: state.as_ref().map(|state| state.epoch_through),
             state,
             copies,
