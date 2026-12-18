@@ -421,7 +421,26 @@ impl App {
             tx.delete(&key.local_key())?;
             return Ok(());
         }
-        let applies = self.after_list_observations(position, full, previous)?;
+        let applies = match self.after_list_observations(position, full, previous) {
+            // An own write an import showed applied in an earlier generation, which nothing
+            // the app holds orders: it is the app's last word on the key, but a later write
+            // the app hasn't seen may have changed it. The copy takes it, a kept peer as
+            // unverified (it shows and a move doesn't keep it again, but it doesn't admit),
+            // and is no longer known complete: a list read is owed, which an app with
+            // `lists.read` makes at a read once any move's comparison of the lists is done
+            // (Dispatch spec 7, 8.3, 12.5 "Kept batches" and step 4).
+            Err(_) if matches!(placement, ListPlacement::Generation(g) if g < self.state.meta.generation) =>
+            {
+                tx.delete(super::admission::LISTS_AT)?;
+                if let (ListKey::Kept(_), true) = (key, present) {
+                    let unverified = super::admission::observations::RESTORED_KEPT.to_vec();
+                    tx.put_raw(&key.local_key(), unverified)?;
+                    return Ok(());
+                }
+                true
+            }
+            result => result?,
+        };
         // A removal seen at the new service is left out of a provider loss's owed list upload
         // even when a complete read already covers it: the read took the lists as they were
         // then, and the upload must not put the entry back. Leaving out only narrows (Dispatch

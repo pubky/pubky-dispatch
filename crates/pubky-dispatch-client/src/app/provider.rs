@@ -1840,9 +1840,12 @@ impl App {
         // Batches kept from an earlier pass go first, so the lists are compared after them.
         self.resume_batches().await?;
         let result = self.client.allow().await;
+        // Only a refusal for good ends the comparison unread. Any other failure, `429` and
+        // `503` included, leaves the move to compare again at the next read, with the copy
+        // it compares kept as it is.
         let held = match self.take(result).await {
             Ok(held) => held,
-            Err(AppError::Dispatch(_)) => return Ok(()),
+            Err(error) if super::error::refused_for_good(&error).is_some() => return Ok(()),
             Err(error) => return Err(error),
         };
         let copy = self.lists_copy().await?;
