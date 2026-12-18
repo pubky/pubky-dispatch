@@ -1517,7 +1517,7 @@ impl App {
                 && !answer_decides(pending.kept_ms)
                 && let Some(proofs) = self.shared_evidence_proofs(&kept).await?
             {
-                self.settle_kept_batch_proved(&id, &pending, &kept, &proofs, true, tx)
+                self.settle_replayed_batch(&id, &pending, &kept, &proofs, tx)
                     .await?;
                 events.push(AppEvent::KeptBatchApplied { batch_id: id });
                 continue;

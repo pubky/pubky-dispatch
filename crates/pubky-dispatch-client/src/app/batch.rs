@@ -1034,18 +1034,15 @@ impl App {
             }
             if past {
                 // The answer can't decide any more, but complete signed evidence of the
-                // batch's application, kept from claim and record reads, still does. A batch
-                // with a first-send deadline settles so as any answer is kept; one without
-                // replays the held proofs ([`App::keep_entry`]).
+                // batch's application, kept from claim and record reads, still does.
                 if pending.first_send.is_some()
-                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch, false))
-                        .await?
+                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch)).await?
                 {
                     continue;
                 }
+                // One without a first-send deadline replays the held proofs.
                 if pending.first_send.is_none()
-                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch, true))
-                        .await?
+                    && Box::pin(self.replay_shared_evidence(&id, &pending, &batch)).await?
                 {
                     continue;
                 }
@@ -1081,8 +1078,7 @@ impl App {
                                 | crate::error::TransportError::FirstSendUnavailable
                         )
                     )
-                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch, false))
-                        .await?
+                    && Box::pin(self.settle_from_shared_evidence(&id, &pending, &batch)).await?
                 {
                     continue;
                 }
@@ -1561,7 +1557,12 @@ impl App {
                 let Some(proof) = proof else {
                     return Ok(());
                 };
-                let deadline = pending.deadline_of(&fields.claim_key);
+                let claim_key = b64(&fields.claim_key);
+                let deadline = pending
+                    .deadlines
+                    .iter()
+                    .find(|(key, _)| *key == claim_key)
+                    .map(|(_, deadline)| *deadline);
                 self.keep_claim_proof(op, proof, deadline, false, tx)
                     .await?;
             }
@@ -1917,24 +1918,24 @@ impl App {
         };
         // Applied: an attempt learned of this way isn't carried out on this answer; the
         // protocol reads its claim (Dispatch spec 12.5 "Kept batches").
-        self.commit_kept_application(id, pending, batch, &proofs, false)
+        self.commit_kept_application(id, pending, batch, &proofs)
             .await
     }
 
-    /// Commit a kept batch the service applied, by `proofs`, `replayed` only where an
-    /// unguarded batch past its answer window settles from evidence this app held
-    /// ([`App::keep_entry`]).
     async fn commit_kept_application(
         &mut self,
         id: &[u8; 16],
         pending: &PendingBatch,
         batch: &Batch,
         proofs: &[TransitionProof],
-        replayed: bool,
     ) -> Result<(), AppError> {
         let mut tx = self.tx()?;
-        self.settle_kept_batch_proved(id, pending, batch, proofs, replayed, &mut tx)
-            .await?;
+        for (index, op) in batch.ops().iter().enumerate() {
+            self.settle_op(op, proofs.get(index), pending, &mut tx)
+                .await?;
+        }
+        self.settle_kept_writes(pending, &mut tx).await?;
+        self.end_kept_batch(id, pending, Ended::Applied, &mut tx)?;
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
         }
@@ -1952,13 +1953,35 @@ impl App {
         id: &[u8; 16],
         pending: &PendingBatch,
         batch: &Batch,
-        replayed: bool,
     ) -> Result<bool, AppError> {
         let Some(proofs) = self.shared_evidence_proofs(batch).await? else {
             return Ok(false);
         };
-        self.commit_kept_application(id, pending, batch, &proofs, replayed)
+        self.commit_kept_application(id, pending, batch, &proofs)
             .await?;
+        Ok(true)
+    }
+
+    /// As [`App::settle_from_shared_evidence`], for a batch with no first-send deadline past
+    /// its answer window: the held proofs are replayed ([`App::settle_replayed_batch`]).
+    async fn replay_shared_evidence(
+        &mut self,
+        id: &[u8; 16],
+        pending: &PendingBatch,
+        batch: &Batch,
+    ) -> Result<bool, AppError> {
+        let Some(proofs) = self.shared_evidence_proofs(batch).await? else {
+            return Ok(false);
+        };
+        let mut tx = self.tx()?;
+        self.settle_replayed_batch(id, pending, batch, &proofs, &mut tx)
+            .await?;
+        if let Some(chain) = self.state.chain.as_mut() {
+            chain.write(&mut tx)?;
+        }
+        self.commit(tx).await?;
+        self.events
+            .push(AppEvent::KeptBatchApplied { batch_id: *id });
         Ok(true)
     }
 
@@ -2062,20 +2085,19 @@ impl App {
         self.end_kept_batch(id, pending, Ended::Applied, tx)
     }
 
-    /// A kept batch `proofs` show the service applied: what it settles, into `tx`.
-    pub(super) async fn settle_kept_batch_proved(
+    /// A kept batch that proofs held from claim and record reads show applied: what it
+    /// settles, into `tx`, its claim proofs replayed, so they keep what the app holds
+    /// from since their answer ([`App::keep_entry`]).
+    pub(super) async fn settle_replayed_batch(
         &mut self,
         id: &[u8; 16],
         pending: &PendingBatch,
         batch: &Batch,
         proofs: &[TransitionProof],
-        replayed: bool,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         for (index, op) in batch.ops().iter().enumerate() {
-            // A replayed claim proof keeps what the app holds from since its answer.
-            if replayed
-                && let OpKind::Claim(fields) = &op.body().kind
+            if let OpKind::Claim(fields) = &op.body().kind
                 && let Some(proof) = proofs.get(index)
             {
                 let deadline = pending.deadline_of(&fields.claim_key);
