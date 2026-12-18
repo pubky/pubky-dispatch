@@ -23,6 +23,11 @@ hash, but a review it accepts keeps a full copy: the `ReviewedApp` holds it unti
 the review or the handle is dropped, also after its signer is shut down, and it is wiped then. A
 refused review keeps none. The host's own array is untouched: the host clears it.
 
+The keys of an app taking the identity over (`SignerEnvironment.receiveHandOver` and
+`resumeTakeOver`) are a secret too. They cross only as what the host's `appKeysVault` loads: 64
+bytes, the app's 32-byte signing seed then its 32-byte bundle secret. The bindings only read that
+vault and wipe what it loaded once the keys are built.
+
 A handle is used only through its own methods, which the bindings guard against a handle the
 host closed. `prepare-bindings.py` refuses generated Kotlin in which an exported object isn't on
 its list, or in which a listed one is lowered on its way to Rust: as an argument, or inside a
@@ -66,23 +71,46 @@ is being handed over can leave that result allocated until the process ends: the
 (UniFFI 0.29.5) frees the call without taking the result it had ready. For `createKeyring` and
 `openKeyring` that result is a keyring and its hold on the host's vault object. It holds no
 secret, the identity stays in the vault, and opening it again gives a working keyring. For
-`createSigner`, `openSigner`, the restores and `recover` or `recoverOverUnusable` of a
-`NewKeyRecovery` it is a signer, which holds the store's records, and a cancelled
+`createSigner`, `openSigner`, the restores, `receiveHandOver`, `resumeTakeOver` and `recover` or
+`recoverOverUnusable` of a `NewKeyRecovery` it is a signer, which holds the store's records, and a cancelled
 `surveyKeyRecoveryNew` may still hold them while it ends: the host ends it with
 `shutdownSigners(store)`, or `shutdownSqliteSigners(storeDir)` on the built-in store, which shuts
 down every signer the process holds open on that store, with or without a handle. A host doesn't
 cancel these calls. Swift waits for a call's answer.
 
+## Handing the identity over
+
+The old signer calls `Signer.handOverTo(toApp, confirmation)` to seal its records to an app the
+identity lists and store the hand-over at the Dispatch, then signs nothing but its abort or a
+take-back until the hand-over ends (Dispatch spec 12.8, Dispatch wire 3.12):
+
+- `resume` sends a hand-over whose answer was lost again, and finds when it has taken effect: the
+  key and the records are deleted, and every call answers `SignerFfiError.HandedOver`;
+- `Signer.abortHandOver(confirmation)` ends it while the Dispatch still holds the version handed
+  over, and answers `HandOverAbortOutcome.Aborted` or, when the new signer won first,
+  `SucceededBy`;
+- `Signer.takeBack(confirmation)` takes the identity back from a new signer that won but was
+  lost before it proved it holds the key (`RefusalKind.SuccessorUnproven`).
+
+The new install calls `SignerEnvironment.receiveHandOver(vault, store, appKeysVault, app)` with an
+empty identity vault and the app's public facts (`ReceivingAppInfo`). The identity secret goes
+into the vault only once its first delivery has won. When a failure interrupts it, the take-over
+stays in the store, and `SignerEnvironment.resumeTakeOver(vault, store, appKeysVault, identity)`
+goes on with it. Both answer `TakeOverError`: `AppKeys` for the app-keys vault, and `Failed` with
+the `SignerFfiError` any other call would give.
+
 ## Optional built-in SQLite store
 
 Enabling the `sqlite-store` Cargo feature compiles in `pubky-dispatch-store-sqlite` and exports
-seven additional entry points so hosts do not have to implement `HostStore` themselves:
+nine additional entry points so hosts do not have to implement `HostStore` themselves:
 
 - `SignerEnvironment.createSignerSqlite(vault, storeDir, storeKeyVault, origin)`
 - `SignerEnvironment.openSignerSqlite(vault, storeDir, storeKeyVault)`
 - `SignerEnvironment.restoreSignerSqlite(vault, storeDir, storeKeyVault, confirmation)`
 - `SignerEnvironment.restoreSignerOverUnusableSqlite(vault, storeDir, storeKeyVault, confirmation)`
 - `SignerEnvironment.surveyKeyRecoveryNewSqlite(vault, storeDir, storeKeyVault, origin)`
+- `SignerEnvironment.receiveHandOverSqlite(vault, storeDir, storeKeyVault, appKeysVault, app)`
+- `SignerEnvironment.resumeTakeOverSqlite(vault, storeDir, storeKeyVault, appKeysVault, identity)`
 - `shutdownSqliteSigners(storeDir)`
 - `checkpointSqliteStore(storeDir, storeKeyVault)`
 

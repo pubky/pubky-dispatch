@@ -5,20 +5,22 @@ use crate::environment_fixtures::{SAMPLE_EXTRA_PATH, SAMPLE_PAIRED_PATH};
 use crate::key_recovery::Environment;
 use crate::signer::{Opener, bind_signer};
 use crate::{
-    AuthRequestInfo, HostHomeserver, HostStore, HostVault, NewKeyRecovery,
-    RecordsDiscardedConfirmation, SignedDocView, Signer, SignerFfiError, UserConfirmation,
-    protocol, restore,
+    AuthRequestInfo, HostHomeserver, HostStore, HostVault, NewKeyRecovery, ReceivingAppInfo,
+    RecordsDiscardedConfirmation, SignedDocView, Signer, SignerFfiError, TakeOverError,
+    UserConfirmation, hand_over, protocol, restore,
 };
 use pubky_dispatch_client::{
     clock::{Clock, TestClock},
     store::StoreHandle,
-    testing::{Fault, START_MS, ScriptedDispatch},
+    testing::{DISPATCH_ORIGIN, Fault, START_MS, ScriptedDispatch},
     transport::{HttpConfig, MockTransport},
 };
 use pubky_dispatch_core::{
     keys::{AppKeys, IdentityKey},
     ops::OpKind,
-    records::{AppRecord, AppRecordBody, AppRequest, AppRequestBody, AuthRequest, app_record_path},
+    records::{
+        AppCert, AppRecord, AppRecordBody, AppRequest, AppRequestBody, AuthRequest, app_record_path,
+    },
 };
 use pubky_dispatch_signer::{Homeserver, IdentitySecret, Protocols, SignerEnv};
 use std::{
@@ -30,6 +32,9 @@ use zeroize::Zeroize;
 
 const ENROLL: &str = "/v1/enroll";
 
+/// A joined app's App ID and the certificate it joined with (Dispatch spec 12.1 step 2).
+type JoinedApp = ([u8; 16], AppCert);
+
 /// An in-memory service where the identity has no account until it enrolls (Dispatch wire 7.4.1).
 #[derive(uniffi::Object)]
 pub struct FixtureService {
@@ -38,7 +43,7 @@ pub struct FixtureService {
     clock: Arc<TestClock>,
     homeserver: Arc<dyn Homeserver>,
     protocols: Protocols,
-    joined: Arc<Mutex<Vec<[u8; 16]>>>,
+    joined: Arc<Mutex<Vec<JoinedApp>>>,
 }
 
 impl fmt::Debug for FixtureService {
@@ -236,7 +241,119 @@ impl FixtureService {
         }
         let signer = self.create_signer(vault, store, origin).await?;
         signer.resume().await?;
-        let mut ids = Vec::with_capacity(usize::try_from(apps).unwrap_or(0));
+        self.join_apps(&signer, apps).await?;
+        Ok(signer)
+    }
+
+    /// The App IDs joined by [`FixtureService::create_signer_with_joined_apps`], in approval
+    /// order (Dispatch spec 12.1).
+    pub fn joined_app_ids(&self) -> Vec<Vec<u8>> {
+        self.joined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, _)| id.to_vec())
+            .collect()
+    }
+
+    /// The public facts the joined app `index` takes the identity over with, at this service
+    /// (Dispatch wire 3.12). Its keys are fixed test keys, which no production build has:
+    /// the 32 bytes `10 + index` then the 32 bytes `50 + index`, what the host's app-keys
+    /// vault holds for it.
+    pub fn joined_app_receiving(&self, index: u32) -> Result<ReceivingAppInfo, SignerFfiError> {
+        let joined = self.joined.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, cert) = usize::try_from(index)
+            .ok()
+            .and_then(|at| joined.get(at))
+            .ok_or_else(|| SignerFfiError::InvalidInput {
+                reason: "no joined app at that index".into(),
+            })?;
+        Ok(ReceivingAppInfo {
+            identity: cert.identity().to_vec(),
+            certificate: cert.signed().clone().into(),
+            origin: DISPATCH_ORIGIN.to_owned(),
+            service_key: self.service.service_key().to_vec(),
+        })
+    }
+
+    /// [`crate::SignerEnvironment::receive_hand_over`] at the scripted service.
+    pub async fn receive_hand_over(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        app_keys_vault: Box<dyn HostVault>,
+        app: ReceivingAppInfo,
+    ) -> Result<Arc<Signer>, TakeOverError> {
+        let call = hand_over::receiving(app, app_keys_vault).await?;
+        hand_over::bind_receiving(|handle| self.signer_env(handle), store, vault, call).await
+    }
+
+    /// [`crate::SignerEnvironment::resume_take_over`] at the scripted service.
+    pub async fn resume_take_over(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        app_keys_vault: Box<dyn HostVault>,
+        identity: Vec<u8>,
+    ) -> Result<Arc<Signer>, TakeOverError> {
+        let call = hand_over::resuming(identity, app_keys_vault).await?;
+        hand_over::bind_receiving(|handle| self.signer_env(handle), store, vault, call).await
+    }
+
+    /// The service stores the next hand-over and its answer is lost (Dispatch wire 7.4.17).
+    pub fn lose_next_hand_over_answer(&self) {
+        self.service.fail_next(Fault::LoseAnswer {
+            path: "/handover".into(),
+        });
+    }
+
+    /// The service takes the next delivery of `identity.json` and its answer is lost
+    /// (Dispatch wire 7.4.2).
+    pub fn lose_next_identity_answer(&self) {
+        self.service.fail_next(Fault::LoseAnswer {
+            path: "/identity".into(),
+        });
+    }
+
+    /// Mark `app_id` as departed at this service, as `POST /apps/{app_id}/leave` does
+    /// (Dispatch wire 7.4.12).
+    pub fn app_leave(&self, app_id: Vec<u8>) -> Result<(), SignerFfiError> {
+        let id: [u8; 16] =
+            app_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| SignerFfiError::InvalidInput {
+                    reason: "an app ID must be 16 bytes".into(),
+                })?;
+        self.service
+            .leave(id)
+            .map_err(|_| SignerFfiError::InvalidInput {
+                reason: "fixture app leave failed".into(),
+            })
+    }
+
+    /// Record a pending full-bundle request for `app_id` at this service, as
+    /// `POST /apps/{app_id}/keys` does (Dispatch wire 7.4.11).
+    pub fn request_full_bundle(&self, app_id: Vec<u8>) -> Result<(), SignerFfiError> {
+        let id: [u8; 16] =
+            app_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| SignerFfiError::InvalidInput {
+                    reason: "an app ID must be 16 bytes".into(),
+                })?;
+        self.service.request_full_bundle(id);
+        Ok(())
+    }
+}
+
+impl FixtureService {
+    /// Approve `apps` distinct sample apps of fixed test keys on the enrolled `signer` and
+    /// deliver each app's record at this service, so every app is joined (Dispatch spec
+    /// 12.1 step 2). The keys of app `index` are the 32 bytes `10 + index` then the 32 bytes
+    /// `50 + index`.
+    pub(crate) async fn join_apps(&self, signer: &Signer, apps: u32) -> Result<(), SignerFfiError> {
+        let mut joined = Vec::with_capacity(usize::try_from(apps).unwrap_or(0));
         for index in 0..apps {
             let tag = u8::try_from(index).unwrap_or(0);
             let keys = AppKeys::from_secrets([10 + tag; 32], [50 + tag; 32]);
@@ -286,51 +403,9 @@ impl FixtureService {
                 .map_err(|_| SignerFfiError::InvalidInput {
                     reason: "fixture app record delivery failed".into(),
                 })?;
-            ids.push(app_id);
+            joined.push((app_id, cert));
         }
-        *self.joined.lock().unwrap_or_else(PoisonError::into_inner) = ids;
-        Ok(signer)
-    }
-
-    /// The App IDs joined by [`FixtureService::create_signer_with_joined_apps`], in approval
-    /// order (Dispatch spec 12.1).
-    pub fn joined_app_ids(&self) -> Vec<Vec<u8>> {
-        self.joined
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|id| id.to_vec())
-            .collect()
-    }
-
-    /// Mark `app_id` as departed at this service, as `POST /apps/{app_id}/leave` does
-    /// (Dispatch wire 7.4.12).
-    pub fn app_leave(&self, app_id: Vec<u8>) -> Result<(), SignerFfiError> {
-        let id: [u8; 16] =
-            app_id
-                .as_slice()
-                .try_into()
-                .map_err(|_| SignerFfiError::InvalidInput {
-                    reason: "an app ID must be 16 bytes".into(),
-                })?;
-        self.service
-            .leave(id)
-            .map_err(|_| SignerFfiError::InvalidInput {
-                reason: "fixture app leave failed".into(),
-            })
-    }
-
-    /// Record a pending full-bundle request for `app_id` at this service, as
-    /// `POST /apps/{app_id}/keys` does (Dispatch wire 7.4.11).
-    pub fn request_full_bundle(&self, app_id: Vec<u8>) -> Result<(), SignerFfiError> {
-        let id: [u8; 16] =
-            app_id
-                .as_slice()
-                .try_into()
-                .map_err(|_| SignerFfiError::InvalidInput {
-                    reason: "an app ID must be 16 bytes".into(),
-                })?;
-        self.service.request_full_bundle(id);
+        *self.joined.lock().unwrap_or_else(PoisonError::into_inner) = joined;
         Ok(())
     }
 }

@@ -569,6 +569,26 @@ pub(crate) trait StoreCall: Send + 'static {
     /// The native call, on the store `env` holds, with the key `keyring` holds.
     fn run(self, env: SignerEnv, keyring: IdentityKeyring) -> SignerWork<'static, Self::Native>;
 
+    /// The key the call runs with, from the host's `vault`: by default the keyring of the
+    /// key the vault holds ([`keyring_for`]). A vault read: called on the call's own thread.
+    fn call_key(&self, vault: Box<dyn HostVault>) -> Result<CallKey, SignerFfiError>
+    where
+        Self: Sized,
+    {
+        keyring_for(self, vault).map(CallKey::Keyring)
+    }
+
+    /// The native call with `key`: by default [`StoreCall::run`] with its keyring.
+    fn run_with(self, env: SignerEnv, key: CallKey) -> SignerWork<'static, Self::Native>
+    where
+        Self: Sized,
+    {
+        match key {
+            CallKey::Keyring(keyring) => self.run(env, keyring),
+            CallKey::Receiving(_) => Box::pin(async { Err(key_not_held()) }),
+        }
+    }
+
     /// Let go of what the native call gave, unused.
     #[cfg(feature = "sqlite-store")]
     fn discard(native: Self::Native) -> Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -583,6 +603,34 @@ pub(crate) trait StoreCall: Send + 'static {
     /// What a survey read, which this call acts on: none for a call no survey leads to.
     fn surveyed(&self) -> Option<&Surveyed> {
         None
+    }
+}
+
+/// The key a store call runs with (Dispatch spec 13.3).
+pub(crate) enum CallKey {
+    /// The keyring of the key the host's vault holds.
+    Keyring(IdentityKeyring),
+    /// A take-over's: the identity's vault, empty until the take-over has won (Dispatch wire
+    /// 3.12). The receiving app's keys, which open the identity secret from the hand-over,
+    /// travel with the call.
+    Receiving(crate::hand_over::ReceivingKey),
+}
+
+impl CallKey {
+    /// The identity's public key.
+    #[cfg(feature = "sqlite-store")]
+    pub(crate) fn public_key(&self) -> [u8; 32] {
+        match self {
+            Self::Keyring(keyring) => keyring.public_key(),
+            Self::Receiving(key) => key.identity,
+        }
+    }
+}
+
+/// A call that runs only with a keyring was given none (Dispatch spec 13.3).
+fn key_not_held() -> SignerFfiError {
+    SignerFfiError::Unknown {
+        reason: "the call needs the identity key".into(),
     }
 }
 
@@ -747,9 +795,11 @@ async fn open_native<C: StoreCall>(
     let waiter = stop.clone();
     let opened = runtime::run_call_unless(
         async move {
-            let keyring = keyring_for(&call, vault).map_err(|failure| stop.or_closed(failure))?;
+            let key = call
+                .call_key(vault)
+                .map_err(|failure| stop.or_closed(failure))?;
             stop.check()?;
-            stop.unless_asked(call.run(env, keyring)).await
+            stop.unless_asked(call.run_with(env, key)).await
         },
         async move { waiter.asked().await },
     );

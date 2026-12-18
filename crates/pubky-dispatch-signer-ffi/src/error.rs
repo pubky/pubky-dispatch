@@ -199,6 +199,43 @@ impl std::fmt::Debug for SignerFfiError {
     }
 }
 
+/// Why receiving a hand-over, or resuming a take-over, failed (Dispatch wire 3.12): the
+/// receiving app's keys, or a failure every other signer call reports too. It carries no key
+/// material and no inner error's text.
+// It carries the call's error by value, as every export returns it: the bindings copy it
+// into the host's error at once, and can't take it boxed.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, thiserror::Error, uniffi::Error)]
+pub enum TakeOverError {
+    /// The receiving app's keys or the host's vault that holds them failed, never the
+    /// identity's (Dispatch spec 3.1): `Missing` for an empty vault, `Malformed` for keys
+    /// that aren't 64 bytes, `Mismatch` for keys that aren't the certificate's app's, and
+    /// `Vault` for a vault that failed. Nothing was sent, and the store wasn't touched.
+    #[error("app keys: {kind:?}")]
+    AppKeys {
+        /// Which key failure (Dispatch spec 3.1).
+        kind: KeyFailure,
+    },
+    /// Any other failure, as every other signer call reports it (Dispatch spec 4.3).
+    #[error("{error}")]
+    Failed {
+        /// The failure (Dispatch spec 4.3).
+        error: SignerFfiError,
+    },
+}
+
+impl std::fmt::Debug for TakeOverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl From<SignerFfiError> for TakeOverError {
+    fn from(error: SignerFfiError) -> Self {
+        Self::Failed { error }
+    }
+}
+
 /// The identity key's failures (the signer's `KeyError`, Dispatch spec 3.1). What to do for
 /// each: [signer host guide, 2.2 The key vault](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#22-the-key-vault).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
