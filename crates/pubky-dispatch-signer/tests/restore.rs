@@ -2711,3 +2711,49 @@ async fn test_restore_in_place_owes_a_removal_again_until_the_service_takes_it()
         removed_again(&world, &mut signer, removal, &b).await;
     }
 }
+
+#[tokio::test]
+async fn test_restore_stopped_after_its_commit_keeps_a_removal_found_on_resume() {
+    // A restore on a new store stops right after its commit, before it signs the version
+    // naming this install. The Homeserver then shows an older copy, another install's,
+    // removing `a`. Resumed, the install keeps that removal before it signs: `a` is pending
+    // again, kept in the backup it writes, and removed from the time that copy shows.
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+    let world = World::new();
+    let (mut old, _) = world.enrolled().await;
+    let (a, b) = two_joined(&world, &mut old).await;
+    let id = a.keys.app_id_bytes();
+    let doc = old.identity_doc().unwrap().unwrap();
+    drop(old);
+    let memory = Arc::new(MemoryStore::new());
+    let faulty: Arc<dyn StateStore> =
+        Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(1)));
+    Signer::restore_new(world.env(faulty), world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    let at = START_MS - 3_600_000;
+    let mut body = doc.body().clone();
+    body.version -= 1;
+    body.signer = [7; 16];
+    body.apps.retain(|app| app.app_id != id);
+    body.removed.push(RemovedApp {
+        app_id: id,
+        distrust_from: at,
+    });
+    let older = IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    signer.resume().await.unwrap();
+    assert!(signer.identity_doc().unwrap().unwrap().version() > doc.version());
+    assert!(world.backup().revoked_apps().contains(&id));
+    let removal = RemovedApp {
+        app_id: id,
+        distrust_from: at,
+    };
+    removed_again(&world, &mut signer, removal, &b).await;
+    assert!(world.backup().revoked_apps().contains(&id));
+}

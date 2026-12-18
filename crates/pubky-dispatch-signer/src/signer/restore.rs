@@ -822,7 +822,9 @@ impl Signer {
         if current.identity.as_ref() != Some(doc.signed()) {
             return Err(SignerError::Alarm(held));
         }
-        self.check_published_restore_doc(doc, None).await?;
+        self.check_published_restore_doc(doc, None)
+            .await?
+            .keep_in(&mut state)?;
         // No flow completed. Keep the saved approvals and certificates with their alarm, and
         // its alerts with their numbers, as read.
         state::save(&mut self.store, &mut state, None).await?;
@@ -936,8 +938,12 @@ impl Signer {
             }
             confirm_rotation(state, &view, &successor, batches, *sent, &answer)?;
         }
-        self.check_restore(&view, answer.identity.as_ref(), Some(&local), None)
+        let (_, verified) = self
+            .check_restore(&view, answer.identity.as_ref(), Some(&local), None)
             .await?;
+        // Before the renewal goes on: one renewing an app a verified copy removed is cut off,
+        // and its removal is pending again (Dispatch spec 3.2, 12.2).
+        verified.keep_in(state)?;
         state
             .newest
             .as_mut()
@@ -1121,11 +1127,11 @@ impl Signer {
         // In place, the service still serves the lost generation until it takes the version:
         // its copy of that generation counts as no copy (Dispatch wire 3.13).
         let answer = without_the_lost_copy(&view, answer, &identity);
-        let (first, published) = self
+        let (first, verified) = self
             .check_restore(&view, answer.identity.as_ref(), local.as_ref(), read)
             .await?;
-        let verified: Vec<&IdentityDoc> = published.iter().chain(&served).collect();
-        let (view, kept_earlier) = self.keeping_verified_removals(view, local.as_ref(), &verified);
+        let (view, kept_earlier) =
+            self.keeping_verified_removals(view, local.as_ref(), verified.and(served));
         // Verified by `check_restore`: the backup's version or the one before it.
         let held = answer
             .identity
@@ -1510,11 +1516,6 @@ impl Signer {
         state
     }
 
-    /// The key the service a backup's recovery went to served the lost generation with,
-    /// when that recovery is in place, at the service that served it (Dispatch wire 3.13): the
-    /// key a copy of `identity.json` names that the identity key signed at the lost
-    /// generation, at the origin the backup's version names and below its version: the
-
     /// `GET /apps` read again under `serving`, the key the recovery's service served the
     /// lost generation with before it changed its key (Dispatch wire 3.13). The answer is
     /// returned whole: [`Signer::restore_from_copy`] takes its copy as a source of removals
@@ -1568,7 +1569,7 @@ impl Signer {
         held: Option<&SignedDoc>,
         local: Option<&RestoreLocal>,
         read: Option<Option<IdentityDoc>>,
-    ) -> Result<(Option<Option<[u8; 32]>>, Option<IdentityDoc>)> {
+    ) -> Result<(Option<Option<[u8; 32]>>, VerifiedCopies)> {
         let identity = self.state.identity;
         let doc = &view.identity_doc;
         if let Some(local) = local {
@@ -1612,7 +1613,7 @@ impl Signer {
         &self,
         doc: &IdentityDoc,
         read: Option<Option<IdentityDoc>>,
-    ) -> Result<Option<IdentityDoc>> {
+    ) -> Result<VerifiedCopies> {
         let read = match read {
             Some(read) => read,
             None => self
@@ -1631,9 +1632,9 @@ impl Signer {
             if past {
                 return Err(Refusal::StaleBackup.into());
             }
-            return Ok(Some(copy));
+            return Ok(VerifiedCopies::of(Some(copy)));
         }
-        Ok(None)
+        Ok(VerifiedCopies::of(None))
     }
 
     /// `view`, the backup a restore takes, keeping every removal a verified source shows: the
@@ -1654,7 +1655,7 @@ impl Signer {
         &self,
         mut view: BackupView,
         local: Option<&RestoreLocal>,
-        verified: &[&IdentityDoc],
+        verified: VerifiedCopies,
     ) -> (BackupView, Vec<RemovedApp>) {
         let doc = view.identity_doc.clone();
         let fresh;
@@ -1673,7 +1674,7 @@ impl Signer {
                 _ => None,
             })
             .chain(local.and_then(|local| local.flow_signed.as_deref()))
-            .chain(verified.iter().copied())
+            .chain(&verified.0)
             .collect();
         let (revoked, picked) = verified_removals(&doc, &copies, Some(&view), kept);
         // Every one is kept for good; only those the version lists are revoked again, with
@@ -1885,6 +1886,85 @@ pub(super) fn no_copy() -> AppsAnswer {
         proof_generations: Vec::new(),
         identity: None,
         server_time: 0,
+    }
+}
+
+/// Copies of `identity.json` the identity key signed that a restore's checks read and
+/// verified: the Homeserver's, and the service's when the restore adds it. Every removal they
+/// show is kept (Dispatch spec 12.2, 12.8), by [`Signer::keeping_verified_removals`] in the
+/// backup a restore takes, or by [`VerifiedCopies::keep_in`] in the records a repair or a
+/// resumed restore keeps. Those are its only uses: every path from a restore's checks to a
+/// version signed, a renewal sent or records saved goes through one of them.
+#[must_use = "every removal a verified copy shows is kept"]
+pub(super) struct VerifiedCopies(Vec<IdentityDoc>);
+
+impl VerifiedCopies {
+    /// The copy `copy`, verified by the caller, or none.
+    pub(super) fn of(copy: Option<IdentityDoc>) -> Self {
+        Self(copy.into_iter().collect())
+    }
+
+    /// These copies and `copy`, verified by the caller.
+    fn and(mut self, copy: Option<IdentityDoc>) -> Self {
+        self.0.extend(copy);
+        self
+    }
+
+    /// Keep every removal these copies show in `state`, records kept, by the rule a restore
+    /// takes a backup by ([`verified_removals`]): an app its newest version lists that one of
+    /// them removed is revoked again, its removal pending with its alert, from the earliest
+    /// time any picked; one it removes keeps an earlier time picked than its `removed`
+    /// entry's, for the version signed next. Its App ID is kept for good either way. Nothing
+    /// else in `state` changes, its alarms and binding included.
+    pub(super) fn keep_in(self, state: &mut SignerState) -> Result<()> {
+        let Some(newest) = state.newest_doc()? else {
+            return Ok(());
+        };
+        let docs: Vec<&IdentityDoc> = self.0.iter().collect();
+        let (revoked, picked) = verified_removals(&newest, &docs, None, state);
+        for app in revoked {
+            if state.tombstones.contains(&app) {
+                continue;
+            }
+            state.tombstones.push(app);
+            if newest.listed_cert(&app).is_some() && !state.revoking.iter().any(|r| r.app_id == app)
+            {
+                state.revoking.push(Revoking {
+                    app_id: app,
+                    distrust_from: None,
+                    revoked_at: None,
+                    taken_at: None,
+                });
+                state.alert(Alert::RevocationPending {
+                    app_id: app,
+                    at_dispatch: false,
+                });
+            }
+        }
+        for time in picked {
+            if let Some(revoking) = state.revoking.iter_mut().find(|r| r.app_id == time.app_id) {
+                revoking.distrust_from = Some(
+                    revoking
+                        .distrust_from
+                        .map_or(time.distrust_from, |own| own.min(time.distrust_from)),
+                );
+            } else if newest
+                .body()
+                .removed
+                .iter()
+                .any(|r| r.app_id == time.app_id && time.distrust_from < r.distrust_from)
+            {
+                match state
+                    .earlier_distrust
+                    .iter_mut()
+                    .find(|e| e.app_id == time.app_id)
+                {
+                    Some(e) => e.distrust_from = e.distrust_from.min(time.distrust_from),
+                    None => state.earlier_distrust.push(time),
+                }
+            }
+        }
+        Ok(())
     }
 }
 
