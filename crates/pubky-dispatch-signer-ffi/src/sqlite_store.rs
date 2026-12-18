@@ -9,12 +9,16 @@
 use crate::signer::{
     Opener, Opening, SHUTDOWN_WAIT, StopAsked, StoreCall, StoreSlot, close_slot_entries, closed,
 };
+use crate::store::StoreFailure;
 use crate::vault::native_keyring;
 use crate::{
     HostVault, KeyFailure, Signer, SignerEnvironment, SignerFfiError, StoreErrorKind,
     VaultAddOutcome, runtime,
 };
-use pubky_dispatch_client::store::StoreHandle;
+use pubky_dispatch_client::store::{
+    AcquireOutcome, CommitOutcome, KeyValue, StateStore, StoreError, StoreHandle, StoreLease,
+    StoreOwner, WriteBatch,
+};
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::is_origin;
 use pubky_dispatch_signer::{Refusal, SignerEnv, SignerError};
@@ -358,10 +362,10 @@ pub(crate) async fn bind_signer_sqlite<C: StoreCall>(
     let vault = runtime::OffWorkers::new(vault);
     runtime::run(async move {
         let slot_dir = runtime::blocking(move || canonicalize_for_slot(&store_dir)).await??;
-        // SqliteLease releases its OS file lock synchronously when dropped inside Signer::close,
-        // so no asynchronous host release callback is pending after close completes.
-        let (_notice, released) = mpsc::unbounded_channel();
-        drop(_notice);
+        // The store and each lease it gives hold `notice`: it closes once the last of them
+        // is gone, a store call a dropped open left running on a blocking thread included,
+        // and only then does a failed open settle or a close answer (`Noticed`).
+        let (notice, released) = mpsc::unbounded_channel();
         tracked.resolved(slot_dir.clone());
         let opening = tracked
             .start(|| Opening::new(StoreSlot::Sqlite(slot_dir.clone()), released))
@@ -383,6 +387,7 @@ pub(crate) async fn bind_signer_sqlite<C: StoreCall>(
                 vault,
                 call,
                 stop,
+                notice,
             )),
         )
         .await
@@ -397,6 +402,7 @@ async fn open_native_sqlite<C: StoreCall>(
     vault: Box<dyn HostVault>,
     call: C,
     stop: StopAsked,
+    notice: Notice,
 ) -> Result<C::Native, SignerFfiError> {
     // While it waits for its place among the calls, a shutdown of the directory stops it
     // having started nothing, so that shutdown never waits for calls of other stores.
@@ -450,8 +456,8 @@ async fn open_native_sqlite<C: StoreCall>(
                     Err(err) => return Err(map_sqlite_error(err)),
                 }
             };
-            let env = environment(store_handle(store, &slot_dir)?);
-            let native = call.run(env, keyring).await?;
+            let env = environment(store_handle(store, &slot_dir, notice)?);
+            let native = stop.unless_asked(call.run(env, keyring)).await?;
             owned_in_place::<C>(native, &slot_dir).await
         },
         async move { waiter.asked().await },
@@ -591,11 +597,79 @@ fn same_directory(slot_dir: &Path) -> Result<(), SignerFfiError> {
 }
 
 /// The handle of a store just opened, if the store resolved `slot_dir` to itself.
-fn store_handle(store: SqliteStore, slot_dir: &Path) -> Result<StoreHandle, SignerFfiError> {
+fn store_handle(
+    store: SqliteStore,
+    slot_dir: &Path,
+    notice: Notice,
+) -> Result<StoreHandle, SignerFfiError> {
     if store.directory() != slot_dir {
         return Err(store_unavailable());
     }
-    Ok(StoreHandle::blocking(Arc::new(store)))
+    Ok(StoreHandle::blocking(Arc::new(Noticed {
+        store,
+        _notice: notice,
+    })))
+}
+
+/// What a signer's open holds until the store is let go (`Noticed`).
+type Notice = mpsc::UnboundedSender<Result<(), StoreFailure>>;
+
+/// The built-in store as a signer reaches it. It, and each lease it gives, holds the open's
+/// notice, which closes once the last of them is gone: a store call left running on a
+/// blocking thread by an open dropped part way holds the store until it returns, and a
+/// lease it took holds its namespace's file lock until it is dropped, so the close of an
+/// entry, and a shutdown of the directory, answer only once neither is left.
+struct Noticed {
+    store: SqliteStore,
+    _notice: Notice,
+}
+
+/// A lease of the built-in store, held with the open's notice (`Noticed`). The lease is
+/// dropped, and its file lock released, before the notice.
+struct NoticedLease {
+    _lease: Arc<dyn StoreLease>,
+    _notice: Notice,
+}
+
+impl StoreLease for NoticedLease {}
+
+impl StateStore for Noticed {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.store.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<KeyValue>, StoreError> {
+        self.store.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        self.store.commit(batch)
+    }
+
+    fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+        Ok(match self.store.acquire(ns, owner)? {
+            AcquireOutcome::Acquired(lease) => AcquireOutcome::Acquired(Arc::new(NoticedLease {
+                _lease: lease,
+                _notice: self._notice.clone(),
+            })),
+            AcquireOutcome::Busy => AcquireOutcome::Busy,
+        })
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: StoreOwner,
+        batch: WriteBatch,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.store.commit_if(ns, owner, batch)
+    }
 }
 
 /// What the call gave, once it took the records, if the directory still resolves to the one
@@ -854,6 +928,10 @@ mod tests {
     #[derive(Default)]
     struct TestHomeserver {
         files: Mutex<BTreeMap<String, Vec<u8>>>,
+        /// A path whose next read waits until it is dropped.
+        hold: Mutex<Option<String>>,
+        /// Told once a held read has begun.
+        entered: Notify,
     }
 
     #[async_trait::async_trait]
@@ -863,6 +941,18 @@ mod tests {
             path: String,
             _limit: u64,
         ) -> Result<Option<Vec<u8>>, HomeserverFailure> {
+            let held = {
+                let mut hold = self.hold.lock().unwrap();
+                let held = hold.as_deref() == Some(path.as_str());
+                if held {
+                    *hold = None;
+                }
+                held
+            };
+            if held {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
             Ok(self.files.lock().unwrap().get(&path).cloned())
         }
 
@@ -2641,5 +2731,64 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.status().unwrap(), SignerStatus::Signing);
         shutdown_sqlite_signers(dir).await.unwrap();
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_shutdown_stops_a_restore_and_releases_its_lock() {
+        use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+
+        let (service, home, id_vault) = restore_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
+        let new_dir = tmp.path().join("new").to_string_lossy().into_owned();
+        let (old, _) = sqlite_enrolled(&service, &id_vault, &old_dir).await;
+        let key_vault = Arc::new(TestVault::default());
+        *home.hold.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+        let restoring = tokio::spawn({
+            let (service, id_vault, key_vault, dir) = (
+                service.clone(),
+                id_vault.clone(),
+                key_vault.clone(),
+                new_dir.clone(),
+            );
+            async move {
+                sqlite_restore(
+                    &service,
+                    &id_vault,
+                    &dir,
+                    &key_vault,
+                    crate::restore::restore_new(CONFIRMED),
+                )
+                .await
+            }
+        });
+        home.entered.notified().await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            shutdown_sqlite_signers(new_dir.clone()),
+        )
+        .await
+        .expect("the shutdown answered promptly")
+        .unwrap();
+        assert!(matches!(
+            restoring.await.unwrap(),
+            Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
+        ));
+        let slot = StoreSlot::Sqlite(canonicalize_for_slot(&new_dir).unwrap());
+        assert_eq!(crate::signer::open_stages(&slot), 0);
+        // The namespace's file lock is free: the same restore takes it and runs to its end.
+        let restored = sqlite_restore(
+            &service,
+            &id_vault,
+            &new_dir,
+            &key_vault,
+            crate::restore::restore_new(CONFIRMED),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
+        shutdown_sqlite_signers(new_dir).await.unwrap();
+        old.shutdown().await.unwrap();
     }
 }

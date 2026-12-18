@@ -1477,6 +1477,21 @@ fn check_claims(
                 "Dispatch wire 10.5: a tombstone's creator isn't the owner of its first attempt",
             ));
         }
+        // Compaction requires a settled claim whose attempts are all final (Dispatch wire 6.8).
+        if !t.attempts.iter().any(|a| a.outcome == Outcome::Done) {
+            return Err(conflict(
+                "Dispatch wire 10.5: a tombstone must hold a done attempt",
+            ));
+        }
+        if !t
+            .attempts
+            .iter()
+            .all(|a| matches!(a.outcome, Outcome::Done | Outcome::Failed))
+        {
+            return Err(conflict(
+                "Dispatch wire 10.5: a tombstone's attempts must all be done or failed",
+            ));
+        }
         tombstones.push(ImportedClaim {
             claim_key: **key,
             claim: Claim {

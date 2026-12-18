@@ -2,9 +2,10 @@
 //! 3.13).
 //!
 //! The signer writes and reads its backup itself, through the host's Homeserver: every
-//! delivery writes it first, and `resume` writes the one a restore owes. These calls take
-//! the backup's records as this install's, on a new store, over unusable records, or in
-//! place.
+//! delivery writes it first. A restore runs `resume` itself: the backup it owes is written
+//! once its delivery has won, before the version is published (Dispatch wire 3.13). These
+//! calls take the backup's records as this install's, on a new store, over unusable
+//! records, or in place.
 
 use crate::signer::{Opener, bind_signer};
 use crate::{
@@ -47,14 +48,21 @@ impl SignerEnvironment {
     /// Set up this install from the signer backup on the Homeserver, for the identity whose
     /// key the vault holds and whose records the store doesn't hold, as on a new device
     /// (Dispatch spec 12.8, Dispatch wire 3.13). This install gets a signer ID of its own,
-    /// delivers the next version naming itself, and publishes it; `resume` then writes its
-    /// backup.
+    /// delivers the next version naming itself, writes the backup it owes once that delivery
+    /// has won, and publishes the version: the restore runs `resume` itself. A backup taken
+    /// while a recovery was in progress restores that recovery: the signer opens with
+    /// `SignerStatus::Recovering`, or `RecoveryRefused` when its service refuses the version
+    /// (Dispatch spec 12.6), and the host follows that status.
     ///
     /// Shut down an open signer for this identity on the store first: while one holds its
     /// records, this is refused with `StoreErrorKind::InUse`. A store that holds records for
     /// the identity is refused with `RefusalKind::AlreadySetUp` and left as it is. A restore
     /// that fails after it committed the backup's records leaves them: `open_signer` and
-    /// `resume` go on from them. The refusals of the backup itself (`NoBackup`,
+    /// `resume` go on from them. A failure answers once the host has answered the release of
+    /// the records the restore took; a release it leaves unconfirmed stays owed, and is
+    /// tried again before the store's next acquisition (`release_owed_locks`). A shutdown of
+    /// the store stops a restore still running, at the point it has reached, which leaves
+    /// what a crash there would. The refusals of the backup itself (`NoBackup`,
     /// `UnreadableBackup`, `StaleBackup`) and what to do:
     /// [signer host guide, 2.13](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
     pub async fn restore_signer(
@@ -103,9 +111,9 @@ impl SignerEnvironment {
 impl SignerEnvironment {
     /// [`SignerEnvironment::restore_signer`] on the built-in encrypted SQLite store in
     /// `store_dir` (Dispatch spec 12.8). The store key follows
-    /// [`SignerEnvironment::create_signer_sqlite`]: a directory with no database gets a
-    /// fresh key, stored into `store_key_vault`, and one with a database uses the key the
-    /// vault holds. A restore that fails leaves the key and the database: calling this again,
+    /// [`SignerEnvironment::create_signer_sqlite`]: a fresh key, stored into
+    /// `store_key_vault`, only when that vault is empty and the directory holds no database
+    /// with records; otherwise the key the vault holds. A restore that fails leaves the key and the database: calling this again,
     /// or `open_signer_sqlite` once the backup's records were committed, goes on.
     pub async fn restore_signer_sqlite(
         &self,
@@ -153,7 +161,9 @@ impl Signer {
     /// when they are behind a newer version of its own (`SignerStatus::RecordsBehind`), or
     /// when another install signs and the user has this one take over
     /// (`SignerStatus::ManagedBy`) (Dispatch spec 12.8, Dispatch wire 3.13). Returns the
-    /// version this install delivers as the signer.
+    /// version this install delivers as the signer. As on a new store, the restore runs
+    /// `resume` itself, and a backup taken while a recovery was in progress leaves the signer
+    /// `Recovering` or `RecoveryRefused`.
     ///
     /// Refused with `RefusalKind::Erased`, `FlowInProgress`, `HandingOver`, `TakingOver`,
     /// `NoBackup`, `UnreadableBackup` or `StaleBackup`; otherwise as `resume`. A signer call,
@@ -212,9 +222,57 @@ pub(crate) mod tests {
     #[derive(Clone, Default)]
     pub(crate) struct Home {
         pub(crate) files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        /// What the next read or write of a path does before it answers.
+        hold: Arc<Mutex<Option<(Call, String, Hold)>>>,
+        /// Told once a held read has begun.
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    /// A Homeserver call that can be held.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Call {
+        Get,
+        Put,
+    }
+
+    /// What a held call does: wait until it is dropped, or shut down the store's signers
+    /// from inside the callback first.
+    pub(crate) enum Hold {
+        Wait,
+        Shutdown(MemoryHost),
     }
 
     impl Home {
+        /// Hold the next `call` of `path` as `hold` says.
+        pub(crate) fn hold(&self, call: Call, path: &str, hold: Hold) {
+            *self.hold.lock().unwrap() = Some((call, path.into(), hold));
+        }
+
+        /// Carry out the hold set for this `call` of `path`, if any.
+        async fn held(&self, call: Call, path: &str) {
+            let held = {
+                let mut hold = self.hold.lock().unwrap();
+                match hold.take() {
+                    Some((on, held, how)) if on == call && held == path => Some(how),
+                    other => {
+                        *hold = other;
+                        None
+                    }
+                }
+            };
+            match held {
+                Some(Hold::Wait) => {
+                    self.entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Some(Hold::Shutdown(host)) => {
+                    self.entered.notify_one();
+                    let _ = crate::shutdown_signers(host.boxed()).await;
+                }
+                None => {}
+            }
+        }
+
         pub(crate) fn take(&self, path: &str) -> Option<Vec<u8>> {
             self.files.lock().unwrap().remove(path)
         }
@@ -227,9 +285,11 @@ pub(crate) mod tests {
     #[async_trait::async_trait]
     impl HostHomeserver for Home {
         async fn get(&self, path: String, _: u64) -> Result<Option<Vec<u8>>, HomeserverFailure> {
+            self.held(Call::Get, &path).await;
             Ok(self.files.lock().unwrap().get(&path).cloned())
         }
         async fn put(&self, path: String, bytes: Vec<u8>) -> Result<(), HomeserverFailure> {
+            self.held(Call::Put, &path).await;
             self.set(&path, bytes);
             Ok(())
         }
@@ -366,7 +426,10 @@ pub(crate) mod tests {
                 service
                     .restore_signer(Box::new(Vault), host.boxed(), CONFIRMED)
                     .await,
-                Err(SignerFfiError::Store { .. })
+                Err(SignerFfiError::Store {
+                    kind: crate::StoreErrorKind::InUse,
+                    ..
+                })
             ));
             old.shutdown().await.unwrap();
             let kept = records(&host);
@@ -488,6 +551,108 @@ pub(crate) mod tests {
             assert!(matches!(old.restore(CONFIRMED).await,
                 Err(SignerFfiError::InvalidInput { reason }) if reason == "the signer is closed"));
             other.shutdown().await.unwrap();
+        })
+        .await;
+    }
+    /// Within this a shutdown answers: well under the wait it gives a signer that doesn't
+    /// close (`SHUTDOWN_WAIT`).
+    const PROMPTLY: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn test_shutdown_stops_a_restore_waiting_on_the_homeserver() {
+        use pubky_dispatch_core::records::IDENTITY_PATH;
+
+        // Stopped where it reads the backup, before it committed anything; where it writes
+        // the backup it owes, once its delivery won; and where it publishes the version.
+        for (call, path) in [
+            (Call::Get, SIGNER_BACKUP_PATH),
+            (Call::Put, SIGNER_BACKUP_PATH),
+            (Call::Put, IDENTITY_PATH),
+        ] {
+            bounded(async {
+                let home = Home::default();
+                let (service, old, _) = enrolled(&home).await;
+                let host = MemoryHost::default();
+                home.hold(call, path, Hold::Wait);
+                let restoring = tokio::spawn({
+                    let (service, store) = (service.clone(), host.boxed());
+                    async move {
+                        service
+                            .restore_signer(Box::new(Vault), store, CONFIRMED)
+                            .await
+                    }
+                });
+                home.entered.notified().await;
+                assert!(host.held());
+                tokio::time::timeout(PROMPTLY, crate::shutdown_signers(host.boxed()))
+                    .await
+                    .expect("the shutdown answered promptly")
+                    .unwrap();
+                assert!(!host.held());
+                assert!(matches!(
+                    restoring.await.unwrap(),
+                    Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
+                ));
+                // The store opens again: the same restore runs to its end, or, once it had
+                // committed the backup's records, an open and `resume` go on from them.
+                let restored = match service
+                    .restore_signer(Box::new(Vault), host.boxed(), CONFIRMED)
+                    .await
+                {
+                    Ok(restored) => {
+                        assert!(call == Call::Get);
+                        restored
+                    }
+                    Err(SignerFfiError::Refused {
+                        kind: RefusalKind::AlreadySetUp,
+                        ..
+                    }) => {
+                        assert!(call == Call::Put);
+                        let reopened = service
+                            .open_signer(Box::new(Vault), host.boxed())
+                            .await
+                            .unwrap();
+                        reopened.resume().await.unwrap();
+                        reopened
+                    }
+                    Err(other) => panic!("not taken up again: {other:?}"),
+                };
+                assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
+                assert!(home.files.lock().unwrap().contains_key(IDENTITY_PATH));
+                stopped(&old, &restored).await;
+                restored.shutdown().await.unwrap();
+                old.shutdown().await.unwrap();
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_from_inside_a_homeserver_callback_of_a_restore() {
+        bounded(async {
+            let home = Home::default();
+            let (service, old, _) = enrolled(&home).await;
+            let host = MemoryHost::default();
+            home.hold(Call::Get, SIGNER_BACKUP_PATH, Hold::Shutdown(host.clone()));
+            let restoring = service.restore_signer(Box::new(Vault), host.boxed(), CONFIRMED);
+            assert!(matches!(
+                tokio::time::timeout(PROMPTLY, restoring)
+                    .await
+                    .expect("the restore answered promptly"),
+                Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
+            ));
+            tokio::time::timeout(PROMPTLY, crate::shutdown_signers(host.boxed()))
+                .await
+                .expect("the shutdown answered promptly")
+                .unwrap();
+            assert!(!host.held());
+            let restored = service
+                .restore_signer(Box::new(Vault), host.boxed(), CONFIRMED)
+                .await
+                .unwrap();
+            assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
+            restored.shutdown().await.unwrap();
+            old.shutdown().await.unwrap();
         })
         .await;
     }

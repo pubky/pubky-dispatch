@@ -1962,8 +1962,27 @@ macro_rules! check_call {
     }};
 }
 
-#[tokio::test]
-async fn test_erasure_erased_install_sends_nothing_whatever_is_called() {
+#[test]
+fn test_erasure_erased_install_sends_nothing_whatever_is_called() {
+    // The deepest flow of these tests, on a stack of 1.5 MiB rather than a test thread's
+    // 2 MiB: a debug build overflows it, and the run aborts, if the signer's futures grow
+    // back to inline their steps.
+    let flow = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(erased_install_sends_nothing_whatever_is_called())
+    };
+    std::thread::Builder::new()
+        .stack_size(1536 * 1024)
+        .spawn(flow)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn erased_install_sends_nothing_whatever_is_called() {
     // Every public call on an erased install: it refuses with `Erased`, refuses for a reason
     // its arguments give, or does only local work. None sends a request, writes the
     // Homeserver, or stores a flow (Dispatch spec 12.7).
