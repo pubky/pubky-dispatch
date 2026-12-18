@@ -50,9 +50,11 @@ impl SignerEnvironment {
     /// (Dispatch spec 12.8, Dispatch wire 3.13). This install gets a signer ID of its own,
     /// delivers the next version naming itself, writes the backup it owes once that delivery
     /// has won, and publishes the version: the restore runs `resume` itself. A backup taken
-    /// while a recovery was in progress restores that recovery: the signer opens with
-    /// `SignerStatus::Recovering`, or `RecoveryRefused` when its service refuses the version
-    /// (Dispatch spec 12.6), and the host follows that status.
+    /// while a recovery was in progress restores that recovery, delivering its saved version
+    /// first (Dispatch spec 12.6): when the service it names takes that version, the signer
+    /// opens with `SignerStatus::Signing`; when it hasn't yet, with `Recovering`, or
+    /// `RecoveryRefused` when the service refuses the version, and the host follows that
+    /// status.
     ///
     /// Shut down an open signer for this identity on the store first: while one holds its
     /// records, this is refused with `StoreErrorKind::InUse`. A store that holds usable
@@ -168,6 +170,7 @@ impl Signer {
     /// (`SignerStatus::ManagedBy`) (Dispatch spec 12.8, Dispatch wire 3.13). Returns the
     /// version this install delivers as the signer. As on a new store, the restore runs
     /// `resume` itself, and a backup taken while a recovery was in progress leaves the signer
+    /// `Signing` when the service took the recovery's saved version, and otherwise
     /// `Recovering` or `RecoveryRefused`.
     ///
     /// Refused with `RefusalKind::Erased`, `FlowInProgress`, `HandingOver`, `TakingOver`,
@@ -230,6 +233,12 @@ mod tests {
         hold: Arc<Mutex<Option<(Call, String, Hold)>>>,
         /// Told once a held read has begun.
         entered: Arc<tokio::sync::Notify>,
+        /// The paths of the writes begun, in order.
+        begun: Arc<Mutex<Vec<String>>>,
+        /// The paths of the writes that succeeded, in order.
+        written: Arc<Mutex<Vec<String>>>,
+        /// The thread of a shutdown a held call asked for.
+        closing: Arc<Mutex<Option<std::thread::JoinHandle<Result<(), SignerFfiError>>>>>,
     }
 
     /// A Homeserver call that can be held.
@@ -239,11 +248,13 @@ mod tests {
         Put,
     }
 
-    /// What a held call does: wait until it is dropped, or shut down the store's signers
-    /// from inside the callback first.
+    /// What a held call does: wait until it is dropped, shut down the store's signers from
+    /// inside the callback first, or answer on the same wake as a close of the store's
+    /// signers.
     enum Hold {
         Wait,
         Shutdown(MemoryHost),
+        WithTheClose(MemoryHost),
     }
 
     impl Home {
@@ -273,6 +284,12 @@ mod tests {
                     self.entered.notify_one();
                     let _ = crate::shutdown_signers(host.boxed()).await;
                 }
+                Some(Hold::WithTheClose(host)) => {
+                    let slot = crate::signer::StoreSlot::Host(host.store_id().unwrap());
+                    let shutdown =
+                        Box::pin(async move { crate::shutdown_signers(host.boxed()).await });
+                    crate::signer::answer_with_the_close(slot, shutdown, &self.closing).await;
+                }
                 None => {}
             }
         }
@@ -293,8 +310,10 @@ mod tests {
             Ok(self.files.lock().unwrap().get(&path).cloned())
         }
         async fn put(&self, path: String, bytes: Vec<u8>) -> Result<(), HomeserverFailure> {
+            self.begun.lock().unwrap().push(path.clone());
             self.held(Call::Put, &path).await;
             self.set(&path, bytes);
+            self.written.lock().unwrap().push(path);
             Ok(())
         }
         async fn delete(&self, path: String) -> Result<(), HomeserverFailure> {
@@ -332,6 +351,20 @@ mod tests {
             .records
             .scan(&signer_namespace(&identity), b"", None, 1_000)
             .unwrap()
+    }
+
+    /// The hash of the version published on the Homeserver.
+    fn published_hash(home: &Home) -> Vec<u8> {
+        use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc};
+        let bytes = home
+            .files
+            .lock()
+            .unwrap()
+            .get(IDENTITY_PATH)
+            .cloned()
+            .unwrap();
+        let signed = serde_json::from_slice(&bytes).unwrap();
+        IdentityDoc::verify_named(&signed).unwrap().hash().to_vec()
     }
 
     /// Replace the signer's `state` record with bytes that don't decode.
@@ -577,6 +610,7 @@ mod tests {
                 let home = Home::default();
                 let (service, old, _) = enrolled(&home).await;
                 let host = MemoryHost::default();
+                home.written.lock().unwrap().clear();
                 home.hold(call, path, Hold::Wait);
                 let restoring = tokio::spawn({
                     let (service, store) = (service.clone(), host.boxed());
@@ -630,7 +664,15 @@ mod tests {
                     Err(other) => panic!("not taken up again: {other:?}"),
                 };
                 assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
-                assert!(home.files.lock().unwrap().contains_key(IDENTITY_PATH));
+                // The backup the restore owes is written before the version is published,
+                // and what is published is the restored signer's version.
+                let written = home.written.lock().unwrap().clone();
+                let at = |path: &str| written.iter().position(|written| written == path);
+                assert!(
+                    matches!((at(SIGNER_BACKUP_PATH), at(IDENTITY_PATH)), (Some(backup), Some(published)) if backup < published),
+                    "the backup is written, then the version published: {written:?}"
+                );
+                assert_eq!(published_hash(&home), restored.identity_doc().await.unwrap().unwrap().hash);
                 stopped(&old, &restored).await;
                 restored.shutdown().await.unwrap();
                 old.shutdown().await.unwrap();
@@ -709,5 +751,101 @@ mod tests {
             old.shutdown().await.unwrap();
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_wins_over_a_homeserver_answer_ready_with_it() {
+        use pubky_dispatch_core::records::IDENTITY_PATH;
+
+        // Each Homeserver answer a restore waits for is ready on the same wake as a close of
+        // the store's signers: the backup read, with the backup there and with no file, the
+        // write of the backup it owes, and the publication. The close wins, on a new store
+        // and over unusable records: no write begins after it, and the restore answers as
+        // on a closed signer.
+        for over_unusable in [false, true] {
+            for (call, path, there) in [
+                (Call::Get, SIGNER_BACKUP_PATH, true),
+                (Call::Get, SIGNER_BACKUP_PATH, false),
+                (Call::Put, SIGNER_BACKUP_PATH, true),
+                (Call::Put, IDENTITY_PATH, true),
+            ] {
+                bounded(async {
+                    let home = Home::default();
+                    let (service, old, old_host) = enrolled(&home).await;
+                    let host = if over_unusable {
+                        old.shutdown().await.unwrap();
+                        damage(&old_host);
+                        old_host
+                    } else {
+                        MemoryHost::default()
+                    };
+                    if !there {
+                        home.take(SIGNER_BACKUP_PATH).unwrap();
+                    }
+                    let before = records(&host);
+                    let files = home.files.lock().unwrap().clone();
+                    home.begun.lock().unwrap().clear();
+                    home.hold(call, path, Hold::WithTheClose(host.clone()));
+                    let restoring = async {
+                        if over_unusable {
+                            service
+                                .restore_signer_over_unusable(
+                                    Box::new(Vault),
+                                    host.boxed(),
+                                    DISCARDED,
+                                )
+                                .await
+                        } else {
+                            service
+                                .restore_signer(Box::new(Vault), host.boxed(), CONFIRMED)
+                                .await
+                        }
+                    };
+                    let answer = tokio::time::timeout(PROMPTLY, restoring)
+                        .await
+                        .expect("the restore answered promptly");
+                    let case = format!("over_unusable={over_unusable} {path} there={there}");
+                    assert!(
+                        matches!(&answer, Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")),
+                        "{case}: {:?}",
+                        answer.as_ref().err()
+                    );
+                    // The shutdown the held call asked for answers once the restore let go
+                    // of the store, its own thread included.
+                    let closing = tokio::time::timeout(PROMPTLY, async {
+                        loop {
+                            if let Some(closing) = home.closing.lock().unwrap().take() {
+                                break closing;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("the held call asked for the shutdown");
+                    tokio::task::spawn_blocking(move || closing.join().unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(!host.held());
+                    // No write began after the held call.
+                    let begun = home.begun.lock().unwrap().clone();
+                    if call == Call::Get {
+                        assert_eq!(begun, Vec::<String>::new(), "{case}");
+                        // Stopped before it committed: nothing changed.
+                        assert_eq!(*home.files.lock().unwrap(), files, "{case}");
+                        assert_eq!(records(&host), before, "{case}");
+                        if !over_unusable {
+                            assert_eq!(old.status().unwrap(), SignerStatus::Signing);
+                        }
+                    } else {
+                        assert_eq!(begun.last().map(String::as_str), Some(path), "{case}");
+                    }
+                    if !over_unusable {
+                        old.shutdown().await.unwrap();
+                    }
+                })
+                .await;
+            }
+        }
     }
 }

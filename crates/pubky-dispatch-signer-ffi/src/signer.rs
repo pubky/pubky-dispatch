@@ -667,13 +667,48 @@ pub(crate) fn open_stages(slot: &StoreSlot) -> usize {
 }
 
 /// Whether a shutdown asked an opening of `slot` to close, for the tests to see it asked.
-#[cfg(all(test, feature = "sqlite-store"))]
+#[cfg(all(test, any(feature = "sqlite-store", feature = "test-fixtures")))]
 pub(crate) fn close_asked_on(slot: &StoreSlot) -> bool {
     let open = open_signers();
     open.get(slot)
         .into_iter()
         .flatten()
         .any(|entry| entry.with(|state| matches!(state, State::Opening { close_asked: true })))
+}
+
+/// For a host callback in the tests: an answer that is ready on the same wake as a close of
+/// the signers of `slot`, as a host's answer that arrives with the close would be. At its
+/// first poll this asks for the close through `shutdown`, on a thread of its own, and waits:
+/// the close's wake polls the call again. Polled then, it answers, the close asked already.
+/// The shutdown's thread goes into `closing` as it starts, as the call can be dropped at its
+/// wait.
+#[cfg(all(test, feature = "test-fixtures"))]
+pub(crate) async fn answer_with_the_close(
+    slot: StoreSlot,
+    shutdown: std::pin::Pin<Box<dyn Future<Output = Result<(), SignerFfiError>> + Send>>,
+    closing: &StdMutex<Option<std::thread::JoinHandle<Result<(), SignerFfiError>>>>,
+) {
+    let mut shutdown = Some(shutdown);
+    std::future::poll_fn(|_| {
+        if let Some(shutdown) = shutdown.take() {
+            *closing.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("a runtime for the shutdown")
+                        .block_on(shutdown)
+                }));
+            return std::task::Poll::Pending;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !close_asked_on(&slot) {
+            assert!(std::time::Instant::now() < until, "the close was not asked");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::task::Poll::Ready(())
+    })
+    .await;
 }
 
 /// Whether a shutdown asked an opening's signer to close (see [`Opening::stop_asked`]).
@@ -702,19 +737,16 @@ impl StopAsked {
     /// only in single atomic commits, and a commit a blocking store has started lands whole
     /// or not at all, so a drop leaves what a crash at that point would: records that
     /// `open_signer` and the next restore or `resume` go on from (Dispatch spec 12.8).
-    /// What `work` held, its store lease included, is released once it is dropped.
+    /// What `work` held, its store lease included, is released once it is dropped. The close
+    /// comes first at each wake, as for a call ([`stop_first`]): an answer ready on the wake
+    /// that sees the close is never taken.
     pub(crate) async fn unless_asked<T>(
         &self,
         work: impl Future<Output = Result<T, SignerFfiError>>,
     ) -> Result<T, SignerFfiError> {
         // Held on the heap: a restore's future is large, and this one is polled inside
         // others.
-        let work = Box::pin(work);
-        tokio::select! {
-            biased;
-            done = work => done,
-            () = self.asked() => Err(closed()),
-        }
+        stop_first(self.asked(), Box::pin(work)).await
     }
 
     /// A failure of the open before it took anything, such as a vault read: once a shutdown
@@ -887,21 +919,31 @@ where
             // The signer's own rule: a call whose future is dropped part way leaves its
             // records to be read again before the next step, and a store call it left
             // running is waited for at close (Dispatch spec 3.1).
-            tokio::select! {
-                biased;
-                () = call.reached(|stage| stage != Stage::Open) => Err(closed()),
-                answer = work(signer) => answer,
-            }
+            stop_first(call.reached(|stage| stage != Stage::Open), work(signer)).await
         });
         // A close answers this call at once, also while it waits for a thread: the
         // call's own thread sees the close too, and gives the signer back.
-        tokio::select! {
-            biased;
-            () = entry.reached(|stage| stage != Stage::Open) => Err(closed()),
-            answer = running => answer?,
-        }
+        stop_first(entry.reached(|stage| stage != Stage::Open), async move {
+            running.await?
+        })
+        .await
     })
     .await
+}
+
+/// `work`, unless `stop` ends first: then `work` is dropped where it waits, and this answers
+/// as on a closed signer. `stop` is polled first at every wake, so a close asked by the time
+/// an answer `work` waits for is ready wins: once a wake sees the close, `work` takes no
+/// further step and starts no further write.
+pub(crate) async fn stop_first<T>(
+    stop: impl Future<Output = ()>,
+    work: impl Future<Output = Result<T, SignerFfiError>>,
+) -> Result<T, SignerFfiError> {
+    tokio::select! {
+        biased;
+        () = stop => Err(closed()),
+        done = work => done,
+    }
 }
 
 impl Signer {
