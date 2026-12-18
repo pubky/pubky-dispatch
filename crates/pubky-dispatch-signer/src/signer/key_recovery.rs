@@ -687,6 +687,28 @@ impl Signer {
             .ok_or_else(|| RecordsFault::Invariant("the recovery's version is gone").into())
     }
 
+    /// Whether the service at the account `observed` selected, which answered that it doesn't
+    /// host the identity, shows that account's erasure completed since. A zero mark can also
+    /// answer not hosted: only a later completed erasure of the selected account ends its
+    /// pending retry (Dispatch account binding 2-3).
+    pub(super) async fn selected_account_erased(
+        &self,
+        observed: &AccountObservation,
+    ) -> Result<bool> {
+        let target = Target {
+            origin: &observed.body().origin,
+            pinned: Some(observed.body().service_key),
+            created: None,
+            identity: self.state.identity,
+        };
+        let current = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
+            .observe_account()
+            .await?;
+        Ok(current.body().store_id == observed.body().store_id
+            && current.body().erased_at > observed.body().erased_at
+            && current.body().erased_at >= observed.body().created)
+    }
+
     /// Send the same signed `existing` enrollment and read the survey again using the
     /// verified local copies in `marks` (Dispatch spec 12.8). If the survey still matches
     /// the confirmation, commit the version naming this install, built on the service's
@@ -710,20 +732,7 @@ impl Signer {
                 return Err(stop(KeyRecoveryStop::NotServing));
             }
             Err(SignerError::Dispatch(error)) if error.is_not_hosted() => {
-                let target = Target {
-                    origin,
-                    pinned: Some(observed.body().service_key),
-                    created: None,
-                    identity: self.state.identity,
-                };
-                let current = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-                    .observe_account()
-                    .await?;
-                // A zero mark can also answer not hosted. Only a later completed erasure
-                // of the selected lifetime ends its pending retry (Dispatch account binding 2-3).
-                let ended = current.body().store_id == observed.body().store_id
-                    && current.body().erased_at > observed.body().erased_at
-                    && current.body().erased_at >= observed.body().created;
+                let ended = self.selected_account_erased(&observed).await?;
                 let refused = stop(KeyRecoveryStop::NotServing);
                 return Err(if ended {
                     self.end_key_recovery(held, refused).await

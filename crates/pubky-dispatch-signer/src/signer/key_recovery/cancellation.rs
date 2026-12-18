@@ -65,8 +65,11 @@ impl Signer {
     /// recovery with the key alone at the serving account"): before the first possible send
     /// of its enrollment, or once that enrollment's success from the selected service key is
     /// recorded, its exact bytes sent again to learn it. An outcome still unknown is the
-    /// error, with nothing else committed. An answer under another key, or an account the
-    /// service no longer hosts, which the recovery itself goes on to meet, can't stop it.
+    /// error, with nothing else committed. An answer under another key, or the completed
+    /// erasure of the selected account, which the recovery itself goes on to meet, can't
+    /// stop it. An account the service says it doesn't host, with no such erasure shown, is
+    /// refused as the recovery refuses it, with nothing else committed: a service whose mark
+    /// is lost answers so too (Dispatch account binding 2-3).
     pub(crate) async fn key_recovery_may_stop(&mut self) -> Result<bool> {
         let Some(Flow::KeyRecover {
             origin,
@@ -85,7 +88,13 @@ impl Signer {
         let held = if fresh { Held::Fresh } else { Held::InPlace };
         match self.key_enrollment_answer(&observed, &signed, held).await {
             Ok(answer) => Ok(answer.service_key == observed.body().service_key),
-            Err(SignerError::Dispatch(error)) if error.is_not_hosted() => Ok(false),
+            Err(SignerError::Dispatch(error)) if error.is_not_hosted() => {
+                if self.selected_account_erased(&observed).await? {
+                    Ok(false)
+                } else {
+                    Err(stop(KeyRecoveryStop::NotServing))
+                }
+            }
             Err(error) => Err(error),
         }
     }
