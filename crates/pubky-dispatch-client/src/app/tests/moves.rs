@@ -12490,12 +12490,44 @@ enum AttemptSent {
     Expired,
 }
 
+/// After a move read to its end, no kept batch signed for an earlier generation keeps a send
+/// time: each was settled, dropped, signed again or kept as never sent, so none waits on an
+/// answer the new service can't give.
+async fn no_sent_batch_of_an_earlier_generation(app: &App) {
+    for (id, pending) in app.kept_batches().await.unwrap() {
+        let batch = crate::client::Batch::from_body(pending.body.clone()).unwrap();
+        let generation = crate::app::batch_generation(&batch).unwrap();
+        assert!(
+            generation == app.cursor().generation || pending.kept_ms.is_none(),
+            "{id:?} of generation {generation} kept with a send time"
+        );
+    }
+}
+
+/// The kept batches, out of `opq/` while `read` runs, then back: a read that would settle
+/// or drop them first leaves them to the switch.
+async fn kept_through<T>(app: &mut App, read: impl AsyncFnOnce(&mut App) -> T) -> T {
+    let kept = app.kept_batches().await.unwrap();
+    let mut tx = app.tx().unwrap();
+    for (id, _) in &kept {
+        tx.delete(&crate::app::batch::pending_key(id)).unwrap();
+    }
+    app.commit(tx).await.unwrap();
+    let out = read(app).await;
+    let mut tx = app.tx().unwrap();
+    for (id, pending) in &kept {
+        crate::app::batch::put_kept(&mut tx, id, pending).unwrap();
+    }
+    app.commit(tx).await.unwrap();
+    out
+}
+
 /// An attempt batch kept at generation 1 as `sent`, `guarded` by a first-send deadline or
 /// not, while a continuity gap puts the app in reconcile mode; then a cooperative move read
-/// to its end, its last send at the frozen service unanswered too, by an app with
-/// `lists.read` or not, reconciliation `ended` between the switch and the resume or not.
-/// Following the move, the resume, reading and a later write all go. Returns how the batch
-/// ended and how many claims the next service applied.
+/// to its end, the batch still kept at the switch, by an app with `lists.read` or not,
+/// reconciliation `ended` between the switch and the resume or not. Following the move, the
+/// resume, reading and a later write all go. Returns how the batch ended and how many
+/// claims the next service applied.
 async fn reconcile_attempt_move(
     sent: AttemptSent,
     guarded: bool,
@@ -12552,11 +12584,21 @@ async fn reconcile_attempt_move(
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    // Past its window the read drops the batch without sending it.
-    if sent != AttemptSent::Expired {
+    if sent == AttemptSent::InWindow {
+        // Its resend at the frozen service goes unanswered too.
         w.dispatch.fail_next(fault());
+        assert!(app.receive(None).await.unwrap().stopped);
+    } else {
+        // In reconcile mode a read drops a never-sent attempt, and one past its window.
+        let read = kept_through(&mut app, async |app: &mut App| app.receive(None).await).await;
+        assert!(read.unwrap().stopped);
     }
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(
+        app.kept_batch(id)
+            .await
+            .unwrap()
+            .is_some_and(|status| matches!(status, crate::app::KeptBatchStatus::Kept { .. }))
+    );
     publish_at(
         &w,
         &next,
@@ -12566,6 +12608,7 @@ async fn reconcile_attempt_move(
     );
     app.follow_provider().await.unwrap();
     assert_eq!(app.cursor().generation, 2);
+    no_sent_batch_of_an_earlier_generation(&app).await;
     if ended {
         app.end_reconcile(UserConfirmed::new()).await.unwrap();
     }
@@ -12615,8 +12658,12 @@ async fn reconcile_attempt_moves(
 
 #[tokio::test]
 async fn test_reconcile_move_drops_a_never_sent_attempt_unsent() {
-    reconcile_attempt_moves(AttemptSent::Never, |_, _| {
-        (Some(crate::app::KeptBatchDrop::Unsent), 0)
+    reconcile_attempt_moves(AttemptSent::Never, |ended, lists_read| {
+        if ended && !lists_read {
+            (None, 1)
+        } else {
+            (Some(crate::app::KeptBatchDrop::Unsent), 0)
+        }
     })
     .await;
 }
@@ -12643,4 +12690,94 @@ async fn test_reconcile_move_drops_an_expired_attempt_uncertain() {
         (Some(crate::app::KeptBatchDrop::Uncertain), 0)
     })
     .await;
+}
+
+#[tokio::test]
+async fn test_move_on_a_device_clock_ahead_strands_no_attempt() {
+    // A guarded attempt sent unanswered while a gap puts the app in reconcile mode. Across
+    // the switch of a move read to its end the device clock alone reads past the batch's
+    // answer window, and it is set right before the resume. The switch drops the batch as
+    // uncertain, so the corrected resume finds nothing it can neither send nor drop.
+    let w = World::new();
+    let router = Router::of(&w);
+    let permissions: Vec<Permission> = Permission::ALL
+        .iter()
+        .copied()
+        .filter(|p| *p != Permission::ListsRead)
+        .collect();
+    let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
+    let joined = join_on(&w, &router, store.clone(), w.protocol.clone(), &permissions).await;
+    drop(joined);
+    let clock = Arc::new(TestClock::new(w.clock.now_ms()));
+    let mut env = router.env(&w, store);
+    env.clock = Arc::clone(&clock) as Arc<dyn crate::clock::Clock>;
+    let mut app = App::load(
+        env,
+        w.protocol.clone(),
+        World::config(),
+        app_keys("wallet").app_id_bytes(),
+    )
+    .await
+    .unwrap();
+    let unanswered = || Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    };
+    w.dispatch.fail_next(unanswered());
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind())
+                .first_send_before(w.clock.now_ms() + 3 * DAY_MS),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    gapped_holding(&w, &mut app, unanswered).await;
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    w.dispatch.fail_next(unanswered());
+    assert!(app.receive(None).await.unwrap().stopped);
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+
+    clock.advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    for _ in 0..3 {
+        if app.follow_provider().await.is_ok() {
+            break;
+        }
+    }
+    assert_eq!(app.cursor().generation, 2);
+    no_sent_batch_of_an_earlier_generation(&app).await;
+    clock.set_ms(w.clock.now_ms());
+    for _ in 0..3 {
+        if matches!(app.follow_provider().await, Ok(ProviderStatus::Current)) {
+            break;
+        }
+    }
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::Current
+    );
+    app.resume_batches().await.unwrap();
+    app.receive(None).await.unwrap();
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    app.submit_batch(crate::app::OpBatch::new().op(OpKind::DenyPut { pubky: dave }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Uncertain,
+            ..
+        })
+    ));
 }

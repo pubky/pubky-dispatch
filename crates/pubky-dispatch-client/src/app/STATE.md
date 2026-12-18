@@ -785,8 +785,10 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   kept under, unless it holds an `attempt` in reconcile mode: that one is not signed. Inside
   its answer window, which the chain read to its end shows it not applied in, its record
   loses its send time, so the ordinary resume drops it unsent while the app may not attempt
-  and sends it as a first send once it may; past the window it stays as it is, and the
-  resume drops it as uncertain. A
+  and sends it as a first send once it may; past the window it goes as uncertain at the
+  switch. A displaced record replacement in its window is refused `409 stale_generation`
+  at the switch. So after a move read to its end no kept batch of an earlier generation
+  keeps a send time. A
   frozen service's `410 moved` keeps them for the switch. A move the app never saw frozen,
   or a key change in place, didn't read the old feed to its end: its kept batches and
   effect stay unchanged and go again first, and the answer decides (original proofs or

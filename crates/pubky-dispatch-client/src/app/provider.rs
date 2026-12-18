@@ -1457,7 +1457,9 @@ impl App {
     ///   generation, their bytes under a new wire batch ID, and stay kept under the ID the
     ///   batch was first kept under (`kept.rs`), sent with the next write. In reconcile mode
     ///   one holding an `attempt` is not signed: inside its answer window it is kept as never
-    ///   sent, past it as it is, for the ordinary resume (Dispatch spec 12.4). After a loss,
+    ///   sent, for the ordinary resume, and past it it goes as uncertain (Dispatch spec
+    ///   12.4). A displaced record replacement is refused `409 stale_generation`. So, read to
+    ///   its end, no batch keeps a send time with old-generation bytes. After a loss,
     ///   one holding an `attempt` goes instead: no automatic attempt is made on an
     ///   obligation from before the loss (Dispatch spec 12.6 step 5).
     /// - **With [`Carry::ResendFirst`],** a kept batch or effect the chain doesn't show
@@ -1525,6 +1527,12 @@ impl App {
                     || !answer_decides(pending.kept_ms)
                 {
                     self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
+                } else if carry == Carry::ReadToEnd {
+                    // The chain read to its end shows it not applied, and the frozen service
+                    // applies nothing more: its resend would be refused `409
+                    // stale_generation`, so it is refused so now, in the switch's commit.
+                    self.kept_batch_refused_in(&id, &pending, ErrorCode::StaleGeneration, tx)
+                        .await?;
                 }
                 continue;
             }
@@ -1540,13 +1548,18 @@ impl App {
             // window the chain read to its end shows the batch not applied, and the frozen
             // service applies nothing more: it is kept as never sent, unsigned, so the
             // ordinary resume drops it unsent while the app may not attempt, or sends it as a
-            // first send once it may. Past the window the chain can't tell, and it stays as
-            // it is: the resume drops it as uncertain.
+            // first send once it may. Past the window the chain can't tell: it goes as
+            // uncertain, in the switch's commit.
             if attempts && self.reconcile_mode() {
-                if !never_sent && answer_decides(pending.kept_ms) {
+                if never_sent {
+                    continue;
+                }
+                if answer_decides(pending.kept_ms) {
                     let mut unsent = pending.clone();
                     unsent.kept_ms = None;
                     Self::keep_signed_again(&id, &unsent, tx)?;
+                } else {
+                    self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
                 }
                 continue;
             }

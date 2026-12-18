@@ -1233,21 +1233,33 @@ impl App {
         code: ErrorCode,
     ) -> Result<(), AppError> {
         let mut tx = self.tx()?;
+        self.kept_batch_refused_in(id, pending, code, &mut tx)
+            .await?;
+        self.commit(tx).await
+    }
+
+    /// As [`App::kept_batch_refused`], into `tx`.
+    pub(crate) async fn kept_batch_refused_in(
+        &mut self,
+        id: &[u8; 16],
+        pending: &PendingBatch,
+        code: ErrorCode,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
         let reason = KeptBatchDrop::Refused {
             code: code.as_str().to_owned(),
         };
-        self.end_dropped_holds(id, pending, &mut tx).await?;
-        self.end_kept_batch(id, pending, Ended::Dropped(reason), &mut tx)?;
+        self.end_dropped_holds(id, pending, tx).await?;
+        self.end_kept_batch(id, pending, Ended::Dropped(reason), tx)?;
         let to = self.batch_owners(pending);
         self.keep_duty_for(
-            &mut tx,
+            tx,
             to,
             super::events::Duty::BatchRefused {
                 batch_id: *id,
                 code: code.as_str().to_owned(),
             },
-        )?;
-        self.commit(tx).await
+        )
     }
 
     /// A kept batch sent again and refused before the service looked at its batch ID, which

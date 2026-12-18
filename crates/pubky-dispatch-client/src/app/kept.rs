@@ -79,11 +79,14 @@ pub enum KeptBatchStatus {
         /// once it was signed again ([`super::AppEvent::KeptBatchSignedAgain`]).
         wire_batch_id: [u8; 16],
         /// When the first send of its current bytes left, at a verified service time;
-        /// `None` while they were never sent. Bytes signed again at a provider change start
-        /// unsent, though earlier bytes may have been sent: after a move that read the old
-        /// chain to its end, they weren't applied; after a provider loss, a batch without
-        /// an `attempt` is signed again even if it was sent at the lost service, so whether
-        /// those earlier bytes applied there can't be told.
+        /// `None` while they are to go as a first send. Bytes signed again at a provider
+        /// change start so, though earlier bytes may have been sent: after a move that read
+        /// the old chain to its end, they weren't applied; after a provider loss, a batch
+        /// without an `attempt` is signed again even if it was sent at the lost service, so
+        /// whether those earlier bytes applied there can't be told. An `attempt` batch
+        /// carried in reconcile mode by a move read to its end is not signed again: it keeps
+        /// its earlier bytes and `wire_batch_id`, and `None` here, since the chain shows
+        /// those bytes not applied.
         sent_at_ms: Option<u64>,
     },
     /// Applied: what it settles is committed.
@@ -111,10 +114,11 @@ pub enum KeptBatchDrop {
         /// The error code.
         code: String,
     },
-    /// Dropped never applied: before it was ever sent, or after a resend's `409
+    /// Dropped never applied: before it was ever sent; after a resend's `409
     /// stale_generation` showed the service never applied it, when the app may not sign
-    /// an `attempt` in it again (Dispatch spec 12.4, 12.5 "Kept batches")
-    /// ([`super::AppEvent::KeptBatchDropped`]).
+    /// an `attempt` in it again; or, holding an `attempt` in reconcile mode, after a move
+    /// whose old chain, read to its end, showed it not applied (Dispatch spec 12.4, 12.5
+    /// "Kept batches") ([`super::AppEvent::KeptBatchDropped`]).
     Unsent,
     /// Dropped after a send whose answer can't tell whether it was applied, such as one
     /// past the window in which a resend tells (Dispatch spec 12.5 "Kept batches"): the
