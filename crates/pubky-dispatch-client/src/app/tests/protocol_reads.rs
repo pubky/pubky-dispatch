@@ -46,6 +46,8 @@ enum Mode {
     EffectAttempt,
     /// Fail for the entry in the protocol's store: the entry is stored and tried again.
     Rejected,
+    /// Ask for the obligation's claim, then attempt it as [`Mode::Attempt`].
+    NeedThenAttempt,
 }
 
 /// What one call of the receive step saw.
@@ -63,6 +65,8 @@ struct ReadsProtocol {
     seen: Mutex<Vec<Seen>>,
     /// What each fresh attempt of [`Mode::Attempt`] was answered.
     attempts: Mutex<Vec<Result<(), String>>>,
+    /// Run once, at the start of the next receive step: what happens meanwhile elsewhere.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ReadsProtocol {
@@ -72,6 +76,7 @@ impl ReadsProtocol {
             mode: Mutex::new(mode),
             seen: Mutex::new(Vec::new()),
             attempts: Mutex::new(Vec::new()),
+            meanwhile: Mutex::new(None),
         })
     }
 
@@ -144,6 +149,9 @@ impl Protocol for ReadsProtocol {
 
     fn receive(&self, message: &ReceivedMessage, cx: &mut ReceiveContext<'_>) -> Outcome {
         let mode = *self.mode.lock().unwrap();
+        if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
+            meanwhile();
+        }
         let claim_key = cx.blind(OBLIGATION);
         let fetched = cx.dispatch_claim(&claim_key).cloned();
         self.seen.lock().unwrap().push(Seen {
@@ -166,7 +174,10 @@ impl Protocol for ReadsProtocol {
                 let count = u8::try_from(MAX_CLAIM_READS + 1).unwrap();
                 Outcome::Need((0..count).map(|i| Need::Claim([i; 32])).collect())
             }
-            Mode::Attempt | Mode::EffectAttempt => {
+            Mode::NeedThenAttempt if fetched.is_none() => {
+                Outcome::Need(vec![Need::Claim(claim_key)])
+            }
+            Mode::Attempt | Mode::EffectAttempt | Mode::NeedThenAttempt => {
                 let step = cx
                     .claim_view(&claim_key)
                     .unwrap()
@@ -407,10 +418,44 @@ async fn test_receive_effect_attempt_on_a_claim_kept_settled_is_refused() {
     attempt_on_a_claim_kept_settled(Mode::EffectAttempt).await;
 }
 
-#[tokio::test]
-async fn test_receive_stored_attempt_on_a_claim_kept_settled_keeps_the_time_read() {
-    // An entry stored locally is tried again before the feed is read: its effect is judged
-    // at a service time read for it, which is kept when the feed read then fails.
+/// Reloads `wallet` from `store`: the highest service time it held and its claim view for
+/// `claim_key`, SETTLED, were kept.
+async fn reloaded(
+    w: &World,
+    wallet: App,
+    store: Arc<dyn StateStore>,
+    protocol: Arc<dyn Protocol>,
+    claim_key: &[u8; 32],
+) {
+    let held = (
+        wallet.highest_service_time(),
+        wallet
+            .claim_evidence(claim_key)
+            .await
+            .unwrap()
+            .map(|e| e.view.status),
+    );
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let wallet = App::load(w.env_on(store), protocol, config(), app_id)
+        .await
+        .unwrap();
+    let kept = (
+        wallet.highest_service_time(),
+        wallet
+            .claim_evidence(claim_key)
+            .await
+            .unwrap()
+            .map(|e| e.view.status),
+    );
+    assert_eq!(kept, held);
+    assert_eq!(kept.1, Some(ClaimStatus::Settled));
+}
+
+/// An entry stored locally, tried again before the feed is read, with the service time the
+/// app holds marked unsaved before the call; `mode` then reads a later one before the
+/// effect is refused, and the feed read fails. What the app holds is kept.
+async fn stored_attempt_on_a_claim_kept_settled(mode: Mode) {
     let w = World::new();
     let protocol = ReadsProtocol::new(Mode::Rejected);
     let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
@@ -420,29 +465,125 @@ async fn test_receive_stored_attempt_on_a_claim_kept_settled_keeps_the_time_read
     wallet.read_claim(&claim_key).await.unwrap().unwrap();
     w.note(wallet.app_id(), "receipt");
     wallet.receive(None).await.unwrap();
-    *protocol.mode.lock().unwrap() = Mode::Attempt;
+    *protocol.mode.lock().unwrap() = mode;
     w.clock.advance_ms(MINUTE);
+    let clock = Arc::clone(&w.clock);
+    *protocol.meanwhile.lock().unwrap() = Some(Box::new(move || clock.advance_ms(MINUTE)));
     let before = wallet.highest_service_time();
+    wallet.service_time_dirty = true;
     w.dispatch.fail_next(Fault::Unreachable {
         path: "feed".into(),
         after: 1,
     });
-    let _ = wallet.receive(None).await;
-    let events = wallet.take_events();
+    // Taken whether the call ends in its error or not.
+    let mut events = wallet.take_events();
+    if let Ok(report) = wallet.receive(None).await {
+        events.extend(report.events);
+    }
+    events.extend(wallet.take_events());
     assert!(
         events
             .iter()
             .any(|e| matches!(e, AppEvent::EffectRefused { code: None, .. })),
         "{events:?}"
     );
-    let read = wallet.highest_service_time();
-    assert!(read > before, "{read:?} {before:?}");
-    let app_id = wallet.app_id();
-    drop(wallet);
-    let wallet = App::load(w.env_on(store), protocol.clone(), config(), app_id)
+    assert!(wallet.highest_service_time() > before);
+    reloaded(&w, wallet, store, protocol, &claim_key).await;
+}
+
+#[tokio::test]
+async fn test_receive_stored_attempt_on_a_claim_kept_settled_keeps_the_time_read() {
+    // The later time is the effect's own read.
+    stored_attempt_on_a_claim_kept_settled(Mode::Attempt).await;
+}
+
+#[tokio::test]
+async fn test_receive_stored_attempt_after_a_claim_read_keeps_the_time_read() {
+    // The later time is the claim read the step asked for.
+    stored_attempt_on_a_claim_kept_settled(Mode::NeedThenAttempt).await;
+}
+
+#[tokio::test]
+async fn test_receive_attempt_after_a_claim_read_on_the_page_keeps_the_settled_view() {
+    // The page carries the phone's attempt, which the read stages; the phone settles the
+    // claim meanwhile, and the step's claim read commits it SETTLED at a later service
+    // time. The attempt is refused, and the page's commit takes back neither.
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::NeedThenAttempt);
+    let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let mut wallet = join_on(&w, protocol.clone(), "wallet", Arc::clone(&store)).await;
+    wallet.receive(None).await.unwrap();
+    let claim_key = wallet.blind(OBLIGATION);
+    let phone = w.other_app("phone", &[Permission::ClaimsWrite]);
+    let other = [0x0d; 16];
+    w.dispatch
+        .app_op(
+            &phone,
+            ClaimOp::attempt(claim_key, 0, other, 3600, None).kind(),
+        )
+        .unwrap();
+    w.note(wallet.app_id(), "receipt");
+    let (clock, dispatch) = (Arc::clone(&w.clock), Arc::clone(&w.dispatch));
+    *protocol.meanwhile.lock().unwrap() = Some(Box::new(move || {
+        clock.advance_ms(MINUTE);
+        let done = ClaimOp::done(claim_key, 1, other, Basis::Owner, None).unwrap();
+        dispatch.app_op(&phone, done.kind()).unwrap();
+    }));
+    let report = wallet.receive(None).await.unwrap();
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::EffectRefused { code: None, .. })),
+        "{:?}",
+        report.events
+    );
+    reloaded(&w, wallet, store, protocol, &claim_key).await;
+}
+
+#[tokio::test]
+async fn test_receive_effect_attempt_past_the_bound_drops_the_evidence() {
+    // Past the bound the evidence is kept to, the effect's attempt goes, and the evidence
+    // goes with it, as pruning drops it: the record the answer keeps is the new claim's.
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::EffectAttempt);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    // Settled with a deadline pinned a day ahead: kept to the pin plus the window.
+    let day = 24 * 60 * MINUTE;
+    let claim_key = phone.blind(OBLIGATION);
+    let attempt = ClaimOp::attempt(claim_key, 0, ATTEMPT, 3600, Some(w.clock.now_ms() + day));
+    let done = ClaimOp::done(claim_key, 1, ATTEMPT, Basis::Owner, None).unwrap();
+    phone
+        .submit_batch(OpBatch::new().op(attempt.kind()))
         .await
         .unwrap();
-    assert_eq!(wallet.highest_service_time(), read);
+    phone
+        .submit_batch(OpBatch::new().op(done.kind()))
+        .await
+        .unwrap();
+    wallet.read_claim(&claim_key).await.unwrap().unwrap();
+    assert!(wallet.claim_evidence(&claim_key).await.unwrap().is_some());
+    w.clock.advance_ms(32 * day);
+    w.dispatch.lock().shared.claims.remove(&claim_key);
+    w.note(wallet.app_id(), "receipt");
+    let report = wallet.receive(None).await.unwrap();
+    assert!(
+        !report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::EffectRefused { code: None, .. })),
+        "{:?}",
+        report.events
+    );
+    let kept = wallet.claim_evidence(&claim_key).await.unwrap();
+    let attempts: Option<Vec<[u8; 16]>> =
+        kept.map(|e| e.view.attempts.iter().map(|a| a.attempt_id).collect());
+    assert!(
+        attempts.as_ref().is_none_or(|ids| !ids.contains(&ATTEMPT)),
+        "{attempts:?} {:?}",
+        report.events
+    );
 }
 
 #[tokio::test]

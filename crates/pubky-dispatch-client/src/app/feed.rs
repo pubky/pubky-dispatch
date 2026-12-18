@@ -85,7 +85,7 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::batch::PendingBatch;
-use super::claims::ObligationDeadline;
+use super::claims::{ObligationDeadline, SettledRefusal};
 use super::context::{ClaimFetch, ContextWrites, ReceiveContext};
 use super::error::{Alarm, Refusal, RefusalPlace, refused_at, refused_for_good};
 use super::events::{AppEvent, DropReason, Duty, KeptRefusal, ParkReason};
@@ -2377,17 +2377,13 @@ impl App {
         // one, so an effect is never kept while the service can't be reached.
         self.fresh_service_time().await?;
         // At that time, an effect with an attempt on a claim the app keeps as settled isn't
-        // sent (Dispatch wire 6.8); the time read is kept, since the read may end without
-        // another commit that carries it.
+        // sent (Dispatch wire 6.8). Judged on the claim before the page's writes commit
+        // below; refused where the batch would be sent. Not refused, the claim's evidence
+        // kept past its bound is dropped as pruning would drop it, with the kept effect.
         let kinds: Vec<&OpKind> = effect.ops.iter().map(|(_, kind)| kind).collect();
-        if self
+        let settled = self
             .settled_refusal(&kinds, read.tx.pending_writes())
-            .await?
-            .is_some()
-        {
-            self.keep_observations().await?;
-            return Ok(Sent::Settled);
-        }
+            .await?;
         let batch = self.sign_ops(effect.ops, cursor_to)?;
         let pending = PendingEffect {
             body: batch.body().to_vec(),
@@ -2435,13 +2431,43 @@ impl App {
         {
             return Ok(Sent::TooLarge);
         }
+        if settled.is_none() {
+            let kinds: Vec<&OpKind> = batch.ops().iter().map(|op| &op.body().kind).collect();
+            let expired = self
+                .expired_evidence(&kinds, read.tx.pending_writes())
+                .await?;
+            Self::drop_expired_evidence(&mut read.tx, &expired)?;
+        }
         // Commit the read so far with the saved batch before sending it.
         read.tx.put(key::PENDING_EFFECT, &pending)?;
         read.tx.put(key::CURSOR, &self.state.cursor)?;
         let tx = std::mem::replace(&mut read.tx, self.tx()?);
         self.state.pending_effect = Some(pending.clone());
         self.commit(tx).await?;
+        if let Some(settled) = settled {
+            return self.effect_settled(settled).await;
+        }
         self.run_effect(pending, &batch, false).await
+    }
+
+    /// An effect kept to be sent, refused for an attempt on a claim the app keeps as settled
+    /// ([`super::claims::settled_attempt_refusal`]): it goes as one the service refuses for
+    /// good does ([`App::run_effect`]). That commit keeps the service time the app holds,
+    /// as the service's answer would, since the page's commit before it can carry an older
+    /// one; and a SETTLED claim record that commit replaced with one the read staged
+    /// before is put back.
+    async fn effect_settled(&mut self, settled: SettledRefusal) -> Result<Sent, AppError> {
+        self.service_time_dirty = true;
+        let mut tx = self.tx()?;
+        tx.delete(key::PENDING_EFFECT)?;
+        if let Some((key, record)) = settled.hidden
+            && self.reader().get_raw(key.as_bytes()).await?.as_ref() != Some(&record)
+        {
+            tx.put_raw(&key, record)?;
+        }
+        self.state.pending_effect = None;
+        self.commit(tx).await?;
+        Ok(Sent::Settled)
     }
 
     /// Send a kept effect and commit its outcome: what its operations settle (a record

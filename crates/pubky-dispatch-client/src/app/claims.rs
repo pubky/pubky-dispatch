@@ -410,34 +410,34 @@ fn followed(kept: &KeptClaim, now: u64) -> bool {
 /// Whether the `attempt` `entry` on the claim `kept` holds is refused at `reference`, the
 /// service time its send was checked at ([`App::settled_refusal`]) (Dispatch spec 10.2;
 /// Dispatch wire 6.8 "Pinned deadline and evidence": the evidence shows the obligation
-/// done, so the app doesn't attempt it again). `first_entry` is the entry the app keeps at
-/// step 0 of the claim (`clent/`), if any.
+/// done, so the app doesn't attempt it again).
 ///
 /// Refused while the kept view is a finished SETTLED claim with a `done` attempt, and its
 /// bound hasn't passed: the bound [`App::prune_claim_evidence`] drops the evidence at, or
 /// for evidence kept for good with a pinned deadline (an early pin), the pin plus the
-/// reconciliation window. Not refused:
-/// - once the app keeps the first entry of a later claim under the same key, an `attempt`
-///   the settled view doesn't list: the service deleted the settled claim, and the later
-///   one is the service's to judge;
-/// - a pin to "none" with no time known: a refusal always has an end.
+/// reconciliation window. Entries the app keeps of other claims under the key, its own or
+/// other apps', change nothing: the evidence shows this obligation done. Not refused: a
+/// pin to "none" with no time known, as a refusal always has an end. Past the bound
+/// [`App::prune_claim_evidence`] drops the evidence, so an attempt that goes starts a new
+/// record ([`App::expired_evidence`]).
 ///
 /// # Errors
 ///
-/// A kept view that doesn't read: the attempt isn't sent.
+/// A kept view that doesn't read, or that is of another claim key: the attempt isn't
+/// sent.
 pub(crate) fn settled_attempt_refusal(
     entry: &ClaimEntry,
     kept: &KeptClaim,
-    first_entry: Option<&[u8]>,
     reference: u64,
 ) -> Result<Option<Refusal>, AppError> {
-    #[cfg(test)]
-    if tests::GATE_OFF.with(std::cell::Cell::get) {
-        return Ok(None);
-    }
     let view = kept.view()?;
+    if view.claim_key != entry.claim_key {
+        return Err(AppError::InvalidData(
+            "Dispatch wire 6.8: the claim view kept under a key is of another claim".into(),
+        ));
+    }
     let done = view.attempts.iter().any(|a| a.outcome == Outcome::Done);
-    if !finished(&view) || !done || first_entry.is_some_and(|bytes| later_claim(bytes, &view)) {
+    if !finished(&view) || !done {
         return Ok(None);
     }
     let until = keep_until(&view, kept.own_deadline, kept.evidence_time_ms()).or_else(|| {
@@ -452,22 +452,21 @@ pub(crate) fn settled_attempt_refusal(
         }))
 }
 
-/// Whether `bytes`, the entry kept at step 0 of a claim, is an `attempt` `view` doesn't
-/// list: the first entry of a claim created after the one `view` shows.
-fn later_claim(bytes: &[u8], view: &ClaimView) -> bool {
-    decode::<KeptEntry>(bytes)
-        .ok()
-        .and_then(|kept| SignedOp::peek(&kept.op).ok())
-        .is_some_and(|op| match &op.body().kind {
-            OpKind::Claim(fields) => fields.check().is_ok_and(|entry| {
-                matches!(entry.kind, EntryKind::Attempt { .. })
-                    && !view
-                        .attempts
-                        .iter()
-                        .any(|a| a.attempt_id == entry.attempt_id)
-            }),
-            _ => false,
-        })
+/// Whether [`App::prune_claim_evidence`] drops the evidence `kept` holds at `horizon`: a
+/// finished or failed claim past the bound it keeps it to (Dispatch spec 10.2).
+fn expired(kept: &KeptClaim, horizon: u64) -> bool {
+    kept.view().is_ok_and(|view| {
+        finished_or_failed(&view)
+            && keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
+                .is_some_and(|until| until < horizon)
+    })
+}
+
+/// Drop what the app keeps of `claim_key`: its view, its entries and its due re-read.
+fn drop_evidence(tx: &mut Tx, claim_key: &[u8; 32]) -> Result<(), AppError> {
+    tx.delete(&claim_key_of(claim_key))?;
+    tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(claim_key)))?;
+    tx.delete(&reread_key(claim_key))
 }
 
 fn finished_or_failed(view: &ClaimView) -> bool {
@@ -476,6 +475,26 @@ fn finished_or_failed(view: &ClaimView) -> bool {
         .iter()
         .all(|a| matches!(a.outcome, Outcome::Done | Outcome::Failed));
     !view.attempts.is_empty() && resolved
+}
+
+/// The `attempt` entries among `kinds`.
+fn attempts<'a>(kinds: &'a [&'a OpKind]) -> impl Iterator<Item = ClaimEntry> + 'a {
+    kinds.iter().filter_map(|kind| match kind {
+        OpKind::Claim(fields) => fields
+            .check()
+            .ok()
+            .filter(|entry| matches!(entry.kind, EntryKind::Attempt { .. })),
+        _ => None,
+    })
+}
+
+/// An `attempt` refused for a claim the app keeps as settled ([`App::settled_refusal`]).
+pub(crate) struct SettledRefusal {
+    /// The refusal.
+    pub(crate) refusal: Refusal,
+    /// The claim record the store holds that refused, under its key, when the read staged
+    /// another over it.
+    pub(crate) hidden: Option<(String, Vec<u8>)>,
 }
 
 impl App {
@@ -497,41 +516,80 @@ impl App {
         &self,
         kinds: &[&OpKind],
         staged: &[crate::store::Write],
-    ) -> Result<Option<Refusal>, AppError> {
+    ) -> Result<Option<SettledRefusal>, AppError> {
+        #[cfg(test)]
+        if tests::GATE_OFF.with(std::cell::Cell::get) {
+            return Ok(None);
+        }
         let Some(reference) = self.evidence_reference() else {
             return Ok(None);
         };
-        for kind in kinds {
-            let OpKind::Claim(fields) = *kind else {
-                continue;
-            };
-            let Ok(entry) = fields.check() else {
-                continue;
-            };
-            if !matches!(entry.kind, EntryKind::Attempt { .. }) {
-                continue;
-            }
+        for entry in attempts(kinds) {
+            let key = claim_key_of(&entry.claim_key);
             // Judged on the claim as the read staged it and as the store holds it: a claim
             // read a receive step asked for commits at once, under a view an earlier item
-            // of the page staged.
-            for staged in [staged, &[]] {
-                let Some(bytes) = self
-                    .staged_get(staged, &claim_key_of(&entry.claim_key))
-                    .await?
-                else {
+            // of the page staged, which the page's commit puts back over it.
+            let staged_record = self.staged_get(staged, &key).await?;
+            let stored = if staged.is_empty() {
+                None
+            } else {
+                Some(self.reader().get_raw(key.as_bytes()).await?)
+            };
+            let hidden = stored.filter(|stored| *stored != staged_record).flatten();
+            for (record, hidden) in [(staged_record, false), (hidden, true)] {
+                let Some(bytes) = record else {
                     continue;
                 };
-                let first = self
-                    .staged_get(staged, &entry_key(&entry.claim_key, 0))
-                    .await?;
-                if let Some(refusal) =
-                    settled_attempt_refusal(&entry, &decode(&bytes)?, first.as_deref(), reference)?
+                if let Some(refusal) = settled_attempt_refusal(&entry, &decode(&bytes)?, reference)?
                 {
-                    return Ok(Some(refusal));
+                    return Ok(Some(SettledRefusal {
+                        refusal,
+                        hidden: hidden.then(|| (key.clone(), bytes)),
+                    }));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// The claims of the `attempt`s among `kinds` whose evidence the app keeps past its
+    /// bound at the service time a send made sure of: those [`App::prune_claim_evidence`]
+    /// drops then, under the same rule. An attempt that goes drops it in the commit that
+    /// keeps its batch ([`App::drop_expired_evidence`]), so the record its answer keeps
+    /// is the new claim's alone: an expired SETTLED view kept under it would refuse the
+    /// app's next attempt on the claim it opened. `staged` as for [`App::settled_refusal`].
+    pub(crate) async fn expired_evidence(
+        &self,
+        kinds: &[&OpKind],
+        staged: &[crate::store::Write],
+    ) -> Result<Vec<[u8; 32]>, AppError> {
+        #[cfg(test)]
+        if tests::GATE_OFF.with(std::cell::Cell::get) {
+            return Ok(Vec::new());
+        }
+        let Some(horizon) = self.evidence_reference() else {
+            return Ok(Vec::new());
+        };
+        let mut found = Vec::new();
+        for entry in attempts(kinds) {
+            let record = self
+                .staged_get(staged, &claim_key_of(&entry.claim_key))
+                .await?;
+            if let Some(bytes) = record
+                && expired(&decode(&bytes)?, horizon)
+            {
+                found.push(entry.claim_key);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Drop into `tx` the evidence of `claim_keys` ([`App::expired_evidence`]).
+    pub(crate) fn drop_expired_evidence(
+        tx: &mut Tx,
+        claim_keys: &[[u8; 32]],
+    ) -> Result<(), AppError> {
+        claim_keys.iter().try_for_each(|key| drop_evidence(tx, key))
     }
 
     async fn staged_get(
@@ -1208,22 +1266,10 @@ impl App {
             let mut tx = self.tx()?;
             let mut dropped = 0u64;
             for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
-                let Ok(view) = kept.view() else {
-                    continue;
-                };
-                if !finished_or_failed(&view) {
-                    continue;
-                }
-                let Some(until) = keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
-                else {
-                    continue;
-                };
-                if until < horizon {
+                if expired(&kept, horizon) {
                     let claim_key = unb64_array::<32>(&rest)
                         .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-                    tx.delete(&claim_key_of(&claim_key))?;
-                    tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(&claim_key)))?;
-                    tx.delete(&reread_key(&claim_key))?;
+                    drop_evidence(&mut tx, &claim_key)?;
                     dropped = dropped.saturating_add(1);
                 }
             }
