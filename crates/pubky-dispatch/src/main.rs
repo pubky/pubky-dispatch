@@ -465,7 +465,12 @@ async fn serve(
                 .started()
                 .await,
             );
+            // Changes made by any instance wake the feed reads waiting here.
+            let changes = ChangeListener::connect(&store).await?;
+            // The last wait of startup is over: a stop during it, or during the passes
+            // before it, ends startup before the API listener binds.
             if *stopped.borrow() {
+                drop(changes);
                 service.shutdown().await;
                 store.close().await;
                 return Ok(());
@@ -478,8 +483,6 @@ async fn serve(
                         .deliver_pushes_until(until_stopped(stopped.clone())),
                 );
             }
-            // Changes made by any instance wake the feed reads waiting here.
-            let changes = ChangeListener::connect(&store).await?;
             tokio::spawn(changes.run(service.changes(), until_stopped(stopped.clone())));
             let router = http::router(service.clone(), config.server.proxy.clone());
             let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
@@ -504,15 +507,19 @@ async fn serve(
         .with_check(Arc::new(readiness))
         .with_check(Arc::new(KeyStoreReadiness(keys.clone())));
     let admin = admin::router(admin_state);
-    let listener = tokio::net::TcpListener::bind(config.admin.listen).await?;
-    tracing::info!(
-        admin = %listener.local_addr()?,
-        version = env!("CARGO_PKG_VERSION"),
-        "pubky-dispatch started"
-    );
-    axum::serve(listener, admin)
-        .with_graceful_shutdown(until_stopped(stopped.clone()))
-        .await?;
+    // A stop that came while the API listener bound leaves the admin listener unbound; the
+    // API listener stops on it by itself.
+    if !*stopped.borrow() {
+        let listener = tokio::net::TcpListener::bind(config.admin.listen).await?;
+        tracing::info!(
+            admin = %listener.local_addr()?,
+            version = env!("CARGO_PKG_VERSION"),
+            "pubky-dispatch started"
+        );
+        axum::serve(listener, admin)
+            .with_graceful_shutdown(until_stopped(stopped.clone()))
+            .await?;
+    }
     if let Some(api) = api {
         api.await??;
     }
