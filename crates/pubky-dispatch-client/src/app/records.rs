@@ -1663,11 +1663,13 @@ impl App {
     ///
     /// A store failure.
     pub async fn shared_evidence(&self) -> Result<SharedEvidence, AppError> {
-        self.shared_evidence_with_details(None).await
+        self.shared_evidence_with_details(false, false, None).await
     }
 
     pub(super) async fn shared_evidence_with_details(
         &self,
+        collect_records: bool,
+        collect_omissions: bool,
         mut details: Option<&mut super::LossInventoryDetails>,
     ) -> Result<SharedEvidence, AppError> {
         let mut ops = Vec::new();
@@ -1676,7 +1678,7 @@ impl App {
             let Some(held) = self.check_held(&key, Some(held), None)? else {
                 continue;
             };
-            if let Some(details) = details.as_deref_mut() {
+            if collect_records && let Some(details) = details.as_deref_mut() {
                 let (version, followed, deleted) = held.base_write();
                 details.records.push(LossRecordApplication {
                     key,
@@ -1693,8 +1695,9 @@ impl App {
                 proof: held.proof,
             });
         }
-        let (claim_ops, proofs, claim_entries_left_out) =
-            self.claim_evidence_items(details).await?;
+        let (claim_ops, proofs, claim_entries_left_out) = self
+            .claim_evidence_items(if collect_omissions { details } else { None })
+            .await?;
         ops.extend(claim_ops);
         Ok(SharedEvidence {
             ops,
