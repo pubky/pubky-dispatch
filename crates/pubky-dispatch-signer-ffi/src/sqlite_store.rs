@@ -835,6 +835,8 @@ mod tests {
         reenter_dir: Option<String>,
         concurrent_adds: Option<(Mutex<usize>, Condvar)>,
         load_gate: Mutex<Option<VaultGate>>,
+        /// The reads asked of it.
+        loads: std::sync::atomic::AtomicUsize,
     }
 
     impl TestVault {
@@ -866,6 +868,7 @@ mod tests {
 
     impl HostVault for Arc<TestVault> {
         fn load(&self) -> Result<Option<Vec<u8>>, VaultFailure> {
+            self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(gate) = self.load_gate.lock().unwrap().take() {
                 gate.entered.notify_one();
                 let _ = gate.release.recv_timeout(Duration::from_secs(30));
@@ -2778,6 +2781,46 @@ mod tests {
     }
 
     #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_key_recovery_refuses_another_identitys_key_before_the_store_key() {
+        use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let (service, home, id_vault) = restore_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
+        let new_dir = tmp.path().join("new").to_string_lossy().into_owned();
+        let _old = sqlite_enrolled(&service, &id_vault, &old_dir).await;
+        home.files.lock().unwrap().remove(SIGNER_BACKUP_PATH);
+        let key_vault = Arc::new(TestVault::default());
+        let recovery = sqlite_survey(&service, &id_vault, &new_dir, &key_vault)
+            .await
+            .unwrap();
+        let (loads, key) = (key_vault.loads.load(SeqCst), key_vault.held_bytes());
+        // The vault now holds another identity's key: refused, with the store key vault
+        // never read, and nothing left opening on the directory.
+        let surveyed = id_vault.held_bytes();
+        *id_vault.held.lock().unwrap() = Some(vec![0x43; 32]);
+        assert!(matches!(
+            recovery.recover(Vec::new(), CONFIRMED).await,
+            Err(SignerFfiError::Key {
+                kind: crate::KeyFailure::Mismatch
+            })
+        ));
+        assert_eq!(key_vault.loads.load(SeqCst), loads);
+        assert_eq!(key_vault.held_bytes(), key);
+        assert_eq!(
+            crate::signer::open_stages(&StoreSlot::Sqlite(
+                canonicalize_for_slot(&new_dir).unwrap()
+            )),
+            0
+        );
+        *id_vault.held.lock().unwrap() = surveyed;
+        shutdown_sqlite_signers(new_dir).await.unwrap();
+        shutdown_sqlite_signers(old_dir).await.unwrap();
+    }
+
+    #[cfg(all(unix, feature = "test-fixtures"))]
     #[tokio::test(flavor = "current_thread")]
     async fn test_sqlite_key_recovery_refuses_a_directory_that_resolves_elsewhere() {
         use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;

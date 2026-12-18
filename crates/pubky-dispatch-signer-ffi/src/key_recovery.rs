@@ -93,7 +93,8 @@ pub enum BackupFoundView {
         /// The version it holds.
         version: u64,
     },
-    /// One the service's copy matches: the restore takes it, and loses nothing.
+    /// One the service's copy matches: the restore takes it, and loses nothing. A recovery
+    /// with the key alone already in progress goes on instead, `dropped` included.
     Matches,
     /// A finding these bindings don't name.
     Unknown,
@@ -308,7 +309,10 @@ impl KeyRecovery {
     /// the user saw this survey and confirmed it.
     ///
     /// A backup the service's copy matches, found by the time the recovery runs, is restored
-    /// from instead, as [`Signer::restore`] does, and `dropped` isn't applied then.
+    /// from instead, as [`Signer::restore`] does, and `dropped` isn't applied then, unless a recovery with the key alone is
+    /// already in progress on the store, as when its enrollment answer was lost: the signer
+    /// goes on with that recovery under this confirmation, and applies `dropped`, whatever the
+    /// backup. With `BackupFoundView::Matches`, send `dropped` empty.
     ///
     /// Uses this handle's survey once the call enters its signer's turn. Refused with
     /// `KeyRecoveryStop::SurveyChanged` when what the signer reads now differs from the
@@ -620,9 +624,14 @@ impl SignerEnvironment {
     /// same store, with the same vault.
     ///
     /// Shut down an open signer for this identity on the store first: while one holds its
-    /// records, this is refused with `StoreErrorKind::InUse`. Usable records are refused with
-    /// `RefusalKind::AlreadySetUp`: open the signer and call [`Signer::survey_key_recovery`].
-    /// Otherwise as [`Signer::survey_key_recovery`].
+    /// records, this is refused with `StoreErrorKind::InUse`. Records for the identity are
+    /// refused with `RefusalKind::AlreadySetUp`: usable ones, or those of a hand-over from this
+    /// install that took effect, whose open finishes deleting the identity key, the vault's
+    /// included. Nothing here tells the two apart without that open. Open the signer and call
+    /// [`Signer::survey_key_recovery`] only when the vault's key is the one this install held
+    /// all along and it sealed no hand-over; when the key was imported again for the
+    /// recovery, or the host can't tell, survey on a fresh store instead, never opening the old
+    /// one. Otherwise as [`Signer::survey_key_recovery`].
     pub async fn survey_key_recovery_new(
         &self,
         vault: Box<dyn HostVault>,
@@ -678,7 +687,10 @@ impl NewKeyRecovery {
     /// confirmed it.
     ///
     /// A backup the service's copy matches, found by the time the recovery runs, is restored
-    /// from instead, and `dropped` isn't applied then.
+    /// from instead, and `dropped` isn't applied then, unless a recovery with the key alone is
+    /// already in progress on the store, as when its enrollment answer was lost: the signer
+    /// goes on with that recovery under this confirmation, and applies `dropped`, whatever the
+    /// backup. With `BackupFoundView::Matches`, send `dropped` empty.
     ///
     /// The recovery is for the identity and the store the survey read. A vault that now holds
     /// another identity's key is refused with `KeyFailure::Mismatch`, and a store that now
@@ -733,7 +745,8 @@ mod tests {
     };
     use crate::{
         FixtureService, KeyFailure, KeyRecoveryStopKind, RefusalKind, SignerStatus, StoreErrorKind,
-        StoreFailure, release_owed_locks, test_host::MemoryHost,
+        StoreFailure, release_owed_locks, shutdown_signers,
+        test_host::{LoadHook, MemoryHost, SwitchingHost},
     };
     use pubky_dispatch_client::store::{KeyValue, StateStore};
     use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
@@ -1306,6 +1319,124 @@ mod tests {
             ));
             reopened.shutdown().await.unwrap();
             recovered.shutdown().await.unwrap();
+        })
+        .await;
+    }
+
+    /// A store failure of the class `kind`.
+    fn store_failure(result: Result<impl Sized, SignerFfiError>, kind: StoreErrorKind) -> bool {
+        matches!(result, Err(SignerFfiError::Store { kind: found, .. }) if found == kind)
+    }
+
+    #[tokio::test]
+    async fn test_recover_refuses_a_store_that_answers_another_id() {
+        bounded(async {
+            let home = Home::default();
+            let (service, old, _) = enrolled(&home).await;
+            home.take(SIGNER_BACKUP_PATH).unwrap();
+            for over_unusable in [false, true] {
+                // The survey reads store A; the host's active store is B by the time the
+                // recovery reads the vault.
+                let (a, b) = (MemoryHost::default(), MemoryHost::default());
+                if over_unusable {
+                    damage(&b);
+                }
+                let kept = records(&b);
+                let host = SwitchingHost::new(&a);
+                let vault = LoadHook::new(SEED);
+                let recovery = service
+                    .survey_key_recovery_new(vault.boxed(), host.boxed(), None)
+                    .await
+                    .unwrap();
+                vault.then({
+                    let (host, b) = (host.clone(), b.clone());
+                    move || host.switch_to(&b)
+                });
+                let refused = if over_unusable {
+                    store_failure(
+                        recovery.recover_over_unusable(Vec::new(), DISCARDED).await,
+                        StoreErrorKind::Other,
+                    )
+                } else {
+                    store_failure(
+                        recovery.recover(Vec::new(), CONFIRMED).await,
+                        StoreErrorKind::Other,
+                    )
+                };
+                assert!(refused, "over unusable: {over_unusable}");
+                // Nothing was written to B or taken in either store, and a shutdown through
+                // either answers what is so.
+                assert_eq!(records(&b), kept);
+                assert!(records(&a).is_empty());
+                assert!(!a.held() && !b.held());
+                shutdown_signers(b.boxed()).await.unwrap();
+                shutdown_signers(a.boxed()).await.unwrap();
+                assert!(!a.held() && !b.held());
+            }
+            old.shutdown().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_open_signer_refuses_a_store_that_answers_another_id() {
+        bounded(async {
+            let home = Home::default();
+            let (service, old, a) = enrolled(&home).await;
+            old.shutdown().await.unwrap();
+            let b = MemoryHost::default();
+            damage(&b);
+            let (kept_a, kept_b) = (records(&a), records(&b));
+            // The open reads A's id; the host's active store is B by the time it reads the
+            // vault.
+            let host = SwitchingHost::new(&a);
+            let vault = LoadHook::new(SEED);
+            vault.then({
+                let (host, b) = (host.clone(), b.clone());
+                move || host.switch_to(&b)
+            });
+            assert!(store_failure(
+                service.open_signer(vault.boxed(), host.boxed()).await,
+                StoreErrorKind::Other,
+            ));
+            assert_eq!(records(&a), kept_a);
+            assert_eq!(records(&b), kept_b);
+            assert!(!a.held() && !b.held());
+            shutdown_signers(b.boxed()).await.unwrap();
+            // A opens as it was.
+            let reopened = service
+                .open_signer(Box::new(Vault), a.boxed())
+                .await
+                .unwrap();
+            assert_eq!(reopened.status().unwrap(), SignerStatus::Signing);
+            reopened.shutdown().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_survey_key_recovery_new_answers_its_own_failure_over_a_failed_release() {
+        bounded(async {
+            let home = Home::default();
+            let (service, old, _) = enrolled(&home).await;
+            old.shutdown().await.unwrap();
+            let saved = home.files.lock().unwrap().clone();
+            home.files.lock().unwrap().clear();
+            let host = MemoryHost::default();
+            host.state().fail_release = Some(StoreFailure::Unavailable);
+            // The survey's own refusal is the answer; the release it couldn't make stays owed.
+            assert_eq!(
+                stop(
+                    service
+                        .survey_key_recovery_new(Box::new(Vault), host.boxed(), None)
+                        .await
+                ),
+                Some(KeyRecoveryStopKind::NoCopy)
+            );
+            assert!(host.held());
+            release_owed_locks(host.boxed()).await.unwrap();
+            assert!(!host.held());
+            *home.files.lock().unwrap() = saved;
         })
         .await;
     }

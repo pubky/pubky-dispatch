@@ -710,7 +710,7 @@ pub(crate) async fn bind_on_host<C: StoreCall>(
     let id = store_id(host.as_ref()).map_err(StoreError::from)?;
     same_slot(&call, &StoreSlot::Host(id.clone()))?;
     let (notice, released) = mpsc::unbounded_channel();
-    let env = environment(blocking_store(host, Some(notice)));
+    let env = environment(blocking_store(host, Some(notice), Some(id.clone())));
     let opening = Opening::new(StoreSlot::Host(id), released);
     let stop = opening.stop_asked();
     runtime::run(C::finish(

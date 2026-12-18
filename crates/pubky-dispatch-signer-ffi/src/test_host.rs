@@ -213,3 +213,104 @@ impl HostStore for MemoryHost {
         Ok(StoreCommit::Applied)
     }
 }
+
+/// A host whose store the test can change between two calls, as a host that serves its
+/// active store behind one object would: every call goes to the store active at that call.
+#[derive(Clone)]
+pub(crate) struct SwitchingHost(Arc<StdMutex<MemoryHost>>);
+
+impl SwitchingHost {
+    pub(crate) fn new(active: &MemoryHost) -> Self {
+        Self(Arc::new(StdMutex::new(active.clone())))
+    }
+
+    pub(crate) fn switch_to(&self, active: &MemoryHost) {
+        *self.0.lock().unwrap() = active.clone();
+    }
+
+    pub(crate) fn boxed(&self) -> Box<dyn HostStore> {
+        Box::new(self.clone())
+    }
+
+    fn active(&self) -> MemoryHost {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl HostStore for SwitchingHost {
+    fn store_id(&self) -> Result<String, StoreFailure> {
+        self.active().store_id()
+    }
+    fn get(&self, ns: String, key: Vec<u8>) -> Result<Option<Vec<u8>>, StoreFailure> {
+        self.active().get(ns, key)
+    }
+    fn scan(
+        &self,
+        ns: String,
+        prefix: Vec<u8>,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> Result<Vec<StoreEntry>, StoreFailure> {
+        self.active().scan(ns, prefix, after, limit)
+    }
+    fn commit(&self, writes: Vec<StoreWrite>) -> Result<(), StoreFailure> {
+        self.active().commit(writes)
+    }
+    fn acquire(&self, ns: String, owner: Vec<u8>) -> Result<StoreAcquire, StoreFailure> {
+        self.active().acquire(ns, owner)
+    }
+    fn release(&self, ns: String, owner: Vec<u8>) -> Result<(), StoreFailure> {
+        self.active().release(ns, owner)
+    }
+    fn commit_if(
+        &self,
+        ns: String,
+        owner: Vec<u8>,
+        writes: Vec<StoreWrite>,
+    ) -> Result<StoreCommit, StoreFailure> {
+        self.active().commit_if(ns, owner, writes)
+    }
+}
+
+/// What a [`LoadHook`] runs.
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// A vault holding `seed` that runs the action the test set, once, at its next read.
+#[derive(Clone)]
+pub(crate) struct LoadHook {
+    seed: [u8; 32],
+    then: Arc<StdMutex<Option<Hook>>>,
+}
+
+impl LoadHook {
+    pub(crate) fn new(seed: [u8; 32]) -> Self {
+        Self {
+            seed,
+            then: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    pub(crate) fn then(&self, action: impl FnOnce() + Send + 'static) {
+        *self.then.lock().unwrap() = Some(Box::new(action));
+    }
+
+    pub(crate) fn boxed(&self) -> Box<dyn crate::HostVault> {
+        Box::new(self.clone())
+    }
+}
+
+impl crate::HostVault for LoadHook {
+    fn load(&self) -> Result<Option<Vec<u8>>, crate::VaultFailure> {
+        let action = self.then.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+        }
+        Ok(Some(self.seed.to_vec()))
+    }
+    fn add(&self, _: Vec<u8>) -> Result<crate::VaultAddOutcome, crate::VaultFailure> {
+        Err(crate::VaultFailure::Locked)
+    }
+    fn delete(&self, _: Vec<u8>) -> Result<(), crate::VaultFailure> {
+        Err(crate::VaultFailure::Locked)
+    }
+}
