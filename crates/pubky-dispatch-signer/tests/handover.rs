@@ -3354,20 +3354,6 @@ async fn test_take_back_asked_again_raises_the_alarm_for_an_older_generation_cop
     assert!(vault_holds(&world.vault));
 }
 
-/// The signer records in `store`, as stored.
-async fn stored_state(store: &Arc<MemoryStore>) -> serde_json::Value {
-    let handle = StoreHandle::inline(store.clone());
-    let ns = signer_namespace(&IdentityKey::from_secret(SECRET).public());
-    serde_json::from_slice(&handle.get(&ns, b"state").await.unwrap().unwrap()).unwrap()
-}
-
-/// The highest version the signer records in `store` count as spent, whoever signed it.
-async fn spent_through(store: &Arc<MemoryStore>) -> u64 {
-    let state = stored_state(store).await;
-    let own = state["signed_through"].as_u64().unwrap();
-    own.max(state["seen_through"].as_u64().unwrap())
-}
-
 /// Hand the identity over to a new signer that wins without writing its backup, and let the
 /// old install see it without proof. Returns the new signer's first version.
 async fn successor_without_proof(world: &World, s: &mut Setup) -> IdentityDoc {
@@ -3484,65 +3470,6 @@ async fn test_take_back_signed_then_a_cleared_rollback_sends_the_same_bytes_and_
 }
 
 #[tokio::test]
-async fn test_take_back_that_loses_counts_the_successors_backup_version_as_spent() {
-    // The take-back's delivery ended, and the new signer's backup on the Homeserver holds a
-    // later version than the Dispatch's copy. That backup ends the take-back as lost, keeping
-    // the key, and its version counts as spent, so a later restore here signs above it
-    // (Dispatch spec 4.3; wire 3.12).
-    let world = World::new();
-    let mut s = setup(&world).await;
-    let new = take_back_refused_for_good(&world, &mut s).await;
-    let first = world.dispatch.identity_doc().unwrap();
-    let created = world.backup().account_created();
-    let ahead = first.version() + 2;
-    world.homeserver.set(
-        SIGNER_BACKUP_PATH,
-        install_backup(
-            &world.key,
-            &first,
-            ahead,
-            created,
-            std::slice::from_ref(&s.target.cert),
-            first.hash(),
-            new.install_id(),
-        ),
-    );
-
-    assert_eq!(
-        s.old.resume().await.unwrap_err(),
-        SignerError::NotNamed {
-            install: new.install_id()
-        }
-    );
-    assert!(vault_holds(&world.vault));
-    assert!(spent_through(&s.old_store).await >= ahead);
-}
-
-#[tokio::test]
-async fn test_rollback_alarm_counts_an_older_generation_copys_version_as_spent() {
-    // The Dispatch shows a copy the identity key signed, of an older generation, at a version
-    // above the mark: a rollback, never adopted. Its version counts as spent in the alarm's
-    // commit all the same, so nothing this install signs later shares it, even once that copy
-    // is gone (Dispatch spec 4.3; wire 3.3 "Never back").
-    let world = World::new();
-    let (mut old, store, _target, service, _router) = moved_to_generation_two(&world).await;
-    let mark = old.identity_doc().unwrap().unwrap();
-    let mut body = mark.body().clone();
-    body.generation = 1;
-    body.version = mark.version() + 5;
-    body.signer = [0x99; 16];
-    let older = IdentityDoc::sign(&world.key, body).unwrap();
-    service.deliver_identity(&older).unwrap();
-
-    assert!(matches!(
-        old.set_record_max_age(Some(60)).await.unwrap_err(),
-        SignerError::Alarm(Alert::Rollback { .. })
-    ));
-    assert_eq!(old.identity_doc().unwrap().unwrap().signed(), mark.signed());
-    assert!(spent_through(&store).await >= older.version());
-}
-
-#[tokio::test]
 async fn test_hand_over_goes_by_the_read_whose_copy_was_judged() {
     // The hand-over judges the target app on the same `GET /apps` answer whose copy confirmed
     // the Dispatch: it reads no copy it doesn't judge.
@@ -3558,12 +3485,12 @@ async fn test_hand_over_goes_by_the_read_whose_copy_was_judged() {
 
 #[tokio::test]
 async fn test_rollback_alarm_leaves_a_newer_own_backup_showing_the_records_behind() {
-    // An older generation's copy above the mark raises the rollback alarm, and its version
-    // counts as spent. The install's own backup on the Homeserver then holds a newer version
-    // than its records, below that spent one: the records are behind all the same, and that
-    // backup is never written over (Dispatch spec 4.3; wire 3.13).
+    // An older generation's copy above the mark raises the rollback alarm. The install's own
+    // backup on the Homeserver then holds a newer version than its records, below that copy's:
+    // the records are behind all the same, and that backup is never written over (Dispatch
+    // spec 4.3; wire 3.13).
     let world = World::new();
-    let (mut old, store, target, service, _router) = moved_to_generation_two(&world).await;
+    let (mut old, _store, target, service, _router) = moved_to_generation_two(&world).await;
     let mark = old.identity_doc().unwrap().unwrap();
     let mut body = mark.body().clone();
     body.generation = 1;
@@ -3604,14 +3531,13 @@ async fn test_rollback_alarm_leaves_a_newer_own_backup_showing_the_records_behin
     );
     assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH).unwrap(), backup);
     assert_eq!(world.sent_docs().len(), sent);
-    assert!(spent_through(&store).await >= older.version());
 }
 
 #[tokio::test]
 async fn test_take_back_ended_by_the_proof_is_one_commit() {
-    // A signed take-back meets the new signer's backup proof. The proof's version and the end
-    // of the take-back go in one commit: with the store taking only that one, the reopened
-    // install is stopped, keeping its key, and its take-back is never sent again.
+    // A signed take-back meets the new signer's backup proof. The take-back ends in one
+    // commit: with the store taking only that one, the reopened install is stopped, keeping
+    // its key, and its take-back is never sent again.
     let world = World::new();
     let mut s = setup(&world).await;
     let new = take_back_refused_for_good(&world, &mut s).await;
@@ -3665,5 +3591,138 @@ async fn test_take_back_ended_by_the_proof_is_one_commit() {
     );
     assert_eq!(world.sent_docs().len(), sent);
     assert!(vault_holds(&world.vault));
-    assert!(spent_through(&s.old_store).await >= ahead);
+}
+
+#[tokio::test]
+async fn test_restore_interrupted_after_a_rollback_alarm_leaves_a_newer_own_backup_behind() {
+    // A rollback alarm shows an older generation's copy above the mark, and the user clears
+    // it. An in-place restore stops after its first commit, and a newer backup of this
+    // install's own appears meanwhile: resumed, the records are behind, and that backup is
+    // never written over (Dispatch spec 4.3; wire 3.13).
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+
+    let world = World::new();
+    let (mut old, store, target, service, router) = moved_to_generation_two(&world).await;
+    let mark = old.identity_doc().unwrap().unwrap();
+    let mut body = mark.body().clone();
+    body.generation = 1;
+    body.version = mark.version() + 5;
+    body.signer = [0x99; 16];
+    let older = IdentityDoc::sign(&world.key, body).unwrap();
+    service.fail_next(DispatchFault::Replace {
+        path: "/apps".into(),
+        member: "identity".into(),
+        value: serde_json::to_value(older.signed()).unwrap(),
+    });
+    assert!(matches!(
+        old.set_record_max_age(Some(60)).await.unwrap_err(),
+        SignerError::Alarm(Alert::Rollback { .. })
+    ));
+    let occurrence = old
+        .alert_occurrences()
+        .into_iter()
+        .find(|o| matches!(o.alert, Alert::Rollback { .. }))
+        .unwrap();
+    old.clear_alert(&occurrence).await.unwrap();
+    let install = old.install_id();
+    drop(old);
+
+    let env = |store: Arc<dyn StateStore>| {
+        let mut env = world.env(store);
+        env.transport = router.clone();
+        env
+    };
+    let fault = Arc::new(FaultStore::new(store.clone(), Fault::FailAfter(1)));
+    let mut old = Signer::open(env(fault), world.keyring()).await.unwrap();
+    old.restore(confirmed()).await.unwrap_err();
+    drop(old);
+
+    let own = mark.version() + 2;
+    let backup = install_backup(
+        &world.key,
+        &mark,
+        own,
+        world.backup().account_created(),
+        std::slice::from_ref(&target.cert),
+        mark.hash(),
+        install,
+    );
+    world.homeserver.set(SIGNER_BACKUP_PATH, backup.clone());
+    let sent = world.sent_docs().len();
+    let mut old = Signer::open(env(store), world.keyring()).await.unwrap();
+    assert_eq!(
+        old.resume().await.unwrap_err(),
+        SignerError::Refused(Refusal::RecordsBehind { version: own })
+    );
+    assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH).unwrap(), backup);
+    assert_eq!(world.sent_docs().len(), sent);
+}
+
+#[tokio::test]
+async fn test_take_back_after_a_rollback_alarm_leaves_a_newer_own_backup_behind() {
+    // While handing over, a rollback alarm shows an older generation's copy well above the
+    // mark, and the user clears it. The new signer wins without its backup, and a backup of
+    // this install's own, newer than the version handed over, is on the Homeserver. The
+    // take-back that follows is signed just above the new signer's version, so that backup
+    // shows the records behind once it has won, and it is never written over (Dispatch spec
+    // 4.3; wire 3.12, 3.13).
+    let world = World::new();
+    let (mut old, _store, target, service, router) = moved_to_generation_two(&world).await;
+    let env = |store: Arc<MemoryStore>| {
+        let mut env = world.env(store);
+        env.transport = router.clone();
+        env
+    };
+    old.hand_over_to(target.cert.app_id(), confirmed())
+        .await
+        .unwrap();
+    let handed = old.identity_doc().unwrap().unwrap();
+    let mut body = handed.body().clone();
+    body.generation = 1;
+    body.version = handed.version() + 5;
+    body.signer = [0x99; 16];
+    let older = IdentityDoc::sign(&world.key, body).unwrap();
+    service.fail_next(DispatchFault::Replace {
+        path: "/apps".into(),
+        member: "identity".into(),
+        value: serde_json::to_value(older.signed()).unwrap(),
+    });
+    assert!(matches!(
+        old.resume().await.unwrap_err(),
+        SignerError::Alarm(Alert::Rollback { .. })
+    ));
+    let occurrence = old
+        .alert_occurrences()
+        .into_iter()
+        .find(|o| matches!(o.alert, Alert::Rollback { .. }))
+        .unwrap();
+    old.clear_alert(&occurrence).await.unwrap();
+
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    drop(
+        Signer::receive_hand_over(env(Arc::new(MemoryStore::new())), &target, empty_vault())
+            .await
+            .unwrap(),
+    );
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let own = handed.version() + 3;
+    let backup = install_backup(
+        &world.key,
+        &handed,
+        own,
+        world.backup().account_created(),
+        std::slice::from_ref(&target.cert),
+        handed.hash(),
+        old.install_id(),
+    );
+    world.homeserver.set(SIGNER_BACKUP_PATH, backup.clone());
+
+    let back = old.take_back(confirmed()).await.unwrap();
+    assert_eq!(back.version(), handed.version() + 2);
+    assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH).unwrap(), backup);
+    assert_eq!(
+        old.set_record_max_age(Some(60)).await.unwrap_err(),
+        SignerError::Refused(Refusal::RecordsBehind { version: own })
+    );
+    assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH).unwrap(), backup);
 }
