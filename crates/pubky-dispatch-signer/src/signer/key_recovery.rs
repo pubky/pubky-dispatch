@@ -789,8 +789,16 @@ impl Signer {
             }
         }
         let local = RestoreLocal::intact(self.state.clone())?;
-        let mut state =
-            self.rebuilt_records(&view, &plan.answer, service.clone(), Some(&local), true)?;
+        // The copy the recovery builds on is the one this service holds, verified at its
+        // origin under its key, as `key_plan` checks.
+        let mut state = self.rebuilt_records(
+            &view,
+            &plan.answer,
+            service.clone(),
+            Some(&local),
+            Some(&plan.copy),
+            true,
+        )?;
         if let Some(alert) = changed {
             state.alert(alert);
         }
@@ -1870,6 +1878,9 @@ impl Signer {
                     &plan.answer,
                     service.clone(),
                     Some(&found.local),
+                    // The new service holds no copy yet, and the one the plan builds on may be
+                    // the lost generation's: none settles a revocation (Dispatch spec 12.6).
+                    None,
                     false,
                 )?;
                 state.newest = Some(Newest {
