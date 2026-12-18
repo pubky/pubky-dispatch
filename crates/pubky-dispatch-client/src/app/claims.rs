@@ -375,6 +375,20 @@ fn keep_until(view: &ClaimView, own: ObligationDeadline, proof_time: Option<u64>
     }
 }
 
+/// The own deadline a kept entry leaves: a deadline met with an entry, such as one a kept
+/// batch carried since its submission and settles with now, never replaces a later one or
+/// a known one with `NotKnown`, so the evidence is never kept for less time than the app
+/// set (Dispatch wire 6.8). Only [`App::set_obligation_deadline`] replaces it outright.
+fn later_deadline(held: ObligationDeadline, met: ObligationDeadline) -> ObligationDeadline {
+    match (held, met) {
+        (ObligationDeadline::At(held), ObligationDeadline::At(met)) => {
+            ObligationDeadline::At(held.max(met))
+        }
+        (ObligationDeadline::NotKnown, met) => met,
+        (held, _) => held,
+    }
+}
+
 /// From when the service may delete a finished or failed claim (Dispatch wire 6.8).
 fn deletable_from(view: &ClaimView, last_entry: Option<u64>) -> Option<u64> {
     match pin_of(view)? {
@@ -1337,7 +1351,7 @@ impl App {
             kept.last_entry_ms = Some(kept.last_entry_ms.map_or(at, |t| t.max(at)));
         }
         if let Some(deadline) = deadline {
-            kept.own_deadline = deadline;
+            kept.own_deadline = later_deadline(kept.own_deadline, deadline);
         }
         tx.put(&claim_key_of(&claim_key), &kept)?;
         tx.put(

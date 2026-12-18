@@ -12692,33 +12692,37 @@ async fn test_reconcile_move_drops_an_expired_attempt_uncertain() {
     .await;
 }
 
-#[tokio::test]
-async fn test_move_on_a_device_clock_ahead_strands_no_attempt() {
-    // A guarded attempt sent unanswered while a gap puts the app in reconcile mode. Across
-    // the switch of a move read to its end the device clock alone reads past the batch's
-    // answer window, and it is set right before the resume. The switch drops the batch as
-    // uncertain, so the corrected resume finds nothing it can neither send nor drop.
+/// A guarded attempt sent unanswered while a gap puts the app in reconcile mode. Across
+/// the switch of a move read to its end the device clock alone reads past the batch's
+/// answer window, and it is set right before the next call. The switch drops the batch as
+/// uncertain, so nothing is left that the corrected clock reopens. Without `lists.read` the
+/// app follows the move, writes before and after reconciliation ends and after a restart;
+/// `interrupted`, with `lists.read`, it stops right after the switch's commit, and once
+/// restarted follows, reads and writes.
+async fn device_clock_ahead_move(interrupted: bool) {
     let w = World::new();
     let router = Router::of(&w);
     let permissions: Vec<Permission> = Permission::ALL
         .iter()
         .copied()
-        .filter(|p| *p != Permission::ListsRead)
+        .filter(|p| interrupted || *p != Permission::ListsRead)
         .collect();
     let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
     let joined = join_on(&w, &router, store.clone(), w.protocol.clone(), &permissions).await;
     drop(joined);
     let clock = Arc::new(TestClock::new(w.clock.now_ms()));
-    let mut env = router.env(&w, store);
-    env.clock = Arc::clone(&clock) as Arc<dyn crate::clock::Clock>;
-    let mut app = App::load(
-        env,
-        w.protocol.clone(),
-        World::config(),
-        app_keys("wallet").app_id_bytes(),
-    )
-    .await
-    .unwrap();
+    let load = |store: Arc<dyn StateStore>| {
+        let mut env = router.env(&w, store);
+        env.clock = Arc::clone(&clock) as Arc<dyn crate::clock::Clock>;
+        App::load(
+            env,
+            w.protocol.clone(),
+            World::config(),
+            app_keys("wallet").app_id_bytes(),
+        )
+    };
+    let fault = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
+    let mut app = load(fault.clone() as Arc<dyn StateStore>).await.unwrap();
     let unanswered = || Fault::Unanswered {
         path: "ops".into(),
         after: 0,
@@ -12750,14 +12754,35 @@ async fn test_move_on_a_device_clock_ahead_strands_no_attempt() {
     );
 
     clock.advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
-    for _ in 0..3 {
-        if app.follow_provider().await.is_ok() {
-            break;
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    let write = || crate::app::OpBatch::new().op(OpKind::DenyPut { pubky: dave });
+    if interrupted {
+        fault.apply_put_once_as_unknown(crate::app::provider::keys::MOVE.as_bytes());
+        assert!(app.follow_provider().await.is_err());
+        drop(app);
+        clock.set_ms(w.clock.now_ms());
+        app = load(Arc::clone(&w.store) as Arc<dyn StateStore>)
+            .await
+            .unwrap();
+        assert_eq!(app.cursor().generation, 2);
+        no_sent_batch_of_an_earlier_generation(&app).await;
+    } else {
+        for _ in 0..3 {
+            if app.follow_provider().await.is_ok() {
+                break;
+            }
         }
+        assert_eq!(app.cursor().generation, 2);
+        no_sent_batch_of_an_earlier_generation(&app).await;
+        clock.set_ms(w.clock.now_ms());
+        app.submit_batch(write()).await.unwrap();
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        app.submit_batch(write()).await.unwrap();
+        drop(app);
+        app = load(Arc::clone(&w.store) as Arc<dyn StateStore>)
+            .await
+            .unwrap();
     }
-    assert_eq!(app.cursor().generation, 2);
-    no_sent_batch_of_an_earlier_generation(&app).await;
-    clock.set_ms(w.clock.now_ms());
     for _ in 0..3 {
         if matches!(app.follow_provider().await, Ok(ProviderStatus::Current)) {
             break;
@@ -12769,10 +12794,7 @@ async fn test_move_on_a_device_clock_ahead_strands_no_attempt() {
     );
     app.resume_batches().await.unwrap();
     app.receive(None).await.unwrap();
-    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
-    app.submit_batch(crate::app::OpBatch::new().op(OpKind::DenyPut { pubky: dave }))
-        .await
-        .unwrap();
+    app.submit_batch(write()).await.unwrap();
     assert!(matches!(
         app.kept_batch(id).await.unwrap(),
         Some(crate::app::KeptBatchStatus::Dropped {
@@ -12780,4 +12802,107 @@ async fn test_move_on_a_device_clock_ahead_strands_no_attempt() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn test_move_on_a_device_clock_ahead_strands_no_attempt() {
+    device_clock_ahead_move(false).await;
+}
+
+#[tokio::test]
+async fn test_move_on_a_device_clock_ahead_interrupted_at_the_switch_strands_no_attempt() {
+    device_clock_ahead_move(true).await;
+}
+
+/// An unguarded attempt pinned ten minutes ahead, its batch carrying the obligation's own
+/// deadline as that pin with `carried`, else as not known, its answer lost, its proof read,
+/// then the claim finished by another device of the app and read SETTLED, and the own
+/// deadline set to day 60. On day 31 the batch settles from that evidence, at a key
+/// change's switch or, with `key_change` false, at the ordinary resume: the settlement
+/// keeps the later own deadline, so pruning and a restart keep the claim until day 90
+/// (Dispatch wire 6.8).
+async fn settled_claim_survives_pruning(key_change: bool, carried: bool) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let start = w.clock.now_ms();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(start + 600_000)).kind())
+                .obligation_deadline(
+                    CLAIM,
+                    if carried {
+                        ObligationDeadline::At(start + 600_000)
+                    } else {
+                        ObligationDeadline::NotKnown
+                    },
+                ),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_some());
+    let done = crate::app::ClaimOp::done(
+        CLAIM,
+        1,
+        ATTEMPT,
+        pubky_dispatch_core::claims::Basis::Owner,
+        None,
+    )
+    .unwrap();
+    w.dispatch.app_op(&app_keys("wallet"), done.kind()).unwrap();
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(
+        read.view.status,
+        pubky_dispatch_core::claims::ClaimStatus::Settled
+    );
+    let own = start + 60 * DAY_MS;
+    app.set_obligation_deadline(&CLAIM, ObligationDeadline::At(own))
+        .await
+        .unwrap();
+
+    w.clock.set_ms(start + 31 * DAY_MS);
+    if key_change {
+        change_key(&w, &router);
+        app.refresh_identity().await.unwrap();
+        app.follow_provider().await.unwrap();
+    } else {
+        app.resume_batches().await.unwrap();
+    }
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    app.prune_claim_evidence().await.unwrap();
+    drop(app);
+    let app = w_load(&w, &router).await;
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.own_deadline, ObligationDeadline::At(own));
+    assert_eq!(
+        evidence.keep_until_ms,
+        Some(own + pubky_dispatch_core::claims::RECONCILIATION_MS)
+    );
+}
+
+#[tokio::test]
+async fn test_key_change_settlement_keeps_the_own_claim_deadline() {
+    settled_claim_survives_pruning(true, true).await;
+    settled_claim_survives_pruning(true, false).await;
+}
+
+#[tokio::test]
+async fn test_resume_settlement_keeps_the_own_claim_deadline() {
+    settled_claim_survives_pruning(false, true).await;
+    settled_claim_survives_pruning(false, false).await;
 }
