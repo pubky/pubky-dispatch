@@ -92,15 +92,6 @@ fn unplaced() -> AppError {
     Refusal::NotNow("the old service's list writes cannot yet be ordered".into()).into()
 }
 
-/// Why a list write an import showed applied in an earlier generation waits: a list read of a
-/// later generation covers it (`App::apply_list_change`).
-const READ_OWED: &str = "an earlier generation's list write waits for a newer list read";
-
-/// Whether `error` is the wait a list read of the current generation ends.
-pub(super) fn needs_list_read(error: &AppError) -> bool {
-    matches!(error.unkept(), AppError::Refused(Refusal::NotNow(why)) if why == READ_OWED)
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum OldWrite {
     Covered,
@@ -431,11 +422,22 @@ impl App {
             return Ok(());
         }
         let applies = match self.after_list_observations(position, full, previous) {
-            // Nothing the app holds orders it: a list read of a later generation covers it
-            // above, and `App::receive` makes that read (Dispatch spec 12.5 "Kept batches").
+            // An own write an import showed applied in an earlier generation, which nothing
+            // the app holds orders: it is the app's last word on the key, but a later write
+            // the app hasn't seen may have changed it. The copy takes it, a kept peer as
+            // unverified (it shows and a move doesn't keep it again, but it doesn't admit),
+            // and is no longer known complete: a list read is owed, which an app with
+            // `lists.read` makes at a read once any move's comparison of the lists is done
+            // (Dispatch spec 7, 8.3, 12.5 "Kept batches" and step 4).
             Err(_) if matches!(placement, ListPlacement::Generation(g) if g < self.state.meta.generation) =>
             {
-                return Err(Refusal::NotNow(READ_OWED.into()).into());
+                tx.delete(super::admission::LISTS_AT)?;
+                if let (ListKey::Kept(_), true) = (key, present) {
+                    let unverified = super::admission::observations::RESTORED_KEPT.to_vec();
+                    tx.put_raw(&key.local_key(), unverified)?;
+                    return Ok(());
+                }
+                true
             }
             result => result?,
         };
