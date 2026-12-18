@@ -375,20 +375,6 @@ fn keep_until(view: &ClaimView, own: ObligationDeadline, proof_time: Option<u64>
     }
 }
 
-/// The own deadline a kept entry leaves: a deadline met with an entry, such as one a kept
-/// batch carried since its submission and settles with now, never replaces a later one or
-/// a known one with `NotKnown`, so the evidence is never kept for less time than the app
-/// set (Dispatch wire 6.8). Only [`App::set_obligation_deadline`] replaces it outright.
-fn later_deadline(held: ObligationDeadline, met: ObligationDeadline) -> ObligationDeadline {
-    match (held, met) {
-        (ObligationDeadline::At(held), ObligationDeadline::At(met)) => {
-            ObligationDeadline::At(held.max(met))
-        }
-        (ObligationDeadline::NotKnown, met) => met,
-        (held, _) => held,
-    }
-}
-
 /// From when the service may delete a finished or failed claim (Dispatch wire 6.8).
 fn deletable_from(view: &ClaimView, last_entry: Option<u64>) -> Option<u64> {
     match pin_of(view)? {
@@ -1247,12 +1233,16 @@ impl App {
         Ok(out)
     }
 
-    /// An own claim entry the Dispatch answered: its proof and view kept.
+    /// An own claim entry the Dispatch answered: its proof and view kept. A `replayed` one
+    /// is an earlier answer's proof held from claim reads, settling a kept batch whose answer
+    /// was lost: it keeps a view or deadline the app holds from since then
+    /// ([`App::keep_entry`]).
     pub(crate) async fn keep_claim_proof(
         &mut self,
         op: &SignedOp,
         proof: &TransitionProof,
         deadline: Option<ObligationDeadline>,
+        replayed: bool,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         let OpKind::Claim(fields) = &op.body().kind else {
@@ -1261,7 +1251,7 @@ impl App {
         let Ok(entry) = fields.check() else {
             return Ok(());
         };
-        self.keep_entry(&entry, op.signed(), proof, deadline, tx)
+        self.keep_entry(&entry, op.signed(), proof, deadline, replayed, tx)
             .await
     }
 
@@ -1305,15 +1295,22 @@ impl App {
                 })
                 .await);
         }
-        self.keep_entry(&entry, &item.item, &proof, None, tx).await
+        self.keep_entry(&entry, &item.item, &proof, None, false, tx)
+            .await
     }
 
+    /// Keep a claim entry, its proof's view and the deadline it came with. A `replayed`
+    /// entry, an earlier answer's proof held from claim reads, is older than what the app may
+    /// hold since: it replaces only a view of an earlier step, or none, so one held at its
+    /// step stays with its flags (`orphaned` as of that later answer), and it sets the own
+    /// deadline only where none is known (Dispatch wire 6.8).
     async fn keep_entry(
         &mut self,
         entry: &ClaimEntry,
         op: &SignedDoc,
         proof: &TransitionProof,
         deadline: Option<ObligationDeadline>,
+        replayed: bool,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         let Ok(view) = ClaimView::from_value(&proof.body().state) else {
@@ -1332,15 +1329,18 @@ impl App {
         let held_settled = held_view
             .as_ref()
             .is_ok_and(|v| v.status == ClaimStatus::Settled);
-        let held_step = held_view.as_ref().ok().map(|v| v.step);
+        let held_none = held_view.is_err();
+        let held_step = held_view.map_or(0, |v| v.step);
         // Once this app holds a SETTLED view for the claim, a non-SETTLED entry must not
         // overwrite the kept SETTLED view or advance `last_entry_ms`, while still recording
         // the entry, `own_deadline`, and writer (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
         let preserve_settled = held_settled && view.status != ClaimStatus::Settled;
-        // An entry's proof shows the claim as its entry left it, the first observation at
-        // that step: a view held at the same step was observed then or later, with its
-        // `orphaned` flags as of that later answer, and stays (Dispatch wire 6.8).
-        if !preserve_settled && held_step.is_none_or(|held| view.step > held) {
+        let newer = if replayed {
+            held_none || view.step > held_step
+        } else {
+            view.step >= held_step
+        };
+        if !preserve_settled && newer {
             kept.view = view.to_value();
         }
         if view.status == ClaimStatus::Settled {
@@ -1353,8 +1353,10 @@ impl App {
         if !preserve_settled {
             kept.last_entry_ms = Some(kept.last_entry_ms.map_or(at, |t| t.max(at)));
         }
-        if let Some(deadline) = deadline {
-            kept.own_deadline = later_deadline(kept.own_deadline, deadline);
+        if let Some(deadline) = deadline
+            && (!replayed || kept.own_deadline == ObligationDeadline::NotKnown)
+        {
+            kept.own_deadline = deadline;
         }
         tx.put(&claim_key_of(&claim_key), &kept)?;
         tx.put(

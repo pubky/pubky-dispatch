@@ -1458,8 +1458,10 @@ impl App {
     ///   batch was first kept under (`kept.rs`), sent with the next write. In reconcile mode
     ///   one holding an `attempt` is not signed: inside its answer window it is kept as never
     ///   sent, for the ordinary resume, and past it it goes as uncertain (Dispatch spec
-    ///   12.4). A displaced record replacement is refused `409 stale_generation`. So, read to
-    ///   its end, no batch keeps a send time with old-generation bytes. After a loss,
+    ///   12.4). So, read to its end, no batch but a displaced record replacement keeps a
+    ///   send time with old-generation bytes; a replacement inside its window stays, sent
+    ///   again unchanged for its original answer, and never carries a first-send guard.
+    ///   After a loss,
     ///   one holding an `attempt` goes instead: no automatic attempt is made on an
     ///   obligation from before the loss (Dispatch spec 12.6 step 5).
     /// - **With [`Carry::ResendFirst`],** a kept batch or effect the chain doesn't show
@@ -1515,7 +1517,7 @@ impl App {
                 && !answer_decides(pending.kept_ms)
                 && let Some(proofs) = self.shared_evidence_proofs(&kept).await?
             {
-                self.settle_kept_batch_proved(&id, &pending, &kept, &proofs, tx)
+                self.settle_kept_batch_proved(&id, &pending, &kept, &proofs, true, tx)
                     .await?;
                 events.push(AppEvent::KeptBatchApplied { batch_id: id });
                 continue;
@@ -1527,12 +1529,6 @@ impl App {
                     || !answer_decides(pending.kept_ms)
                 {
                     self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
-                } else if carry == Carry::ReadToEnd {
-                    // The chain read to its end shows it not applied, and the frozen service
-                    // applies nothing more: its resend would be refused `409
-                    // stale_generation`, so it is refused so now, in the switch's commit.
-                    self.kept_batch_refused_in(&id, &pending, ErrorCode::StaleGeneration, tx)
-                        .await?;
                 }
                 continue;
             }

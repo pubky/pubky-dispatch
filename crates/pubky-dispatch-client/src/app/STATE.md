@@ -779,16 +779,19 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   switch, since the record and the newest key go in the re-registration. A kept
   `pending/effect` or `opq/<batch_id>` whose batch ID the old chain holds was applied: its
   outcome commits at the switch. So does a sent `opq/` batch past its answer window whose
-  complete signed operations and proofs the app holds from claim and record reads. Otherwise
+  complete signed operations and proofs the app holds from claim and record reads; those
+  replayed proofs keep a claim view the app holds at their step and a known own deadline,
+  as at the past-window resume of a batch with no first-send deadline. Otherwise
   the effect goes, and its entry is read again; a kept `opq/` batch is signed again for the
   new generation, its bytes under a new wire batch ID, still kept under the ID it was first
   kept under, unless it holds an `attempt` in reconcile mode: that one is not signed. Inside
   its answer window, which the chain read to its end shows it not applied in, its record
   loses its send time, so the ordinary resume drops it unsent while the app may not attempt
   and sends it as a first send once it may; past the window it goes as uncertain at the
-  switch. A displaced record replacement in its window is refused `409 stale_generation`
-  at the switch. So after a move read to its end no kept batch of an earlier generation
-  keeps a send time. A
+  switch. So after a move read to its end no kept batch of an earlier generation keeps a
+  send time, but a displaced record replacement inside its window, which carries no
+  first-send deadline and goes again unchanged for its original answer; so do the
+  replacements the switch stages again after the carry. A
   frozen service's `410 moved` keeps them for the switch. A move the app never saw frozen,
   or a key change in place, didn't read the old feed to its end: its kept batches and
   effect stay unchanged and go again first, and the answer decides (original proofs or

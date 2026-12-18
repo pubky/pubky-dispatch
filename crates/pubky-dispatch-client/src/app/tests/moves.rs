@@ -12491,10 +12491,14 @@ enum AttemptSent {
 }
 
 /// After a move read to its end, no kept batch signed for an earlier generation keeps a send
-/// time: each was settled, dropped, signed again or kept as never sent, so none waits on an
-/// answer the new service can't give.
+/// time but a displaced record replacement, which goes again unchanged for its original
+/// answer: each was settled, dropped, signed again or kept as never sent, so none waits on
+/// an answer the new service can't give.
 async fn no_sent_batch_of_an_earlier_generation(app: &App) {
     for (id, pending) in app.kept_batches().await.unwrap() {
+        if pending.record_deletion.is_some() {
+            continue;
+        }
         let batch = crate::client::Batch::from_body(pending.body.clone()).unwrap();
         let generation = crate::app::batch_generation(&batch).unwrap();
         assert!(

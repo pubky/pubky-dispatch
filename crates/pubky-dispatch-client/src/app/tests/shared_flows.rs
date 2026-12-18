@@ -24215,3 +24215,158 @@ async fn test_delete_forbidden_does_not_alarm_on_removed_writers_pre_removal_del
         ["original"]
     );
 }
+
+#[tokio::test]
+async fn test_record_put_back_frozen_move_behind_a_checkpoint_keeps_an_applied_replacement() {
+    // Applied at generation 1, its answer lost; another device of the app moves the shared
+    // cursor on and the service checkpoints past the replacement's stub. A frozen move read
+    // to its end can't see it applied: sent again unchanged, the import answers it applied
+    // against its batch record, and the cursor it carried stays sent (Dispatch spec 8.3,
+    // 12.5 "Kept batches").
+    Box::pin(async {
+        let (s, mut reader, _, _, key, batch_id) = replacement_sent(vec![
+            Fault::LoseAnswer { path: "ops".into() },
+            Fault::Unreachable {
+                path: "feed".into(),
+                after: 0,
+            },
+        ])
+        .await;
+        reader.set_multi_device(true).await.unwrap();
+        let sent = reader.state.cursor.sent;
+        let me = reader.app_id();
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            cursor_hold_ms: 0,
+            at_head: true,
+            per_request: 1000,
+        }));
+        let mut last = 0;
+        for n in 0..4 {
+            last = super::moves::note_at(&s.w, &s.w.dispatch, me, &format!("later {n}"));
+        }
+        s.w.dispatch.move_cursor(me, last).unwrap();
+        let next = move_frozen(&s);
+        let events = read_put_back_events(&mut reader, 6).await;
+        assert_eq!(reader.cursor().generation, 2, "{events:?}");
+        assert!(replacement_at(&reader, &key).is_none());
+        let status = reader.kept_batch(batch_id).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{status:?} {events:?}"
+        );
+        assert!(reader.state.cursor.sent >= sent);
+        assert!(!next.applied().iter().any(|op| op.body().generation == 2
+            && matches!(&op.body().kind, OpKind::RecordPut(put) if put.key == key)));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_claims_explicit_no_deadline_over_a_dated_one_keeps_the_evidence() {
+    // An own deadline the app first gave as a date, then as none: an early pin, kept for
+    // good, so pruning past the pinned deadline's window keeps it (Dispatch wire 6.8).
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let deadline = START + DAY_MS;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(deadline)),
+        vec![],
+        ObligationDeadline::At(deadline),
+    )
+    .await
+    .unwrap();
+    app.write_claim(
+        ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+        vec![],
+        ObligationDeadline::NoDeadline,
+    )
+    .await
+    .unwrap();
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.own_deadline, ObligationDeadline::NoDeadline);
+    assert_eq!(evidence.keep_until_ms, None);
+    s.w.clock.set_ms(deadline + RECONCILIATION_MS + HOUR);
+    assert_eq!(app.prune_claim_evidence().await.unwrap(), 0);
+    assert!(app.claim_evidence(&CLAIM).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn test_claims_dated_deadline_over_none_on_a_claim_pinned_to_none_keeps_the_evidence() {
+    // A claim pinned to none, its own deadline first none, then a date past the proof's
+    // 400 days: kept until that date's window ends (Dispatch wire 6.8).
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
+        vec![],
+        ObligationDeadline::NoDeadline,
+    )
+    .await
+    .unwrap();
+    let own = START + 500 * DAY_MS;
+    app.write_claim(
+        ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+        vec![],
+        ObligationDeadline::At(own),
+    )
+    .await
+    .unwrap();
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.own_deadline, ObligationDeadline::At(own));
+    assert_eq!(evidence.keep_until_ms, Some(own + RECONCILIATION_MS));
+    s.w.clock
+        .set_ms(START + pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + DAY_MS);
+    assert_eq!(app.prune_claim_evidence().await.unwrap(), 0);
+    assert!(app.claim_evidence(&CLAIM).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn test_claims_recreated_claim_settled_at_the_held_step_replaces_the_view() {
+    // A claim whose attempt failed, back to FREE at step 2, deleted past its window, then
+    // created again and settled at step 2 with a later pin: the settled view replaces the
+    // held one, with its proof and its pin (Dispatch spec 6.3, wire 6.8).
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let first = START + DAY_MS;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(first)),
+        vec![],
+        ObligationDeadline::At(first),
+    )
+    .await
+    .unwrap();
+    let failed = app
+        .write_claim(
+            ClaimOp::failed(CLAIM, 1, ATTEMPT),
+            vec![],
+            ObligationDeadline::At(first),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.view.step, 2);
+    assert_eq!(failed.view.status, ClaimStatus::Free);
+    s.w.clock.set_ms(first + RECONCILIATION_MS + HOUR);
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
+    let second = s.w.clock.now_ms() + DAY_MS;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, [7; 16], 3600, Some(second)),
+        vec![],
+        ObligationDeadline::At(second),
+    )
+    .await
+    .unwrap();
+    let done = app
+        .write_claim(
+            ClaimOp::done(CLAIM, 1, [7; 16], Basis::Owner, None).unwrap(),
+            vec![],
+            ObligationDeadline::At(second),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.view.step, 2);
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.view.status, ClaimStatus::Settled);
+    assert_eq!(evidence.settled_proof.as_ref(), Some(done.proof.signed()));
+    assert_eq!(evidence.keep_until_ms, Some(second + RECONCILIATION_MS));
+}

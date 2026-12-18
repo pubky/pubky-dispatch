@@ -372,6 +372,17 @@ pub(crate) struct PendingBatch {
     pub(crate) cursor_seq: Option<u64>,
 }
 
+impl PendingBatch {
+    /// The own deadline the batch carries for the obligation of `claim_key`, if any.
+    fn deadline_of(&self, claim_key: &[u8]) -> Option<ObligationDeadline> {
+        let claim_key = b64(claim_key);
+        self.deadlines
+            .iter()
+            .find(|(key, _)| *key == claim_key)
+            .map(|(_, deadline)| *deadline)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BatchFirstSend {
     before_ms: u64,
@@ -1231,33 +1242,21 @@ impl App {
         code: ErrorCode,
     ) -> Result<(), AppError> {
         let mut tx = self.tx()?;
-        self.kept_batch_refused_in(id, pending, code, &mut tx)
-            .await?;
-        self.commit(tx).await
-    }
-
-    /// As [`App::kept_batch_refused`], into `tx`.
-    pub(crate) async fn kept_batch_refused_in(
-        &mut self,
-        id: &[u8; 16],
-        pending: &PendingBatch,
-        code: ErrorCode,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
         let reason = KeptBatchDrop::Refused {
             code: code.as_str().to_owned(),
         };
-        self.end_dropped_holds(id, pending, tx).await?;
-        self.end_kept_batch(id, pending, Ended::Dropped(reason), tx)?;
+        self.end_dropped_holds(id, pending, &mut tx).await?;
+        self.end_kept_batch(id, pending, Ended::Dropped(reason), &mut tx)?;
         let to = self.batch_owners(pending);
         self.keep_duty_for(
-            tx,
+            &mut tx,
             to,
             super::events::Duty::BatchRefused {
                 batch_id: *id,
                 code: code.as_str().to_owned(),
             },
-        )
+        )?;
+        self.commit(tx).await
     }
 
     /// A kept batch sent again and refused before the service looked at its batch ID, which
@@ -1550,13 +1549,9 @@ impl App {
                 let Some(proof) = proof else {
                     return Ok(());
                 };
-                let claim_key = b64(&fields.claim_key);
-                let deadline = pending
-                    .deadlines
-                    .iter()
-                    .find(|(key, _)| *key == claim_key)
-                    .map(|(_, deadline)| *deadline);
-                self.keep_claim_proof(op, proof, deadline, tx).await?;
+                let deadline = pending.deadline_of(&fields.claim_key);
+                self.keep_claim_proof(op, proof, deadline, false, tx)
+                    .await?;
             }
             OpKind::InviteCodePut(put) => {
                 let hash = b64(&put.code_hash);
@@ -1922,7 +1917,10 @@ impl App {
         proofs: &[TransitionProof],
     ) -> Result<(), AppError> {
         let mut tx = self.tx()?;
-        self.settle_kept_batch_proved(id, pending, batch, proofs, &mut tx)
+        // A guarded batch settled so as before; an unguarded one, which only the past-window
+        // resume settles from held evidence, replays its proofs.
+        let replayed = pending.first_send.is_none();
+        self.settle_kept_batch_proved(id, pending, batch, proofs, replayed, &mut tx)
             .await?;
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
@@ -2057,9 +2055,19 @@ impl App {
         pending: &PendingBatch,
         batch: &Batch,
         proofs: &[TransitionProof],
+        replayed: bool,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         for (index, op) in batch.ops().iter().enumerate() {
+            // A replayed claim proof keeps what the app holds from since its answer.
+            if replayed
+                && let OpKind::Claim(fields) = &op.body().kind
+                && let Some(proof) = proofs.get(index)
+            {
+                let deadline = pending.deadline_of(&fields.claim_key);
+                self.keep_claim_proof(op, proof, deadline, true, tx).await?;
+                continue;
+            }
             self.settle_op(op, proofs.get(index), pending, tx).await?;
         }
         self.settle_kept_writes(pending, tx).await?;
