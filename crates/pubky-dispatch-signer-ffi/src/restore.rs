@@ -55,8 +55,13 @@ impl SignerEnvironment {
     /// (Dispatch spec 12.6), and the host follows that status.
     ///
     /// Shut down an open signer for this identity on the store first: while one holds its
-    /// records, this is refused with `StoreErrorKind::InUse`. A store that holds records for
-    /// the identity is refused with `RefusalKind::AlreadySetUp` and left as it is. A restore
+    /// records, this is refused with `StoreErrorKind::InUse`. A store that holds usable
+    /// records for the identity is refused with `RefusalKind::AlreadySetUp` and left as it is;
+    /// records that don't decode answer `SignerFfiError::Records` (`Undecodable`) first, and
+    /// one that stays so is replaced only through
+    /// [`SignerEnvironment::restore_signer_over_unusable`], on its own confirmation. The
+    /// records of a completed hand-over, left when their deletion was interrupted, don't
+    /// count: the restore takes their place (Dispatch spec 12.8). A restore
     /// that fails after it committed the backup's records leaves them: `open_signer` and
     /// `resume` go on from them. A failure answers once the host has answered the release of
     /// the records the restore took; a release it leaves unconfirmed stays owed, and is
@@ -584,6 +589,7 @@ pub(crate) mod tests {
                 });
                 home.entered.notified().await;
                 assert!(host.held());
+                let files = home.files.lock().unwrap().clone();
                 tokio::time::timeout(PROMPTLY, crate::shutdown_signers(host.boxed()))
                     .await
                     .expect("the shutdown answered promptly")
@@ -593,6 +599,13 @@ pub(crate) mod tests {
                     restoring.await.unwrap(),
                     Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
                 ));
+                if call == Call::Get {
+                    // Stopped before it committed: nothing was written or delivered, and
+                    // the old install signs on.
+                    assert!(records(&host).is_empty());
+                    assert_eq!(*home.files.lock().unwrap(), files);
+                    assert_eq!(old.status().unwrap(), SignerStatus::Signing);
+                }
                 // The store opens again: the same restore runs to its end, or, once it had
                 // committed the backup's records, an open and `resume` go on from them.
                 let restored = match service
@@ -625,6 +638,48 @@ pub(crate) mod tests {
             })
             .await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_stops_a_restore_over_unusable_records() {
+        bounded(async {
+            let home = Home::default();
+            let (service, old, host) = enrolled(&home).await;
+            old.shutdown().await.unwrap();
+            damage(&host);
+            let damaged = records(&host);
+            let files = home.files.lock().unwrap().clone();
+            home.hold(Call::Get, SIGNER_BACKUP_PATH, Hold::Wait);
+            let restoring = tokio::spawn({
+                let (service, store) = (service.clone(), host.boxed());
+                async move {
+                    service
+                        .restore_signer_over_unusable(Box::new(Vault), store, DISCARDED)
+                        .await
+                }
+            });
+            home.entered.notified().await;
+            tokio::time::timeout(PROMPTLY, crate::shutdown_signers(host.boxed()))
+                .await
+                .expect("the shutdown answered promptly")
+                .unwrap();
+            assert!(!host.held());
+            assert!(matches!(
+                restoring.await.unwrap(),
+                Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
+            ));
+            // The damaged records and the Homeserver are as they were, and the same restore
+            // runs to its end.
+            assert_eq!(records(&host), damaged);
+            assert_eq!(*home.files.lock().unwrap(), files);
+            let restored = service
+                .restore_signer_over_unusable(Box::new(Vault), host.boxed(), DISCARDED)
+                .await
+                .unwrap();
+            assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
+            restored.shutdown().await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
