@@ -614,6 +614,19 @@ pub(crate) fn keyring_for<C: StoreCall>(
     }
 }
 
+/// Refuse an `origin` that isn't a Dispatch origin, before anything is read or made.
+pub(crate) fn validate_origin(origin: &str) -> Result<(), SignerFfiError> {
+    if !pubky_dispatch_core::records::is_origin(origin) {
+        return Err(
+            pubky_dispatch_signer::SignerError::from(pubky_dispatch_core::Error::Invalid(
+                "invalid Dispatch origin".into(),
+            ))
+            .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Refuse a call a survey leads to on a store that now resolves to another than the one the
 /// survey read, as a directory whose link was retargeted: nothing is opened.
 pub(crate) fn same_slot<C: StoreCall>(call: &C, slot: &StoreSlot) -> Result<(), SignerFfiError> {

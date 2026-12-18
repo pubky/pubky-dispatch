@@ -354,7 +354,7 @@ impl StoreCall for SurveyNew {
 
     #[cfg(feature = "sqlite-store")]
     fn origin(&self) -> Option<&str> {
-        None
+        self.0.as_deref()
     }
 
     #[cfg(feature = "sqlite-store")]
@@ -507,6 +507,11 @@ impl NewKeyRecovery {
         store: Box<dyn HostStore>,
         origin: Option<String>,
     ) -> Result<Arc<Self>, SignerFfiError> {
+        // As on the built-in store, a supplied origin is checked before the store is asked
+        // anything.
+        if let Some(origin) = &origin {
+            crate::signer::validate_origin(origin)?;
+        }
         let [survey_env, recovery_env] = environments;
         let vault: Arc<dyn HostVault> = Arc::from(vault);
         let store: Arc<dyn HostStore> = Arc::from(store);
@@ -1437,6 +1442,32 @@ mod tests {
             release_owed_locks(host.boxed()).await.unwrap();
             assert!(!host.held());
             *home.files.lock().unwrap() = saved;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_survey_key_recovery_new_refuses_a_malformed_origin_before_the_store() {
+        // As the built-in store does, before the host store is asked anything.
+        bounded(async {
+            let home = Home::default();
+            let (service, _, _) = enrolled(&home).await;
+            let host = MemoryHost::default();
+            assert!(matches!(
+                service
+                    .survey_key_recovery_new(
+                        Box::new(Vault),
+                        host.boxed(),
+                        Some("not a valid origin".into())
+                    )
+                    .await,
+                Err(SignerFfiError::InvalidData {
+                    kind: crate::CoreFailure::Invalid
+                })
+            ));
+            let state = host.state();
+            assert_eq!(state.calls, 0);
+            assert!(state.store_id_threads.is_empty());
         })
         .await;
     }
