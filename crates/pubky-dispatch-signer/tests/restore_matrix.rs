@@ -15,7 +15,8 @@ use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::records::{
-    IDENTITY_PATH, IdentityDoc, Limits, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords,
+    IDENTITY_PATH, IdentityBody, IdentityDoc, Limits, RemovedApp, SIGNER_BACKUP_PATH, SignerBackup,
+    SignerRecords,
 };
 use pubky_dispatch_signer::{
     Alert, KeyRecoveryConfirmed, Signer, SignerError, SignerStatus, UserConfirmed,
@@ -53,6 +54,10 @@ enum Stop {
     Refused,
     /// That version answered `409 stale_identity` with a copy that doesn't verify.
     Unverified,
+    /// After its first commit, with the version restored at the size edge: the version
+    /// naming the install can't be signed, as it would leave no room for a removal (Dispatch
+    /// wire 3.3), while a purge makes room.
+    TooLarge,
 }
 
 /// What holds when the call is made.
@@ -126,6 +131,77 @@ fn backup(
     serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap()
 }
 
+/// The removed app `i` that fills a version up to the size edge.
+fn filler(i: usize) -> RemovedApp {
+    RemovedApp {
+        app_id: (0xf0_u128 << 120 | i as u128).to_be_bytes(),
+        distrust_from: START_MS,
+    }
+}
+
+/// What fills `held`'s next version up to the size edge: how many removed apps, and the
+/// digits of a record age limit and of a connect request limit (`0`: left as it is). Found once: every cell's
+/// version restored has the same length.
+static EDGE: std::sync::OnceLock<(usize, u32, u32)> = std::sync::OnceLock::new();
+
+/// The next version after `held`, by the same install, whose own delivery fits `PUT
+/// /identity`'s cap while the version after it, priced as wire 3.3 prices it, doesn't.
+fn at_the_edge(world: &World, held: &IdentityDoc) -> IdentityDoc {
+    use pubky_dispatch_core::http::{IdentityDelivery, body_cap};
+    let limit = body_cap("PUT", "/v1/id/identity").unwrap();
+    let delivery = |body: &IdentityBody| {
+        IdentityDelivery {
+            identity: IdentityDoc::sign(&world.key, body.clone())
+                .unwrap()
+                .signed()
+                .clone(),
+            prev: Some(held.hash()),
+        }
+        .to_json()
+        .len()
+    };
+    let priced = |body: &IdentityBody| {
+        let mut priced = body.clone();
+        priced.version = pubky_dispatch_core::json::MAX_INT;
+        priced.data_epoch = pubky_dispatch_core::json::MAX_INT;
+        delivery(&priced) + 16
+    };
+    let mut body = held.body().clone();
+    body.version += 1;
+    let edge = |&(fill, age, pending): &(usize, u32, u32)| {
+        let mut edge = body.clone();
+        edge.removed.extend((0..fill).map(filler));
+        edge.record_max_age = (age > 0).then(|| 10_u64.pow(age) - 1);
+        if pending > 0 {
+            edge.policy.connect_requests.max_pending = 10_u64.pow(pending) - 1;
+        }
+        edge
+    };
+    let fits = |edge: &IdentityBody| delivery(edge) <= limit && priced(edge) > limit;
+    if let Some(found) = EDGE.get().map(edge).filter(fits) {
+        return IdentityDoc::sign(&world.key, found).unwrap();
+    }
+    // The most removed apps whose delivery fits.
+    let (mut fits_in, mut over) = (0, limit / 64);
+    while over - fits_in > 1 {
+        let mid = (fits_in + over) / 2;
+        if delivery(&edge(&(mid, 0, 0))) <= limit {
+            fits_in = mid;
+        } else {
+            over = mid;
+        }
+    }
+    let fill = fits_in;
+    let found = [fill, fill - 1]
+        .into_iter()
+        .flat_map(|fill| (0..=15_u32).map(move |age| (fill, age)))
+        .flat_map(|(fill, age)| (0..=15_u32).map(move |pending| (fill, age, pending)))
+        .find(|levers| fits(&edge(levers)))
+        .unwrap();
+    let _ = EDGE.set(found);
+    IdentityDoc::sign(&world.key, edge(&found)).unwrap()
+}
+
 /// The world of one cell, the restored signer stopped at `stop` under `cond`, and what names
 /// the installs in its end state.
 struct Cell {
@@ -140,7 +216,7 @@ struct Cell {
 /// Build the cell, or the reason it can't be built.
 async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str> {
     let raised = matches!(cond, Cond::Alarm | Cond::Unconfirmed | Cond::Managed);
-    if raised && !matches!(stop, Stop::Owed) {
+    if raised && !matches!(stop, Stop::Owed | Stop::TooLarge) {
         return Err("raising it takes a resume, which finishes the pending delivery first");
     }
     let world = World::new();
@@ -159,7 +235,19 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
         });
         first.revoke(id, None, confirmed()).await.unwrap_err();
     }
-    let held = world.dispatch.identity_doc().unwrap();
+    let mut held = world.dispatch.identity_doc().unwrap();
+    if matches!(stop, Stop::TooLarge) {
+        let edge = at_the_edge(&world, &held);
+        world.dispatch.deliver_identity(&edge).unwrap();
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(edge.signed()).unwrap());
+        world.homeserver.set(
+            SIGNER_BACKUP_PATH,
+            backup(&world, &edge, Some(held.hash()), &[&a, &b], &[]),
+        );
+        held = edge;
+    }
     // The recovery left pending, with the backup gone while it was surveyed, then back.
     let pending = Arc::new(MemoryStore::new());
     if over_recovery {
@@ -330,7 +418,7 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
     // backup ahead.
     let after = usize::from(matches!(kind, Kind::OwnAhead));
     match stop {
-        Stop::Owed => {}
+        Stop::Owed | Stop::TooLarge => {}
         Stop::Pending => {
             world.dispatch.fail_next(DispatchFault::Unreachable {
                 path: "/identity".into(),
@@ -525,20 +613,27 @@ async fn run(kind: Kind, stop: Stop, cond: Cond, call: Call) -> String {
     };
     let before = signed(&cell.world);
     let end = run_call(&mut cell, call).await;
-    if !matches!(stop, Stop::Refused | Stop::Unverified) {
+    if !matches!(stop, Stop::Refused | Stop::Unverified | Stop::TooLarge) {
         return end;
     }
-    // After a refusal for good, the versions the call signed, then those three more `resume`
-    // calls sign: none, whatever the call.
+    // After a refusal for good, an answer that doesn't verify, or with a version that can't
+    // be signed, the versions the call signed, then those three more `resume` calls sign:
+    // none, whatever the call.
     let after = signed(&cell.world);
     for _ in 0..3 {
         let _ = cell.signer.resume().await;
     }
-    format!(
+    let end = format!(
         "{end} signed=+{}/+{}",
         after - before,
         signed(&cell.world) - after
-    )
+    );
+    if !matches!(stop, Stop::TooLarge) {
+        return end;
+    }
+    // Then the purge that makes room, which no owed version holds back.
+    let purged = cell.signer.purge_removed(filler(0).app_id).await.map(drop);
+    format!("{end} purge={}", cell.err(&purged))
 }
 
 async fn run_call(cell: &mut Cell, call: Call) -> String {
@@ -591,8 +686,10 @@ async fn run_call(cell: &mut Cell, call: Call) -> String {
 /// the version and signer of the newest, the Dispatch's copy, the backup and the
 /// published copy, relative to the version restored (`x`: removes the first app; `r`: the
 /// backup revokes it), whether the Dispatch took that app's revocation, and the call's answer.
-/// A cell refused for good, or whose answer didn't verify, ends with `signed=+N/+M`: the
-/// versions the call signed, then those three more `resume` calls signed, which must be none.
+/// A cell refused for good, whose answer didn't verify, or whose version naming the install
+/// can't be signed ends with `signed=+N/+M`: the versions the call signed, then those three
+/// more `resume` calls signed, which must be none. The last of these then ends with
+/// `purge=` and what a purge that makes room answers, which must not be `FlowInProgress`.
 /// A cell that can't be built answers `skip:` and its reason, and has no entry. A backup taken
 /// over a pending recovery has no entries of its own: it ends as the same restore with no
 /// recovery pending.
@@ -1241,6 +1338,42 @@ Other Unverified Revocation CompleteRemovals => S fl=Deliver/o new=0oth disp=0ot
 Other Unverified Revocation SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
 Other Unverified Revocation DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
 Other Unverified Revocation CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Fresh TooLarge None Resume => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n IdentityTooLarge signed=+0/+0 purge=ok
+Fresh TooLarge None CompleteRemovals => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n ok signed=+0/+0 purge=ok
+Fresh TooLarge None DeclareProviderLoss => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0 purge=ok
+Fresh TooLarge HomeserverDown Resume => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n Homeserver signed=+0/+0 purge=Homeserver
+Fresh TooLarge HomeserverDown CompleteRemovals => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n Homeserver signed=+0/+0 purge=Homeserver
+Fresh TooLarge HomeserverDown DeclareProviderLoss => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0 purge=Homeserver
+Fresh TooLarge Revocation Resume => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n IdentityTooLarge signed=+0/+0 purge=ok
+Fresh TooLarge Revocation CompleteRemovals => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n ok signed=+0/+0 purge=ok
+Fresh TooLarge Revocation DeclareProviderLoss => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress signed=+0/+0 purge=ok
+Own TooLarge None Resume => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n IdentityTooLarge signed=+0/+0 purge=ok
+Own TooLarge None CompleteRemovals => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n ok signed=+0/+0 purge=ok
+Own TooLarge None DeclareProviderLoss => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0 purge=ok
+Own TooLarge HomeserverDown Resume => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n Homeserver signed=+0/+0 purge=Homeserver
+Own TooLarge HomeserverDown CompleteRemovals => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n Homeserver signed=+0/+0 purge=Homeserver
+Own TooLarge HomeserverDown DeclareProviderLoss => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0 purge=Homeserver
+Own TooLarge Revocation Resume => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n IdentityTooLarge signed=+0/+0 purge=ok
+Own TooLarge Revocation CompleteRemovals => S fl=- new=1mex disp=1mex bk=1mexr pub=1mex rev=y ok signed=+1/+0 purge=ok
+Own TooLarge Revocation DeclareProviderLoss => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0 purge=ok
+OwnAhead TooLarge None Resume => S fl=-/o new=1me disp=1me bk=1me pub=0me rev=n IdentityTooLarge signed=+1/+0 purge=ok
+OwnAhead TooLarge None CompleteRemovals => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
+OwnAhead TooLarge None DeclareProviderLoss => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
+OwnAhead TooLarge HomeserverDown Resume => S fl=-/o new=1me disp=1me bk=1me pub=0me rev=n Homeserver signed=+1/+0 purge=Homeserver
+OwnAhead TooLarge HomeserverDown CompleteRemovals => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=Homeserver
+OwnAhead TooLarge HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=Homeserver
+OwnAhead TooLarge Revocation Resume => S fl=-/o new=1me disp=1me bk=1me pub=0me rev=n IdentityTooLarge signed=+1/+0 purge=ok
+OwnAhead TooLarge Revocation CompleteRemovals => A fl=-/o new=1me disp=0me bk=1me pub=0me rev=y Alarm signed=+0/+0 purge=Alarm
+OwnAhead TooLarge Revocation DeclareProviderLoss => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
+Other TooLarge None Resume => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n IdentityTooLarge signed=+0/+0 purge=ok
+Other TooLarge None CompleteRemovals => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n ok signed=+0/+0 purge=ok
+Other TooLarge None DeclareProviderLoss => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=ok
+Other TooLarge HomeserverDown Resume => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Homeserver signed=+0/+0 purge=Homeserver
+Other TooLarge HomeserverDown CompleteRemovals => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Homeserver signed=+0/+0 purge=Homeserver
+Other TooLarge HomeserverDown DeclareProviderLoss => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=Homeserver
+Other TooLarge Revocation Resume => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n IdentityTooLarge signed=+0/+0 purge=ok
+Other TooLarge Revocation CompleteRemovals => S fl=- new=1mex disp=1mex bk=1mexr pub=1mex rev=y ok signed=+1/+0 purge=ok
+Other TooLarge Revocation DeclareProviderLoss => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=ok
 ";
 
 #[tokio::test]
@@ -1260,6 +1393,7 @@ async fn test_restore_matrix_ends_as_expected() {
             Stop::Lost,
             Stop::Refused,
             Stop::Unverified,
+            Stop::TooLarge,
         ] {
             for cond in [
                 Cond::None,
@@ -1279,6 +1413,19 @@ async fn test_restore_matrix_ends_as_expected() {
                     Call::DeclareProviderLoss,
                     Call::CloseAccount,
                 ] {
+                    // A version at the size edge takes seconds to sign and check here, so that
+                    // stop runs under the conditions and calls that tell its end apart: none, a
+                    // pending revocation and the Homeserver down, with `resume`, the removals and
+                    // a declaration; the purge after each is the call that makes room.
+                    if matches!(stop, Stop::TooLarge)
+                        && !(matches!(cond, Cond::None | Cond::Revocation | Cond::HomeserverDown)
+                            && matches!(
+                                call,
+                                Call::Resume | Call::CompleteRemovals | Call::DeclareProviderLoss
+                            ))
+                    {
+                        continue;
+                    }
                     let name = format!("{kind:?} {stop:?} {cond:?} {call:?}");
                     let got = run(kind, stop, cond, call).await;
                     // A backup taken over a pending recovery ends as the same restore with no
@@ -1294,11 +1441,18 @@ async fn test_restore_matrix_ends_as_expected() {
                         .filter_map(|line| line.split_once(" => "))
                         .find(|(cell, _)| *cell == entry)
                         .map(|(_, end)| end);
-                    if matches!(stop, Stop::Refused | Stop::Unverified)
+                    // With the backup ahead, the version it holds is delivered by a later
+                    // `resume` when the call didn't: a replay, signed before the restore.
+                    let replayed = matches!((kind, stop), (Kind::OwnAhead, Stop::TooLarge));
+                    if matches!(stop, Stop::Refused | Stop::Unverified | Stop::TooLarge)
                         && !got.starts_with("skip: ")
-                        && !got.ends_with("/+0")
+                        && !got.contains("/+0")
+                        && !(replayed && got.contains("/+1"))
                     {
                         differ.push(format!("{name}: a resume signed again: {got}"));
+                    }
+                    if got.ends_with("purge=FlowInProgress") {
+                        differ.push(format!("{name}: room can't be made: {got}"));
                     }
                     let skipped = want.is_none() && got.starts_with("skip: ");
                     if !skipped && want != Some(got.as_str()) {

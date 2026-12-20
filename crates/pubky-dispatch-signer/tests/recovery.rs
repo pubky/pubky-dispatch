@@ -5982,3 +5982,26 @@ async fn test_provider_loss_restored_from_a_mid_recovery_backup_ends_named_at_ea
         assert!(service.app(&notes_app_id()).revoked_at.is_some(), "{stop}");
     }
 }
+
+#[tokio::test]
+async fn test_provider_loss_restored_in_place_from_its_own_recovery_signs_nothing_more() {
+    // A recovery whose version the new service refused, its backup written. Restored in place
+    // from that backup, the version is delivered again and the service takes it: that replay,
+    // a recovery's version naming this install, settles the restore. The restore returns it
+    // and signs no further version (Dispatch wire 3.13).
+    let world = World::new();
+    let (mut signer, service, _, _, refused) = refused_after_its_backup(&world).await;
+    let restored = signer.restore(confirmed()).await.unwrap();
+    assert_eq!(restored.hash(), refused.hash());
+    assert_eq!(service.identity_doc().unwrap().hash(), refused.hash());
+    assert_eq!(
+        signer.identity_doc().unwrap().unwrap().hash(),
+        refused.hash()
+    );
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    signer.resume().await.unwrap();
+    assert_eq!(service.identity_doc().unwrap().hash(), refused.hash());
+    let next = signer.set_record_max_age(Some(60)).await.unwrap();
+    assert!(next.version() > refused.version());
+    assert_eq!(service.identity_doc().unwrap().hash(), next.hash());
+}

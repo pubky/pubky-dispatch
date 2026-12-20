@@ -1047,7 +1047,7 @@ impl Signer {
         )?;
         let doc = {
             // The version naming this install that the rebuilt records owe, until its delivery
-            // has won.
+            // has won or been refused for good.
             let key = gate::own_version_key(&self.keyring, &state, &self.store)?;
             IdentityDoc::sign(&key, body)?
         };

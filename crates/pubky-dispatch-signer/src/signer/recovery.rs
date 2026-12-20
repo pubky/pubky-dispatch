@@ -71,7 +71,7 @@ impl Signer {
     /// the spec's "who may declare it" asks, also when the signer backup or the Homeserver's
     /// `identity.json` shows one of them; [`Refusal::FlowInProgress`] during a first
     /// enrollment or a take-over, and until a delivery of the version naming this install that
-    /// a restore owes has won, outside a recovery it restored, which [`Signer::resume`] signs
+    /// a restore owes has won or been refused for good, outside a recovery it restored, which [`Signer::resume`] signs
     /// or delivers first ([`Signer::declare_provider_loss_with_key`] stays open); [`Refusal::IdentityTooLarge`] for a version naming
     /// `origin` that the cap can't take; an origin that isn't a Dispatch origin; otherwise as
     /// [`Signer::resume`], with the recovery kept and resumed there. Declared again at the

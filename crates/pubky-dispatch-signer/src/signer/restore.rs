@@ -1251,7 +1251,13 @@ impl Signer {
             Err(_) if recovering => return Ok(doc),
             Err(error) => return Err(error),
         }
-
+        // A replay that settled the restore, as a recovery's version of this install's own
+        // does once a service takes it, leaves no version owed: nothing more is signed, and
+        // the version taken is the one this install delivers (Dispatch wire 3.13).
+        if !self.state.owes_own_version {
+            Box::pin(self.resume()).await?;
+            return Ok(doc);
+        }
         let next = self.sign_own_version().await?;
         Box::pin(self.resume()).await?;
         Ok(next)
