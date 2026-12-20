@@ -34,13 +34,14 @@ use pubky_dispatch_core::records::{
     IdentityBody, IdentityDoc, ListedApp, RemovedApp, SIGNER_BACKUP_PATH, app_record_path,
     seal_bundle_parts,
 };
+use pubky_dispatch_core::sig::SignedDoc;
 
 use super::Signer;
 use super::clients::Named;
 use super::renewal::{Op, keyed, push_parts};
 use crate::alert::Alert;
 use crate::error::{RecordsFault, Refusal, Result, SignerError};
-use crate::state::{Flow, RefusedRequest, RenewBatch, Revoking, SignerState, TakenAt};
+use crate::state::{self, Flow, RefusedRequest, RenewBatch, Revoking, SignerState, TakenAt};
 
 /// The host's word that it showed the user what a step does and the user confirmed it: a
 /// revocation cuts an app off for good (design note, section 5).
@@ -591,6 +592,16 @@ impl Signer {
                 !(self.state.revocation_taken(app) && timed) || served(app)
             })
             .collect();
+        self.revoke_each(&named, &pending).await
+    }
+
+    /// Send `POST /revoke` for each of `pending`, keeping with each answer the account and
+    /// generation it went to and the time of its proof. Returns the requests that failed.
+    async fn revoke_each(
+        &mut self,
+        named: &Named,
+        pending: &[[u8; 16]],
+    ) -> Result<Vec<([u8; 16], SignerError)>> {
         // The account and generation the requests go to, kept with each answer it takes.
         let service = self.service()?;
         let to = TakenAt {
@@ -604,8 +615,8 @@ impl Signer {
         };
         let client = self.account_client(&service)?;
         let mut failures = Vec::new();
-        for app_id in &pending {
-            let answer = match client.revoke(&named, app_id).await {
+        for app_id in pending {
+            let answer = match client.revoke(named, app_id).await {
                 Ok(answer) => answer,
                 Err(error) => {
                     failures.push((*app_id, error.into()));
@@ -636,6 +647,57 @@ impl Signer {
             }
         }
         Ok(failures)
+    }
+
+    /// Before `doc` is delivered, revoke at the service each app it removes whose revocation
+    /// is pending and was never sent, as for a backup's version a restore replays while the
+    /// service serves the app again: the service takes the revocation before the version
+    /// removing the app (Dispatch spec 12.2). A revocation that fails stays pending, its alert
+    /// says so, and the delivery waits: the first failure is returned. During a recovery
+    /// nothing goes out before the new service takes its version (Dispatch spec 12.6 step 1).
+    pub(super) async fn revoke_before_removing(&mut self, doc: &SignedDoc) -> Result<()> {
+        if self.state.recovering {
+            return Ok(());
+        }
+        let doc = state::stored_identity(doc, &self.state.identity)?;
+        let pending: Vec<[u8; 16]> = self
+            .state
+            .revoking
+            .iter()
+            .filter(|r| r.revoked_at.is_none() && r.taken_at.is_none())
+            .map(|r| r.app_id)
+            .filter(|app| {
+                doc.listed_cert(app).is_none()
+                    && doc
+                        .body()
+                        .removed
+                        .iter()
+                        .any(|removed| removed.app_id == *app)
+            })
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // The delivery checked who signs; the Dispatch's copy is the one before `doc`, which
+        // the delivery's own compare-and-swap judges, so it isn't judged against the mark here.
+        let named = Named::check(&self.state)?;
+        let failures = self.revoke_each(&named, &pending).await?;
+        // As for any revocation sent: a failure raises the alert, which goes once the removal
+        // lands.
+        let mut state = self.state.clone();
+        for (app_id, _) in &failures {
+            state.alert(Alert::RevocationPending {
+                app_id: *app_id,
+                at_dispatch: false,
+            });
+        }
+        if state != self.state {
+            self.commit(state, self.flow.clone()).await?;
+        }
+        match failures.into_iter().next() {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// The listed apps to remove, each with its `distrust_from`, the alerts that go with

@@ -1195,6 +1195,28 @@ impl Signer {
             true,
         )?;
         keep_found_removals(&mut state, &doc, &[], &kept_earlier);
+        // The backup's version goes first, built on the Dispatch's copy: each app it removes
+        // that this copy lists is revoked there before that version is delivered, whatever
+        // the service's list shows, as one set back to an earlier copy of its database may
+        // serve the app again (Dispatch spec 12.2). Both copies are verified, so the records
+        // answer this without another read.
+        if first.is_some()
+            && let Some(held) = held.as_ref()
+        {
+            for removed in &doc.body().removed {
+                let app = removed.app_id;
+                if held.listed_cert(&app).is_some()
+                    && !state.revoking.iter().any(|r| r.app_id == app)
+                {
+                    state.revoking.push(Revoking {
+                        app_id: app,
+                        distrust_from: None,
+                        revoked_at: None,
+                        taken_at: None,
+                    });
+                }
+            }
+        }
         let kept = local.as_ref().and_then(|local| local.state.as_ref());
         // A backup written mid-recovery holds the recovery's version, which the service it
         // names doesn't hold yet: the recovery is in progress again, delivered first, and
@@ -1798,10 +1820,12 @@ impl Signer {
             }
             return Ok(());
         }
-        // Sealed after the check, so what it keeps from a backup of the same version goes in;
-        // only the check's read comes before the write.
-        let raised = match self.check_backup_write().await {
-            Ok(raised) => raised,
+        // Sealed before the check, so only the check's read comes before the write; sealed
+        // again when the backup the check read held a removal the records lacked.
+        let account = self.newest_account()?;
+        let mut backup = self.seal_backup(&newest.doc, newest.prev, &account)?;
+        let (raised, kept) = match self.check_backup_write().await {
+            Ok(checked) => checked,
             Err(SignerError::Homeserver(_) | SignerError::Dispatch(_)) => {
                 let mut state = self.state.clone();
                 state.alert(Alert::BackupNotWritten);
@@ -1812,14 +1836,11 @@ impl Signer {
             }
             Err(error) => return Err(error),
         };
-        let backup = self.seal_backup(&newest.doc, newest.prev, &self.newest_account()?)?;
+        if kept.changed() {
+            backup = self.seal_backup(&newest.doc, newest.prev, &account)?;
+        }
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
-        let written = self
-            .env
-            .homeserver
-            .put(SIGNER_BACKUP_PATH, bytes)
-            .await
-            .is_ok();
+        let written = self.put_backup(bytes, kept).await.is_ok();
         let confirmed = if written && self.state.handover_outcome {
             // A hand-over take-over or abort reads the Homeserver signer backup back to
             // confirm its own document stands before publishing or signing again (Dispatch
@@ -2018,6 +2039,81 @@ impl VerifiedCopies {
             .collect();
         keep_found_removals(state, &newest, &found, &picked);
         Ok(())
+    }
+}
+
+/// Proof that the copy a write replaces was read, judged and its removals kept in the
+/// records first ([`Signer::keep_before_overwrite`]). The writers of `identity.json` and of
+/// the signer backup each consume one: this install never writes over a copy the identity key
+/// signed whose removals it hasn't kept (Dispatch spec 12.8). Only this module makes one.
+#[must_use = "a copy is written over only once its removals are kept"]
+pub(super) struct Kept {
+    changed: bool,
+}
+
+impl Kept {
+    /// Whether keeping the copy's removals changed the records: a version signed before
+    /// then, and the backup sealed with it, don't hold them yet.
+    pub(super) fn changed(&self) -> bool {
+        self.changed
+    }
+}
+
+impl Signer {
+    /// Keep in the records every removal `copies` shows, the copies a write is about to
+    /// replace, and commit what changed, the flow in progress kept: the proof that write
+    /// takes ([`Kept`]).
+    pub(super) async fn keep_before_overwrite(&mut self, copies: VerifiedCopies) -> Result<Kept> {
+        self.keep_before_overwrite_with(copies, |_: &Self, _: &SignerState| Ok(None))
+            .await
+    }
+
+    /// [`Signer::keep_before_overwrite`], committing with what changed the flow `flow_for`
+    /// gives from the records that keep it, in place of the flow in progress, so what is
+    /// derived from those records, such as a backup sealed from them, is never committed
+    /// apart from them.
+    pub(super) async fn keep_before_overwrite_with(
+        &mut self,
+        copies: VerifiedCopies,
+        flow_for: impl FnOnce(&Self, &SignerState) -> Result<Option<Flow>>,
+    ) -> Result<Kept> {
+        let mut state = self.state.clone();
+        copies.keep_in(&mut state)?;
+        // A recovery's enrollment in progress refuses a fixed set of App IDs, which the
+        // records' removals of apps its base doesn't list must match: one more such removal
+        // is never saved against it, and waits for the declaration that replaces it, which
+        // refuses it from the start where it still fits. So does one read at any other point
+        // of a recovery: while a refused one waits for that declaration, or once its
+        // enrollment is answered, which refused the set it was sent with (Dispatch spec 12.6
+        // step 1, 12.8). It is withheld whole: neither its tombstone nor the deletion check
+        // kept beside it, which would delete the record of an app the records don't yet
+        // refuse.
+        if self.state.recovering
+            && let Some(base) = state.recovery_base.as_ref()
+        {
+            let base = state::stored_identity(base, &state.identity)?;
+            let withheld: Vec<[u8; 16]> = state
+                .tombstones
+                .iter()
+                .filter(|app| {
+                    !self.state.tombstones.contains(app) && base.listed_cert(app).is_none()
+                })
+                .copied()
+                .collect();
+            state.tombstones.retain(|app| !withheld.contains(app));
+            state
+                .deletion_checks
+                .retain(|app| self.state.deletion_checks.contains(app) || !withheld.contains(app));
+        }
+        let changed = state != self.state;
+        if changed {
+            let flow = match flow_for(self, &state)? {
+                Some(flow) => Some(flow),
+                None => self.flow.clone(),
+            };
+            self.commit(state, flow).await?;
+        }
+        Ok(Kept { changed })
     }
 }
 
