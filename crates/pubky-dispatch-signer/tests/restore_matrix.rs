@@ -616,10 +616,15 @@ async fn run(kind: Kind, stop: Stop, cond: Cond, call: Call) -> String {
     let before = signed(&cell.world);
     // At the size edge an erasure that runs deletes a record for each of thousands of removed
     // apps, minutes here. With its own version in force nothing is owed and nothing else is in
-    // progress, so the erasure starts: the service fails its first read, after the gate.
+    // progress, so the erasure starts: the service fails its first read, after the gate. The
+    // same restore over a pending recovery ends as that one, so it fails the same read.
     if matches!(
         (kind, stop, call),
-        (Kind::Own, Stop::TooLarge, Call::CloseAccount)
+        (
+            Kind::Own | Kind::RecoveryOwn,
+            Stop::TooLarge,
+            Call::CloseAccount
+        )
     ) {
         cell.world.dispatch.fail_next(DispatchFault::Unreachable {
             path: "/apps".into(),
@@ -1510,7 +1515,7 @@ async fn test_restore_matrix_ends_as_expected() {
                     // Another install's version in force at the size edge: only a step that
                     // makes room goes in the owed version's place; closing the account and
                     // answering full bundles are refused, and nothing is sent.
-                    let foreign = matches!(kind, Kind::Fresh | Kind::Other);
+                    let foreign = matches!(kind, Kind::Fresh | Kind::RecoveryFresh | Kind::Other);
                     if matches!(stop, Stop::TooLarge)
                         && foreign
                         && matches!(call, Call::CloseAccount | Call::ServeFullBundles)
