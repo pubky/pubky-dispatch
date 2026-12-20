@@ -758,7 +758,7 @@ impl Signer {
         state.recovery_services.clear();
         state.recovery_serving = None;
         // A version naming another install, a restore's from a backup written mid-recovery,
-        // leaves the version naming this one owed; `delivered` settles it once one has won.
+        // leaves the version naming this one owed; `delivered` settles it once that has won.
         if doc.body().signer != state.install {
             state.owes_own_version = true;
         }

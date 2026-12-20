@@ -432,8 +432,10 @@ pub(crate) struct SignerState {
     /// naming this install hasn't won yet (Dispatch wire 3.13): set by a restore's records, a
     /// recovery with the key alone in place, and a recovery's version naming another install
     /// that a service took (a restore's, from a backup written mid-recovery). Settled in one
-    /// place, once a delivery of a version naming this install has won. Until then the install
-    /// signs that version, or finishes its delivery, and nothing else.
+    /// place, once the version this install signed for it, newer than the records' newest, has
+    /// won its delivery; a replay of the version restored settles nothing, even one naming this
+    /// install. Until then the install signs that version, or finishes its delivery, and
+    /// nothing else.
     pub(crate) owes_own_version: bool,
     /// The staged admission a recovery started is the signer's to end (Dispatch spec 12.6 step
     /// 2): none of the listed apps holds `lists.manage`, or the user asked. `POST

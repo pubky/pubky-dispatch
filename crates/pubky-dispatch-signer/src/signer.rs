@@ -432,7 +432,14 @@ impl Signer {
             // of which would judge the copies as this install's own. Its own version waits for
             // what holds signing back, an alarm the user clears included (Dispatch wire 3.13).
             if gate::owed_version_refusal(&self.state).is_some() {
-                return self.read_while_restoring().await;
+                // An install another one manages reads nothing more (Dispatch spec 4.3).
+                if self.state.managed_by.is_some() {
+                    return Ok(());
+                }
+                if self.read_while_restoring().await? {
+                    continue;
+                }
+                return Ok(());
             }
             // While a hand-over is in progress nothing routine is signed: its own step only,
             // and owed work stays owed (Dispatch wire 3.12).
@@ -2416,8 +2423,11 @@ impl Signer {
                 // told in the same commit.
                 let mut state = self.state.clone();
                 self.note_refused_renewals(&mut state, &doc)?;
+                let lost = self.own_version_lost(&mut state, &doc)?;
                 self.commit(state, None).await?;
-                self.own_version_lost(&doc).await?;
+                if let Some(install) = lost {
+                    return Err(SignerError::NotNamed { install });
+                }
                 Err(error.into())
             }
             Err(error) => Err(error.into()),
@@ -2470,9 +2480,12 @@ impl Signer {
         if state.recovering {
             Self::recovered_in(&mut state, &delivered);
         }
-        // The one place a restore's owed version is settled: a delivery of a version naming
-        // this install has won (Dispatch wire 3.13).
-        if delivered.body().signer == state.install {
+        // The one place a restore's owed version is settled: the version naming this install
+        // that it signed, newer than the records' newest, has won (Dispatch wire 3.13). A
+        // replay of the version the records were restored from settles nothing, even one
+        // naming this install, as an in-place restore of its own backup replays.
+        let replay = state.newest.as_ref().is_some_and(|n| n.doc == doc);
+        if delivered.body().signer == state.install && !replay {
             state.owes_own_version = false;
         }
         if let Some(at) = delivered_at {
@@ -2614,8 +2627,11 @@ impl Signer {
                 // renewal it carried didn't happen (Dispatch spec 3.2).
                 let mut state = self.state.clone();
                 self.note_refused_renewals(&mut state, &doc)?;
+                let lost = self.own_version_lost(&mut state, &doc)?;
                 self.commit(state, None).await?;
-                self.own_version_lost(&doc).await?;
+                if let Some(install) = lost {
+                    return Err(SignerError::NotNamed { install });
+                }
                 Err(stale_without_copy())
             }
         }
@@ -2626,20 +2642,27 @@ impl Signer {
     /// install that signed it is the one named (Dispatch spec 4.3, wire 3.13). It signs and
     /// backs up nothing over that install's records; a restore from the winner's backup, or a
     /// recovery with the key, is its way back. Any other refused delivery leaves the records
-    /// as they are.
-    async fn own_version_lost(&mut self, doc: &SignedDoc) -> Result<()> {
-        if !self.state.owes_own_version || self.state.recovering {
-            return Ok(());
+    /// as they are. Applied to `state`, which the caller commits with the flow's end, so no
+    /// stop between the two leaves the version owed with no flow; returns the install named.
+    fn own_version_lost(
+        &self,
+        state: &mut crate::state::SignerState,
+        doc: &SignedDoc,
+    ) -> Result<Option<[u8; 16]>> {
+        if !state.owes_own_version || state.recovering {
+            return Ok(None);
         }
-        let refused = IdentityDoc::verify(doc, &self.state.identity)?;
-        let Some(stands) = self.state.newest_doc()? else {
-            return Ok(());
+        let refused = IdentityDoc::verify(doc, &state.identity)?;
+        let Some(stands) = state.newest_doc()? else {
+            return Ok(None);
         };
         let install = stands.body().signer;
-        if refused.body().signer != self.state.install || install == self.state.install {
-            return Ok(());
+        if refused.body().signer != state.install || install == state.install {
+            return Ok(None);
         }
-        self.managed_by(install).await
+        Self::managed_in(state, install);
+        self.end_erasure_in(state)?;
+        Ok(Some(install))
     }
 
     /// Whether `copy`, while a recovery is in progress, is a version of that recovery this
@@ -2829,14 +2852,19 @@ impl Signer {
     /// Another install is the signer: this one stops signing (Dispatch spec 4.3, 12.8).
     async fn managed_by(&mut self, install: [u8; 16]) -> Result<()> {
         let mut state = self.state.clone();
-        // Another install's backup is never written over.
-        state.backup_owed = false;
-        state.managed_by = Some(install);
-        state.alert(Alert::ManagedByOtherInstall { install });
+        Self::managed_in(&mut state, install);
         // An erasure in progress ends without erasing, in the same commit (Dispatch spec 12.7).
         self.end_erasure_in(&mut state)?;
         self.commit(state, None).await?;
         Err(SignerError::NotNamed { install })
+    }
+
+    /// Mark `state` managed by `install`, with its alert. Another install's backup is never
+    /// written over.
+    fn managed_in(state: &mut crate::state::SignerState, install: [u8; 16]) {
+        state.backup_owed = false;
+        state.managed_by = Some(install);
+        state.alert(Alert::ManagedByOtherInstall { install });
     }
 
     /// Keep `alert` and end the flow: the signer doesn't build on what it saw. An erasure in
@@ -2916,21 +2944,35 @@ impl Signer {
             .any(|r| doc.listed_cert(&r.app_id).is_some()))
     }
 
-    /// The one read a restoring install makes while an alarm holds back the version naming
-    /// it: the Homeserver's copy, judged against the newest version and kept, so a removal
-    /// it shows still holds once the user clears the alarm and that version is signed
-    /// (Dispatch spec 12.8). Nothing is written, and no backup is judged.
-    async fn read_while_restoring(&mut self) -> Result<()> {
-        if gate::held_alarm(&self.state).is_none() {
-            return Ok(());
+    /// The confirmations a restoring install's own version waits on, and nothing that writes
+    /// a version, a backup or a publication (Dispatch spec 4.3, 12.8; wire 3.13). The version
+    /// naming it is signed once [`gate::refusal`] is clear; of what that refusal names, a
+    /// restoring install clears these by a read:
+    ///
+    /// - a held alarm: the user clears it. Meanwhile the Homeserver's copy is read, judged
+    ///   against the newest version and kept, so a removal it shows still holds once the
+    ///   version is signed;
+    /// - the Dispatch's copy unconfirmed, with no alarm held: the read at the mark, which
+    ///   confirms it, as a publication's check does.
+    ///
+    /// An install another one manages, records behind or a hand-over wait for their own
+    /// steps, which no read here clears. Returns whether the version can now be signed.
+    async fn read_while_restoring(&mut self) -> Result<bool> {
+        if gate::held_alarm(&self.state).is_some() {
+            let Some(newest) = self.state.newest.clone() else {
+                return Ok(false);
+            };
+            let mine = state::stored_identity(&newest.doc, &self.state.identity)?;
+            let copy = self.published_identity().await?;
+            self.judge_homeserver_copy(&mine, copy.clone()).await?;
+            self.keep_verified(restore::VerifiedCopies::of(copy))
+                .await?;
+            return Ok(false);
         }
-        let Some(newest) = self.state.newest.clone() else {
-            return Ok(());
-        };
-        let mine = state::stored_identity(&newest.doc, &self.state.identity)?;
-        let copy = self.published_identity().await?;
-        self.judge_homeserver_copy(&mine, copy.clone()).await?;
-        self.keep_verified(restore::VerifiedCopies::of(copy)).await
+        if self.state.dispatch_unconfirmed {
+            self.dispatch_at_mark().await?;
+        }
+        Ok(self.flow.is_none() && gate::refusal(&self.state).is_none())
     }
 
     /// Publish the newest version on the Homeserver once the Dispatch accepted it (Dispatch spec

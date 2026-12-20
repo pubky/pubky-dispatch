@@ -5780,13 +5780,14 @@ async fn test_provider_loss_restored_and_stopped_at_a_dead_service_declares_noth
 }
 
 #[tokio::test]
-async fn test_provider_loss_restored_and_stopped_unconfirmed_does_nothing_after_its_revocation() {
+async fn test_provider_loss_restored_and_stopped_unconfirmed_signs_once_its_revocation_confirms() {
     // The stopped restore of a recovery's version the new service took reads, before it
     // resumes, an answer leaving the service's copy out, and the user's clearing of that
     // alarm can't reach the service, so the service's copy stays unconfirmed. Resumed, the
-    // install sends the revocation, whose verified answer confirms that copy again, and does
-    // nothing more: it stays named, publishes nothing and writes no backup. Resumed again, it
-    // signs its own version (Dispatch spec 12.6 step 1, 12.8, wire 3.13).
+    // install sends the revocation, whose verified answer confirms that copy again; with
+    // nothing left holding its own version back, the same `resume` signs that version and
+    // delivers it. It stays named, and no backup or publication of the source's version is
+    // written first (Dispatch spec 12.6 step 1, 12.8, wire 3.13).
     let world = World::new();
     let (mut signer, store, service, router) =
         stopped_before_its_own_version_with_store(&world).await;
@@ -5826,18 +5827,12 @@ async fn test_provider_loss_restored_and_stopped_unconfirmed_does_nothing_after_
         "{resumed:?} {:?}",
         signer.status()
     );
-    assert_eq!(
-        Found {
-            status: found.status.clone(),
-            ..left_as_found(&world, &service, &signer)
-        },
-        found
-    );
-    signer.resume().await.unwrap();
-    assert_eq!(signer.status(), SignerStatus::Signing);
     let own = signer.identity_doc().unwrap().unwrap();
     assert_eq!(own.body().signer, signer.install_id());
     assert_eq!(service.identity_doc().unwrap().hash(), own.hash());
+    assert_eq!(world.backup().identity_doc().hash(), own.hash());
+    assert_ne!(found.newest, Some(own.hash()));
+    assert_eq!(signer.status(), SignerStatus::Signing);
 }
 
 #[tokio::test]
