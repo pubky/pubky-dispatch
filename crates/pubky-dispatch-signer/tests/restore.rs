@@ -2880,3 +2880,39 @@ async fn test_restore_resumed_keeps_a_revocation_only_the_backup_holds() {
     };
     removed_again(&world, &mut signer, removal, &b).await;
 }
+
+#[tokio::test]
+async fn test_restore_resumed_keeps_a_removal_when_the_backup_read_fails() {
+    // The stopped restore resumes with an older signed copy on the Homeserver removing `a`
+    // from T1, and the backup read fails: the removal is kept as soon as that copy is judged.
+    // The Homeserver then shows the original listing again; reopened and resumed, the
+    // install still removes `a` from T1.
+    let world = World::new();
+    let (memory, a, b, doc) = restore_stopped_before_its_own_version(&world, false).await;
+    let id = a.keys.app_id_bytes();
+    let at = START_MS - 3_600_000;
+    let older = older_removal_of(&world, &doc, id, at);
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    *world.homeserver.failing_read_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
+        .await
+        .unwrap();
+    signer.resume().await.unwrap_err();
+    drop(signer);
+    *world.homeserver.failing_read_path.lock().unwrap() = None;
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(doc.signed()).unwrap());
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    signer.resume().await.unwrap();
+    assert!(world.backup().revoked_apps().contains(&id));
+    let removal = RemovedApp {
+        app_id: id,
+        distrust_from: at,
+    };
+    removed_again(&world, &mut signer, removal, &b).await;
+}

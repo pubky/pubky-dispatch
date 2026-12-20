@@ -377,10 +377,6 @@ pub(crate) struct SignerState {
     /// declared, and the records explained it, or the user confirmed them anyway (Dispatch spec
     /// 12.6 step 1): a backup missing or unreadable is then written over without that copy.
     pub(crate) homeserver_copy_waived: bool,
-    /// The recovery's version is delivered and lists apps whose revocation is pending: they
-    /// are revoked at the new service before the version is published, which is how apps
-    /// find the service (Dispatch spec 12.6 step 1).
-    pub(crate) revoke_at_service: bool,
     /// For apps the newest version removes, earlier times to distrust them from than its
     /// `removed` entries, picked and found by a recovery with the key alone, a provider loss
     /// declared with the key, or a restore: every version built from then on takes them
@@ -680,7 +676,6 @@ impl SignerState {
             recovery_base: None,
             lost_generation: None,
             homeserver_copy_waived: false,
-            revoke_at_service: false,
             earlier_distrust: Vec::new(),
             generation_seen: 0,
             user_renewals: Vec::new(),
