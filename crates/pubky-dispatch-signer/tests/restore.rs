@@ -4140,9 +4140,28 @@ async fn test_restore_refusal_of_its_own_version_waits_for_the_dispatch_read_bef
         let _ = signer.resume().await;
         let _ = signer.run_due().await;
         let _ = signer.resume().await;
-        let highest = world.sent_docs().iter().map(|d| d.version()).max();
+        let sent = world.sent_docs();
+        let highest = sent.iter().map(|d| d.version()).max();
         assert_eq!(highest, Some(10), "{code:?}");
+        // The same version 10 each time, its bytes asked again after the reopen.
+        let tens: std::collections::BTreeSet<_> = sent
+            .iter()
+            .filter(|d| d.version() == 10)
+            .map(|d| d.hash())
+            .collect();
+        assert_eq!(tens.len(), 1, "{code:?}");
+        assert!(
+            sent.iter().filter(|d| d.version() == 10).count() >= 3,
+            "{code:?}"
+        );
         assert_eq!(world.dispatch.identity_doc().unwrap().hash(), nine.hash());
         assert_eq!(signer.status(), SignerStatus::Signing, "{code:?}");
+        // Settled: nothing more goes out, and the next step signs version 11.
+        let _ = signer.resume().await;
+        let _ = signer.run_due().await;
+        assert_eq!(world.sent_docs().len(), sent.len(), "{code:?}");
+        let next = signer.set_record_max_age(Some(60)).await.unwrap();
+        assert_eq!(next.version(), 11, "{code:?}");
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
     }
 }

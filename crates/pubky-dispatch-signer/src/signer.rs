@@ -468,7 +468,14 @@ impl Signer {
             if !self.queue_owed_closing().await? {
                 // A restore's backup is written once its delivery has won, before publication,
                 // so a failed publication doesn't hold it back (Dispatch wire 3.13).
+                let revoking = self.state.revoking.clone();
                 self.write_owed_backup().await?;
+                // The backup's check may have kept a revocation of an app the version lists:
+                // it goes to the service before publication, as every such revocation does
+                // (Dispatch spec 12.6 step 1).
+                if self.state.revoking != revoking && self.revoke_before_publication()? {
+                    self.revoke_at_dispatch().await?;
+                }
                 self.publish().await?;
                 self.check_owed_deletions().await?;
                 // A removed app's record goes once its removal is published (Dispatch spec
@@ -535,22 +542,46 @@ impl Signer {
     /// or not its document is the one the records came from: a backup of the same document
     /// can still hold a revocation or an earlier time the records lack (Dispatch spec 12.8).
     pub(super) async fn backup_read_before_signing(&mut self, found: BackupView) -> Result<()> {
+        if let Some(copies) = self.backup_read_kept(found).await? {
+            self.keep_verified(copies).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Signer::backup_read_before_signing`], judging `found` but returning what is to be
+    /// kept rather than committing it, for a step that commits it with what it does next.
+    async fn backup_read_kept(
+        &mut self,
+        found: BackupView,
+    ) -> Result<Option<restore::VerifiedCopies>> {
         let restored = self.restored_from(&found.identity_doc)?;
         if !restored {
             self.judge_backup(&found).await?;
         }
         if self.state.owes_own_version || self.state.recovering {
-            self.keep_verified(restore::VerifiedCopies::of(None).and_backup(found))
-                .await?;
+            return Ok(Some(restore::VerifiedCopies::of(None).and_backup(found)));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Keep in the records every removal `copies` shows, and commit what changed, the flow in
-    /// progress kept ([`restore::VerifiedCopies::keep_in`]).
+    /// progress kept ([`restore::VerifiedCopies::keep_in`]). A recovery's enrollment in
+    /// progress refuses a fixed set of App IDs, which the records' removals of apps its base
+    /// doesn't list must match: one more such removal waits for the declaration that replaces
+    /// it, which reads the backup again and refuses it from the start, and is never saved
+    /// against the enrollment it can't join (Dispatch spec 12.6 step 1, 12.8).
     async fn keep_verified(&mut self, copies: restore::VerifiedCopies) -> Result<()> {
         let mut state = self.state.clone();
         copies.keep_in(&mut state)?;
+        if matches!(self.flow, Some(Flow::Recover { .. }))
+            && let Some(base) = state.recovery_base.as_ref()
+        {
+            let base = state::stored_identity(base, &state.identity)?;
+            let before = &self.state.tombstones;
+            state
+                .tombstones
+                .retain(|app| before.contains(app) || base.listed_cert(app).is_some());
+        }
         if state != self.state {
             self.commit(state, self.flow.clone()).await?;
         }
@@ -2372,6 +2403,15 @@ impl Signer {
     /// the backup is read as before that version ([`Signer::backup_read_before_signing`]); for
     /// every other step, as on any day.
     pub(crate) async fn check_backup_copy(&mut self) -> Result<()> {
+        if let Some(copies) = self.read_backup_copy().await? {
+            self.keep_verified(copies).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Signer::check_backup_copy`], returning what is to be kept from the backup read
+    /// rather than committing it.
+    async fn read_backup_copy(&mut self) -> Result<Option<restore::VerifiedCopies>> {
         let found = self
             .env
             .homeserver
@@ -2388,12 +2428,11 @@ impl Signer {
             let owed_delivery =
                 gate::owed_version_refusal(&self.state).is_some() && self.flow.is_some();
             if owed_delivery || self.state.recovering {
-                self.backup_read_before_signing(found?).await?;
-            } else {
-                self.judge_backup(&found?).await?;
+                return self.backup_read_kept(found?).await;
             }
+            self.judge_backup(&found?).await?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The records a backup holds, opened with the identity key; `None` for one that doesn't
@@ -2548,14 +2587,9 @@ impl Signer {
                                 return Err(error.into());
                             }
                         }
-                        // An alarm or an adoption ended the flow: the refused renewals are
-                        // still told.
-                        Err(read_error) if self.flow.is_none() => {
-                            let mut state = self.state.clone();
-                            self.note_refused_renewals(&mut state, &doc)?;
-                            self.commit(state, None).await?;
-                            return Err(read_error);
-                        }
+                        // A failed read keeps the flow. An alarm ends it and tells the refused
+                        // renewals itself; an adoption makes another version the newest, against
+                        // which this install's renewals mean nothing.
                         Err(read_error) => return Err(read_error),
                     }
                 }
@@ -3177,7 +3211,12 @@ impl Signer {
     /// Publish the newest version on the Homeserver once the Dispatch accepted it (Dispatch spec
     /// 4.3: deliver first, publish after). Its one caller, [`Signer::resume`], has sent the
     /// revocations a recovery's version owes its service first
-    /// ([`Signer::revoke_before_publication`]).
+    /// ([`Signer::revoke_before_publication`]). A restored recovery's version holding back an
+    /// earlier time to distrust an app it removes, which no backup carries, isn't published:
+    /// the older copy, which may be the only one carrying that time, stays until a version
+    /// carrying it is delivered. Where that version can't be signed for its size, or was
+    /// refused for good, the user's way forward is a removal, which makes room and carries the
+    /// time (Dispatch wire 3.13).
     async fn publish(&mut self) -> Result<()> {
         Box::pin(self.publish_steps()).await
     }
@@ -3191,16 +3230,26 @@ impl Signer {
         if newest.published || self.state.managed_by.is_some() {
             return Ok(());
         }
+        // Records behind publish nothing over the copies: a newer version of this install's
+        // own is elsewhere, and its backup wasn't written (Dispatch wire 3.13).
+        if let Some(version) = self.state.records_behind {
+            return Err(Refusal::RecordsBehind { version }.into());
+        }
+        let mine = state::stored_identity(&newest.doc, &self.state.identity)?;
         // A take-over's first version waits for its backup (Dispatch wire 3.12), and so does
-        // a restore's replay of its own recovery's version (Dispatch wire 3.13).
-        if self.state.publish_after_backup && self.state.backup_owed {
+        // a restore's replay of its own recovery's version. That replay also waits while the
+        // records hold an earlier time to distrust an app it already removes: no backup
+        // carries it, and the older copy may be the only one that does, until a version
+        // carrying it is delivered (Dispatch wire 3.13).
+        if self.state.publish_after_backup
+            && (self.state.backup_owed || !revocation::earlier_picks(&self.state, &mine).is_empty())
+        {
             return Ok(());
         }
         // A publication may come after a crash, once another install has signed and published
         // since: it goes out only while this install still signs and the Homeserver holds
         // nothing newer (Dispatch spec 4.3).
         self.dispatch_at_mark().await?;
-        let mine = state::stored_identity(&newest.doc, &self.state.identity)?;
         let copy = self.published_identity().await?;
         let already = self.judge_homeserver_copy(&mine, copy.clone()).await?;
         // A recovery's version, the one version delivered while an alarm may be held, waits
@@ -3225,6 +3274,7 @@ impl Signer {
         state.homeserver_other = None;
         state.republish_over = None;
         state.ever_published = true;
+        state.publish_after_backup = false;
         self.commit(state, self.flow.clone()).await
     }
 }
@@ -3623,6 +3673,18 @@ mod tests {
         Arc<LocalFiles>,
         Arc<MockTransport>,
     ) {
+        let (signer, store, files, transport, _) = enrolled_at_a_service().await;
+        (signer, store, files, transport)
+    }
+
+    /// [`enrolled_signer`], with the service it enrolled at.
+    async fn enrolled_at_a_service() -> (
+        Signer,
+        Arc<MemoryStore>,
+        Arc<LocalFiles>,
+        Arc<MockTransport>,
+        Arc<pubky_dispatch_client::testing::ScriptedDispatch>,
+    ) {
         use pubky_dispatch_client::clock::TestClock;
         use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, ScriptedDispatch};
         use pubky_dispatch_core::keys::IdentityKey;
@@ -3645,7 +3707,7 @@ mod tests {
                 .unwrap();
         let mut signer = Signer::create(env, keyring, DISPATCH_ORIGIN).await.unwrap();
         signer.resume().await.unwrap();
-        (signer, store, files, transport)
+        (signer, store, files, transport, dispatch)
     }
 
     #[tokio::test]
@@ -3679,6 +3741,140 @@ mod tests {
         assert_eq!(signer.high_water().unwrap(), Some(mark));
         signer.state.prune_unreferenced().unwrap();
         assert_eq!(signer.high_water().unwrap(), Some(mark));
+    }
+
+    #[tokio::test]
+    async fn test_replay_too_large_for_its_earlier_time_keeps_the_older_copy_published() {
+        // A recovery's version replayed, removing an app from a later time than the records
+        // hold, with no room for the next version that carries the earlier one: what is owed
+        // ends, and the backup is written, but the older `identity.json` stays published,
+        // since no backup carries that earlier time (Dispatch wire 3.13).
+        use pubky_dispatch_core::keys::IdentityKey;
+        use pubky_dispatch_core::records::RemovedApp;
+
+        let (mut signer, _, files, _, dispatch) = enrolled_at_a_service().await;
+        let base = signer.state.newest.clone().unwrap();
+        let listed = state::stored_identity(&base.doc, &signer.state.identity).unwrap();
+        let older = files.files.lock().unwrap().get(IDENTITY_PATH).cloned();
+        assert!(older.is_some());
+        let removed = [0x7a; 16];
+        let later = 1_767_225_600_000;
+        let mut body = listed.body().clone();
+        body.version += 1;
+        body.removed.push(RemovedApp {
+            app_id: removed,
+            distrust_from: later,
+        });
+        let mut state = signer.state.clone();
+        state.earlier_distrust = vec![RemovedApp {
+            app_id: removed,
+            distrust_from: later - 5_000,
+        }];
+        state.tombstones.push(removed);
+        state.owes_own_version = true;
+        state.backup_owed = true;
+        state.publish_after_backup = true;
+        // Removed apps up to the point where the next version just leaves no room for a
+        // removal: the fewest that do.
+        let with = |state: &mut SignerState, count: u128| {
+            let mut padded = body.clone();
+            padded.removed.extend((1..=count).map(|filler| RemovedApp {
+                app_id: (0xf0_u128 << 120 | filler).to_be_bytes(),
+                distrust_from: later,
+            }));
+            let doc = IdentityDoc::sign(&IdentityKey::from_secret([31; 32]), padded).unwrap();
+            state.newest = Some(Newest {
+                doc: doc.signed().clone(),
+                account: base.account.clone(),
+                prev: Some(listed.hash()),
+                published: false,
+                delivered_at: None,
+            });
+            gate::owed_version_too_large(state).unwrap()
+        };
+        let (mut fits, mut over) = (0u128, 8_192u128);
+        assert!(with(&mut state, over));
+        while over - fits > 1 {
+            let mid = (fits + over) / 2;
+            if with(&mut state, mid) {
+                over = mid;
+            } else {
+                fits = mid;
+            }
+        }
+        assert!(with(&mut state, over));
+        let mine = state.newest_doc().unwrap().unwrap();
+        state.signed_through = mine.version();
+        assert!(!revocation::earlier_picks(&state, &mine).is_empty());
+        dispatch.deliver_identity(&mine).unwrap();
+        gate::end_debt_that_cant_be_paid(&mut state).unwrap();
+        assert!(!state.owes_own_version);
+        signer.state = state;
+        signer.write_owed_backup().await.unwrap();
+        assert!(!signer.state.backup_owed);
+        let backup = files
+            .files
+            .lock()
+            .unwrap()
+            .get(SIGNER_BACKUP_PATH)
+            .cloned()
+            .unwrap();
+        let backup = signer.open_backup(&backup).unwrap().unwrap();
+        assert_eq!(backup.identity_doc.hash(), mine.hash());
+        signer.publish().await.unwrap();
+        assert_eq!(
+            files.files.lock().unwrap().get(IDENTITY_PATH).cloned(),
+            older
+        );
+        assert!(!signer.state.newest.as_ref().unwrap().published);
+        // The way forward: purging a removed app makes room, and the version it signs
+        // carries the earlier time, which is then published.
+        let mut purged = 0;
+        let made_room = loop {
+            purged += 1;
+            assert!(purged < 64, "no purge made room");
+            let id = (0xf0_u128 << 120 | purged).to_be_bytes();
+            match signer.purge_removed(id).await {
+                Ok(doc) => break doc,
+                Err(SignerError::Refused(Refusal::IdentityTooLarge { .. })) => continue,
+                Err(error) => panic!("{error:?}"),
+            }
+        };
+        let time = made_room
+            .body()
+            .removed
+            .iter()
+            .find(|r| r.app_id == removed)
+            .map(|r| r.distrust_from);
+        assert_eq!(time, Some(later - 5_000), "after {purged} purges");
+        signer.resume().await.unwrap();
+        let published = files
+            .files
+            .lock()
+            .unwrap()
+            .get(IDENTITY_PATH)
+            .cloned()
+            .unwrap();
+        assert_eq!(published, serde_json::to_vec(made_room.signed()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_records_behind_publish_nothing() {
+        // Records behind a newer version of this install's own publish nothing over the
+        // Homeserver's copy, whatever else waits: its backup wasn't written (Dispatch wire
+        // 3.13).
+        let (mut signer, _, files, _) = enrolled_signer().await;
+        files.files.lock().unwrap().remove(IDENTITY_PATH);
+        signer.state.newest.as_mut().unwrap().published = false;
+        signer.state.records_behind = Some(9);
+        assert_eq!(
+            signer.publish().await.unwrap_err(),
+            Refusal::RecordsBehind { version: 9 }.into()
+        );
+        assert!(files.files.lock().unwrap().get(IDENTITY_PATH).is_none());
+        signer.state.records_behind = None;
+        signer.publish().await.unwrap();
+        assert!(files.files.lock().unwrap().get(IDENTITY_PATH).is_some());
     }
 
     #[test]

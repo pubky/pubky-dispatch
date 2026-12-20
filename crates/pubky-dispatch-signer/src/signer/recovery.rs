@@ -141,10 +141,30 @@ impl Signer {
         // The backup is judged first: an install that took over shows there, and its version
         // must never be superseded by an earlier one the pre-read would take.
         let goes_to = self.recovery_goes_to(origin);
-        if !goes_to {
-            self.check_backup_copy().await?;
+        // What a backup read here adds is kept at once, but an App ID an enrollment in
+        // progress can't refuse, which goes into the records with the enrollment this
+        // declaration starts ([`Signer::keep_verified`]; Dispatch spec 12.6 step 1, 12.8).
+        // Every read's is kept: a later read lacking what an earlier one showed takes
+        // nothing away (Dispatch wire 3.13).
+        let mut kept = Vec::new();
+        if !goes_to && let Some(read) = self.read_backup_copy().await? {
+            self.keep_verified(read.clone()).await?;
+            kept.push(read);
         }
         if goes_to || self.taken_under_an_earlier_key(origin, false).await? {
+            // A recovery delivered under an earlier key ends the enrollment that couldn't
+            // refuse what a read here added: the records take it now, and the backup written
+            // with that version is written again to hold it (Dispatch spec 12.8; wire 3.13).
+            if !matches!(self.flow, Some(Flow::Recover { .. })) {
+                let mut state = self.state.clone();
+                for read in kept {
+                    read.keep_in(&mut state)?;
+                }
+                if state != self.state {
+                    state.backup_owed = true;
+                    self.commit(state, self.flow.clone()).await?;
+                }
+            }
             self.resume().await?;
             self.complete_listed_revocations().await?;
             return self
@@ -160,15 +180,21 @@ impl Signer {
         // `identity.json` show another install that took over, or records behind (Dispatch
         // spec 4.3). Another body there at the mark is an alarm, which the recovery passes,
         // and its version waits for the user to clear it before it is published.
-        self.check_backup_copy().await?;
+        if let Some(read) = self.read_backup_copy().await? {
+            self.keep_verified(read.clone()).await?;
+            kept.push(read);
+        }
         let waived = self
             .check_homeserver_copy(&newest, records_confirmed)
             .await?;
+        let mut state = self.state.clone();
+        for read in kept {
+            read.keep_in(&mut state)?;
+        }
         // The App IDs to refuse from the start, but those the version still lists: a
         // revocation not signed into a version yet is completed at the service once it
         // took the recovery's version, which can't also rotate (Dispatch spec 12.6 step 1).
-        let mut revoked: Vec<[u8; 16]> = self
-            .state
+        let mut revoked: Vec<[u8; 16]> = state
             .tombstones
             .iter()
             .copied()
@@ -193,7 +219,6 @@ impl Signer {
             policy: newest.body().policy,
             revoked_apps: revoked,
         };
-        let mut state = self.state.clone();
         // An erasure ends: the account at the lost service counts as gone, and its reminders
         // for apps still listed are withdrawn (Dispatch spec 12.7). So are those of an erased
         // account's, enrolled again with those apps (Dispatch spec 12.7 step 4).

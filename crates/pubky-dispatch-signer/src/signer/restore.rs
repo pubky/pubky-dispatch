@@ -1824,7 +1824,12 @@ impl Signer {
         }
         if confirmed {
             state.backup_owed = false;
-            state.publish_after_backup = false;
+            // A replay holding an earlier time no backup carries keeps its publication
+            // waiting for the version that carries it ([`Signer::publish`]).
+            let mark = state.newest_doc()?;
+            if mark.is_none_or(|mark| super::revocation::earlier_picks(&state, &mark).is_empty()) {
+                state.publish_after_backup = false;
+            }
             state.alerts.retain(|a| *a != Alert::BackupNotWritten);
         } else {
             state.alert(Alert::BackupNotWritten);
@@ -1919,6 +1924,7 @@ pub(super) fn no_copy() -> AppsAnswer {
 /// later, when a version signed already is published or its backup written, isn't carried
 /// here.
 #[must_use = "every removal a verified copy shows is kept"]
+#[derive(Clone)]
 pub(super) struct VerifiedCopies {
     docs: Vec<IdentityDoc>,
     backup: Option<BackupView>,
