@@ -6089,3 +6089,273 @@ async fn test_key_recovery_in_place_refused_for_good_owes_nothing_more() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_key_recovery_pending_refuses_a_takeover_whose_signed_removal_went() {
+    // The backup holds the version after the service's copy, approving a new app N, which
+    // the service names as not current; an older copy the identity key signed, on the
+    // Homeserver, removes N. The user confirms the survey showing the backup matching. The
+    // older copy is then gone: the takeover would deliver N approved. The confirmation binds
+    // what the takeover applies, so the survey read again doesn't match it, and nothing is
+    // taken (Dispatch spec 12.8).
+    let world = World::new();
+    let (store, signer, x, before) = pending_with_x(&world, Pending::NewStore, false).await;
+    drop(signer);
+    let created = world.backup().account_created();
+    let (n, listed, cert) = approved_elsewhere(11).await;
+    let mut body = before.body().clone();
+    body.version += 1;
+    body.apps.push(listed);
+    let successor = IdentityDoc::sign(&world.key, body).unwrap();
+    let x_cert = world.dispatch.app(&x).cert.unwrap();
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        backup_issuing(
+            &world,
+            &successor,
+            created,
+            Some(before.hash()),
+            &[],
+            &[x_cert, cert],
+        ),
+    );
+    world.dispatch.forget_removal(n);
+    let mut body = before.body().clone();
+    body.version -= 1;
+    body.removed.push(RemovedApp {
+        app_id: n,
+        distrust_from: START_MS - 3_600_000,
+    });
+    let older = IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    let shown = survey(&world, &store).await.unwrap();
+    assert_eq!(shown.backup, BackupFound::Matches);
+    assert!(shown.revoked.contains(&n));
+    world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(IDENTITY_PATH)
+        .unwrap();
+    let error = Signer::restore_new(
+        world.env(store),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(error, refused(KeyRecoveryStop::SurveyChanged));
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), before.hash());
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_refuses_a_takeover_whose_earlier_time_moved() {
+    // The backup holds the version after the service's copy, approving a new app N, which
+    // the service names as not current; an older copy the identity key signed, on the
+    // Homeserver, removes N from T1. The user confirms the survey showing the backup
+    // matching. That copy is then replaced by one removing N from T2, later: the takeover
+    // would remove N from T2. The survey read again doesn't match the confirmation, and
+    // nothing is taken (Dispatch spec 12.8).
+    for at in [Pending::NewStore, Pending::InPlace] {
+        let world = World::new();
+        let (store, mut signer, x, before) = pending_with_x(&world, at, false).await;
+        let created = world.backup().account_created();
+        let (n, listed, cert) = approved_elsewhere(11).await;
+        let mut body = before.body().clone();
+        body.version += 1;
+        body.apps.push(listed);
+        let successor = IdentityDoc::sign(&world.key, body).unwrap();
+        let x_cert = world.dispatch.app(&x).cert.unwrap();
+        world.homeserver.set(
+            SIGNER_BACKUP_PATH,
+            backup_issuing(
+                &world,
+                &successor,
+                created,
+                Some(before.hash()),
+                &[],
+                &[x_cert, cert],
+            ),
+        );
+        world.dispatch.forget_removal(n);
+        let removing = |distrust_from: u64| {
+            let mut body = before.body().clone();
+            body.version -= 1;
+            body.removed.push(RemovedApp {
+                app_id: n,
+                distrust_from,
+            });
+            IdentityDoc::sign(&world.key, body).unwrap()
+        };
+        let (t1, t2) = (START_MS - 7_200_000, START_MS - 3_600_000);
+        world.homeserver.set(
+            IDENTITY_PATH,
+            serde_json::to_vec(removing(t1).signed()).unwrap(),
+        );
+        let shown = pending_survey(&world, &store, signer.as_mut())
+            .await
+            .unwrap();
+        assert_eq!(shown.backup, BackupFound::Matches);
+        world.homeserver.set(
+            IDENTITY_PATH,
+            serde_json::to_vec(removing(t2).signed()).unwrap(),
+        );
+        let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+        let error = pending_restore(&world, store, signer, confirmation)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error, refused(KeyRecoveryStop::SurveyChanged));
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), before.hash());
+    }
+}
+
+/// The saved recovery's confirmation on `store`: its digest and the apps it drops.
+fn saved_confirmation(
+    world: &World,
+    store: &MemoryStore,
+) -> (serde_json::Value, serde_json::Value) {
+    let ns = signer_namespace(&world.key.public());
+    let flow: serde_json::Value =
+        serde_json::from_slice(&store.get(&ns, b"flow").unwrap().unwrap()).unwrap();
+    (
+        flow["KeyRecover"]["digest"].clone(),
+        flow["KeyRecover"]["dropped"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_unsent_keeps_no_new_confirmation_it_refuses() {
+    // A recovery with the key alone, its backup missing, stopped before its enrollment was
+    // sent, on a store of its own or in place. The user confirms a new survey dropping X.
+    // The enrollment then fails for now, the survey read after it fails for now or no longer
+    // matches, or the store stops: the saved recovery keeps its own confirmation, and resumed
+    // later it doesn't revoke X (Dispatch spec 12.8).
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    for at in [Pending::NewStore, Pending::InPlace] {
+        for case in ["enrollment", "survey", "changed", "stopped"] {
+            let world = World::new();
+            let (mut first, memory) = world.enrolled().await;
+            let (app, _) = joined(&world, &mut first, 3).await;
+            let x = app.keys.app_id_bytes();
+            let backup = world
+                .homeserver
+                .files
+                .lock()
+                .unwrap()
+                .remove(SIGNER_BACKUP_PATH)
+                .unwrap();
+            let store = match at {
+                Pending::NewStore => {
+                    drop(first);
+                    let store = Arc::new(MemoryStore::new());
+                    let shown = survey(&world, &store).await.unwrap();
+                    let faulty = Arc::new(FaultStore::new(store.clone(), Fault::StopAfter(1)));
+                    Signer::restore_new(
+                        world.env(faulty),
+                        world.keyring(),
+                        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+                    )
+                    .await
+                    .err()
+                    .unwrap();
+                    store
+                }
+                Pending::InPlace => {
+                    drop(first);
+                    let faulty = Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(1)));
+                    let mut stopping = Signer::open(world.env(faulty), world.keyring())
+                        .await
+                        .unwrap();
+                    let shown = stopping.survey_key_recovery().await.unwrap();
+                    stopping
+                        .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+                        .await
+                        .unwrap_err();
+                    memory
+                }
+            };
+            let ns = signer_namespace(&world.key.public());
+            let flow: serde_json::Value =
+                serde_json::from_slice(&store.get(&ns, b"flow").unwrap().unwrap()).unwrap();
+            assert_eq!(flow["KeyRecover"]["step"], "Unsent", "{case}");
+            let before = saved_confirmation(&world, &store);
+            let shown = match at {
+                Pending::NewStore => pending_survey(&world, &store, None).await.unwrap(),
+                Pending::InPlace => Signer::open(world.env(store.clone()), world.keyring())
+                    .await
+                    .unwrap()
+                    .survey_key_recovery()
+                    .await
+                    .unwrap(),
+            };
+            let dropping = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[x]);
+            let mut target: Arc<dyn StateStore> = store.clone();
+            match case {
+                "enrollment" => world.dispatch.fail_next(DispatchFault::Unreachable {
+                    path: "/enroll".into(),
+                    after: 0,
+                }),
+                // The survey before the enrollment reads `GET /apps` once; the one after it
+                // fails.
+                "survey" => world.dispatch.fail_next(DispatchFault::Unreachable {
+                    path: "/apps".into(),
+                    after: 1,
+                }),
+                "changed" => {
+                    let homeserver = Arc::clone(&world.homeserver);
+                    let backup = backup.clone();
+                    *world.homeserver.after_get.lock().unwrap() = Some((
+                        SIGNER_BACKUP_PATH.to_owned(),
+                        1,
+                        Box::new(move || homeserver.set(SIGNER_BACKUP_PATH, backup)),
+                    ));
+                }
+                _ => target = Arc::new(FaultStore::new(store.clone(), Fault::StopAfter(1))),
+            }
+            let attempt = match at {
+                Pending::NewStore => {
+                    Signer::restore_new(world.env(target), world.keyring(), dropping)
+                        .await
+                        .map(drop)
+                }
+                Pending::InPlace => {
+                    let mut signer = Signer::open(world.env(target), world.keyring())
+                        .await
+                        .unwrap();
+                    signer.restore(dropping).await.map(drop)
+                }
+            };
+            assert!(attempt.is_err(), "{case}");
+            if store.get(&ns, b"flow").unwrap().is_some() {
+                assert_eq!(saved_confirmation(&world, &store), before, "{case}");
+            }
+            world
+                .homeserver
+                .files
+                .lock()
+                .unwrap()
+                .remove(SIGNER_BACKUP_PATH);
+            if let Ok(mut reopened) = Signer::open(world.env(store.clone()), world.keyring()).await
+            {
+                let _ = reopened.resume().await;
+                let _ = reopened.run_due().await;
+            }
+            assert!(!world.dispatch.app(&x).departed, "{case}");
+            assert!(world.dispatch.app(&x).revoked_at.is_none(), "{case}");
+            assert!(
+                world
+                    .dispatch
+                    .identity_doc()
+                    .unwrap()
+                    .listed_cert(&x)
+                    .is_some(),
+                "{case}"
+            );
+        }
+    }
+}

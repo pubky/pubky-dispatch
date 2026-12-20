@@ -123,6 +123,10 @@ pub struct KeyRecoverySurvey {
     /// The hash of the backup's bytes when it matches the service's copy: a restore in the
     /// recovery's place takes that backup, so the confirmation binds it.
     matched_backup: Option<[u8; 32]>,
+    /// With a matching backup, the hash of the Homeserver's `identity.json` the identity key
+    /// signed, or none: the takeover keeps its removals and earliest times, so the
+    /// confirmation binds it too.
+    matched_published: Option<[u8; 32]>,
     digest: [u8; 32],
 }
 
@@ -411,6 +415,7 @@ impl KeyRecoverySurvey {
             versions,
             carried: None,
             matched_backup: None,
+            matched_published: None,
             digest: [0; 32],
         };
         survey.digest = digest_of(&survey);
@@ -718,7 +723,10 @@ impl Signer {
     /// `plan`, its survey, read in this call after its enrollment's answer and the one
     /// `confirmed` binds, and that answer `answered` when it was read in this call too.
     /// `plan` is `None` when the enrollment wasn't answered before it was read: the recovery
-    /// reads its survey again after the answer. `confirmed` is written only now.
+    /// reads its survey again after the answer. Nothing of `confirmed` is written here:
+    /// [`Signer::key_recover`] takes it as arguments and writes it only with what it accepts,
+    /// in the commit of the recovery's version or of the backup taken in its place. Until
+    /// then the saved recovery keeps its own confirmation, whatever fails or stops.
     async fn continue_key_recovery(
         &mut self,
         confirmed: KeyRecoveryConfirmed,
@@ -729,21 +737,11 @@ impl Signer {
             origin,
             enrollment,
             fresh,
-            step,
             ..
         }) = self.flow.clone()
         else {
             return Err(Refusal::FlowInProgress.into());
         };
-        let flow = Flow::KeyRecover {
-            origin: origin.clone(),
-            enrollment: enrollment.clone(),
-            step,
-            digest: confirmed.digest,
-            dropped: confirmed.dropped.clone(),
-            fresh,
-        };
-        self.commit(self.state.clone(), Some(flow)).await?;
         let held = if fresh { Held::Fresh } else { Held::InPlace };
         let marks = marks_of(&self.state)?;
         let taken = Box::pin(self.key_recover(
@@ -887,9 +885,12 @@ impl Signer {
     ///
     /// The order is an invariant: the survey this decides on is read after the enrollment's
     /// answer, as `answered` or the answer the flow holds. A `planned` survey is one read
-    /// after that answer; a survey read before the enrollment was sent is never passed, so a
-    /// certificate or a backup that appears while it is sent changes the survey, and the
-    /// confirmation no longer matches it ([`KeyRecoveryStop::SurveyChanged`]). If the survey
+    /// after that answer; a survey read before the enrollment was sent is passed only when it
+    /// refused, or isn't the one confirmed, which ends the recovery as it would and is never
+    /// built on. So a certificate or a backup that appears while the enrollment is sent
+    /// changes the survey, and the confirmation no longer matches it
+    /// ([`KeyRecoveryStop::SurveyChanged`]). `digest` and `dropped` are the confirmation this
+    /// call runs under, which the saved flow holds only once it is accepted. If the survey
     /// still matches the confirmation, commit the version naming this install, built on the
     /// service's copy. A definite refusal before that commit ends the recovery as
     /// [`Signer::end_key_recovery`] says.
@@ -1226,6 +1227,10 @@ impl Signer {
         // What the takeover applies from a matching backup is bound with the rest: another
         // backup there changes the digest, though the survey shows "matches" for both.
         survey.matched_backup = matched.as_ref().and(*backup_hash);
+        survey.matched_published = matched
+            .as_ref()
+            .and(published.as_ref())
+            .map(IdentityDoc::hash);
         survey.digest = digest_of(&survey);
         let view = fates.view(&copy, created, Limits::default());
         Ok(KeyPlan {
@@ -2013,6 +2018,7 @@ impl Signer {
                 versions: versions.max(floor),
                 carried: None,
                 matched_backup: None,
+                matched_published: None,
                 digest: [0; 32],
             };
             survey.digest = digest_of(&survey);
@@ -2483,6 +2489,16 @@ fn picked_time(time: Option<u64>) -> Vec<u8> {
 }
 
 /// The digest of the whole survey, which the user's confirmation binds (Dispatch spec 12.8).
+///
+/// The same digest means the same outcome. Without a matching backup, the recovery signs the
+/// copy's content with what the survey shows: each app's fate, the revoked App IDs, the
+/// earlier times, the certificates and renewals dropped, all bound here. With one, the
+/// takeover restores from that backup, keeping the removals and earliest times of the
+/// sources it verifies: the backup itself (its bytes), the service's copy and statuses (its
+/// hash, each app's fate and the revoked App IDs), the Homeserver's copy (its hash, or none)
+/// and the install's own records, which the pending recovery holds as they were. Every one
+/// is bound, so a source that changes in between, a removal gone or a later time in place
+/// of an earlier one, changes the digest ([`KeyRecoveryStop::SurveyChanged`]).
 fn digest_of(survey: &KeyRecoverySurvey) -> [u8; 32] {
     // The copy's hash stands for its version, generation and signer.
     let kind = match survey.kind {
@@ -2525,6 +2541,7 @@ fn digest_of(survey: &KeyRecoverySurvey) -> [u8; 32] {
     // Only a matching backup adds a part: every other survey's digest is as before.
     if let Some(matched) = survey.matched_backup {
         parts.push(matched.to_vec());
+        parts.push(survey.matched_published.map(Vec::from).unwrap_or_default());
     }
     let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
     hash(&lp(&parts))
@@ -2634,6 +2651,7 @@ mod tests {
             versions: 4,
             carried: None,
             matched_backup: None,
+            matched_published: None,
             digest: [0; 32],
         };
         let changes: Vec<fn(&mut KeyRecoverySurvey)> = vec![
