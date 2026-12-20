@@ -2786,6 +2786,14 @@ async fn test_records_alarm_repair_keeps_an_earlier_time_for_an_app_already_remo
         .clear_alert(&occurrence(&signer, &alarm))
         .await
         .unwrap();
+    let refused = signer
+        .hand_over_to(id, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, SignerError::Refused(Refusal::RevocationOwed)),
+        "{refused:?}"
+    );
     assert!(signer.complete_removals().await.unwrap());
     let doc = signer.identity_doc().unwrap().unwrap();
     assert_eq!(

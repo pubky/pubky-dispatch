@@ -756,10 +756,6 @@ impl Signer {
         state.recovery_services.clear();
         state.recovery_serving = None;
         state.owes_own_version = doc.body().signer != state.install;
-        state.revoke_at_service = state
-            .revoking
-            .iter()
-            .any(|r| doc.listed_cert(&r.app_id).is_some());
         state.dispatch_unconfirmed = false;
         state.alerts.retain(|alert| match alert {
             Alert::Rollback {

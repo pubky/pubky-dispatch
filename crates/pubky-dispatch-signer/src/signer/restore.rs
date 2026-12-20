@@ -1942,9 +1942,8 @@ impl VerifiedCopies {
 /// - Each App ID found is kept for good: a tombstone, which only says the App ID is never
 ///   listed again, not that its removal is done.
 /// - One `newest` lists is revoked again: a pending revocation, with its alert, unless one
-///   is pending already, whatever the tombstones hold. When `newest` is a recovery's version
-///   the new service took and isn't published yet, it is sent to that service before that
-///   version is published (`revoke_at_service`).
+///   is pending already, whatever the tombstones hold. Before the first publication of a
+///   generation, a recovery's, it goes to the service first ([`Signer::publish`]).
 /// - One `newest` no longer lists, newly kept, owes its record's deletion check, unless
 ///   that deletion is owed already.
 /// - A time picked goes to the pending revocation of a listed app, the earliest kept; for an
@@ -1964,16 +1963,6 @@ pub(super) fn keep_found_removals(
             }
         }
         if listed && !state.revoking.iter().any(|r| r.app_id == app) {
-            // A recovery's version the new service took and that isn't published yet: the
-            // revocation goes to that service before it is, which is how apps find the
-            // service, as for every revocation it lists (Dispatch spec 12.6 step 1;
-            // [`Signer::recovered_in`]).
-            if !state.recovering
-                && is_recovery_doc(newest)
-                && state.newest.as_ref().is_some_and(|kept| !kept.published)
-            {
-                state.revoke_at_service = true;
-            }
             state.revoking.push(Revoking {
                 app_id: app,
                 distrust_from: None,

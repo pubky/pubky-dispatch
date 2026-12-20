@@ -4943,36 +4943,15 @@ async fn test_provider_loss_restored_mid_recovery_revokes_a_removal_found_on_res
             origin: NEW_ORIGIN.into()
         }
     );
-    let mut body = lost.body().clone();
-    body.version -= 1;
-    body.signer = [7; 16];
-    body.apps.retain(|app| app.app_id != id);
-    body.removed.push(pubky_dispatch_core::records::RemovedApp {
-        app_id: id,
-        distrust_from: world.clock.now_ms() - 3_600_000,
-    });
-    let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
-    world
-        .homeserver
-        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
-    let seen = Arc::new(std::sync::Mutex::new(None));
-    let (log, at_publication) = (Arc::clone(&router), Arc::clone(&seen));
-    *world.homeserver.after_put.lock().unwrap() = Some((
-        IDENTITY_PATH.to_owned(),
-        Box::new(move || *at_publication.lock().unwrap() = Some(log.log())),
-    ));
+    older_removal_on_the_homeserver(&world, &lost, id);
+    let seen = log_at_publication(&world, &router);
     restored.resume().await.unwrap();
     let sent = seen
         .lock()
         .unwrap()
         .clone()
         .expect("a version was published");
-    assert!(
-        sent.iter().any(|line| line.starts_with("POST")
-            && line.contains(NEW_ORIGIN)
-            && line.contains("/revoke")),
-        "{sent:?}"
-    );
+    assert!(revoked_at_the_new_service(&sent), "{sent:?}");
 }
 
 #[tokio::test]
@@ -5059,4 +5038,113 @@ async fn test_provider_loss_restored_in_place_owes_again_a_revocation_the_lost_s
         app_id: id,
         at_dispatch: false,
     }));
+}
+
+/// An older copy of `lost`, another install's, removing `id`: signed by the identity key.
+fn older_removal_on_the_homeserver(
+    world: &World,
+    lost: &pubky_dispatch_core::records::IdentityDoc,
+    id: [u8; 16],
+) {
+    let mut body = lost.body().clone();
+    body.version -= 1;
+    body.signer = [7; 16];
+    body.apps.retain(|app| app.app_id != id);
+    body.removed.push(pubky_dispatch_core::records::RemovedApp {
+        app_id: id,
+        distrust_from: world.clock.now_ms() - 3_600_000,
+    });
+    let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+}
+
+/// The requests `router` sent until the next write of `identity.json` on the Homeserver.
+fn log_at_publication(
+    world: &World,
+    router: &Arc<Router>,
+) -> Arc<std::sync::Mutex<Option<Vec<String>>>> {
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let (log, at_publication) = (Arc::clone(router), Arc::clone(&seen));
+    *world.homeserver.after_put.lock().unwrap() = Some((
+        IDENTITY_PATH.to_owned(),
+        Box::new(move || *at_publication.lock().unwrap() = Some(log.log())),
+    ));
+    seen
+}
+
+/// Whether `sent` holds a revocation sent to the new service.
+fn revoked_at_the_new_service(sent: &[String]) -> bool {
+    sent.iter().any(|line| {
+        line.starts_with("POST") && line.contains(NEW_ORIGIN) && line.contains("/revoke")
+    })
+}
+
+/// A provider loss whose recovery's version the new service took and whose publication
+/// failed, then an older signed copy on the Homeserver removing the lost generation's app.
+/// Returns the router and the app's ID.
+async fn recovered_but_unpublished(
+    world: &World,
+) -> (Arc<Router>, Arc<ScriptedDispatch>, [u8; 16]) {
+    let (mut signer, service, router) = lost_with_an_app(world, notes()).await;
+    let lost = signer.identity_doc().unwrap().unwrap();
+    let id = lost.body().apps[0].app_id;
+    *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.to_owned());
+    let _ = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let held = service.identity_doc().unwrap();
+    assert!(held.body().recovery_from.is_some());
+    assert!(held.listed_cert(&id).is_some());
+    drop(signer);
+    older_removal_on_the_homeserver(world, &lost, id);
+    (router, service, id)
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_after_the_new_service_took_it_revokes_first() {
+    // The new service took the recovery's version, whose publication failed. Restored from
+    // the matching backup, with an older signed removal on the Homeserver, the install
+    // sends the app's revocation to the new service before the first publication naming it
+    // (Dispatch spec 12.6 step 1).
+    let world = World::new();
+    let (router, _, _) = recovered_but_unpublished(&world).await;
+    let seen = log_at_publication(&world, &router);
+    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
+    env.transport = router.clone();
+    Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap();
+    let sent = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("a version was published");
+    assert!(revoked_at_the_new_service(&sent), "{sent:?}");
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_after_the_new_service_took_it_and_resumed_revokes_first() {
+    // As above, with the restore stopped after its first commit, its revocation queued
+    // already: resumed, the install still revokes at the new service first.
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    let world = World::new();
+    let (router, _, _) = recovered_but_unpublished(&world).await;
+    let memory = Arc::new(MemoryStore::new());
+    let faulty: Arc<dyn StateStore> =
+        Arc::new(FaultStore::new(memory.clone(), StoreFault::StopAfter(1)));
+    let mut env = world.env_with(faulty, notes());
+    env.transport = router.clone();
+    Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    let seen = log_at_publication(&world, &router);
+    let mut signer = reopened(&world, memory, &router, notes()).await;
+    signer.resume().await.unwrap();
+    let sent = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("a version was published");
+    assert!(revoked_at_the_new_service(&sent), "{sent:?}");
 }

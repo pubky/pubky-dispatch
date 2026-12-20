@@ -414,16 +414,6 @@ impl Signer {
                 self.sign_own_version().await?;
                 continue;
             }
-            // Right after a recovery's delivery, before its publication, which is how apps
-            // find the new service: the revocations its version still lists go there, so no
-            // app revoked is current there meanwhile. The version removing them follows
-            // (Dispatch spec 12.6 step 1).
-            if self.state.revoke_at_service {
-                self.revoke_at_dispatch().await?;
-                let mut state = self.state.clone();
-                state.revoke_at_service = false;
-                self.commit(state, self.flow.clone()).await?;
-            }
             // While a hand-over is in progress nothing routine is signed: its own step only,
             // and owed work stays owed (Dispatch wire 3.12).
             if self.state.handing_over.is_some() {
@@ -482,7 +472,8 @@ impl Signer {
     /// wire 3.13), checked again before the owed one (the caller's comment). The Homeserver's
     /// `identity.json` and the signer backup are each read once and judged, and every removal
     /// either shows, a backup's revoked App IDs and picked times included, is kept in the
-    /// records first, as the restore keeps them ([`restore::VerifiedCopies`]): the version
+    /// records as soon as its copy is judged, before the next read, as the restore keeps them
+    /// ([`restore::VerifiedCopies`]): the version
     /// signed next may still list such an app, but with its revocation pending and kept in
     /// the backup written with it; a recovery's version the new service took is published
     /// only once that revocation went to the service (Dispatch spec 12.6 step 1).
@@ -493,22 +484,32 @@ impl Signer {
         let published = self.published_identity().await?;
         self.judge_homeserver_copy(&newest, published.clone())
             .await?;
+        // Each copy is kept as soon as it is judged, before the next read, which may fail:
+        // a removal it shows is never held across another source's read.
+        self.keep_verified(restore::VerifiedCopies::of(published))
+            .await?;
         let found = self
             .env
             .homeserver
             .get(SIGNER_BACKUP_PATH)
             .await
             .map_err(SignerError::Homeserver)?;
-        let mut verified = restore::VerifiedCopies::of(published);
         if let Some(found) = found.and_then(|bytes| self.open_backup(&bytes).transpose()) {
             let found = found?;
             if found.identity_doc.hash() != newest.hash() {
                 self.judge_backup(&found).await?;
             }
-            verified = verified.and_backup(found);
+            self.keep_verified(restore::VerifiedCopies::of(None).and_backup(found))
+                .await?;
         }
+        Ok(())
+    }
+
+    /// Keep in the records every removal `copies` shows, and commit what changed, the flow in
+    /// progress kept ([`restore::VerifiedCopies::keep_in`]).
+    async fn keep_verified(&mut self, copies: restore::VerifiedCopies) -> Result<()> {
         let mut state = self.state.clone();
-        verified.keep_in(&mut state)?;
+        copies.keep_in(&mut state)?;
         if state != self.state {
             self.commit(state, self.flow.clone()).await?;
         }
@@ -2839,7 +2840,26 @@ impl Signer {
         // nothing newer (Dispatch spec 4.3).
         self.dispatch_at_mark().await?;
         let mine = state::stored_identity(&newest.doc, &self.state.identity)?;
-        let already = self.judge_homeserver(&mine).await?;
+        let copy = self.published_identity().await?;
+        let first_of_generation = copy
+            .as_ref()
+            .is_none_or(|copy| copy.generation() < mine.generation());
+        let already = self.judge_homeserver_copy(&mine, copy).await?;
+        // Before the first publication of a generation, as of a recovery's version, which is
+        // how apps find the new service: each revocation of an app it lists that this service
+        // hasn't taken goes there first, so no app revoked is current there meanwhile, alarm
+        // held or not. The version removing them follows (Dispatch spec 12.6 step 1).
+        if first_of_generation && !already {
+            let here = self.state.sending_to();
+            if self
+                .state
+                .revoking
+                .iter()
+                .any(|r| mine.listed_cert(&r.app_id).is_some() && !r.taken_by(here.as_ref()))
+            {
+                self.revoke_at_dispatch().await?;
+            }
+        }
         // A recovery's version, the one version delivered while an alarm may be held, waits
         // for the user to clear it, as a publication over another body does (Dispatch spec 12.6
         // step 1): only the Dispatch's alarms go with the lost service.
