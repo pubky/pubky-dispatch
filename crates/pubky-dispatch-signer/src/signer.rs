@@ -409,10 +409,37 @@ impl Signer {
             // Homeserver's must be neither newer nor another body at it, and the backup must
             // name neither another install that took over nor a newer own version; the one
             // this install was restored from holds that version itself, and is no take-over.
-            if self.state.owes_own_version && gate::refusal(&self.state).is_none() {
+            if self.state.owes_own_version
+                && self.flow.is_none()
+                && gate::refusal(&self.state).is_none()
+            {
                 self.check_before_own_version().await?;
                 self.sign_own_version().await?;
                 continue;
+            }
+            // Before a recovery's generation is published, which is how apps find the service
+            // that took it, and before the backup it owes, whose write can fail: each
+            // revocation of an app the version lists that this service hasn't taken goes
+            // there first, so no app revoked is current there meanwhile, alarm held or not.
+            // The version removing them follows (Dispatch spec 12.6 step 1). It is asked from
+            // the records alone, so no read and no failed step holds it back, and here only:
+            // `publish` is reached from this loop alone.
+            if self.revoke_before_publication()? {
+                self.revoke_at_dispatch().await?;
+            }
+            // A restoring install, until the delivery of the version naming it has won, does
+            // nothing more: no hand-over step, closing, backup, publication or clean-up, each
+            // of which would judge the copies as this install's own. Its own version waits for
+            // what holds signing back, an alarm the user clears included (Dispatch wire 3.13).
+            if gate::owed_version_refusal(&self.state).is_some() {
+                // An install another one manages reads nothing more (Dispatch spec 4.3).
+                if self.state.managed_by.is_some() {
+                    return Ok(());
+                }
+                if self.read_while_restoring().await? {
+                    continue;
+                }
+                return Ok(());
             }
             // While a hand-over is in progress nothing routine is signed: its own step only,
             // and owed work stays owed (Dispatch wire 3.12).
@@ -496,7 +523,9 @@ impl Signer {
             .map_err(SignerError::Homeserver)?;
         if let Some(found) = found.and_then(|bytes| self.open_backup(&bytes).transpose()) {
             let found = found?;
-            self.judge_backup(&found).await?;
+            if !self.restored_from(&found.identity_doc)? {
+                self.judge_backup(&found).await?;
+            }
             self.keep_verified(restore::VerifiedCopies::of(None).and_backup(found))
                 .await?;
         }
@@ -973,6 +1002,12 @@ impl Signer {
         if self.state.recovering {
             return Err(Refusal::Recovering.into());
         }
+        // A restore that owes the version naming this install signs that one first: the
+        // copies name the install it was restored from, which no routine step judges or
+        // builds on (Dispatch wire 3.13).
+        if let Some(refused) = gate::owed_version_refusal(&self.state) {
+            return Err(refused);
+        }
         // The copies are read first, so a take-over or records behind are found also while an
         // alarm holds signing back; then the signing gate decides.
         let read = self.check_copies().await?;
@@ -1021,10 +1056,13 @@ impl Signer {
     /// 3.13).
     async fn judge_backup(&mut self, found: &BackupView) -> Result<()> {
         let doc = &found.identity_doc;
-        if self.restored_from(doc)? {
+        let mark = self.state.newest_doc()?;
+        // The backup this install's records came from, before a version of its own: it
+        // holds nothing they don't, as after a restore whose delivery of that version was
+        // refused mid-recovery (Dispatch spec 12.6 step 1).
+        if mark.as_ref().is_some_and(|mark| mark.hash() == doc.hash()) && self.state.recovering {
             return Ok(());
         }
-        let mark = self.state.newest_doc()?;
         let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
         if self.state.handover_conflict == Some(doc.hash())
             || self.state.handover_outcome
@@ -1044,11 +1082,15 @@ impl Signer {
     }
 
     /// Whether `doc` is the version this install's records came from, before a version of its
-    /// own: during a recovery, or while a restored install still owes the version naming it.
+    /// own: during a recovery, or until a delivery of the version naming a restored install
+    /// has won.
     /// A backup holding exactly that version holds nothing the records don't, and the install
     /// it names is the one this install was restored from, not one that took over since: that
     /// one would hold a newer version (Dispatch spec 12.6 step 1, 12.8; wire 3.13). Every other
-    /// document is judged as any backup is.
+    /// document is judged as any backup is. That holds until the delivery of a version naming
+    /// this install has won, its delivery in flight included. Asked only by the steps that
+    /// write nothing over that backup: the checks before the owed version, and a revocation's
+    /// ([`gate::owed_version_refusal`] holds back every other step meanwhile).
     fn restored_from(&self, doc: &IdentityDoc) -> Result<bool> {
         if !(self.state.recovering || self.state.owes_own_version) {
             return Ok(false);
@@ -2390,7 +2432,11 @@ impl Signer {
                 // told in the same commit.
                 let mut state = self.state.clone();
                 self.note_refused_renewals(&mut state, &doc)?;
+                let lost = self.own_version_lost(&mut state, &doc)?;
                 self.commit(state, None).await?;
+                if let Some(install) = lost {
+                    return Err(SignerError::NotNamed { install });
+                }
                 Err(error.into())
             }
             Err(error) => Err(error.into()),
@@ -2440,8 +2486,19 @@ impl Signer {
         // A recovery's version, the only delivery while one is declared: the new service's
         // account is the one served from here (Dispatch spec 12.6 step 1). Whether the end of
         // its staged admission is owed, the next `GET /apps` says, publication's check first.
-        if state.recovering {
+        let recovered = state.recovering;
+        if recovered {
             Self::recovered_in(&mut state, &delivered);
+        }
+        // The one place a restore's owed version is settled (Dispatch wire 3.13): a version
+        // naming this install that isn't the records' newest has won, the one it signed for
+        // it, or an earlier recovery version of its own a service took; or a recovery's
+        // version naming this install has won, replayed or not, as its own mid-recovery backup
+        // replays. The replay of an ordinary version restored settles nothing, even one naming
+        // this install, as an in-place restore of its own backup replays.
+        let replay = state.newest.as_ref().is_some_and(|n| n.doc == doc);
+        if delivered.body().signer == state.install && (!replay || recovered) {
+            state.owes_own_version = false;
         }
         if let Some(at) = delivered_at {
             for app in &delivered.body().apps {
@@ -2582,10 +2639,42 @@ impl Signer {
                 // renewal it carried didn't happen (Dispatch spec 3.2).
                 let mut state = self.state.clone();
                 self.note_refused_renewals(&mut state, &doc)?;
+                let lost = self.own_version_lost(&mut state, &doc)?;
                 self.commit(state, None).await?;
+                if let Some(install) = lost {
+                    return Err(SignerError::NotNamed { install });
+                }
                 Err(stale_without_copy())
             }
         }
+    }
+
+    /// End a restoring install whose version naming it, `doc`, the Dispatch refused, as every
+    /// lost race ends: it never won, so the version it was restored from stands, and the
+    /// install that signed it is the one named (Dispatch spec 4.3, wire 3.13). It signs and
+    /// backs up nothing over that install's records; a restore from the winner's backup, or a
+    /// recovery with the key, is its way back. Any other refused delivery leaves the records
+    /// as they are. Applied to `state`, which the caller commits with the flow's end, so no
+    /// stop between the two leaves the version owed with no flow; returns the install named.
+    fn own_version_lost(
+        &self,
+        state: &mut crate::state::SignerState,
+        doc: &SignedDoc,
+    ) -> Result<Option<[u8; 16]>> {
+        if !state.owes_own_version || state.recovering {
+            return Ok(None);
+        }
+        let refused = IdentityDoc::verify(doc, &state.identity)?;
+        let Some(stands) = state.newest_doc()? else {
+            return Ok(None);
+        };
+        let install = stands.body().signer;
+        if refused.body().signer != state.install || install == state.install {
+            return Ok(None);
+        }
+        Self::managed_in(state, install);
+        self.end_erasure_in(state)?;
+        Ok(Some(install))
     }
 
     /// Whether `copy`, while a recovery is in progress, is a version of that recovery this
@@ -2775,14 +2864,19 @@ impl Signer {
     /// Another install is the signer: this one stops signing (Dispatch spec 4.3, 12.8).
     async fn managed_by(&mut self, install: [u8; 16]) -> Result<()> {
         let mut state = self.state.clone();
-        // Another install's backup is never written over.
-        state.backup_owed = false;
-        state.managed_by = Some(install);
-        state.alert(Alert::ManagedByOtherInstall { install });
+        Self::managed_in(&mut state, install);
         // An erasure in progress ends without erasing, in the same commit (Dispatch spec 12.7).
         self.end_erasure_in(&mut state)?;
         self.commit(state, None).await?;
         Err(SignerError::NotNamed { install })
+    }
+
+    /// Mark `state` managed by `install`, with its alert. Another install's backup is never
+    /// written over.
+    fn managed_in(state: &mut crate::state::SignerState, install: [u8; 16]) {
+        state.backup_owed = false;
+        state.managed_by = Some(install);
+        state.alert(Alert::ManagedByOtherInstall { install });
     }
 
     /// Keep `alert` and end the flow: the signer doesn't build on what it saw. An erasure in
@@ -2838,32 +2932,65 @@ impl Signer {
 
     /// Whether revocations go to the service before the newest version is published, from
     /// the records alone: the version is of a recovery's generation, delivered and not yet
-    /// published, and lists an app whose pending revocation the service it went to hasn't
-    /// taken ([`crate::state::Revoking::taken_by`]: another account or generation taking it counts for
-    /// nothing here). A loss declared again at another service in the same generation makes a
-    /// new version, unpublished. During a recovery no service took the version yet (Dispatch
-    /// spec 12.6 step 1).
+    /// published, and lists an app with a pending revocation. A receipt the records hold for
+    /// it doesn't answer the question: a service may have lost what it took, so
+    /// [`Signer::revoke_at_dispatch`] asks it again and its fresh answer decides what is sent.
+    /// A loss declared again at another service in the same generation makes a new version,
+    /// unpublished. During a recovery no service took the version yet, and an install another
+    /// one manages sends nothing (Dispatch spec 4.3, 12.6 step 1).
     fn revoke_before_publication(&self) -> Result<bool> {
         let Some(newest) = self.state.newest.as_ref() else {
             return Ok(false);
         };
-        if newest.published || self.state.recovering {
+        if newest.published || self.state.recovering || self.state.managed_by.is_some() {
             return Ok(false);
         }
         let doc = state::stored_identity(&newest.doc, &self.state.identity)?;
         if !restore::is_recovery_doc(&doc) {
             return Ok(false);
         }
-        let here = self.state.sending_to();
         Ok(self
             .state
             .revoking
             .iter()
-            .any(|r| doc.listed_cert(&r.app_id).is_some() && !r.taken_by(here.as_ref())))
+            .any(|r| doc.listed_cert(&r.app_id).is_some()))
+    }
+
+    /// The confirmations a restoring install's own version waits on, and nothing that writes
+    /// a version, a backup or a publication (Dispatch spec 4.3, 12.8; wire 3.13). The version
+    /// naming it is signed once [`gate::refusal`] is clear; of what that refusal names, a
+    /// restoring install clears these by a read:
+    ///
+    /// - a held alarm: the user clears it. Meanwhile the Homeserver's copy is read, judged
+    ///   against the newest version and kept, so a removal it shows still holds once the
+    ///   version is signed;
+    /// - the Dispatch's copy unconfirmed, with no alarm held: the read at the mark, which
+    ///   confirms it, as a publication's check does.
+    ///
+    /// An install another one manages, records behind or a hand-over wait for their own
+    /// steps, which no read here clears. Returns whether the version can now be signed.
+    async fn read_while_restoring(&mut self) -> Result<bool> {
+        if gate::held_alarm(&self.state).is_some() {
+            let Some(newest) = self.state.newest.clone() else {
+                return Ok(false);
+            };
+            let mine = state::stored_identity(&newest.doc, &self.state.identity)?;
+            let copy = self.published_identity().await?;
+            self.judge_homeserver_copy(&mine, copy.clone()).await?;
+            self.keep_verified(restore::VerifiedCopies::of(copy))
+                .await?;
+            return Ok(false);
+        }
+        if self.state.dispatch_unconfirmed {
+            self.dispatch_at_mark().await?;
+        }
+        Ok(self.flow.is_none() && gate::refusal(&self.state).is_none())
     }
 
     /// Publish the newest version on the Homeserver once the Dispatch accepted it (Dispatch spec
-    /// 4.3: deliver first, publish after).
+    /// 4.3: deliver first, publish after). Its one caller, [`Signer::resume`], has sent the
+    /// revocations a recovery's version owes its service first
+    /// ([`Signer::revoke_before_publication`]).
     async fn publish(&mut self) -> Result<()> {
         Box::pin(self.publish_steps()).await
     }
@@ -2881,14 +3008,6 @@ impl Signer {
         if self.state.publish_after_backup && self.state.backup_owed {
             return Ok(());
         }
-        // Before a recovery's generation is published, which is how apps find the service
-        // that took it: each revocation of an app the version lists that this service hasn't
-        // taken goes there first, so no app revoked is current there meanwhile, alarm held or
-        // not. The version removing them follows (Dispatch spec 12.6 step 1). It is asked
-        // here, from the records, before any read, so a failed read never holds it back.
-        if self.revoke_before_publication()? {
-            self.revoke_at_dispatch().await?;
-        }
         // A publication may come after a crash, once another install has signed and published
         // since: it goes out only while this install still signs and the Homeserver holds
         // nothing newer (Dispatch spec 4.3).
@@ -2900,12 +3019,6 @@ impl Signer {
         // for the user to clear it, as a publication over another body does (Dispatch spec 12.6
         // step 1): only the Dispatch's alarms go with the lost service.
         if !already && gate::held_alarm(&self.state).is_some() {
-            // A restored install that still owes its own version keeps the copy it just
-            // verified, as it would before signing that version (Dispatch spec 12.8).
-            if self.state.owes_own_version {
-                self.keep_verified(restore::VerifiedCopies::of(copy))
-                    .await?;
-            }
             return Ok(());
         }
         if !already {

@@ -428,9 +428,16 @@ pub(crate) struct SignerState {
     /// whose time passed didn't start, so each comes in turn whatever the device clock does
     /// (design note, section 4.5). Zero, the first, otherwise.
     pub(crate) due_from: u8,
-    /// The recovery's version that a service took names another install: a restore's, from
-    /// a backup written mid-recovery. This install signs the next version naming itself, as
-    /// a restore does (Dispatch wire 3.13).
+    /// This install's records came from a version naming another install, and the version
+    /// naming this install hasn't won yet (Dispatch wire 3.13): set by a restore's records, a
+    /// recovery with the key alone in place, and a recovery's version naming another install
+    /// that a service took (a restore's, from a backup written mid-recovery). Settled in one
+    /// place, `delivered`, once a version naming this install that isn't the records' newest
+    /// wins its delivery: the version it signed for it, or an earlier recovery version of its
+    /// own that a service took, its answer lost, found when the loss is declared there again.
+    /// A recovery's version naming this install settles it too, replayed or not. The replay of
+    /// an ordinary version restored settles nothing, even one naming this install. Until then
+    /// the install signs that version, or finishes its delivery, and nothing else.
     pub(crate) owes_own_version: bool,
     /// The staged admission a recovery started is the signer's to end (Dispatch spec 12.6 step
     /// 2): none of the listed apps holds `lists.manage`, or the user asked. `POST

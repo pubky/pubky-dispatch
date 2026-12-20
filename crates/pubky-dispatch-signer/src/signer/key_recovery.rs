@@ -1009,7 +1009,6 @@ impl Signer {
         if let Some(alert) = changed {
             state.alert(alert);
         }
-        state.owes_own_version = false;
         state.newest = Some(Newest {
             account: Some(service.clone()),
             doc: plan.copy.signed().clone(),
@@ -1027,7 +1026,9 @@ impl Signer {
             super::SizeCheck::LeaveRemovalRoom,
         )?;
         let doc = {
-            let key = gate::signing_key(&self.keyring, &state, &self.store)?;
+            // The version naming this install that the rebuilt records owe, until its delivery
+            // has won.
+            let key = gate::own_version_key(&self.keyring, &state, &self.store)?;
             IdentityDoc::sign(&key, body)?
         };
         state.signed_through = doc.version();

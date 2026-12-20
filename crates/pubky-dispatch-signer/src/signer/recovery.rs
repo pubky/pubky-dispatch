@@ -70,7 +70,9 @@ impl Signer {
     /// [`Refusal::RecordsBehind`], [`Refusal::HandingOver`] and [`Refusal::TakingOver`], as
     /// the spec's "who may declare it" asks, also when the signer backup or the Homeserver's
     /// `identity.json` shows one of them; [`Refusal::FlowInProgress`] during a first
-    /// enrollment or a take-over; [`Refusal::IdentityTooLarge`] for a version naming
+    /// enrollment or a take-over, and until a delivery of the version naming this install that
+    /// a restore owes has won, outside a recovery it restored, which [`Signer::resume`] signs
+    /// or delivers first ([`Signer::declare_provider_loss_with_key`] stays open); [`Refusal::IdentityTooLarge`] for a version naming
     /// `origin` that the cap can't take; an origin that isn't a Dispatch origin; otherwise as
     /// [`Signer::resume`], with the recovery kept and resumed there. Declared again at the
     /// service its version is in flight to, the recovery goes on there, as
@@ -755,7 +757,11 @@ impl Signer {
         state.recovery_origin = None;
         state.recovery_services.clear();
         state.recovery_serving = None;
-        state.owes_own_version = doc.body().signer != state.install;
+        // A version naming another install, a restore's from a backup written mid-recovery,
+        // leaves the version naming this one owed; `delivered` settles it once that has won.
+        if doc.body().signer != state.install {
+            state.owes_own_version = true;
+        }
         state.dispatch_unconfirmed = false;
         state.alerts.retain(|alert| match alert {
             Alert::Rollback {

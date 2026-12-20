@@ -501,7 +501,8 @@ failure_kinds! {
         /// What to do: at a restore, [signer host guide, 2.13 Backup and restore](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore);
         /// before the first delivery, [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         UnreadableBackup,
-        /// A flow is in progress, which resuming finishes first (Dispatch wire 2.1). What to do:
+        /// A flow is in progress, or a restore's version naming this install is owed or in
+        /// flight, which resuming finishes first (Dispatch wire 2.1, 3.13). What to do:
         /// [signer host guide, 2.9 Provider loss and recovery](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#29-provider-loss-and-recovery).
         FlowInProgress,
         /// A provider loss is declared and the new service hasn't taken its version yet:
