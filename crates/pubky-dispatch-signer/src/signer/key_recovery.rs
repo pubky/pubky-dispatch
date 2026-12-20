@@ -651,8 +651,29 @@ impl Signer {
                 let plan = (!unsent).then_some(plan);
                 Box::pin(self.continue_key_recovery(confirmed, plan, answered)).await
             }
-            // A survey that refuses, or isn't the one confirmed: the recovery answers it as it
-            // would, and nothing of `confirmed` is written, so nothing runs under it later.
+            // A survey read before the enrollment was sent that refuses, or isn't the one
+            // confirmed: nothing is sent. The recovery ends as it would after the enrollment,
+            // the refusal mapped as `key_recover` maps it, and an enrollment never sent leaves
+            // it free to stop.
+            refused if unsent => {
+                let first = held == Held::InPlace && self.state.before_first_version();
+                let error = match refused {
+                    Ok(_) => stop(KeyRecoveryStop::SurveyChanged),
+                    Err(SignerError::Refused(Refusal::FirstEnrollmentUnavailable)) if !first => {
+                        stop(KeyRecoveryStop::SurveyChanged)
+                    }
+                    Err(error) => error,
+                };
+                Err(match error {
+                    SignerError::Refused(_) | SignerError::Alarm(_) => {
+                        self.end_key_recovery(held, error).await
+                    }
+                    error => error,
+                })
+            }
+            // A survey read after the enrollment's answer that refuses, or isn't the one
+            // confirmed: the recovery answers it as it would, and nothing of `confirmed` is
+            // written, so nothing runs under it later.
             refused => {
                 Box::pin(self.key_recover(
                     &origin,
@@ -885,10 +906,8 @@ impl Signer {
     ///
     /// The order is an invariant: the survey this decides on is read after the enrollment's
     /// answer, as `answered` or the answer the flow holds. A `planned` survey is one read
-    /// after that answer; a survey read before the enrollment was sent is passed only when it
-    /// refused, or isn't the one confirmed, which ends the recovery as it would and is never
-    /// built on. So a certificate or a backup that appears while the enrollment is sent
-    /// changes the survey, and the confirmation no longer matches it
+    /// after that answer; a survey read before the enrollment was sent is never passed, so a
+    /// certificate or a backup that appears while the enrollment is sent changes the survey, and the confirmation no longer matches it
     /// ([`KeyRecoveryStop::SurveyChanged`]). `digest` and `dropped` are the confirmation this
     /// call runs under, which the saved flow holds only once it is accepted. If the survey
     /// still matches the confirmation, commit the version naming this install, built on the
@@ -2679,6 +2698,16 @@ mod tests {
             |s| s.discovery = vec![1],
             |s| s.certs_dropped = vec![[15; 32]],
             |s| s.earlier[0].distrust_from = 6,
+            |s| s.matched_backup = Some([20; 32]),
+            |s| s.matched_backup = Some([21; 32]),
+            |s| {
+                s.matched_backup = Some([20; 32]);
+                s.matched_published = Some([22; 32]);
+            },
+            |s| {
+                s.matched_backup = Some([20; 32]);
+                s.matched_published = Some([23; 32]);
+            },
         ];
         let mut digests = vec![digest_of(&survey)];
         for change in changes {

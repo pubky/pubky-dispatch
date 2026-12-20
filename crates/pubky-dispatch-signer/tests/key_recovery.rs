@@ -6359,3 +6359,130 @@ async fn test_key_recovery_pending_unsent_keeps_no_new_confirmation_it_refuses()
         }
     }
 }
+
+#[tokio::test]
+async fn test_key_recovery_pending_unsent_sends_nothing_for_a_survey_it_refuses() {
+    // A recovery with the key alone, its backup missing, stopped before its enrollment was
+    // sent, on a store of its own or in place. The user confirms a new survey. The survey the
+    // restore reads first then refuses: the backup is back, so it
+    // isn't the one confirmed; the service limits its rate; or it answers with a copy older
+    // than the published one. Nothing is sent: the recovery ends as it would, its records
+    // deleted on its own store, and in place the recovery's flow gone with the install's
+    // records as they were (Dispatch spec 12.8).
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    for at in [Pending::NewStore, Pending::InPlace] {
+        for case in ["changed", "rate", "behind"] {
+            let world = World::new();
+            let (mut first, memory) = world.enrolled().await;
+            joined(&world, &mut first, 3).await;
+            let backup = world
+                .homeserver
+                .files
+                .lock()
+                .unwrap()
+                .remove(SIGNER_BACKUP_PATH)
+                .unwrap();
+            let held = first.identity_doc().unwrap().unwrap();
+            drop(first);
+            let store = match at {
+                Pending::NewStore => {
+                    let store = Arc::new(MemoryStore::new());
+                    let shown = survey(&world, &store).await.unwrap();
+                    let faulty = Arc::new(FaultStore::new(store.clone(), Fault::StopAfter(1)));
+                    Signer::restore_new(
+                        world.env(faulty),
+                        world.keyring(),
+                        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+                    )
+                    .await
+                    .err()
+                    .unwrap();
+                    store
+                }
+                Pending::InPlace => {
+                    let faulty = Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(1)));
+                    let mut stopping = Signer::open(world.env(faulty), world.keyring())
+                        .await
+                        .unwrap();
+                    let shown = stopping.survey_key_recovery().await.unwrap();
+                    stopping
+                        .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+                        .await
+                        .unwrap_err();
+                    memory
+                }
+            };
+            let ns = signer_namespace(&world.key.public());
+            let step = |store: &MemoryStore| {
+                store.get(&ns, b"flow").unwrap().map(|flow| {
+                    let flow: serde_json::Value = serde_json::from_slice(&flow).unwrap();
+                    flow["KeyRecover"]["step"].clone()
+                })
+            };
+            assert_eq!(step(&store), Some("Unsent".into()), "{case}");
+            let mut signer = match at {
+                Pending::NewStore => None,
+                Pending::InPlace => Some(
+                    Signer::open(world.env(store.clone()), world.keyring())
+                        .await
+                        .unwrap(),
+                ),
+            };
+            let shown = pending_survey(&world, &store, signer.as_mut())
+                .await
+                .unwrap();
+            assert_eq!(shown.backup, BackupFound::Missing);
+            match case {
+                "changed" => world.homeserver.set(SIGNER_BACKUP_PATH, backup),
+                "rate" => world.dispatch.fail_next(DispatchFault::Error {
+                    path: "/apps".into(),
+                    code: ErrorCode::RateLimited,
+                    current: serde_json::Value::Null,
+                }),
+                _ => {
+                    let held = world.dispatch.identity_doc().unwrap();
+                    let mut body = held.body().clone();
+                    body.version -= 1;
+                    let older = IdentityDoc::sign(&world.key, body).unwrap();
+                    world.dispatch.fail_next(DispatchFault::Replace {
+                        path: "/apps".into(),
+                        member: "identity".into(),
+                        value: serde_json::to_value(older.signed()).unwrap(),
+                    });
+                }
+            }
+            let requests = world.transport.requests().len();
+            let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+            let error = pending_restore(&world, store.clone(), signer, confirmation)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(
+                    error,
+                    SignerError::Refused(Refusal::KeyRecovery(
+                        KeyRecoveryStop::SurveyChanged
+                            | KeyRecoveryStop::NotServing
+                            | KeyRecoveryStop::ServiceBehind { .. }
+                    ))
+                ),
+                "{case}: {error:?}"
+            );
+            world.assert_request_attempts(requests, "POST", "/enroll", 0);
+            match at {
+                Pending::NewStore => assert!(records(&world, &store).is_empty(), "{case}"),
+                Pending::InPlace => {
+                    assert_eq!(step(&store), None, "{case}");
+                    let signer = Signer::open(world.env(store.clone()), world.keyring())
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        signer.identity_doc().unwrap().unwrap().hash(),
+                        held.hash(),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
