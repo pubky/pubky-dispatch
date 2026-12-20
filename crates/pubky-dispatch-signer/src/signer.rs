@@ -414,6 +414,16 @@ impl Signer {
                 self.sign_own_version().await?;
                 continue;
             }
+            // Before a recovery's generation is published, which is how apps find the service
+            // that took it, and before the backup it owes, whose write can fail: each
+            // revocation of an app the version lists that this service hasn't taken goes
+            // there first, so no app revoked is current there meanwhile, alarm held or not.
+            // The version removing them follows (Dispatch spec 12.6 step 1). It is asked from
+            // the records alone, so no read and no failed step holds it back, and here only:
+            // `publish` is reached from this loop alone.
+            if self.revoke_before_publication()? {
+                self.revoke_at_dispatch().await?;
+            }
             // While a hand-over is in progress nothing routine is signed: its own step only,
             // and owed work stays owed (Dispatch wire 3.12).
             if self.state.handing_over.is_some() {
@@ -496,7 +506,9 @@ impl Signer {
             .map_err(SignerError::Homeserver)?;
         if let Some(found) = found.and_then(|bytes| self.open_backup(&bytes).transpose()) {
             let found = found?;
-            self.judge_backup(&found).await?;
+            if !self.restored_from(&found.identity_doc)? {
+                self.judge_backup(&found).await?;
+            }
             self.keep_verified(restore::VerifiedCopies::of(None).and_backup(found))
                 .await?;
         }
@@ -964,6 +976,12 @@ impl Signer {
         if self.state.recovering {
             return Err(Refusal::Recovering.into());
         }
+        // A restore that owes the version naming this install signs that one first: the
+        // copies name the install it was restored from, which no routine step judges or
+        // builds on (Dispatch wire 3.13).
+        if let Some(refused) = gate::owed_version_refusal(&self.state) {
+            return Err(refused);
+        }
         // The copies are read first, so a take-over or records behind are found also while an
         // alarm holds signing back; then the signing gate decides.
         let read = self.check_copies().await?;
@@ -1012,10 +1030,13 @@ impl Signer {
     /// 3.13).
     async fn judge_backup(&mut self, found: &BackupView) -> Result<()> {
         let doc = &found.identity_doc;
-        if self.restored_from(doc)? {
+        let mark = self.state.newest_doc()?;
+        // The backup this install's records came from, before a version of its own: it
+        // holds nothing they don't, as after a restore whose delivery of that version was
+        // refused mid-recovery (Dispatch spec 12.6 step 1).
+        if mark.as_ref().is_some_and(|mark| mark.hash() == doc.hash()) && self.state.recovering {
             return Ok(());
         }
-        let mark = self.state.newest_doc()?;
         let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
         if self.state.handover_conflict == Some(doc.hash())
             || self.state.handover_outcome
@@ -1039,7 +1060,9 @@ impl Signer {
     /// A backup holding exactly that version holds nothing the records don't, and the install
     /// it names is the one this install was restored from, not one that took over since: that
     /// one would hold a newer version (Dispatch spec 12.6 step 1, 12.8; wire 3.13). Every other
-    /// document is judged as any backup is.
+    /// document is judged as any backup is. Asked only by the steps that write nothing over
+    /// that backup: the checks before the owed version, and a revocation's
+    /// ([`gate::owed_version_refusal`] holds back every other step meanwhile).
     fn restored_from(&self, doc: &IdentityDoc) -> Result<bool> {
         if !(self.state.recovering || self.state.owes_own_version) {
             return Ok(false);
@@ -2854,7 +2877,9 @@ impl Signer {
     }
 
     /// Publish the newest version on the Homeserver once the Dispatch accepted it (Dispatch spec
-    /// 4.3: deliver first, publish after).
+    /// 4.3: deliver first, publish after). Its one caller, [`Signer::resume`], has sent the
+    /// revocations a recovery's version owes its service first
+    /// ([`Signer::revoke_before_publication`]).
     async fn publish(&mut self) -> Result<()> {
         Box::pin(self.publish_steps()).await
     }
@@ -2871,14 +2896,6 @@ impl Signer {
         // A take-over's first version waits for its backup (Dispatch wire 3.12).
         if self.state.publish_after_backup && self.state.backup_owed {
             return Ok(());
-        }
-        // Before a recovery's generation is published, which is how apps find the service
-        // that took it: each revocation of an app the version lists that this service hasn't
-        // taken goes there first, so no app revoked is current there meanwhile, alarm held or
-        // not. The version removing them follows (Dispatch spec 12.6 step 1). It is asked
-        // here, from the records, before any read, so a failed read never holds it back.
-        if self.revoke_before_publication()? {
-            self.revoke_at_dispatch().await?;
         }
         // A publication may come after a crash, once another install has signed and published
         // since: it goes out only while this install still signs and the Homeserver holds

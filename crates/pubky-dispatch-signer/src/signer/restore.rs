@@ -1381,7 +1381,7 @@ impl Signer {
     /// restore's, or a restore's recovery taken later (Dispatch wire 3.13). It races any other
     /// signer, so its backup is owed, and written by `resume` once the delivery has won.
     pub(super) async fn sign_own_version(&mut self) -> Result<IdentityDoc> {
-        let key = self.signing_key()?;
+        let key = gate::own_version_key(&self.keyring, &self.state, &self.store)?;
         let (next, flow) = self.next_version_closing(&key, |_| {})?;
         drop(key);
         let Flow::Deliver {
@@ -1697,9 +1697,11 @@ impl Signer {
     /// The steps of [`Signer::write_owed_backup`], which boxes them.
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn write_owed_backup_steps(&mut self) -> Result<()> {
+        // A restore's own version owed comes first: its delivery writes the backup.
         if !self.state.backup_owed
             || self.flow.is_some()
             || gate::owed_backup_refusal(&self.state).is_some()
+            || gate::owed_version_refusal(&self.state).is_some()
         {
             return Ok(());
         }

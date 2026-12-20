@@ -3,9 +3,11 @@
 //! Every signed document, certificate, approval, claim, key bundle and operation is made with
 //! a [`SigningKey`], and only [`signing_key`] hands one out, once its checks pass: the account
 //! isn't erased, this install is the one named, its records aren't behind its own newer
-//! version, and no rollback or equivocation alarm is latched or held. Clients of the Dispatch get a request-only key
-//! ([`crate::key::IdentityKeyring::request_signer`]) for their `Dispatch-Signature`, so they
-//! read, and deliver what was signed already, but sign nothing new.
+//! version, no rollback or equivocation alarm is latched or held, and no version naming this
+//! install is owed by a restore ([`own_version_key`] signs that one). Clients of the Dispatch
+//! get a request-only key ([`crate::key::IdentityKeyring::request_signer`]) for their
+//! `Dispatch-Signature`, so they read, and deliver what was signed already, but sign nothing
+//! new.
 //!
 //! Outside the gate, with the records' own key, are only the steps that sign nothing new:
 //! the backup of a version that passed the gate (sealed once in its flow), opening a backup,
@@ -103,8 +105,41 @@ pub(crate) fn held_alarm(state: &SignerState) -> Option<&Alert> {
 ///
 /// # Errors
 ///
-/// The refusal of [`refusal`], or the key's error.
+/// The refusal of [`refusal`], then that of [`owed_version_refusal`], or the key's error.
 pub(crate) fn signing_key(
+    keyring: &IdentityKeyring,
+    state: &SignerState,
+    store: &OwnedStoreHandle,
+) -> Result<SigningKey> {
+    if let Some(refused) = refusal(state).or_else(|| owed_version_refusal(state)) {
+        return Err(refused);
+    }
+    // A received key serves only the take-over's own steps.
+    if keyring.is_received() {
+        return Err(Refusal::TakingOver.into());
+    }
+    Ok(keyring.signing_key(GatePassed(store.ownership()?))?)
+}
+
+/// Why the records `state` sign nothing yet but the version naming this install, if so: a
+/// restore, or a restore's recovery a service took, left that version owed (Dispatch wire
+/// 3.13), and the copies it judges name the install it was restored from, so nothing that
+/// builds on them as this install's own may go out first. Until [`own_version_key`] has
+/// signed it and its delivery has won, nothing else is signed, sealed, declared or erased
+/// ([`Refusal::FlowInProgress`]: [`crate::Signer::resume`] signs it). A revocation still goes,
+/// as a request that signs nothing new. During a recovery, [`recovery_refusal`] decides.
+pub(crate) fn owed_version_refusal(state: &SignerState) -> Option<SignerError> {
+    (state.owes_own_version && !state.recovering).then(|| Refusal::FlowInProgress.into())
+}
+
+/// The identity key for the version naming this install that a restore owes (Dispatch wire
+/// 3.13): every check of [`signing_key`] but the one that version answers
+/// ([`owed_version_refusal`]).
+///
+/// # Errors
+///
+/// As [`signing_key`].
+pub(crate) fn own_version_key(
     keyring: &IdentityKeyring,
     state: &SignerState,
     store: &OwnedStoreHandle,
@@ -126,7 +161,7 @@ pub(crate) fn owed_backup_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    if let Some(refused) = owed_backup_refusal(state) {
+    if let Some(refused) = owed_backup_refusal(state).or_else(|| owed_version_refusal(state)) {
         return Err(refused);
     }
     if keyring.is_received() {
@@ -159,7 +194,8 @@ pub(crate) fn recovery_key(
 }
 
 /// Why the records `state` can't sign a provider loss's own steps, if they can't: another
-/// install named, records behind, a hand-over or a take-over ([`recovery_key`]).
+/// install named, records behind, a hand-over or a take-over ([`recovery_key`]), or, outside
+/// a recovery, the version a restore owes ([`owed_version_refusal`]).
 pub(crate) fn recovery_refusal(state: &SignerState) -> Option<SignerError> {
     if let Some(install) = state.managed_by {
         return Some(SignerError::NotNamed { install });
@@ -178,7 +214,7 @@ pub(crate) fn recovery_refusal(state: &SignerState) -> Option<SignerError> {
     if state.taking_over {
         return Some(Refusal::TakingOver.into());
     }
-    None
+    owed_version_refusal(state)
 }
 
 /// The identity key for the `existing` enrollment of a recovery with the key alone (Dispatch
@@ -209,7 +245,7 @@ pub(crate) fn hand_over_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    if let Some(refused) = base_refusal(state) {
+    if let Some(refused) = base_refusal(state).or_else(|| owed_version_refusal(state)) {
         return Err(refused);
     }
     if state.handing_over.is_none() || keyring.is_received() {
@@ -229,7 +265,7 @@ pub(crate) fn taking_over_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    if let Some(refused) = base_refusal(state) {
+    if let Some(refused) = base_refusal(state).or_else(|| owed_version_refusal(state)) {
         return Err(refused);
     }
     if !state.taking_over {
@@ -318,6 +354,40 @@ mod tests {
         assert_eq!(
             recovering(&|s| s.taking_over = true).1,
             Some(Refusal::TakingOver.into())
+        );
+    }
+
+    #[test]
+    fn test_gate_owed_own_version_signs_only_that_version() {
+        let keyring = IdentityKeyring::open(MemoryVault::holding([7; 32])).unwrap();
+        let store = crate::key::tests::owned_store();
+        let mut owed = SignerState::new(keyring.public_key(), [1; 16]);
+        owed.owes_own_version = true;
+        let flow: SignerError = Refusal::FlowInProgress.into();
+        // Every key but the owed version's is refused, a recovery's and a backup's included.
+        assert_eq!(
+            signing_key(&keyring, &owed, &store).err(),
+            Some(flow.clone())
+        );
+        assert_eq!(
+            owed_backup_key(&keyring, &owed, &store).err(),
+            Some(flow.clone())
+        );
+        assert_eq!(recovery_key(&keyring, &owed, &store).err(), Some(flow));
+        assert!(own_version_key(&keyring, &owed, &store).is_ok());
+        // The gate's own refusals still come first, for the owed version too.
+        let mut held = owed.clone();
+        held.dispatch_unconfirmed = true;
+        assert_eq!(
+            own_version_key(&keyring, &held, &store).err(),
+            Some(Refusal::DispatchUnconfirmed.into())
+        );
+        // During a recovery its own steps go on, and routine ones are refused as before.
+        owed.recovering = true;
+        assert!(recovery_key(&keyring, &owed, &store).is_ok());
+        assert_eq!(
+            signing_key(&keyring, &owed, &store).err(),
+            Some(Refusal::Recovering.into())
         );
     }
 

@@ -530,8 +530,11 @@ impl Signer {
                 Err(error) => return Err(error),
             }
         }
+        // The backup a restored install came from names the install it was restored from: a
+        // revocation writes nothing over it, so it is no take-over here.
         if let Ok(Some(bytes)) = self.env.homeserver.get(SIGNER_BACKUP_PATH).await
             && let Some(found) = self.open_backup(&bytes)?
+            && !self.restored_from(&found.identity_doc)?
         {
             self.judge_backup(&found).await?;
         }

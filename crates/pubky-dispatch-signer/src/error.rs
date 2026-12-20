@@ -392,7 +392,9 @@ pub enum Refusal {
     /// user deals with it ([`crate::Alert::UnreadableBackupBeforeEnrollment`]).
     #[error("refused: the Homeserver holds a signer backup this install can't open")]
     UnreadableBackup,
-    /// A flow is in progress: [`crate::Signer::resume`] finishes it first.
+    /// A flow is in progress, or a restore still owes the version naming this install, which
+    /// comes before any other step (Dispatch wire 3.13): [`crate::Signer::resume`] finishes it
+    /// first.
     #[error("refused: a flow is in progress")]
     FlowInProgress,
     /// A provider loss is declared and the new service hasn't taken its version yet (Dispatch
