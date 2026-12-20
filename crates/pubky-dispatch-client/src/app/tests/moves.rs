@@ -9077,9 +9077,10 @@ async fn expired_carry_settles_from_shared_proofs(guarded: bool) {
 }
 
 /// An attempt batch sent unanswered, then a move with a pending display read (`display`)
-/// or a recovery notice of the old generation, which the switch clears; with `expired` the
-/// move is published past the batch's answer window. Either way the batch is signed again
-/// and applied once at the new generation.
+/// or a recovery notice of the old generation, which the switch clears. Inside the batch's
+/// answer window it is signed again and applied once at the new generation; with `expired`
+/// the move is published past it, and the batch, which no held proof shows applied, goes
+/// as uncertain with its attempt (Dispatch spec 12.5 "Kept batches").
 async fn non_reconcile_hold_carry(display: bool, expired: bool) {
     let w = World::new();
     let router = Router::of(&w);
@@ -9151,6 +9152,34 @@ async fn non_reconcile_hold_carry(display: bool, expired: bool) {
     let mut events = report.events;
     app.resume_batches().await.unwrap();
     events.extend(app.take_events());
+    assert!(app.recovery_required().is_none());
+    assert!(app.pending_display_read().is_none());
+    assert!(app.may_attempt(false).is_ok());
+    if expired {
+        assert!(!has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchSignedAgain { .. }
+        )));
+        assert!(has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchDropped { batch_id, .. } if *batch_id == id
+        )));
+        assert!(has(&events, |event| matches!(
+            event,
+            AppEvent::AttemptDropped { .. }
+        )));
+        assert!(
+            !next
+                .applied()
+                .iter()
+                .any(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+        );
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Dropped { .. })
+        ));
+        return;
+    }
     assert!(has(&events, |event| matches!(
         event,
         AppEvent::KeptBatchSignedAgain { batch_id, .. } if *batch_id == id
@@ -9159,9 +9188,6 @@ async fn non_reconcile_hold_carry(display: bool, expired: bool) {
         event,
         AppEvent::KeptBatchDropped { .. } | AppEvent::AttemptDropped { .. }
     )));
-    assert!(app.recovery_required().is_none());
-    assert!(app.pending_display_read().is_none());
-    assert!(app.may_attempt(false).is_ok());
     let applied = next.applied();
     assert_eq!(
         applied
@@ -13183,6 +13209,9 @@ enum DoneSettles {
     Resend,
     /// Its answer is lost; on day 31 the resume settles it from the held proof.
     Resume,
+    /// Its answer is lost; on day 31 a prune runs before the resume, which settles it from
+    /// the held proof the prune kept for it.
+    PruneThenResume,
     /// Its answer is lost; on day 31 a key change's switch settles it from the held proof.
     KeyChange,
     /// Its answer is lost; on day 31, the old chain no longer holding its ID, a cooperative
@@ -13200,6 +13229,11 @@ async fn settle_on_day_31(w: &World, router: &Router, app: &mut App, settles: Do
         }
         DoneSettles::Move => move_cooperatively(w, router, app).await,
         DoneSettles::Resume => app.resume_batches().await.unwrap(),
+        DoneSettles::PruneThenResume => {
+            app.fresh_service_time().await.unwrap();
+            app.prune_claim_evidence().await.unwrap();
+            app.resume_batches().await.unwrap();
+        }
         DoneSettles::OnTime | DoneSettles::Resend => (),
     }
 }
@@ -13387,7 +13421,11 @@ async fn settles_as_on_time(
     on_time
 }
 
-const REPLAYS: &[DoneSettles] = &[DoneSettles::Resume, DoneSettles::KeyChange];
+const REPLAYS: &[DoneSettles] = &[
+    DoneSettles::Resume,
+    DoneSettles::PruneThenResume,
+    DoneSettles::KeyChange,
+];
 
 fn day(n: u64) -> ObligationDeadline {
     ObligationDeadline::At(World::new().clock.now_ms() + n * DAY_MS)
@@ -13605,8 +13643,8 @@ async fn test_claims_set_deadline_without_claim_or_batch_shows_no_claim() {
 /// says; a claim read keeps its proof. A received message's effect then writes `done` for
 /// A with `effect` as the own deadline; when the batch's answer was lost, the batch's
 /// resend before the feed page fails to connect, so the batch stays kept. On day 31, after
-/// any settlement, a restart and a verified service time: what the app keeps, and the
-/// entries and proofs it holds after a prune and another restart.
+/// any settlement, a claim read, a restart and a verified service time: what the app keeps,
+/// and the entries and proofs it holds after a prune and another restart.
 async fn claim_after_an_effect(
     settles: DoneSettles,
     entry: ObligationDeadline,
@@ -13680,6 +13718,9 @@ async fn claim_after_an_effect(
             "{settles:?} {status:?}"
         );
     }
+    // The read a settlement without its proof marks, which keeps the claim from a prune
+    // until it is made.
+    app.read_claim(&CLAIM).await.unwrap();
     drop(app);
     let mut app = w_load(&w, &router).await;
     app.fresh_service_time().await.unwrap();
@@ -13845,9 +13886,8 @@ async fn test_claims_kept_batch_keeps_its_deadline_only_row_through_a_prune() {
 async fn test_claims_prune_keeps_the_deadline_a_kept_write_set_on_an_expired_row() {
     // The claim, pinned ten minutes ahead, failed a month ago and its evidence is past
     // retention; the key is used again by a batch whose answer is lost, carrying its own
-    // deadline. The prune drops the expired view and entries but keeps the row, with its
-    // deadline and statement numbers, while the batch is kept, and takes it once the batch
-    // goes.
+    // deadline. The prune keeps the claim whole, its view, entries, deadline and statement
+    // numbers, while the batch is kept, and takes it once the batch goes.
     let w = World::new();
     let router = Router::of(&w);
     let mut app = claims_app(&w, &router).await;
@@ -13888,19 +13928,13 @@ async fn test_claims_prune_keeps_the_deadline_a_kept_write_set_on_an_expired_row
         .unwrap_err()
         .kept_batch()
         .unwrap();
-    assert_eq!(app.prune_claim_evidence().await.unwrap(), 1);
-    let row = claim_row(&app).await.unwrap();
-    assert!(!row.seen());
-    assert_eq!(row.own_deadline, deadline);
-    assert!(app.shared_evidence().await.unwrap().ops.is_empty());
-    assert!(app.claim_evidence(&CLAIM).await.unwrap().is_none());
-    // Kept while the batch is; taken by the first prune once the batch goes.
-    assert_eq!(app.prune_claim_evidence().await.unwrap(), 0);
-    assert!(
-        claim_row(&app)
-            .await
-            .is_some_and(|row| row.own_deadline == deadline)
-    );
+    let before = claim_row(&app).await.unwrap();
+    assert_eq!(before.own_deadline, deadline);
+    for _ in 0..2 {
+        assert_eq!(app.prune_claim_evidence().await.unwrap(), 0);
+        assert_eq!(claim_row(&app).await.unwrap(), before);
+        assert_eq!(app.shared_evidence().await.unwrap().ops.len(), 2);
+    }
     let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
     let kept = crate::client::Batch::from_body(pending.body.clone()).unwrap();
     let mut tx = app.tx().unwrap();
@@ -13910,6 +13944,38 @@ async fn test_claims_prune_keeps_the_deadline_a_kept_write_set_on_an_expired_row
     app.commit(tx).await.unwrap();
     app.prune_claim_evidence().await.unwrap();
     assert!(claim_row(&app).await.is_none());
+}
+
+#[tokio::test]
+async fn test_claims_prune_keeps_the_row_of_a_deadline_a_kept_batch_carries_without_writing() {
+    // The host sets the claim's deadline; a batch that writes another claim carries a
+    // deadline for this one, and its answer is lost. A prune keeps the row and its
+    // statement numbers, so the host's next setting stays over the batch's once it is taken.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    app.set_obligation_deadline(&CLAIM, day(60)).await.unwrap();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt([7; 32], 0, [1; 16], 3600, None).kind())
+        .obligation_deadline(CLAIM, day(2));
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    assert!(claim_row(&app).await.is_some_and(|row| !row.seen()));
+    app.set_obligation_deadline(&CLAIM, day(90)).await.unwrap();
+    app.resume_batches().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    assert_eq!(claim_row(&app).await.unwrap().own_deadline, day(90));
 }
 
 /// Attempt A, pinned ten minutes ahead, is kept with no deadline of its own: with `lost`,

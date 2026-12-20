@@ -1263,18 +1263,19 @@ impl App {
         Box::pin(self.settle_or_drop_unanswered(id, pending, batch)).await
     }
 
-    /// A kept batch sent and past its answer window, or refused before the batch ID lookup,
-    /// is settled as applied, never sent or signed again, when the complete signed
-    /// operations and proofs the app holds from claim and record reads show it applied, and
-    /// is otherwise dropped, the app telling its protocol.
+    /// A kept batch sent and past its answer window, or refused for its own shape or size
+    /// before the batch ID lookup, is settled as applied, never sent or signed again, when
+    /// the complete signed operations and proofs the app holds from claim and record reads
+    /// show it applied, and is otherwise dropped, the app telling its protocol.
     ///
-    /// This is Dispatch spec 12.5 "Kept batches", in the same words. None of it holds after
-    /// a provider loss (12.6 step 5): the switch drops every kept attempt of the lost generation and signs the
-    /// other batches again, never sent, so none comes here. Every place that finds a sent
-    /// kept batch unanswered comes here: the resume past the window, a refusal before the
-    /// lookup ([`App::kept_refused_before_lookup`]), a resend's `409 stale_generation` past
-    /// the window; a provider switch applies the same rule in its own commit
-    /// (`App::carry_kept_writes`). A batch with a first-send deadline commits the held
+    /// This is Dispatch spec 12.5 "Kept batches", in the same words. A refusal about the
+    /// caller inside the window doesn't come here: the batch stays kept. None of it holds
+    /// after a provider loss (12.6 step 5): the switch drops every kept attempt of the lost
+    /// generation and signs the other batches again, never sent, so none comes here. Every
+    /// place that finds a sent kept batch unanswered comes here: the resume past the window,
+    /// a refusal before the lookup ([`App::kept_refused_before_lookup`]), a resend's `409
+    /// stale_generation` past the window; a provider switch applies the same rule in its own
+    /// commit (`App::carry_kept_writes`), whatever it read of the old chain. A batch with a first-send deadline commits the held
     /// proofs as its answer; one without replays them ([`App::settle_replayed_batch`]).
     /// Outside the rule: a batch never sent, or one an answer shows not applied, goes as
     /// unsent; a record replacement waiting on a protected deletion is settled from the

@@ -95,8 +95,10 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   these bytes, such as `400`. About the caller, it tells nothing of the batch: a kept effect
   or batch stays as it is, to go again unchanged once the service accepts the app's
   requests, and a renewed certificate is taken before a kept effect goes again; past the
-  window it is parked or dropped as uncertain. About these bytes, it will come again: the
-  effect's entry is parked as uncertain, or the batch dropped with its attempts, at once.
+  window it is handled as one past the window (above). About these bytes, it will come
+  again: the effect's entry is parked as uncertain at once, and the batch is settled at once
+  as applied from the signed operations and proofs the app holds, when they show the whole
+  batch applied, or otherwise dropped with its attempts (`App::settle_or_drop_unanswered`).
   The codes are classified in one place (`refusal_place`).
 - **A duty event goes in the commit of what it reports** (`duty/<id>`), and is reported
   only once that commit is done: a failed commit reports nothing, and a crash after it
@@ -785,20 +787,22 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   and where the resume settles a batch with no first-send deadline past its window, the
   held proofs are replayed: a claim view the app holds at their step or later stays, with
   its settled proof. Everywhere else, a batch with a first-send deadline settled from held
-  proofs included, proofs are kept as any answer is. No settlement writes an own deadline:
-  it lives on the `claim/` row alone (below), so a late answer or a replay never changes
-  it. At the switch the kept batches go in their creation order, and one settled from held
+  proofs included, proofs are kept as any answer is. Every settlement that finds the write
+  taken writes the own deadlines the batch or effect kept, by the rule of `claim/` (below),
+  and only over a statement made before them. At the switch the kept batches go in their creation order, and one settled from held
   proofs settles only what the app holds: its other operations settle without their proofs,
   as one the old chain shows applied does, and its events are reported after the switch
   commits. Otherwise
   the effect goes, and its entry is read again; a kept `opq/` batch is signed again for the
   new generation, its bytes under a new wire batch ID, still kept under the ID it was first
-  kept under, unless it holds an `attempt` while the app may not attempt (reconcile mode,
-  an open restore question, a leave, an alarm or a rollback): that one is not signed.
-  Inside its answer window, which the chain read to its end shows it not applied in, its record
-  loses its send time, so the ordinary resume drops it unsent while the app may not attempt
-  and sends it as a first send once it may; past the window it goes as uncertain at the
-  switch. So after a move read to its end no kept batch of an earlier generation keeps a
+  kept under. A sent batch past its answer window that held proofs don't show applied is
+  never signed again: it goes as uncertain at the switch, with its attempts, whatever the
+  app read of the old chain (Dispatch spec 12.5 "Kept batches"). One that holds an
+  `attempt` while the app may not attempt for a reason the switch leaves in place
+  (reconcile mode, an open restore question, a leave, an alarm or a rollback) is not
+  signed either: inside its answer window, which the chain read to its end shows it not
+  applied in, its record loses its send time, so the ordinary resume drops it unsent while
+  the app may not attempt and sends it as a first send once it may. So after a move read to its end no kept batch of an earlier generation keeps a
   send time, but a displaced record replacement inside its window, which carries no
   first-send deadline and goes again unchanged for its original answer; so do the
   replacements the switch stages again after the carry. A
@@ -808,8 +812,8 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   `409 conflict`: applied; `409 stale_generation`: signed again, or, holding an `attempt`
   the app may not sign now, dropped unsent). Past 30 days less the
   clock tolerance from when it was kept, at the switch or at any later resend, or with no
-  time kept, `409 stale_generation` decides nothing: a batch goes, reported as dropped,
-  and an effect's entry is parked in the commit that drops the effect, never applied
+  time kept, `409 stale_generation` decides nothing: a batch is settled as applied from the
+  held proofs that show it applied, or otherwise goes, reported as dropped, and an effect's entry is parked in the commit that drops the effect, never applied
   again, and the protocol is told (`EffectUncertain`).
 - **A newer own `identity.json`** that names a later generation, a loss of the generation
   moved from, or another service than the freeze, supersedes a move or a loss at any step,
@@ -874,7 +878,7 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 | `hw/<key>` | the protocol's mark of what the app has seen in a record, in base64, at most `MAX_SEEN_MARK_BYTES` (64 KiB) before it. A longer one is never kept: an own write whose mark won't fit is refused before it is built; another app's write leaves the mark held as it is and keeps a `RecordUncheckable` duty event; an own write found over the bound once taken deletes the mark held and keeps the same event. The app's own delete leaves the mark held as it is: what the app saw stays seen (Dispatch spec 8.2), so another app's write that brings the record back without it is checked against it. So the mark of a deleted record is kept with no expiry at every own app, the deleting one included, until a later own write, or another app's write that is taken, replaces it, or a leave clears the store: for a protocol whose mark is the record's whole value, a delete doesn't remove that content from the deleting device, nor from a backup. Every backup carries the marks as stored (`AppBackup::seen_marks`), read in the same moment as the rest, and every restore, onto an empty store or in place, installs them in place of the store's own, as the last writes of its one commit and in whatever room the rest leaves (Dispatch spec 12.4 "Seen marks"): no size check counts them, and nothing is refused or left out for them. Those that don't fit are left out, largest first, the lowest key on a tie: the backup's check leaves them out and sets `seen_marks_incomplete`, and so does one whose entry doesn't read, which the backup skips; a restore of such a backup, or one that can't fit them all itself, raises `AppEvent::SeenMarksIncomplete` once for each registered protocol; after it, a record without a mark is checked as new. A backup without `seen_marks` and `seen_marks_incomplete` is refused, and so is one with a mark over the bound or a record named twice. A write by this app, from this device or another, is never checked against the mark, also when the feed or a view shows it before its answer, and is marked from the value written; one this device can't read yet, waiting for its scope key, leaves the mark as it is until the record reopens with the key, and is marked from its value then | the protocol's |
 | `flag/<key>/<write>` | a write the app refused, by its item hash, which its writer signed: with the version it was last shown at, the app it names and the rule, cut to `MAX_REGRESSION_REASON_BYTES` (256 bytes); the same write shown again replaces its entry, and a record keeps at most eight, the one shown at the lowest version dropped first | |
 | `ocert/<app_id>/<cert_hash>` | a certificate of an own app, for checking its writes | |
-| `claim/<claim_key>` | the newest claim view, the proof that shows it SETTLED, the newest entry's time and the deadline the app computes, kept until the evidence's retention ends. The own deadline's one home, with the number of the statement it comes from and the last number given (`App::take_write_deadlines`): `set_obligation_deadline` writes it at once, in its own commit, as the newest statement; a batch or effect that carries one (`OpBatch::obligation_deadline`, `ReceiveContext::claim`; `NotKnown` is none) takes the next number on the row in the commit that keeps it, keeps its deadline with it (`deadlines` of `opq/` and `pending/effect`), and writes it in the commit that finds the service took the write, only over a statement numbered before it; a refused, conflicting, repeated or dropped write writes nothing, nor does a read, feed entry or replay. A row for a claim the app hasn't seen holds that deadline alone, with no view: it is never evidence (not uploaded, not doubtful, not shown by `claim_evidence`, `claim_view` or `claim_doubt`), a read or entry of the claim takes it over, and prune removes it once no kept `opq/` batch or `pending/effect` writes the claim and no read of it is marked (`clread/`): a write settled as applied without its proof marks one in the same commit, giving the claim such a row if it has none. While a kept write or a marked read still needs the deadline, prune takes an expired view and its `clent/` entries but keeps the row with the deadline and its numbers alone. Every writer of the row starts from the newer of the row its commit stages and the stored one (`App::claim_row_in`): a SETTLED view first, then the higher step, the staged row on a tie, with the staged deadline; a feed page whose receive step read the claim in its own commit stages that newer row again before it commits | |
+| `claim/<claim_key>` | the newest claim view, the proof that shows it SETTLED, the newest entry's time and the deadline the app computes, kept until the evidence's retention ends. The own deadline's one home, with the number of the statement it comes from and the last number given (`App::take_write_deadlines`): `set_obligation_deadline` writes it at once, in its own commit, as the newest statement; a batch or effect that carries one (`OpBatch::obligation_deadline`, `ReceiveContext::claim`; `NotKnown` is none) takes the next number on the row in the commit that keeps it, keeps its deadline with it (`deadlines` of `opq/` and `pending/effect`), and writes it in the commit that finds the service took the write, only over a statement numbered before it, also for a claim the write doesn't write; a refused write, a claim conflict, a repeated entry or a dropped write writes nothing, nor does a read, feed entry or replay, while an earlier generation's `409 conflict` on the batch's imported ID shows the write taken and writes it. A row for a claim the app hasn't seen holds that deadline alone, with no view: it is never evidence (not uploaded, not doubtful, not shown by `claim_evidence`, `claim_view` or `claim_doubt`), a read or entry of the claim takes it over, and prune removes it once no kept `opq/` batch or `pending/effect` writes the claim or carries a deadline for it and no read of it is marked (`clread/`): a write settled as applied without its proof marks one in the same commit, giving the claim such a row if it has none. While a kept write or a marked read still needs the claim, prune keeps it whole, expired or not: its view, `clent/` entries, deadline and numbers, since held proofs may settle the write past its window. Every writer of the row starts from the newer of the row its commit stages and the stored one (`App::claim_row_in`): a SETTLED view first, then the higher step, the staged row on a tie, with the staged deadline. A feed page whose receive step read a claim in the read's own commit stages the row again before it commits, whatever the step's reads end in, a wait or a failure included: there the read is the later answer, so it also wins a tie, its view with the flags a same-step answer changes, keeping the page's deadline and any settled proof or entry time the page staged (`App::claim_row_after_read`) | |
 | `clent/<claim_key>/<step>` | a signed claim entry and its proof | |
 | `clstub` | the feed showed the stub of an operation since the claims the app follows were last marked: written with the page that passes the stub, by an app with `claims.read`, and removed in the commit that marks them (Dispatch wire 7.5) | |
 | `clread/<claim_key>` | a claim to read again, with the device time it was marked: one the app holds and doesn't hold as finished (SETTLED with every attempt `done` or `failed`), after a stub, or one the app holds that an `upload` transition in the feed lists (Dispatch wire 7.4.14), by an app with `claims.read`, in the commit that passes the transition, again if already marked, so these marks are bounded by the claims the app holds; read at the end of a read, at most `CLAIM_REREADS_PER_READ` (16) per read, oldest mark first, and removed in the commit of any read of the claim, a `404` included, or when its evidence goes | |

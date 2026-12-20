@@ -1983,17 +1983,21 @@ impl App {
                     self.note_processed(entry, &received, &[], read)?;
                     return Ok(self.dropped(entry.seq, 10, reason));
                 }
-                Outcome::Need(needs) => match self.read_needs(&needs, &mut fetched).await? {
-                    Needs::Read => {
-                        self.restage_claims_read(&needs, read).await?;
-                        continue;
+                Outcome::Need(needs) => {
+                    let before = fetched.len();
+                    let needs = self.read_needs(&needs, &mut fetched).await;
+                    // Whatever the reads end in, a wait or a failure included, each read that
+                    // committed is staged into the page before the page commits.
+                    self.restage_claims_read(&fetched[before..], read).await?;
+                    match needs? {
+                        Needs::Read => continue,
+                        Needs::Wait => return Ok(Step::Hold),
+                        Needs::TooMany => {
+                            self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
+                            return Ok(Step::Pass);
+                        }
                     }
-                    Needs::Wait => return Ok(Step::Hold),
-                    Needs::TooMany => {
-                        self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
-                        return Ok(Step::Pass);
-                    }
-                },
+                }
                 Outcome::Retry(failure) => {
                     return self.retry_later(entry, &received.plaintext, parked, failure, read);
                 }
@@ -2206,15 +2210,19 @@ impl App {
         Ok(read)
     }
 
-    /// After the claim reads a receive step asked for committed, the rows of those claims
-    /// the page's transaction stages are staged again from the newer of the two
-    /// ([`App::claim_row_in`]), so the page's commit doesn't undo what a read kept.
-    async fn restage_claims_read(&self, needs: &[Need], read: &mut Read) -> Result<(), AppError> {
-        for need in needs {
-            let Need::Claim(claim_key) = need;
+    /// After claim reads a receive step asked for committed, the row of each claim read
+    /// that the page's transaction stages is staged again with what the read kept
+    /// ([`App::claim_row_after_read`]), so the page's commit doesn't undo it. Only a read
+    /// that found the claim wrote its row.
+    async fn restage_claims_read(
+        &self,
+        fetched: &[([u8; 32], ClaimFetch)],
+        read: &mut Read,
+    ) -> Result<(), AppError> {
+        for (claim_key, fetch) in fetched {
             let key = super::claims::claim_key_of(claim_key);
-            if read.tx.pending_state(&key) == Some(true) {
-                let row = self.claim_row_in(claim_key, &read.tx).await?;
+            if matches!(fetch, ClaimFetch::Read(_)) && read.tx.pending_state(&key) == Some(true) {
+                let row = self.claim_row_after_read(claim_key, &read.tx).await?;
                 read.tx.put(&key, &row)?;
             }
         }

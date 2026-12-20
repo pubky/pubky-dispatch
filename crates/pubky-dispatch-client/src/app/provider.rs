@@ -1453,17 +1453,19 @@ impl App {
     ///   again; an attempt in it is never signed again.
     /// - **`opq/<batch_id>`:** applied, by the chain or, once sent and past its answer
     ///   window, by the signed operations and proofs held from claim and record reads, what it
-    ///   settles commits and it goes; otherwise its operations are signed again for the new
-    ///   generation, their bytes under a new wire batch ID, and stay kept under the ID the
-    ///   batch was first kept under (`kept.rs`), sent with the next write. In reconcile mode
-    ///   one holding an `attempt` is not signed: inside its answer window it is kept as never
-    ///   sent, for the ordinary resume, and past it it goes as uncertain (Dispatch spec
-    ///   12.4). So, read to its end, no batch but a displaced record replacement keeps a
-    ///   send time with old-generation bytes; a replacement inside its window stays, sent
-    ///   again unchanged for its original answer, and never carries a first-send guard.
-    ///   After a loss,
-    ///   one holding an `attempt` goes instead: no automatic attempt is made on an
-    ///   obligation from before the loss (Dispatch spec 12.6 step 5).
+    ///   settles commits and it goes. Sent and past its window without such proofs, it goes
+    ///   as uncertain, the rule of [`App::settle_or_drop_unanswered`] (Dispatch spec 12.5
+    ///   "Kept batches"). Otherwise its operations are signed again for the new generation,
+    ///   their bytes under a new wire batch ID, and stay kept under the ID the batch was
+    ///   first kept under (`kept.rs`), sent with the next write. While the app may not
+    ///   attempt for a reason the switch leaves in place, one holding an `attempt` is not
+    ///   signed: it is kept as never sent, for the ordinary resume (Dispatch spec 12.4). So,
+    ///   read to its end, no batch but a displaced record replacement keeps a send time with
+    ///   old-generation bytes; a replacement inside its window stays, sent again unchanged
+    ///   for its original answer, and never carries a first-send guard. After a loss, none
+    ///   of this holds: one holding an `attempt` goes, since no automatic attempt is made on
+    ///   an obligation from before the loss, and the others are signed again (Dispatch spec
+    ///   12.6 step 5).
     /// - **With [`Carry::ResendFirst`],** a kept batch or effect the chain doesn't show
     ///   applied stays as it is, to be sent again unchanged, and its answer decides (Dispatch
     ///   spec 12.5 "Kept batches"). One kept longer than the service holds batch IDs, 30
@@ -1536,6 +1538,12 @@ impl App {
                 events.push(AppEvent::KeptBatchApplied { batch_id: id });
                 continue;
             }
+            // Otherwise, sent and past its window, it goes as uncertain by the same rule: a
+            // chain read to its end can't show it unapplied once it no longer holds its ID.
+            if !never_sent && carry != Carry::AfterLoss && !answer_decides(pending.kept_ms) {
+                self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
+                continue;
+            }
             // A displaced record replacement only needs its original answer. A lost
             // provider's missing proof cannot establish that it refused the write.
             if (resend_first || pending.record_deletion.is_some()) && !never_sent {
@@ -1557,22 +1565,16 @@ impl App {
             // No attempt is signed while the app may not attempt for a reason the switch leaves
             // in place (reconcile mode, an open restore question, a leave, an alarm, a
             // rollback; Dispatch spec 12.4): the old generation's notice and display read,
-            // which the switch's commit clears, hold nothing here. Inside its
-            // answer window the chain read to its end shows the batch not applied, and the
-            // frozen service applies nothing more: it is kept as never sent, unsigned, so the
-            // ordinary resume drops it unsent while the app may not attempt, or sends it as a
-            // first send once it may. Past the window the chain can't tell: it goes as
-            // uncertain, in the switch's commit.
+            // which the switch's commit clears, hold nothing here. Inside its answer window,
+            // as every batch that reaches here is, the chain read to its end shows the batch
+            // not applied, and the frozen service applies nothing more: it is kept as never
+            // sent, unsigned, so the ordinary resume drops it unsent while the app may not
+            // attempt, or sends it as a first send once it may.
             if attempts && self.attempts_held_past_the_switch() {
-                if never_sent {
-                    continue;
-                }
-                if answer_decides(pending.kept_ms) {
+                if !never_sent {
                     let mut unsent = pending.clone();
                     unsent.kept_ms = None;
                     Self::keep_signed_again(&id, &unsent, tx)?;
-                } else {
-                    self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
                 }
                 continue;
             }
