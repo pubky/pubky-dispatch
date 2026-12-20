@@ -1412,27 +1412,28 @@ async fn test_key_change_cursor_names_any_generation_of_the_sequence_after_two_c
     replay.db.drop_database().await.expect("drop");
 }
 
-/// Whether the chain's `seq`s are 1, 2, 3, ... with no gap or repeat, and its generations
-/// never go back.
+/// Whether the chain's `seq`s only increase, with no repeat (inbox entries take the seqs
+/// between), and its generations never go back.
 fn chain_whole(chain: &[(i64, i64, String)]) -> bool {
     chain
-        .iter()
-        .enumerate()
-        .all(|(i, (_, seq, _))| *seq == i64::try_from(i + 1).expect("seq"))
-        && chain.windows(2).all(|pair| pair[0].0 <= pair[1].0)
+        .windows(2)
+        .all(|pair| pair[0].1 < pair[1].1 && pair[0].0 <= pair[1].0)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_key_change_racing_a_claim_batch_of_either_generation() {
-    // A claim batch signed for generation 1 or for generation 2 races the delivery of
-    // generation 2. The account's lock orders them: a batch of the generation current when
-    // it runs lands under it, before the delivery's item for generation 1 and after it for
+async fn test_key_change_claim_batch_of_either_generation_meets_the_change() {
+    // A claim batch signed for generation 1 or for generation 2 meets the delivery of
+    // generation 2: sent together, where the batch reaches the account's lock first, or
+    // sent once the delivery has committed. A batch of the generation current when it runs
+    // lands under it, before the delivery's item for generation 1 and after it for
     // generation 2; the other is `409 stale_generation` and changes nothing. Either way the
     // chain stays whole, each claim entry names its own item's generation, and a batch for
     // generation 2 follows on (Dispatch wire 6.4 step 6, 6.8, 7.2).
     use pubky_dispatch_core::claims::ClaimType;
-    for round in 0..6u8 {
+    let mut seen = std::collections::BTreeSet::new();
+    for round in 0..8u8 {
         let signed_for = u64::from(round % 2) + 1;
+        let delivery_first = round / 2 % 2 == 1;
         let Some(mut replay) = replay().await else {
             return;
         };
@@ -1446,11 +1447,17 @@ async fn test_key_change_racing_a_claim_batch_of_either_generation() {
             "wallet",
             60 + round,
             signed_for,
-            vec![on_wallet_attempt(ClaimType::Unknown, 1, None)],
+            vec![on_wallet_attempt(ClaimType::Failed, 1, None)],
             at,
         );
         let delivery = deliver(&replay, change, before.hash(), at);
-        let (batch, (delivery, _)) = tokio::join!(batch, delivery);
+        let (batch, (delivery, _)) = if delivery_first {
+            let delivery = delivery.await;
+            (batch.await, delivery)
+        } else {
+            tokio::join!(batch, delivery)
+        };
+        seen.insert((signed_for, batch.status));
         ok(&delivery);
         let items = chain(&replay).await;
         assert!(chain_whole(&items), "{items:?}");
@@ -1484,14 +1491,19 @@ async fn test_key_change_racing_a_claim_batch_of_either_generation() {
                 }
             }
             409 => {
-                assert_eq!(json_of(&batch)["code"], json!("stale_generation"));
+                assert_eq!(
+                    json_of(&batch)["code"],
+                    json!("stale_generation"),
+                    "{}",
+                    String::from_utf8_lossy(&batch.body)
+                );
                 assert_eq!(entry, None);
                 let again = app_batch_in(
                     &replay,
                     "wallet",
                     70 + round,
                     2,
-                    vec![on_wallet_attempt(ClaimType::Unknown, 1, None)],
+                    vec![on_wallet_attempt(ClaimType::Failed, 1, None)],
                     at,
                 )
                 .await;
@@ -1499,15 +1511,16 @@ async fn test_key_change_racing_a_claim_batch_of_either_generation() {
             }
             status => panic!("{status}: {}", String::from_utf8_lossy(&batch.body)),
         }
-        let after = app_batch_in(
-            &replay,
-            "wallet",
-            80 + round,
-            2,
-            vec![on_wallet_attempt(ClaimType::Failed, 2, None)],
-            at,
-        )
-        .await;
+        let chain_vectors = vectors("chain.json");
+        let delete: SignedDoc =
+            serde_json::from_value(chain_vectors["record_delete"]["item"]["item"].clone())
+                .expect("delete");
+        let delete = pubky_dispatch_core::ops::SignedOp::peek(&delete)
+            .expect("op")
+            .body()
+            .kind
+            .clone();
+        let after = app_batch_in(&replay, "wallet", 80 + round, 2, vec![delete], at).await;
         ok(&after);
         let items = chain(&replay).await;
         assert!(chain_whole(&items), "{items:?}");
@@ -1522,4 +1535,9 @@ async fn test_key_change_racing_a_claim_batch_of_either_generation() {
         assert_eq!(mismatched, 0);
         replay.db.drop_database().await.expect("drop");
     }
+    // Both orders were reached for both generations.
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        [(1, 200), (1, 409), (2, 200), (2, 409)]
+    );
 }
