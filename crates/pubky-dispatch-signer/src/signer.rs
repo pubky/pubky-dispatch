@@ -2640,13 +2640,26 @@ impl Signer {
         }
     }
 
-    /// End a restoring install whose version naming it, `doc`, the Dispatch refused, as every
-    /// lost race ends: it never won, so the version it was restored from stands, and the
-    /// install that signed it is the one named (Dispatch spec 4.3, wire 3.13). It signs and
-    /// backs up nothing over that install's records; a restore from the winner's backup, or a
-    /// recovery with the key, is its way back. Any other refused delivery leaves the records
-    /// as they are. Applied to `state`, which the caller commits with the flow's end, so no
-    /// stop between the two leaves the version owed with no flow; returns the install named.
+    /// Settle the version a restored install owes once the Dispatch refused, for good, `doc`,
+    /// the version naming this install it signed after its restore (Dispatch spec 4.3, 12.8,
+    /// wire 3.13). The owed version ends when its delivery ends, one of three ways, each in
+    /// the commit that ends the flow:
+    ///
+    /// - it won: the install is named, and [`Signer::delivered`] ends it;
+    /// - it lost for good and another install stands, the one that signed the version the
+    ///   install was restored from: it never won, so that install is the one named, and this
+    ///   one is managed by it, owing nothing. It signs and backs up nothing over that
+    ///   install's records; a restore from the winner's backup, or a recovery with the key, is
+    ///   its way back;
+    /// - it lost for good and this install already stands, its own version in force: nothing
+    ///   more is owed, and the install goes on at that version. The version refused stays
+    ///   spent and an owed backup stays owed; the caller reports the refusal.
+    ///
+    /// A refused replay of the version the install was restored from, `doc` being that
+    /// version, isn't the install's own next version and settles nothing: the restore stays
+    /// owed. Any other refused delivery leaves the records as they are. Applied to `state`,
+    /// which the caller commits with the flow's end, so no stop between the two leaves the
+    /// version owed with no flow; returns the install named when another stands.
     fn own_version_lost(
         &self,
         state: &mut crate::state::SignerState,
@@ -2659,8 +2672,12 @@ impl Signer {
         let Some(stands) = state.newest_doc()? else {
             return Ok(None);
         };
+        if refused.body().signer != state.install || stands.signed() == doc {
+            return Ok(None);
+        }
         let install = stands.body().signer;
-        if refused.body().signer != state.install || install == state.install {
+        if install == state.install {
+            state.owes_own_version = false;
             return Ok(None);
         }
         Self::managed_in(state, install);
@@ -2818,6 +2835,7 @@ impl Signer {
         });
         state.signed_through = state.signed_through.max(version);
         state.backup_owed = false;
+        state.owes_own_version = false;
         state.publish_after_backup = false;
         state.handover_outcome = false;
         state.handover_conflict = None;
@@ -2865,7 +2883,9 @@ impl Signer {
     /// Mark `state` managed by `install`, with its alert. Another install's backup is never
     /// written over.
     fn managed_in(state: &mut crate::state::SignerState, install: [u8; 16]) {
+        // An install managed by another owes nothing: no backup, and no version of its own.
         state.backup_owed = false;
+        state.owes_own_version = false;
         state.managed_by = Some(install);
         state.alert(Alert::ManagedByOtherInstall { install });
     }
