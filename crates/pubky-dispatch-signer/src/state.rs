@@ -377,13 +377,10 @@ pub(crate) struct SignerState {
     /// declared, and the records explained it, or the user confirmed them anyway (Dispatch spec
     /// 12.6 step 1): a backup missing or unreadable is then written over without that copy.
     pub(crate) homeserver_copy_waived: bool,
-    /// The recovery's version is delivered and lists apps whose revocation is pending: they
-    /// are revoked at the new service before the version is published, which is how apps
-    /// find the service (Dispatch spec 12.6 step 1).
-    pub(crate) revoke_at_service: bool,
     /// For apps the newest version removes, earlier times to distrust them from than its
-    /// `removed` entries, which a recovery with the key alone found picked: every version
-    /// built from then on takes them (Dispatch spec 12.8).
+    /// `removed` entries, picked and found by a recovery with the key alone, a provider loss
+    /// declared with the key, or a restore: every version built from then on takes them
+    /// (Dispatch spec 12.2, 12.8).
     pub(crate) earlier_distrust: Vec<pubky_dispatch_core::records::RemovedApp>,
     /// The highest generation of a version of this install's own it saw ahead of its
     /// records, with `records_behind`: a recovery with the key alone starts above it, whatever
@@ -431,9 +428,20 @@ pub(crate) struct SignerState {
     /// whose time passed didn't start, so each comes in turn whatever the device clock does
     /// (design note, section 4.5). Zero, the first, otherwise.
     pub(crate) due_from: u8,
-    /// The recovery's version that a service took names another install: a restore's, from
-    /// a backup written mid-recovery. This install signs the next version naming itself, as
-    /// a restore does (Dispatch wire 3.13).
+    /// This install's records came from a version naming another install, and the version
+    /// naming this install hasn't won yet (Dispatch wire 3.13): set by a restore's records, a
+    /// recovery with the key alone in place, and a recovery's version naming another install
+    /// that a service took (a restore's, from a backup written mid-recovery). It ends when the
+    /// delivery of that version ends, in the commit ending the flow: in `delivered`, once a
+    /// version naming this install that isn't the records' newest wins its delivery (the
+    /// version it signed for it, or an earlier recovery version of its own that a service
+    /// took, its answer lost, found when the loss is declared there again; a recovery's
+    /// version naming this install settles it too, replayed or not); or once the Dispatch
+    /// refuses that version for good, with this install managed by the one standing, or, when
+    /// the version in force already names this install, with nothing more owed
+    /// (`own_version_lost`). An install managed by another owes nothing. The replay of an
+    /// ordinary version restored settles nothing, even one naming this install. Until then
+    /// the install signs that version, or finishes its delivery, and nothing else.
     pub(crate) owes_own_version: bool,
     /// The staged admission a recovery started is the signer's to end (Dispatch spec 12.6 step
     /// 2): none of the listed apps holds `lists.manage`, or the user asked. `POST
@@ -498,18 +506,51 @@ pub(crate) struct TakeOverDelivery {
 }
 
 /// A revocation asked for, until the version that removes the app is delivered.
+///
+/// `app_id` names it, and `distrust_from` is what the user asked. `revoked_at` and `taken_at`
+/// say what a service did: they hold only while that service still shows the revocation
+/// ([`Revoking::owed_again_at_service`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Revoking {
     /// The App ID.
     pub(crate) app_id: [u8; 16],
     /// An earlier `distrust_from` than the revocation time, which the user picked after a
-    /// compromise.
+    /// compromise. The user's: it is never cleared.
     pub(crate) distrust_from: Option<u64>,
     /// The revocation's time, from the proof of the Dispatch's answer (Dispatch wire 7.4.12).
+    /// The service's: it says the service revoked the app.
     pub(crate) revoked_at: Option<u64>,
     /// The account and generation whose Dispatch answered the revocation; `None` until one
-    /// did. Whether it still counts is [`SignerState::revocation_taken`]'s question.
+    /// did. Whether it still counts is [`SignerState::revocation_taken`]'s question. The
+    /// service's: it says the service took the revocation.
     pub(crate) taken_at: Option<TakenAt>,
+}
+
+impl Revoking {
+    /// Whether the Dispatch at `here`, an account and generation, took this revocation: one
+    /// another account or generation took, or none took, is owed there
+    /// ([`Revoking::owed_again_at_service`]). [`SignerState::revocation_taken`] and a restore
+    /// ask this one question.
+    pub(crate) fn taken_by(&self, here: Option<&TakenAt>) -> bool {
+        here.is_some() && self.taken_at.as_ref() == here
+    }
+
+    /// This revocation, owed again at the service, which serves the app again as if it never
+    /// took it, as one set back to an earlier copy of its database does, or another account or
+    /// generation took it: every field that
+    /// says the service did it is cleared, so the revocation is sent again and the version
+    /// removing the app waits for its answer. The time it answered before still counts
+    /// against the app: it goes into `distrust_from`, the earlier of the two (Dispatch spec
+    /// 12.2).
+    pub(crate) fn owed_again_at_service(&mut self) {
+        if let Some(revoked_at) = self.revoked_at.take() {
+            self.distrust_from = Some(
+                self.distrust_from
+                    .map_or(revoked_at, |picked| picked.min(revoked_at)),
+            );
+        }
+        self.taken_at = None;
+    }
 }
 
 /// The account, by its origin and original creation, and the generation a request went to.
@@ -646,7 +687,6 @@ impl SignerState {
             recovery_base: None,
             lost_generation: None,
             homeserver_copy_waived: false,
-            revoke_at_service: false,
             earlier_distrust: Vec::new(),
             generation_seen: 0,
             user_renewals: Vec::new(),
@@ -688,7 +728,7 @@ impl SignerState {
         };
         self.revoking
             .iter()
-            .any(|r| &r.app_id == app_id && r.taken_at.as_ref() == Some(&here))
+            .any(|r| &r.app_id == app_id && r.taken_by(Some(&here)))
     }
 
     /// Bring each [`Alert::RevocationPending`] that says the Dispatch took the revocation in

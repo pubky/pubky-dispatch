@@ -3277,3 +3277,138 @@ async fn test_key_recovery_never_delivers_into_a_replaced_account() {
     assert!(world.dispatch.identity_doc().is_none());
     assert!(survey(&world, &Arc::new(MemoryStore::new())).await.is_err());
 }
+
+#[tokio::test]
+async fn test_key_recovery_in_place_refused_for_good_owes_nothing_more() {
+    // The install recovers in place with the key alone, its backup missing, building on its
+    // own copy V. The Dispatch refuses the recovery's version for good. V already names this
+    // install: nothing more is owed. The next `resume` signs no further version, writes the
+    // owed backup of V, and the routine calls go on (Dispatch spec 4.3, 12.8).
+    for code in [
+        ErrorCode::BadRequest,
+        ErrorCode::TooLarge,
+        ErrorCode::StaleIdentity,
+    ] {
+        let world = World::new();
+        let (mut signer, _) = world.enrolled().await;
+        joined(&world, &mut signer, 3).await;
+        let held = signer.identity_doc().unwrap().unwrap();
+        world
+            .homeserver
+            .files
+            .lock()
+            .unwrap()
+            .remove(SIGNER_BACKUP_PATH)
+            .unwrap();
+        let shown = signer.survey_key_recovery().await.unwrap();
+        // A `409 stale_identity` carries the copy the Dispatch holds: V.
+        let current = match code {
+            ErrorCode::StaleIdentity => serde_json::json!({
+                "version": held.version(),
+                "generation": held.generation(),
+                "identity": held.signed(),
+            }),
+            _ => serde_json::Value::Null,
+        };
+        world.dispatch.fail_next(DispatchFault::Error {
+            path: "/identity".into(),
+            code,
+            current,
+        });
+        signer
+            .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+            .await
+            .unwrap_err();
+        let sent = world.sent_docs().len();
+        assert_eq!(signer.status(), SignerStatus::Signing, "{code:?}");
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().hash(),
+            held.hash(),
+            "{code:?}"
+        );
+        signer.resume().await.unwrap();
+        signer.resume().await.unwrap();
+        assert_eq!(
+            world.sent_docs().len(),
+            sent,
+            "{code:?}: a version signed again"
+        );
+        assert_eq!(
+            world.backup().identity_doc().hash(),
+            held.hash(),
+            "{code:?}"
+        );
+        assert_eq!(world.published().unwrap().hash(), held.hash(), "{code:?}");
+        let next = signer.set_record_max_age(Some(60)).await.unwrap();
+        assert_eq!(next.body().signer, signer.install_id(), "{code:?}");
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().hash(),
+            next.hash(),
+            "{code:?}"
+        );
+        assert_ne!(
+            signer
+                .declare_provider_loss("https://gone.example", confirmed())
+                .await
+                .err(),
+            Some(Refusal::FlowInProgress.into()),
+            "{code:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_in_place_keeps_its_version_while_the_answer_doesnt_verify() {
+    // The install recovers in place with the key alone, its backup missing, building on its
+    // own copy. Each delivery of the recovery's version meets a `409 stale_identity` whose
+    // copy doesn't verify, which shows nothing of the outcome. The delivery stays in flight:
+    // every `resume` sends that same version again and signs no other. Once the Dispatch
+    // answers, it is delivered (Dispatch spec 12.8; Dispatch wire 7.4.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    joined(&world, &mut signer, 3).await;
+    let held = signer.identity_doc().unwrap().unwrap();
+    world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH)
+        .unwrap();
+    let shown = signer.survey_key_recovery().await.unwrap();
+    let distinct = |world: &World| {
+        world
+            .sent_docs()
+            .iter()
+            .map(IdentityDoc::hash)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = distinct(&world);
+    let unverified = || {
+        world.dispatch.fail_next(DispatchFault::Error {
+            path: "/identity".into(),
+            code: ErrorCode::StaleIdentity,
+            current: serde_json::json!({ "identity": {} }),
+        });
+    };
+    unverified();
+    signer
+        .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+        .await
+        .unwrap_err();
+    for _ in 0..3 {
+        unverified();
+        signer.resume().await.unwrap_err();
+    }
+    let sent: Vec<_> = distinct(&world).difference(&before).copied().collect();
+    assert_eq!(sent.len(), 1, "a version signed again");
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), held.hash());
+    signer.resume().await.unwrap();
+    let own = world.dispatch.identity_doc().unwrap();
+    assert_eq!(own.hash(), sent[0]);
+    assert_eq!(own.body().signer, signer.install_id());
+    signer.resume().await.unwrap();
+    assert_eq!(distinct(&world).len(), before.len() + 1);
+    let next = signer.set_record_max_age(Some(60)).await.unwrap();
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
+}

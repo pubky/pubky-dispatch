@@ -70,7 +70,10 @@ impl Signer {
     /// [`Refusal::RecordsBehind`], [`Refusal::HandingOver`] and [`Refusal::TakingOver`], as
     /// the spec's "who may declare it" asks, also when the signer backup or the Homeserver's
     /// `identity.json` shows one of them; [`Refusal::FlowInProgress`] during a first
-    /// enrollment or a take-over; [`Refusal::IdentityTooLarge`] for a version naming
+    /// enrollment or a take-over, and until a delivery of the version naming this install that
+    /// a restore owes has won or been refused for good, outside a recovery it restored, which [`Signer::resume`] signs
+    /// or delivers first ([`Signer::declare_provider_loss_with_key`] stays open), unless that version is signed and
+    /// the version in force names this install, when the recovery is built on it; [`Refusal::IdentityTooLarge`] for a version naming
     /// `origin` that the cap can't take; an origin that isn't a Dispatch origin; otherwise as
     /// [`Signer::resume`], with the recovery kept and resumed there. Declared again at the
     /// service its version is in flight to, the recovery goes on there, as
@@ -109,8 +112,19 @@ impl Signer {
     async fn declare_loss(&mut self, origin: &str, records_confirmed: bool) -> Result<IdentityDoc> {
         self.refresh().await?;
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
-        // Who may declare it: the recovery's gate, before anything is read or signed.
-        if let Some(refused) = gate::recovery_refusal(&self.state) {
+        // Who may declare it: the recovery's gate, before anything is read or signed. A
+        // restore's own version, signed and in flight, is what the recovery is built on.
+        let own_version_signed = match &self.flow {
+            Some(Flow::Deliver { doc, .. }) => {
+                let in_flight = state::stored_identity(doc, &self.state.identity)?;
+                in_flight.body().signer == self.state.install
+                    && in_flight.generation() == newest.generation()
+                    && in_flight.version() > newest.version()
+            }
+            _ => false,
+        };
+        let step = gate::Step::DeclaresLoss { own_version_signed };
+        if let Some(refused) = gate::recovery_refusal(&self.state, step)? {
             return Err(refused);
         }
         if matches!(
@@ -627,6 +641,17 @@ impl Signer {
         lost: u64,
         below: u64,
     ) -> Result<Option<[u8; 32]>> {
+        let published = self.published_identity().await?;
+        Ok(lost_generations_key(
+            published.as_ref(),
+            origin,
+            lost,
+            below,
+        ))
+    }
+
+    /// The Homeserver's copy of `identity.json`, when the identity key signed it.
+    pub(super) async fn published_identity(&self) -> Result<Option<IdentityDoc>> {
         let identity = self.state.identity;
         Ok(self
             .env
@@ -635,11 +660,7 @@ impl Signer {
             .await
             .map_err(SignerError::Homeserver)?
             .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
-            .and_then(|signed| IdentityDoc::verify(&signed, &identity).ok())
-            .filter(|copy| {
-                copy.generation() == lost && copy.version() < below && copy.inbox().url == origin
-            })
-            .map(|copy| copy.inbox().service_key))
+            .and_then(|signed| IdentityDoc::verify(&signed, &identity).ok()))
     }
 
     /// The key this install pinned for the service at `origin`: the enrolled service's, else
@@ -748,11 +769,11 @@ impl Signer {
         state.recovery_origin = None;
         state.recovery_services.clear();
         state.recovery_serving = None;
-        state.owes_own_version = doc.body().signer != state.install;
-        state.revoke_at_service = state
-            .revoking
-            .iter()
-            .any(|r| doc.listed_cert(&r.app_id).is_some());
+        // A version naming another install, a restore's from a backup written mid-recovery,
+        // leaves the version naming this one owed; `delivered` settles it once that has won.
+        if doc.body().signer != state.install {
+            state.owes_own_version = true;
+        }
         state.dispatch_unconfirmed = false;
         state.alerts.retain(|alert| match alert {
             Alert::Rollback {
@@ -795,4 +816,20 @@ impl Signer {
         }
         Ok(())
     }
+}
+
+/// The key the service at `origin` served generation `lost` with, as `published`, the
+/// Homeserver's verified copy, names it: at that generation, naming that origin, below
+/// version `below` (Dispatch wire 3.13).
+pub(super) fn lost_generations_key(
+    published: Option<&IdentityDoc>,
+    origin: &str,
+    lost: u64,
+    below: u64,
+) -> Option<[u8; 32]> {
+    published
+        .filter(|copy| {
+            copy.generation() == lost && copy.version() < below && copy.inbox().url == origin
+        })
+        .map(|copy| copy.inbox().service_key)
 }

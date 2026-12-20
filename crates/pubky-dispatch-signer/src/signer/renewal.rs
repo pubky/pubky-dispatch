@@ -948,8 +948,13 @@ impl Signer {
         if self.state.erased && !erased_before {
             return resumed.map(|()| self.left);
         }
+        // A failed Homeserver step lets the later steps run, unless a flow is left, or a
+        // restore's version naming this install is still owed: every later step waits for
+        // that one (Dispatch wire 3.13).
         if let Err(error) = &resumed
-            && (self.flow.is_some() || !matches!(error, SignerError::Homeserver(_)))
+            && (self.flow.is_some()
+                || super::gate::owed_version_refusal(&self.state).is_some()
+                || !matches!(error, SignerError::Homeserver(_)))
         {
             // A pending revocation still goes to the Dispatch: it signs nothing new, and
             // cutting the app off is the safe step. What it can't send stays pending.
