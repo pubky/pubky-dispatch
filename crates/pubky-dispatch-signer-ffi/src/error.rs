@@ -690,6 +690,9 @@ failure_kinds! {
         /// The Dispatch reported a removal time before a version that lists the app (Dispatch
         /// wire 3.3).
         RemovalTimeBounded { .. },
+        /// A restored recovery's version is published without an earlier removal time the
+        /// records hold (Dispatch wire 3.13).
+        EarlierRemovalNotPublished { .. },
         /// The Dispatch refused the key bundle answering an app's full-bundle request (Dispatch
         /// wire 3.5).
         FullBundleRefused { .. },
@@ -2544,6 +2547,14 @@ mod tests {
                     distrust_from: 2,
                 },
                 K::RemovalTimeBounded,
+            ),
+            (
+                Alert::EarlierRemovalNotPublished {
+                    app_id,
+                    distrust_from: 1,
+                    published: 2,
+                },
+                K::EarlierRemovalNotPublished,
             ),
             (Alert::FullBundleRefused { app_id }, K::FullBundleRefused),
             (

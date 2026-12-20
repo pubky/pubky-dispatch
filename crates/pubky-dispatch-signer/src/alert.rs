@@ -327,11 +327,7 @@ pub enum Alert {
     /// takes more than three quarters of the most that body may carry (the body caps of `PUT
     /// /identity` and `POST /enroll`, Dispatch wire 3.7, 7.1), in the body it comes nearest to
     /// filling. Also raised when a removal must drop closed entries of removed apps
-    /// to fit, or is still too large once they are gone (Dispatch wire 3.3). A restored
-    /// recovery's version this full may leave no room for the next version, which carries an
-    /// earlier time to distrust an app it removes: the older `identity.json` stays published
-    /// until the user removes an app to make room, and that removal carries the time (Dispatch
-    /// wire 3.13).
+    /// to fit, or is still too large once they are gone (Dispatch wire 3.3).
     IdentityNearLimit {
         /// The version's size in that body, in bytes.
         bytes: u64,
@@ -432,6 +428,19 @@ pub enum Alert {
         /// The time it was removed from.
         distrust_from: u64,
     },
+    /// A restored recovery's version is published, removing this app from a later time than
+    /// one the records hold: no version carrying the earlier time fits the cap, so the public
+    /// `identity.json` shows the later one. The records keep the earlier time, and the next
+    /// version that fits, such as one after a purge, carries it (Dispatch wire 3.13). The
+    /// host tells the user which app's earlier messages the public copy still lets stand.
+    EarlierRemovalNotPublished {
+        /// The app.
+        app_id: [u8; 16],
+        /// The earlier time the records hold.
+        distrust_from: u64,
+        /// The time the published version removes it from.
+        published: u64,
+    },
     /// The Dispatch refused the key bundle answering this app's full-bundle request. The
     /// request isn't tried again until the app asks anew; the other apps' are answered.
     FullBundleRefused {
@@ -509,6 +518,7 @@ impl Alert {
             | Self::RevocationUnconfirmed { app_id: named }
             | Self::RemovedAtDispatch { app_id: named, .. }
             | Self::RemovalTimeBounded { app_id: named, .. }
+            | Self::EarlierRemovalNotPublished { app_id: named, .. }
             | Self::FullBundleRefused { app_id: named }
             | Self::RevocationPending { app_id: named, .. }
             | Self::HandOverRefused { to_app: named } => named == app_id,

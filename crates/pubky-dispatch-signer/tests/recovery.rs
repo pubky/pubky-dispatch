@@ -6207,8 +6207,9 @@ async fn test_provider_loss_restored_in_place_keeps_the_older_copy_while_its_ear
  {
     // The same earlier time, the next version carrying it refused for good while the
     // recovery's version is confirmed in force. The backup can't carry that time, so the older
-    // `identity.json` stays published; the next removal step signs a version carrying it,
-    // which is then published (Dispatch spec 12.2, wire 3.13).
+    // `identity.json` stays published, and no alert says it was given up; the next run signs
+    // a version carrying it, with no app listed to remove, and that one is published
+    // (Dispatch spec 12.2, wire 3.13).
     let world = World::new();
     let store = Arc::new(MemoryStore::new());
     let mut signer = Signer::create(
@@ -6279,6 +6280,13 @@ async fn test_provider_loss_restored_in_place_keeps_the_older_copy_while_its_ear
     let _ = signer.resume().await;
     assert_eq!(service.identity_doc().unwrap().hash(), refused.hash());
     assert_eq!(world.published().unwrap().hash(), older.hash());
+    assert!(
+        !signer
+            .alerts()
+            .iter()
+            .any(|alert| matches!(alert, Alert::EarlierRemovalNotPublished { .. }))
+    );
+    assert!(refused.body().apps.is_empty());
     let time = |doc: &pubky_dispatch_core::records::IdentityDoc| {
         doc.body()
             .removed
@@ -6286,7 +6294,7 @@ async fn test_provider_loss_restored_in_place_keeps_the_older_copy_while_its_ear
             .find(|r| r.app_id == notes_app_id())
             .map(|r| r.distrust_from)
     };
-    let _ = signer.complete_removals().await;
+    let _ = signer.run_due().await;
     let _ = signer.resume().await;
     let held = service.identity_doc().unwrap();
     assert!(held.version() > refused.version());

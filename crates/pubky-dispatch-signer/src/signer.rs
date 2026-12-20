@@ -1397,7 +1397,15 @@ impl Signer {
         body.signer = state.install;
         change(&mut body);
         Self::apply_earlier_distrust(state, &mut body);
-        if body.removed.len() > base.body().removed.len() {
+        // A version that removes an app, or only moves a removed app's time earlier, trusts
+        // apps less and nothing more: it is sized as a removal is, in the room every other
+        // version leaves for it (Dispatch wire 3.3, 3.13).
+        let earlier = body.removed.iter().any(|removed| {
+            base.body().removed.iter().any(|was| {
+                was.app_id == removed.app_id && removed.distrust_from < was.distrust_from
+            })
+        });
+        if body.removed.len() > base.body().removed.len() || earlier {
             return Self::select_removal_entries(state, body, base.hash());
         }
         Self::measured(state, body, check)
@@ -3214,9 +3222,9 @@ impl Signer {
     /// ([`Signer::revoke_before_publication`]). A restored recovery's version holding back an
     /// earlier time to distrust an app it removes, which no backup carries, isn't published:
     /// the older copy, which may be the only one carrying that time, stays until a version
-    /// carrying it is delivered. Where that version can't be signed for its size, or was
-    /// refused for good, the user's way forward is a removal, which makes room and carries the
-    /// time (Dispatch wire 3.13).
+    /// carrying it is delivered, which the next run signs again after a refusal. Only where
+    /// no such version can ever be signed for its size is the replay published without that
+    /// time, with [`Alert::EarlierRemovalNotPublished`] (Dispatch wire 3.13).
     async fn publish(&mut self) -> Result<()> {
         Box::pin(self.publish_steps()).await
     }
@@ -3241,10 +3249,23 @@ impl Signer {
         // records hold an earlier time to distrust an app it already removes: no backup
         // carries it, and the older copy may be the only one that does, until a version
         // carrying it is delivered (Dispatch wire 3.13).
-        if self.state.publish_after_backup
-            && (self.state.backup_owed || !revocation::earlier_picks(&self.state, &mine).is_empty())
-        {
-            return Ok(());
+        let mut not_carried = Vec::new();
+        if self.state.publish_after_backup {
+            if self.state.backup_owed {
+                return Ok(());
+            }
+            let held_back = revocation::earlier_picks(&self.state, &mine);
+            if !held_back.is_empty() {
+                // Only where no version carrying that time can ever be signed, the debt ended
+                // for it: the replay is published without it, and the host is told, so the key
+                // holder is never left unable to publish. The records keep the time, and the
+                // next version that fits carries it. The replay's size doesn't change, so
+                // neither does this answer.
+                if self.state.owes_own_version || !gate::owed_version_too_large(&self.state)? {
+                    return Ok(());
+                }
+                not_carried = held_back;
+            }
         }
         // A publication may come after a crash, once another install has signed and published
         // since: it goes out only while this install still signs and the Homeserver holds
@@ -3275,6 +3296,19 @@ impl Signer {
         state.republish_over = None;
         state.ever_published = true;
         state.publish_after_backup = false;
+        for time in not_carried {
+            let published = mine
+                .body()
+                .removed
+                .iter()
+                .find(|removed| removed.app_id == time.app_id)
+                .map_or(time.distrust_from, |removed| removed.distrust_from);
+            state.alert(Alert::EarlierRemovalNotPublished {
+                app_id: time.app_id,
+                distrust_from: time.distrust_from,
+                published,
+            });
+        }
         self.commit(state, self.flow.clone()).await
     }
 }
@@ -3743,12 +3777,111 @@ mod tests {
         assert_eq!(signer.high_water().unwrap(), Some(mark));
     }
 
+    #[test]
+    fn test_corrective_version_at_the_recovery_edge() {
+        // A provider loss's version is judged by its own delivery with `prev: null` and no
+        // headroom, so it can come within a few bytes of `PUT /identity`'s cap. The next
+        // version, which only moves a removed app's time earlier, is sized as a removal: its
+        // own delivery with the 43-character `prev` and a version one higher. At the edge it
+        // can't fit, with no closed entry to drop; a little below the edge it does (Dispatch
+        // spec 12.6 step 1, wire 3.3, 3.13).
+        use pubky_dispatch_core::records::RemovedApp;
+
+        let key = pubky_dispatch_core::keys::IdentityKey::from_secret([3; 32]);
+        let mut state = SignerState::new(key.public(), [4; 16]);
+        let later = 1_767_225_600_000;
+        let app = [0x7a; 16];
+        state.earlier_distrust = vec![RemovedApp {
+            app_id: app,
+            distrust_from: later - 5_000,
+        }];
+        let mut first = IdentityBody::first(
+            key.public(),
+            [4; 16],
+            Inbox {
+                url: "https://dispatch.example".into(),
+                service_key: [5; 32],
+            },
+            IdentityPolicy::default(),
+        );
+        first.version = 9;
+        first.removed.push(RemovedApp {
+            app_id: app,
+            distrust_from: later,
+        });
+        let with = |count: u128, pad: usize| {
+            let mut body = first.clone();
+            body.removed.extend((1..=count).map(|filler| RemovedApp {
+                app_id: (0xf0_u128 << 120 | filler).to_be_bytes(),
+                distrust_from: later,
+            }));
+            body.inbox.url = format!("https://{}dispatch.example", "a".repeat(pad));
+            body
+        };
+        let accepted =
+            |body: &IdentityBody| Signer::measured_recovery(&state, body.clone()).is_ok();
+        // The most removed apps a recovery's version takes, then the longest origin padding.
+        let (mut fits, mut over) = (0u128, 8_192u128);
+        assert!(!accepted(&with(over, 0)));
+        while over - fits > 1 {
+            let mid = (fits + over) / 2;
+            if accepted(&with(mid, 0)) {
+                fits = mid;
+            } else {
+                over = mid;
+            }
+        }
+        let pad = (0..120)
+            .take_while(|pad| accepted(&with(fits, *pad)))
+            .last()
+            .unwrap();
+        let limit = identity_limit().unwrap();
+        let delivery =
+            |body: &IdentityBody, prev| delivery_measure(body, prev).unwrap().unwrap().bytes;
+        let corrective = |body: &IdentityBody| {
+            let doc = IdentityDoc::sign(&key, body.clone()).unwrap();
+            Signer::body_on(&state, &doc, |_| {}, SizeCheck::LeaveRemovalRoom)
+        };
+        let edge = with(fits, pad);
+        assert!(limit - delivery(&edge, None) < 4);
+        let refused = corrective(&edge);
+        assert!(
+            matches!(
+                refused,
+                Err(SignerError::Refused(Refusal::IdentityTooLarge { .. }))
+            ),
+            "{refused:?}"
+        );
+        // Sized as a removal: its own delivery, with `prev`, against the cap and no more.
+        let mut next = edge.clone();
+        next.version += 1;
+        Signer::apply_earlier_distrust(&state, &mut next);
+        let added = delivery(&next, Some([0; 32])) - delivery(&edge, None);
+        assert!((41..=45).contains(&added), "{added}");
+        // With that many bytes to spare, it fits, and carries the earlier time.
+        let below = (0..pad)
+            .rev()
+            .find(|shorter| limit - delivery(&with(fits, *shorter), None) >= added)
+            .map(|shorter| with(fits, shorter))
+            .unwrap_or_else(|| with(fits - 1, pad));
+        let body = corrective(&below).unwrap();
+        let time = body
+            .removed
+            .iter()
+            .find(|r| r.app_id == app)
+            .unwrap()
+            .distrust_from;
+        assert_eq!(time, later - 5_000);
+    }
+
     #[tokio::test]
-    async fn test_replay_too_large_for_its_earlier_time_keeps_the_older_copy_published() {
+    async fn test_replay_whose_earlier_time_cant_fit_is_published_with_an_alert() {
         // A recovery's version replayed, removing an app from a later time than the records
-        // hold, with no room for the next version that carries the earlier one: what is owed
-        // ends, and the backup is written, but the older `identity.json` stays published,
-        // since no backup carries that earlier time (Dispatch wire 3.13).
+        // hold, as large as a recovery's version may be: the next version, which carries the
+        // earlier time, can't fit even sized as a removal. While it is owed, the older
+        // `identity.json` stays. Once that debt ends for size, the replay is published
+        // without the earlier time and the host is told; a purge then makes room, and the
+        // version it signs carries that time (Dispatch spec 12.6 step 1, wire 3.13).
         use pubky_dispatch_core::keys::IdentityKey;
         use pubky_dispatch_core::records::RemovedApp;
 
@@ -3759,6 +3892,7 @@ mod tests {
         assert!(older.is_some());
         let removed = [0x7a; 16];
         let later = 1_767_225_600_000;
+        let earlier = later - 5_000;
         let mut body = listed.body().clone();
         body.version += 1;
         body.removed.push(RemovedApp {
@@ -3768,45 +3902,61 @@ mod tests {
         let mut state = signer.state.clone();
         state.earlier_distrust = vec![RemovedApp {
             app_id: removed,
-            distrust_from: later - 5_000,
+            distrust_from: earlier,
         }];
         state.tombstones.push(removed);
         state.owes_own_version = true;
         state.backup_owed = true;
         state.publish_after_backup = true;
-        // Removed apps up to the point where the next version just leaves no room for a
-        // removal: the fewest that do.
-        let with = |state: &mut SignerState, count: u128| {
+        // Removed apps, the first `wide` with a 13-digit time and the rest with a short one, up
+        // to the largest version a recovery's own size check takes.
+        let with = |count: u128, wide: u128| {
             let mut padded = body.clone();
             padded.removed.extend((1..=count).map(|filler| RemovedApp {
                 app_id: (0xf0_u128 << 120 | filler).to_be_bytes(),
-                distrust_from: later,
+                distrust_from: if filler <= wide { later } else { 1_000 },
             }));
-            let doc = IdentityDoc::sign(&IdentityKey::from_secret([31; 32]), padded).unwrap();
-            state.newest = Some(Newest {
-                doc: doc.signed().clone(),
-                account: base.account.clone(),
-                prev: Some(listed.hash()),
-                published: false,
-                delivered_at: None,
-            });
-            gate::owed_version_too_large(state).unwrap()
+            padded
         };
-        let (mut fits, mut over) = (0u128, 8_192u128);
-        assert!(with(&mut state, over));
-        while over - fits > 1 {
-            let mid = (fits + over) / 2;
-            if with(&mut state, mid) {
-                over = mid;
-            } else {
-                fits = mid;
+        let accepted =
+            |body: &IdentityBody| Signer::measured_recovery(&signer.state, body.clone()).is_ok();
+        let largest = |accepts: &dyn Fn(u128) -> bool, mut fits: u128, mut over: u128| {
+            while over - fits > 1 {
+                let mid = (fits + over) / 2;
+                if accepts(mid) {
+                    fits = mid;
+                } else {
+                    over = mid;
+                }
             }
-        }
-        assert!(with(&mut state, over));
-        let mine = state.newest_doc().unwrap().unwrap();
-        state.signed_through = mine.version();
-        assert!(!revocation::earlier_picks(&state, &mine).is_empty());
-        dispatch.deliver_identity(&mine).unwrap();
+            fits
+        };
+        assert!(!accepted(&with(8_192, 8_192)));
+        let count = largest(&|count| accepted(&with(count, count)), 0, 8_192) + 1;
+        let wide = largest(&|wide| accepted(&with(count, wide)), 0, count);
+        let replay =
+            IdentityDoc::sign(&IdentityKey::from_secret([31; 32]), with(count, wide)).unwrap();
+        state.newest = Some(Newest {
+            doc: replay.signed().clone(),
+            account: base.account.clone(),
+            prev: Some(listed.hash()),
+            published: false,
+            delivered_at: None,
+        });
+        state.signed_through = replay.version();
+        assert!(gate::owed_version_too_large(&state).unwrap());
+        assert!(!revocation::earlier_picks(&state, &replay).is_empty());
+        dispatch.deliver_identity(&replay).unwrap();
+        // Owed still: nothing is published.
+        let mut owed = state.clone();
+        owed.backup_owed = false;
+        signer.state = owed;
+        signer.publish().await.unwrap();
+        assert_eq!(
+            files.files.lock().unwrap().get(IDENTITY_PATH).cloned(),
+            older
+        );
+        // The debt ends for size; the backup is written, then the replay is published.
         gate::end_debt_that_cant_be_paid(&mut state).unwrap();
         assert!(!state.owes_own_version);
         signer.state = state;
@@ -3820,42 +3970,39 @@ mod tests {
             .cloned()
             .unwrap();
         let backup = signer.open_backup(&backup).unwrap().unwrap();
-        assert_eq!(backup.identity_doc.hash(), mine.hash());
+        assert_eq!(backup.identity_doc.hash(), replay.hash());
         signer.publish().await.unwrap();
         assert_eq!(
             files.files.lock().unwrap().get(IDENTITY_PATH).cloned(),
-            older
+            Some(serde_json::to_vec(replay.signed()).unwrap())
         );
-        assert!(!signer.state.newest.as_ref().unwrap().published);
-        // The way forward: purging a removed app makes room, and the version it signs
-        // carries the earlier time, which is then published.
-        let mut purged = 0;
-        let made_room = loop {
-            purged += 1;
-            assert!(purged < 64, "no purge made room");
-            let id = (0xf0_u128 << 120 | purged).to_be_bytes();
-            match signer.purge_removed(id).await {
-                Ok(doc) => break doc,
-                Err(SignerError::Refused(Refusal::IdentityTooLarge { .. })) => continue,
-                Err(error) => panic!("{error:?}"),
-            }
-        };
-        let time = made_room
+        assert!(
+            signer
+                .state
+                .alerts
+                .contains(&Alert::EarlierRemovalNotPublished {
+                    app_id: removed,
+                    distrust_from: earlier,
+                    published: later,
+                })
+        );
+        // A purge makes room: the version it signs carries the earlier time, and is published.
+        let purged = signer
+            .purge_removed((0xf0_u128 << 120 | 1).to_be_bytes())
+            .await
+            .unwrap();
+        let time = purged
             .body()
             .removed
             .iter()
             .find(|r| r.app_id == removed)
             .map(|r| r.distrust_from);
-        assert_eq!(time, Some(later - 5_000), "after {purged} purges");
+        assert_eq!(time, Some(earlier));
         signer.resume().await.unwrap();
-        let published = files
-            .files
-            .lock()
-            .unwrap()
-            .get(IDENTITY_PATH)
-            .cloned()
-            .unwrap();
-        assert_eq!(published, serde_json::to_vec(made_room.signed()).unwrap());
+        assert_eq!(
+            files.files.lock().unwrap().get(IDENTITY_PATH).cloned(),
+            Some(serde_json::to_vec(purged.signed()).unwrap())
+        );
     }
 
     #[tokio::test]
