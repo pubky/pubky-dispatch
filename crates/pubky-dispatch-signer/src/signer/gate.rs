@@ -111,7 +111,12 @@ pub(crate) fn signing_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    if let Some(refused) = refusal(state).or_else(|| owed_version_refusal(state)) {
+    if let Some(refused) = refusal(state) {
+        return Err(refused);
+    }
+    if let Some(refused) = owed_version_refusal(state)
+        && !owed_version_too_large(state)?
+    {
         return Err(refused);
     }
     // A received key serves only the take-over's own steps.
@@ -125,13 +130,45 @@ pub(crate) fn signing_key(
 /// restore, a restore's recovery a service took, or a recovery with the key alone in place
 /// left that version owed (Dispatch wire 3.13), and the copies it judges name the install it
 /// was restored from, so nothing that builds on them as this install's own may go out first.
-/// From then until the delivery of the version this install signs for it has ended (it won,
-/// or a recovery version of its own did, replayed or not; or the Dispatch refused it for
-/// good), nothing else is signed, sealed, declared or erased ([`Refusal::FlowInProgress`]:
-/// [`crate::Signer::resume`] signs that version, or finishes its delivery). A revocation still
-/// goes, as a request that signs nothing new. During a recovery, [`recovery_refusal`] decides.
+///
+/// The rule, in one sentence: the owed state ends only with an outcome for a version naming
+/// this install, and until then every reason that version can't go out either passes on its
+/// own or is ended by a step the gate lets through.
+///
+/// It ends when such a version wins (the one signed for it, or a recovery version of this
+/// install's own, replayed or not), when the Dispatch refuses it for good (another install's
+/// version stands, or the version in force names this install), and when the install is
+/// found named elsewhere or managed by another; an answer that shows no outcome ends nothing.
+/// Until then nothing else is signed, sealed, declared or erased ([`Refusal::FlowInProgress`]:
+/// [`crate::Signer::resume`] signs that version, or finishes its delivery), with two
+/// exceptions. A revocation still goes, as a request that signs nothing new. And while that
+/// version can't be signed for its size ([`owed_version_too_large`]), which only a version
+/// that makes room changes, a signing step goes in its place, checked as before the owed
+/// version and delivered as it: only one that makes room, a purge or a removal, fits. The
+/// other reasons are a read or a store that fails (the next run), an alarm (the user clears
+/// it), records behind or damaged (a restore), and a key the keyring no longer holds (the
+/// host gives it back). During a recovery, [`recovery_refusal`] decides.
 pub(crate) fn owed_version_refusal(state: &SignerState) -> Option<SignerError> {
     (state.owes_own_version && !state.recovering).then(|| Refusal::FlowInProgress.into())
+}
+
+/// Whether the version naming this install that the records `state` owe can't be signed for
+/// its size: built on their newest version, it would leave no room for a removal's delivery
+/// (Dispatch wire 3.3). Only a version that makes room changes that, so the signing steps go
+/// in its place ([`owed_version_refusal`]).
+///
+/// # Errors
+///
+/// The records' error, for a newest version that doesn't read.
+pub(crate) fn owed_version_too_large(state: &SignerState) -> Result<bool> {
+    let Some(newest) = state.newest_doc()? else {
+        return Ok(false);
+    };
+    match crate::Signer::body_on(state, &newest, |_| {}, super::SizeCheck::LeaveRemovalRoom) {
+        Err(SignerError::Refused(Refusal::IdentityTooLarge { .. })) => Ok(true),
+        Err(error) => Err(error),
+        Ok(_) => Ok(false),
+    }
 }
 
 /// The identity key for the version naming this install that a restore owes (Dispatch wire

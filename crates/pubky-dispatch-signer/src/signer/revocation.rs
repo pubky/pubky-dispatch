@@ -550,20 +550,28 @@ impl Signer {
     /// verified `GET /apps` shows current again, or whose status it can't read, as from a
     /// Dispatch that lost it.
     async fn send_revocations(&mut self) -> Result<Vec<([u8; 16], SignerError)>> {
-        let Some(newest) = self.state.newest_doc()? else {
-            return Ok(Vec::new());
+        let listed = |state: &crate::state::SignerState| -> Result<Vec<[u8; 16]>> {
+            let Some(newest) = state.newest_doc()? else {
+                return Ok(Vec::new());
+            };
+            Ok(state
+                .revoking
+                .iter()
+                .map(|r| r.app_id)
+                .filter(|app| newest.listed_cert(app).is_some())
+                .collect())
         };
-        let listed: Vec<[u8; 16]> = self
-            .state
-            .revoking
-            .iter()
-            .map(|r| r.app_id)
-            .filter(|app| newest.listed_cert(app).is_some())
-            .collect();
+        if listed(&self.state)?.is_empty() {
+            return Ok(Vec::new());
+        }
+        // While a restore owes its own version, the backup read here may add a revocation the
+        // records lack ([`Signer::backup_read_before_signing`]): the apps to revoke are taken
+        // from the records after it, so a removal it adds is sent in this same call.
+        let (named, statuses) = self.named_for_revoking().await?;
+        let listed = listed(&self.state)?;
         if listed.is_empty() {
             return Ok(Vec::new());
         }
-        let (named, statuses) = self.named_for_revoking().await?;
         let served = |app: &[u8; 16]| {
             statuses
                 .as_ref()

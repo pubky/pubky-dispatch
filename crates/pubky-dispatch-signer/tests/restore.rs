@@ -3652,9 +3652,9 @@ fn backup_seen_once(world: &World, bytes: Vec<u8>) {
 async fn test_restore_owing_its_version_keeps_a_removal_a_revocation_reads() {
     // The install restores its own backup in place, with `a`'s revocation pending, and stops
     // after its first commit. A `complete_removals` reads a backup of the same document that
-    // also revokes `b`, which is then put back as it was. The removal of `b` is kept: once
-    // resumed, the version the install signs removes `b` too, and the backup written holds
-    // its revocation (Dispatch spec 12.8).
+    // also revokes `b`, which is then put back as it was. The removal of `b` is kept, and its
+    // revocation sent in that call: once resumed, the version the install signs removes `b`
+    // too, and the backup written holds its revocation (Dispatch spec 12.8).
     let world = World::new();
     let (memory, _, a, b) = own_restore_stopped(&world, false).await;
     let b_id = b.keys.app_id_bytes();
@@ -3664,6 +3664,8 @@ async fn test_restore_owing_its_version_keeps_a_removal_a_revocation_reads() {
     backup_seen_once(&world, backup_gaining(&world, &[&a, &b], &[b_id], &[]));
     let _ = signer.complete_removals().await;
     assert!(world.homeserver.after_get.lock().unwrap().is_none());
+    // The revocation the backup shows goes to the Dispatch in that same call.
+    assert!(world.dispatch.app(&b_id).revoked_at.is_some());
     drop(signer);
     let mut signer = Signer::open(world.env(memory), world.keyring())
         .await
@@ -3728,4 +3730,143 @@ async fn test_restore_owing_its_version_keeps_an_earlier_time_a_revocation_reads
         Some(earlier),
         "{removed:?}"
     );
+}
+
+/// The records of an install that removed `b` and then accepted a version `V` whose own
+/// delivery fits `PUT /identity`'s cap while the next version, priced as wire 3.3 prices it,
+/// leaves no removal room: `V` carries many removed apps, and purging `b` makes room. `V`
+/// names this install, or another one when `other`; the Dispatch, the Homeserver and the
+/// backup hold it, and the install's own records the version before. Returns the store, `V`
+/// and `b`'s App ID.
+async fn at_the_size_edge(world: &World, other: bool) -> (Arc<MemoryStore>, IdentityDoc, [u8; 16]) {
+    use pubky_dispatch_core::http::{IdentityDelivery, body_cap};
+    let (mut signer, memory) = world.enrolled().await;
+    let (a, b) = two_joined(world, &mut signer).await;
+    let b_id = b.keys.app_id_bytes();
+    signer.revoke(b_id, None, confirmed()).await.unwrap();
+    signer.resume().await.unwrap();
+    let base = world.dispatch.identity_doc().unwrap();
+    assert!(base.body().removed.iter().any(|r| r.app_id == b_id));
+    drop(signer);
+    let limit = body_cap("PUT", "/v1/id/identity").unwrap();
+    let mut body = base.body().clone();
+    body.version += 1;
+    if other {
+        body.signer = [0x0e; 16];
+    }
+    let delivery = |body: &pubky_dispatch_core::records::IdentityBody| {
+        IdentityDelivery {
+            identity: IdentityDoc::sign(&world.key, body.clone())
+                .unwrap()
+                .signed()
+                .clone(),
+            prev: Some(base.hash()),
+        }
+        .to_json()
+        .len()
+    };
+    // Removed apps up to the cap, then a record age limit and a connect request limit whose
+    // digits take up what is left, so the slack under the cap is smaller than the
+    // conservative pricing's.
+    let filler = |i: usize| RemovedApp {
+        app_id: (0xf0_u128 << 120 | i as u128).to_be_bytes(),
+        distrust_from: START_MS,
+    };
+    // The most removed apps whose delivery fits.
+    let filled = |n: usize| {
+        let mut fill = body.clone();
+        fill.removed.extend((0..n).map(filler));
+        fill
+    };
+    let (mut fits_in, mut over) = (0, limit / 64);
+    while over - fits_in > 1 {
+        let mid = (fits_in + over) / 2;
+        if delivery(&filled(mid)) <= limit {
+            fits_in = mid;
+        } else {
+            over = mid;
+        }
+    }
+    let edge = |(fill, age, pending): (usize, u32, u32)| {
+        let mut edge = filled(fill);
+        edge.record_max_age = (age > 0).then(|| 10_u64.pow(age) - 1);
+        if pending > 0 {
+            edge.policy.connect_requests.max_pending = 10_u64.pow(pending) - 1;
+        }
+        edge
+    };
+    let priced = |body: &pubky_dispatch_core::records::IdentityBody| {
+        let mut priced = body.clone();
+        priced.version = pubky_dispatch_core::json::MAX_INT;
+        priced.data_epoch = pubky_dispatch_core::json::MAX_INT;
+        delivery(&priced) + 16
+    };
+    let body = [fits_in, fits_in - 1]
+        .into_iter()
+        .flat_map(|fill| (0..=15_u32).map(move |age| (fill, age)))
+        .flat_map(|(fill, age)| (0..=15_u32).map(move |pending| (fill, age, pending)))
+        .map(edge)
+        .find(|edge| delivery(edge) <= limit && priced(edge) > limit)
+        .unwrap();
+    let full = IdentityDoc::sign(&world.key, body).unwrap();
+    world.dispatch.deliver_identity(&full).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(full.signed()).unwrap());
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        backup_after(world, &full, base.hash(), &[&a]),
+    );
+    (memory, full, b_id)
+}
+
+#[tokio::test]
+async fn test_restore_in_place_whose_own_version_cant_be_signed_lets_room_be_made() {
+    // The install's own version `V`, or another install's, sits at the size edge. Restored in
+    // place from its backup, the version naming this install can't be signed: it would leave
+    // no room for a removal (Dispatch wire 3.3). The restore and each resume say why. The
+    // purge that makes room goes in its place, and is delivered as it; later versions are
+    // signed as before. (The many removed apps leave no room for a move's enrollment, so the
+    // later version is a purge too.)
+    for other in [false, true] {
+        let world = World::new();
+        let (memory, full, b_id) = at_the_size_edge(&world, other).await;
+        let too_large = |error: SignerError| {
+            assert!(
+                matches!(
+                    error,
+                    SignerError::Refused(Refusal::IdentityTooLarge { .. })
+                ),
+                "{other} {error:?}"
+            );
+        };
+        let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
+            .await
+            .unwrap();
+        too_large(signer.restore(confirmed()).await.unwrap_err());
+        drop(signer);
+        let mut signer = Signer::open(world.env(memory), world.keyring())
+            .await
+            .unwrap();
+        too_large(signer.resume().await.unwrap_err());
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), full.hash());
+        let purged = signer.purge_removed(b_id).await.unwrap_or_else(|e| {
+            panic!(
+                "{other} {e:?} {:?} {:?}",
+                signer.alerts(),
+                world.dispatch.identity_doc().map(|d| d.version())
+            )
+        });
+        assert_eq!(purged.body().signer, signer.install_id());
+        assert!(!purged.body().removed.iter().any(|r| r.app_id == b_id));
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), purged.hash());
+        signer.resume().await.unwrap();
+        assert_eq!(world.backup().identity_doc().hash(), purged.hash());
+        let next = signer
+            .purge_removed((0xf0_u128 << 120).to_be_bytes())
+            .await
+            .unwrap();
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
+        assert_eq!(world.backup().identity_doc().hash(), next.hash());
+    }
 }
