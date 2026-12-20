@@ -6005,3 +6005,54 @@ async fn test_provider_loss_restored_in_place_from_its_own_recovery_signs_nothin
     assert!(next.version() > refused.version());
     assert_eq!(service.identity_doc().unwrap().hash(), next.hash());
 }
+
+#[tokio::test]
+async fn test_provider_loss_declared_on_a_restored_installs_own_version_in_flight() {
+    // The install restores its own backup in place, at the version the Dispatch holds, which
+    // names it. The version it signs next can't be delivered, and the service is then gone for
+    // good. A provider loss declared from the records at another service is built on that
+    // signed version: this install is the signer, and that version carries what the records
+    // hold (Dispatch spec 12.6 step 1, wire 3.13).
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut signer = Signer::create(
+        world.env_with(store.clone(), notes()),
+        world.keyring(),
+        DISPATCH_ORIGIN,
+    )
+    .await
+    .unwrap();
+    signer.resume().await.unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut signer, &app).await;
+    let held = signer.identity_doc().unwrap().unwrap();
+    drop(signer);
+    let (service, router) = new_service(&world);
+    let mut signer = reopened(&world, store, &router, notes()).await;
+    world.dispatch.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.restore(confirmed()).await.unwrap_err();
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), held.hash());
+    router.remove(DISPATCH_ORIGIN);
+    let recovered = signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    assert_eq!(recovered.generation(), held.generation() + 1);
+    assert_eq!(recovered.body().recovery_from, Some(held.generation()));
+    assert!(recovered.version() > held.version() + 1);
+    assert_eq!(recovered.body().signer, signer.install_id());
+    assert_eq!(recovered.body().apps, held.body().apps);
+    assert_eq!(service.identity_doc().unwrap().hash(), recovered.hash());
+    assert_eq!(world.published().unwrap().hash(), recovered.hash());
+    assert_eq!(world.backup().identity_doc().hash(), recovered.hash());
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    // Nothing more is owed: a later change is signed and delivered there.
+    signer.set_record_max_age(Some(60)).await.unwrap();
+    assert_eq!(
+        service.identity_doc().unwrap().body().record_max_age,
+        Some(60)
+    );
+}

@@ -1231,9 +1231,13 @@ impl Signer {
             published: false,
             delivered_at: None,
         });
-        // Unless the version restored names this install and the next can't be signed: then
-        // nothing more is owed from the first commit on.
-        gate::end_debt_that_cant_be_paid(&mut state)?;
+        // Unless the Dispatch's copy is the version restored, so that version is in force, and
+        // it names this install while the next can't be signed: then nothing more is owed from
+        // the first commit on. A version the backup holds ahead of the Dispatch is in force
+        // only once the Dispatch takes it ([`Signer::sign_own_version`] reads its copy then).
+        if first.is_none() {
+            gate::end_debt_that_cant_be_paid(&mut state)?;
+        }
         // The version the backup holds goes first when the Dispatch is at the one before.
         let deliver_first = first.map(|prev| Flow::Deliver {
             account: service,
@@ -1440,7 +1444,15 @@ impl Signer {
                 let mut state = self.state.clone();
                 gate::end_debt_that_cant_be_paid(&mut state)?;
                 if !state.owes_own_version {
-                    self.commit(state, self.flow.clone()).await?;
+                    // Only the Dispatch's copy says which version is in force: the records'
+                    // newest may be a replay it refused. Any other copy stops here, as it
+                    // stops every flow.
+                    self.dispatch_at_mark().await?;
+                    let mut state = self.state.clone();
+                    gate::end_debt_that_cant_be_paid(&mut state)?;
+                    if !state.owes_own_version {
+                        self.commit(state, self.flow.clone()).await?;
+                    }
                 }
                 return Err(error);
             }

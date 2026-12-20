@@ -11,6 +11,8 @@
 //!   below, and (b) from Rust to the host, as an argument of the vault callbacks that add a
 //!   secret or delete the expected one. It is never what an export returns, and no event,
 //!   error, description or log line carries it;
+//! - the keys of an app taking the identity over cross the same way, as what the host's
+//!   app-keys vault loads ([`SignerEnvironment::receive_hand_over`]);
 //! - it never crosses in a record or an enum the bindings would describe field by field;
 //! - the bindings wipe what they hold of it as soon as it is used: the bytes of a
 //!   [`HostSecret`], which can't be used again, and the bytes a vault's `load` handed
@@ -98,6 +100,7 @@ mod environment_fixtures;
 mod error;
 #[cfg(feature = "test-fixtures")]
 mod fixtures;
+mod hand_over;
 mod identity;
 mod key_recovery;
 mod protocol;
@@ -132,6 +135,7 @@ pub use fixtures::{
     FixtureCallbackOutcome, FixtureFailure, RedactionFixture, fixture_callback_async_outcome,
     fixture_callback_outcome, redaction_fixture, redaction_fixture_failure,
 };
+pub use hand_over::*;
 pub use identity::{HostSecret, MAX_SECRET_BYTES, PublicIdentity};
 pub use key_recovery::*;
 pub use protocol::*;
