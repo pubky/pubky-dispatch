@@ -111,12 +111,26 @@ pub(crate) fn signing_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
+    signing_key_for(keyring, state, store, Step::Routine)
+}
+
+/// The identity key for the records `state` to sign with in the step `step`, once the
+/// gate's checks pass: as [`signing_key`], but the version a restore owes holds the step back
+/// only as [`owed_refusal_for`] says.
+///
+/// # Errors
+///
+/// As [`signing_key`].
+pub(crate) fn signing_key_for(
+    keyring: &IdentityKeyring,
+    state: &SignerState,
+    store: &OwnedStoreHandle,
+    step: Step,
+) -> Result<SigningKey> {
     if let Some(refused) = refusal(state) {
         return Err(refused);
     }
-    if let Some(refused) = owed_version_refusal(state)
-        && !owed_version_too_large(state)?
-    {
+    if let Some(refused) = owed_refusal_for(state, step)? {
         return Err(refused);
     }
     // A received key serves only the take-over's own steps.
@@ -140,22 +154,81 @@ pub(crate) fn signing_key(
 /// version stands, or the version in force names this install), and when the install is
 /// found named elsewhere or managed by another; an answer that shows no outcome ends nothing.
 /// Until then nothing else is signed, sealed, declared or erased ([`Refusal::FlowInProgress`]:
-/// [`crate::Signer::resume`] signs that version, or finishes its delivery), with two
-/// exceptions. A revocation still goes, as a request that signs nothing new. And while that
-/// version can't be signed for its size ([`owed_version_too_large`]), which only a version
-/// that makes room changes, a signing step goes in its place, checked as before the owed
-/// version and delivered as it: only one that makes room, a purge or a removal, fits. The
-/// other reasons are a read or a store that fails (the next run), an alarm (the user clears
-/// it), records behind or damaged (a restore), and a key the keyring no longer holds (the
-/// host gives it back). During a recovery, [`recovery_refusal`] decides.
+/// [`crate::Signer::resume`] signs that version, or finishes its delivery). A revocation still
+/// goes, as a request that signs nothing new.
+///
+/// A version that can't be signed for its size ([`owed_version_too_large`]) changes only with
+/// a version that makes room, and ends one of two ways. Where the version in force already
+/// names this install, as after a restore of its own backup in place, nothing more is owed,
+/// as for a refusal for good while this install stands: the debt ends, its backup stays owed,
+/// and every step goes on as before the restore ([`end_debt_that_cant_be_paid`]). Where
+/// another install's version is in force, only a step that signs a smaller version in the
+/// owed version's place passes ([`Step::MakesRoom`]: a purge, or a removal): it is checked as
+/// before the owed version and delivered as it. Every other step stays refused until this
+/// install is named, an erasure, a full-bundle answer and a loss declared from the records
+/// among them; the declaration with the key alone stays open.
+///
+/// The other reasons the owed version can't go out are a read or a store that fails (the next
+/// run), an alarm (the user clears it), records behind or damaged (a restore), and a key the
+/// keyring no longer holds (the host gives it back). During a recovery, [`recovery_refusal`]
+/// decides.
 pub(crate) fn owed_version_refusal(state: &SignerState) -> Option<SignerError> {
     (state.owes_own_version && !state.recovering).then(|| Refusal::FlowInProgress.into())
 }
 
+/// End what the records `state` owe when the version naming this install can't be signed for
+/// its size and the version in force already names this install: nothing more is owed, as for
+/// a refusal for good while it stands, and its backup stays owed ([`owed_version_refusal`]).
+/// Run where the debt starts, a restore's first commit, and where its version is signed.
+///
+/// # Errors
+///
+/// The records' error, for a newest version that doesn't read.
+pub(crate) fn end_debt_that_cant_be_paid(state: &mut SignerState) -> Result<()> {
+    if !state.owes_own_version || state.recovering {
+        return Ok(());
+    }
+    let names_this_install = state
+        .newest_doc()?
+        .is_some_and(|newest| newest.body().signer == state.install);
+    if names_this_install && owed_version_too_large(state)? {
+        state.owes_own_version = false;
+        state.backup_owed = true;
+    }
+    Ok(())
+}
+
+/// Which step asks the gate, where the version a restore owes holds steps back
+/// ([`owed_version_refusal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Any step but the one below.
+    Routine,
+    /// A step whose version is smaller, a purge or a removal, which goes in the owed
+    /// version's place while that one can't be signed for its size.
+    MakesRoom,
+}
+
+/// The refusal the version a restore owes gives the step `step`: [`owed_version_refusal`],
+/// unless `step` makes room while the owed version can't be signed for its size.
+///
+/// # Errors
+///
+/// The records' error, for a newest version that doesn't read.
+pub(crate) fn owed_refusal_for(state: &SignerState, step: Step) -> Result<Option<SignerError>> {
+    let Some(refused) = owed_version_refusal(state) else {
+        return Ok(None);
+    };
+    if step == Step::MakesRoom && owed_version_too_large(state)? {
+        return Ok(None);
+    }
+    Ok(Some(refused))
+}
+
 /// Whether the version naming this install that the records `state` owe can't be signed for
 /// its size: built on their newest version, it would leave no room for a removal's delivery
-/// (Dispatch wire 3.3). Only a version that makes room changes that, so the signing steps go
-/// in its place ([`owed_version_refusal`]).
+/// (Dispatch wire 3.3). Only a version that makes room changes that
+/// ([`owed_version_refusal`]).
 ///
 /// # Errors
 ///

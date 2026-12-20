@@ -206,7 +206,9 @@ impl Signer {
         self.refresh().await?;
         self.check_named()?;
         let failures = self.revoke_at_dispatch().await?;
-        let read = self.ready_at_dispatch().await?;
+        let read = self
+            .ready_at_dispatch_for(super::gate::Step::MakesRoom)
+            .await?;
         let (mut statuses, mut answered_at) = (read.answer.apps, read.answer.server_time);
         self.note_revoked_open_attempts(&statuses).await?;
         let mut newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
@@ -316,7 +318,7 @@ impl Signer {
                 )))?
         };
         let held: Vec<[u8; 32]> = self.held_certs()?.iter().map(|cert| cert.hash()).collect();
-        let key = self.signing_key()?;
+        let key = self.signing_key_for(super::gate::Step::MakesRoom)?;
         // The apps removed get no part, whatever the Dispatch shows of them.
         let cut: Vec<[u8; 16]> = removing.iter().map(|r| r.app_id).collect();
         let (ops, mut alerts) = if removing.is_empty() {
@@ -810,10 +812,14 @@ impl Signer {
         if !newest.body().removed.iter().any(|r| r.app_id == app_id) {
             return Err(Refusal::NotRemoved.into());
         }
-        self.new_version_closing(|body| {
-            body.removed.retain(|r| r.app_id != app_id);
-            body.renewed.retain(|r| r.app_id != app_id);
-        })
+        self.new_version_for(
+            |body| {
+                body.removed.retain(|r| r.app_id != app_id);
+                body.renewed.retain(|r| r.app_id != app_id);
+            },
+            super::SizeCheck::LeaveRemovalRoom,
+            super::gate::Step::MakesRoom,
+        )
         .await
     }
 

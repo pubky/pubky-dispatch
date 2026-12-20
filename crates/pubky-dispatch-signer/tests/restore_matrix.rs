@@ -49,7 +49,8 @@ enum Stop {
     Unverified,
     /// After its first commit, with the version restored at the size edge: the version
     /// naming the install can't be signed, as it would leave no room for a removal (Dispatch
-    /// wire 3.3), while a purge makes room.
+    /// wire 3.3), while a purge makes room. With the install's own version in force nothing
+    /// is owed; with another's, only a purge or a removal goes in the owed version's place.
     TooLarge,
 }
 
@@ -80,6 +81,7 @@ enum Call {
     SetRecordMaxAge,
     DeclareProviderLoss,
     CloseAccount,
+    ServeFullBundles,
 }
 
 const OTHER: [u8; 16] = [7; 16];
@@ -531,6 +533,18 @@ async fn run(kind: Kind, stop: Stop, cond: Cond, call: Call) -> String {
         Err(reason) => return format!("skip: {reason}"),
     };
     let before = signed(&cell.world);
+    // At the size edge an erasure that runs deletes a record for each of thousands of removed
+    // apps, minutes here. With its own version in force nothing is owed and nothing else is in
+    // progress, so the erasure starts: the service fails its first read, after the gate.
+    if matches!(
+        (kind, stop, call),
+        (Kind::Own, Stop::TooLarge, Call::CloseAccount)
+    ) {
+        cell.world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/apps".into(),
+            after: 0,
+        });
+    }
     let end = run_call(&mut cell, call).await;
     if !matches!(stop, Stop::Refused | Stop::Unverified | Stop::TooLarge) {
         return end;
@@ -595,6 +609,10 @@ async fn run_call(cell: &mut Cell, call: Call) -> String {
         }
         Call::CloseAccount => {
             let result = cell.signer.close_account(confirmed()).await.map(drop);
+            cell.state(&result)
+        }
+        Call::ServeFullBundles => {
+            let result = cell.signer.serve_full_bundles().await.map(drop);
             cell.state(&result)
         }
     }
@@ -1264,24 +1282,24 @@ Fresh TooLarge HomeserverDown DeclareProviderLoss => S fl=-/o new=0src disp=0src
 Fresh TooLarge Revocation Resume => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n IdentityTooLarge signed=+0/+0 purge=ok
 Fresh TooLarge Revocation CompleteRemovals => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n ok signed=+0/+0 purge=ok
 Fresh TooLarge Revocation DeclareProviderLoss => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress signed=+0/+0 purge=ok
-Own TooLarge None Resume => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n IdentityTooLarge signed=+0/+0 purge=ok
-Own TooLarge None CompleteRemovals => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n ok signed=+0/+0 purge=ok
-Own TooLarge None DeclareProviderLoss => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0 purge=ok
-Own TooLarge HomeserverDown Resume => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n Homeserver signed=+0/+0 purge=Homeserver
-Own TooLarge HomeserverDown CompleteRemovals => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n Homeserver signed=+0/+0 purge=Homeserver
-Own TooLarge HomeserverDown DeclareProviderLoss => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0 purge=Homeserver
-Own TooLarge Revocation Resume => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n IdentityTooLarge signed=+0/+0 purge=ok
+Own TooLarge None Resume => S fl=- new=0me disp=0me bk=0me pub=0me rev=n ok signed=+0/+0 purge=ok
+Own TooLarge None CompleteRemovals => S fl=- new=0me disp=0me bk=0me pub=0me rev=n ok signed=+0/+0 purge=ok
+Own TooLarge None DeclareProviderLoss => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok signed=+1/+0 purge=ok
+Own TooLarge HomeserverDown Resume => S fl=- new=0me disp=0me bk=0me pub=0me rev=n ok signed=+0/+0 purge=Homeserver
+Own TooLarge HomeserverDown CompleteRemovals => S fl=- new=0me disp=0me bk=0me pub=0me rev=n Homeserver signed=+0/+0 purge=Homeserver
+Own TooLarge HomeserverDown DeclareProviderLoss => S fl=- new=0me disp=0me bk=0me pub=0me rev=n Homeserver signed=+0/+0 purge=Homeserver
+Own TooLarge Revocation Resume => S fl=- new=0me disp=0me bk=0mer pub=0me rev=n ok signed=+0/+0 purge=ok
 Own TooLarge Revocation CompleteRemovals => S fl=- new=1mex disp=1mex bk=1mexr pub=1mex rev=y ok signed=+1/+0 purge=ok
-Own TooLarge Revocation DeclareProviderLoss => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0 purge=ok
-OwnAhead TooLarge None Resume => S fl=-/o new=1me disp=1me bk=1me pub=0me rev=n IdentityTooLarge signed=+1/+0 purge=ok
-OwnAhead TooLarge None CompleteRemovals => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
-OwnAhead TooLarge None DeclareProviderLoss => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
-OwnAhead TooLarge HomeserverDown Resume => S fl=-/o new=1me disp=1me bk=1me pub=0me rev=n Homeserver signed=+1/+0 purge=Homeserver
-OwnAhead TooLarge HomeserverDown CompleteRemovals => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=Homeserver
-OwnAhead TooLarge HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=Homeserver
-OwnAhead TooLarge Revocation Resume => S fl=-/o new=1me disp=1me bk=1me pub=0me rev=n IdentityTooLarge signed=+1/+0 purge=ok
-OwnAhead TooLarge Revocation CompleteRemovals => A fl=-/o new=1me disp=0me bk=1me pub=0me rev=y Alarm signed=+0/+0 purge=Alarm
-OwnAhead TooLarge Revocation DeclareProviderLoss => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
+Own TooLarge Revocation DeclareProviderLoss => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok signed=+2/+0 purge=ok
+OwnAhead TooLarge None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok signed=+1/+0 purge=ok
+OwnAhead TooLarge None CompleteRemovals => S fl=Deliver new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
+OwnAhead TooLarge None DeclareProviderLoss => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok signed=+1/+0 purge=ok
+OwnAhead TooLarge HomeserverDown Resume => S fl=- new=1me disp=1me bk=1me pub=0me rev=n Homeserver signed=+1/+0 purge=Homeserver
+OwnAhead TooLarge HomeserverDown CompleteRemovals => S fl=Deliver new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=Homeserver
+OwnAhead TooLarge HomeserverDown DeclareProviderLoss => S fl=Deliver new=1me disp=0me bk=1me pub=0me rev=n Homeserver signed=+0/+1 purge=Homeserver
+OwnAhead TooLarge Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok signed=+1/+0 purge=ok
+OwnAhead TooLarge Revocation CompleteRemovals => A fl=- new=1me disp=0me bk=1me pub=0me rev=y Alarm signed=+0/+0 purge=Alarm
+OwnAhead TooLarge Revocation DeclareProviderLoss => S fl=- new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok signed=+2/+0 purge=ok
 Other TooLarge None Resume => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n IdentityTooLarge signed=+0/+0 purge=ok
 Other TooLarge None CompleteRemovals => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n ok signed=+0/+0 purge=ok
 Other TooLarge None DeclareProviderLoss => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=ok
@@ -1291,6 +1309,30 @@ Other TooLarge HomeserverDown DeclareProviderLoss => S fl=-/o new=0oth disp=0oth
 Other TooLarge Revocation Resume => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n IdentityTooLarge signed=+0/+0 purge=ok
 Other TooLarge Revocation CompleteRemovals => S fl=- new=1mex disp=1mex bk=1mexr pub=1mex rev=y ok signed=+1/+0 purge=ok
 Other TooLarge Revocation DeclareProviderLoss => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=ok
+Fresh TooLarge None CloseAccount => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0 purge=ok
+Fresh TooLarge None ServeFullBundles => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0 purge=ok
+Fresh TooLarge HomeserverDown CloseAccount => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0 purge=Homeserver
+Fresh TooLarge HomeserverDown ServeFullBundles => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0 purge=Homeserver
+Fresh TooLarge Revocation CloseAccount => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress signed=+0/+0 purge=ok
+Fresh TooLarge Revocation ServeFullBundles => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress signed=+0/+0 purge=ok
+Own TooLarge None CloseAccount => S fl=- new=0me disp=0me bk=0me pub=0me rev=n Dispatch signed=+0/+0 purge=ok
+Own TooLarge None ServeFullBundles => S fl=- new=0me disp=0me bk=0me pub=0me rev=n ok signed=+0/+0 purge=ok
+Own TooLarge HomeserverDown CloseAccount => S fl=- new=0me disp=0me bk=0me pub=0me rev=n Dispatch signed=+0/+0 purge=Homeserver
+Own TooLarge HomeserverDown ServeFullBundles => S fl=- new=0me disp=0me bk=0me pub=0me rev=n Homeserver signed=+0/+0 purge=Homeserver
+Own TooLarge Revocation CloseAccount => S fl=- new=0me disp=0me bk=0me pub=0me rev=n Dispatch signed=+0/+0 purge=ok
+Own TooLarge Revocation ServeFullBundles => S fl=- new=0me disp=0me bk=0me pub=0me rev=n ok signed=+0/+0 purge=ok
+OwnAhead TooLarge None CloseAccount => S fl=Deliver new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
+OwnAhead TooLarge None ServeFullBundles => S fl=Deliver new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
+OwnAhead TooLarge HomeserverDown CloseAccount => S fl=Deliver new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=Homeserver
+OwnAhead TooLarge HomeserverDown ServeFullBundles => S fl=Deliver new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=Homeserver
+OwnAhead TooLarge Revocation CloseAccount => S fl=Deliver new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
+OwnAhead TooLarge Revocation ServeFullBundles => S fl=Deliver new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress signed=+0/+1 purge=ok
+Other TooLarge None CloseAccount => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=ok
+Other TooLarge None ServeFullBundles => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=ok
+Other TooLarge HomeserverDown CloseAccount => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=Homeserver
+Other TooLarge HomeserverDown ServeFullBundles => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=Homeserver
+Other TooLarge Revocation CloseAccount => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=ok
+Other TooLarge Revocation ServeFullBundles => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=ok
 ";
 
 #[tokio::test]
@@ -1322,16 +1364,27 @@ async fn test_restore_matrix_ends_as_expected() {
                     Call::SetRecordMaxAge,
                     Call::DeclareProviderLoss,
                     Call::CloseAccount,
+                    Call::ServeFullBundles,
                 ] {
                     // A version at the size edge takes seconds to sign and check here, so that
                     // stop runs under the conditions and calls that tell its end apart: none, a
-                    // pending revocation and the Homeserver down, with `resume`, the removals and
-                    // a declaration; the purge after each is the call that makes room.
+                    // pending revocation and the Homeserver down, with `resume`, the removals, a
+                    // declaration, closing the account and answering full-bundle requests; the
+                    // purge after each is the call that makes room.
+                    // Answering full bundles is asked only at the size edge, where a step could
+                    // go in the owed version's place.
+                    if matches!(call, Call::ServeFullBundles) && !matches!(stop, Stop::TooLarge) {
+                        continue;
+                    }
                     if matches!(stop, Stop::TooLarge)
                         && !(matches!(cond, Cond::None | Cond::Revocation | Cond::HomeserverDown)
                             && matches!(
                                 call,
-                                Call::Resume | Call::CompleteRemovals | Call::DeclareProviderLoss
+                                Call::Resume
+                                    | Call::CompleteRemovals
+                                    | Call::DeclareProviderLoss
+                                    | Call::CloseAccount
+                                    | Call::ServeFullBundles
                             ))
                     {
                         continue;
@@ -1355,6 +1408,17 @@ async fn test_restore_matrix_ends_as_expected() {
                     }
                     if got.ends_with("purge=FlowInProgress") {
                         differ.push(format!("{name}: room can't be made: {got}"));
+                    }
+                    // Another install's version in force at the size edge: only a step that
+                    // makes room goes in the owed version's place; closing the account and
+                    // answering full bundles are refused, and nothing is sent.
+                    let foreign = matches!(kind, Kind::Fresh | Kind::Other);
+                    if matches!(stop, Stop::TooLarge)
+                        && foreign
+                        && matches!(call, Call::CloseAccount | Call::ServeFullBundles)
+                        && !(got.contains(" FlowInProgress signed=+0/+0 "))
+                    {
+                        differ.push(format!("{name}: ran in the owed version's place: {got}"));
                     }
                     let skipped = want.is_none() && got.starts_with("skip: ");
                     if !skipped && want != Some(got.as_str()) {

@@ -1200,6 +1200,9 @@ impl Signer {
             published: false,
             delivered_at: None,
         });
+        // Unless the version restored names this install and the next can't be signed: then
+        // nothing more is owed from the first commit on.
+        gate::end_debt_that_cant_be_paid(&mut state)?;
         // The version the backup holds goes first when the Dispatch is at the one before.
         let deliver_first = first.map(|prev| Flow::Deliver {
             account: service,
@@ -1388,11 +1391,30 @@ impl Signer {
     /// signer, so its backup is owed, and written by `resume` once the delivery has won. The
     /// version stays owed until its delivery ends: `delivered` settles it when it wins, and
     /// `own_version_lost` when the Dispatch refuses it for good. An answer that shows no
-    /// outcome keeps the delivery, sent again as it is.
+    /// outcome keeps the delivery, sent again as it is. A version too large to sign ends what
+    /// is owed when the version in force names this install, its backup kept owed; otherwise
+    /// it stays owed, and only a purge or a removal goes in its place
+    /// ([`gate::owed_version_refusal`]).
     pub(super) async fn sign_own_version(&mut self) -> Result<IdentityDoc> {
         let key = gate::own_version_key(&self.keyring, &self.state, &self.store)?;
-        let (next, flow) = self.next_version_closing(&key, |_| {})?;
+        let built = self.next_version_closing(&key, |_| {});
         drop(key);
+        let (next, flow) = match built {
+            Ok(built) => built,
+            // Too large to sign, and the version in force names this install already: nothing
+            // more is owed, as for a refusal for good while it stands, and its backup stays
+            // owed. Every step goes on from that version, the purge or the removal that makes
+            // room among them (Dispatch wire 3.3, 3.13; [`gate::owed_version_refusal`]).
+            Err(error @ SignerError::Refused(Refusal::IdentityTooLarge { .. })) => {
+                let mut state = self.state.clone();
+                gate::end_debt_that_cant_be_paid(&mut state)?;
+                if !state.owes_own_version {
+                    self.commit(state, self.flow.clone()).await?;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let Flow::Deliver {
             account,
             doc: signed,
