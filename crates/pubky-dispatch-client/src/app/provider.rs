@@ -1818,7 +1818,16 @@ impl App {
                 }
             }
         }
-        self.compare_lists().await?;
+        // A loss followed before a key change in place brings the lists back by its own list
+        // step, after its evidence (Dispatch spec 12.6 steps 2 and 3): until that step is
+        // done, the switch compares nothing.
+        let loss_lists_owed = self
+            .loss_record()
+            .await?
+            .is_some_and(|loss| loss.step <= super::recovery::RecoveryStep::Lists);
+        if !loss_lists_owed {
+            self.compare_lists().await?;
+        }
         self.push_after_provider_change().await
     }
 

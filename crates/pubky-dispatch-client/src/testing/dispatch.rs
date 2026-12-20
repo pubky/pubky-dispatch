@@ -363,6 +363,10 @@ pub(crate) struct Inner {
     pub(crate) recovery_from: Option<u64>,
     /// The generation an imported sequence continues from, after a cooperative move.
     pub(crate) continued_from: Option<u64>,
+    /// The first generation of the sequence a move or key change in place continued, as the
+    /// service's `accounts.sequence_from`: a cursor may name any generation from it to the
+    /// current one (Dispatch wire 6.2).
+    pub(crate) sequence_from: Option<u64>,
     /// A staged account holding a cooperative move's import, not a key change in place: it
     /// refuses an erasure while the move can be aborted (Dispatch wire 7.3, 7.4.16).
     pub(crate) holds_import: bool,
@@ -523,6 +527,7 @@ impl Inner {
             activation: AccountActivation::Ordinary,
             recovery_from: None,
             continued_from: None,
+            sequence_from: None,
             holds_import: false,
             recovery_declared_at: None,
             proof_keys: BTreeMap::new(),
@@ -922,6 +927,7 @@ impl ScriptedDispatch {
         );
         next.seq = inner.seq;
         next.continued_from = Some(inner.tip.generation);
+        next.sequence_from = Some(inner.sequence_from.unwrap_or(inner.tip.generation));
         next.holds_import = !keep_proofs;
         // The proofs this Dispatch signed travel with the records and claims, checked with its
         // key for its generation (Dispatch wire 3.3).
@@ -1939,6 +1945,24 @@ impl ScriptedDispatch {
         inner.sweep_chain();
         inner.sweep_batch_proofs();
         let answer = inner.submit(Some(app), signed, None)?;
+        inner.settle_mark();
+        Ok(answer)
+    }
+
+    /// App `app` sends a batch that only moves its cursor to `position` (Dispatch wire 6.2):
+    /// the answer's status and body.
+    ///
+    /// # Errors
+    ///
+    /// When the script fails.
+    #[cfg(test)]
+    pub(crate) fn send_cursor(
+        &self,
+        app: [u8; 16],
+        position: Position,
+    ) -> Result<Answer, ScriptError> {
+        let mut inner = self.lock();
+        let answer = inner.submit(Some(app), &[], Some(position))?;
         inner.settle_mark();
         Ok(answer)
     }

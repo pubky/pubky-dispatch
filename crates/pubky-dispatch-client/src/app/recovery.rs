@@ -1004,6 +1004,20 @@ impl App {
         let page = self.take(result).await?;
         let now = self.now();
         let multi = self.state.device.multi_device;
+        // The recovery record opens the sequence at the generation after the lost one, which
+        // a key change in place may have left since, even before the app followed the loss:
+        // it verifies with that generation's key, the one the app pinned there or its own
+        // `identity.json` lists (Dispatch spec 12.5; wire 3.3, 6.6).
+        let start = self
+            .state
+            .own_doc
+            .body()
+            .recovery_from
+            .and_then(|lost| lost.checked_add(1));
+        let start_key = match start {
+            Some(start) => self.service_key_of(start).await?,
+            None => None,
+        };
         let Some(chain) = self.state.chain.as_mut() else {
             return Ok(fallback);
         };
@@ -1024,9 +1038,12 @@ impl App {
         {
             return Ok(fallback);
         }
+        let (true, Some(service_key)) = (Some(envelope.generation) == start, start_key) else {
+            return Ok(fallback);
+        };
         let identity = self.state.meta.identity;
         let Ok(ServiceTransition::Recovery { at, .. }) =
-            ServiceTransition::verify(&item.item, &self.state.meta.service_key, &identity)
+            ServiceTransition::verify(&item.item, &service_key, &identity)
         else {
             return Ok(fallback);
         };
@@ -1164,9 +1181,10 @@ impl App {
         };
         let mut unverified = 0;
         if send {
+            let sent = self.recovery_generation(loss)?;
             let answer = Box::pin(self.upload_here(body)).await?;
             if let inventory::UploadReply::Answered(reply) = &answer
-                && inventory::checked_upload(reply, self.app_id(), loss.generation).is_some()
+                && inventory::checked_upload(reply, self.app_id(), sent).is_some()
                 && let Some(result) = &reply.result
             {
                 unverified = result.unverified;
@@ -1241,10 +1259,10 @@ impl App {
         let cap = pubky_dispatch_core::http::body_cap("POST", "/v1/account/recovery/upload")
             .ok_or_else(corrupt)?;
         let (body, step) = cursor.page(&input, cap, &left)?;
+        let sent = self.recovery_generation(loss)?;
         match self.upload_here(body).await? {
             inventory::UploadReply::Answered(answer)
-                if inventory::checked_upload(&answer, self.state.meta.app_id, loss.generation)
-                    .is_some() =>
+                if inventory::checked_upload(&answer, self.state.meta.app_id, sent).is_some() =>
             {
                 Ok(step)
             }
@@ -1277,6 +1295,19 @@ impl App {
                 Err(ClientError::BodyOverCap { cap }.into())
             }
         }
+    }
+
+    /// The generation a recovery request goes under, and its answer is checked against: the
+    /// one the app follows. That is the loss's own generation or, after a key change in
+    /// place, a later generation of the sequence the loss began, which the recovery goes on
+    /// through (Dispatch spec 12.5; wire 7.4.14); the key the app pinned for it verifies the
+    /// answer. The loss's own generation still names the loss and keys what the app keeps of it.
+    fn recovery_generation(&self, loss: &LossRecord) -> Result<u64, AppError> {
+        let generation = self.state.meta.generation;
+        if generation < loss.generation {
+            return Err(corrupt());
+        }
+        Ok(generation)
     }
 
     /// `POST /recovery/upload` at the service followed; its head goes to the chain view. A

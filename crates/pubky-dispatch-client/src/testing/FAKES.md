@@ -56,7 +56,9 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
 - **A cursor of an earlier generation** is a bare `seq` here, so after `change_key_into` or
   `import_into` the drop, the request's force and `keys_through` compare it as it is. The
   service counts such a cursor as 0 until the app moves it: nothing drops, a request stays
-  in force, and `keys_through` reads low.
+  in force, and `keys_through` reads low. A `cursor.set` may name any generation from the
+  sequence's first one, kept through each `change_key_into` as `sequence_from`, as the
+  service's `accounts.sequence_from` (wire 6.2).
 
 ## State and retention
 

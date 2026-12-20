@@ -922,7 +922,8 @@ impl App {
     }
 
     /// [`App::refuse_before_upload`] for one batch: only the loss's own registration batch
-    /// (Dispatch spec 12.6 step 1) goes before the upload. Every other write waits, a received
+    /// (Dispatch spec 12.6 step 1), and the re-registration of a key change in place that
+    /// the recovery goes on through, go before the upload. Every other write waits, a received
     /// message's effect, a cursor move, a receive key rotation and the record of a renewal
     /// included.
     pub(crate) async fn refuse_before_upload_of(
@@ -932,6 +933,7 @@ impl App {
         if let Some(loss) = self.loss_record().await?
             && loss.step <= RecoveryStep::Upload
             && batch.is_none_or(|batch| batch.body() != loss.batch.as_slice())
+            && !self.reregisters_after_key_change(batch).await?
         {
             return Err(Refusal::NotNow(
                 "Dispatch spec 12.6 step 3: the app uploads its evidence before it writes at the \
@@ -941,6 +943,36 @@ impl App {
             .into());
         }
         Ok(())
+    }
+
+    /// Whether `batch` is the re-registration a key change in place signed for the next
+    /// generation (Dispatch spec 12.5): the same record and newest receive key at the same
+    /// service, in the sequence a loss's recovery goes on through (Dispatch wire 7.4.14). It
+    /// registers what the loss's own registration did, so it may go before the upload too.
+    async fn reregisters_after_key_change(&self, batch: Option<&Batch>) -> Result<bool, AppError> {
+        let Some(batch) = batch else {
+            return Ok(false);
+        };
+        let Some(mv) = self
+            .reader()
+            .get::<super::provider::MoveRecord>(super::provider::keys::MOVE)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if mv.step != super::provider::MoveStep::Switched
+            || mv.freeze.is_some()
+            || mv.batch.as_slice() != batch.body()
+        {
+            return Ok(false);
+        }
+        let left = self
+            .reader()
+            .get::<super::provider::GenerationRecord>(&super::provider::keys::generation(
+                mv.from_generation,
+            ))
+            .await?;
+        Ok(left.is_some_and(|left| left.origin == self.state.meta.origin))
     }
 
     /// Send the batches kept from earlier calls, oldest first, and commit their answers: in
