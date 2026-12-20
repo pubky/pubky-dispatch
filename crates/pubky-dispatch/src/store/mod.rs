@@ -251,6 +251,12 @@ pub enum StoreError {
     /// that holds its lock.
     #[error("another process serves this database: {0}")]
     InUse(String),
+    /// A migration this build has isn't applied to the database ([`Store::check_schema`]).
+    #[error(
+        "migration {0} has not been applied: migrate the database, or start with \
+         database.migrate_on_start"
+    )]
+    NotMigrated(i64),
 }
 
 /// PostgreSQL's code for a lock that wasn't free within `lock_timeout`.
@@ -469,6 +475,60 @@ impl Store {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// Check that the database has this build's schema: each of its migrations applied in
+    /// full, as this build has it, and none applied that it doesn't have. A service runs it at
+    /// every start, whether it migrated or not, so a database an earlier build made, whose
+    /// recorded migration this build edited, stops it before it serves rather than failing
+    /// each account request (docs/known-issues.md, "Stores and backups").
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Migrate`] naming a migration that was modified since it was applied,
+    /// was left partly applied, or that this build doesn't have; [`StoreError::NotMigrated`]
+    /// for one not applied yet; or the database's error.
+    pub async fn check_schema(&self) -> Result<(), StoreError> {
+        use sqlx::migrate::MigrateError;
+        let recorded: bool =
+            sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(StoreError::from_db)?;
+        let applied: Vec<(i64, bool, Vec<u8>)> = if recorded {
+            sqlx::query_as(
+                "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StoreError::from_db)?
+        } else {
+            Vec::new()
+        };
+        let ups = || {
+            MIGRATIONS
+                .iter()
+                .filter(|migration| !migration.migration_type.is_down_migration())
+        };
+        for (version, success, checksum) in &applied {
+            let Some(migration) = ups().find(|migration| migration.version == *version) else {
+                return Err(MigrateError::VersionMissing(*version).into());
+            };
+            if !success {
+                return Err(MigrateError::Dirty(*version).into());
+            }
+            if migration.checksum.as_ref() != checksum.as_slice() {
+                return Err(MigrateError::VersionMismatch(*version).into());
+            }
+        }
+        match ups().find(|migration| {
+            !applied
+                .iter()
+                .any(|(version, ..)| *version == migration.version)
+        }) {
+            Some(missing) => Err(StoreError::NotMigrated(missing.version)),
+            None => Ok(()),
+        }
     }
 
     /// Take `id`'s identity lock (the module's "One identity at a time"): a transaction
