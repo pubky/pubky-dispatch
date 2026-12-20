@@ -2111,6 +2111,14 @@ impl Signer {
             Some(bytes) => match self.open_backup(&bytes)? {
                 Some(found) => {
                     self.judge_backup(&found).await?;
+                    // A backup of the very version about to be backed up was written with the
+                    // identity key, and may hold a revocation or an earlier time the records
+                    // lack: they are kept before the write replaces it (Dispatch spec 12.8).
+                    let mark = self.state.newest_doc()?;
+                    if mark.is_some_and(|mark| mark.hash() == found.identity_doc.hash()) {
+                        self.keep_verified(restore::VerifiedCopies::of(None).and_backup(found))
+                            .await?;
+                    }
                     Ok(None)
                 }
                 None if self.state.newest.is_none() => {
@@ -2620,14 +2628,16 @@ impl Signer {
         // replays.
         //
         // A replay of its own recovery's version signs nothing more, but what the restore kept
-        // beyond that version must outlive it: the backup is written again before publication,
-        // with the revocations and their times it lists. An earlier time to distrust an app
+        // beyond that version must outlive it: the backup is written again, with the
+        // revocations and their times it lists, and that version is published only once it
+        // is, so a failed write leaves the older public copy in place. An earlier time to distrust an app
         // that version already removes is carried by no backup, only by a version: while the
         // records hold one, the version naming this install stays owed and is signed next.
         let replay = state.newest.as_ref().is_some_and(|n| n.doc == doc);
         if delivered.body().signer == state.install && (!replay || recovered) {
             if replay && state.owes_own_version {
                 state.backup_owed = true;
+                state.publish_after_backup = true;
                 state.owes_own_version = !revocation::earlier_picks(&state, &delivered).is_empty();
             } else {
                 state.owes_own_version = false;
@@ -3181,7 +3191,8 @@ impl Signer {
         if newest.published || self.state.managed_by.is_some() {
             return Ok(());
         }
-        // A take-over's first version waits for its backup (Dispatch wire 3.12).
+        // A take-over's first version waits for its backup (Dispatch wire 3.12), and so does
+        // a restore's replay of its own recovery's version (Dispatch wire 3.13).
         if self.state.publish_after_backup && self.state.backup_owed {
             return Ok(());
         }

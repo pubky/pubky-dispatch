@@ -1761,9 +1761,8 @@ impl Signer {
             }
             return Ok(());
         }
-        // Sealed before the check, so only the check's read comes before the write.
-        let backup = self.seal_backup(&newest.doc, newest.prev, &self.newest_account()?)?;
-        let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
+        // Sealed after the check, so what it keeps from a backup of the same version goes in;
+        // only the check's read comes before the write.
         let raised = match self.check_backup_write().await {
             Ok(raised) => raised,
             Err(SignerError::Homeserver(_) | SignerError::Dispatch(_)) => {
@@ -1776,6 +1775,8 @@ impl Signer {
             }
             Err(error) => return Err(error),
         };
+        let backup = self.seal_backup(&newest.doc, newest.prev, &self.newest_account()?)?;
+        let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
         let written = self
             .env
             .homeserver

@@ -59,7 +59,15 @@ async fn lost_with_an_app(
     world: &World,
     protocols: Protocols,
 ) -> (Signer, Arc<ScriptedDispatch>, Arc<Router>) {
-    let store = Arc::new(MemoryStore::new());
+    lost_with_an_app_in(world, protocols, Arc::new(MemoryStore::new())).await
+}
+
+/// [`lost_with_an_app`], its records in `store`.
+async fn lost_with_an_app_in(
+    world: &World,
+    protocols: Protocols,
+    store: Arc<MemoryStore>,
+) -> (Signer, Arc<ScriptedDispatch>, Arc<Router>) {
     let mut signer = Signer::create(
         world.env_with(store.clone(), protocols.clone()),
         world.keyring(),
@@ -6246,5 +6254,121 @@ async fn test_provider_loss_declared_again_keeps_what_a_backup_of_the_same_versi
             .map(|r| r.distrust_from),
         Some(picked),
         "the time the backup held"
+    );
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_in_place_from_its_own_recovery_publishes_after_its_backup() {
+    // The same settled replay, its backup write failing: the older `identity.json` stays
+    // published while the backup is owed, across a reopen, so the removals it shows aren't
+    // overwritten. Once the write goes through, the backup and the published version both
+    // hold them, and a new install restored from them does too (Dispatch wire 3.13).
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let (mut signer, service, router) = lost_with_an_app_in(&world, notes(), store.clone()).await;
+    let lost = signer.identity_doc().unwrap().unwrap();
+    service.fail_next(Fault::Error {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    let picked = world.clock.now_ms() - 5_000;
+    signer
+        .revoke(notes_app_id(), Some(picked), confirmed())
+        .await
+        .unwrap_err();
+    let unlisted = [0x0d; 16];
+    let mut body = lost.body().clone();
+    body.removed.push(pubky_dispatch_core::records::RemovedApp {
+        app_id: unlisted,
+        distrust_from: picked,
+    });
+    let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    *world.homeserver.failing_path.lock().unwrap() =
+        Some(pubky_dispatch_core::records::SIGNER_BACKUP_PATH.into());
+    let _ = signer.restore(confirmed()).await;
+    let _ = signer.resume().await;
+    assert_eq!(world.published().unwrap().hash(), older.hash());
+    drop(signer);
+    let mut signer = reopened(&world, store, &router, notes()).await;
+    let _ = signer.resume().await;
+    assert_eq!(world.published().unwrap().hash(), older.hash());
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let _ = signer.resume().await;
+    let _ = signer.resume().await;
+    let backup = world.backup();
+    assert!(backup.revoked_apps().contains(&notes_app_id()));
+    assert!(backup.revoked_apps().contains(&unlisted));
+    assert_eq!(
+        world.published().unwrap().hash(),
+        backup.identity_doc().hash()
+    );
+    drop(signer);
+    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
+    env.transport = router.clone();
+    let mut fresh = Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap();
+    let _ = fresh.resume().await;
+    assert!(fresh.complete_removals().await.unwrap());
+    let removed = service.identity_doc().unwrap().body().removed.clone();
+    assert_eq!(
+        removed
+            .iter()
+            .find(|r| r.app_id == notes_app_id())
+            .map(|r| r.distrust_from),
+        Some(picked)
+    );
+    assert!(world.backup().revoked_apps().contains(&unlisted));
+}
+
+#[tokio::test]
+async fn test_provider_loss_resumed_replay_of_its_own_recovery_keeps_what_the_backup_adds() {
+    // Restored in place from its recovery's backup, the replay goes unanswered. The backup is
+    // then found holding the same version with a revocation the records lack. Resumed, the
+    // replay wins; the backup written after it keeps that revocation, and so do the records
+    // (Dispatch spec 12.8, wire 3.13).
+    let world = World::new();
+    let (mut signer, service, _, _, refused) = refused_after_its_backup(&world).await;
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    let _ = signer.restore(confirmed()).await;
+    let held = world.backup();
+    let records = pubky_dispatch_core::records::SignerRecords::new(
+        pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
+        refused.clone(),
+        held.account_created(),
+        &[notes_app_id()],
+        held.certs(),
+        *held.limits(),
+        held.bundle_parts(),
+        held.prev(),
+    )
+    .unwrap();
+    let sealed = pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
+    world.homeserver.set(
+        pubky_dispatch_core::records::SIGNER_BACKUP_PATH,
+        serde_json::to_vec(&sealed).unwrap(),
+    );
+    let _ = signer.resume().await;
+    let _ = signer.resume().await;
+    assert!(world.backup().revoked_apps().contains(&notes_app_id()));
+    let _ = signer.complete_removals().await;
+    assert!(
+        service
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&notes_app_id())
+            .is_none(),
+        "the records kept the revocation"
     );
 }
