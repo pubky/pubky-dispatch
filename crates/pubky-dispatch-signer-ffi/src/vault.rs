@@ -124,7 +124,13 @@ fn take_seed(loaded: &mut [u8]) -> Result<IdentitySecret, VaultError> {
 /// The keyring a signer takes by value, over the host's vault (Dispatch spec 13.3). A vault
 /// read: call it on a blocking thread.
 pub(crate) fn native_keyring(vault: Box<dyn HostVault>) -> Result<IdentityKeyring, KeyError> {
-    IdentityKeyring::open(Arc::new(VaultAdapter(vault)))
+    IdentityKeyring::open(native_vault(vault))
+}
+
+/// The host's vault as the signer's, read only when the signer reads it: for a take-over,
+/// whose vault is empty until its first delivery has won (Dispatch wire 3.12).
+pub(crate) fn native_vault(vault: Box<dyn HostVault>) -> Arc<dyn SecretVault> {
+    Arc::new(VaultAdapter(vault))
 }
 
 /// Generate an identity, store it in an empty vault and verify it by reading it back
