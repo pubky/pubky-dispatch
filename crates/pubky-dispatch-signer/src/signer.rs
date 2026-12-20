@@ -2477,15 +2477,18 @@ impl Signer {
         // A recovery's version, the only delivery while one is declared: the new service's
         // account is the one served from here (Dispatch spec 12.6 step 1). Whether the end of
         // its staged admission is owed, the next `GET /apps` says, publication's check first.
-        if state.recovering {
+        let recovered = state.recovering;
+        if recovered {
             Self::recovered_in(&mut state, &delivered);
         }
-        // The one place a restore's owed version is settled: the version naming this install
-        // that it signed, newer than the records' newest, has won (Dispatch wire 3.13). A
-        // replay of the version the records were restored from settles nothing, even one
-        // naming this install, as an in-place restore of its own backup replays.
+        // The one place a restore's owed version is settled (Dispatch wire 3.13): a version
+        // naming this install that isn't the records' newest has won, the one it signed for
+        // it, or an earlier recovery version of its own a service took; or a recovery's
+        // version naming this install has won, replayed or not, as its own mid-recovery backup
+        // replays. The replay of an ordinary version restored settles nothing, even one naming
+        // this install, as an in-place restore of its own backup replays.
         let replay = state.newest.as_ref().is_some_and(|n| n.doc == doc);
-        if delivered.body().signer == state.install && !replay {
+        if delivered.body().signer == state.install && (!replay || recovered) {
             state.owes_own_version = false;
         }
         if let Some(at) = delivered_at {

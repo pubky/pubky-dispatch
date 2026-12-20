@@ -119,6 +119,7 @@ fn backup(
 struct Cell {
     world: World,
     signer: Signer,
+    store: Arc<MemoryStore>,
     base: u64,
     source: [u8; 16],
     a: [u8; 16],
@@ -129,11 +130,6 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
     let raised = matches!(cond, Cond::Alarm | Cond::Unconfirmed | Cond::Managed);
     if raised && !matches!(stop, Stop::Owed) {
         return Err("raising it takes a resume, which finishes the pending delivery first");
-    }
-    if matches!((kind, cond), (Kind::Fresh, Cond::Unconfirmed)) {
-        return Err(
-            "a new store reads the Dispatch before its own version only for a revocation the records hold, which it has none of",
-        );
     }
     let world = World::new();
     let (mut first, memory) = world.enrolled().await;
@@ -186,7 +182,7 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
             .await
             .unwrap_err();
     }
-    let mut signer = Signer::open(world.env(store), world.keyring())
+    let mut signer = Signer::open(world.env(store.clone()), world.keyring())
         .await
         .unwrap();
     let newest = signer.identity_doc().unwrap().unwrap();
@@ -215,7 +211,12 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
                 member: "identity".into(),
                 value: serde_json::Value::Null,
             });
-            let _ = signer.complete_removals().await;
+            // A new store holds no revocation yet: one asked for now reads the Dispatch.
+            if in_place {
+                let _ = signer.complete_removals().await;
+            } else {
+                let _ = signer.revoke(id, None, confirmed()).await;
+            }
             let alarm = signer
                 .alerts()
                 .iter()
@@ -239,18 +240,22 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
         }
         _ => {}
     }
+    // The own version's delivery is the first `PUT /identity`, after the replay with the
+    // backup ahead.
+    let after = usize::from(matches!(kind, Kind::OwnAhead));
     match stop {
         Stop::Owed => {}
         Stop::Pending => {
             world.dispatch.fail_next(DispatchFault::Unreachable {
                 path: "/identity".into(),
-                after: 0,
+                after,
             });
             let _ = signer.resume().await;
         }
         Stop::Lost => {
-            world.dispatch.fail_next(DispatchFault::LoseAnswer {
+            world.dispatch.fail_next(DispatchFault::LoseAnswerAfter {
                 path: "/identity".into(),
+                after,
             });
             let _ = signer.resume().await;
         }
@@ -274,6 +279,7 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
     Ok(Cell {
         world,
         signer,
+        store,
         base,
         source,
         a: id,
@@ -323,8 +329,28 @@ impl Cell {
         }
     }
 
-    /// Status, newest, the Dispatch's copy, the backup (with `r` when it revokes the first
-    /// app), the published copy, whether the Dispatch took that app's revocation, the error.
+    /// The saved flow's kind (`-` for none) and whether the version naming this install is
+    /// owed (`o`), as the store holds them.
+    fn saved(&self) -> String {
+        let ns = pubky_dispatch_signer::state::signer_namespace(&self.world.key.public());
+        let read = |key: &[u8]| {
+            self.store
+                .get(&ns, key)
+                .unwrap()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        };
+        let flow = read(b"flow")
+            .and_then(|flow| flow.as_object().and_then(|o| o.keys().next().cloned()))
+            .unwrap_or_else(|| "-".into());
+        let owed = read(b"state")
+            .and_then(|state| state.get("owes_own_version").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        format!("{flow}{}", if owed { "/o" } else { "" })
+    }
+
+    /// Status, the saved flow and owed version, newest, the Dispatch's copy, the backup (with
+    /// `r` when it revokes the first app), the published copy, whether the Dispatch took that
+    /// app's revocation, the error.
     fn state(&self, result: &Result<(), SignerError>) -> String {
         let status = match self.signer.status() {
             SignerStatus::Signing => "S".into(),
@@ -358,7 +384,8 @@ impl Cell {
             "n"
         };
         format!(
-            "{status} new={} disp={} bk={backup} pub={} rev={revoked} {}",
+            "{status} fl={} new={} disp={} bk={backup} pub={} rev={revoked} {}",
+            self.saved(),
             self.doc(self.signer.identity_doc().unwrap()),
             self.doc(self.world.dispatch.identity_doc()),
             self.doc(
@@ -422,424 +449,432 @@ async fn run(kind: Kind, stop: Stop, cond: Cond, call: Call) -> String {
 }
 
 /// The end state of every cell that can be built: status (`S` signing, `A` alarm, `M:` managed
-/// by), then the version and signer of the newest, the Dispatch's copy, the backup and the
+/// by), the saved flow (`-` for none, `/o` while the version naming the install is owed), then
+/// the version and signer of the newest, the Dispatch's copy, the backup and the
 /// published copy, relative to the version restored (`x`: removes the first app; `r`: the
 /// backup revokes it), whether the Dispatch took that app's revocation, and the call's answer.
 /// A cell that can't be built answers `skip:` and its reason, and has no entry.
 const EXPECTED: &str = "
-Fresh Owed None Resume => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Fresh Owed None ResumeAll => S new=1me disp=1me bk=1me pub=1me rev=n ok after 1
-Fresh Owed None RunDue => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Fresh Owed None CompleteRemovals => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed None SetRecordMaxAge => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed None DeclareProviderLoss => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed None CloseAccount => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed Alarm Resume => A new=0src disp=0src bk=0src pub=0src rev=n ok
-Fresh Owed Alarm ResumeAll => A new=0src disp=0src bk=0src pub=0src rev=n ok after 1
-Fresh Owed Alarm RunDue => A new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed Alarm CompleteRemovals => A new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed Alarm SetRecordMaxAge => A new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed Alarm DeclareProviderLoss => A new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed Alarm CloseAccount => A new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed ServiceDown Resume => S new=0src disp=0src bk=0src pub=0src rev=n Dispatch
-Fresh Owed ServiceDown ResumeAll => S new=0src disp=0src bk=0src pub=0src rev=n Dispatch after 1
-Fresh Owed ServiceDown RunDue => S new=0src disp=0src bk=0src pub=0src rev=n Dispatch
-Fresh Owed ServiceDown CompleteRemovals => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed ServiceDown SetRecordMaxAge => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed ServiceDown DeclareProviderLoss => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed ServiceDown CloseAccount => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed HomeserverDown Resume => S new=0src disp=0src bk=0src pub=0src rev=n Homeserver
-Fresh Owed HomeserverDown ResumeAll => S new=0src disp=0src bk=0src pub=0src rev=n Homeserver after 1
-Fresh Owed HomeserverDown RunDue => S new=0src disp=0src bk=0src pub=0src rev=n Homeserver
-Fresh Owed HomeserverDown CompleteRemovals => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed HomeserverDown SetRecordMaxAge => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed HomeserverDown DeclareProviderLoss => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed HomeserverDown CloseAccount => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Owed Managed Resume => M:tkr new=0src disp=1tkr bk=1tkr pub=0src rev=n ok
-Fresh Owed Managed ResumeAll => M:tkr new=0src disp=1tkr bk=1tkr pub=0src rev=n ok after 1
-Fresh Owed Managed RunDue => M:tkr new=0src disp=1tkr bk=1tkr pub=0src rev=n NotNamed:tkr
-Fresh Owed Managed CompleteRemovals => M:tkr new=0src disp=1tkr bk=1tkr pub=0src rev=n NotNamed:tkr
-Fresh Owed Managed SetRecordMaxAge => M:tkr new=0src disp=1tkr bk=1tkr pub=0src rev=n NotNamed:tkr
-Fresh Owed Managed DeclareProviderLoss => M:tkr new=0src disp=1tkr bk=1tkr pub=0src rev=n NotNamed:tkr
-Fresh Owed Managed CloseAccount => M:tkr new=0src disp=1tkr bk=1tkr pub=0src rev=n NotNamed:tkr
-Fresh Owed Revocation Resume => S new=1me disp=1me bk=1mer pub=1me rev=n ok
-Fresh Owed Revocation ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
-Fresh Owed Revocation RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Fresh Owed Revocation CompleteRemovals => S new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
-Fresh Owed Revocation SetRecordMaxAge => S new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
-Fresh Owed Revocation DeclareProviderLoss => S new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
-Fresh Owed Revocation CloseAccount => S new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
-Fresh Pending None Resume => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Fresh Pending None ResumeAll => S new=1me disp=1me bk=1me pub=1me rev=n ok after 1
-Fresh Pending None RunDue => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Fresh Pending None CompleteRemovals => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending None SetRecordMaxAge => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending None DeclareProviderLoss => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending None CloseAccount => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending ServiceDown Resume => S new=0src disp=0src bk=0src pub=0src rev=n Dispatch
-Fresh Pending ServiceDown ResumeAll => S new=0src disp=0src bk=0src pub=0src rev=n Dispatch after 1
-Fresh Pending ServiceDown RunDue => S new=0src disp=0src bk=0src pub=0src rev=n Dispatch
-Fresh Pending ServiceDown CompleteRemovals => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending ServiceDown SetRecordMaxAge => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending ServiceDown DeclareProviderLoss => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending ServiceDown CloseAccount => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending HomeserverDown Resume => S new=1me disp=1me bk=0src pub=0src rev=n Homeserver
-Fresh Pending HomeserverDown ResumeAll => S new=1me disp=1me bk=0src pub=0src rev=n Homeserver after 1
-Fresh Pending HomeserverDown RunDue => S new=1me disp=1me bk=0src pub=0src rev=n Homeserver
-Fresh Pending HomeserverDown CompleteRemovals => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending HomeserverDown SetRecordMaxAge => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending HomeserverDown DeclareProviderLoss => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending HomeserverDown CloseAccount => S new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
-Fresh Pending Revocation Resume => S new=1me disp=1me bk=1mer pub=1me rev=n ok
-Fresh Pending Revocation ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
-Fresh Pending Revocation RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Fresh Pending Revocation CompleteRemovals => S new=0src disp=0src bk=0srcr pub=0src rev=y FlowInProgress
-Fresh Pending Revocation SetRecordMaxAge => S new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
-Fresh Pending Revocation DeclareProviderLoss => S new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
-Fresh Pending Revocation CloseAccount => S new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
-Fresh Lost None Resume => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Fresh Lost None ResumeAll => S new=1me disp=1me bk=1me pub=1me rev=n ok after 1
-Fresh Lost None RunDue => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Fresh Lost None CompleteRemovals => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost None SetRecordMaxAge => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost None DeclareProviderLoss => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost None CloseAccount => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost ServiceDown Resume => S new=0src disp=1me bk=0src pub=0src rev=n Dispatch
-Fresh Lost ServiceDown ResumeAll => S new=0src disp=1me bk=0src pub=0src rev=n Dispatch after 1
-Fresh Lost ServiceDown RunDue => S new=0src disp=1me bk=0src pub=0src rev=n Dispatch
-Fresh Lost ServiceDown CompleteRemovals => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost ServiceDown SetRecordMaxAge => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost ServiceDown DeclareProviderLoss => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost ServiceDown CloseAccount => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost HomeserverDown Resume => S new=1me disp=1me bk=0src pub=0src rev=n Homeserver
-Fresh Lost HomeserverDown ResumeAll => S new=1me disp=1me bk=0src pub=0src rev=n Homeserver after 1
-Fresh Lost HomeserverDown RunDue => S new=1me disp=1me bk=0src pub=0src rev=n Homeserver
-Fresh Lost HomeserverDown CompleteRemovals => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost HomeserverDown SetRecordMaxAge => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost HomeserverDown DeclareProviderLoss => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost HomeserverDown CloseAccount => S new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
-Fresh Lost Revocation Resume => S new=1me disp=1me bk=1mer pub=1me rev=n ok
-Fresh Lost Revocation ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
-Fresh Lost Revocation RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Fresh Lost Revocation CompleteRemovals => S new=0src disp=1me bk=0srcr pub=0src rev=y FlowInProgress
-Fresh Lost Revocation SetRecordMaxAge => S new=0src disp=1me bk=0srcr pub=0src rev=n FlowInProgress
-Fresh Lost Revocation DeclareProviderLoss => S new=0src disp=1me bk=0srcr pub=0src rev=n FlowInProgress
-Fresh Lost Revocation CloseAccount => S new=0src disp=1me bk=0srcr pub=0src rev=n FlowInProgress
-Own Owed None Resume => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Own Owed None ResumeAll => S new=1me disp=1me bk=1me pub=1me rev=n ok after 1
-Own Owed None RunDue => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Own Owed None CompleteRemovals => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed None SetRecordMaxAge => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed None DeclareProviderLoss => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed None CloseAccount => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed Alarm Resume => A new=0me disp=0me bk=0me pub=0me rev=n ok
-Own Owed Alarm ResumeAll => A new=0me disp=0me bk=0me pub=0me rev=n ok after 1
-Own Owed Alarm RunDue => A new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed Alarm CompleteRemovals => A new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed Alarm SetRecordMaxAge => A new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed Alarm DeclareProviderLoss => A new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed Alarm CloseAccount => A new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed Unconfirmed Resume => S new=1me disp=1me bk=1mer pub=1me rev=y ok
-Own Owed Unconfirmed ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=y ok after 1
-Own Owed Unconfirmed RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Own Owed Unconfirmed CompleteRemovals => S new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
-Own Owed Unconfirmed SetRecordMaxAge => A new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
-Own Owed Unconfirmed DeclareProviderLoss => A new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
-Own Owed Unconfirmed CloseAccount => A new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
-Own Owed ServiceDown Resume => S new=0me disp=0me bk=0me pub=0me rev=n Dispatch
-Own Owed ServiceDown ResumeAll => S new=0me disp=0me bk=0me pub=0me rev=n Dispatch after 1
-Own Owed ServiceDown RunDue => S new=0me disp=0me bk=0me pub=0me rev=n Dispatch
-Own Owed ServiceDown CompleteRemovals => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed ServiceDown SetRecordMaxAge => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed ServiceDown DeclareProviderLoss => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed ServiceDown CloseAccount => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed HomeserverDown Resume => S new=0me disp=0me bk=0me pub=0me rev=n Homeserver
-Own Owed HomeserverDown ResumeAll => S new=0me disp=0me bk=0me pub=0me rev=n Homeserver after 1
-Own Owed HomeserverDown RunDue => S new=0me disp=0me bk=0me pub=0me rev=n Homeserver
-Own Owed HomeserverDown CompleteRemovals => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed HomeserverDown SetRecordMaxAge => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed HomeserverDown DeclareProviderLoss => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed HomeserverDown CloseAccount => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed Managed Resume => M:tkr new=0me disp=1tkr bk=1tkr pub=0me rev=n ok
-Own Owed Managed ResumeAll => M:tkr new=0me disp=1tkr bk=1tkr pub=0me rev=n ok after 1
-Own Owed Managed RunDue => M:tkr new=0me disp=1tkr bk=1tkr pub=0me rev=n NotNamed:tkr
-Own Owed Managed CompleteRemovals => M:tkr new=0me disp=1tkr bk=1tkr pub=0me rev=n NotNamed:tkr
-Own Owed Managed SetRecordMaxAge => M:tkr new=0me disp=1tkr bk=1tkr pub=0me rev=n NotNamed:tkr
-Own Owed Managed DeclareProviderLoss => M:tkr new=0me disp=1tkr bk=1tkr pub=0me rev=n NotNamed:tkr
-Own Owed Managed CloseAccount => M:tkr new=0me disp=1tkr bk=1tkr pub=0me rev=n NotNamed:tkr
-Own Owed Revocation Resume => S new=1me disp=1me bk=1mer pub=1me rev=n ok
-Own Owed Revocation ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
-Own Owed Revocation RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Own Owed Revocation CompleteRemovals => S new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
-Own Owed Revocation SetRecordMaxAge => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed Revocation DeclareProviderLoss => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Owed Revocation CloseAccount => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending None Resume => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Own Pending None ResumeAll => S new=1me disp=1me bk=1me pub=1me rev=n ok after 1
-Own Pending None RunDue => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Own Pending None CompleteRemovals => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending None SetRecordMaxAge => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending None DeclareProviderLoss => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending None CloseAccount => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending ServiceDown Resume => S new=0me disp=0me bk=0me pub=0me rev=n Dispatch
-Own Pending ServiceDown ResumeAll => S new=0me disp=0me bk=0me pub=0me rev=n Dispatch after 1
-Own Pending ServiceDown RunDue => S new=0me disp=0me bk=0me pub=0me rev=n Dispatch
-Own Pending ServiceDown CompleteRemovals => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending ServiceDown SetRecordMaxAge => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending ServiceDown DeclareProviderLoss => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending ServiceDown CloseAccount => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending HomeserverDown Resume => S new=1me disp=1me bk=0me pub=0me rev=n Homeserver
-Own Pending HomeserverDown ResumeAll => S new=1me disp=1me bk=0me pub=0me rev=n Homeserver after 1
-Own Pending HomeserverDown RunDue => S new=1me disp=1me bk=0me pub=0me rev=n Homeserver
-Own Pending HomeserverDown CompleteRemovals => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending HomeserverDown SetRecordMaxAge => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending HomeserverDown DeclareProviderLoss => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending HomeserverDown CloseAccount => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending Revocation Resume => S new=1me disp=1me bk=1mer pub=1me rev=n ok
-Own Pending Revocation ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
-Own Pending Revocation RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Own Pending Revocation CompleteRemovals => S new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
-Own Pending Revocation SetRecordMaxAge => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending Revocation DeclareProviderLoss => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Pending Revocation CloseAccount => S new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Lost None Resume => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Own Lost None ResumeAll => S new=1me disp=1me bk=1me pub=1me rev=n ok after 1
-Own Lost None RunDue => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Own Lost None CompleteRemovals => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost None SetRecordMaxAge => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost None DeclareProviderLoss => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost None CloseAccount => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost ServiceDown Resume => S new=0me disp=1me bk=0me pub=0me rev=n Dispatch
-Own Lost ServiceDown ResumeAll => S new=0me disp=1me bk=0me pub=0me rev=n Dispatch after 1
-Own Lost ServiceDown RunDue => S new=0me disp=1me bk=0me pub=0me rev=n Dispatch
-Own Lost ServiceDown CompleteRemovals => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost ServiceDown SetRecordMaxAge => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost ServiceDown DeclareProviderLoss => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost ServiceDown CloseAccount => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost HomeserverDown Resume => S new=1me disp=1me bk=0me pub=0me rev=n Homeserver
-Own Lost HomeserverDown ResumeAll => S new=1me disp=1me bk=0me pub=0me rev=n Homeserver after 1
-Own Lost HomeserverDown RunDue => S new=1me disp=1me bk=0me pub=0me rev=n Homeserver
-Own Lost HomeserverDown CompleteRemovals => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost HomeserverDown SetRecordMaxAge => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost HomeserverDown DeclareProviderLoss => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost HomeserverDown CloseAccount => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost Revocation Resume => S new=1me disp=1me bk=1mer pub=1me rev=n ok
-Own Lost Revocation ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
-Own Lost Revocation RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Own Lost Revocation CompleteRemovals => S new=0me disp=1me bk=0me pub=0me rev=y FlowInProgress
-Own Lost Revocation SetRecordMaxAge => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost Revocation DeclareProviderLoss => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-Own Lost Revocation CloseAccount => S new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
-OwnAhead Owed None Resume => S new=2me disp=2me bk=2me pub=2me rev=n ok
-OwnAhead Owed None ResumeAll => S new=2me disp=2me bk=2me pub=2me rev=n ok after 1
-OwnAhead Owed None RunDue => S new=2me disp=2me bk=2me pub=2me rev=n ok
-OwnAhead Owed None CompleteRemovals => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed None SetRecordMaxAge => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed None DeclareProviderLoss => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed None CloseAccount => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed Alarm Resume => A new=1me disp=1me bk=1me pub=0me rev=n ok
-OwnAhead Owed Alarm ResumeAll => A new=1me disp=1me bk=1me pub=0me rev=n ok after 1
-OwnAhead Owed Alarm RunDue => A new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed Alarm CompleteRemovals => A new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed Alarm SetRecordMaxAge => A new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed Alarm DeclareProviderLoss => A new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed Alarm CloseAccount => A new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed Unconfirmed Resume => A new=1me disp=0me bk=1me pub=0me rev=y Alarm
-OwnAhead Owed Unconfirmed ResumeAll => A new=1me disp=0me bk=1me pub=0me rev=y ok after 2
-OwnAhead Owed Unconfirmed RunDue => A new=1me disp=0me bk=1me pub=0me rev=y Alarm
-OwnAhead Owed Unconfirmed CompleteRemovals => A new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
-OwnAhead Owed Unconfirmed SetRecordMaxAge => A new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
-OwnAhead Owed Unconfirmed DeclareProviderLoss => A new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
-OwnAhead Owed Unconfirmed CloseAccount => A new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
-OwnAhead Owed ServiceDown Resume => S new=1me disp=0me bk=1me pub=0me rev=n Dispatch
-OwnAhead Owed ServiceDown ResumeAll => S new=1me disp=0me bk=1me pub=0me rev=n Dispatch after 1
-OwnAhead Owed ServiceDown RunDue => S new=1me disp=0me bk=1me pub=0me rev=n Dispatch
-OwnAhead Owed ServiceDown CompleteRemovals => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed ServiceDown SetRecordMaxAge => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed ServiceDown DeclareProviderLoss => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed ServiceDown CloseAccount => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed HomeserverDown Resume => S new=1me disp=1me bk=1me pub=0me rev=n Homeserver
-OwnAhead Owed HomeserverDown ResumeAll => S new=1me disp=1me bk=1me pub=0me rev=n Homeserver after 1
-OwnAhead Owed HomeserverDown RunDue => S new=1me disp=1me bk=1me pub=0me rev=n Homeserver
-OwnAhead Owed HomeserverDown CompleteRemovals => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed HomeserverDown SetRecordMaxAge => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed HomeserverDown DeclareProviderLoss => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed HomeserverDown CloseAccount => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed Managed Resume => M:tkr new=2tkr disp=2tkr bk=2tkr pub=0me rev=n ok
-OwnAhead Owed Managed ResumeAll => M:tkr new=2tkr disp=2tkr bk=2tkr pub=0me rev=n ok after 1
-OwnAhead Owed Managed RunDue => M:tkr new=2tkr disp=2tkr bk=2tkr pub=0me rev=n NotNamed:tkr
-OwnAhead Owed Managed CompleteRemovals => M:tkr new=2tkr disp=2tkr bk=2tkr pub=0me rev=n NotNamed:tkr
-OwnAhead Owed Managed SetRecordMaxAge => M:tkr new=2tkr disp=2tkr bk=2tkr pub=0me rev=n NotNamed:tkr
-OwnAhead Owed Managed DeclareProviderLoss => M:tkr new=2tkr disp=2tkr bk=2tkr pub=0me rev=n NotNamed:tkr
-OwnAhead Owed Managed CloseAccount => M:tkr new=2tkr disp=2tkr bk=2tkr pub=0me rev=n NotNamed:tkr
-OwnAhead Owed Revocation Resume => S new=2me disp=2me bk=2mer pub=2me rev=n ok
-OwnAhead Owed Revocation ResumeAll => S new=2me disp=2me bk=2mer pub=2me rev=n ok after 1
-OwnAhead Owed Revocation RunDue => S new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok
-OwnAhead Owed Revocation CompleteRemovals => A new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
-OwnAhead Owed Revocation SetRecordMaxAge => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed Revocation DeclareProviderLoss => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Owed Revocation CloseAccount => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending None Resume => S new=2me disp=2me bk=2me pub=2me rev=n ok
-OwnAhead Pending None ResumeAll => S new=2me disp=2me bk=2me pub=2me rev=n ok after 1
-OwnAhead Pending None RunDue => S new=2me disp=2me bk=2me pub=2me rev=n ok
-OwnAhead Pending None CompleteRemovals => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending None SetRecordMaxAge => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending None DeclareProviderLoss => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending None CloseAccount => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending ServiceDown Resume => S new=1me disp=0me bk=1me pub=0me rev=n Dispatch
-OwnAhead Pending ServiceDown ResumeAll => S new=1me disp=0me bk=1me pub=0me rev=n Dispatch after 1
-OwnAhead Pending ServiceDown RunDue => S new=1me disp=0me bk=1me pub=0me rev=n Dispatch
-OwnAhead Pending ServiceDown CompleteRemovals => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending ServiceDown SetRecordMaxAge => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending ServiceDown DeclareProviderLoss => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending ServiceDown CloseAccount => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending HomeserverDown Resume => S new=1me disp=1me bk=1me pub=0me rev=n Homeserver
-OwnAhead Pending HomeserverDown ResumeAll => S new=1me disp=1me bk=1me pub=0me rev=n Homeserver after 1
-OwnAhead Pending HomeserverDown RunDue => S new=1me disp=1me bk=1me pub=0me rev=n Homeserver
-OwnAhead Pending HomeserverDown CompleteRemovals => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending HomeserverDown SetRecordMaxAge => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending HomeserverDown DeclareProviderLoss => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending HomeserverDown CloseAccount => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending Revocation Resume => S new=2me disp=2me bk=2mer pub=2me rev=n ok
-OwnAhead Pending Revocation ResumeAll => S new=2me disp=2me bk=2mer pub=2me rev=n ok after 1
-OwnAhead Pending Revocation RunDue => S new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok
-OwnAhead Pending Revocation CompleteRemovals => A new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
-OwnAhead Pending Revocation SetRecordMaxAge => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending Revocation DeclareProviderLoss => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Pending Revocation CloseAccount => S new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost None Resume => S new=2me disp=2me bk=2me pub=2me rev=n ok
-OwnAhead Lost None ResumeAll => S new=2me disp=2me bk=2me pub=2me rev=n ok after 1
-OwnAhead Lost None RunDue => S new=2me disp=2me bk=2me pub=2me rev=n ok
-OwnAhead Lost None CompleteRemovals => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost None SetRecordMaxAge => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost None DeclareProviderLoss => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost None CloseAccount => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost ServiceDown Resume => S new=1me disp=1me bk=1me pub=0me rev=n Dispatch
-OwnAhead Lost ServiceDown ResumeAll => S new=1me disp=1me bk=1me pub=0me rev=n Dispatch after 1
-OwnAhead Lost ServiceDown RunDue => S new=1me disp=1me bk=1me pub=0me rev=n Dispatch
-OwnAhead Lost ServiceDown CompleteRemovals => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost ServiceDown SetRecordMaxAge => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost ServiceDown DeclareProviderLoss => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost ServiceDown CloseAccount => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost HomeserverDown Resume => S new=1me disp=1me bk=1me pub=0me rev=n Homeserver
-OwnAhead Lost HomeserverDown ResumeAll => S new=1me disp=1me bk=1me pub=0me rev=n Homeserver after 1
-OwnAhead Lost HomeserverDown RunDue => S new=1me disp=1me bk=1me pub=0me rev=n Homeserver
-OwnAhead Lost HomeserverDown CompleteRemovals => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost HomeserverDown SetRecordMaxAge => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost HomeserverDown DeclareProviderLoss => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost HomeserverDown CloseAccount => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost Revocation Resume => S new=2me disp=2me bk=2mer pub=2me rev=n ok
-OwnAhead Lost Revocation ResumeAll => S new=2me disp=2me bk=2mer pub=2me rev=n ok after 1
-OwnAhead Lost Revocation RunDue => S new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok
-OwnAhead Lost Revocation CompleteRemovals => S new=1me disp=1me bk=1me pub=0me rev=y FlowInProgress
-OwnAhead Lost Revocation SetRecordMaxAge => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost Revocation DeclareProviderLoss => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Lost Revocation CloseAccount => S new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-Other Owed None Resume => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Other Owed None ResumeAll => S new=1me disp=1me bk=1me pub=1me rev=n ok after 1
-Other Owed None RunDue => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Other Owed None CompleteRemovals => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed None SetRecordMaxAge => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed None DeclareProviderLoss => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed None CloseAccount => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed Alarm Resume => A new=0oth disp=0oth bk=0oth pub=-1me rev=n ok
-Other Owed Alarm ResumeAll => A new=0oth disp=0oth bk=0oth pub=-1me rev=n ok after 1
-Other Owed Alarm RunDue => A new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed Alarm CompleteRemovals => A new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed Alarm SetRecordMaxAge => A new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed Alarm DeclareProviderLoss => A new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed Alarm CloseAccount => A new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed Unconfirmed Resume => S new=1me disp=1me bk=1mer pub=1me rev=y ok
-Other Owed Unconfirmed ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=y ok after 1
-Other Owed Unconfirmed RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Other Owed Unconfirmed CompleteRemovals => S new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
-Other Owed Unconfirmed SetRecordMaxAge => A new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
-Other Owed Unconfirmed DeclareProviderLoss => A new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
-Other Owed Unconfirmed CloseAccount => A new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
-Other Owed ServiceDown Resume => S new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch
-Other Owed ServiceDown ResumeAll => S new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch after 1
-Other Owed ServiceDown RunDue => S new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch
-Other Owed ServiceDown CompleteRemovals => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed ServiceDown SetRecordMaxAge => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed ServiceDown DeclareProviderLoss => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed ServiceDown CloseAccount => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed HomeserverDown Resume => S new=0oth disp=0oth bk=0oth pub=-1me rev=n Homeserver
-Other Owed HomeserverDown ResumeAll => S new=0oth disp=0oth bk=0oth pub=-1me rev=n Homeserver after 1
-Other Owed HomeserverDown RunDue => S new=0oth disp=0oth bk=0oth pub=-1me rev=n Homeserver
-Other Owed HomeserverDown CompleteRemovals => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed HomeserverDown SetRecordMaxAge => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed HomeserverDown DeclareProviderLoss => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed HomeserverDown CloseAccount => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed Managed Resume => M:tkr new=0oth disp=1tkr bk=1tkr pub=-1me rev=n ok
-Other Owed Managed ResumeAll => M:tkr new=0oth disp=1tkr bk=1tkr pub=-1me rev=n ok after 1
-Other Owed Managed RunDue => M:tkr new=0oth disp=1tkr bk=1tkr pub=-1me rev=n NotNamed:tkr
-Other Owed Managed CompleteRemovals => M:tkr new=0oth disp=1tkr bk=1tkr pub=-1me rev=n NotNamed:tkr
-Other Owed Managed SetRecordMaxAge => M:tkr new=0oth disp=1tkr bk=1tkr pub=-1me rev=n NotNamed:tkr
-Other Owed Managed DeclareProviderLoss => M:tkr new=0oth disp=1tkr bk=1tkr pub=-1me rev=n NotNamed:tkr
-Other Owed Managed CloseAccount => M:tkr new=0oth disp=1tkr bk=1tkr pub=-1me rev=n NotNamed:tkr
-Other Owed Revocation Resume => S new=1me disp=1me bk=1mer pub=1me rev=n ok
-Other Owed Revocation ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
-Other Owed Revocation RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Other Owed Revocation CompleteRemovals => S new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
-Other Owed Revocation SetRecordMaxAge => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed Revocation DeclareProviderLoss => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Owed Revocation CloseAccount => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending None Resume => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Other Pending None ResumeAll => S new=1me disp=1me bk=1me pub=1me rev=n ok after 1
-Other Pending None RunDue => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Other Pending None CompleteRemovals => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending None SetRecordMaxAge => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending None DeclareProviderLoss => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending None CloseAccount => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending ServiceDown Resume => S new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch
-Other Pending ServiceDown ResumeAll => S new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch after 1
-Other Pending ServiceDown RunDue => S new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch
-Other Pending ServiceDown CompleteRemovals => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending ServiceDown SetRecordMaxAge => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending ServiceDown DeclareProviderLoss => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending ServiceDown CloseAccount => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending HomeserverDown Resume => S new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver
-Other Pending HomeserverDown ResumeAll => S new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver after 1
-Other Pending HomeserverDown RunDue => S new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver
-Other Pending HomeserverDown CompleteRemovals => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending HomeserverDown SetRecordMaxAge => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending HomeserverDown DeclareProviderLoss => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending HomeserverDown CloseAccount => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending Revocation Resume => S new=1me disp=1me bk=1mer pub=1me rev=n ok
-Other Pending Revocation ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
-Other Pending Revocation RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Other Pending Revocation CompleteRemovals => S new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
-Other Pending Revocation SetRecordMaxAge => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending Revocation DeclareProviderLoss => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Pending Revocation CloseAccount => S new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost None Resume => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Other Lost None ResumeAll => S new=1me disp=1me bk=1me pub=1me rev=n ok after 1
-Other Lost None RunDue => S new=1me disp=1me bk=1me pub=1me rev=n ok
-Other Lost None CompleteRemovals => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost None SetRecordMaxAge => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost None DeclareProviderLoss => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost None CloseAccount => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost ServiceDown Resume => S new=0oth disp=1me bk=0oth pub=-1me rev=n Dispatch
-Other Lost ServiceDown ResumeAll => S new=0oth disp=1me bk=0oth pub=-1me rev=n Dispatch after 1
-Other Lost ServiceDown RunDue => S new=0oth disp=1me bk=0oth pub=-1me rev=n Dispatch
-Other Lost ServiceDown CompleteRemovals => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost ServiceDown SetRecordMaxAge => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost ServiceDown DeclareProviderLoss => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost ServiceDown CloseAccount => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost HomeserverDown Resume => S new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver
-Other Lost HomeserverDown ResumeAll => S new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver after 1
-Other Lost HomeserverDown RunDue => S new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver
-Other Lost HomeserverDown CompleteRemovals => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost HomeserverDown SetRecordMaxAge => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost HomeserverDown DeclareProviderLoss => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost HomeserverDown CloseAccount => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost Revocation Resume => S new=1me disp=1me bk=1mer pub=1me rev=n ok
-Other Lost Revocation ResumeAll => S new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
-Other Lost Revocation RunDue => S new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
-Other Lost Revocation CompleteRemovals => S new=0oth disp=1me bk=0oth pub=-1me rev=y FlowInProgress
-Other Lost Revocation SetRecordMaxAge => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost Revocation DeclareProviderLoss => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
-Other Lost Revocation CloseAccount => S new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Fresh Owed None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Fresh Owed None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Fresh Owed None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Fresh Owed None CompleteRemovals => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed None SetRecordMaxAge => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed None DeclareProviderLoss => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed None CloseAccount => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed Alarm Resume => A fl=-/o new=0src disp=0src bk=0src pub=0src rev=n ok
+Fresh Owed Alarm ResumeAll => A fl=-/o new=0src disp=0src bk=0src pub=0src rev=n ok after 1
+Fresh Owed Alarm RunDue => A fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed Alarm CompleteRemovals => A fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed Alarm SetRecordMaxAge => A fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed Alarm DeclareProviderLoss => A fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed Alarm CloseAccount => A fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed Unconfirmed Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=y ok
+Fresh Owed Unconfirmed ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=y ok after 1
+Fresh Owed Unconfirmed RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Fresh Owed Unconfirmed CompleteRemovals => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=y FlowInProgress
+Fresh Owed Unconfirmed SetRecordMaxAge => A fl=-/o new=0src disp=0src bk=0src pub=0src rev=y FlowInProgress
+Fresh Owed Unconfirmed DeclareProviderLoss => A fl=-/o new=0src disp=0src bk=0src pub=0src rev=y FlowInProgress
+Fresh Owed Unconfirmed CloseAccount => A fl=-/o new=0src disp=0src bk=0src pub=0src rev=y FlowInProgress
+Fresh Owed ServiceDown Resume => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch
+Fresh Owed ServiceDown ResumeAll => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch after 1
+Fresh Owed ServiceDown RunDue => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch
+Fresh Owed ServiceDown CompleteRemovals => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed ServiceDown SetRecordMaxAge => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed ServiceDown DeclareProviderLoss => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed ServiceDown CloseAccount => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed HomeserverDown Resume => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n Homeserver
+Fresh Owed HomeserverDown ResumeAll => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n Homeserver after 1
+Fresh Owed HomeserverDown RunDue => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n Homeserver
+Fresh Owed HomeserverDown CompleteRemovals => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed HomeserverDown SetRecordMaxAge => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed HomeserverDown DeclareProviderLoss => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed HomeserverDown CloseAccount => S fl=-/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Owed Managed Resume => M:tkr fl=-/o new=0src disp=1tkr bk=1tkr pub=0src rev=n ok
+Fresh Owed Managed ResumeAll => M:tkr fl=-/o new=0src disp=1tkr bk=1tkr pub=0src rev=n ok after 1
+Fresh Owed Managed RunDue => M:tkr fl=-/o new=0src disp=1tkr bk=1tkr pub=0src rev=n NotNamed:tkr
+Fresh Owed Managed CompleteRemovals => M:tkr fl=-/o new=0src disp=1tkr bk=1tkr pub=0src rev=n NotNamed:tkr
+Fresh Owed Managed SetRecordMaxAge => M:tkr fl=-/o new=0src disp=1tkr bk=1tkr pub=0src rev=n NotNamed:tkr
+Fresh Owed Managed DeclareProviderLoss => M:tkr fl=-/o new=0src disp=1tkr bk=1tkr pub=0src rev=n NotNamed:tkr
+Fresh Owed Managed CloseAccount => M:tkr fl=-/o new=0src disp=1tkr bk=1tkr pub=0src rev=n NotNamed:tkr
+Fresh Owed Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Fresh Owed Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Fresh Owed Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Fresh Owed Revocation CompleteRemovals => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Owed Revocation SetRecordMaxAge => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Owed Revocation DeclareProviderLoss => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Owed Revocation CloseAccount => S fl=-/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Pending None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Fresh Pending None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Fresh Pending None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Fresh Pending None CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending None SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending None DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending None CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending ServiceDown Resume => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch
+Fresh Pending ServiceDown ResumeAll => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch after 1
+Fresh Pending ServiceDown RunDue => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch
+Fresh Pending ServiceDown CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending ServiceDown CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending HomeserverDown Resume => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver
+Fresh Pending HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver after 1
+Fresh Pending HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver
+Fresh Pending HomeserverDown CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending HomeserverDown CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Pending Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Fresh Pending Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Fresh Pending Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Fresh Pending Revocation CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=y FlowInProgress
+Fresh Pending Revocation SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Pending Revocation DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Pending Revocation CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Lost None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Fresh Lost None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Fresh Lost None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Fresh Lost None CompleteRemovals => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost None SetRecordMaxAge => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost None DeclareProviderLoss => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost None CloseAccount => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost ServiceDown Resume => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n Dispatch
+Fresh Lost ServiceDown ResumeAll => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n Dispatch after 1
+Fresh Lost ServiceDown RunDue => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n Dispatch
+Fresh Lost ServiceDown CompleteRemovals => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost ServiceDown CloseAccount => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost HomeserverDown Resume => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver
+Fresh Lost HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver after 1
+Fresh Lost HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver
+Fresh Lost HomeserverDown CompleteRemovals => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost HomeserverDown CloseAccount => S fl=Deliver/o new=0src disp=1me bk=0src pub=0src rev=n FlowInProgress
+Fresh Lost Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Fresh Lost Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Fresh Lost Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Fresh Lost Revocation CompleteRemovals => S fl=Deliver/o new=0src disp=1me bk=0srcr pub=0src rev=y FlowInProgress
+Fresh Lost Revocation SetRecordMaxAge => S fl=Deliver/o new=0src disp=1me bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Lost Revocation DeclareProviderLoss => S fl=Deliver/o new=0src disp=1me bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Lost Revocation CloseAccount => S fl=Deliver/o new=0src disp=1me bk=0srcr pub=0src rev=n FlowInProgress
+Own Owed None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Own Owed None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Own Owed None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Own Owed None CompleteRemovals => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed None SetRecordMaxAge => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed None DeclareProviderLoss => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed None CloseAccount => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed Alarm Resume => A fl=-/o new=0me disp=0me bk=0me pub=0me rev=n ok
+Own Owed Alarm ResumeAll => A fl=-/o new=0me disp=0me bk=0me pub=0me rev=n ok after 1
+Own Owed Alarm RunDue => A fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed Alarm CompleteRemovals => A fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed Alarm SetRecordMaxAge => A fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed Alarm DeclareProviderLoss => A fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed Alarm CloseAccount => A fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed Unconfirmed Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=y ok
+Own Owed Unconfirmed ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=y ok after 1
+Own Owed Unconfirmed RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Own Owed Unconfirmed CompleteRemovals => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
+Own Owed Unconfirmed SetRecordMaxAge => A fl=-/o new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
+Own Owed Unconfirmed DeclareProviderLoss => A fl=-/o new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
+Own Owed Unconfirmed CloseAccount => A fl=-/o new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
+Own Owed ServiceDown Resume => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch
+Own Owed ServiceDown ResumeAll => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch after 1
+Own Owed ServiceDown RunDue => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch
+Own Owed ServiceDown CompleteRemovals => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed ServiceDown SetRecordMaxAge => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed ServiceDown DeclareProviderLoss => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed ServiceDown CloseAccount => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed HomeserverDown Resume => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n Homeserver
+Own Owed HomeserverDown ResumeAll => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n Homeserver after 1
+Own Owed HomeserverDown RunDue => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n Homeserver
+Own Owed HomeserverDown CompleteRemovals => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed HomeserverDown SetRecordMaxAge => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed HomeserverDown DeclareProviderLoss => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed HomeserverDown CloseAccount => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed Managed Resume => M:tkr fl=-/o new=0me disp=1tkr bk=1tkr pub=0me rev=n ok
+Own Owed Managed ResumeAll => M:tkr fl=-/o new=0me disp=1tkr bk=1tkr pub=0me rev=n ok after 1
+Own Owed Managed RunDue => M:tkr fl=-/o new=0me disp=1tkr bk=1tkr pub=0me rev=n NotNamed:tkr
+Own Owed Managed CompleteRemovals => M:tkr fl=-/o new=0me disp=1tkr bk=1tkr pub=0me rev=n NotNamed:tkr
+Own Owed Managed SetRecordMaxAge => M:tkr fl=-/o new=0me disp=1tkr bk=1tkr pub=0me rev=n NotNamed:tkr
+Own Owed Managed DeclareProviderLoss => M:tkr fl=-/o new=0me disp=1tkr bk=1tkr pub=0me rev=n NotNamed:tkr
+Own Owed Managed CloseAccount => M:tkr fl=-/o new=0me disp=1tkr bk=1tkr pub=0me rev=n NotNamed:tkr
+Own Owed Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Own Owed Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Own Owed Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Own Owed Revocation CompleteRemovals => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
+Own Owed Revocation SetRecordMaxAge => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed Revocation DeclareProviderLoss => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Owed Revocation CloseAccount => S fl=-/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Own Pending None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Own Pending None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Own Pending None CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending None SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending None DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending None CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending ServiceDown Resume => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch
+Own Pending ServiceDown ResumeAll => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch after 1
+Own Pending ServiceDown RunDue => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch
+Own Pending ServiceDown CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending ServiceDown CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending HomeserverDown Resume => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver
+Own Pending HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver after 1
+Own Pending HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver
+Own Pending HomeserverDown CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending HomeserverDown CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Own Pending Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Own Pending Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Own Pending Revocation CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
+Own Pending Revocation SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending Revocation DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Pending Revocation CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Lost None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Own Lost None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Own Lost None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Own Lost None CompleteRemovals => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost None SetRecordMaxAge => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost None DeclareProviderLoss => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost None CloseAccount => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost ServiceDown Resume => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n Dispatch
+Own Lost ServiceDown ResumeAll => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n Dispatch after 1
+Own Lost ServiceDown RunDue => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n Dispatch
+Own Lost ServiceDown CompleteRemovals => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost ServiceDown CloseAccount => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost HomeserverDown Resume => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver
+Own Lost HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver after 1
+Own Lost HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver
+Own Lost HomeserverDown CompleteRemovals => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost HomeserverDown CloseAccount => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Own Lost Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Own Lost Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Own Lost Revocation CompleteRemovals => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=y FlowInProgress
+Own Lost Revocation SetRecordMaxAge => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost Revocation DeclareProviderLoss => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+Own Lost Revocation CloseAccount => S fl=Deliver/o new=0me disp=1me bk=0me pub=0me rev=n FlowInProgress
+OwnAhead Owed None Resume => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
+OwnAhead Owed None ResumeAll => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok after 1
+OwnAhead Owed None RunDue => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
+OwnAhead Owed None CompleteRemovals => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed None SetRecordMaxAge => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed None DeclareProviderLoss => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed None CloseAccount => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed Alarm Resume => A fl=-/o new=1me disp=1me bk=1me pub=0me rev=n ok
+OwnAhead Owed Alarm ResumeAll => A fl=-/o new=1me disp=1me bk=1me pub=0me rev=n ok after 1
+OwnAhead Owed Alarm RunDue => A fl=-/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed Alarm CompleteRemovals => A fl=-/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed Alarm SetRecordMaxAge => A fl=-/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed Alarm DeclareProviderLoss => A fl=-/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed Alarm CloseAccount => A fl=-/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed Unconfirmed Resume => A fl=-/o new=1me disp=0me bk=1me pub=0me rev=y Alarm
+OwnAhead Owed Unconfirmed ResumeAll => A fl=-/o new=1me disp=0me bk=1me pub=0me rev=y ok after 2
+OwnAhead Owed Unconfirmed RunDue => A fl=-/o new=1me disp=0me bk=1me pub=0me rev=y Alarm
+OwnAhead Owed Unconfirmed CompleteRemovals => A fl=-/o new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
+OwnAhead Owed Unconfirmed SetRecordMaxAge => A fl=-/o new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
+OwnAhead Owed Unconfirmed DeclareProviderLoss => A fl=-/o new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
+OwnAhead Owed Unconfirmed CloseAccount => A fl=-/o new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
+OwnAhead Owed ServiceDown Resume => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n Dispatch
+OwnAhead Owed ServiceDown ResumeAll => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n Dispatch after 1
+OwnAhead Owed ServiceDown RunDue => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n Dispatch
+OwnAhead Owed ServiceDown CompleteRemovals => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed ServiceDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed ServiceDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed ServiceDown CloseAccount => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed HomeserverDown Resume => S fl=-/o new=1me disp=1me bk=1me pub=0me rev=n Homeserver
+OwnAhead Owed HomeserverDown ResumeAll => S fl=-/o new=1me disp=1me bk=1me pub=0me rev=n Homeserver after 1
+OwnAhead Owed HomeserverDown RunDue => S fl=-/o new=1me disp=1me bk=1me pub=0me rev=n Homeserver
+OwnAhead Owed HomeserverDown CompleteRemovals => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed HomeserverDown CloseAccount => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed Managed Resume => M:tkr fl=-/o new=2tkr disp=2tkr bk=2tkr pub=0me rev=n ok
+OwnAhead Owed Managed ResumeAll => M:tkr fl=-/o new=2tkr disp=2tkr bk=2tkr pub=0me rev=n ok after 1
+OwnAhead Owed Managed RunDue => M:tkr fl=-/o new=2tkr disp=2tkr bk=2tkr pub=0me rev=n NotNamed:tkr
+OwnAhead Owed Managed CompleteRemovals => M:tkr fl=-/o new=2tkr disp=2tkr bk=2tkr pub=0me rev=n NotNamed:tkr
+OwnAhead Owed Managed SetRecordMaxAge => M:tkr fl=-/o new=2tkr disp=2tkr bk=2tkr pub=0me rev=n NotNamed:tkr
+OwnAhead Owed Managed DeclareProviderLoss => M:tkr fl=-/o new=2tkr disp=2tkr bk=2tkr pub=0me rev=n NotNamed:tkr
+OwnAhead Owed Managed CloseAccount => M:tkr fl=-/o new=2tkr disp=2tkr bk=2tkr pub=0me rev=n NotNamed:tkr
+OwnAhead Owed Revocation Resume => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok
+OwnAhead Owed Revocation ResumeAll => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok after 1
+OwnAhead Owed Revocation RunDue => S fl=- new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok
+OwnAhead Owed Revocation CompleteRemovals => A fl=-/o new=1me disp=0me bk=1me pub=0me rev=y FlowInProgress
+OwnAhead Owed Revocation SetRecordMaxAge => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed Revocation DeclareProviderLoss => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Owed Revocation CloseAccount => S fl=Deliver/o new=1me disp=0me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending None Resume => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
+OwnAhead Pending None ResumeAll => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok after 1
+OwnAhead Pending None RunDue => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
+OwnAhead Pending None CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending None SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending None DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending None CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending ServiceDown Resume => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch
+OwnAhead Pending ServiceDown ResumeAll => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch after 1
+OwnAhead Pending ServiceDown RunDue => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch
+OwnAhead Pending ServiceDown CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending ServiceDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending ServiceDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending ServiceDown CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending HomeserverDown Resume => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver
+OwnAhead Pending HomeserverDown ResumeAll => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver after 1
+OwnAhead Pending HomeserverDown RunDue => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver
+OwnAhead Pending HomeserverDown CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending HomeserverDown CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending Revocation Resume => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok
+OwnAhead Pending Revocation ResumeAll => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok after 1
+OwnAhead Pending Revocation RunDue => S fl=- new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok
+OwnAhead Pending Revocation CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=y FlowInProgress
+OwnAhead Pending Revocation SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending Revocation DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Pending Revocation CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost None Resume => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
+OwnAhead Lost None ResumeAll => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok after 1
+OwnAhead Lost None RunDue => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
+OwnAhead Lost None CompleteRemovals => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost None SetRecordMaxAge => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost None DeclareProviderLoss => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost None CloseAccount => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost ServiceDown Resume => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n Dispatch
+OwnAhead Lost ServiceDown ResumeAll => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n Dispatch after 1
+OwnAhead Lost ServiceDown RunDue => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n Dispatch
+OwnAhead Lost ServiceDown CompleteRemovals => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost ServiceDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost ServiceDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost ServiceDown CloseAccount => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost HomeserverDown Resume => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver
+OwnAhead Lost HomeserverDown ResumeAll => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver after 1
+OwnAhead Lost HomeserverDown RunDue => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver
+OwnAhead Lost HomeserverDown CompleteRemovals => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost HomeserverDown CloseAccount => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost Revocation Resume => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok
+OwnAhead Lost Revocation ResumeAll => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok after 1
+OwnAhead Lost Revocation RunDue => S fl=- new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok
+OwnAhead Lost Revocation CompleteRemovals => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=y FlowInProgress
+OwnAhead Lost Revocation SetRecordMaxAge => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost Revocation DeclareProviderLoss => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Lost Revocation CloseAccount => S fl=Deliver/o new=1me disp=2me bk=1me pub=0me rev=n FlowInProgress
+Other Owed None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Other Owed None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Other Owed None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Other Owed None CompleteRemovals => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed None SetRecordMaxAge => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed None DeclareProviderLoss => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed None CloseAccount => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed Alarm Resume => A fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n ok
+Other Owed Alarm ResumeAll => A fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n ok after 1
+Other Owed Alarm RunDue => A fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed Alarm CompleteRemovals => A fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed Alarm SetRecordMaxAge => A fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed Alarm DeclareProviderLoss => A fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed Alarm CloseAccount => A fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed Unconfirmed Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=y ok
+Other Owed Unconfirmed ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=y ok after 1
+Other Owed Unconfirmed RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Other Owed Unconfirmed CompleteRemovals => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
+Other Owed Unconfirmed SetRecordMaxAge => A fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
+Other Owed Unconfirmed DeclareProviderLoss => A fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
+Other Owed Unconfirmed CloseAccount => A fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
+Other Owed ServiceDown Resume => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch
+Other Owed ServiceDown ResumeAll => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch after 1
+Other Owed ServiceDown RunDue => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch
+Other Owed ServiceDown CompleteRemovals => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed ServiceDown SetRecordMaxAge => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed ServiceDown DeclareProviderLoss => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed ServiceDown CloseAccount => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed HomeserverDown Resume => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Homeserver
+Other Owed HomeserverDown ResumeAll => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Homeserver after 1
+Other Owed HomeserverDown RunDue => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Homeserver
+Other Owed HomeserverDown CompleteRemovals => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed HomeserverDown SetRecordMaxAge => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed HomeserverDown DeclareProviderLoss => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed HomeserverDown CloseAccount => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed Managed Resume => M:tkr fl=-/o new=0oth disp=1tkr bk=1tkr pub=-1me rev=n ok
+Other Owed Managed ResumeAll => M:tkr fl=-/o new=0oth disp=1tkr bk=1tkr pub=-1me rev=n ok after 1
+Other Owed Managed RunDue => M:tkr fl=-/o new=0oth disp=1tkr bk=1tkr pub=-1me rev=n NotNamed:tkr
+Other Owed Managed CompleteRemovals => M:tkr fl=-/o new=0oth disp=1tkr bk=1tkr pub=-1me rev=n NotNamed:tkr
+Other Owed Managed SetRecordMaxAge => M:tkr fl=-/o new=0oth disp=1tkr bk=1tkr pub=-1me rev=n NotNamed:tkr
+Other Owed Managed DeclareProviderLoss => M:tkr fl=-/o new=0oth disp=1tkr bk=1tkr pub=-1me rev=n NotNamed:tkr
+Other Owed Managed CloseAccount => M:tkr fl=-/o new=0oth disp=1tkr bk=1tkr pub=-1me rev=n NotNamed:tkr
+Other Owed Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Other Owed Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Other Owed Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Other Owed Revocation CompleteRemovals => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
+Other Owed Revocation SetRecordMaxAge => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed Revocation DeclareProviderLoss => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Owed Revocation CloseAccount => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Other Pending None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Other Pending None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Other Pending None CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending None SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending None DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending None CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending ServiceDown Resume => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch
+Other Pending ServiceDown ResumeAll => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch after 1
+Other Pending ServiceDown RunDue => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch
+Other Pending ServiceDown CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending ServiceDown CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending HomeserverDown Resume => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver
+Other Pending HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver after 1
+Other Pending HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver
+Other Pending HomeserverDown CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending HomeserverDown CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Other Pending Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Other Pending Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Other Pending Revocation CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
+Other Pending Revocation SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending Revocation DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Pending Revocation CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Other Lost None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Other Lost None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Other Lost None CompleteRemovals => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost None SetRecordMaxAge => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost None DeclareProviderLoss => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost None CloseAccount => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost ServiceDown Resume => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n Dispatch
+Other Lost ServiceDown ResumeAll => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n Dispatch after 1
+Other Lost ServiceDown RunDue => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n Dispatch
+Other Lost ServiceDown CompleteRemovals => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost ServiceDown CloseAccount => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost HomeserverDown Resume => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver
+Other Lost HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver after 1
+Other Lost HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver
+Other Lost HomeserverDown CompleteRemovals => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost HomeserverDown CloseAccount => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Other Lost Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Other Lost Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Other Lost Revocation CompleteRemovals => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=y FlowInProgress
+Other Lost Revocation SetRecordMaxAge => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost Revocation DeclareProviderLoss => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
+Other Lost Revocation CloseAccount => S fl=Deliver/o new=0oth disp=1me bk=0oth pub=-1me rev=n FlowInProgress
 ";
 
 #[tokio::test]

@@ -5871,3 +5871,114 @@ async fn test_provider_loss_restored_and_stopped_under_an_alarm_at_a_dead_servic
     drop(signer);
     recovered_with_the_key_at_the_third_service(&world, store, &router).await;
 }
+
+#[tokio::test]
+async fn test_provider_loss_restored_in_place_revokes_after_its_replay_while_the_backup_is_unreadable()
+ {
+    // As above, up to the in-place restore of the install's own mid-recovery backup, whose
+    // replay at the new service fails. Resumed with the signer backup unreadable, the new
+    // service takes the replay, the install's own recovery version, which settles the
+    // restore as it did before; the revocation then reaches the new service before
+    // anything else, the unreadable backup notwithstanding (Dispatch spec 12.6 step 1, wire
+    // 3.13).
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::with_keys(
+        AppKeys::from_secrets([3; 32], [4; 32]),
+        &["notes"],
+        None,
+        [9; 32],
+    );
+    world.approve(&mut signer, &app).await;
+    let other = App::with_keys(
+        AppKeys::from_secrets([5; 32], [6; 32]),
+        &["notes"],
+        None,
+        [10; 32],
+    );
+    world.approve(&mut signer, &other).await;
+    let id = app.keys.app_id_bytes();
+    world.dispatch.fail_next(Fault::Error {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    let revoked_at = world.dispatch.app(&id).revoked_at.unwrap();
+    assert_eq!(picked_distrust(&signer, id), None);
+    drop(signer);
+    let (service, router) = new_service(&world);
+    router.remove(DISPATCH_ORIGIN);
+    let mut signer = reopened(&world, store, &router, notes()).await;
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    assert!(world.backup().identity_doc().body().recovery_from.is_some());
+    service.fail_next(Fault::Error {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.resume().await.unwrap_err();
+    assert_eq!(
+        signer.status(),
+        SignerStatus::RecoveryRefused {
+            origin: NEW_ORIGIN.into()
+        }
+    );
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.restore(confirmed()).await.unwrap();
+    assert_eq!(picked_distrust(&signer, id), Some(revoked_at));
+    assert!(signer.alerts().contains(&Alert::RevocationPending {
+        app_id: id,
+        at_dispatch: false,
+    }));
+    *world.homeserver.failing_read_path.lock().unwrap() =
+        Some(pubky_dispatch_core::records::SIGNER_BACKUP_PATH.to_owned());
+    let _ = signer.resume().await;
+    *world.homeserver.failing_read_path.lock().unwrap() = None;
+    assert!(service.app(&id).revoked_at.is_some());
+    let held = service.identity_doc().unwrap();
+    assert!(held.body().recovery_from.is_some());
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_from_a_mid_recovery_backup_ends_named_at_each_stop() {
+    // The restore of a recovery's version the new service took, from another install's
+    // backup, with a revocation pending, stopped after its first commit; then, for each stop
+    // point, `resume` until it settles: owed, the own version's delivery unanswered, and its
+    // answer lost. Each ends with the revocation at the new service, the install's own
+    // version held there and in the backup, and the install named (Dispatch spec 12.6 step 1,
+    // 12.8, wire 3.13).
+    for stop in ["owed", "pending", "lost"] {
+        let world = World::new();
+        let (mut signer, _, service, _) = stopped_before_its_own_version_with_store(&world).await;
+        match stop {
+            "pending" => service.fail_next(Fault::Unreachable {
+                path: "/identity".into(),
+                after: 0,
+            }),
+            "lost" => service.fail_next(Fault::LoseAnswer {
+                path: "/identity".into(),
+            }),
+            _ => {}
+        }
+        for _ in 0..3 {
+            let _ = signer.resume().await;
+        }
+        assert_eq!(signer.status(), SignerStatus::Signing, "{stop}");
+        let own = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(own.body().signer, signer.install_id(), "{stop}");
+        assert_eq!(service.identity_doc().unwrap().hash(), own.hash(), "{stop}");
+        assert_eq!(world.backup().identity_doc().hash(), own.hash(), "{stop}");
+        assert!(service.app(&notes_app_id()).revoked_at.is_some(), "{stop}");
+    }
+}
