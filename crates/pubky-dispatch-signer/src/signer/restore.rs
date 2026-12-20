@@ -1205,15 +1205,19 @@ impl Signer {
         {
             for removed in &doc.body().removed {
                 let app = removed.app_id;
-                if held.listed_cert(&app).is_some()
-                    && !state.revoking.iter().any(|r| r.app_id == app)
-                {
-                    state.revoking.push(Revoking {
+                if held.listed_cert(&app).is_none() {
+                    continue;
+                }
+                // One the records hold already is owed there again too: whatever a service
+                // answered for it before, this copy still lists the app.
+                match state.revoking.iter_mut().find(|r| r.app_id == app) {
+                    Some(revoking) => revoking.owed_again_at_service(),
+                    None => state.revoking.push(Revoking {
                         app_id: app,
                         distrust_from: None,
                         revoked_at: None,
                         taken_at: None,
-                    });
+                    }),
                 }
             }
         }

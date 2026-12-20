@@ -267,3 +267,50 @@ async fn test_overwrite_backup_stopped_after_keeping_writes_what_it_kept() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_overwrite_revocation_forgotten_keeps_no_time_while_its_retry_fails() {
+    // The service took `a`'s revocation, with a time, but refused the version removing it
+    // for good. The service then forgets the revocation and serves `a` again. While sending
+    // it again fails, no version removes `a` on the time the service answered before: the
+    // time it no longer shows doesn't count as the service's. Once the service takes it
+    // again, the version removing `a` goes, from the earlier of the two times (Dispatch spec
+    // 12.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, b) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    let first = world.dispatch.app(&id).revoked_at.unwrap();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert!(held.listed_cert(&id).is_some());
+    world.dispatch.forget_removal(id);
+    world.clock.advance_ms(60_000);
+    for _ in 0..2 {
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/revoke".into(),
+            after: 0,
+        });
+        let _ = signer.run_due().await;
+        assert!(
+            world
+                .dispatch
+                .identity_doc()
+                .unwrap()
+                .listed_cert(&id)
+                .is_some(),
+            "a version removed `a` while the service serves it"
+        );
+    }
+    signer.run_due().await.unwrap();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert!(held.listed_cert(&id).is_none());
+    assert!(held.listed_cert(&b.keys.app_id_bytes()).is_some());
+    let removed = held.body().removed.iter().find(|r| r.app_id == id).unwrap();
+    assert!(removed.distrust_from <= first);
+}

@@ -592,6 +592,27 @@ impl Signer {
                 !(self.state.revocation_taken(app) && timed) || served(app)
             })
             .collect();
+        // An app the service shows present and current serves as if it never took the
+        // revocation: what it answered before no longer holds, and is cleared before the
+        // revocation is sent again, so a retry that fails leaves no time a removal would
+        // count as the service's ([`crate::state::Revoking::owed_again_at_service`]).
+        let shown_current = |app: &[u8; 16]| {
+            statuses
+                .as_ref()
+                .and_then(|all| all.iter().find(|s| &s.app_id == app))
+                .is_some_and(|s| s.current)
+        };
+        let mut state = self.state.clone();
+        for revoking in state
+            .revoking
+            .iter_mut()
+            .filter(|r| pending.contains(&r.app_id) && shown_current(&r.app_id))
+        {
+            revoking.owed_again_at_service();
+        }
+        if state.revoking != self.state.revoking {
+            self.commit(state, self.flow.clone()).await?;
+        }
         self.revoke_each(&named, &pending).await
     }
 

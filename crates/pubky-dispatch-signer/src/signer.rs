@@ -3370,16 +3370,16 @@ impl Signer {
                     .await?,
             )
         };
-        // A recovery's version, the one version delivered while an alarm may be held, waits
-        // for the user to clear it, as a publication over another body does (Dispatch spec 12.6
-        // step 1): only the Dispatch's alarms go with the lost service.
-        if !already && gate::held_alarm(&self.state).is_some() {
-            return Ok(());
-        }
         // A restored install publishes nothing before its own version: the version it was
         // restored from is another install's, and its own follows once signing may go on
         // (Dispatch spec 12.8, wire 3.13). The copy above is kept already.
         if !already && self.state.owes_own_version {
+            return Ok(());
+        }
+        // A recovery's version, the one version delivered while an alarm may be held, waits
+        // for the user to clear it, as a publication over another body does (Dispatch spec 12.6
+        // step 1): only the Dispatch's alarms go with the lost service.
+        if !already && gate::held_alarm(&self.state).is_some() {
             return Ok(());
         }
         if let Some(kept) = kept {
