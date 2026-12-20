@@ -1494,56 +1494,56 @@ Own Signed None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok aft
 Own Signed None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
 Own Signed None CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
 Own Signed None SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Signed None DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed None DeclareProviderLoss => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
 Own Signed None CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
 Own Signed ServiceDown Resume => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch
 Own Signed ServiceDown ResumeAll => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch after 1
 Own Signed ServiceDown RunDue => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch
 Own Signed ServiceDown CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
 Own Signed ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Signed ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed ServiceDown DeclareProviderLoss => Recovering fl=Recover/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch
 Own Signed ServiceDown CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
 Own Signed HomeserverDown Resume => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver
 Own Signed HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver after 1
 Own Signed HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver
 Own Signed HomeserverDown CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
 Own Signed HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Signed HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Homeserver
 Own Signed HomeserverDown CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
 Own Signed Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
 Own Signed Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
 Own Signed Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
 Own Signed Revocation CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
 Own Signed Revocation SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
-Own Signed Revocation DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed Revocation DeclareProviderLoss => S fl=- new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok
 Own Signed Revocation CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
 OwnAhead Signed None Resume => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
 OwnAhead Signed None ResumeAll => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok after 1
 OwnAhead Signed None RunDue => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
 OwnAhead Signed None CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
 OwnAhead Signed None SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Signed None DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed None DeclareProviderLoss => S fl=- new=3me disp=3me bk=3me pub=3me rev=n ok
 OwnAhead Signed None CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
 OwnAhead Signed ServiceDown Resume => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch
 OwnAhead Signed ServiceDown ResumeAll => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch after 1
 OwnAhead Signed ServiceDown RunDue => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch
 OwnAhead Signed ServiceDown CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
 OwnAhead Signed ServiceDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Signed ServiceDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed ServiceDown DeclareProviderLoss => Recovering fl=Recover/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch
 OwnAhead Signed ServiceDown CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
 OwnAhead Signed HomeserverDown Resume => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver
 OwnAhead Signed HomeserverDown ResumeAll => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver after 1
 OwnAhead Signed HomeserverDown RunDue => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver
 OwnAhead Signed HomeserverDown CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
 OwnAhead Signed HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Signed HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Homeserver
 OwnAhead Signed HomeserverDown CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
 OwnAhead Signed Revocation Resume => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok
 OwnAhead Signed Revocation ResumeAll => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok after 1
 OwnAhead Signed Revocation RunDue => S fl=- new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok
 OwnAhead Signed Revocation CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=y FlowInProgress
 OwnAhead Signed Revocation SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
-OwnAhead Signed Revocation DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed Revocation DeclareProviderLoss => S fl=- new=4mex disp=4mex bk=4mexr pub=4mex rev=y ok
 OwnAhead Signed Revocation CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
 Other Signed None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
 Other Signed None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
