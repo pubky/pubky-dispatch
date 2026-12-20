@@ -486,7 +486,6 @@ fn confirm_rotation(
     expected.version = successor.version();
     expected.data_epoch = epoch;
     let rotation = Rotation::of(predecessor, successor);
-    let removal = rotation == Rotation::Removal;
     match rotation {
         Rotation::Correction => {
             // It sends no keys, so the epoch kept must be the one the keys sent show: at
@@ -555,7 +554,14 @@ fn confirm_rotation(
         }
     }
     Signer::apply_earlier_distrust(state, &mut expected);
-    if removal {
+    // Sized as it was signed: every rotation's version is signed leaving a removal its room,
+    // and the one decision of whether it is sized as a removal is taken again on what it was
+    // built from (Dispatch wire 3.3).
+    if super::sized_as_removal(
+        predecessor.body(),
+        &expected,
+        super::SizeCheck::LeaveRemovalRoom,
+    ) {
         expected = Signer::select_removal_entries(state, expected, predecessor.hash())?;
     }
     let next_epoch = if rotation == Rotation::Correction {
@@ -630,7 +636,7 @@ fn confirm_rotation(
         }
         // Approval lists the app before it joins. The removal sends no rotation bundle
         // to an app for which the service has never taken a record (wire 3.5, 7.4.12).
-        if removal && status.record_cert.is_none() {
+        if rotation == Rotation::Removal && status.record_cert.is_none() {
             if status.record_at.is_some()
                 || status.last_seen.is_some()
                 || status.full_bundle_requested.is_some()

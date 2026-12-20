@@ -6504,7 +6504,7 @@ async fn test_provider_loss_declared_again_over_an_enrollment_keeps_a_tombstone_
     drop(signer);
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
-    let mut signer = reopened(&world, store, &router, notes()).await;
+    let mut signer = reopened(&world, store.clone(), &router, notes()).await;
     service.fail_next(Fault::Unreachable {
         path: "/enroll".into(),
         after: 0,
@@ -6534,6 +6534,28 @@ async fn test_provider_loss_declared_again_over_an_enrollment_keeps_a_tombstone_
         serde_json::to_vec(&sealed).unwrap(),
     );
     let third = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
+    // Stopped after the backup is read: the App ID it adds waits for the enrollment that
+    // replaces this one, its tombstone and its record's deletion check alike.
+    *world.homeserver.failing_read_path.lock().unwrap() = Some(IDENTITY_PATH.to_owned());
+    signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    *world.homeserver.failing_read_path.lock().unwrap() = None;
+    let state: serde_json::Value = serde_json::from_slice(
+        &pubky_dispatch_client::store::StateStore::get(
+            &*store,
+            &pubky_dispatch_signer::state::signer_namespace(&world.key.public()),
+            b"state",
+        )
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    for member in ["tombstones", "deletion_checks"] {
+        let ids: Vec<[u8; 16]> = serde_json::from_value(state[member].clone()).unwrap();
+        assert!(!ids.contains(&added), "{member}");
+    }
     let recovered = signer
         .declare_provider_loss(THIRD_ORIGIN, confirmed())
         .await
