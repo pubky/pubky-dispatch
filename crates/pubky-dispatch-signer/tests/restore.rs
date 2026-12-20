@@ -1277,7 +1277,9 @@ async fn test_restore_refused_next_version_leaves_the_source_signing() {
     // A new install restores, and the Dispatch refuses its next version for good: its mark is
     // still the source install's document, which the source's backup holds. That backup is
     // the mark itself, not a losing delivery's, so the restoring install stops as an install
-    // that isn't named, and never writes over the source's backup.
+    // that isn't named, and never writes over the source's backup. It ends so from the
+    // refusal itself: with that backup gone later, it still signs nothing and writes no
+    // backup of the source's document (Dispatch spec 4.3, wire 3.13).
     let world = World::new();
     let (mut old, _) = world.enrolled().await;
     // Past the first version, so the source's backup builds on one.
@@ -1307,6 +1309,22 @@ async fn test_restore_refused_next_version_leaves_the_source_signing() {
         SignerError::NotNamed { install: source }
     );
     assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH).unwrap(), held);
+    world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH);
+    assert_eq!(
+        restoring.set_record_max_age(Some(60)).await.unwrap_err(),
+        SignerError::NotNamed { install: source }
+    );
+    let _ = restoring.resume().await;
+    assert!(world.homeserver.file(SIGNER_BACKUP_PATH).is_none());
+    assert_eq!(
+        restoring.status(),
+        SignerStatus::ManagedBy { install: source }
+    );
 }
 
 #[tokio::test]
@@ -3139,5 +3157,100 @@ async fn test_restore_stopped_keeps_a_removal_read_while_an_alarm_holds_signing(
             .removed
             .iter()
             .any(|r| r.app_id == id)
+    );
+}
+
+#[tokio::test]
+async fn test_restore_stopped_under_an_alarm_stays_named_with_a_record_deletion_owed() {
+    // An older copy the identity key signed, the Homeserver's, removes `a`; the backup's
+    // newer version, another install's, carries `a` neither listed nor removed, and `a`'s
+    // record is still on the Homeserver. The restore stops after its first commit, owing that
+    // record's deletion check, and an alarm is raised before the install signs its own
+    // version. Resumed while the alarm is held, it does nothing more: the backup it was
+    // restored from doesn't mark it as managed by its source. Once the user clears the
+    // alarm, it signs its own version (Dispatch spec 12.8, wire 3.13).
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+    let world = World::new();
+    let (mut old, _) = world.enrolled().await;
+    let (a, b) = two_joined(&world, &mut old).await;
+    let id = a.keys.app_id_bytes();
+    let record = app_record_path(&id);
+    let removing = old.revoke(id, None, confirmed()).await.unwrap();
+    drop(old);
+    let mut body = removing.body().clone();
+    body.version += 1;
+    body.signer = [7; 16];
+    body.removed.retain(|removed| removed.app_id != id);
+    let purged = IdentityDoc::sign(&world.key, body).unwrap();
+    world.dispatch.deliver_identity(&purged).unwrap();
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        backup_of(&world, &purged, &[], &[&b], &[]),
+    );
+    let removing_bytes = serde_json::to_vec(removing.signed()).unwrap();
+    world.homeserver.set(IDENTITY_PATH, removing_bytes.clone());
+    world.homeserver.set(&record, b"a's record".to_vec());
+    let memory = Arc::new(MemoryStore::new());
+    let faulty: Arc<dyn StateStore> =
+        Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(1)));
+    Signer::restore_new(world.env(faulty), world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    let mut body = purged.body().clone();
+    body.record_max_age = Some(11);
+    let other = IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(other.signed()).unwrap());
+    signer.resume().await.unwrap_err();
+    let alarm = Alert::Equivocation {
+        source: pubky_dispatch_signer::Source::Homeserver,
+        version: purged.version(),
+    };
+    assert!(signer.alerts().contains(&alarm), "{:?}", signer.alerts());
+    world.homeserver.set(IDENTITY_PATH, removing_bytes);
+    let _ = signer.resume().await;
+    assert_eq!(signer.status(), SignerStatus::Alarm);
+    signer
+        .clear_alert(&occurrence(&signer, &alarm))
+        .await
+        .unwrap();
+    signer.resume().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let own = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(own.body().signer, signer.install_id());
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), own.hash());
+}
+
+#[tokio::test]
+async fn test_restore_stopped_keeps_its_own_version_when_the_answer_is_lost() {
+    // The stopped restore resumes from `run_due`, keeps the revocation of `a` the backup at
+    // its version gained, and signs its own version, which the Dispatch takes with its
+    // answer lost. The revocation tried after the failed resume doesn't take the backup it
+    // was restored from for a take-over: the install that won stays named, and the next
+    // resume confirms its version and removes `a` (Dispatch spec 12.2, 12.8, wire 3.13).
+    let world = World::new();
+    let (memory, b, removal) = stopped_with_a_revocation_in_the_backup(&world, false).await;
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer.run_due().await.unwrap_err();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert_eq!(held.body().signer, signer.install_id());
+    assert!(
+        !matches!(signer.status(), SignerStatus::ManagedBy { .. }),
+        "{:?}",
+        signer.status()
+    );
+    signs_its_own_version(&world, &mut signer, removal, &b).await;
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().version(),
+        held.version() + 1
     );
 }

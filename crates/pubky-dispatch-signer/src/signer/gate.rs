@@ -122,12 +122,13 @@ pub(crate) fn signing_key(
 }
 
 /// Why the records `state` sign nothing yet but the version naming this install, if so: a
-/// restore, or a restore's recovery a service took, left that version owed (Dispatch wire
-/// 3.13), and the copies it judges name the install it was restored from, so nothing that
-/// builds on them as this install's own may go out first. Until [`own_version_key`] has
-/// signed it and its delivery has won, nothing else is signed, sealed, declared or erased
-/// ([`Refusal::FlowInProgress`]: [`crate::Signer::resume`] signs it). A revocation still goes,
-/// as a request that signs nothing new. During a recovery, [`recovery_refusal`] decides.
+/// restore, a restore's recovery a service took, or a recovery with the key alone in place
+/// left that version owed (Dispatch wire 3.13), and the copies it judges name the install it
+/// was restored from, so nothing that builds on them as this install's own may go out first.
+/// From then until a delivery of a version naming this install has won, which alone settles
+/// it, nothing else is signed, sealed, declared or erased ([`Refusal::FlowInProgress`]:
+/// [`crate::Signer::resume`] signs that version, or finishes its delivery). A revocation still
+/// goes, as a request that signs nothing new. During a recovery, [`recovery_refusal`] decides.
 pub(crate) fn owed_version_refusal(state: &SignerState) -> Option<SignerError> {
     (state.owes_own_version && !state.recovering).then(|| Refusal::FlowInProgress.into())
 }

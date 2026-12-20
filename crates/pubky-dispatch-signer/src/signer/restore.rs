@@ -1379,7 +1379,8 @@ impl Signer {
 
     /// The next version, naming this install as the signer, committed for delivery: a
     /// restore's, or a restore's recovery taken later (Dispatch wire 3.13). It races any other
-    /// signer, so its backup is owed, and written by `resume` once the delivery has won.
+    /// signer, so its backup is owed, and written by `resume` once the delivery has won. The
+    /// version stays owed until then: `delivered` settles it.
     pub(super) async fn sign_own_version(&mut self) -> Result<IdentityDoc> {
         let key = gate::own_version_key(&self.keyring, &self.state, &self.store)?;
         let (next, flow) = self.next_version_closing(&key, |_| {})?;
@@ -1398,7 +1399,6 @@ impl Signer {
         let mut state = self.state.clone();
         state.signed_through = next.version();
         state.backup_owed = true;
-        state.owes_own_version = false;
         let flow = Flow::Deliver {
             account,
             doc: signed,

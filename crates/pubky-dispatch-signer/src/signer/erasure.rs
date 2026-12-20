@@ -88,7 +88,7 @@ impl Signer {
     ///
     /// The signing gate's refusals, as before every signing step: another install signs, an
     /// alarm is held, a hand-over or a take-over is in progress, a flow is in progress or a
-    /// restore owes the version naming this install ([`Refusal::FlowInProgress`]), or the
+    /// restore's version naming this install hasn't won its delivery ([`Refusal::FlowInProgress`]), or the
     /// account is erased already ([`Refusal::Erased`]). When the Dispatch refuses it (`409
     /// conflict`), what its copy shows: [`SignerError::NotNamed`] for another install's newer
     /// copy, [`Refusal::RecordsBehind`] for this install's own, the alarm for a copy that went
