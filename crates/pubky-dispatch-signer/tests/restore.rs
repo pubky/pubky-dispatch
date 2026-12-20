@@ -3422,3 +3422,140 @@ async fn test_restore_stopped_and_managed_reads_nothing_under_an_alarm() {
         SignerStatus::ManagedBy { install: [9; 16] }
     );
 }
+
+/// The answers that refuse a delivery for good: `400`, `413`, and `409 stale_identity` while
+/// the Dispatch holds the version the delivery builds on.
+const REFUSED_FOR_GOOD: [ErrorCode; 3] = [
+    ErrorCode::BadRequest,
+    ErrorCode::TooLarge,
+    ErrorCode::StaleIdentity,
+];
+
+#[tokio::test]
+async fn test_restore_of_its_own_backup_refused_for_good_owes_nothing_more() {
+    // The install restores its own backup in place at the Dispatch's version V and stops
+    // after its first commit. Resumed, it signs V+1, which the Dispatch refuses for good. V
+    // already names this install: nothing more is owed. The next `resume` signs no further
+    // version, the backup and the Homeserver hold V, and the routine calls go on (Dispatch
+    // spec 4.3, 12.8, wire 3.13).
+    for code in REFUSED_FOR_GOOD {
+        let world = World::new();
+        let (memory, held, _, _) = own_restore_stopped(&world, false).await;
+        let mut signer = Signer::open(world.env(memory), world.keyring())
+            .await
+            .unwrap();
+        // A `409 stale_identity` carries the copy the Dispatch holds: V.
+        let current = match code {
+            ErrorCode::StaleIdentity => serde_json::json!({
+                "version": held.version(),
+                "generation": held.generation(),
+                "identity": held.signed(),
+            }),
+            _ => serde_json::Value::Null,
+        };
+        world.dispatch.fail_next(DispatchFault::Error {
+            path: "/identity".into(),
+            code,
+            current,
+        });
+        let before = world.sent_docs().len();
+        signer.resume().await.unwrap_err();
+        let sent = world.sent_docs().len();
+        assert_eq!(sent, before + 1, "{code:?}");
+        assert_eq!(signer.status(), SignerStatus::Signing, "{code:?}");
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().hash(),
+            held.hash(),
+            "{code:?}"
+        );
+        signer.resume().await.unwrap();
+        signer.resume().await.unwrap();
+        assert_eq!(
+            world.sent_docs().len(),
+            sent,
+            "{code:?}: a version signed again"
+        );
+        assert_eq!(
+            signer.identity_doc().unwrap().unwrap().hash(),
+            held.hash(),
+            "{code:?}"
+        );
+        assert_eq!(
+            world.backup().identity_doc().hash(),
+            held.hash(),
+            "{code:?}"
+        );
+        assert_eq!(world.published().unwrap().hash(), held.hash(), "{code:?}");
+        let next = signer.set_record_max_age(Some(60)).await.unwrap();
+        assert_eq!(next.body().signer, signer.install_id(), "{code:?}");
+        assert!(next.version() > held.version() + 1, "{code:?}");
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().hash(),
+            next.hash(),
+            "{code:?}"
+        );
+        assert_eq!(world.published().unwrap().hash(), next.hash(), "{code:?}");
+        assert_ne!(
+            signer
+                .declare_provider_loss("https://gone.example", confirmed())
+                .await
+                .err(),
+            Some(Refusal::FlowInProgress.into()),
+            "{code:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_restore_whose_replay_of_its_own_backup_is_refused_for_good() {
+    // The install's own backup is at V+1, which the Dispatch, at V, doesn't hold. The restore
+    // in place stops after its first commit. Resumed, the replay of V+1 is refused for good:
+    // it is the backup's version, not the install's own next one, so it settles nothing, and
+    // the restore stays owed. The next `resume` signs its own version on V+1, which the
+    // Dispatch, still at V, refuses as stale: a rollback alarm below V+1. Once the user clears
+    // it, the install signs on from the Dispatch's V and the routine calls go on (Dispatch
+    // spec 4.3, 12.8, wire 3.13).
+    let world = World::new();
+    let (memory, held, _, _) = own_restore_stopped(&world, true).await;
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/identity".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    let before = world.sent_docs().len();
+    assert!(matches!(
+        signer.resume().await.unwrap_err(),
+        SignerError::Dispatch(_)
+    ));
+    assert_eq!(world.sent_docs().len(), before + 1);
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert_eq!(
+        signer.set_record_max_age(Some(60)).await.unwrap_err(),
+        Refusal::FlowInProgress.into()
+    );
+    let SignerError::Alarm(alarm) = signer.resume().await.unwrap_err() else {
+        panic!("no alarm")
+    };
+    assert!(matches!(alarm, Alert::Rollback { .. }), "{alarm:?}");
+    assert_eq!(world.sent_docs().len(), before + 2);
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), held.hash());
+    signer.resume().await.unwrap();
+    assert_eq!(
+        world.sent_docs().len(),
+        before + 2,
+        "nothing signed under the alarm"
+    );
+    signer
+        .clear_alert(&occurrence(&signer, &alarm))
+        .await
+        .unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let own = world.dispatch.identity_doc().unwrap();
+    assert_eq!(own.body().signer, signer.install_id());
+    assert!(own.version() > held.version());
+    let next = signer.set_record_max_age(Some(60)).await.unwrap();
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
+}

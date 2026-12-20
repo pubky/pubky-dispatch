@@ -6010,3 +6010,82 @@ async fn test_key_recovery_pending_takes_no_backup_naming_a_later_version_as_pre
         .unwrap();
     assert!(signer.identity_doc().unwrap().unwrap().version() > before.version());
 }
+
+#[tokio::test]
+async fn test_key_recovery_in_place_refused_for_good_owes_nothing_more() {
+    // The install recovers in place with the key alone, its backup missing, building on its
+    // own copy V. The Dispatch refuses the recovery's version for good. V already names this
+    // install: nothing more is owed. The next `resume` signs no further version, writes the
+    // owed backup of V, and the routine calls go on (Dispatch spec 4.3, 12.8).
+    for code in [
+        ErrorCode::BadRequest,
+        ErrorCode::TooLarge,
+        ErrorCode::StaleIdentity,
+    ] {
+        let world = World::new();
+        let (mut signer, _) = world.enrolled().await;
+        joined(&world, &mut signer, 3).await;
+        let held = signer.identity_doc().unwrap().unwrap();
+        world
+            .homeserver
+            .files
+            .lock()
+            .unwrap()
+            .remove(SIGNER_BACKUP_PATH)
+            .unwrap();
+        let shown = signer.survey_key_recovery().await.unwrap();
+        // A `409 stale_identity` carries the copy the Dispatch holds: V.
+        let current = match code {
+            ErrorCode::StaleIdentity => serde_json::json!({
+                "version": held.version(),
+                "generation": held.generation(),
+                "identity": held.signed(),
+            }),
+            _ => serde_json::Value::Null,
+        };
+        world.dispatch.fail_next(DispatchFault::Error {
+            path: "/identity".into(),
+            code,
+            current,
+        });
+        signer
+            .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+            .await
+            .unwrap_err();
+        let sent = world.sent_docs().len();
+        assert_eq!(signer.status(), SignerStatus::Signing, "{code:?}");
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().hash(),
+            held.hash(),
+            "{code:?}"
+        );
+        signer.resume().await.unwrap();
+        signer.resume().await.unwrap();
+        assert_eq!(
+            world.sent_docs().len(),
+            sent,
+            "{code:?}: a version signed again"
+        );
+        assert_eq!(
+            world.backup().identity_doc().hash(),
+            held.hash(),
+            "{code:?}"
+        );
+        assert_eq!(world.published().unwrap().hash(), held.hash(), "{code:?}");
+        let next = signer.set_record_max_age(Some(60)).await.unwrap();
+        assert_eq!(next.body().signer, signer.install_id(), "{code:?}");
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().hash(),
+            next.hash(),
+            "{code:?}"
+        );
+        assert_ne!(
+            signer
+                .declare_provider_loss("https://gone.example", confirmed())
+                .await
+                .err(),
+            Some(Refusal::FlowInProgress.into()),
+            "{code:?}"
+        );
+    }
+}
