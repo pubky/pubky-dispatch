@@ -466,6 +466,9 @@ async fn serve(
         store.migrate().await?;
         tracing::info!("database schema up to date");
     }
+    // Migrated here or not, the database must have this build's schema before anything is
+    // served from it.
+    store.check_schema().await?;
     // A stop during startup ends it before a listener binds.
     if *stopped.borrow() {
         instance.shutdown().await;

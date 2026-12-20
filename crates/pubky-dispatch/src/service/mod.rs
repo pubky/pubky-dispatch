@@ -350,8 +350,10 @@ fn store_error(error: &StoreError) -> ApiError {
 impl Service {
     /// Start a service at `origin` with the default settings and run its start-up work.
     ///
-    /// Takes the database's instance lock itself, as [`Service::new`] describes. To migrate
-    /// first, call [`Store::lock_for_service`], migrate, then use [`Service::new`]. For file
+    /// Takes the database's instance lock itself, as [`Service::new`] describes, then checks
+    /// that the database has this build's schema ([`Store::check_schema`]). To migrate
+    /// first, call [`Store::lock_for_service`], [`Store::migrate`], which checks the same,
+    /// then use [`Service::new`]. For file
     /// keys, call [`crate::keys::FileKeyStore::lock_dir`] before opening the directory and
     /// hold that lock while serving. If this future is dropped before it returns, the lock
     /// is let go once the start-up work already spawned has ended.
@@ -359,7 +361,9 @@ impl Service {
     /// # Errors
     ///
     /// Returns [`StoreError::InUse`] if another session holds the lock through the startup
-    /// wait of 25 seconds, even your own keeper's session. Other lock errors also prevent startup.
+    /// wait of 25 seconds, even your own keeper's session. Other lock errors also prevent startup,
+    /// as does a database without this build's schema ([`Store::check_schema`]); the lock is
+    /// let go then.
     pub async fn start(
         origin: String,
         store: Store,
@@ -369,6 +373,10 @@ impl Service {
         limits: Limits,
     ) -> Result<Self, StoreError> {
         let instance = store.lock_for_service().await?;
+        if let Err(error) = store.check_schema().await {
+            instance.shutdown().await;
+            return Err(error);
+        }
         Ok(Self::new(origin, instance, keys, marks, time, limits)
             .started()
             .await)

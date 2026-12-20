@@ -286,6 +286,11 @@ async fn sweep_stale(admin: &PgConnectOptions) {
     }
 }
 
+/// The SHA-384 the migrator recorded for `migrations/0001_schema.sql` as it was before
+/// `accounts.sequence_from` and `claim_entries.generation` were added to it in place, so a
+/// database that build created is refused ([`TestDatabase::make_earlier_schema`]).
+pub const EARLIER_SCHEMA_CHECKSUM: &str = "bdef7d012e0aaab0fa1506878202a299d19585aaf2e8b8f31dd8059686339a2e88670efa3efff19693885a75de5590d2";
+
 /// Why a test database couldn't be made.
 #[derive(Debug, thiserror::Error)]
 pub enum TestDatabaseError {
@@ -413,6 +418,25 @@ impl TestDatabase {
     /// state directly: outside the service's lock, and counted toward nothing.
     pub fn options(&self) -> &PgConnectOptions {
         &self.options
+    }
+
+    /// Make this database one the build before the sequence across generations created: its
+    /// one recorded migration is that build's schema file, by the checksum the migrator
+    /// recorded for it, and it has neither `accounts.sequence_from` nor
+    /// `claim_entries.generation`, which this build's file added in place.
+    pub async fn make_earlier_schema(&self) -> Result<(), sqlx::Error> {
+        let mut conn = sqlx::PgConnection::connect_with(&self.options).await?;
+        for statement in [
+            "ALTER TABLE accounts DROP COLUMN sequence_from CASCADE",
+            "ALTER TABLE claim_entries DROP COLUMN generation CASCADE",
+        ] {
+            sqlx::query(statement).execute(&mut conn).await?;
+        }
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = decode($1, 'hex') WHERE version = 1")
+            .bind(EARLIER_SCHEMA_CHECKSUM)
+            .execute(&mut conn)
+            .await?;
+        conn.close().await
     }
 
     /// The test database's name.

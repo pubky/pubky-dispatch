@@ -468,6 +468,29 @@ impl Drop for Running {
 }
 
 #[tokio::test]
+async fn test_start_refuses_a_database_made_by_an_earlier_schema_without_migrating() {
+    // The binary runs here with `migrate_on_start = false`. On a database the build before
+    // created it still checks the schema, logs why and exits 1 before it serves anything
+    // (docs/known-issues.md, "Stores and backups"); on this build's it serves, as
+    // `test_shutdown_drains_and_exits_cleanly` shows.
+    let Some(db) = database().await else { return };
+    db.make_earlier_schema().await.expect("the earlier schema");
+    let mut running = Running::spawn(&db, &DEFAULT);
+    let (status, _) = running.wait_for_exit(Instant::now(), Duration::from_secs(60));
+    let log = running.log();
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(log.contains("the service stopped"), "{log}");
+    assert!(
+        log.contains("migration: migration 1 was previously applied but has been modified"),
+        "{log}"
+    );
+    assert!(!log.contains("serving the API"), "{log}");
+    assert!(!log.contains("pubky-dispatch started"), "{log}");
+    drop(running);
+    db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_shutdown_drains_and_exits_cleanly() {
     let Some(db) = database().await else { return };
     let mut running = Running::start(&db);

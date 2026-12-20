@@ -437,26 +437,201 @@ async fn test_store_recovery_lasts_through_a_key_change_in_place() {
 }
 
 #[tokio::test]
-async fn test_store_migrate_refuses_a_database_made_by_an_earlier_schema() {
-    // The schema file is edited in place, with no migration after it: a database whose
-    // recorded first migration is another file refuses to migrate, so the service doesn't
-    // start on it, and is created again (docs/known-issues.md, "Stores and backups"). A
-    // database made by this schema migrates again with nothing to do.
+async fn test_store_continue_sequence_refuses_an_equal_lower_or_skipped_generation() {
+    // A key change in place moves the account to the next generation exactly (Dispatch wire
+    // 3.3): continuing under the generation it serves, an earlier one, or one past the next,
+    // is refused and changes nothing; the next one is taken.
     let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.start_afresh(2, 1, T0 + 3_000, false)
+        .await
+        .expect("afresh");
+    let seq = append(&mut txn, 1);
+    txn.commit().await.expect("commit");
+    for generation in [2, 1, 0, 4, u64::MAX] {
+        let mut txn = fx
+            .store()
+            .begin(ID_A)
+            .await
+            .expect("begin")
+            .expect("account");
+        assert!(
+            matches!(
+                txn.continue_sequence(generation).await,
+                Err(StoreError::OutOfRange("the next generation"))
+            ),
+            "{generation}"
+        );
+        assert_eq!(txn.head().generation, 2, "{generation}");
+        txn.commit().await.expect("commit");
+    }
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    assert_eq!(txn.head().generation, 2);
+    txn.continue_sequence(3).await.expect("the next generation");
+    assert!(append(&mut txn, 2) > seq);
+    txn.commit().await.expect("commit");
+    let txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    assert_eq!(txn.head().generation, 3);
+    drop(txn);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_recovery_through_a_key_change_keeps_an_ended_admission_and_yields_to_a_loss() {
+    // What a key change in place keeps of a recovery is the recovery as it stands: an
+    // admission that ended stays ended (Dispatch wire 7.4.14). A provider loss after the
+    // change begins a sequence of its own, with its own recovery (Dispatch wire 7.4.12).
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let at = T0 + 3_000;
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.start_afresh(2, 1, at, true).await.expect("afresh");
+    append(&mut txn, 1);
+    assert!(txn.end_admission().await.expect("end"));
+    txn.commit().await.expect("commit");
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.continue_sequence(3).await.expect("continue");
+    assert_eq!(
+        txn.recovery().await.expect("recovery"),
+        Some(Recovery {
+            recovery_from: 1,
+            declared_at_ms: at,
+            admission_staged: false,
+        })
+    );
+    assert!(!txn.admission_staged().await.expect("staged"));
+    txn.commit().await.expect("commit");
+    let later = at + 5_000;
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.start_afresh(4, 3, later, true)
+        .await
+        .expect("a later loss");
+    assert_eq!(
+        txn.recovery().await.expect("recovery"),
+        Some(Recovery {
+            recovery_from: 3,
+            declared_at_ms: later,
+            admission_staged: true,
+        })
+    );
+    txn.commit().await.expect("commit");
+    assert_eq!(
+        fx.store().recovery_from_of(ID_A).await.expect("lost"),
+        Some(3)
+    );
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_check_schema_takes_a_database_this_build_made() {
+    // A database this build migrated has its schema, and migrating it again changes nothing.
+    let Some(fx) = fixture().await else { return };
+    fx.store()
+        .check_schema()
+        .await
+        .expect("this build's schema");
     fx.store().migrate().await.expect("the same schema");
+    fx.store()
+        .check_schema()
+        .await
+        .expect("still this build's schema");
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_check_schema_refuses_a_database_made_by_an_earlier_schema() {
+    // The schema file is edited in place, with no migration after it: a database the build
+    // before created records another file under migration 1 and lacks the columns this one
+    // added. Neither the check nor a migration takes it, so the service doesn't start on it,
+    // whether it migrates or not, and it is created again (docs/known-issues.md, "Stores and
+    // backups").
+    let Some(fx) = fixture().await else { return };
+    fx.db
+        .make_earlier_schema()
+        .await
+        .expect("the earlier schema");
+    let refused = "migration: migration 1 was previously applied but has been modified";
+    let error = fx.store().check_schema().await.expect_err("refused");
+    assert_eq!(error.to_string(), refused);
+    let error = fx.store().migrate().await.expect_err("refused");
+    assert_eq!(error.to_string(), refused);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_check_schema_refuses_a_missing_partial_or_unknown_migration() {
+    let Some(fx) = fixture().await else { return };
     let mut conn = PgConnection::connect_with(fx.db.options())
         .await
         .expect("conn");
-    sqlx::query("UPDATE _sqlx_migrations SET checksum = '\\x00' WHERE version = 1")
-        .execute(&mut conn)
-        .await
-        .expect("an earlier schema's record");
-    conn.close().await.expect("close");
-    let error = fx.store().migrate().await.expect_err("refused");
+    let mut refusal = async |statement: &str| {
+        sqlx::raw_sql(statement)
+            .execute(&mut conn)
+            .await
+            .expect("the record");
+        fx.store()
+            .check_schema()
+            .await
+            .expect_err("refused")
+            .to_string()
+    };
     assert_eq!(
-        error.to_string(),
-        "migration: migration 1 was previously applied but has been modified"
+        refusal("UPDATE _sqlx_migrations SET success = false WHERE version = 1").await,
+        "migration: migration 1 is partially applied; fix and remove row from \
+         `_sqlx_migrations` table"
     );
+    assert_eq!(
+        refusal(
+            "UPDATE _sqlx_migrations SET success = true WHERE version = 1; \
+             INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+             execution_time) VALUES (2, 'later', true, '\\x00', 0)"
+        )
+        .await,
+        "migration: migration 2 was previously applied but is missing in the resolved \
+         migrations"
+    );
+    assert_eq!(
+        refusal("DELETE FROM _sqlx_migrations").await,
+        "migration 1 has not been applied: migrate the database, or start with \
+         database.migrate_on_start"
+    );
+    assert_eq!(
+        refusal("DROP TABLE _sqlx_migrations").await,
+        "migration 1 has not been applied: migrate the database, or start with \
+         database.migrate_on_start"
+    );
+    drop(conn);
     fx.finish().await;
 }
 
