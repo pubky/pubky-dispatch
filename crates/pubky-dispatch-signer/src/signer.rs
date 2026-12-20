@@ -3543,24 +3543,25 @@ pub(super) enum SizeCheck {
     /// delivery and a future move's enrollment keep [`CAP_HEADROOM`] under their caps.
     Growing,
     /// A non-growing version (a closing of renewals, an epoch completion, a restore's next
-    /// version, an at-service key recovery, a hand-over offer, and a removal or a purge, which
-    /// [`sized_as_removal`] sizes as a removal instead): the
-    /// conservatively priced delivery keeps [`CAP_HEADROOM`] under its cap so any subsequent
-    /// removal fits, without requiring room for a future cooperative move's enrollment.
+    /// version, an at-service key recovery, a purge, a hand-over offer): the conservatively
+    /// priced delivery keeps [`CAP_HEADROOM`] under its cap so any subsequent removal fits,
+    /// without requiring room for a future cooperative move's enrollment. A removal, and a
+    /// version that only moves a removed app's time earlier, whatever it purges besides, are
+    /// sized as a removal instead ([`sized_as_removal`]).
     LeaveRemovalRoom,
 }
 
 /// Whether `body`, the next version on `base` under `check`, is sized as a removal is, in the
 /// room every other version leaves for it (Dispatch wire 3.3): it does nothing but trust apps
-/// less and grows nothing. That is a version that only removes apps, purges removed apps,
-/// moves a removed app's `distrust_from` earlier, or any mix of the three. Every member but
-/// these is the base's, compared whole so that a member added later counts by construction:
-/// `version` and `signer`, which every version sets; `apps`, which only loses apps it
-/// removes; `data_epoch`, one higher only with a removal's rotation; `removed`, whose
-/// entries only appear for apps no longer listed, move earlier, or go in a purge; and
-/// `renewed`, which only loses entries. A growing step never is one, whatever earlier time
-/// it carries along. Signing ([`Signer::body_on`]) and the repair that rebuilds what was
-/// signed both decide by this.
+/// less and grows nothing. That is a version that removes apps or moves a removed app's
+/// `distrust_from` earlier, or both, whatever it purges besides; one that only purges is
+/// sized by its own check, as is every other. Every member but these is the base's, compared
+/// whole so that a member added later counts by construction: `version` and `signer`, which
+/// every version sets; `apps`, which only loses apps it removes; `data_epoch`, one higher
+/// only with a removal's rotation; `removed`, whose entries only appear for apps no longer
+/// listed, move earlier, or go in a purge; and `renewed`, which only loses entries. A growing
+/// step never is one, whatever earlier time it carries along. Signing ([`Signer::body_on`])
+/// and the repair that rebuilds what was signed both decide by this.
 pub(super) fn sized_as_removal(base: &IdentityBody, body: &IdentityBody, check: SizeCheck) -> bool {
     if check == SizeCheck::Growing {
         return false;
@@ -3588,12 +3589,6 @@ pub(super) fn sized_as_removal(base: &IdentityBody, body: &IdentityBody, check: 
             }
         }
     }
-    let purged = base.removed.iter().any(|was| {
-        !body
-            .removed
-            .iter()
-            .any(|removed| removed.app_id == was.app_id)
-    });
     let apps = body.apps.iter().all(|app| base.apps.contains(app))
         && base.apps.iter().all(|app| {
             body.apps.contains(app) || body.removed.iter().any(|r| r.app_id == app.app_id)
@@ -3604,7 +3599,7 @@ pub(super) fn sized_as_removal(base: &IdentityBody, body: &IdentityBody, check: 
         .renewed
         .iter()
         .all(|entry| base.renewed.contains(entry));
-    !grows && apps && epoch && renewed && (added || earlier || purged)
+    !grows && apps && epoch && renewed && (added || earlier)
 }
 
 /// Whether `bytes` exceeds `limit` after reserving `headroom` bytes (Dispatch wire 7.1).
@@ -3972,9 +3967,9 @@ mod tests {
 
     #[test]
     fn test_sized_as_removal_is_only_what_trusts_less() {
-        // Removing, purging and moving a removed app's time earlier, alone or together, are
-        // sized as a removal; a growing step, or one that changes anything else, is not
-        // (Dispatch wire 3.3).
+        // Removing apps and moving a removed app's time earlier, alone or together and whatever
+        // is purged besides, are sized as a removal; a purge alone, a growing step, or one that
+        // changes anything else, is not (Dispatch wire 3.3).
         use pubky_dispatch_core::records::{ListedApp, RemovedApp};
 
         let (_, mut base) = earlier_time_pending(2, 2);
@@ -4008,8 +4003,14 @@ mod tests {
         };
         let closing = SizeCheck::LeaveRemovalRoom;
         assert!(sized(&remove, closing));
-        assert!(sized(&purge, closing));
         assert!(sized(&earlier, closing));
+        assert!(sized(
+            &|b| {
+                purge(b);
+                earlier(b)
+            },
+            closing
+        ));
         assert!(sized(
             &|b| {
                 remove(b);
@@ -4026,6 +4027,7 @@ mod tests {
         ));
         // A version that trusts no less, or grows anything, or trusts more.
         assert!(!sized(&|_| {}, closing));
+        assert!(!sized(&purge, closing));
         assert!(!sized(&earlier, SizeCheck::Growing));
         assert!(!sized(
             &|b| {
