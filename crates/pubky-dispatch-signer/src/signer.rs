@@ -522,10 +522,24 @@ impl Signer {
             .await
             .map_err(SignerError::Homeserver)?;
         if let Some(found) = found.and_then(|bytes| self.open_backup(&bytes).transpose()) {
-            let found = found?;
-            if !self.restored_from(&found.identity_doc)? {
-                self.judge_backup(&found).await?;
-            }
+            self.backup_read_before_signing(found?).await?;
+        }
+        Ok(())
+    }
+
+    /// A verified backup `found` read before this install signs again, by any step that
+    /// writes nothing over it: judged as any backup is, unless it holds the version the
+    /// records came from ([`Signer::restored_from`]). While a restore or a recovery hasn't
+    /// signed its own version, the removals and earliest times it shows are kept in the
+    /// records at once, before anything is signed or a revocation's answer is kept, whether
+    /// or not its document is the one the records came from: a backup of the same document
+    /// can still hold a revocation or an earlier time the records lack (Dispatch spec 12.8).
+    pub(super) async fn backup_read_before_signing(&mut self, found: BackupView) -> Result<()> {
+        let restored = self.restored_from(&found.identity_doc)?;
+        if !restored {
+            self.judge_backup(&found).await?;
+        }
+        if self.state.owes_own_version || self.state.recovering {
             self.keep_verified(restore::VerifiedCopies::of(None).and_backup(found))
                 .await?;
         }
@@ -1079,9 +1093,10 @@ impl Signer {
     /// it names is the one this install was restored from, not one that took over since: that
     /// one would hold a newer version (Dispatch spec 12.6 step 1, 12.8; wire 3.13). Every other
     /// document is judged as any backup is. That holds until the delivery of a version naming
-    /// this install has won, its delivery in flight included. Asked only by the steps that
-    /// write nothing over that backup: the checks before the owed version, and a revocation's
-    /// ([`gate::owed_version_refusal`] holds back every other step meanwhile).
+    /// this install has won, its delivery in flight included. Asked only for a backup read
+    /// before signing, by the steps that write nothing over it: the checks before the owed
+    /// version, and a revocation's ([`Signer::backup_read_before_signing`];
+    /// [`gate::owed_version_refusal`] holds back every other step meanwhile).
     fn restored_from(&self, doc: &IdentityDoc) -> Result<bool> {
         if !(self.state.recovering || self.state.owes_own_version) {
             return Ok(false);
