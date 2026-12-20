@@ -5148,3 +5148,203 @@ async fn test_provider_loss_restored_after_the_new_service_took_it_and_resumed_r
         .expect("a version was published");
     assert!(revoked_at_the_new_service(&sent), "{sent:?}");
 }
+
+#[tokio::test]
+async fn test_provider_loss_revokes_at_the_new_service_while_the_homeserver_read_fails() {
+    // A revocation pending at the loss, and the recovery's version taken at the new service
+    // with its answer lost. Resumed while the Homeserver's `identity.json` can't be read, the
+    // install still revokes the app at the new service: whether that is owed is known from
+    // its records, before any Homeserver read (Dispatch spec 12.6 step 1).
+    let world = World::new();
+    let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
+    let id = notes_app_id();
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    service.fail_next(Fault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    assert!(service.identity_doc().unwrap().listed_cert(&id).is_some());
+    assert!(!revoked_at_the_new_service(&router.log()));
+    *world.homeserver.failing_read_path.lock().unwrap() = Some(IDENTITY_PATH.into());
+    let _ = signer.resume().await;
+    assert!(
+        revoked_at_the_new_service(&router.log()),
+        "{:?}",
+        router.log()
+    );
+    *world.homeserver.failing_read_path.lock().unwrap() = None;
+    signer.run_due().await.unwrap();
+    assert!(service.identity_doc().unwrap().listed_cert(&id).is_none());
+}
+
+#[tokio::test]
+async fn test_provider_loss_declared_again_in_the_same_generation_revokes_at_the_second_service() {
+    // The first service took the recovery's version, its answer lost; the first service is
+    // lost too, and the loss declared again at a second one, in the same generation at a
+    // higher version, its answer lost as well. Meanwhile the first service's version reached
+    // the Homeserver. Resumed, the install sends the revocation pending since the loss to the
+    // second service before the version naming it is published, though the Homeserver
+    // already holds a copy of that generation (Dispatch spec 12.6 step 1).
+    let world = World::new();
+    let (mut signer, first, router) = lost_with_an_app(&world, notes()).await;
+    let id = notes_app_id();
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    first.fail_next(Fault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    let taken = first.identity_doc().unwrap();
+    router.remove(NEW_ORIGIN);
+    let second = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
+    second.fail_next(Fault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    let recovered = second.identity_doc().unwrap();
+    assert_eq!(recovered.generation(), taken.generation());
+    assert!(recovered.version() > taken.version());
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(taken.signed()).unwrap());
+    let seen = log_at_publication(&world, &router);
+    signer.resume().await.unwrap();
+    assert_eq!(world.published().unwrap().hash(), recovered.hash());
+    let sent = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("a version was published");
+    assert!(
+        sent.iter().any(|line| line.starts_with("POST")
+            && line.contains(THIRD_ORIGIN)
+            && line.contains("/revoke")),
+        "{sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_and_stopped_under_an_alarm_stays_named() {
+    // The restore of a recovery's version the new service took stops after its first
+    // commit, a revocation queued, and an alarm is raised before the install signs its own
+    // version. Resumed while the alarm is held, the backup it was restored from, which names
+    // the install that signed that version, doesn't mark this install as managed by that
+    // one: once the user clears the alarm, it signs its own version (Dispatch spec 12.8,
+    // wire 3.13).
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    let world = World::new();
+    let (router, service, _) = recovered_but_unpublished(&world).await;
+    let memory = Arc::new(MemoryStore::new());
+    let faulty: Arc<dyn StateStore> =
+        Arc::new(FaultStore::new(memory.clone(), StoreFault::StopAfter(1)));
+    let mut env = world.env_with(faulty, notes());
+    env.transport = router.clone();
+    Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    let mut signer = reopened(&world, memory, &router, notes()).await;
+    let restored = signer.identity_doc().unwrap().unwrap();
+    assert_ne!(restored.body().signer, signer.install_id());
+    let held = world.homeserver.file(IDENTITY_PATH).unwrap();
+    let mut body = restored.body().clone();
+    body.record_max_age = Some(11);
+    let other = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(other.signed()).unwrap());
+    signer.resume().await.unwrap_err();
+    let alarm = Alert::Equivocation {
+        source: pubky_dispatch_signer::Source::Homeserver,
+        version: restored.version(),
+    };
+    assert!(signer.alerts().contains(&alarm), "{:?}", signer.alerts());
+    world.homeserver.set(IDENTITY_PATH, held);
+    let _ = signer.resume().await;
+    assert_eq!(signer.status(), SignerStatus::Alarm);
+    signer
+        .clear_alert(&occurrence(&signer, &alarm))
+        .await
+        .unwrap();
+    signer.resume().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let own = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(own.body().signer, signer.install_id());
+    assert_eq!(service.identity_doc().unwrap().hash(), own.hash());
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_and_stopped_revokes_without_being_managed_by_its_source() {
+    // The restore of a recovery's version the new service took stops after its first
+    // commit, a revocation queued. Before resuming, the user completes the removals: the
+    // revocation goes to the new service, and the backup it was restored from, which names
+    // the install that signed that version, doesn't mark this install as managed by that
+    // one. Resumed, it signs its own version (Dispatch spec 12.2, 12.8, wire 3.13).
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    let world = World::new();
+    let (router, service, _) = recovered_but_unpublished(&world).await;
+    let memory = Arc::new(MemoryStore::new());
+    let faulty: Arc<dyn StateStore> =
+        Arc::new(FaultStore::new(memory.clone(), StoreFault::StopAfter(1)));
+    let mut env = world.env_with(faulty, notes());
+    env.transport = router.clone();
+    Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    let mut signer = reopened(&world, memory, &router, notes()).await;
+    let _ = signer.complete_removals().await;
+    assert!(
+        !matches!(signer.status(), SignerStatus::ManagedBy { .. }),
+        "{:?}",
+        signer.status()
+    );
+    assert!(
+        revoked_at_the_new_service(&router.log()),
+        "{:?}",
+        router.log()
+    );
+    signer.resume().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let own = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(own.body().signer, signer.install_id());
+    assert_eq!(service.identity_doc().unwrap().hash(), own.hash());
+}
+
+#[tokio::test]
+async fn test_provider_loss_revokes_at_the_new_service_while_its_app_list_read_fails() {
+    // As with a failed Homeserver read: resumed after the recovery's version was taken with
+    // its answer lost, while the new service's `GET /apps` fails once, the install still
+    // revokes the app there; that read is no condition of the revocation (Dispatch spec 12.6
+    // step 1).
+    let world = World::new();
+    let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
+    let id = notes_app_id();
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    service.fail_next(Fault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    assert!(!revoked_at_the_new_service(&router.log()));
+    service.fail_next(Fault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    let _ = signer.resume().await;
+    assert!(
+        revoked_at_the_new_service(&router.log()),
+        "{:?}",
+        router.log()
+    );
+    signer.run_due().await.unwrap();
+    assert!(service.identity_doc().unwrap().listed_cert(&id).is_none());
+}

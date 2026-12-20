@@ -2916,3 +2916,84 @@ async fn test_restore_resumed_keeps_a_removal_when_the_backup_read_fails() {
     };
     removed_again(&world, &mut signer, removal, &b).await;
 }
+
+#[tokio::test]
+async fn test_restore_stopped_keeps_a_removal_read_while_an_alarm_holds_signing() {
+    // A restore stops after its first commit, and an alarm is raised before the install
+    // signs its own version. While the alarm holds signing back, the publication reads an
+    // older signed copy on the Homeserver removing `a`, which is then replaced by the
+    // original listing again. Once the alarm is cleared, the removal read during the pause
+    // still holds: `a` is removed at the Dispatch, and the backup revokes it (Dispatch spec
+    // 12.8).
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+    let world = World::new();
+    let (mut old, _) = world.enrolled().await;
+    let (a, b) = two_joined(&world, &mut old).await;
+    drop(old);
+    let id = a.keys.app_id_bytes();
+    let memory = Arc::new(MemoryStore::new());
+    let faulty: Arc<dyn StateStore> =
+        Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(1)));
+    Signer::restore_new(world.env(faulty), world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    let restored = signer.identity_doc().unwrap().unwrap();
+    assert_ne!(restored.body().signer, signer.install_id());
+    let listing = world.homeserver.file(IDENTITY_PATH).unwrap();
+    let mut body = restored.body().clone();
+    body.record_max_age = Some(11);
+    let other = IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(other.signed()).unwrap());
+    signer.resume().await.unwrap_err();
+    let alarm = Alert::Equivocation {
+        source: pubky_dispatch_signer::Source::Homeserver,
+        version: restored.version(),
+    };
+    assert!(signer.alerts().contains(&alarm), "{:?}", signer.alerts());
+    let at = START_MS - 3_600_000;
+    let mut body = restored.body().clone();
+    body.version -= 1;
+    body.signer = [7; 16];
+    body.apps.retain(|app| app.app_id != id);
+    body.removed.push(RemovedApp {
+        app_id: id,
+        distrust_from: at,
+    });
+    let older = IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    let _ = signer.resume().await;
+    assert_eq!(signer.status(), SignerStatus::Alarm);
+    world.homeserver.set(IDENTITY_PATH, listing);
+    signer
+        .clear_alert(&occurrence(&signer, &alarm))
+        .await
+        .unwrap();
+    signer.resume().await.unwrap();
+    signer.complete_removals().await.unwrap();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert!(held.listed_cert(&id).is_none());
+    assert_eq!(
+        held.body().removed.iter().find(|r| r.app_id == id),
+        Some(&RemovedApp {
+            app_id: id,
+            distrust_from: at,
+        })
+    );
+    assert!(held.listed_cert(&b.keys.app_id_bytes()).is_some());
+    assert!(
+        world
+            .backup()
+            .identity_doc()
+            .body()
+            .removed
+            .iter()
+            .any(|r| r.app_id == id)
+    );
+}

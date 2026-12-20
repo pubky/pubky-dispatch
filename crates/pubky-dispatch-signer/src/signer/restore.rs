@@ -2139,8 +2139,9 @@ fn is_recovery(view: &BackupView) -> bool {
     view.prev.is_none() && is_recovery_doc(doc)
 }
 
-/// Whether `doc` carries `recovery_from` the generation before its own.
-fn is_recovery_doc(doc: &IdentityDoc) -> bool {
+/// Whether `doc` carries `recovery_from` the generation before its own: the recovery's
+/// version or a later one of its generation, which keeps `recovery_from`.
+pub(super) fn is_recovery_doc(doc: &IdentityDoc) -> bool {
     doc.body().recovery_from.is_some()
         && doc.body().recovery_from == doc.generation().checked_sub(1)
 }
