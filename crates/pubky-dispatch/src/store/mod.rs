@@ -483,6 +483,10 @@ impl Store {
     /// recorded migration this build edited, stops it before it serves rather than failing
     /// each account request (docs/known-issues.md, "Stores and backups").
     ///
+    /// It checks the recorded migration history in `_sqlx_migrations` (each version, whether
+    /// it succeeded, and its checksum), not the tables and columns themselves, so the role
+    /// needs `SELECT` on that table.
+    ///
     /// # Errors
     ///
     /// [`StoreError::Migrate`] naming a migration that was modified since it was applied,
