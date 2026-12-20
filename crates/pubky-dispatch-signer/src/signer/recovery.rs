@@ -72,7 +72,8 @@ impl Signer {
     /// `identity.json` shows one of them; [`Refusal::FlowInProgress`] during a first
     /// enrollment or a take-over, and until a delivery of the version naming this install that
     /// a restore owes has won or been refused for good, outside a recovery it restored, which [`Signer::resume`] signs
-    /// or delivers first ([`Signer::declare_provider_loss_with_key`] stays open); [`Refusal::IdentityTooLarge`] for a version naming
+    /// or delivers first ([`Signer::declare_provider_loss_with_key`] stays open), unless that version is signed and
+    /// the version in force names this install, when the recovery is built on it; [`Refusal::IdentityTooLarge`] for a version naming
     /// `origin` that the cap can't take; an origin that isn't a Dispatch origin; otherwise as
     /// [`Signer::resume`], with the recovery kept and resumed there. Declared again at the
     /// service its version is in flight to, the recovery goes on there, as
@@ -111,8 +112,19 @@ impl Signer {
     async fn declare_loss(&mut self, origin: &str, records_confirmed: bool) -> Result<IdentityDoc> {
         self.refresh().await?;
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
-        // Who may declare it: the recovery's gate, before anything is read or signed.
-        if let Some(refused) = gate::recovery_refusal(&self.state) {
+        // Who may declare it: the recovery's gate, before anything is read or signed. A
+        // restore's own version, signed and in flight, is what the recovery is built on.
+        let own_version_signed = match &self.flow {
+            Some(Flow::Deliver { doc, .. }) => {
+                let in_flight = state::stored_identity(doc, &self.state.identity)?;
+                in_flight.body().signer == self.state.install
+                    && in_flight.generation() == newest.generation()
+                    && in_flight.version() > newest.version()
+            }
+            _ => false,
+        };
+        let step = gate::Step::DeclaresLoss { own_version_signed };
+        if let Some(refused) = gate::recovery_refusal(&self.state, step)? {
             return Err(refused);
         }
         if matches!(

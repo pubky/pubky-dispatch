@@ -168,6 +168,13 @@ pub(crate) fn signing_key_for(
 /// install is named, an erasure, a full-bundle answer and a loss declared from the records
 /// among them; the declaration with the key alone stays open.
 ///
+/// A loss declared from the records passes once the owed version is signed and the version in
+/// force names this install ([`Step::DeclaresLoss`]): this install is then the signer the
+/// declaration asks for (Dispatch spec 12.6 step 1), and the recovery is built on the signed
+/// version, which carries everything the records hold. The service its delivery waits for
+/// may be gone for good. While another install's version is in force, that install signs,
+/// and only the declaration with the key alone goes.
+///
 /// The other reasons the owed version can't go out are a read or a store that fails (the next
 /// run), an alarm (the user clears it), records behind or damaged (a restore), and a key the
 /// keyring no longer holds (the host gives it back). During a recovery, [`recovery_refusal`]
@@ -179,7 +186,10 @@ pub(crate) fn owed_version_refusal(state: &SignerState) -> Option<SignerError> {
 /// End what the records `state` owe when the version naming this install can't be signed for
 /// its size and the version in force already names this install: nothing more is owed, as for
 /// a refusal for good while it stands, and its backup stays owed ([`owed_version_refusal`]).
-/// Run where the debt starts, a restore's first commit, and where its version is signed.
+/// The records' newest version is the version in force only where the Dispatch's copy has
+/// shown it, so this runs at a restore's first commit only when the Dispatch holds the version
+/// restored, and where the owed version is signed only once a read at the mark has confirmed
+/// that copy.
 ///
 /// # Errors
 ///
@@ -207,10 +217,17 @@ pub(crate) enum Step {
     /// A step whose version is smaller, a purge or a removal, which goes in the owed
     /// version's place while that one can't be signed for its size.
     MakesRoom,
+    /// A provider loss declared from the records, `own_version_signed` when the owed
+    /// version is signed and its delivery in flight.
+    DeclaresLoss {
+        /// Whether the owed version is signed, its delivery in flight.
+        own_version_signed: bool,
+    },
 }
 
 /// The refusal the version a restore owes gives the step `step`: [`owed_version_refusal`],
-/// unless `step` makes room while the owed version can't be signed for its size.
+/// unless `step` makes room while the owed version can't be signed for its size, or declares
+/// a loss once that version is signed and the version in force names this install.
 ///
 /// # Errors
 ///
@@ -219,10 +236,17 @@ pub(crate) fn owed_refusal_for(state: &SignerState, step: Step) -> Result<Option
     let Some(refused) = owed_version_refusal(state) else {
         return Ok(None);
     };
-    if step == Step::MakesRoom && owed_version_too_large(state)? {
-        return Ok(None);
-    }
-    Ok(Some(refused))
+    let passes = match step {
+        Step::Routine => false,
+        Step::MakesRoom => owed_version_too_large(state)?,
+        Step::DeclaresLoss { own_version_signed } => {
+            own_version_signed
+                && state
+                    .newest_doc()?
+                    .is_some_and(|newest| newest.body().signer == state.install)
+        }
+    };
+    Ok((!passes).then_some(refused))
 }
 
 /// Whether the version naming this install that the records `state` owe can't be signed for
@@ -296,7 +320,7 @@ pub(crate) fn recovery_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    if let Some(refused) = recovery_refusal(state) {
+    if let Some(refused) = recovery_refusal(state, Step::Routine)? {
         return Err(refused);
     }
     if keyring.is_received() {
@@ -307,26 +331,30 @@ pub(crate) fn recovery_key(
 
 /// Why the records `state` can't sign a provider loss's own steps, if they can't: another
 /// install named, records behind, a hand-over or a take-over ([`recovery_key`]), or, outside
-/// a recovery, the version a restore owes ([`owed_version_refusal`]).
-pub(crate) fn recovery_refusal(state: &SignerState) -> Option<SignerError> {
+/// a recovery, the version a restore owes as it holds back `step` ([`owed_refusal_for`]).
+///
+/// # Errors
+///
+/// The records' error, for a newest version that doesn't read.
+pub(crate) fn recovery_refusal(state: &SignerState, step: Step) -> Result<Option<SignerError>> {
     if let Some(install) = state.managed_by {
-        return Some(SignerError::NotNamed { install });
+        return Ok(Some(SignerError::NotNamed { install }));
     }
     if let Some(version) = state.records_behind {
-        return Some(Refusal::RecordsBehind { version }.into());
+        return Ok(Some(Refusal::RecordsBehind { version }.into()));
     }
     if let Some(handing) = &state.handing_over {
-        return Some(
+        return Ok(Some(
             Refusal::HandingOver {
                 to_app: handing.to_app,
             }
             .into(),
-        );
+        ));
     }
     if state.taking_over {
-        return Some(Refusal::TakingOver.into());
+        return Ok(Some(Refusal::TakingOver.into()));
     }
-    owed_version_refusal(state)
+    owed_refusal_for(state, step)
 }
 
 /// The identity key for the `existing` enrollment of a recovery with the key alone (Dispatch

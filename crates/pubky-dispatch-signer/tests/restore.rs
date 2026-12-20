@@ -3956,3 +3956,65 @@ async fn test_restore_of_its_own_version_that_cant_be_signed_owes_nothing_more()
         );
     }
 }
+
+#[tokio::test]
+async fn test_restore_of_its_own_version_ahead_that_cant_be_signed_owes_it_until_the_dispatch_takes_it()
+ {
+    // The Dispatch holds `V`, naming another install, at the size edge. This install restores
+    // its own backup at `V+1`, built on `V`, which the Dispatch refuses for good on its replay.
+    // Only the Dispatch's copy says which version is in force: `V+1` never was, so the version
+    // naming this install stays owed, and no backup is written over the one restored from
+    // (Dispatch wire 3.13).
+    let world = World::new();
+    let (memory, full, _) = at_the_size_edge(&world, true).await;
+    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
+        .await
+        .unwrap();
+    let mut body = full.body().clone();
+    body.version += 1;
+    body.signer = signer.install_id();
+    let ahead = IdentityDoc::sign(&world.key, body).unwrap();
+    let certs: Vec<_> = full
+        .body()
+        .apps
+        .iter()
+        .map(|app| world.dispatch.app(&app.app_id).cert.unwrap())
+        .collect();
+    let records = SignerRecords::new(
+        IdentityKey::from_secret(SECRET),
+        ahead.clone(),
+        world.backup().account_created(),
+        &[],
+        &certs,
+        Limits::default(),
+        &[],
+        Some(full.hash()),
+    )
+    .unwrap();
+    let sealed = serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap();
+    world.homeserver.set(SIGNER_BACKUP_PATH, sealed.clone());
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/identity".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.restore(confirmed()).await.unwrap_err();
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), full.hash());
+    let sent = world.sent_docs().len();
+    for _ in 0..2 {
+        let _ = signer.resume().await;
+    }
+    drop(signer);
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    let _ = signer.resume().await;
+    assert!(
+        world.homeserver.file(SIGNER_BACKUP_PATH) == Some(sealed),
+        "the backup restored from was written over"
+    );
+    assert_eq!(world.sent_docs().len(), sent);
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), full.hash());
+    assert!(signer.close_account(confirmed()).await.is_err());
+    assert_eq!(world.published().unwrap().hash(), full.hash());
+}

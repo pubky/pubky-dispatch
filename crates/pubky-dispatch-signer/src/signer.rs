@@ -743,7 +743,12 @@ impl Signer {
         }
         // A recovery shows as one while its own gate lets it go on: another install named,
         // records behind, a hand-over or a take-over stop it as they stop every step.
-        if self.state.recovering && gate::recovery_refusal(&self.state).is_none() {
+        if self.state.recovering
+            && matches!(
+                gate::recovery_refusal(&self.state, gate::Step::Routine),
+                Ok(None)
+            )
+        {
             let origin = match &self.flow {
                 Some(Flow::Recover { origin, .. }) => Some(origin.clone()),
                 _ => self
