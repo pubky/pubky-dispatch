@@ -4018,3 +4018,80 @@ async fn test_restore_of_its_own_version_ahead_that_cant_be_signed_owes_it_until
     assert!(signer.close_account(confirmed()).await.is_err());
     assert_eq!(world.published().unwrap().hash(), full.hash());
 }
+
+#[tokio::test]
+async fn test_restore_after_a_refused_replay_owes_its_version_while_the_dispatch_shows_another() {
+    // The Dispatch holds `V`, naming another install. This install restores its own backup at
+    // `V+1`, built on `V`, whose replay the Dispatch refuses for good. The version it signs next
+    // is refused for good too. `V+1` was never in force, so that refusal ends nothing: the
+    // version naming this install stays owed, and no backup is written over the one restored
+    // from (Dispatch wire 3.13).
+    for code in [ErrorCode::BadRequest, ErrorCode::TooLarge] {
+        let world = World::new();
+        let (signer, memory) = world.enrolled().await;
+        let install = signer.install_id();
+        drop(signer);
+        let base = world.dispatch.identity_doc().unwrap();
+        let mut body = base.body().clone();
+        body.version += 1;
+        body.signer = [0x0e; 16];
+        let other = IdentityDoc::sign(&world.key, body).unwrap();
+        world.dispatch.deliver_identity(&other).unwrap();
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(other.signed()).unwrap());
+        let mut body = other.body().clone();
+        body.version += 1;
+        body.signer = install;
+        let ahead = IdentityDoc::sign(&world.key, body).unwrap();
+        let records = SignerRecords::new(
+            IdentityKey::from_secret(SECRET),
+            ahead,
+            world.backup().account_created(),
+            &[],
+            &[],
+            Limits::default(),
+            &[],
+            Some(other.hash()),
+        )
+        .unwrap();
+        let sealed =
+            serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap();
+        world.homeserver.set(SIGNER_BACKUP_PATH, sealed.clone());
+        let refuse = || {
+            world.dispatch.fail_next(DispatchFault::Error {
+                path: "/identity".into(),
+                code,
+                current: serde_json::Value::Null,
+            })
+        };
+        let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
+            .await
+            .unwrap();
+        refuse();
+        signer.restore(confirmed()).await.unwrap_err();
+        let replayed = world.sent_docs().len();
+        refuse();
+        let _ = signer.resume().await;
+        let signed_next = world.sent_docs().len() > replayed;
+        for _ in 0..2 {
+            let _ = signer.resume().await;
+        }
+        drop(signer);
+        let mut signer = Signer::open(world.env(memory), world.keyring())
+            .await
+            .unwrap();
+        let _ = signer.resume().await;
+        assert!(
+            world.homeserver.file(SIGNER_BACKUP_PATH) == Some(sealed),
+            "{code:?}: the backup restored from was written over (next signed: {signed_next})"
+        );
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().hash(),
+            other.hash(),
+            "{code:?}"
+        );
+        assert_eq!(world.published().unwrap().hash(), other.hash(), "{code:?}");
+        assert!(signed_next, "{code:?}: the next version was never sent");
+    }
+}
