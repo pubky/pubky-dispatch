@@ -985,8 +985,20 @@ impl Signer {
         change: impl FnOnce(&mut IdentityBody),
         check: SizeCheck,
     ) -> Result<IdentityDoc> {
-        self.ready().await?;
-        let key = self.signing_key()?;
+        self.new_version_for(change, check, gate::Step::Routine)
+            .await
+    }
+
+    /// A new version with `change` in the step `step` ([`gate::owed_refusal_for`]): a purge
+    /// makes room.
+    pub(super) async fn new_version_for(
+        &mut self,
+        change: impl FnOnce(&mut IdentityBody),
+        check: SizeCheck,
+        step: gate::Step,
+    ) -> Result<IdentityDoc> {
+        self.ready_and_read_for(step).await?;
+        let key = self.signing_key_for(step)?;
         let (doc, flow) = self.next_version_in(&key, change, check)?;
         drop(key);
         let mut state = self.state.clone();
@@ -1003,6 +1015,14 @@ impl Signer {
         self.ready_and_read().await.map(drop)
     }
 
+    /// [`Signer::ready_at_dispatch`] for the step `step` ([`gate::owed_refusal_for`]).
+    pub(crate) async fn ready_at_dispatch_for(&mut self, step: gate::Step) -> Result<DispatchRead> {
+        match self.ready_and_read_for(step).await? {
+            Some(read) => Ok(read),
+            None => self.dispatch_at_mark().await,
+        }
+    }
+
     /// [`Signer::ready`], and the `GET /apps` whose copy that check confirmed: one read for
     /// both, so the apps a step goes by are those of the Dispatch it found holding its mark.
     /// Read again only when that check read no copy, or delivered since.
@@ -1017,6 +1037,12 @@ impl Signer {
     /// delivered since: `None` before the first version, which no copy is checked against,
     /// and after a closing owed was delivered.
     pub(crate) async fn ready_and_read(&mut self) -> Result<Option<DispatchRead>> {
+        self.ready_and_read_for(gate::Step::Routine).await
+    }
+
+    /// [`Signer::ready_and_read`] for the step `step`: the version a restore owes holds it back
+    /// as [`gate::owed_refusal_for`] says.
+    async fn ready_and_read_for(&mut self, step: gate::Step) -> Result<Option<DispatchRead>> {
         self.refresh().await?;
         // An erased account has no Dispatch to read (Dispatch spec 12.7).
         if self.state.erased {
@@ -1033,12 +1059,12 @@ impl Signer {
         }
         // A restore that owes the version naming this install signs that one first: the
         // copies name the install it was restored from, which no routine step judges or
-        // builds on (Dispatch wire 3.13). While that version can't be signed for its size, the
-        // step goes in its place: the copies are checked as before that version, and the
-        // version this step signs, if it fits, is delivered as the owed one
+        // builds on (Dispatch wire 3.13). While that version can't be signed for its size, a
+        // step that makes room goes in its place: the copies are checked as before that
+        // version, and the version this step signs, if it fits, is delivered as the owed one
         // ([`gate::owed_version_refusal`]).
-        if let Some(refused) = gate::owed_version_refusal(&self.state) {
-            if !gate::owed_version_too_large(&self.state)? {
+        if gate::owed_version_refusal(&self.state).is_some() {
+            if let Some(refused) = gate::owed_refusal_for(&self.state, step)? {
                 return Err(refused);
             }
             self.check_before_own_version().await?;
@@ -1740,6 +1766,11 @@ impl Signer {
         gate::signing_key(&self.keyring, &self.state, &self.store)
     }
 
+    /// The identity key for the step `step` ([`gate::signing_key_for`]).
+    pub(crate) fn signing_key_for(&self, step: gate::Step) -> Result<SigningKey> {
+        gate::signing_key_for(&self.keyring, &self.state, &self.store, step)
+    }
+
     /// The original service to show when asking about a first enrollment that is still
     /// pending or found an existing account or mark (Dispatch account binding 3). Read it
     /// again after reopening the signer.
@@ -2328,10 +2359,10 @@ impl Signer {
     }
 
     /// Read the signer backup on the Homeserver and stop at one that shows another install
-    /// took over, or a newer version of this install's own ([`Signer::judge_backup`]). While
-    /// a restore owes its own version, the step reading it goes in that version's place
-    /// ([`gate::owed_version_refusal`]), and the backup is read as before that version
-    /// ([`Signer::backup_read_before_signing`]).
+    /// took over, or a newer version of this install's own ([`Signer::judge_backup`]). Read
+    /// for the delivery of the version a restore owes, or of the one a step that makes room
+    /// signed in its place ([`gate::owed_version_refusal`]), the backup is read as before that
+    /// version ([`Signer::backup_read_before_signing`]); for every other step, as on any day.
     pub(crate) async fn check_backup_copy(&mut self) -> Result<()> {
         let found = self
             .env
@@ -2341,7 +2372,9 @@ impl Signer {
             .map_err(SignerError::Homeserver)?;
         // A backup that doesn't open, or none, is the backup write's to judge.
         if let Some(found) = found.and_then(|bytes| self.open_backup(&bytes).transpose()) {
-            if gate::owed_version_refusal(&self.state).is_some() {
+            // A flow while that version is owed is its delivery, or that of the version a
+            // step that makes room signed in its place: nothing else starts one meanwhile.
+            if gate::owed_version_refusal(&self.state).is_some() && self.flow.is_some() {
                 self.backup_read_before_signing(found?).await?;
             } else {
                 self.judge_backup(&found?).await?;
