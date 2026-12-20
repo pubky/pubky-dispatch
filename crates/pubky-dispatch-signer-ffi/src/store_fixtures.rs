@@ -30,10 +30,15 @@ impl StoreSession {
     }
 }
 
-async fn run_store<T: Send + 'static>(
-    work: impl Future<Output = Result<T, StoreError>> + Send + 'static,
-) -> Result<T, StoreFailure> {
-    runtime::run(move || async move { Ok(work.await) })
+/// Run the store work `start` makes on the bindings' runtime, built there as an export's is
+/// ([`runtime::run`]).
+async fn run_store<S, F, T>(start: S) -> Result<T, StoreFailure>
+where
+    S: FnOnce() -> F + Send + 'static,
+    F: Future<Output = Result<T, StoreError>> + Send + 'static,
+    T: Send + 'static,
+{
+    runtime::run(move || async move { Ok(start().await) })
         .await
         .map_err(|_| StoreFailure::Unknown)?
         .map_err(Into::into)
@@ -45,7 +50,7 @@ pub async fn open_store_session(
     store: Box<dyn HostStore>,
     namespace: String,
 ) -> Result<Arc<StoreSession>, StoreFailure> {
-    run_store(async move {
+    run_store(move || async move {
         let host: Arc<dyn HostStore> = Arc::from(store);
         let (notice, released) = mpsc::unbounded_channel();
         let handle = blocking_store(host.clone(), Some(notice), None)
@@ -63,7 +68,7 @@ pub async fn open_store_session(
 impl StoreSession {
     /// Durably set a record while this session owns the namespace (Dispatch spec 3.1).
     pub async fn put(self: Arc<Self>, key: Vec<u8>, value: Vec<u8>) -> Result<(), StoreFailure> {
-        run_store(async move {
+        run_store(move || async move {
             let mut handle = self.handle().await?;
             let mut batch = WriteBatch::new();
             batch.put(handle.namespace(), key, value)?;
@@ -74,7 +79,7 @@ impl StoreSession {
 
     /// Read an exact key, returning no value for an absent record (Dispatch spec 3.1).
     pub async fn get(self: Arc<Self>, key: Vec<u8>) -> Result<Option<Vec<u8>>, StoreFailure> {
-        run_store(async move { self.handle().await?.get(&key).await }).await
+        run_store(move || async move { self.handle().await?.get(&key).await }).await
     }
 
     /// Read a page of matching records after the exclusive cursor (Dispatch spec 3.1).
@@ -84,7 +89,7 @@ impl StoreSession {
         after: Option<Vec<u8>>,
         limit: u32,
     ) -> Result<Vec<StoreEntry>, StoreFailure> {
-        run_store(async move {
+        run_store(move || async move {
             let rows = self
                 .handle()
                 .await?
@@ -97,7 +102,7 @@ impl StoreSession {
 
     /// Durably remove every record with this prefix (Dispatch spec 3.1).
     pub async fn delete_prefix(self: Arc<Self>, prefix: Vec<u8>) -> Result<(), StoreFailure> {
-        run_store(async move {
+        run_store(move || async move {
             let mut handle = self.handle().await?;
             let mut batch = WriteBatch::new();
             batch.delete_prefix(handle.namespace(), prefix)?;
@@ -111,7 +116,7 @@ impl StoreSession {
     /// to this store once more, as [`crate::release_owed_locks`] does. Other calls after the
     /// end fail with NotOwner (Dispatch spec 3.1).
     pub async fn end(self: Arc<Self>) -> Result<(), StoreFailure> {
-        run_store(async move {
+        run_store(move || async move {
             let mut live = self.live.lock().await;
             let Some(Acquisition {
                 handle,
@@ -140,7 +145,7 @@ pub async fn store_unowned_commit(
     store: Box<dyn HostStore>,
     writes: Vec<StoreWrite>,
 ) -> Result<(), StoreFailure> {
-    run_store(async move {
+    run_store(move || async move {
         let mut batch = WriteBatch::new();
         for write in writes.into_iter().map(Write::from) {
             match write {
