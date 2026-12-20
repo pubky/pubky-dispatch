@@ -2508,10 +2508,21 @@ impl Signer {
                 // told in the same commit.
                 let mut state = self.state.clone();
                 self.note_refused_renewals(&mut state, &doc)?;
-                let lost = self.own_version_lost(&mut state, &doc)?;
+                let lost = self.own_version_lost(&mut state, &doc, false)?;
                 self.commit(state, None).await?;
                 if let Some(install) = lost {
                     return Err(SignerError::NotNamed { install });
+                }
+                // Nothing in this answer shows the version in force: before the refusal ends
+                // what is owed on this install's own version, the Dispatch's copy confirms it.
+                // A copy that doesn't stops here, as it stops every flow.
+                let mut ended = self.state.clone();
+                self.own_version_lost(&mut ended, &doc, true)?;
+                if self.state.owes_own_version && !ended.owes_own_version {
+                    self.dispatch_at_mark().await?;
+                    let mut state = self.state.clone();
+                    self.own_version_lost(&mut state, &doc, true)?;
+                    self.commit(state, None).await?;
                 }
                 Err(error.into())
             }
@@ -2734,7 +2745,7 @@ impl Signer {
                 // renewal it carried didn't happen (Dispatch spec 3.2).
                 let mut state = self.state.clone();
                 self.note_refused_renewals(&mut state, &doc)?;
-                let lost = self.own_version_lost(&mut state, &doc)?;
+                let lost = self.own_version_lost(&mut state, &doc, true)?;
                 self.commit(state, None).await?;
                 if let Some(install) = lost {
                     return Err(SignerError::NotNamed { install });
@@ -2757,7 +2768,10 @@ impl Signer {
     ///   its way back;
     /// - it lost for good and this install already stands, its own version in force: nothing
     ///   more is owed, and the install goes on at that version. The version refused stays
-    ///   spent and an owed backup stays owed; the caller reports the refusal.
+    ///   spent and an owed backup stays owed; the caller reports the refusal. Only the
+    ///   Dispatch's copy shows that version in force: with `confirmed` false, when the answer
+    ///   carried no copy, this case leaves the version owed, and the caller confirms the copy
+    ///   first.
     ///
     /// A refused replay of the version the install was restored from, `doc` being that
     /// version, isn't the install's own next version and settles nothing: the restore stays
@@ -2768,6 +2782,7 @@ impl Signer {
         &self,
         state: &mut crate::state::SignerState,
         doc: &SignedDoc,
+        confirmed: bool,
     ) -> Result<Option<[u8; 16]>> {
         if !state.owes_own_version || state.recovering {
             return Ok(None);
@@ -2781,7 +2796,9 @@ impl Signer {
         }
         let install = stands.body().signer;
         if install == state.install {
-            state.owes_own_version = false;
+            if confirmed {
+                state.owes_own_version = false;
+            }
             return Ok(None);
         }
         Self::managed_in(state, install);
