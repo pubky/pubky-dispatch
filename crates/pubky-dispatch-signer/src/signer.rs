@@ -576,11 +576,22 @@ impl Signer {
         if matches!(self.flow, Some(Flow::Recover { .. }))
             && let Some(base) = state.recovery_base.as_ref()
         {
+            // Withheld whole: neither its tombstone nor the deletion check kept beside it,
+            // which would delete the record of an app the records don't yet refuse. The
+            // declaration that replaces the enrollment keeps both.
             let base = state::stored_identity(base, &state.identity)?;
-            let before = &self.state.tombstones;
-            state
+            let withheld: Vec<[u8; 16]> = state
                 .tombstones
-                .retain(|app| before.contains(app) || base.listed_cert(app).is_some());
+                .iter()
+                .filter(|app| {
+                    !self.state.tombstones.contains(app) && base.listed_cert(app).is_none()
+                })
+                .copied()
+                .collect();
+            state.tombstones.retain(|app| !withheld.contains(app));
+            state
+                .deletion_checks
+                .retain(|app| self.state.deletion_checks.contains(app) || !withheld.contains(app));
         }
         if state != self.state {
             self.commit(state, self.flow.clone()).await?;
@@ -1397,15 +1408,7 @@ impl Signer {
         body.signer = state.install;
         change(&mut body);
         Self::apply_earlier_distrust(state, &mut body);
-        // A version that removes an app, or only moves a removed app's time earlier, trusts
-        // apps less and nothing more: it is sized as a removal is, in the room every other
-        // version leaves for it (Dispatch wire 3.3, 3.13).
-        let earlier = body.removed.iter().any(|removed| {
-            base.body().removed.iter().any(|was| {
-                was.app_id == removed.app_id && removed.distrust_from < was.distrust_from
-            })
-        });
-        if body.removed.len() > base.body().removed.len() || earlier {
+        if sized_as_removal(base.body(), &body, check) {
             return Self::select_removal_entries(state, body, base.hash());
         }
         Self::measured(state, body, check)
@@ -3539,11 +3542,69 @@ pub(super) enum SizeCheck {
     /// A version that grows the document (or a cooperative move): both the conservatively priced
     /// delivery and a future move's enrollment keep [`CAP_HEADROOM`] under their caps.
     Growing,
-    /// A non-growing, non-removal version (a closing of renewals, an epoch completion, a
-    /// restore's next version, an at-service key recovery, a purge, a hand-over offer): the
+    /// A non-growing version (a closing of renewals, an epoch completion, a restore's next
+    /// version, an at-service key recovery, a hand-over offer, and a removal or a purge, which
+    /// [`sized_as_removal`] sizes as a removal instead): the
     /// conservatively priced delivery keeps [`CAP_HEADROOM`] under its cap so any subsequent
     /// removal fits, without requiring room for a future cooperative move's enrollment.
     LeaveRemovalRoom,
+}
+
+/// Whether `body`, the next version on `base` under `check`, is sized as a removal is, in the
+/// room every other version leaves for it (Dispatch wire 3.3): it does nothing but trust apps
+/// less and grows nothing. That is a version that only removes apps, purges removed apps,
+/// moves a removed app's `distrust_from` earlier, or any mix of the three. Every member but
+/// these is the base's, compared whole so that a member added later counts by construction:
+/// `version` and `signer`, which every version sets; `apps`, which only loses apps it
+/// removes; `data_epoch`, one higher only with a removal's rotation; `removed`, whose
+/// entries only appear for apps no longer listed, move earlier, or go in a purge; and
+/// `renewed`, which only loses entries. A growing step never is one, whatever earlier time
+/// it carries along. Signing ([`Signer::body_on`]) and the repair that rebuilds what was
+/// signed both decide by this.
+pub(super) fn sized_as_removal(base: &IdentityBody, body: &IdentityBody, check: SizeCheck) -> bool {
+    if check == SizeCheck::Growing {
+        return false;
+    }
+    let mut rest = body.clone();
+    rest.version = base.version;
+    rest.signer = base.signer;
+    rest.apps.clone_from(&base.apps);
+    rest.data_epoch = base.data_epoch;
+    rest.removed.clone_from(&base.removed);
+    rest.renewed.clone_from(&base.renewed);
+    if rest != *base {
+        return false;
+    }
+    let (mut added, mut earlier, mut grows) = (false, false, false);
+    for removed in &body.removed {
+        match base.removed.iter().find(|was| was.app_id == removed.app_id) {
+            Some(was) => {
+                earlier |= removed.distrust_from < was.distrust_from;
+                grows |= removed.distrust_from > was.distrust_from;
+            }
+            None => {
+                added = true;
+                grows |= body.apps.iter().any(|app| app.app_id == removed.app_id);
+            }
+        }
+    }
+    let purged = base.removed.iter().any(|was| {
+        !body
+            .removed
+            .iter()
+            .any(|removed| removed.app_id == was.app_id)
+    });
+    let apps = body.apps.iter().all(|app| base.apps.contains(app))
+        && base.apps.iter().all(|app| {
+            body.apps.contains(app) || body.removed.iter().any(|r| r.app_id == app.app_id)
+        });
+    let epoch = body.data_epoch == base.data_epoch
+        || (added && base.data_epoch.checked_add(1) == Some(body.data_epoch));
+    let renewed = body
+        .renewed
+        .iter()
+        .all(|entry| base.renewed.contains(entry));
+    !grows && apps && epoch && renewed && (added || earlier || purged)
 }
 
 /// Whether `bytes` exceeds `limit` after reserving `headroom` bytes (Dispatch wire 7.1).
@@ -3775,6 +3836,236 @@ mod tests {
         assert_eq!(signer.high_water().unwrap(), Some(mark));
         signer.state.prune_unreferenced().unwrap();
         assert_eq!(signer.high_water().unwrap(), Some(mark));
+    }
+
+    /// The records and a base version removing an app from a later time than the records
+    /// hold, with `count` more removed apps and `closed` closed entries of that app, for the
+    /// sizing tests of a version that does more than trust less.
+    fn earlier_time_pending(count: u128, closed: u32) -> (SignerState, IdentityBody) {
+        use pubky_dispatch_core::records::{RemovedApp, RenewedCert};
+
+        let key = pubky_dispatch_core::keys::IdentityKey::from_secret([3; 32]);
+        let mut state = SignerState::new(key.public(), [4; 16]);
+        let later = 1_767_225_600_000;
+        let app = [0x7a; 16];
+        state.earlier_distrust = vec![RemovedApp {
+            app_id: app,
+            distrust_from: later - 5_000,
+        }];
+        let mut body = IdentityBody::first(
+            key.public(),
+            [4; 16],
+            Inbox {
+                url: "https://dispatch.example".into(),
+                service_key: [5; 32],
+            },
+            IdentityPolicy::default(),
+        );
+        body.version = 9;
+        body.removed.push(RemovedApp {
+            app_id: app,
+            distrust_from: later,
+        });
+        body.removed.extend((1..=count).map(|filler| RemovedApp {
+            app_id: (0xf0_u128 << 120 | filler).to_be_bytes(),
+            distrust_from: later,
+        }));
+        body.renewed.extend((0..closed).map(|n| {
+            let mut cert = [0u8; 32];
+            cert[..4].copy_from_slice(&n.to_be_bytes());
+            RenewedCert {
+                app_id: app,
+                cert,
+                until: Some(later - 10_000),
+            }
+        }));
+        (state, body)
+    }
+
+    /// The most removed apps with which `change` on [`earlier_time_pending`]'s base, the
+    /// earlier time taken, still fits its own delivery with no room to spare, its closed
+    /// entries left out.
+    fn most_that_fit(change: &dyn Fn(&mut IdentityBody)) -> u128 {
+        let fits = |count: u128| {
+            let (state, mut next) = earlier_time_pending(count, 0);
+            next.version += 1;
+            change(&mut next);
+            Signer::apply_earlier_distrust(&state, &mut next);
+            !delivery_measure(&next, Some([0; 32]))
+                .unwrap()
+                .is_some_and(|m| over_cap(m.bytes, m.limit, 0))
+        };
+        let (mut low, mut high) = (0u128, 8_192u128);
+        assert!(!fits(high));
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            if fits(mid) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
+    #[test]
+    fn test_growing_version_with_an_earlier_time_pending_keeps_its_room() {
+        // A growing version is sized as growing whatever earlier time it carries along: one
+        // that fits only without the room every other version leaves is refused (Dispatch
+        // wire 3.3).
+        let grow = |body: &mut IdentityBody| body.record_max_age = Some(60);
+        let (state, base) = earlier_time_pending(most_that_fit(&grow), 0);
+        let doc = IdentityDoc::sign(
+            &pubky_dispatch_core::keys::IdentityKey::from_secret([3; 32]),
+            base,
+        )
+        .unwrap();
+        let next = Signer::body_on(&state, &doc, grow, SizeCheck::Growing);
+        assert!(
+            matches!(
+                next,
+                Err(SignerError::Refused(Refusal::IdentityTooLarge { .. }))
+            ),
+            "{next:?}"
+        );
+    }
+
+    #[test]
+    fn test_growing_version_with_an_earlier_time_pending_keeps_closed_entries() {
+        // Nor does a growing version drop a removed app's closed entries to fit, as only a
+        // removal does: it keeps every one, or is refused (Dispatch wire 3.3).
+        let grow = |body: &mut IdentityBody| body.record_max_age = Some(60);
+        let (state, base) = earlier_time_pending(most_that_fit(&grow), 40);
+        let doc = IdentityDoc::sign(
+            &pubky_dispatch_core::keys::IdentityKey::from_secret([3; 32]),
+            base.clone(),
+        )
+        .unwrap();
+        match Signer::body_on(&state, &doc, grow, SizeCheck::Growing) {
+            Ok(next) => assert_eq!(next.renewed, base.renewed),
+            Err(SignerError::Refused(Refusal::IdentityTooLarge { .. })) => {}
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    #[test]
+    fn test_non_removal_version_with_an_earlier_time_pending_leaves_removal_room() {
+        // A version that isn't a removal, such as an epoch completion, leaves a removal its
+        // room though an earlier time rides along: it is refused where it fits only without
+        // that room (Dispatch wire 3.3).
+        let complete = |body: &mut IdentityBody| body.data_epoch += 1;
+        let (state, base) = earlier_time_pending(most_that_fit(&complete), 0);
+        let doc = IdentityDoc::sign(
+            &pubky_dispatch_core::keys::IdentityKey::from_secret([3; 32]),
+            base,
+        )
+        .unwrap();
+        let next = Signer::body_on(&state, &doc, complete, SizeCheck::LeaveRemovalRoom);
+        assert!(
+            matches!(
+                next,
+                Err(SignerError::Refused(Refusal::IdentityTooLarge { .. }))
+            ),
+            "{next:?}"
+        );
+    }
+
+    #[test]
+    fn test_sized_as_removal_is_only_what_trusts_less() {
+        // Removing, purging and moving a removed app's time earlier, alone or together, are
+        // sized as a removal; a growing step, or one that changes anything else, is not
+        // (Dispatch wire 3.3).
+        use pubky_dispatch_core::records::{ListedApp, RemovedApp};
+
+        let (_, mut base) = earlier_time_pending(2, 2);
+        let listed = ListedApp {
+            app_id: [0x11; 16],
+            cert: [0x12; 32],
+        };
+        base.apps.push(listed);
+        let first = base.removed[0];
+        let remove = |body: &mut IdentityBody| {
+            super::revocation::remove_from_document(
+                body,
+                &[RemovedApp {
+                    app_id: listed.app_id,
+                    distrust_from: first.distrust_from,
+                }],
+            );
+            body.data_epoch += 1;
+        };
+        let purge = |body: &mut IdentityBody| {
+            body.removed.retain(|r| r.app_id != first.app_id);
+            body.renewed.retain(|r| r.app_id != first.app_id);
+        };
+        let earlier = |body: &mut IdentityBody| body.removed[0].distrust_from -= 5_000;
+        let sized = |change: &dyn Fn(&mut IdentityBody), check: SizeCheck| {
+            let mut body = base.clone();
+            body.version += 1;
+            body.signer = [9; 16];
+            change(&mut body);
+            sized_as_removal(&base, &body, check)
+        };
+        let closing = SizeCheck::LeaveRemovalRoom;
+        assert!(sized(&remove, closing));
+        assert!(sized(&purge, closing));
+        assert!(sized(&earlier, closing));
+        assert!(sized(
+            &|b| {
+                remove(b);
+                purge(b)
+            },
+            closing
+        ));
+        assert!(sized(
+            &|b| {
+                earlier(b);
+                remove(b)
+            },
+            closing
+        ));
+        // A version that trusts no less, or grows anything, or trusts more.
+        assert!(!sized(&|_| {}, closing));
+        assert!(!sized(&earlier, SizeCheck::Growing));
+        assert!(!sized(
+            &|b| {
+                purge(b);
+                b.record_max_age = Some(60)
+            },
+            closing
+        ));
+        assert!(!sized(
+            &|b| {
+                earlier(b);
+                b.data_epoch += 1
+            },
+            closing
+        ));
+        assert!(!sized(&|b| b.removed[0].distrust_from += 5_000, closing));
+        assert!(!sized(
+            &|b| {
+                earlier(b);
+                b.renewed[0].until = None
+            },
+            closing
+        ));
+        assert!(!sized(
+            &|b| {
+                earlier(b);
+                b.removed.push(RemovedApp {
+                    app_id: listed.app_id,
+                    distrust_from: first.distrust_from,
+                });
+            },
+            closing
+        ));
+        assert!(!sized(
+            &|b| {
+                remove(b);
+                b.data_epoch += 1
+            },
+            closing
+        ));
     }
 
     #[test]
