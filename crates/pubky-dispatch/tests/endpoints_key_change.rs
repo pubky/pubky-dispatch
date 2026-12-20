@@ -567,6 +567,15 @@ async fn test_key_change_keeps_the_retained_batch_proofs_of_the_earlier_generati
     let incoming = service_public(&replay);
     let apps = apps_signed_by(&replay, &incoming, at).await;
     assert_eq!(apps["proof_generations"], json!([1]));
+    // So a later version must keep generation 1's key for the batch proofs alone.
+    let changed = held(&replay).await;
+    let left_out = next_version(&changed, |body| body.service_keys.clear());
+    let (refused, _) = deliver(&replay, left_out.clone(), changed.hash(), at).await;
+    assert_eq!(refused.status, 409);
+    assert_eq!(
+        json_of(&refused)["current"]["proof_generations"],
+        json!([1])
+    );
     // Once the batch proofs are dropped, nothing names generation 1.
     let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
         .await
@@ -579,6 +588,9 @@ async fn test_key_change_keeps_the_retained_batch_proofs_of_the_earlier_generati
     conn.close().await.expect("close");
     let apps = apps_signed_by(&replay, &incoming, at).await;
     assert!(apps.get("proof_generations").is_none());
+    // And the version that leaves its key out is taken.
+    let (answer, _) = deliver(&replay, left_out, changed.hash(), at).await;
+    ok(&answer);
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -1273,4 +1285,241 @@ async fn test_key_change_staged_mark_takes_the_new_key_only_once_the_enrollment_
     ok(&again);
     assert_eq!(mark_of(&replay).await.key, incoming);
     replay.db.drop_database().await.expect("drop");
+}
+
+/// The wallet's `cursor.set` alone, to `position`, at `at`.
+async fn wallet_cursor(
+    replay: &Replay,
+    position: pubky_dispatch_core::ops::Position,
+    at: u64,
+) -> DispatchResponse {
+    let keys = vectors("keys.json");
+    let body = pubky_dispatch_core::ops::OpsRequest::new(&[], Some(position)).to_json();
+    replay
+        .service
+        .handle(app_request(
+            app(&keys, "wallet"),
+            "POST",
+            &format!("/v1/{}/ops", alice_id()),
+            body,
+            at,
+        ))
+        .await
+}
+
+#[tokio::test]
+async fn test_key_change_cursor_names_any_generation_of_the_sequence_after_two_changes() {
+    // Two key changes in place, to generation 3, continue one sequence from generation 1: a
+    // cursor may name a position of any of its generations, and passing an entry kept from
+    // generation 1 drops it, its only target having read it (Dispatch wire 6.2, 9.3). A
+    // generation past the current one, or a seq past the newest, is refused.
+    use pubky_dispatch_core::ops::Position;
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (first, at) = serving(&replay).await;
+    unread_entry_at(&replay, 5).await;
+    let before = held(&replay).await;
+    let second = replay.change_service_key(Limits::default());
+    assert_eq!(enroll_alice_again(&replay, 5, at).await, second);
+    ok(&deliver(
+        &replay,
+        key_change(&before, second, Some(first)),
+        before.hash(),
+        at,
+    )
+    .await
+    .0);
+    let changed = held(&replay).await;
+    let third = replay.change_service_key(Limits::default());
+    assert_eq!(enroll_alice_again(&replay, 6, at).await, third);
+    ok(&deliver(
+        &replay,
+        key_change(&changed, third, Some(second)),
+        changed.hash(),
+        at,
+    )
+    .await
+    .0);
+    let newest: i64 = query(&replay, "SELECT last_seq FROM accounts WHERE id = $1").await;
+    let newest = u64::try_from(newest).expect("seq");
+    let entries = "SELECT count(*) FROM inbox_entries WHERE account_id = $1";
+    assert_eq!(query::<i64>(&replay, entries).await, 1);
+
+    for (generation, seq) in [(3, newest + 1), (4, 1)] {
+        let refused = wallet_cursor(&replay, Position { generation, seq }, at).await;
+        assert_eq!(
+            (refused.status, json_of(&refused)["code"].clone()),
+            (400, json!("bad_request")),
+            "{generation}:{seq}"
+        );
+    }
+    ok(&wallet_cursor(
+        &replay,
+        Position {
+            generation: 1,
+            seq: 4,
+        },
+        at,
+    )
+    .await);
+    assert_eq!(query::<i64>(&replay, entries).await, 1);
+    ok(&wallet_cursor(
+        &replay,
+        Position {
+            generation: 1,
+            seq: 5,
+        },
+        at,
+    )
+    .await);
+    assert_eq!(query::<i64>(&replay, entries).await, 0);
+    ok(&wallet_cursor(
+        &replay,
+        Position {
+            generation: 2,
+            seq: newest - 1,
+        },
+        at,
+    )
+    .await);
+    ok(&wallet_cursor(
+        &replay,
+        Position {
+            generation: 3,
+            seq: newest,
+        },
+        at,
+    )
+    .await);
+    let held_cursor: (i64, i64) = {
+        let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+            .await
+            .expect("conn");
+        let row = sqlx::query_as(
+            "SELECT cursor_generation, cursor_seq FROM apps WHERE account_id = $1 AND app_id = $2",
+        )
+        .bind(alice_id())
+        .bind(app_id_of("wallet").as_slice())
+        .fetch_one(&mut conn)
+        .await
+        .expect("cursor");
+        conn.close().await.expect("close");
+        row
+    };
+    assert_eq!(held_cursor.1, i64::try_from(newest).expect("seq"));
+    apps_signed_by(&replay, &third, at).await;
+    replay.db.drop_database().await.expect("drop");
+}
+
+/// Whether the chain's `seq`s are 1, 2, 3, ... with no gap or repeat, and its generations
+/// never go back.
+fn chain_whole(chain: &[(i64, i64, String)]) -> bool {
+    chain
+        .iter()
+        .enumerate()
+        .all(|(i, (_, seq, _))| *seq == i64::try_from(i + 1).expect("seq"))
+        && chain.windows(2).all(|pair| pair[0].0 <= pair[1].0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_key_change_racing_a_claim_batch_of_either_generation() {
+    // A claim batch signed for generation 1 or for generation 2 races the delivery of
+    // generation 2. The account's lock orders them: a batch of the generation current when
+    // it runs lands under it, before the delivery's item for generation 1 and after it for
+    // generation 2; the other is `409 stale_generation` and changes nothing. Either way the
+    // chain stays whole, each claim entry names its own item's generation, and a batch for
+    // generation 2 follows on (Dispatch wire 6.4 step 6, 6.8, 7.2).
+    use pubky_dispatch_core::claims::ClaimType;
+    for round in 0..6u8 {
+        let signed_for = u64::from(round % 2) + 1;
+        let Some(mut replay) = replay().await else {
+            return;
+        };
+        let (outgoing, at) = serving(&replay).await;
+        let before = held(&replay).await;
+        let incoming = replay.change_service_key(Limits::default());
+        assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
+        let change = key_change(&before, incoming, Some(outgoing));
+        let batch = app_batch_in(
+            &replay,
+            "wallet",
+            60 + round,
+            signed_for,
+            vec![on_wallet_attempt(ClaimType::Unknown, 1, None)],
+            at,
+        );
+        let delivery = deliver(&replay, change, before.hash(), at);
+        let (batch, (delivery, _)) = tokio::join!(batch, delivery);
+        ok(&delivery);
+        let items = chain(&replay).await;
+        assert!(chain_whole(&items), "{items:?}");
+        let identity_at = items
+            .iter()
+            .find(|(generation, _, kind)| *generation == 2 && kind == "identity")
+            .expect("the delivery's item")
+            .1;
+        let entry: Option<(i64, i64)> = {
+            let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+                .await
+                .expect("conn");
+            let row = sqlx::query_as(
+                "SELECT generation, seq FROM claim_entries WHERE account_id = $1 AND step = 1",
+            )
+            .bind(alice_id())
+            .fetch_optional(&mut conn)
+            .await
+            .expect("entry");
+            conn.close().await.expect("close");
+            row
+        };
+        match batch.status {
+            200 => {
+                let (generation, seq) = entry.expect("the entry landed");
+                assert_eq!(generation, i64::try_from(signed_for).expect("generation"));
+                if signed_for == 1 {
+                    assert!(seq < identity_at, "{seq} {identity_at}");
+                } else {
+                    assert!(seq > identity_at, "{seq} {identity_at}");
+                }
+            }
+            409 => {
+                assert_eq!(json_of(&batch)["code"], json!("stale_generation"));
+                assert_eq!(entry, None);
+                let again = app_batch_in(
+                    &replay,
+                    "wallet",
+                    70 + round,
+                    2,
+                    vec![on_wallet_attempt(ClaimType::Unknown, 1, None)],
+                    at,
+                )
+                .await;
+                ok(&again);
+            }
+            status => panic!("{status}: {}", String::from_utf8_lossy(&batch.body)),
+        }
+        let after = app_batch_in(
+            &replay,
+            "wallet",
+            80 + round,
+            2,
+            vec![on_wallet_attempt(ClaimType::Failed, 2, None)],
+            at,
+        )
+        .await;
+        ok(&after);
+        let items = chain(&replay).await;
+        assert!(chain_whole(&items), "{items:?}");
+        // Each claim entry names the generation of its own chain item.
+        let mismatched: i64 = query(
+            &replay,
+            "SELECT count(*) FROM claim_entries e JOIN chain_items c \
+             ON c.account_id = e.account_id AND c.seq = e.seq \
+             WHERE e.account_id = $1 AND c.generation <> e.generation",
+        )
+        .await;
+        assert_eq!(mismatched, 0);
+        replay.db.drop_database().await.expect("drop");
+    }
 }

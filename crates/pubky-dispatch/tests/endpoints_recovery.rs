@@ -4462,6 +4462,12 @@ async fn test_recovery_lasts_through_a_key_change_in_place() {
     assert_eq!(admission_staged(&replay, at).await, json!(true));
     let (status, body) = wallet_registers(&replay, 77, 3, 3, true, at).await;
     assert_eq!(status, 200, "{body}");
+    // Any first `n` is the app's first registration in the sequence only: its next one
+    // must be one more (Dispatch wire 6.2).
+    let (status, body) = wallet_registers(&replay, 78, 3, 5, false, at).await;
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = wallet_registers(&replay, 79, 3, 4, false, at).await;
+    assert_eq!(status, 200, "{body}");
     let evidence = json!({
         "lost_identity": lost.signed(),
         "records": [uploaded_op(6, Some(CREATED))],
