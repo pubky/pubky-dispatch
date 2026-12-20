@@ -3559,3 +3559,48 @@ async fn test_restore_whose_replay_of_its_own_backup_is_refused_for_good() {
     let next = signer.set_record_max_age(Some(60)).await.unwrap();
     assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
 }
+
+#[tokio::test]
+async fn test_restore_keeps_its_own_version_while_the_answer_doesnt_verify() {
+    // The install restores its own backup in place and stops after its first commit. Each
+    // delivery of the version it signs next meets a `409 stale_identity` whose copy doesn't
+    // verify, which shows nothing of the outcome. The delivery stays in flight: every
+    // `resume` sends that same version again and signs no other. Once the Dispatch answers,
+    // it is delivered and nothing more is owed (Dispatch wire 3.13, 7.4.2).
+    let world = World::new();
+    let (memory, held, _, _) = own_restore_stopped(&world, false).await;
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    let distinct = |world: &World| {
+        world
+            .sent_docs()
+            .iter()
+            .map(IdentityDoc::hash)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = distinct(&world);
+    for _ in 0..3 {
+        world.dispatch.fail_next(DispatchFault::Error {
+            path: "/identity".into(),
+            code: ErrorCode::StaleIdentity,
+            current: serde_json::json!({ "identity": {} }),
+        });
+        signer.resume().await.unwrap_err();
+        assert_eq!(
+            signer.set_record_max_age(Some(60)).await.err(),
+            Some(Refusal::FlowInProgress.into())
+        );
+    }
+    let sent: Vec<_> = distinct(&world).difference(&before).copied().collect();
+    assert_eq!(sent.len(), 1, "a version signed again");
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), held.hash());
+    signer.resume().await.unwrap();
+    let own = world.dispatch.identity_doc().unwrap();
+    assert_eq!(own.hash(), sent[0]);
+    assert_eq!(own.body().signer, signer.install_id());
+    signer.resume().await.unwrap();
+    assert_eq!(distinct(&world).len(), before.len() + 1);
+    let next = signer.set_record_max_age(Some(60)).await.unwrap();
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
+}

@@ -44,6 +44,8 @@ enum Stop {
     Lost,
     /// That version refused by the Dispatch for good (`400`).
     Refused,
+    /// That version answered `409 stale_identity` with a copy that doesn't verify.
+    Unverified,
 }
 
 /// What holds when the call is made.
@@ -262,7 +264,7 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
             });
             let _ = signer.resume().await;
         }
-        Stop::Refused => {
+        Stop::Refused | Stop::Unverified => {
             // With the backup ahead, the replay goes through first, and the own version's
             // delivery, left unanswered, is refused when it is sent again.
             if after > 0 {
@@ -274,8 +276,14 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
             }
             world.dispatch.fail_next(DispatchFault::Error {
                 path: "/identity".into(),
-                code: ErrorCode::BadRequest,
-                current: serde_json::Value::Null,
+                code: match stop {
+                    Stop::Refused => ErrorCode::BadRequest,
+                    _ => ErrorCode::StaleIdentity,
+                },
+                current: match stop {
+                    Stop::Refused => serde_json::Value::Null,
+                    _ => serde_json::json!({ "identity": {} }),
+                },
             });
             let _ = signer.resume().await;
         }
@@ -436,7 +444,7 @@ async fn run(kind: Kind, stop: Stop, cond: Cond, call: Call) -> String {
     };
     let before = signed(&cell.world);
     let end = run_call(&mut cell, call).await;
-    if !matches!(stop, Stop::Refused) {
+    if !matches!(stop, Stop::Refused | Stop::Unverified) {
         return end;
     }
     // After a refusal for good, the versions the call signed, then those three more `resume`
@@ -502,9 +510,9 @@ async fn run_call(cell: &mut Cell, call: Call) -> String {
 /// the version and signer of the newest, the Dispatch's copy, the backup and the
 /// published copy, relative to the version restored (`x`: removes the first app; `r`: the
 /// backup revokes it), whether the Dispatch took that app's revocation, and the call's answer.
-/// A cell refused for good ends with `signed=+N/+M`: the versions the call signed, then those
-/// three more `resume` calls signed, which must be none. A cell that can't be built answers
-/// `skip:` and its reason, and has no entry.
+/// A cell refused for good, or whose answer didn't verify, ends with `signed=+N/+M`: the
+/// versions the call signed, then those three more `resume` calls signed, which must be none.
+/// A cell that can't be built answers `skip:` and its reason, and has no entry.
 const EXPECTED: &str = "
 Fresh Owed None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
 Fresh Owed None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
@@ -1038,13 +1046,131 @@ Other Refused Revocation CompleteRemovals => M:oth fl=- new=0oth disp=0oth bk=0o
 Other Refused Revocation SetRecordMaxAge => M:oth fl=- new=0oth disp=0oth bk=0oth pub=-1me rev=n NotNamed:oth signed=+0/+0
 Other Refused Revocation DeclareProviderLoss => M:oth fl=- new=0oth disp=0oth bk=0oth pub=-1me rev=n NotNamed:oth signed=+0/+0
 Other Refused Revocation CloseAccount => M:oth fl=- new=0oth disp=0oth bk=0oth pub=-1me rev=n NotNamed:oth signed=+0/+0
+Fresh Unverified None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok signed=+0/+0
+Fresh Unverified None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1 signed=+0/+0
+Fresh Unverified None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok signed=+0/+0
+Fresh Unverified None CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified None SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified None DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified None CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified ServiceDown Resume => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch signed=+0/+0
+Fresh Unverified ServiceDown ResumeAll => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch after 1 signed=+0/+0
+Fresh Unverified ServiceDown RunDue => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch signed=+0/+0
+Fresh Unverified ServiceDown CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified ServiceDown CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified HomeserverDown Resume => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver signed=+0/+0
+Fresh Unverified HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver after 1 signed=+0/+0
+Fresh Unverified HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver signed=+0/+0
+Fresh Unverified HomeserverDown CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified HomeserverDown CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok signed=+0/+0
+Fresh Unverified Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1 signed=+0/+0
+Fresh Unverified Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok signed=+1/+0
+Fresh Unverified Revocation CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=y FlowInProgress signed=+0/+0
+Fresh Unverified Revocation SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified Revocation DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress signed=+0/+0
+Fresh Unverified Revocation CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress signed=+0/+0
+Own Unverified None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok signed=+0/+0
+Own Unverified None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1 signed=+0/+0
+Own Unverified None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok signed=+0/+0
+Own Unverified None CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified None SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified None DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified None CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified ServiceDown Resume => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch signed=+0/+0
+Own Unverified ServiceDown ResumeAll => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch after 1 signed=+0/+0
+Own Unverified ServiceDown RunDue => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch signed=+0/+0
+Own Unverified ServiceDown CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified ServiceDown CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified HomeserverDown Resume => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver signed=+0/+0
+Own Unverified HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver after 1 signed=+0/+0
+Own Unverified HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver signed=+0/+0
+Own Unverified HomeserverDown CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified HomeserverDown CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok signed=+0/+0
+Own Unverified Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1 signed=+0/+0
+Own Unverified Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok signed=+1/+0
+Own Unverified Revocation CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress signed=+0/+0
+Own Unverified Revocation SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified Revocation DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+Own Unverified Revocation CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified None Resume => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok signed=+0/+0
+OwnAhead Unverified None ResumeAll => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok after 1 signed=+0/+0
+OwnAhead Unverified None RunDue => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok signed=+0/+0
+OwnAhead Unverified None CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified None SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified None DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified None CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified ServiceDown Resume => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch signed=+0/+0
+OwnAhead Unverified ServiceDown ResumeAll => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch after 1 signed=+0/+0
+OwnAhead Unverified ServiceDown RunDue => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch signed=+0/+0
+OwnAhead Unverified ServiceDown CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified ServiceDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified ServiceDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified ServiceDown CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified HomeserverDown Resume => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver signed=+0/+0
+OwnAhead Unverified HomeserverDown ResumeAll => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver after 1 signed=+0/+0
+OwnAhead Unverified HomeserverDown RunDue => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver signed=+0/+0
+OwnAhead Unverified HomeserverDown CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified HomeserverDown CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified Revocation Resume => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok signed=+0/+0
+OwnAhead Unverified Revocation ResumeAll => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok after 1 signed=+0/+0
+OwnAhead Unverified Revocation RunDue => S fl=- new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok signed=+1/+0
+OwnAhead Unverified Revocation CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=y FlowInProgress signed=+0/+0
+OwnAhead Unverified Revocation SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified Revocation DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+OwnAhead Unverified Revocation CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress signed=+0/+0
+Other Unverified None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok signed=+0/+0
+Other Unverified None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1 signed=+0/+0
+Other Unverified None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok signed=+0/+0
+Other Unverified None CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified None SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified None DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified None CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified ServiceDown Resume => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch signed=+0/+0
+Other Unverified ServiceDown ResumeAll => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch after 1 signed=+0/+0
+Other Unverified ServiceDown RunDue => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch signed=+0/+0
+Other Unverified ServiceDown CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified ServiceDown CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified HomeserverDown Resume => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver signed=+0/+0
+Other Unverified HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver after 1 signed=+0/+0
+Other Unverified HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver signed=+0/+0
+Other Unverified HomeserverDown CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified HomeserverDown CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok signed=+0/+0
+Other Unverified Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1 signed=+0/+0
+Other Unverified Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok signed=+1/+0
+Other Unverified Revocation CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress signed=+0/+0
+Other Unverified Revocation SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified Revocation DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
+Other Unverified Revocation CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0
 ";
 
 #[tokio::test]
 async fn test_restore_matrix_ends_as_expected() {
     let mut differ = Vec::new();
     for kind in [Kind::Fresh, Kind::Own, Kind::OwnAhead, Kind::Other] {
-        for stop in [Stop::Owed, Stop::Pending, Stop::Lost, Stop::Refused] {
+        for stop in [
+            Stop::Owed,
+            Stop::Pending,
+            Stop::Lost,
+            Stop::Refused,
+            Stop::Unverified,
+        ] {
             for cond in [
                 Cond::None,
                 Cond::Alarm,
@@ -1070,7 +1196,7 @@ async fn test_restore_matrix_ends_as_expected() {
                         .filter_map(|line| line.split_once(" => "))
                         .find(|(cell, _)| *cell == name)
                         .map(|(_, end)| end);
-                    if matches!(stop, Stop::Refused)
+                    if matches!(stop, Stop::Refused | Stop::Unverified)
                         && !got.starts_with("skip: ")
                         && !got.ends_with("/+0")
                     {

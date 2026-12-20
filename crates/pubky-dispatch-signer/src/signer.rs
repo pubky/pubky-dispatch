@@ -2481,12 +2481,13 @@ impl Signer {
         if recovered {
             Self::recovered_in(&mut state, &delivered);
         }
-        // The one place a restore's owed version is settled (Dispatch wire 3.13): a version
-        // naming this install that isn't the records' newest has won, the one it signed for
-        // it, or an earlier recovery version of its own a service took; or a recovery's
-        // version naming this install has won, replayed or not, as its own mid-recovery backup
-        // replays. The replay of an ordinary version restored settles nothing, even one naming
-        // this install, as an in-place restore of its own backup replays.
+        // Where a restore's owed version is settled by a win (Dispatch wire 3.13; a refusal for
+        // good settles it in `own_version_lost`): a version naming this install that isn't the
+        // records' newest has won, the one it signed for it, or an earlier recovery version of its
+        // own a service took; or a recovery's version naming this install has won, replayed or not,
+        // as its own mid-recovery backup replays. The replay of an ordinary version restored
+        // settles nothing, even one naming this install, as an in-place restore of its own backup
+        // replays.
         let replay = state.newest.as_ref().is_some_and(|n| n.doc == doc);
         if delivered.body().signer == state.install && (!replay || recovered) {
             state.owes_own_version = false;
@@ -2601,6 +2602,13 @@ impl Signer {
                     .and_then(|signed| IdentityDoc::verify(&signed, &self.state.identity));
                 match verified {
                     Ok(copy) => Some(copy),
+                    // An answer whose copy doesn't verify shows nothing of the outcome. The
+                    // version a restored install owes is still the delivery in flight: the flow
+                    // is kept as it is, and the next run sends that same version again, rather
+                    // than signing another over an outcome not known.
+                    Err(error) if self.state.owes_own_version && !self.state.recovering => {
+                        return Err(error.into());
+                    }
                     Err(error) => {
                         let mut state = self.state.clone();
                         self.note_refused_renewals(&mut state, &doc)?;
@@ -2620,6 +2628,11 @@ impl Signer {
             Err(alert) => self.alarm(alert).await,
             Ok(Verdict::Newer) => match copy {
                 Some(copy) => self.adopt(copy, Source::Dispatch).await,
+                // No copy above no mark: the outcome isn't known, and the owed version stays
+                // the delivery in flight, as above.
+                None if self.state.owes_own_version && !self.state.recovering => {
+                    Err(stale_without_copy())
+                }
                 None => {
                     self.commit(self.state.clone(), None).await?;
                     Err(stale_without_copy())
