@@ -505,7 +505,7 @@ impl App {
     /// included. It is kept on the claim's row (`claim/`) whether or not the app has seen
     /// the claim yet: a row it hasn't seen is never evidence, and goes once nothing needs it
     /// ([`App::prune_claim_evidence`]). A write's own deadline counts only once the service
-    /// takes the write ([`App::take_write_deadlines`]).
+    /// takes the write (`App::take_write_deadlines`).
     ///
     /// # Errors
     ///

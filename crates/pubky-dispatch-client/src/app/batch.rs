@@ -250,7 +250,7 @@ impl OpBatch {
 
     /// The deadline the app computes itself for the obligation of `claim_key`: kept with the
     /// batch, it counts once the service takes the batch, unless the host set the claim's
-    /// deadline meanwhile ([`App::take_write_deadlines`], Dispatch wire 6.8). A later call
+    /// deadline meanwhile (`App::take_write_deadlines`, Dispatch wire 6.8). A later call
     /// for the same claim replaces it.
     pub fn obligation_deadline(
         mut self,
