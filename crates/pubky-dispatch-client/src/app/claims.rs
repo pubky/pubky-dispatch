@@ -1220,7 +1220,7 @@ impl App {
     /// before the earlier of the highest verified service time and the device clock plus 24
     /// hours. Returns how many claims' evidence went. Without a verified service time
     /// nothing goes. The row is the own deadline's one home, and its evidence may be what
-    /// settles a kept write past its answer window ([`App::settle_or_drop_unanswered`]), so
+    /// settles a kept write past its answer window (`App::settle_or_drop_unanswered`), so
     /// a claim goes only once nothing needs it any more: no kept batch and no kept effect
     /// writes the claim or carries a deadline for it, and no read of it is marked (a write
     /// the old chain showed applied without its proof). While something does, the claim
