@@ -5316,3 +5316,35 @@ async fn test_provider_loss_restored_and_stopped_revokes_without_being_managed_b
     assert_eq!(own.body().signer, signer.install_id());
     assert_eq!(service.identity_doc().unwrap().hash(), own.hash());
 }
+
+#[tokio::test]
+async fn test_provider_loss_revokes_at_the_new_service_while_its_app_list_read_fails() {
+    // As with a failed Homeserver read: resumed after the recovery's version was taken with
+    // its answer lost, while the new service's `GET /apps` fails once, the install still
+    // revokes the app there; that read is no condition of the revocation (Dispatch spec 12.6
+    // step 1).
+    let world = World::new();
+    let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
+    let id = notes_app_id();
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    service.fail_next(Fault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    assert!(!revoked_at_the_new_service(&router.log()));
+    service.fail_next(Fault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    let _ = signer.resume().await;
+    assert!(
+        revoked_at_the_new_service(&router.log()),
+        "{:?}",
+        router.log()
+    );
+    signer.run_due().await.unwrap();
+    assert!(service.identity_doc().unwrap().listed_cert(&id).is_none());
+}
