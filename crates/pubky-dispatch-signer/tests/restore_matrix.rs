@@ -4,6 +4,8 @@
 //! that can't be built is listed with the reason.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// Each kind is named only by the test that walks it: a kind no test walks fails the build.
+#![deny(dead_code)]
 
 mod common;
 
@@ -1575,119 +1577,153 @@ Other Signed Revocation DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth
 Other Signed Revocation CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
 ";
 
-#[tokio::test]
-async fn test_restore_matrix_ends_as_expected() {
+/// Run every cell of `kind`, check each end against `EXPECTED`, and check that every entry
+/// `kind` ends as was matched by a cell that ran.
+async fn walk(kind: Kind) {
+    // A backup taken over a pending recovery ends as the same restore with no recovery
+    // pending: the recovery leaves nothing behind (Dispatch spec 12.8).
+    let same_as = match kind {
+        Kind::RecoveryOwn => "Own".to_owned(),
+        Kind::RecoveryFresh => "Fresh".to_owned(),
+        other => format!("{other:?}"),
+    };
+    let mut unmatched: std::collections::BTreeSet<&str> = EXPECTED
+        .lines()
+        .filter_map(|line| line.split_once(" => "))
+        .map(|(cell, _)| cell)
+        .filter(|cell| cell.split(' ').next() == Some(same_as.as_str()))
+        .collect();
     let mut differ = Vec::new();
-    for kind in [
-        Kind::Fresh,
-        Kind::Own,
-        Kind::OwnAhead,
-        Kind::Other,
-        Kind::RecoveryOwn,
-        Kind::RecoveryFresh,
+    for stop in [
+        Stop::Owed,
+        Stop::Signed,
+        Stop::Pending,
+        Stop::Lost,
+        Stop::Refused,
+        Stop::Unverified,
+        Stop::TooLarge,
     ] {
-        for stop in [
-            Stop::Owed,
-            Stop::Signed,
-            Stop::Pending,
-            Stop::Lost,
-            Stop::Refused,
-            Stop::Unverified,
-            Stop::TooLarge,
+        for cond in [
+            Cond::None,
+            Cond::Alarm,
+            Cond::Unconfirmed,
+            Cond::ServiceDown,
+            Cond::HomeserverDown,
+            Cond::Managed,
+            Cond::Revocation,
         ] {
-            for cond in [
-                Cond::None,
-                Cond::Alarm,
-                Cond::Unconfirmed,
-                Cond::ServiceDown,
-                Cond::HomeserverDown,
-                Cond::Managed,
-                Cond::Revocation,
+            for call in [
+                Call::Resume,
+                Call::ResumeAll,
+                Call::RunDue,
+                Call::CompleteRemovals,
+                Call::SetRecordMaxAge,
+                Call::DeclareProviderLoss,
+                Call::CloseAccount,
+                Call::ServeFullBundles,
             ] {
-                for call in [
-                    Call::Resume,
-                    Call::ResumeAll,
-                    Call::RunDue,
-                    Call::CompleteRemovals,
-                    Call::SetRecordMaxAge,
-                    Call::DeclareProviderLoss,
-                    Call::CloseAccount,
-                    Call::ServeFullBundles,
-                ] {
-                    // A version at the size edge takes seconds to sign and check here, so that
-                    // stop runs under the conditions and calls that tell its end apart: none, a
-                    // pending revocation and the Homeserver down, with `resume`, the removals, a
-                    // declaration, closing the account and answering full-bundle requests; the
-                    // purge after each is the call that makes room.
-                    // Answering full bundles is asked only at the size edge, where a step could
-                    // go in the owed version's place.
-                    if matches!(call, Call::ServeFullBundles) && !matches!(stop, Stop::TooLarge) {
-                        continue;
-                    }
-                    if matches!(stop, Stop::TooLarge)
-                        && !(matches!(cond, Cond::None | Cond::Revocation | Cond::HomeserverDown)
-                            && matches!(
-                                call,
-                                Call::Resume
-                                    | Call::CompleteRemovals
-                                    | Call::DeclareProviderLoss
-                                    | Call::CloseAccount
-                                    | Call::ServeFullBundles
-                            ))
-                    {
-                        continue;
-                    }
-                    let name = format!("{kind:?} {stop:?} {cond:?} {call:?}");
-                    let got = run(kind, stop, cond, call).await;
-                    // A backup taken over a pending recovery ends as the same restore with no
-                    // recovery pending: the recovery leaves nothing behind (Dispatch spec 12.8).
-                    let same_as = match kind {
-                        Kind::RecoveryOwn => Kind::Own,
-                        Kind::RecoveryFresh => Kind::Fresh,
-                        other => other,
-                    };
-                    let entry = format!("{same_as:?} {stop:?} {cond:?} {call:?}");
-                    let want = EXPECTED
-                        .lines()
-                        .filter_map(|line| line.split_once(" => "))
-                        .find(|(cell, _)| *cell == entry)
-                        .map(|(_, end)| end);
-                    // With the backup ahead, the version it holds is delivered by a later
-                    // `resume` when the call didn't: a replay, signed before the restore.
-                    let replayed = matches!((kind, stop), (Kind::OwnAhead, Stop::TooLarge));
-                    if matches!(stop, Stop::Refused | Stop::Unverified | Stop::TooLarge)
-                        && !got.starts_with("skip: ")
-                        && !got.contains("/+0")
-                        && !(replayed && got.contains("/+1"))
-                    {
-                        differ.push(format!("{name}: a resume signed again: {got}"));
-                    }
-                    if got.ends_with("purge=FlowInProgress") {
-                        differ.push(format!("{name}: room can't be made: {got}"));
-                    }
-                    // Another install's version in force at the size edge: only a step that
-                    // makes room goes in the owed version's place; closing the account and
-                    // answering full bundles are refused, and nothing is sent.
-                    let foreign = matches!(kind, Kind::Fresh | Kind::RecoveryFresh | Kind::Other);
-                    if matches!(stop, Stop::TooLarge)
-                        && foreign
-                        && matches!(call, Call::CloseAccount | Call::ServeFullBundles)
-                        && !(got.contains(" FlowInProgress signed=+0/+0 "))
-                    {
-                        differ.push(format!("{name}: ran in the owed version's place: {got}"));
-                    }
-                    let skipped = want.is_none() && got.starts_with("skip: ");
-                    if !skipped && want != Some(got.as_str()) {
-                        differ.push(format!("{name}: want {want:?}, got {got}"));
-                    }
+                // A version at the size edge takes seconds to sign and check here, so that
+                // stop runs under the conditions and calls that tell its end apart: none, a
+                // pending revocation and the Homeserver down, with `resume`, the removals, a
+                // declaration, closing the account and answering full-bundle requests; the
+                // purge after each is the call that makes room.
+                // Answering full bundles is asked only at the size edge, where a step could
+                // go in the owed version's place.
+                if matches!(call, Call::ServeFullBundles) && !matches!(stop, Stop::TooLarge) {
+                    continue;
+                }
+                if matches!(stop, Stop::TooLarge)
+                    && !(matches!(cond, Cond::None | Cond::Revocation | Cond::HomeserverDown)
+                        && matches!(
+                            call,
+                            Call::Resume
+                                | Call::CompleteRemovals
+                                | Call::DeclareProviderLoss
+                                | Call::CloseAccount
+                                | Call::ServeFullBundles
+                        ))
+                {
+                    continue;
+                }
+                let name = format!("{kind:?} {stop:?} {cond:?} {call:?}");
+                let got = run(kind, stop, cond, call).await;
+                let entry = format!("{same_as} {stop:?} {cond:?} {call:?}");
+                unmatched.remove(entry.as_str());
+                let want = EXPECTED
+                    .lines()
+                    .filter_map(|line| line.split_once(" => "))
+                    .find(|(cell, _)| *cell == entry)
+                    .map(|(_, end)| end);
+                // With the backup ahead, the version it holds is delivered by a later
+                // `resume` when the call didn't: a replay, signed before the restore.
+                let replayed = matches!((kind, stop), (Kind::OwnAhead, Stop::TooLarge));
+                if matches!(stop, Stop::Refused | Stop::Unverified | Stop::TooLarge)
+                    && !got.starts_with("skip: ")
+                    && !got.contains("/+0")
+                    && !(replayed && got.contains("/+1"))
+                {
+                    differ.push(format!("{name}: a resume signed again: {got}"));
+                }
+                if got.ends_with("purge=FlowInProgress") {
+                    differ.push(format!("{name}: room can't be made: {got}"));
+                }
+                // Another install's version in force at the size edge: only a step that
+                // makes room goes in the owed version's place; closing the account and
+                // answering full bundles are refused, and nothing is sent.
+                let foreign = matches!(kind, Kind::Fresh | Kind::RecoveryFresh | Kind::Other);
+                if matches!(stop, Stop::TooLarge)
+                    && foreign
+                    && matches!(call, Call::CloseAccount | Call::ServeFullBundles)
+                    && !(got.contains(" FlowInProgress signed=+0/+0 "))
+                {
+                    differ.push(format!("{name}: ran in the owed version's place: {got}"));
+                }
+                let skipped = want.is_none() && got.starts_with("skip: ");
+                if !skipped && want != Some(got.as_str()) {
+                    differ.push(format!("{name}: want {want:?}, got {got}"));
                 }
             }
         }
     }
+    differ.extend(
+        unmatched
+            .iter()
+            .map(|cell| format!("{cell}: matched by no {kind:?} cell")),
+    );
     assert!(
         differ.is_empty(),
         "{} cells differ:\n{}",
         differ.len(),
         differ.join("\n")
     );
+}
+
+#[tokio::test]
+async fn test_restore_matrix_fresh() {
+    walk(Kind::Fresh).await;
+}
+
+#[tokio::test]
+async fn test_restore_matrix_own() {
+    walk(Kind::Own).await;
+}
+
+#[tokio::test]
+async fn test_restore_matrix_own_ahead() {
+    walk(Kind::OwnAhead).await;
+}
+
+#[tokio::test]
+async fn test_restore_matrix_other() {
+    walk(Kind::Other).await;
+}
+
+#[tokio::test]
+async fn test_restore_matrix_recovery_own() {
+    walk(Kind::RecoveryOwn).await;
+}
+
+#[tokio::test]
+async fn test_restore_matrix_recovery_fresh() {
+    walk(Kind::RecoveryFresh).await;
 }
