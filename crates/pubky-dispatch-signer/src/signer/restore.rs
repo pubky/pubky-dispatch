@@ -65,6 +65,21 @@ impl BackupView {
         self.identity_doc.signed() == doc && self.prev == prev && self.service() == *account
     }
 
+    /// Whether this backup holds every removal `written` holds: each revoked App ID, and each
+    /// pending `distrust_from` at that time or an earlier one. A backup of the same version
+    /// written before may lack one the records kept since (Dispatch spec 12.8).
+    pub(super) fn holds_removals_of(&self, written: &BackupView) -> bool {
+        written
+            .revoked_apps
+            .iter()
+            .all(|app| self.revoked_apps.contains(app))
+            && written.pending_distrust.iter().all(|picked| {
+                self.pending_distrust.iter().any(|held| {
+                    held.app_id == picked.app_id && held.distrust_from <= picked.distrust_from
+                })
+            })
+    }
+
     fn service(&self) -> Service {
         Service {
             origin: self.identity_doc.inbox().url.clone(),
@@ -1854,7 +1869,10 @@ impl Signer {
         let confirmed = if written && self.state.handover_outcome {
             // A hand-over take-over or abort reads the Homeserver signer backup back to
             // confirm its own document stands before publishing or signing again (Dispatch
-            // spec 12.8; wire 3.12, 3.13).
+            // spec 12.8; wire 3.12, 3.13). Only a read back holding every removal the backup
+            // written holds confirms it: an earlier backup of the same document may lack one
+            // kept since, and publishing over the copy that shows it would lose it.
+            let written = self.keyring.open_backup(&backup)?;
             match self.env.homeserver.get(SIGNER_BACKUP_PATH).await {
                 Ok(Some(read_back)) => match self.open_backup(&read_back)? {
                     Some(found) => {
@@ -1864,7 +1882,9 @@ impl Signer {
                             .as_ref()
                             .is_some_and(|m| m.hash() == found.identity_doc.hash())
                         {
-                            true
+                            written
+                                .as_ref()
+                                .is_some_and(|written| found.holds_removals_of(written))
                         } else if found.handover_conflict(
                             &self.state.install,
                             mark.as_ref(),
