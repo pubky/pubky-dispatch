@@ -18,7 +18,9 @@ use pubky_dispatch_core::records::{
     IDENTITY_PATH, IdentityBody, IdentityDoc, Limits, RemovedApp, SIGNER_BACKUP_PATH, SignerBackup,
     SignerRecords,
 };
-use pubky_dispatch_signer::{Alert, Signer, SignerError, SignerStatus, UserConfirmed};
+use pubky_dispatch_signer::{
+    Alert, KeyRecoveryConfirmed, Signer, SignerError, SignerStatus, UserConfirmed,
+};
 
 /// How the install was restored.
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +34,11 @@ enum Kind {
     /// In place, from the install's own backup at a version the Dispatch doesn't hold yet:
     /// the restore replays it first.
     OwnAhead,
+    /// In place, from the install's own backup at the Dispatch's version, taken over a
+    /// recovery with the key alone pending on the store, its enrollment answer lost.
+    RecoveryOwn,
+    /// A new store, from that backup, taken over such a recovery pending on that store.
+    RecoveryFresh,
 }
 
 /// Where the restore stopped.
@@ -221,7 +228,8 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
     world.approve(&mut first, &b).await;
     let id = a.keys.app_id_bytes();
     let source = first.install_id();
-    let in_place = !matches!(kind, Kind::Fresh);
+    let in_place = !matches!(kind, Kind::Fresh | Kind::RecoveryFresh);
+    let over_recovery = matches!(kind, Kind::RecoveryOwn | Kind::RecoveryFresh);
     if in_place && matches!(cond, Cond::Revocation | Cond::Unconfirmed) {
         world.dispatch.fail_next(DispatchFault::Unreachable {
             path: "/revoke".into(),
@@ -230,7 +238,6 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
         first.revoke(id, None, confirmed()).await.unwrap_err();
     }
     let mut held = world.dispatch.identity_doc().unwrap();
-    drop(first);
     if matches!(stop, Stop::TooLarge) {
         let edge = at_the_edge(&world, &held);
         world.dispatch.deliver_identity(&edge).unwrap();
@@ -243,6 +250,42 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
         );
         held = edge;
     }
+    // The recovery left pending, with the backup gone while it was surveyed, then back.
+    let pending = Arc::new(MemoryStore::new());
+    if over_recovery {
+        let kept = world
+            .homeserver
+            .files
+            .lock()
+            .unwrap()
+            .remove(SIGNER_BACKUP_PATH)
+            .unwrap();
+        world.dispatch.fail_next(DispatchFault::LoseAnswer {
+            path: "/enroll".into(),
+        });
+        if in_place {
+            let shown = first.survey_key_recovery().await.unwrap();
+            first
+                .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+                .await
+                .unwrap_err();
+            assert!(first.pending_key_recovery().is_some());
+        } else {
+            let shown =
+                Signer::survey_key_recovery_new(world.env(pending.clone()), world.keyring())
+                    .await
+                    .unwrap();
+            Signer::restore_new(
+                world.env(pending.clone()),
+                world.keyring(),
+                KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+            )
+            .await
+            .unwrap_err();
+        }
+        world.homeserver.set(SIGNER_BACKUP_PATH, kept);
+    }
+    drop(first);
     let mut base = held.version();
     if matches!(kind, Kind::OwnAhead) {
         let next = world.other_install_version(&held, source);
@@ -262,12 +305,45 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
     }
     let store = if in_place {
         memory
+    } else if over_recovery {
+        pending
     } else {
         Arc::new(MemoryStore::new())
     };
-    let faulty: Arc<dyn StateStore> =
-        Arc::new(FaultStore::new(store.clone(), StoreFault::StopAfter(1)));
-    if in_place {
+    // Over a pending recovery, the enrollment's answer read again is committed first, then
+    // the takeover's records.
+    let commits = if over_recovery { 2 } else { 1 };
+    let faulty: Arc<dyn StateStore> = Arc::new(FaultStore::new(
+        store.clone(),
+        StoreFault::StopAfter(commits),
+    ));
+    if over_recovery {
+        // The survey the takeover is confirmed for, read on the store the recovery is
+        // pending on; the process stops after the takeover's commit.
+        let shown = if in_place {
+            Signer::open(world.env(store.clone()), world.keyring())
+                .await
+                .unwrap()
+                .survey_key_recovery()
+                .await
+                .unwrap()
+        } else {
+            Signer::survey_key_recovery_new(world.env(store.clone()), world.keyring())
+                .await
+                .unwrap()
+        };
+        let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+        if in_place {
+            let mut stopping = Signer::open(world.env(faulty), world.keyring())
+                .await
+                .unwrap();
+            stopping.restore(confirmation).await.unwrap_err();
+        } else {
+            Signer::restore_new(world.env(faulty), world.keyring(), confirmation)
+                .await
+                .unwrap_err();
+        }
+    } else if in_place {
         let mut stopping = Signer::open(world.env(faulty), world.keyring())
             .await
             .unwrap();
@@ -280,8 +356,13 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
     let mut signer = Signer::open(world.env(store.clone()), world.keyring())
         .await
         .unwrap();
+    assert_eq!(
+        signer.pending_key_recovery(),
+        None,
+        "{kind:?}: the backup was taken"
+    );
     let newest = signer.identity_doc().unwrap().unwrap();
-    if matches!((kind, cond), (Kind::Fresh, Cond::Revocation)) {
+    if !in_place && matches!(cond, Cond::Revocation) {
         let prev = world.backup().prev();
         world.homeserver.set(
             SIGNER_BACKUP_PATH,
@@ -535,10 +616,15 @@ async fn run(kind: Kind, stop: Stop, cond: Cond, call: Call) -> String {
     let before = signed(&cell.world);
     // At the size edge an erasure that runs deletes a record for each of thousands of removed
     // apps, minutes here. With its own version in force nothing is owed and nothing else is in
-    // progress, so the erasure starts: the service fails its first read, after the gate.
+    // progress, so the erasure starts: the service fails its first read, after the gate. The
+    // same restore over a pending recovery ends as that one, so it fails the same read.
     if matches!(
         (kind, stop, call),
-        (Kind::Own, Stop::TooLarge, Call::CloseAccount)
+        (
+            Kind::Own | Kind::RecoveryOwn,
+            Stop::TooLarge,
+            Call::CloseAccount
+        )
     ) {
         cell.world.dispatch.fail_next(DispatchFault::Unreachable {
             path: "/apps".into(),
@@ -627,7 +713,9 @@ async fn run_call(cell: &mut Cell, call: Call) -> String {
 /// can't be signed ends with `signed=+N/+M`: the versions the call signed, then those three
 /// more `resume` calls signed, which must be none. The last of these then ends with
 /// `purge=` and what a purge that makes room answers, which must not be `FlowInProgress`.
-/// A cell that can't be built answers `skip:` and its reason, and has no entry.
+/// A cell that can't be built answers `skip:` and its reason, and has no entry. A backup taken
+/// over a pending recovery has no entries of its own: it ends as the same restore with no
+/// recovery pending.
 const EXPECTED: &str = "
 Fresh Owed None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
 Fresh Owed None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
@@ -1338,7 +1426,14 @@ Other TooLarge Revocation ServeFullBundles => S fl=-/o new=0oth disp=0oth bk=0ot
 #[tokio::test]
 async fn test_restore_matrix_ends_as_expected() {
     let mut differ = Vec::new();
-    for kind in [Kind::Fresh, Kind::Own, Kind::OwnAhead, Kind::Other] {
+    for kind in [
+        Kind::Fresh,
+        Kind::Own,
+        Kind::OwnAhead,
+        Kind::Other,
+        Kind::RecoveryOwn,
+        Kind::RecoveryFresh,
+    ] {
         for stop in [
             Stop::Owed,
             Stop::Pending,
@@ -1391,10 +1486,18 @@ async fn test_restore_matrix_ends_as_expected() {
                     }
                     let name = format!("{kind:?} {stop:?} {cond:?} {call:?}");
                     let got = run(kind, stop, cond, call).await;
+                    // A backup taken over a pending recovery ends as the same restore with no
+                    // recovery pending: the recovery leaves nothing behind (Dispatch spec 12.8).
+                    let same_as = match kind {
+                        Kind::RecoveryOwn => Kind::Own,
+                        Kind::RecoveryFresh => Kind::Fresh,
+                        other => other,
+                    };
+                    let entry = format!("{same_as:?} {stop:?} {cond:?} {call:?}");
                     let want = EXPECTED
                         .lines()
                         .filter_map(|line| line.split_once(" => "))
-                        .find(|(cell, _)| *cell == name)
+                        .find(|(cell, _)| *cell == entry)
                         .map(|(_, end)| end);
                     // With the backup ahead, the version it holds is delivered by a later
                     // `resume` when the call didn't: a replay, signed before the restore.
@@ -1412,7 +1515,7 @@ async fn test_restore_matrix_ends_as_expected() {
                     // Another install's version in force at the size edge: only a step that
                     // makes room goes in the owed version's place; closing the account and
                     // answering full bundles are refused, and nothing is sent.
-                    let foreign = matches!(kind, Kind::Fresh | Kind::Other);
+                    let foreign = matches!(kind, Kind::Fresh | Kind::RecoveryFresh | Kind::Other);
                     if matches!(stop, Stop::TooLarge)
                         && foreign
                         && matches!(call, Call::CloseAccount | Call::ServeFullBundles)

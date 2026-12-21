@@ -33,9 +33,9 @@
 //! written"). Records behind their own newer version, or an install another took over from,
 //! are restored in place this way.
 
-use pubky_dispatch_client::ClientError;
 use pubky_dispatch_client::client::answers::AppsAnswer;
 use pubky_dispatch_client::store::OwnedStoreHandle;
+use pubky_dispatch_client::{ClientError, StoreError};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
@@ -103,6 +103,34 @@ pub(super) fn backup_refused(error: &SignerError) -> bool {
         error,
         SignerError::Refused(Refusal::NoBackup | Refusal::UnreadableBackup | Refusal::StaleBackup)
     )
+}
+
+/// Whether `error`, met restoring from a backup in the place of a key recovery pending on
+/// this store, may pass when the same call is made again, so that it is the error and the
+/// recovery is kept as it was (Dispatch spec 12.8): a read at the Homeserver or the
+/// service, which the recovery needs too, the identity key, a document from the network
+/// that doesn't verify, or the store failing in a way a retry may pass. The rest hold on
+/// every call: the recovery answers them as its own survey's refusal, ending as it would with
+/// no backup ([`Signer::end_key_recovery`]).
+pub(super) fn backup_unknown(error: &SignerError) -> bool {
+    match error {
+        SignerError::Homeserver(_)
+        | SignerError::Key(_)
+        | SignerError::Dispatch(_)
+        | SignerError::InvalidData(_)
+        | SignerError::HandedOver { .. } => true,
+        // Not writes over the store's sizes, refused however often they are sent, nor a
+        // stored value that is corrupt.
+        SignerError::Store(error) => {
+            !matches!(error, StoreError::TooLarge { .. } | StoreError::Corrupt)
+        }
+        SignerError::Refused(_)
+        | SignerError::Protocol(_)
+        | SignerError::Records(_)
+        | SignerError::StoredData(_)
+        | SignerError::NotNamed { .. }
+        | SignerError::Alarm(_) => false,
+    }
 }
 
 // A missing copy in readable current state is different from a copy whose evidence was lost.
@@ -1010,7 +1038,10 @@ impl Signer {
     /// With the user's [`KeyRecoveryConfirmed`] in `confirmed`, a backup that is missing,
     /// unreadable or stale is recovered from with the key alone instead
     /// ([`Signer::survey_key_recovery`]), and such a recovery in progress goes on with it; a
-    /// backup the Dispatch's copy matches is restored from as without it.
+    /// backup the Dispatch's copy matches is restored from as without it. Over a recovery in
+    /// progress, that backup is restored from in its place when the recovery's own survey is
+    /// the one confirmed and shows it matching, keeping every removal and earliest time a
+    /// source it can verify shows, as any restore keeps them.
     pub async fn restore(&mut self, confirmed: impl Into<RestoreConfirmed>) -> Result<IdentityDoc> {
         self.refresh().await?;
         let key = confirmed.into().0;
@@ -1022,7 +1053,7 @@ impl Signer {
             return Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into());
         }
         if let (Some(key), Some(Flow::KeyRecover { .. })) = (&key, &self.flow) {
-            return Box::pin(self.continue_key_recovery(key.clone())).await;
+            return Box::pin(self.restore_or_key_recovery(key.clone())).await;
         }
         check_local_restore(
             &self.state,

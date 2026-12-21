@@ -663,8 +663,17 @@ impl Signer {
                         key_recovery::Held::InPlace
                     };
                     let marks = key_recovery::marks_of(&self.state)?;
-                    Box::pin(self.key_recover(&origin, &enrollment, digest, &dropped, held, &marks))
-                        .await?
+                    Box::pin(self.key_recover(
+                        &origin,
+                        &enrollment,
+                        digest,
+                        &dropped,
+                        held,
+                        &marks,
+                        None,
+                        None,
+                    ))
+                    .await?;
                 }
                 Flow::Erase {
                     unpublished,

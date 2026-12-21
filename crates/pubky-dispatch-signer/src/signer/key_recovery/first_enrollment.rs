@@ -4,8 +4,8 @@ use crate::alert::FirstEnrollmentStop;
 use pubky_dispatch_core::records::{Enrollment, IdentityDoc};
 
 use super::{
-    BackupFound, BackupView, Held, KeyPlan, KeyRecoveryConfirmed, KeyRecoverySurvey, RestoreLocal,
-    Signer, UserConfirmed, gate, marks_of,
+    BackupView, Held, KeyPlan, KeyRecoveryConfirmed, KeyRecoverySurvey, RestoreLocal, Signer,
+    UserConfirmed, gate, marks_of,
 };
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
 use crate::state::{Flow, SignerState};
@@ -173,18 +173,10 @@ impl Signer {
                 Some(old),
             )
             .await?;
-        let backup = if plan.survey.backup == BackupFound::Matches {
-            let view = sources.opened.flatten().ok_or(Refusal::StaleBackup)?;
-            if view.account_created != plan.created
-                || view.identity_doc.inbox() != plan.copy.inbox()
-                || view.identity_doc.generation() != plan.copy.generation()
-            {
-                return Err(Refusal::StaleBackup.into());
-            }
-            Some((view, sources.published.clone()))
-        } else {
-            None
-        };
+        let backup = plan
+            .matched
+            .clone()
+            .map(|view| (view, sources.published.clone()));
         let shown = FirstEnrollmentRestore {
             created: plan.created,
             identity_doc: plan.copy.clone(),
