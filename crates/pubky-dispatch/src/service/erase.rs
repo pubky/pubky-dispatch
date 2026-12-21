@@ -618,6 +618,8 @@ impl Service {
             &verdict::RequestClass::Erase,
             self.current_key(),
         );
+        // From here on the answer is signed with the key judged under the lock.
+        let refuse = |error: ApiError| self.keyed_error(&routed.key, asked, at, &error);
         match routed.route {
             Route::EraseLost => {}
             Route::NotHosted => return self.service_error(asked, at, &marking::not_hosted()),
@@ -626,6 +628,13 @@ impl Service {
         let created = match erasure_binding(request, None, &judged) {
             Ok(erasure) => erasure.created,
             Err(error) => return refuse(error),
+        };
+        // The key the answer is signed with before anything is written: with the mark's key
+        // missing from the key store, such as an earlier key removed while a mark still holds
+        // it, the erasure commits nothing and the mark stays (Dispatch spec 12.5; wire 7.3,
+        // Table 2).
+        let Some(signer) = self.signer_of(&routed.key) else {
+            return self.service_error(asked, at, &unavailable());
         };
         // Dated no earlier than the creation it erases (Dispatch wire 7.3, Table 3).
         let at_ms = base_ms.max(created);
@@ -639,9 +648,6 @@ impl Service {
         }
         drop(lock);
         self.forget_account(account);
-        let Some(signer) = self.signer_of(&routed.key) else {
-            return self.service_error(asked, at, &unavailable());
-        };
         sign_answer(&signer, asked, at, Answer::ok(ERASED_BODY.to_vec()))
     }
 

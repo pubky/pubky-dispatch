@@ -1154,6 +1154,76 @@ async fn test_key_change_removed_key_still_in_use_fails_safely() {
     replay.db.drop_database().await.expect("drop");
 }
 
+#[tokio::test]
+async fn test_key_change_erasure_at_a_lost_identity_whose_marks_key_was_removed_keeps_its_mark() {
+    // A lost identity whose mark holds an earlier key removed since: its erasure, which the
+    // service answers with the key in the mark, is `503 unavailable` and writes nothing, no
+    // record and no mark deleted. Once the key's file is back, the same erasure goes through,
+    // signed with that key (Dispatch spec 12.5; wire 7.3 Tables 2 and 3, 7.4.16).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    replay.change_service_key(Limits::default());
+    // The account's row gone, as a restore from before its enrollment leaves it: lost.
+    let deleted: i64 = query(
+        &replay,
+        "WITH gone AS (DELETE FROM accounts WHERE id = $1 RETURNING 1) \
+         SELECT count(*) FROM gone",
+    )
+    .await;
+    assert_eq!(deleted, 1);
+    let mark_before = mark_of(&replay).await;
+    assert_eq!(mark_before.key, outgoing);
+    let file = replay.key_dir().join("earlier").join(hex::encode(outgoing));
+    let seed = std::fs::read(&file).expect("the earlier key");
+    std::fs::remove_file(&file).expect("remove");
+    let reopen = |replay: &mut Replay| {
+        replay.keys = std::sync::Arc::new(
+            pubky_dispatch::keys::FileKeyStore::open(replay.key_dir()).expect("the key store"),
+        );
+        replay.service = replay.restarted_with(Limits::default());
+    };
+    reopen(&mut replay);
+    let created = mark_before.created_at_ms;
+    let erasure = || {
+        signer_request_at_creation(
+            "POST",
+            &format!("/v1/{}/erase", alice_id()),
+            pubky_dispatch_core::http::erase_body(Some(created), None),
+            at,
+            Some(created),
+        )
+    };
+    let refused = replay.service.handle(erasure()).await;
+    assert_eq!(
+        (refused.status, json_of(&refused)["code"].clone()),
+        (503, json!("unavailable"))
+    );
+    assert_eq!(replay.marks.erasure(&alice_id()).await.expect("read"), None);
+    assert_eq!(mark_of(&replay).await, mark_before);
+    std::fs::write(&file, seed).expect("restore");
+    reopen(&mut replay);
+    let request = erasure();
+    let sent = Sent::of(&request);
+    let answer = replay.service.handle(request).await;
+    ok(&answer);
+    assert!(signed_with(&answer, &outgoing, &sent));
+    assert!(
+        replay
+            .marks
+            .erasure(&alice_id())
+            .await
+            .expect("read")
+            .is_some()
+    );
+    assert_eq!(
+        replay.marks.read(&alice_id()).await.expect("read"),
+        MarkRead::Missing
+    );
+    replay.db.drop_database().await.expect("drop");
+}
+
 /// Move every app's cursor here to `seq` of generation 1, as `cursor.set`s would.
 async fn cursors_at(replay: &Replay, seq: i64) {
     let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
