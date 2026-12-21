@@ -1042,6 +1042,122 @@ async fn test_provider_loss_resumed_stops_at_a_take_over_the_homeserver_shows() 
 }
 
 #[tokio::test]
+async fn test_provider_loss_drops_a_claim_once_another_installs_version_removes_the_app() {
+    // A recovery is declared with an approval's claim undelivered, and the new service takes
+    // its version, the answer lost. Declared there again, the service holds another install's
+    // newer version, which removes the app: that version is the newest, and the base this
+    // install's recovery built on keeps no claim, since this install delivers none (Dispatch
+    // spec 4.3, 12.6 step 1; Dispatch wire 3.10.1).
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut signer = Signer::create(
+        world.env_with(store.clone(), notes()),
+        world.keyring(),
+        DISPATCH_ORIGIN,
+    )
+    .await
+    .unwrap();
+    signer.resume().await.unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let request = signer.approve(review).await.unwrap().request;
+    drop(signer);
+    let (service, router) = new_service(&world);
+    router.remove(DISPATCH_ORIGIN);
+    let mut signer = reopened(&world, store.clone(), &router, notes()).await;
+    service.fail_next(Fault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    signer
+        .declare_provider_loss("https://unanswered.example", confirmed())
+        .await
+        .unwrap_err();
+    assert!(signer.holds_claim(&request).unwrap());
+    let taken = service.identity_doc().unwrap();
+    let id = app.keys.app_id_bytes();
+    let mut body = taken.body().clone();
+    body.version += 1;
+    body.signer = [0x77; 16];
+    body.apps.retain(|listed| listed.app_id != id);
+    body.removed.push(pubky_dispatch_core::records::RemovedApp {
+        app_id: id,
+        distrust_from: world.clock.now_ms(),
+    });
+    let theirs = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    service.deliver_identity(&theirs).unwrap();
+    let _ = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+    assert_eq!(
+        signer.status(),
+        SignerStatus::ManagedBy {
+            install: [0x77; 16]
+        }
+    );
+    assert_eq!(
+        signer.identity_doc().unwrap().unwrap().signed(),
+        theirs.signed()
+    );
+    assert!(signer.approved(&request).unwrap().is_none());
+    assert!(!signer.holds_claim(&request).unwrap());
+    drop(signer);
+    let signer = reopened(&world, store, &router, notes()).await;
+    assert!(!signer.holds_claim(&request).unwrap());
+}
+
+#[tokio::test]
+async fn test_provider_loss_keeps_the_claim_of_an_approval_in_flight() {
+    // The lost service took the version listing a new app, its answer lost. The recovery
+    // builds on that version; the first service refuses the recovery's version, and the
+    // second takes one built on the same base: the approval's claim, kept for the base, is
+    // released with it (Dispatch spec 12.6 step 1; Dispatch wire 3.10.1).
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut signer = Signer::create(
+        world.env_with(store.clone(), notes()),
+        world.keyring(),
+        DISPATCH_ORIGIN,
+    )
+    .await
+    .unwrap();
+    signer.resume().await.unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let request = review.request_hash();
+    world.dispatch.fail_next(Fault::LoseAnswer {
+        path: "/identity".into(),
+    });
+    signer.approve(review).await.unwrap_err();
+    drop(signer);
+    let (service, router) = new_service(&world);
+    router.remove(DISPATCH_ORIGIN);
+    let mut signer = reopened(&world, store, &router, notes()).await;
+    service.fail_next(Fault::Error {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    assert!(signer.holds_claim(&request).unwrap());
+    service_on(&world, &router, THIRD_ORIGIN, 0x6e);
+    let recovered = signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    assert!(recovered.listed_cert(&app.keys.app_id_bytes()).is_some());
+    let released = signer.approved(&request).unwrap().unwrap();
+    pubky_dispatch_core::records::ApprovalClaim::from_plaintext(&released.claim)
+        .unwrap()
+        .verify(&world.key.public(), &app.auth)
+        .unwrap();
+}
+
+#[tokio::test]
 async fn test_provider_loss_carries_a_removal_in_flight() {
     // The lost service took a revocation, and the version removing the app never got
     // through: the recovery is built on that version, so the app stays removed, its App ID

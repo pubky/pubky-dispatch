@@ -626,7 +626,10 @@ impl SignerState {
     /// `renewed` entries, the claims of certificates it lists, and the untaken renewals of
     /// certificates it references: a version that wasn't delivered leaves none of its own
     /// behind, nor counts as a renewal the app left untaken. A declared recovery's base
-    /// counts as the newest version too, since the recovery's version is built on it.
+    /// counts as the newest version too, since the recovery's version is built on it. For the
+    /// claims it counts only while no other install manages the records: this install then
+    /// delivers no version of its own, so a claim the newest version doesn't list is never
+    /// released (Dispatch spec 4.3; Dispatch wire 3.10.1).
     pub(crate) fn prune_unreferenced(&mut self) -> Result<()> {
         let identity = self.identity;
         let docs: Vec<IdentityDoc> = self
@@ -639,6 +642,10 @@ impl SignerState {
                     .transpose()?,
             )
             .collect();
+        let claim_docs = match self.managed_by {
+            Some(_) => self.newest_doc()?.into_iter().collect(),
+            None => docs.clone(),
+        };
         let referenced = |hash: &[u8; 32]| {
             docs.iter().any(|doc| {
                 doc.body().apps.iter().any(|a| &a.cert == hash)
@@ -653,8 +660,9 @@ impl SignerState {
             .collect();
         self.untaken_renewals.retain(|(_, cert)| referenced(cert));
         self.claims.retain(|claim| {
-            docs.iter()
-                .any(|doc| doc.listed_cert(&claim.app_id) == Some(claim.cert))
+            claim_docs
+                .iter()
+                .any(|doc: &IdentityDoc| doc.listed_cert(&claim.app_id) == Some(claim.cert))
         });
         Ok(())
     }
