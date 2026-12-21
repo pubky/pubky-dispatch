@@ -568,12 +568,15 @@ impl Signer {
     /// progress kept ([`restore::VerifiedCopies::keep_in`]). A recovery's enrollment in
     /// progress refuses a fixed set of App IDs, which the records' removals of apps its base
     /// doesn't list must match: one more such removal waits for the declaration that replaces
-    /// it, which reads the backup again and refuses it from the start, and is never saved
-    /// against the enrollment it can't join (Dispatch spec 12.6 step 1, 12.8).
+    /// it, which reads the backup again and refuses it from the start where it still fits,
+    /// and is never saved against the enrollment it can't join. So does one read at any
+    /// other point of a recovery: while a refused one waits for that declaration, or once
+    /// its enrollment is answered, which refused the set it was sent with (Dispatch spec
+    /// 12.6 step 1, 12.8).
     async fn keep_verified(&mut self, copies: restore::VerifiedCopies) -> Result<()> {
         let mut state = self.state.clone();
         copies.keep_in(&mut state)?;
-        if matches!(self.flow, Some(Flow::Recover { .. }))
+        if self.state.recovering
             && let Some(base) = state.recovery_base.as_ref()
         {
             // Withheld whole: neither its tombstone nor the deletion check kept beside it,
@@ -4210,34 +4213,46 @@ mod tests {
         state.owes_own_version = true;
         state.backup_owed = true;
         state.publish_after_backup = true;
-        // Removed apps, the first `wide` with a 13-digit time and the rest with a short one, up
-        // to the largest version a recovery's own size check takes.
-        let with = |count: u128, wide: u128| {
+        // Removed apps up to the largest version a recovery's own size check takes, then a
+        // record age limit and a connect request limit whose digits take up what is left.
+        let with = |count: u128, age: u32, pending: u32| {
             let mut padded = body.clone();
             padded.removed.extend((1..=count).map(|filler| RemovedApp {
                 app_id: (0xf0_u128 << 120 | filler).to_be_bytes(),
-                distrust_from: if filler <= wide { later } else { 1_000 },
+                distrust_from: later,
             }));
+            padded.record_max_age = (age > 0).then(|| 10_u64.pow(age) - 1);
+            if pending > 0 {
+                padded.policy.connect_requests.max_pending = 10_u64.pow(pending) - 1;
+            }
             padded
         };
         let accepted =
             |body: &IdentityBody| Signer::measured_recovery(&signer.state, body.clone()).is_ok();
-        let largest = |accepts: &dyn Fn(u128) -> bool, mut fits: u128, mut over: u128| {
-            while over - fits > 1 {
-                let mid = (fits + over) / 2;
-                if accepts(mid) {
-                    fits = mid;
-                } else {
-                    over = mid;
-                }
+        assert!(!accepted(&with(8_192, 0, 0)));
+        let (mut count, mut over) = (0, 8_192);
+        while over - count > 1 {
+            let mid = (count + over) / 2;
+            if accepted(&with(mid, 0, 0)) {
+                count = mid;
+            } else {
+                over = mid;
             }
-            fits
-        };
-        assert!(!accepted(&with(8_192, 8_192)));
-        let count = largest(&|count| accepted(&with(count, count)), 0, 8_192) + 1;
-        let wide = largest(&|wide| accepted(&with(count, wide)), 0, count);
-        let replay =
-            IdentityDoc::sign(&IdentityKey::from_secret([31; 32]), with(count, wide)).unwrap();
+        }
+        let largest = (0..=15_u32)
+            .flat_map(|age| (0..=15_u32).map(move |pending| (age, pending)))
+            .map(|(age, pending)| with(count, age, pending))
+            .filter(|body| accepted(body))
+            .max_by_key(|body| {
+                delivery_measure(body, None)
+                    .unwrap()
+                    .map_or(0, |measure| measure.bytes)
+            })
+            .unwrap();
+        // A version the recovery's own check takes, as large as it may be.
+        assert!(accepted(&largest));
+        let replay = IdentityDoc::sign(&IdentityKey::from_secret([31; 32]), largest).unwrap();
+        assert!(Signer::measured_recovery(&signer.state, replay.body().clone()).is_ok());
         state.newest = Some(Newest {
             doc: replay.signed().clone(),
             account: base.account.clone(),
