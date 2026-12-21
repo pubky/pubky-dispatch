@@ -191,8 +191,17 @@ pub struct Judgement {
 pub fn judge(inputs: &Inputs<'_>) -> Judgement {
     // The account's own key missing from the key store is a store that can't be read: every
     // request is answered `503 unavailable` and nothing is committed or signed for the
-    // account until the key is back (Dispatch wire 7.3, Table 1; spec 12.5).
-    let unheld = inputs.account.is_some_and(|account| account.unheld_key)
+    // account until the key is back (Dispatch wire 7.3, Table 1; spec 12.5). It reads the
+    // store column of the account's own row, so it comes after what Table 1 reads before
+    // that row: the first row, which erases a restored account again whatever its document
+    // names, and the common association, which may leave the account apart from its mark.
+    // It can't come before the recovery-activation row, which `unheld_key` never marks, nor
+    // the rows "None", which have no account. Within the row the columns are read from the
+    // right, so it precedes the retired column as a store that can't be read does.
+    let unheld = !account::erased_again(
+        inputs.account.map(|account| &account.model),
+        inputs.erasure_at_ms,
+    ) && inputs.account.is_some_and(|account| account.unheld_key)
         && account_binding(inputs.account, inputs.mark)
             .is_ok_and(|binding| binding.association() == AccountAssociation::Account);
     let mark = if unheld {
@@ -1413,6 +1422,56 @@ mod tests {
         assert_eq!(held.key, DOC_KEY);
         // An account requiring recovery activation isn't named by its retained baseline.
         assert!(!account(AccountActivation::Recovery, [7; 32]).unheld_key);
+    }
+
+    #[test]
+    fn test_verdict_erased_again_comes_before_a_key_the_store_lacks() {
+        // An erased account that a database restore brings back, whose newest document names
+        // a key removed since, is erased again: Table 1's first row comes before every other,
+        // the store column the key's absence reads as included. Without the account the
+        // identity is judged as the rows "None" give (Dispatch wire 7.3, Table 1).
+        let doc = IdentityBody {
+            generation: 2,
+            ..IdentityBody::first(
+                [9; 32],
+                [4; 16],
+                pubky_dispatch_core::records::Inbox::new("https://dispatch.example", [7; 32]),
+                pubky_dispatch_core::records::IdentityPolicy::default(),
+            )
+        };
+        let restored = Account::judged(
+            "https://dispatch.example",
+            |key: &[u8; 32]| *key == CURRENT,
+            2,
+            Some((STATE.seq, STATE.chain_hash)),
+            account::Count::default(),
+            100,
+            Some(&doc),
+            AccountActivation::Ordinary,
+        );
+        assert!(restored.unheld_key);
+        let at = |mark: &MarkInput| {
+            judge(&Inputs {
+                account: Some(&restored),
+                mark,
+                stub_at_mark: Some(STATE.chain_hash),
+                tag_at_mark: None,
+                erasure_at_ms: Some(ERASED_AT),
+                retired: &[],
+                current_key: CURRENT,
+            })
+        };
+        // The erasure deleted the mark; a restore of the mark store too leaves its leftover.
+        for (mark, delete_mark) in [(MarkInput::Missing, false), (mark(2, 10, 1), true)] {
+            let judged = at(&mark);
+            assert!(judged.decision.erase_account_again);
+            assert_eq!(judged.decision.verdict, Verdict::NotHosted { delete_mark });
+            assert_eq!(judged.key, CURRENT);
+        }
+        // A mark store that can't be read still judges unknown, and erases nothing.
+        let unreadable = at(&MarkInput::StoreUnreadable);
+        assert!(!unreadable.decision.erase_account_again);
+        assert_eq!(unreadable.decision.verdict, Verdict::Unknown);
     }
 
     #[test]

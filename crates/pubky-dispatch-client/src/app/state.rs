@@ -124,6 +124,9 @@ pub(crate) mod key {
     pub(crate) const ALARM: &str = "alarm";
     pub(crate) const RESTORE: &str = "restore";
     pub(crate) const RESTORE_CURSOR: &str = "hcur";
+    /// After a restore, until a read reached the end of the feed once its key check closed
+    /// the registrations it asks about (`rpage`, [`super::App::end_reconcile_for`]).
+    pub(crate) const RESTORE_PAGE: &str = "rpage";
     pub(crate) const LEAVE: &str = "leave";
     pub(crate) const SERVICE_TIME: &str = "service_time";
     pub(crate) const PENDING_EFFECT: &str = "pending/effect";

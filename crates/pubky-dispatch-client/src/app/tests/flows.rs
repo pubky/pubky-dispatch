@@ -3826,6 +3826,252 @@ async fn test_app_restore_asks_about_registrations_since_the_backup() {
 }
 
 #[tokio::test]
+async fn test_app_restore_checked_ends_without_an_answer_from_the_user() {
+    // The protocol ends the reconcile mode of a checked restore with no consent value
+    // (Dispatch spec 12.4 step 2.4); only the open restore question holds it.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = backup_then_rotate(&w, &mut app).await;
+    let (mut restored, _) = restored(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert!(!restored.restore_question().is_empty());
+    assert!(matches!(
+        restored.end_reconcile_for("sample").await,
+        Err(AppError::Refused(Refusal::RestoreQuestionOpen))
+    ));
+    assert!(restored.reconcile_mode());
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(restored.end_reconcile_for("sample").await.unwrap());
+    assert!(!restored.reconcile_mode());
+    assert!(restored.may_attempt(false).is_ok());
+}
+
+#[tokio::test]
+async fn test_app_restore_ends_for_a_protocol_only_after_a_feed_page() {
+    // The restore's key check ran, but no feed page was read since, so a continuity gap
+    // would not show yet: the protocol's call is refused for now, and goes through after a
+    // later read (Dispatch spec 8.3, 12.4 step 2.4).
+    let w = World::new();
+    let app = w.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    let (mut restored, _) = restored(&w, &backup).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert!(restored.state.restore.as_ref().unwrap().key_checked);
+    assert!(restored.restore_question().is_empty());
+    let error = restored.end_reconcile_for("sample").await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::NotNow(_))),
+        "{error:?}"
+    );
+    assert!(restored.reconcile_mode());
+    assert!(restored.may_attempt(false).is_err());
+    restored.receive(None).await.unwrap();
+    assert!(restored.end_reconcile_for("sample").await.unwrap());
+    assert!(!restored.reconcile_mode());
+    assert!(restored.state.restore.is_none());
+}
+
+/// A backup at key 0, six notes queued after it and three rotations since, restored to read
+/// one item a page: the key check asks about key 3 at the first read, and the registrations
+/// of keys 1 and 2 come pages later.
+async fn restored_three_rotations_on(w: &World) -> App {
+    let mut app = w.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    for _ in 0..6 {
+        w.note(app.app_id(), "queued");
+    }
+    for _ in 0..3 {
+        w.note(app.app_id(), "before the rotation");
+        app.receive(None).await.unwrap();
+        w.clock.advance_ms(25 * HOUR);
+        app.receive(None).await.unwrap();
+    }
+    assert_eq!(app.receive_key_numbers().last(), Some(&3));
+    drop(app);
+    let (mut restored, _) = restored(w, &backup).await;
+    restored.config.page_size = 1;
+    let report = restored.receive(None).await.unwrap();
+    assert!(report.more);
+    assert_eq!(restored.restore_question(), vec![3]);
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    restored
+}
+
+/// Read to the end of the feed, confirming each registration asked about; the ones asked.
+async fn read_to_the_end_confirming(app: &mut App) -> Vec<u64> {
+    let mut asked = Vec::new();
+    loop {
+        let report = app.receive(None).await.unwrap();
+        let question = app.restore_question();
+        if !question.is_empty() {
+            asked.extend(question);
+            app.confirm_restored_registrations(UserConfirmed::new())
+                .await
+                .unwrap();
+        }
+        if !report.more {
+            return asked;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_app_restore_ends_for_a_protocol_only_once_the_feed_reached_its_end() {
+    // The registrations of keys 1 and 2 since the backup are still on later pages: the
+    // protocol's call is refused for now, and the later reads ask about them, not a
+    // compromise (Dispatch spec 12.4 step 2.4).
+    let w = World::new();
+    let mut restored = restored_three_rotations_on(&w).await;
+    let error = restored.end_reconcile_for("sample").await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::NotNow(_))),
+        "{error:?}"
+    );
+    assert!(restored.reconcile_mode());
+    assert_eq!(read_to_the_end_confirming(&mut restored).await, vec![1, 2]);
+    assert!(restored.end_reconcile_for("sample").await.unwrap());
+    assert!(!restored.reconcile_mode());
+    assert!(restored.state.restore.is_none());
+    assert!(!w.dispatch.app(&restored.app_id()).departed);
+}
+
+#[tokio::test]
+async fn test_app_restore_ended_early_by_the_user_still_asks_about_later_pages() {
+    // The user ends reconcile mode before the feed reached the registrations of keys 1 and
+    // 2: the restore record stays, so the later reads ask about them, and the read that
+    // reaches the end of the feed finishes its checks (Dispatch spec 12.4 step 2.4).
+    let w = World::new();
+    let mut restored = restored_three_rotations_on(&w).await;
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!restored.reconcile_mode());
+    assert!(restored.state.restore.is_some());
+    assert_eq!(read_to_the_end_confirming(&mut restored).await, vec![1, 2]);
+    assert!(restored.restore_checked());
+    assert!(!restored.reconcile_mode());
+    assert!(restored.may_attempt(false).is_ok());
+    assert!(!w.dispatch.app(&restored.app_id()).departed);
+}
+
+#[tokio::test]
+async fn test_app_restore_ended_early_asks_on_the_page_that_reaches_the_end() {
+    // The user ends reconcile mode after the key check's question, before any feed page: the
+    // read that reaches the end of the feed finishes the restore's checks and asks about key
+    // 1 on that same page, not a compromise (Dispatch spec 12.4 step 2.4).
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    for _ in 0..2 {
+        w.note(app.app_id(), "before the rotation");
+        app.receive(None).await.unwrap();
+        w.clock.advance_ms(25 * HOUR);
+        app.receive(None).await.unwrap();
+    }
+    assert_eq!(app.receive_key_numbers().last(), Some(&2));
+    drop(app);
+    let (mut restored, _) = restored(&w, &backup).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert_eq!(restored.restore_question(), vec![2]);
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!restored.reconcile_mode());
+    assert!(restored.state.restore.is_some());
+    assert!(!restored.receive(None).await.unwrap().more);
+    assert!(restored.restore_checked());
+    assert_eq!(restored.restore_question(), vec![1]);
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(restored.may_attempt(false).is_ok());
+    assert!(!w.dispatch.app(&restored.app_id()).departed);
+}
+
+#[tokio::test]
+async fn test_app_restore_key_check_registration_lost_on_the_network_is_sent_again() {
+    // The key check set the end of what the restore asks about at the key it registers, but
+    // that registration failed on the network: the next read sends it again, so the key is
+    // registered before the restore's checks finish (Dispatch spec 3.6, 12.4).
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = backup_then_rotate(&w, &mut app).await;
+    drop(app);
+    let (mut restored, _) = restored(&w, &backup).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert_eq!(restored.state.restore.as_ref().unwrap().own_key_n, Some(2));
+    assert!(!restored.state.receive_keys[&2].pending.is_empty());
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    // It fails again: the read stops before the feed, and the restore's checks wait.
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert!(!restored.restore_checked());
+    assert!(matches!(
+        restored.end_reconcile_for("sample").await,
+        Err(AppError::Refused(Refusal::NotNow(_)))
+    ));
+    assert!(!restored.receive(None).await.unwrap().more);
+    let held = &restored.state.receive_keys[&2];
+    assert!(held.pending.is_empty() && held.reg_seq.is_some());
+    assert!(restored.end_reconcile_for("sample").await.unwrap());
+    assert!(!w.dispatch.app(&restored.app_id()).departed);
+}
+
+#[tokio::test]
+async fn test_app_restore_key_check_number_taken_after_the_check_is_a_compromise() {
+    // The key check saw key 1 current and set the end of what the restore asks about at key
+    // 2, the one it registers; that registration failed, and a key no device of the app made
+    // took number 2 after the check. It isn't a registration since the backup the restore
+    // asks about, but another holder's: a compromise (Dispatch spec 3.6, 12.4).
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = backup_then_rotate(&w, &mut app).await;
+    drop(app);
+    let (mut restored, _) = restored(&w, &backup).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    thief_registers(&w, &restored.cert().clone(), 2);
+    let error = restored.receive(None).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Alarm(Alarm::Compromise { n: 2, .. })),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_app_restore_refused_registration_is_a_compromise() {
     let w = World::new();
     let mut app = w.join("wallet").await;

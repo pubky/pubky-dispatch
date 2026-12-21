@@ -309,6 +309,9 @@ struct Read {
     /// The service keys of earlier generations kept in this read, from own copies the
     /// chain carries, not yet committed ([`App::own_identity_copy`]).
     kept_keys: BTreeMap<u64, [u8; 32]>,
+    /// This page reached the end of the feed with the restore's checks to finish (`rpage`),
+    /// taken once the page's commit is done.
+    restore_paged: bool,
 }
 
 /// How a page of the feed ended, when the read didn't stop on it.
@@ -337,6 +340,7 @@ impl Read {
             run: std::collections::BTreeSet::new(),
             restore_cursor: None,
             kept_keys: BTreeMap::new(),
+            restore_paged: false,
         }
     }
 
@@ -620,6 +624,7 @@ impl App {
             self.check_key_after_restore(current, key_read, has_entry)
                 .await?;
         }
+        self.register_restore_key().await?;
         // A renewed certificate is taken before the kept effect goes again: the effect may
         // wait on it, refused for the expired one (`403 cert_expired`). So is one another
         // device took, which the feed showed only as a stub.
@@ -1454,6 +1459,21 @@ impl App {
             let none = std::collections::BTreeSet::new();
             self.step_told(through, &none, &none);
         }
+        // A page processed to its end that reaches the end of the feed, read once the
+        // restore's key check closed the registrations it asks about: every registration it
+        // asks about lies before the end and is judged, and the chain decided the continuity
+        // from the backup's position, which only a page with more to follow defers (Dispatch
+        // spec 8.3, 12.4 step 2.4).
+        if self.state.restore_page_owed
+            && stopped.is_none()
+            && list_through.is_none()
+            && budget_through.is_none()
+            && !page.more
+            && self.restore_key_closed()
+        {
+            read.tx.delete(key::RESTORE_PAGE)?;
+            read.restore_paged = true;
+        }
         let epoch_rose = read.epoch_rose;
         *blocked = read.blocked;
         self.end_page(read).await?;
@@ -1500,6 +1520,9 @@ impl App {
         self.commit(read.tx).await?;
         if let Some(check) = read.restore_cursor {
             self.state.restore_cursor = Some(check);
+        }
+        if read.restore_paged {
+            self.state.restore_page_owed = false;
         }
         Ok(())
     }

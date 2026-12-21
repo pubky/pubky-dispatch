@@ -208,6 +208,13 @@ pub fn check_delivery(
     } else if next_in_place {
         if recovers {
             Some(GenerationChange::ProviderLoss)
+        } else if body.inbox.service_key == held_body.inbox.service_key {
+            // Without a loss, a service key change: its key differs from the ending
+            // generation's (Dispatch wire 3.3).
+            return Err(DeliveryRefusal::BadRequest(
+                "Dispatch wire 3.3: a service key change names another key than the ending \
+                 generation's",
+            ));
         } else {
             Some(GenerationChange::KeyRotation)
         }
@@ -516,6 +523,31 @@ mod tests {
             check_delivery(&account(Some(&v1)), &sign(skip), Some(&v1.hash())),
             Err(DeliveryRefusal::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn test_delivery_key_change_names_another_key() {
+        // The next generation in place without a loss is a service key change only where it
+        // names another key than the ending generation's (Dispatch wire 3.3).
+        let mut held = body(1);
+        held.inbox.service_key = [9; 32];
+        let v1 = sign(held);
+        let mut next = body(2);
+        next.generation = 2;
+        next.inbox.service_key = [9; 32];
+        assert_eq!(
+            check_delivery(&account(Some(&v1)), &sign(next.clone()), Some(&v1.hash())),
+            Err(DeliveryRefusal::BadRequest(
+                "Dispatch wire 3.3: a service key change names another key than the ending \
+                 generation's"
+            ))
+        );
+        // A loss in place may name the same key.
+        next.recovery_from = Some(1);
+        assert_eq!(
+            check_delivery(&account(Some(&v1)), &sign(next), Some(&v1.hash())),
+            Ok(Delivery::New(Some(GenerationChange::ProviderLoss)))
+        );
     }
 
     #[test]

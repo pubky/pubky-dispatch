@@ -107,17 +107,18 @@ pub enum DatabaseChoice {
 pub struct ServiceKeys {
     /// The current key.
     pub current: [u8; 32],
-    /// The earlier keys, ascending.
+    /// The earlier keys, ascending, the current one left out.
     pub earlier: Vec<[u8; 32]>,
 }
 
 impl ServiceKeys {
-    /// The keys `view`'s store holds.
+    /// The keys `view`'s store holds, each once: a copy of the current key under `earlier/`
+    /// is the current key.
     pub fn read(view: &KeyStoreView) -> Result<Self, CheckError> {
-        Ok(Self {
-            current: view.service_key()?.ok_or(CheckError::NoServiceKey)?,
-            earlier: view.earlier_keys()?,
-        })
+        let current = view.service_key()?.ok_or(CheckError::NoServiceKey)?;
+        let mut earlier = view.earlier_keys()?;
+        earlier.retain(|key| *key != current);
+        Ok(Self { current, earlier })
     }
 
     /// Whether the store holds `key`.

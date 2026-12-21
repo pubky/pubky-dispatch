@@ -208,15 +208,6 @@ impl Service {
                 .recover_in_place(txn, held, &doc, trusted, time_ms)
                 .await?
                 .into_recovery_answer(&doc),
-            // Without `recovery_from`, a service key change: its key differs from the ending
-            // generation's (Dispatch wire 3.3).
-            Ok(Delivery::New(Some(GenerationChange::KeyRotation)))
-                if held.is_some_and(|held| held.inbox().service_key == doc.inbox().service_key) =>
-            {
-                Err(ApiError::bad_request(
-                    "3.3: a service key change names another key than the ending generation's",
-                ))
-            }
             // A key change to the key the service changed to: the sequence and chain continue
             // under the next generation (Dispatch spec 12.5; Dispatch wire 3.3).
             Ok(Delivery::New(Some(GenerationChange::KeyRotation))) => self

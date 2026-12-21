@@ -347,6 +347,17 @@ pub fn retirement_generation(
     select(account, mark, erasure_at_ms).retirement_generation()
 }
 
+/// Table 1's first row (Dispatch wire 7.3): `account` was created at or before the time of
+/// an erasure's record for the identity, `erasure_at_ms`, and is erased again before anything
+/// is served or signed. The one test of it, for the model and for every input that must not
+/// come before it.
+pub fn erased_again(account: Option<&Account>, erasure_at_ms: Option<u64>) -> bool {
+    matches!(
+        (account, erasure_at_ms),
+        (Some(held), Some(erased_at)) if held.created_at_ms <= erased_at
+    )
+}
+
 /// The account and mark Table 1 judges, after its first row and the common association.
 struct Selected<'a> {
     /// The account, unless the first row erases it again.
@@ -386,16 +397,10 @@ fn select<'a>(
     mark: &MarkInput,
     erasure_at_ms: Option<u64>,
 ) -> Selected<'a> {
-    let mut account = account;
-    let mut erase_account_again = false;
-    if let (Some(held), Some(erased_at)) = (account, erasure_at_ms)
-        && held.created_at_ms <= erased_at
-    {
-        // A restore brought it back, or its deletion never committed: then a row "None"
-        // applies.
-        erase_account_again = true;
-        account = None;
-    }
+    let erase_account_again = erased_again(account, erasure_at_ms);
+    // A restore brought it back, or its deletion never committed: then a row "None"
+    // applies.
+    let account = account.filter(|_| !erase_account_again);
     let effective = account_binding(account, mark).ok().map(|binding| {
         let effective_account =
             account.filter(|_| binding.association() == AccountAssociation::Account);
