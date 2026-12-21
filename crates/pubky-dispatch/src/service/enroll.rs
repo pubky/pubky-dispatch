@@ -732,10 +732,11 @@ impl Service {
         let created = binding.created().ok_or_else(unavailable)?;
         let healthy = matches!(judged.judgement.decision.verdict, verdict::Verdict::Healthy);
         let recovering = txn.head().activation == AccountActivation::Recovery;
-        let named = held.as_ref().is_some_and(|doc| {
-            doc.inbox().url == self.origin
-                && self.keys.signer_for(&doc.inbox().service_key).is_some()
-        });
+        // Whether the newest document names this service. One naming a key the key store
+        // lacks never gets here: the verdict is unknown (Dispatch wire 7.3, Table 1).
+        let named = held
+            .as_ref()
+            .is_some_and(|doc| doc.inbox().url == self.origin);
         let starts_next = matches!(
             judged.judgement.decision.verdict,
             verdict::Verdict::Bounded { .. } | verdict::Verdict::Failing { .. }

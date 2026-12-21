@@ -342,6 +342,7 @@ mod tests {
                 enrolled_generation: 2,
             },
             named_key: Some(KEY),
+            unheld_key: false,
         }
     }
 

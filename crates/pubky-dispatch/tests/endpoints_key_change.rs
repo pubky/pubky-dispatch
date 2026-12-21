@@ -1073,8 +1073,8 @@ async fn test_key_change_an_app_the_enrollment_revoked_keeps_its_reason_when_lis
 #[tokio::test]
 async fn test_key_change_removed_key_still_in_use_fails_safely() {
     // An earlier key removed while an account still names it: the store opens, the account
-    // signs nothing and changes nothing, and once the key's file is back it serves on
-    // (Dispatch spec 12.5).
+    // signs nothing and changes nothing, its signer's enrollment included, and once the
+    // key's file is back it serves on (Dispatch spec 12.5; wire 7.3, Table 1).
     let Some(mut replay) = replay().await else {
         return;
     };
@@ -1083,6 +1083,9 @@ async fn test_key_change_removed_key_still_in_use_fails_safely() {
     let chain_before = chain(&replay).await;
     let mark_before = mark_of(&replay).await;
     let incoming = replay.change_service_key(Limits::default());
+    // Made while the account can still be read: the enrollment carries its time.
+    let revoked = app_id_of("executor");
+    let enrollment = alice_enrollment_again(&replay, 6, Some(vec![revoked]), at).await;
     let file = replay.key_dir().join("earlier").join(hex::encode(outgoing));
     let seed = std::fs::read(&file).expect("the earlier key");
     std::fs::remove_file(&file).expect("remove");
@@ -1113,9 +1116,41 @@ async fn test_key_change_removed_key_still_in_use_fails_safely() {
     assert_eq!(held(&replay).await.hash(), before.hash());
     assert_eq!(chain(&replay).await, chain_before);
     assert_eq!(mark_of(&replay).await, mark_before);
+    let refused = replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", enrollment.clone(), at))
+        .await;
+    assert_eq!(
+        (refused.status, json_of(&refused)["code"].clone()),
+        (503, json!("unavailable"))
+    );
+    let receipts: i64 = query(
+        &replay,
+        "SELECT count(*) FROM enrollment_answers WHERE account_id = $1",
+    )
+    .await;
+    let held_apps = "SELECT count(*) FROM held_revoked_apps WHERE account_id = $1 AND app_id = $2";
+    assert_eq!(count_for(&replay, held_apps, &revoked).await, 0);
+    assert_eq!(mark_of(&replay).await, mark_before);
     std::fs::write(&file, seed).expect("restore");
     reopen(&mut replay);
     apps_signed_by(&replay, &outgoing, at).await;
+    ok(&replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", enrollment, at))
+        .await);
+    let after: i64 = query(
+        &replay,
+        "SELECT count(*) FROM enrollment_answers WHERE account_id = $1",
+    )
+    .await;
+    assert_eq!(
+        after,
+        receipts + 1,
+        "the enrollment applied once the key is back"
+    );
+    assert_eq!(count_for(&replay, held_apps, &revoked).await, 1);
+    assert_eq!(mark_of(&replay).await.key, outgoing);
     replay.db.drop_database().await.expect("drop");
 }
 

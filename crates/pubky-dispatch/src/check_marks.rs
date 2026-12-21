@@ -701,6 +701,7 @@ mod tests {
                 enrolled_generation: 1,
             },
             named_key: Some(KEY),
+            unheld_key: false,
         }
     }
 
