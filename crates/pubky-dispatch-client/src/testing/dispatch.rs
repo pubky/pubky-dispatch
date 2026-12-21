@@ -957,8 +957,18 @@ impl ScriptedDispatch {
             .collect();
         next.dropped_through = inner.dropped_through;
         // A key change in place continues the sequence, and a recovery it began with goes on
-        // (Dispatch wire 7.4.14); a move's next service holds none.
+        // (Dispatch wire 7.4.14); a move's next service holds none. The checkpoint every page
+        // carries is signed again with the new key, at its own generation, so an app behind
+        // it still verifies the kept stubs (Dispatch spec 12.5; wire 7.4.4, 10.5).
         if keep_proofs {
+            next.checkpoint = inner.checkpoint.map(|kept| {
+                let at = ChainTip {
+                    generation: kept.generation,
+                    seq: kept.seq,
+                    chain_hash: kept.chain_hash,
+                };
+                SignedHead::sign(&next.service, &next.identity.public(), &at)
+            });
             next.recovery_from = inner.recovery_from;
             next.recovery_declared_at = inner.recovery_declared_at;
             next.any_first_n = inner.any_first_n;
