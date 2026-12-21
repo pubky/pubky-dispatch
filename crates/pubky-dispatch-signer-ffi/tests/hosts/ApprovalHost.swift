@@ -169,9 +169,13 @@ func checkApproval() async {
 
             let held = try await signer.approved(requestHash: approved.request)
             verify(held == approved, "signer.approved returns the held claim")
+            verify(try await signer.holdsClaim(requestHash: approved.request),
+                   "signer.holdsClaim sees the held claim")
             try await signer.claimDelivered(requestHash: approved.request)
             verify(try await signer.approved(requestHash: approved.request) == nil,
                    "claim_delivered drops the held claim")
+            verify(try await signer.holdsClaim(requestHash: approved.request) == false,
+                   "claim_delivered leaves no claim held")
             try await signer.claimDelivered(requestHash: approved.request)
 
             let kept = try await signer.review(request: otherFixture.request, auth: otherFixture.auth,

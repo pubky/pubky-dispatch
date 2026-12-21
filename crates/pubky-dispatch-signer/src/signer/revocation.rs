@@ -143,6 +143,9 @@ impl Signer {
             revoked_at,
             taken_at,
         });
+        // A revoked app's claim is never released: it goes with the revocation (Dispatch wire
+        // 3.10.1).
+        state.claims.retain(|claim| claim.app_id != app_id);
         // During a recovery it is kept for the new service, which is sent it once it takes the
         // recovery's version; nothing goes to the lost one (Dispatch spec 12.6 step 1). Its alert
         // goes in the same commit, so it is never kept without one.

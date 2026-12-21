@@ -156,8 +156,10 @@ suspend fun checkApproval() {
                             held.claim.contentEquals(approved.claim),
                         "signer.approved returns the held claim",
                     )
+                    verify(signer.holdsClaim(approved.request), "signer.holdsClaim sees the held claim")
                     signer.claimDelivered(approved.request)
                     verify(signer.approved(approved.request) == null, "claim_delivered drops the held claim")
+                    verify(!signer.holdsClaim(approved.request), "claim_delivered leaves no claim held")
                     signer.claimDelivered(approved.request)
 
                     signer.review(otherFixture.request, otherFixture.auth, otherFixture.authSecret).use { kept ->

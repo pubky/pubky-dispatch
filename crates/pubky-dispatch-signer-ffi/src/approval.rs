@@ -293,6 +293,21 @@ impl Signer {
         .await
     }
 
+    /// Whether the signer holds a signed claim for `request_hash`, released or not: true from
+    /// the approval until [`Signer::claim_delivered`] or the app's revocation (Dispatch wire
+    /// 3.10.1). [`Signer::approved`] is `None` both for no claim and for a held-back one; a host
+    /// resuming an approval waits for the release while this is true, and otherwise knows no
+    /// approval is signed for the request.
+    ///
+    /// `request_hash` must be 32 bytes. A signer call, which waits its turn behind the call the
+    /// signer is running: never awaited from inside a host callback of this signer
+    /// ([signer host guide, 2.4](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#24-the-homeserver-and-the-store)).
+    pub async fn holds_claim(&self, request_hash: Vec<u8>) -> Result<bool, SignerFfiError> {
+        let hash = hash_32(&request_hash, "a request hash")?;
+        self.call(move |signer| Box::pin(async move { Ok(signer.holds_claim(&hash)?) }))
+            .await
+    }
+
     /// The host delivered the claim of `request_hash` and approved its grant: the signer drops
     /// the claim (Dispatch spec 12.1). An already cleared claim succeeds.
     ///
@@ -600,6 +615,10 @@ mod tests {
                 Err(SignerFfiError::InvalidInput { .. })
             ));
             assert!(matches!(
+                signer.holds_claim(vec![0; 31]).await,
+                Err(SignerFfiError::InvalidInput { .. })
+            ));
+            assert!(matches!(
                 signer.claim_delivered(vec![0; 31]).await,
                 Err(SignerFfiError::InvalidInput { .. })
             ));
@@ -724,6 +743,7 @@ mod tests {
                 .unwrap()
                 .expect("claim held");
             assert_eq!(fetched, approved);
+            assert!(signer.holds_claim(approved.request.clone()).await.unwrap());
             signer
                 .claim_delivered(approved.request.clone())
                 .await
@@ -732,6 +752,7 @@ mod tests {
                 signer.approved(approved.request.clone()).await.unwrap(),
                 None
             );
+            assert!(!signer.holds_claim(approved.request.clone()).await.unwrap());
             // Repeated `claim_delivered` succeeds idempotently.
             signer
                 .claim_delivered(approved.request.clone())

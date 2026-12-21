@@ -3732,6 +3732,46 @@ async fn test_provider_loss_revocation_asked_meanwhile_keeps_its_alert_with_it()
 }
 
 #[tokio::test]
+async fn test_provider_loss_revocation_asked_meanwhile_drops_the_apps_claim() {
+    // A revocation kept during a recovery drops the app's undelivered claim in the same commit
+    // (Dispatch wire 3.10.1).
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut signer = Signer::create(
+        world.env_with(store.clone(), notes()),
+        world.keyring(),
+        DISPATCH_ORIGIN,
+    )
+    .await
+    .unwrap();
+    signer.resume().await.unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let request = signer.approve(review).await.unwrap().request;
+    drop(signer);
+    let (_, router) = new_service(&world);
+    router.remove(DISPATCH_ORIGIN);
+    let mut signer = reopened(&world, store.clone(), &router, notes()).await;
+    signer
+        .declare_provider_loss("https://recovery.exmaple", confirmed())
+        .await
+        .unwrap_err();
+    assert!(signer.holds_claim(&request).unwrap());
+    assert_eq!(
+        signer
+            .revoke(notes_app_id(), None, confirmed())
+            .await
+            .unwrap_err(),
+        Refusal::Recovering.into()
+    );
+    assert!(!signer.holds_claim(&request).unwrap());
+    drop(signer);
+    let signer = reopened(&world, store, &router, notes()).await;
+    assert!(!signer.holds_claim(&request).unwrap());
+    assert!(signer.approved(&request).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn test_provider_loss_refused_recovery_of_a_users_reduction_clears_once_delivered() {
     // The user's reduction is taken at the lost service, its answer lost. The recovery builds
     // on that version, and the first service refuses it for good: the user is told the
