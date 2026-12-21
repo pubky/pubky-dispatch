@@ -1053,6 +1053,45 @@ async fn test_key_change_in_place_is_followed_without_a_freeze() {
 }
 
 #[tokio::test]
+async fn test_key_changes_caught_up_take_the_skipped_generations_service_items() {
+    // An app offline across two key changes in place takes the newest identity.json first,
+    // whose `service_keys` leave out generation 2, which kept no proof. Reading on from its
+    // cursor it takes generation 2's own document from the sequence, and with it the key
+    // that verifies generation 2's service items, such as a revocation there (Dispatch wire
+    // 3.3, 6.6).
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let other = [9u8; 16];
+    let mut serving = Arc::clone(&w.dispatch);
+    for generation in 2..=3u64 {
+        let key = SigningKey::from_bytes(&seed(&format!("service/alice/change/{generation}")));
+        let changed = serving.change_key_into(key.to_bytes());
+        router.add(ORIGIN, &changed);
+        publish_at(
+            &w,
+            &changed,
+            Inbox::new(ORIGIN, key.verifying_key().to_bytes()),
+            generation,
+            None,
+        );
+        if generation == 2 {
+            changed.lock().revoke(other).unwrap();
+        }
+        serving = changed;
+    }
+    app.refresh_identity().await.unwrap();
+    assert_eq!(app.state.own_doc.generation(), 3);
+    assert!(app.state.own_doc.service_key_of(2).is_none());
+    for _ in 0..3 {
+        app.receive(None).await.unwrap();
+    }
+    assert_eq!(app.cursor().generation, 3);
+    assert!(app.alarm().is_none(), "{:?}", app.alarm());
+    assert!(app.state.departed.contains_key(&other));
+}
+
+#[tokio::test]
 async fn test_move_with_kept_batches_at_the_cap_completes() {
     let w = World::new();
     let router = Router::of(&w);

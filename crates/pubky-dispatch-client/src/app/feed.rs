@@ -66,7 +66,7 @@ mod owed;
 pub(crate) use owed::{Owed, OwedCall, owed_place};
 
 use super::list_settlement::{ListKey, ListPlacement};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use pubky_dispatch_core::chain::{
@@ -306,6 +306,9 @@ struct Read {
     /// The restore's check of the held cursor as this page settled it, taken once the
     /// page's commit is done.
     restore_cursor: Option<super::held_cursor::RestoreCursor>,
+    /// The service keys of earlier generations kept in this read, from own copies the
+    /// chain carries, not yet committed ([`App::own_identity_copy`]).
+    kept_keys: BTreeMap<u64, [u8; 32]>,
 }
 
 /// How a page of the feed ended, when the read didn't stop on it.
@@ -333,6 +336,7 @@ impl Read {
             left: std::collections::BTreeSet::new(),
             run: std::collections::BTreeSet::new(),
             restore_cursor: None,
+            kept_keys: BTreeMap::new(),
         }
     }
 
@@ -4361,7 +4365,12 @@ impl App {
             ItemType::Service => {
                 // Transitions of an earlier generation came with a move, signed by the
                 // service of their generation.
-                let Some(service_key) = self.service_key_of(envelope.generation).await? else {
+                let kept = read.kept_keys.get(&envelope.generation).copied();
+                let service_key = match kept {
+                    Some(key) => Some(key),
+                    None => self.service_key_of(envelope.generation).await?,
+                };
+                let Some(service_key) = service_key else {
                     return Ok(Step::Pass);
                 };
                 let Ok(transition) = ServiceTransition::verify(&item.item, &service_key, &identity)
@@ -4521,7 +4530,24 @@ impl App {
                     .await);
             }
             Ok(Taken::Newer) => doc,
-            Ok(Taken::Same | Taken::Older) => return Ok(Step::Pass),
+            Ok(Taken::Older) => {
+                // An earlier generation's own copy, of one the app holds no key for, such as
+                // one a key change in place passed while the app was away and that the newest
+                // copy no longer lists: the key it names is that generation's one service key,
+                // which verifies the generation's service items read after it (Dispatch wire
+                // 3.3, 6.6).
+                if doc.generation() < held.generation()
+                    && doc.inbox().url == self.state.meta.origin
+                    && !read.kept_keys.contains_key(&doc.generation())
+                    && self.service_key_of(doc.generation()).await?.is_none()
+                {
+                    self.keep_generation(&doc, &mut read.tx)?;
+                    read.kept_keys
+                        .insert(doc.generation(), doc.inbox().service_key);
+                }
+                return Ok(Step::Pass);
+            }
+            Ok(Taken::Same) => return Ok(Step::Pass),
         };
         Box::pin(self.note_roster_removals(&doc, &mut read.tx)).await?;
         let me = self.state.meta.app_id;
