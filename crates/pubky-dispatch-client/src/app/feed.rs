@@ -309,9 +309,6 @@ struct Read {
     /// This page reached the end of the feed with the restore's checks to finish (`rpage`),
     /// taken once the page's commit is done.
     restore_paged: bool,
-    /// With it the restore is over, its reconcile mode ended before: its record goes, taken
-    /// once the page's commit is done.
-    restore_over: bool,
 }
 
 /// How a page of the feed ended, when the read didn't stop on it.
@@ -340,7 +337,6 @@ impl Read {
             run: std::collections::BTreeSet::new(),
             restore_cursor: None,
             restore_paged: false,
-            restore_over: false,
         }
     }
 
@@ -1462,8 +1458,7 @@ impl App {
         // restore's key check closed the registrations it asks about: every registration it
         // asks about lies before the end and is judged, and the chain decided the continuity
         // from the backup's position, which only a page with more to follow defers (Dispatch
-        // spec 8.3, 12.4 step 2.4). With reconcile mode ended already by the user and nothing
-        // left to ask, the restore is over in the same commit.
+        // spec 8.3, 12.4 step 2.4).
         if self.state.restore_page_owed
             && stopped.is_none()
             && list_through.is_none()
@@ -1473,13 +1468,6 @@ impl App {
         {
             read.tx.delete(key::RESTORE_PAGE)?;
             read.restore_paged = true;
-            if self.state.restore.as_ref().is_some_and(|r| !r.reconcile)
-                && self.restore_question().is_empty()
-            {
-                read.tx.delete(key::RESTORE)?;
-                read.tx.delete(key::RESTORE_CURSOR)?;
-                read.restore_over = true;
-            }
         }
         let epoch_rose = read.epoch_rose;
         *blocked = read.blocked;
@@ -1530,10 +1518,6 @@ impl App {
         }
         if read.restore_paged {
             self.state.restore_page_owed = false;
-        }
-        if read.restore_over {
-            self.state.restore = None;
-            self.state.restore_cursor = None;
         }
         Ok(())
     }

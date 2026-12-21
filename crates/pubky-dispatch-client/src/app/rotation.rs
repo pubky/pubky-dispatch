@@ -759,21 +759,7 @@ impl App {
                     self.state.known_kids.insert(registration.kid, *n);
                 }
             }
-            // A restore whose reconcile mode the user ended before its checks finished, and
-            // whose checks have finished since, is over once nothing is left to ask: its
-            // record goes (Dispatch spec 12.4 step 2.4).
-            let over =
-                self.state.restore.as_ref().is_some_and(|r| !r.reconcile) && self.restore_checked();
-            if over {
-                tx.delete(key::RESTORE)?;
-                tx.delete(key::RESTORE_CURSOR)?;
-            }
-            self.commit(tx).await?;
-            if over {
-                self.state.restore = None;
-                self.state.restore_cursor = None;
-            }
-            Ok(())
+            self.commit(tx).await
         })
         .await
     }

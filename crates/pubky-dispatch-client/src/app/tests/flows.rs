@@ -3949,24 +3949,25 @@ async fn test_app_restore_ends_for_a_protocol_only_once_the_feed_reached_its_end
 #[tokio::test]
 async fn test_app_restore_ended_early_by_the_user_still_asks_about_later_pages() {
     // The user ends reconcile mode before the feed reached the registrations of keys 1 and
-    // 2: the restore record stays, so the later reads ask about them, and it goes with the
-    // read that reaches the end of the feed (Dispatch spec 12.4 step 2.4).
+    // 2: the restore record stays, so the later reads ask about them, and the read that
+    // reaches the end of the feed finishes its checks (Dispatch spec 12.4 step 2.4).
     let w = World::new();
     let mut restored = restored_three_rotations_on(&w).await;
     restored.end_reconcile(UserConfirmed::new()).await.unwrap();
     assert!(!restored.reconcile_mode());
     assert!(restored.state.restore.is_some());
     assert_eq!(read_to_the_end_confirming(&mut restored).await, vec![1, 2]);
-    assert!(restored.state.restore.is_none());
+    assert!(restored.restore_checked());
+    assert!(!restored.reconcile_mode());
     assert!(restored.may_attempt(false).is_ok());
     assert!(!w.dispatch.app(&restored.app_id()).departed);
 }
 
 #[tokio::test]
-async fn test_app_restore_ended_early_goes_with_the_answer_the_last_read_asked() {
+async fn test_app_restore_ended_early_asks_on_the_page_that_reaches_the_end() {
     // The user ends reconcile mode after the key check's question, before any feed page: the
-    // read that reaches the end of the feed asks about key 1, so the restore record stays
-    // until the answer, and goes with it (Dispatch spec 12.4 step 2.4).
+    // read that reaches the end of the feed finishes the restore's checks and asks about key
+    // 1 on that same page, not a compromise (Dispatch spec 12.4 step 2.4).
     let w = World::new();
     let mut app = w.join("wallet").await;
     let backup = app.backup().await.unwrap();
@@ -3993,13 +3994,12 @@ async fn test_app_restore_ended_early_goes_with_the_answer_the_last_read_asked()
     assert!(!restored.reconcile_mode());
     assert!(restored.state.restore.is_some());
     assert!(!restored.receive(None).await.unwrap().more);
+    assert!(restored.restore_checked());
     assert_eq!(restored.restore_question(), vec![1]);
-    assert!(restored.state.restore.is_some());
     restored
         .confirm_restored_registrations(UserConfirmed::new())
         .await
         .unwrap();
-    assert!(restored.state.restore.is_none());
     assert!(restored.may_attempt(false).is_ok());
     assert!(!w.dispatch.app(&restored.app_id()).departed);
 }

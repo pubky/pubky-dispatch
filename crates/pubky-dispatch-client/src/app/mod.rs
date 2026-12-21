@@ -4253,9 +4253,9 @@ impl App {
             let mut tx = self.tx()?;
             // With its checks done and nothing left to ask, the restore is over: its record
             // goes, and no registration is judged by the restore rule again. Before that the
-            // record stays, out of reconcile mode, so the checks still to run judge by it; it
-            // goes with the read that finishes them, or with the answer to a question that
-            // read asked (`App::confirm_restored_registrations`).
+            // record stays, out of reconcile mode, so the checks still to run judge by it. Once
+            // they are done it judges nothing new, every registration it asks about having
+            // been met, and goes with the next end of reconcile mode or the next restore.
             let over = self.state.restore.is_some() && self.restore_checked();
             let mut kept = None;
             if over {
