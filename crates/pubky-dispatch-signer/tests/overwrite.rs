@@ -373,3 +373,45 @@ async fn test_overwrite_publication_stopped_after_keeping_writes_over_nothing_un
         }
     }
 }
+
+#[tokio::test]
+async fn test_overwrite_replay_to_a_service_set_back_raises_its_alarm() {
+    // The backup holds a version removing `a` that wasn't delivered. A restore replays it,
+    // and stops while the service can't be reached. The service is then set back to its
+    // first version, before `a` joined, so it knows no such app. Resumed, the revocation
+    // sent first is answered that the service holds no such app, which leaves nothing to
+    // cut off there, and the delivery goes on to find the service set back (Dispatch spec
+    // 4.3, 12.2).
+    let world = World::new();
+    let (mut old, _) = world.enrolled().await;
+    let first = old.identity_doc().unwrap().unwrap();
+    let (a, _) = two_joined(&world, &mut old).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    old.revoke(id, None, confirmed()).await.unwrap_err();
+    drop(old);
+    world.dispatch.forget_removal(id);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    let memory = Arc::new(MemoryStore::new());
+    let _ = Signer::restore_new(world.env(memory.clone()), world.keyring(), confirmed()).await;
+    world.dispatch.set_back_to(&first);
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    let first_run = signer.resume().await;
+    let second_run = signer.resume().await;
+    assert!(
+        signer
+            .alerts()
+            .iter()
+            .any(|alert| matches!(alert, Alert::Rollback { .. })),
+        "{first_run:?} {second_run:?} {:?}",
+        signer.alerts()
+    );
+}

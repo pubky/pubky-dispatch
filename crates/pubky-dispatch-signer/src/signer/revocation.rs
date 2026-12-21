@@ -29,6 +29,7 @@
 
 use pubky_dispatch_client::ClientError;
 use pubky_dispatch_client::client::answers::AppStatus;
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
     IdentityBody, IdentityDoc, ListedApp, RemovedApp, SIGNER_BACKUP_PATH, app_record_path,
@@ -702,7 +703,14 @@ impl Signer {
         // The delivery checked who signs; the Dispatch's copy is the one before `doc`, which
         // the delivery's own compare-and-swap judges, so it isn't judged against the mark here.
         let named = Named::check(&self.state)?;
-        let failures = self.revoke_each(&named, &pending).await?;
+        let mut failures = self.revoke_each(&named, &pending).await?;
+        // A service that holds no such app serves it to no one: nothing is left to cut off
+        // there, and the delivery goes on, whose own check finds a service set back to before
+        // the app joined (Dispatch wire 7.4.12, Dispatch spec 4.3). The revocation stays
+        // pending for the service that takes the version.
+        failures.retain(|(_, error)| {
+            !matches!(error, SignerError::Dispatch(e) if e.code() == Some(ErrorCode::NotFound))
+        });
         // As for any revocation sent: a failure raises the alert, which goes once the removal
         // lands.
         let mut state = self.state.clone();
