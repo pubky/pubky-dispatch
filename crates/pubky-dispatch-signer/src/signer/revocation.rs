@@ -206,7 +206,9 @@ impl Signer {
         self.refresh().await?;
         self.check_named()?;
         let failures = self.revoke_at_dispatch().await?;
-        let read = self.ready_at_dispatch().await?;
+        let read = self
+            .ready_at_dispatch_for(super::gate::Step::MakesRoom)
+            .await?;
         let (mut statuses, mut answered_at) = (read.answer.apps, read.answer.server_time);
         self.note_revoked_open_attempts(&statuses).await?;
         let mut newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
@@ -316,7 +318,7 @@ impl Signer {
                 )))?
         };
         let held: Vec<[u8; 32]> = self.held_certs()?.iter().map(|cert| cert.hash()).collect();
-        let key = self.signing_key()?;
+        let key = self.signing_key_for(super::gate::Step::MakesRoom)?;
         // The apps removed get no part, whatever the Dispatch shows of them.
         let cut: Vec<[u8; 16]> = removing.iter().map(|r| r.app_id).collect();
         let (ops, mut alerts) = if removing.is_empty() {
@@ -530,10 +532,13 @@ impl Signer {
                 Err(error) => return Err(error),
             }
         }
+        // The backup a restored install came from names the install it was restored from: a
+        // revocation writes nothing over it, so it is no take-over here. What it shows is
+        // kept before any revocation's answer is ([`Signer::backup_read_before_signing`]).
         if let Ok(Some(bytes)) = self.env.homeserver.get(SIGNER_BACKUP_PATH).await
             && let Some(found) = self.open_backup(&bytes)?
         {
-            self.judge_backup(&found).await?;
+            self.backup_read_before_signing(found).await?;
         }
         Ok((Named::check(&self.state)?, statuses))
     }
@@ -547,20 +552,28 @@ impl Signer {
     /// verified `GET /apps` shows current again, or whose status it can't read, as from a
     /// Dispatch that lost it.
     async fn send_revocations(&mut self) -> Result<Vec<([u8; 16], SignerError)>> {
-        let Some(newest) = self.state.newest_doc()? else {
-            return Ok(Vec::new());
+        let listed = |state: &crate::state::SignerState| -> Result<Vec<[u8; 16]>> {
+            let Some(newest) = state.newest_doc()? else {
+                return Ok(Vec::new());
+            };
+            Ok(state
+                .revoking
+                .iter()
+                .map(|r| r.app_id)
+                .filter(|app| newest.listed_cert(app).is_some())
+                .collect())
         };
-        let listed: Vec<[u8; 16]> = self
-            .state
-            .revoking
-            .iter()
-            .map(|r| r.app_id)
-            .filter(|app| newest.listed_cert(app).is_some())
-            .collect();
+        if listed(&self.state)?.is_empty() {
+            return Ok(Vec::new());
+        }
+        // While a restore owes its own version, the backup read here may add a revocation the
+        // records lack ([`Signer::backup_read_before_signing`]): the apps to revoke are taken
+        // from the records after it, so a removal it adds is sent in this same call.
+        let (named, statuses) = self.named_for_revoking().await?;
+        let listed = listed(&self.state)?;
         if listed.is_empty() {
             return Ok(Vec::new());
         }
-        let (named, statuses) = self.named_for_revoking().await?;
         let served = |app: &[u8; 16]| {
             statuses
                 .as_ref()
@@ -799,10 +812,14 @@ impl Signer {
         if !newest.body().removed.iter().any(|r| r.app_id == app_id) {
             return Err(Refusal::NotRemoved.into());
         }
-        self.new_version_closing(|body| {
-            body.removed.retain(|r| r.app_id != app_id);
-            body.renewed.retain(|r| r.app_id != app_id);
-        })
+        self.new_version_for(
+            |body| {
+                body.removed.retain(|r| r.app_id != app_id);
+                body.renewed.retain(|r| r.app_id != app_id);
+            },
+            super::SizeCheck::LeaveRemovalRoom,
+            super::gate::Step::MakesRoom,
+        )
         .await
     }
 
@@ -980,27 +997,37 @@ pub(super) fn remove_from_document(body: &mut IdentityBody, removing: &[RemovedA
     }
 }
 
-/// The earlier times the user picked to distrust apps from that `newest` removes from a later
-/// time: a revocation asked for again, with an earlier time, once the version removing the
-/// app was signed. The next version takes them: it only ever trusts the app less
-/// (Dispatch spec 12.2).
+/// The earlier times to distrust apps from that `newest` removes from a later time, the
+/// earliest for each app: a revocation asked for again, with an earlier time, once the version
+/// removing the app was signed, and a time a recovery, a provider loss, a restore or a repair
+/// found ([`SignerState::earlier_distrust`]). The next version takes them, as
+/// [`Signer::apply_earlier_distrust`] reads the same two: it only ever trusts the app less
+/// (Dispatch spec 12.2, 12.8). Every check of whether such a time is still owed asks this.
 pub(super) fn earlier_picks(state: &SignerState, newest: &IdentityDoc) -> Vec<RemovedApp> {
-    state
+    let kept = state
         .revoking
         .iter()
         .filter_map(|r| {
-            let picked = r.distrust_from?;
-            newest
-                .body()
-                .removed
-                .iter()
-                .any(|removed| removed.app_id == r.app_id && picked < removed.distrust_from)
-                .then_some(RemovedApp {
-                    app_id: r.app_id,
-                    distrust_from: picked,
-                })
+            r.distrust_from.map(|distrust_from| RemovedApp {
+                app_id: r.app_id,
+                distrust_from,
+            })
         })
-        .collect()
+        .chain(state.earlier_distrust.iter().copied());
+    let mut owed: Vec<RemovedApp> = Vec::new();
+    for time in kept {
+        let below = newest.body().removed.iter().any(|removed| {
+            removed.app_id == time.app_id && time.distrust_from < removed.distrust_from
+        });
+        if !below {
+            continue;
+        }
+        match owed.iter_mut().find(|o| o.app_id == time.app_id) {
+            Some(o) => o.distrust_from = o.distrust_from.min(time.distrust_from),
+            None => owed.push(time),
+        }
+    }
+    owed
 }
 
 /// The time a Dispatch reports for a removal: the earlier of a revocation and a departure,

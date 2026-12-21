@@ -50,8 +50,11 @@
 //!    [`ApprovedRequest`], deliver its `claim` bytes, exactly as given, to the auth request's
 //!    relay as the companion claim under `x-pubky-dispatch-claim=pubky-dispatch.v1.approval`:
 //!    encrypted with the auth secret to the claim's relay channel, as the companion claims
-//!    spec says. They are already signed by the identity key; don't sign them again. When the
-//!    delivery fails, deliver the same bytes again. Deliver the claim by itself: a
+//!    spec says. They are already signed by the identity key. Do not sign them again.
+//!    For inbox delivery (Dispatch wire 3.10.1), keep the sealed bytes. Before retrying,
+//!    resume the signer, then call [`Signer::approved`] with the saved request hash.
+//!    Repost those bytes only if consent is still valid and the
+//!    signer still releases the same claim and capabilities. Deliver the claim by itself: a
 //!    companion-claims helper that also approves the grant approves the auth request's own
 //!    capabilities, the declined paths included. The grant is approved separately, at the
 //!    next step.
@@ -62,10 +65,11 @@
 //!    `PubkySigner::approve_auth_with_capabilities`, never with `approve_auth`, which grants
 //!    what the URL asks for, nor with a helper that delivers the claim and grants together.
 //!    Pass it `ApprovedRequest::caps` parsed with `str::parse` into `pubky::Capabilities`,
-//!    which keeps their order; `Capabilities::builder().finish()` would normalize them. When
-//!    the grant fails, try the grant again; the claim on the relay authorizes nothing by
-//!    itself.
-//! 6. **Report.** Call [`Signer::claim_delivered`], and the signer drops the claim.
+//!    which keeps their order. `Capabilities::builder().finish()` would normalize them.
+//!    Record the attempt durably before sending. If the outcome is uncertain, check
+//!    with the app. Never repeat an uncertain grant automatically.
+//! 6. **Report.** Save confirmed success before calling [`Signer::claim_delivered`]. After
+//!    a restart with success recorded, finish only that notification and local cleanup.
 //!
 //! The host never:
 //!
