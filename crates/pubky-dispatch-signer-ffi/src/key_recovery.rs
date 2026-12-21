@@ -93,8 +93,9 @@ pub enum BackupFoundView {
         /// The version it holds.
         version: u64,
     },
-    /// One the service's copy matches: the restore takes it, and loses nothing. A recovery
-    /// with the key alone already in progress goes on instead, `dropped` included.
+    /// One the service's copy matches: the restore takes it, and loses nothing. A recovery with the
+    /// key alone already in progress gives way to it too, once it may stop and its own survey, read
+    /// again, is the one confirmed; `dropped` isn't applied then either.
     Matches,
     /// A finding these bindings don't name.
     Unknown,
@@ -308,11 +309,15 @@ impl KeyRecovery {
     /// signer. `confirmation` is `UserConfirmation::ShownAndConfirmed`, the host's word that
     /// the user saw this survey and confirmed it.
     ///
-    /// A backup the service's copy matches, found by the time the recovery runs, is restored
-    /// from instead, as [`Signer::restore`] does, and `dropped` isn't applied then, unless a recovery with the key alone is
-    /// already in progress on the store, as when its enrollment answer was lost: the signer
-    /// goes on with that recovery under this confirmation, and applies `dropped`, whatever the
-    /// backup. With `BackupFoundView::Matches`, send `dropped` empty.
+    /// A backup the service's copy matches, found by the time the recovery runs, is restored from
+    /// instead, as [`Signer::restore`] does, and `dropped` isn't applied then. A recovery with the
+    /// key alone already in progress on the store, as when its enrollment answer was lost, gives
+    /// way to such a backup too once it may stop, its enrollment answered under the service key it
+    /// selected, and its own survey, read again, is the one confirmed and shows it matching;
+    /// otherwise, an answer under a rotated key included, the signer goes on with that recovery
+    /// under this confirmation, which it keeps only once the recovery accepts it. `dropped` is
+    /// applied only when the recovery goes on, not when the call answers that the survey changed or
+    /// is refused. With `BackupFoundView::Matches`, send `dropped` empty.
     ///
     /// Uses this handle's survey once the call enters its signer's turn. Refused with
     /// `KeyRecoveryStop::SurveyChanged` when what the signer reads now differs from the
@@ -691,11 +696,15 @@ impl NewKeyRecovery {
     /// `UserConfirmation::ShownAndConfirmed`, the host's word that the user saw this survey and
     /// confirmed it.
     ///
-    /// A backup the service's copy matches, found by the time the recovery runs, is restored
-    /// from instead, and `dropped` isn't applied then, unless a recovery with the key alone is
-    /// already in progress on the store, as when its enrollment answer was lost: the signer
-    /// goes on with that recovery under this confirmation, and applies `dropped`, whatever the
-    /// backup. With `BackupFoundView::Matches`, send `dropped` empty.
+    /// A backup the service's copy matches, found by the time the recovery runs, is restored from
+    /// instead, and `dropped` isn't applied then. A recovery with the key alone already in progress
+    /// on the store, as when its enrollment answer was lost, gives way to such a backup too once it
+    /// may stop, its enrollment answered under the service key it selected, and its own survey,
+    /// read again, is the one confirmed and shows it matching; otherwise, an answer under a rotated
+    /// key included, the signer goes on with that recovery under this confirmation, which it keeps
+    /// only once the recovery accepts it. `dropped` is applied only when the recovery goes on, not
+    /// when the call answers that the survey changed or is refused. With
+    /// `BackupFoundView::Matches`, send `dropped` empty.
     ///
     /// The recovery is for the identity and the store the survey read. A vault that now holds
     /// another identity's key is refused with `KeyFailure::Mismatch`, and a store that now
