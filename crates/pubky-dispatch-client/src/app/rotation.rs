@@ -726,6 +726,38 @@ impl App {
         Ok(())
     }
 
+    /// After a restore, while its checks aren't done: send the registration of the key its
+    /// key check registers again, when the call that sent it went unanswered, before the
+    /// feed is read (Dispatch spec 12.4 "Receive keys"). Senders seal to that key only once
+    /// it is registered, so a feed read before would pass entries they would seal again to
+    /// a key the app doesn't hold.
+    pub(crate) async fn register_restore_key(&mut self) -> Result<(), AppError> {
+        if !self.state.restore_page_owed {
+            return Ok(());
+        }
+        let Some(n) = self
+            .state
+            .restore
+            .as_ref()
+            .filter(|restore| restore.key_checked)
+            .and_then(|restore| restore.own_key_n)
+        else {
+            return Ok(());
+        };
+        if !self
+            .state
+            .receive_keys
+            .get(&n)
+            .is_some_and(|held| !held.pending.is_empty())
+        {
+            return Ok(());
+        }
+        if !self.register(n).await? {
+            return Err(Refusal::NotNow("another device registered a key meanwhile".into()).into());
+        }
+        Ok(())
+    }
+
     /// After a restore: the registrations since the backup the app can't account for, by
     /// `n` (Dispatch spec 12.4). The user is asked whether the app ran on this device after
     /// the backup; no attempt is made until the answer.

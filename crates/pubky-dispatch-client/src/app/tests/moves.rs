@@ -6303,6 +6303,12 @@ async fn test_loss_writes_wait_for_the_upload() {
         matches!(error, AppError::Refused(crate::app::Refusal::NotNow(_))),
         "{error:?}"
     );
+    assert!(app.reconcile_mode());
+    let error = app.end_reconcile_for("sample").await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(crate::app::Refusal::NotNow(_))),
+        "{error:?}"
+    );
     // Nor does a rotation go, whose key is kept for later (Dispatch spec 12.6 step 3).
     let error = app.rotate().await.unwrap_err();
     assert!(
