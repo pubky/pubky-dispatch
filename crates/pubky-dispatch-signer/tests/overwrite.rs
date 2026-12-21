@@ -289,6 +289,11 @@ async fn test_overwrite_revocation_forgotten_keeps_no_time_while_its_retry_fails
     let first = world.dispatch.app(&id).revoked_at.unwrap();
     let held = world.dispatch.identity_doc().unwrap();
     assert!(held.listed_cert(&id).is_some());
+    let taken = Alert::RevocationPending {
+        app_id: id,
+        at_dispatch: true,
+    };
+    assert!(signer.alerts().contains(&taken));
     world.dispatch.forget_removal(id);
     world.clock.advance_ms(60_000);
     for _ in 0..2 {
@@ -306,6 +311,8 @@ async fn test_overwrite_revocation_forgotten_keeps_no_time_while_its_retry_fails
                 .is_some(),
             "a version removed `a` while the service serves it"
         );
+        // Its alert says it is pending, not taken at the service.
+        assert!(!signer.alerts().contains(&taken), "{:?}", signer.alerts());
     }
     signer.run_due().await.unwrap();
     let held = world.dispatch.identity_doc().unwrap();
