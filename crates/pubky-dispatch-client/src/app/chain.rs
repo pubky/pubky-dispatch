@@ -110,6 +110,16 @@ impl ChainView {
         }
     }
 
+    /// A view of a sequence from its first item, after 32 zero bytes, for an app that follows
+    /// `generation`: its stubs are checked from the generation the sequence starts at, which
+    /// `recovery_from` gives, since a key change in place or a move after the start keeps the
+    /// earlier generations' stubs in it (Dispatch wire 6.6).
+    pub(crate) fn sequence_start(generation: u64, recovery_from: Option<u64>) -> Self {
+        let mut view = Self::anchored(generation, 0, pubky_dispatch_core::chain::ZERO_HASH);
+        view.verifier = Verifier::new(pubky_dispatch_core::chain::sequence_start(recovery_from));
+        view
+    }
+
     /// A view following `generation` from its first item.
     #[cfg(test)]
     pub(crate) fn from_start(generation: u64) -> Self {

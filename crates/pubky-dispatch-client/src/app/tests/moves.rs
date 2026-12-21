@@ -8885,6 +8885,64 @@ fn deliver(
 }
 
 #[tokio::test]
+async fn test_move_kept_batch_proofs_name_their_generation_until_they_expire() {
+    // A batch's proofs are kept for retries (Dispatch wire 6.4 step 5), so they name their
+    // generation in `proof_generations` (3.3 "Service keys") and a retry gets them back,
+    // until the sweep drops them past `batch_proofs_ms` (9.1); then they name none, and the
+    // same retry is answered `409 conflict`.
+    let w = World::new();
+    let router = Router::of(&w);
+    let _app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &[Permission::ListsManage],
+    )
+    .await;
+    let wallet = app_keys("wallet");
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    let batch = w
+        .dispatch
+        .app_batch(
+            &wallet,
+            vec![OpKind::AllowPut {
+                pubky: carol,
+                reason: PeerReason::Kept,
+            }],
+        )
+        .unwrap();
+    let (status, first) = w
+        .dispatch
+        .send_batch(wallet.app_id_bytes(), &batch)
+        .unwrap();
+    assert_eq!(status, 200, "{first}");
+    let (status, apps) = signer_call(&w, &w.dispatch, "GET", "apps", Vec::new());
+    assert_eq!(status, 200);
+    assert_eq!(apps["proof_generations"], serde_json::json!([1]));
+    w.clock
+        .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS - 1);
+    let (status, again) = w
+        .dispatch
+        .send_batch(wallet.app_id_bytes(), &batch)
+        .unwrap();
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["proofs"], first["proofs"]);
+    w.clock.advance_ms(1);
+    let (status, late) = w
+        .dispatch
+        .send_batch(wallet.app_id_bytes(), &batch)
+        .unwrap();
+    assert_eq!(
+        (status, late["code"].clone()),
+        (409, serde_json::json!("conflict"))
+    );
+    let (status, apps) = signer_call(&w, &w.dispatch, "GET", "apps", Vec::new());
+    assert_eq!(status, 200);
+    assert!(apps.get("proof_generations").is_none(), "{apps}");
+}
+
+#[tokio::test]
 async fn test_move_kept_proofs_keep_their_generation_key() {
     let w = World::new();
     let router = Router::of(&w);
@@ -11051,4 +11109,64 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
         "{handed:?}"
     );
     assert_eq!(ops_at_next(&router), 0);
+}
+
+/// [`lost_world`], then `changes` service key changes in place at the recovering service
+/// before the app returns: each a generation above the last, its document keeping
+/// `recovery_from: 1`. Returns the world and the service now serving.
+async fn lost_then_key_changes(
+    store: Arc<dyn StateStore>,
+    changes: u64,
+) -> (Lost, Arc<ScriptedDispatch>) {
+    let lost = lost_world(store).await;
+    // The recovering service serves at `NEXT`, where a key change in place keeps it.
+    lost.next.lock().origin = NEXT.to_owned();
+    let mut serving = Arc::clone(&lost.next);
+    for change in 0..changes {
+        let generation = 3 + change;
+        let key = SigningKey::from_bytes(&seed(&format!("service/next/change/{change}")));
+        let changed = serving.change_key_into(key.to_bytes());
+        lost.router.add(NEXT, &changed);
+        publish_at(
+            &lost.w,
+            &changed,
+            Inbox::new(NEXT, key.verifying_key().to_bytes()),
+            generation,
+            Some(1),
+        );
+        serving = changed;
+    }
+    (lost, serving)
+}
+
+async fn assert_loss_followed_across_key_changes(changes: u64) {
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let (lost, serving) = lost_then_key_changes(Arc::clone(&store), changes).await;
+    let followed = follow_loss(&lost, store).await;
+    let (mut app, events) = followed.unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+    let me = app.app_id();
+    assert!(app.alarm().is_none(), "{:?} {events:?}", app.alarm());
+    assert!(has(&events, |e| matches!(
+        e,
+        AppEvent::ProviderRecovered { .. }
+    )));
+    assert_eq!(app.cursor().generation, 2 + changes);
+    assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+    // The sequence's items from the recovery record on are verified, and later calls work.
+    let seq = note_at(&lost.w, &serving, me, "after the key changes");
+    let report = app.receive(None).await.unwrap();
+    assert!(received(&report.events, seq), "{:?}", report.events);
+    assert!(app.alarm().is_none());
+}
+
+#[tokio::test]
+async fn test_loss_followed_after_a_key_change_starts_at_the_recovery_record() {
+    // Offline since generation 1; the loss at 2 and a key change at 3 keeping
+    // `recovery_from: 1`: the sequence starts at generation 2, not at the one followed.
+    assert_loss_followed_across_key_changes(1).await;
+}
+
+#[tokio::test]
+async fn test_loss_followed_after_two_key_changes_starts_at_the_recovery_record() {
+    assert_loss_followed_across_key_changes(2).await;
 }

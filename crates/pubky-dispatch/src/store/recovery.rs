@@ -12,7 +12,7 @@ use crate::marks::coverage::{HeldId, RecoverySource};
 /// `recovery`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recovery {
-    /// The generation it declares lost, the one before the account's.
+    /// The generation it declares lost, the one before the sequence the account serves.
     pub recovery_from: u64,
     /// The `recovery` transition's service time.
     pub declared_at_ms: u64,
@@ -75,10 +75,10 @@ pub fn recovery_clears() -> Vec<&'static str> {
 
 impl super::Store {
     /// The generation declared lost at `id`, read without the account's lock, while it
-    /// serves the generation a recovery began; `None` otherwise. A recovery upload judged
+    /// serves the sequence a recovery began; `None` otherwise. A recovery upload judged
     /// with it compares it with what it reads under the lock before it takes the judgment.
     pub async fn recovery_from_of(&self, id: &str) -> Result<Option<u64>, StoreError> {
-        let row = sqlx::query("SELECT recovery_from, generation FROM accounts WHERE id = $1")
+        let row = sqlx::query("SELECT recovery_from, sequence_from FROM accounts WHERE id = $1")
             .bind(id)
             .fetch_optional(self.pool())
             .await
@@ -87,18 +87,20 @@ impl super::Store {
             return Ok(None);
         };
         let from: Option<i64> = row.try_get("recovery_from")?;
-        let generation: i64 = row.try_get("generation")?;
+        let sequence_from: i64 = row.try_get("sequence_from")?;
         let Some(from) = from else {
             return Ok(None);
         };
         let from = from_db(from, "recovery_from")?;
-        Ok((from.checked_add(1) == Some(from_db(generation, "generation")?)).then_some(from))
+        Ok((from.checked_add(1) == Some(from_db(sequence_from, "sequence_from")?)).then_some(from))
     }
 }
 
 impl AccountTxn {
-    /// The recovery the generation the account serves began with, if it began with one: a
-    /// recovery the account records for an earlier generation counts for nothing.
+    /// The recovery the sequence the account serves began with, if it began with one: it
+    /// lasts through the generations a key change in place continues the sequence into, and a
+    /// recovery the account records for an earlier sequence counts for nothing (Dispatch wire
+    /// 7.4.14).
     pub async fn recovery(&mut self) -> Result<Option<Recovery>, StoreError> {
         let id = self.head().id.clone();
         let row = sqlx::query(
@@ -120,7 +122,7 @@ impl AccountTxn {
             admission_staged: row.try_get("admission_staged")?,
         };
         Ok(
-            (recovery.recovery_from.checked_add(1) == Some(self.head().generation))
+            (recovery.recovery_from.checked_add(1) == Some(self.head().sequence_from))
                 .then_some(recovery),
         )
     }
@@ -310,6 +312,29 @@ impl AccountTxn {
             .await
     }
 
+    /// Continue the account's sequence and chain under `generation`, the next one, after a
+    /// service key change in place (Dispatch spec 12.5; Dispatch wire 3.3): its `seq`s, chain,
+    /// cursors and state stay, and only the generation it serves moves. A recovery the
+    /// sequence began with goes on, staged admission included: an app that follows the loss
+    /// late still registers and uploads (Dispatch wire 7.4.14). The kept checkpoint stays as
+    /// it is, signed with the outgoing key: the caller signs it again with the new key, at its
+    /// own generation, in the same transaction, before any page serves it (Dispatch wire
+    /// 7.4.4, 10.5).
+    pub async fn continue_sequence(&mut self, generation: u64) -> Result<(), StoreError> {
+        if self.head().generation.checked_add(1) != Some(generation) {
+            return Err(StoreError::OutOfRange("the next generation"));
+        }
+        let id = self.head().id.clone();
+        sqlx::query("UPDATE accounts SET generation = $2 WHERE id = $1")
+            .bind(&id)
+            .bind(to_db(generation, "generation")?)
+            .execute(self.conn())
+            .await
+            .map_err(StoreError::from_db)?;
+        self.continue_head(generation);
+        Ok(())
+    }
+
     /// Write `generation` and the recovery of `recovery_from` at `at_ms`, staging admission
     /// when `stages`, to the account's row, and take them as its position, its chain empty.
     async fn set_generation(
@@ -321,7 +346,7 @@ impl AccountTxn {
     ) -> Result<(), StoreError> {
         let id = self.head().id.clone();
         sqlx::query(
-            "UPDATE accounts SET generation = $2, recovery_from = $3, \
+            "UPDATE accounts SET generation = $2, sequence_from = $2, recovery_from = $3, \
              recovery_declared_at_ms = $4, admission_staged = $5, activation_requirement = 'ordinary' WHERE id = $1",
         )
         .bind(&id)

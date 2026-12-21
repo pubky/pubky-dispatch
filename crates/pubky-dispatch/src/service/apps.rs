@@ -145,9 +145,11 @@ pub(crate) fn statuses(
                 seq: part.seq,
             })
             .collect();
+        // Its `seq` alone: a key change in place continues the sequence, and a recovery
+        // starts the account's apps afresh, so every cursor the account holds is a position
+        // of its current sequence.
         let cursor = row
             .and_then(|row| row.cursor)
-            .filter(|cursor| cursor.generation == generation)
             .map_or(0, |cursor| cursor.seq);
         let open_attempts: Vec<Vec<u8>> = view
             .open_attempts

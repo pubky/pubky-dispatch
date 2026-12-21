@@ -72,12 +72,14 @@ pub use account::{
 };
 pub use allow::AllowInvite;
 pub use apps::{
-    AppsView, KeptAppId, KeptReason, OpenAttempt, PURGE_HOLDING_APPS, PURGE_RECEIVE_KEYS, PartSpan,
-    newly_listed,
+    AppsView, KEPT_ENTRY_GENERATIONS, KEPT_RECORD_GENERATIONS, KeptAppId, KeptReason, OpenAttempt,
+    PURGE_HOLDING_APPS, PURGE_RECEIVE_KEYS, PartSpan, newly_listed,
 };
 pub use chain::NewChainItem;
 pub use connect::ConnectRequest;
-pub use feed::{AppDocs, CurrentDocs, FeedRow, FeedSnapshot, PageReader};
+pub use feed::{
+    AppDocs, CURRENT_DOCS_IN, CurrentDocs, FEED_PAGE_ITEMS, FeedRow, FeedSnapshot, PageReader,
+};
 pub use handover::StoredHandover;
 pub use identity::HeldIdentity;
 pub use inbox::{InboxItem, InboxUsage, NewEntry, StoredEntry};
@@ -94,8 +96,9 @@ pub use push_queue::{
     PUSH_RETRY_MS, PUSH_WINDOW_MS, QueuedPush,
 };
 pub use recovery::{RECOVERY_KEEPS, Recovery, recovery_clears};
-pub use retention::{ChainRetention, KeptStub};
+pub use retention::{ChainRetention, KEPT_STUBS, KeptStub};
 pub use snapshot::SnapshotRead;
+pub use sweeps::FORGET_DELETED_KEYS;
 
 use crate::admin::{CheckFuture, ReadinessCheck};
 
@@ -248,9 +251,25 @@ pub enum StoreError {
     /// that holds its lock.
     #[error("another process serves this database: {0}")]
     InUse(String),
+    /// A migration this build has isn't applied to the database ([`Store::check_schema`]).
+    #[error(
+        "migration {0} has not been applied: migrate the database, or start with \
+         database.migrate_on_start"
+    )]
+    NotMigrated(i64),
 }
 
 /// PostgreSQL's code for a lock that wasn't free within `lock_timeout`.
+/// The chain hash of the stub the account `$1` holds at the position `($2, $3)`: the one at
+/// `seq` `$3` in the sequence that generation `$2` belongs to, chained at or before it. The
+/// current sequence's chain is keyed by `seq` (Dispatch spec 12.5; wire 3.3): a key change in
+/// place continues it, so a position taken under a later generation of the sequence names a
+/// stub chained under an earlier one. A generation outside the account's sequence names no
+/// stub it holds (Dispatch wire 7.3, Table 1).
+const STUB_AT: &str = "SELECT c.chain_hash FROM chain_items c JOIN accounts a ON a.id = c.account_id \
+     WHERE c.account_id = $1 AND c.seq = $3 AND c.generation <= $2 \
+     AND a.sequence_from <= $2 AND a.generation >= $2";
+
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 
 /// Whether an answer of `ERROR` severity (`error`) with SQLSTATE `code` proves nothing was
@@ -458,6 +477,64 @@ impl Store {
         Ok(())
     }
 
+    /// Check that the database has this build's schema: each of its migrations applied in
+    /// full, as this build has it, and none applied that it doesn't have. A service runs it at
+    /// every start, whether it migrated or not, so a database an earlier build made, whose
+    /// recorded migration this build edited, stops it before it serves rather than failing
+    /// each account request (docs/known-issues.md, "Stores and backups").
+    ///
+    /// It checks the recorded migration history in `_sqlx_migrations` (each version, whether
+    /// it succeeded, and its checksum), not the tables and columns themselves, so the role
+    /// needs `SELECT` on that table.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Migrate`] naming a migration that was modified since it was applied,
+    /// was left partly applied, or that this build doesn't have; [`StoreError::NotMigrated`]
+    /// for one not applied yet; or the database's error.
+    pub async fn check_schema(&self) -> Result<(), StoreError> {
+        use sqlx::migrate::MigrateError;
+        let recorded: bool =
+            sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(StoreError::from_db)?;
+        let applied: Vec<(i64, bool, Vec<u8>)> = if recorded {
+            sqlx::query_as(
+                "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StoreError::from_db)?
+        } else {
+            Vec::new()
+        };
+        let ups = || {
+            MIGRATIONS
+                .iter()
+                .filter(|migration| !migration.migration_type.is_down_migration())
+        };
+        for (version, success, checksum) in &applied {
+            let Some(migration) = ups().find(|migration| migration.version == *version) else {
+                return Err(MigrateError::VersionMissing(*version).into());
+            };
+            if !success {
+                return Err(MigrateError::Dirty(*version).into());
+            }
+            if migration.checksum.as_ref() != checksum.as_slice() {
+                return Err(MigrateError::VersionMismatch(*version).into());
+            }
+        }
+        match ups().find(|migration| {
+            !applied
+                .iter()
+                .any(|(version, ..)| *version == migration.version)
+        }) {
+            Some(missing) => Err(StoreError::NotMigrated(missing.version)),
+            None => Ok(()),
+        }
+    }
+
     /// Take `id`'s identity lock (the module's "One identity at a time"): a transaction
     /// holding a transaction-level advisory lock on the identity until it ends. Waits at most
     /// `lock_timeout_ms` for a request, an enrollment or an erasure of the identity that
@@ -570,23 +647,21 @@ impl Store {
 
     /// The chain hash of the stub account `id` still holds at `generation` and `seq`, if it
     /// holds one: where it does, a state past the mark with another hash there is a fork
-    /// (Dispatch wire 7.3, Table 1).
+    /// (Dispatch wire 7.3, Table 1). The stub may have been chained under an earlier
+    /// generation of the sequence, which a key change in place continued.
     pub async fn stub_hash_at(
         &self,
         id: &str,
         generation: u64,
         seq: u64,
     ) -> Result<Option<[u8; 32]>, StoreError> {
-        let hash: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT chain_hash FROM chain_items WHERE account_id = $1 AND generation = $2 \
-             AND seq = $3",
-        )
-        .bind(id)
-        .bind(to_db(generation, "generation")?)
-        .bind(to_db(seq, "seq")?)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(StoreError::from_db)?;
+        let hash: Option<Vec<u8>> = sqlx::query_scalar(STUB_AT)
+            .bind(id)
+            .bind(to_db(generation, "generation")?)
+            .bind(to_db(seq, "seq")?)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(StoreError::from_db)?;
         hash.map(|hash| {
             <[u8; 32]>::try_from(hash.as_slice()).map_err(|_| StoreError::Corrupt("chain_hash"))
         })
@@ -669,7 +744,8 @@ impl Store {
 
     /// The first `steps` entries of claim `claim_key` at account `id`, `generation` and
     /// `created_at_ms`, by step, read without the account's lock (Dispatch wire 7.4.8). `None`
-    /// when the account no longer has that generation and creation time.
+    /// when the account no longer has that creation time, or `generation` is no longer in its
+    /// sequence, which a key change in place continues (Dispatch spec 12.5).
     pub async fn claim_entries_before_at_generation(
         &self,
         id: &str,

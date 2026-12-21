@@ -254,11 +254,11 @@ pub enum CursorMove {
 }
 
 /// The rules of a `cursor.set` position (Dispatch wire 6.2): its generation is `current`, or
-/// `continued_from`, the generation a cooperative move's sequence continues from, and its
-/// `seq` is at most `newest`, the newest `seq` given out before the batch. It moves the
-/// cursor only past `held`, the `seq` of the app's cursor (`None` before its first), since
-/// positions are compared by `seq`, which a cooperative move and a key change in place
-/// continue.
+/// one from `continued_from`, the generation the current sequence began at before a
+/// cooperative move or a key change in place continued it, and its `seq` is at most
+/// `newest`, the newest `seq` given out before the batch. It moves the cursor only past
+/// `held`, the `seq` of the app's cursor (`None` before its first), since positions are
+/// compared by `seq`, which a cooperative move and a key change in place continue.
 ///
 /// # Errors
 ///
@@ -270,7 +270,7 @@ pub fn check_cursor(
     newest: u64,
     held: Option<u64>,
 ) -> std::result::Result<CursorMove, Refusal> {
-    if position.generation != current && Some(position.generation) != continued_from {
+    if position.generation > current || position.generation < continued_from.unwrap_or(current) {
         return Err(Refusal::bad_request(
             "Dispatch wire 6.2: a cursor.set of another generation",
         ));
@@ -1163,6 +1163,10 @@ mod tests {
         assert_eq!(refused(at(77, 9)), Some(ErrorCode::BadRequest));
         assert_eq!(refused(at(0, 0)), Some(ErrorCode::BadRequest));
         assert!(check_cursor(at(3, 0), 2, Some(1), 12, None).is_err());
+        // Two key changes in place: every generation of the sequence, and none before it.
+        assert!(check_cursor(at(2, 7), 4, Some(2), 12, None).is_ok());
+        assert!(check_cursor(at(3, 9), 4, Some(2), 12, None).is_ok());
+        assert!(check_cursor(at(1, 3), 4, Some(2), 12, None).is_err());
     }
 
     #[test]

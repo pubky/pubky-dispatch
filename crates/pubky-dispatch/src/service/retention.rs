@@ -69,20 +69,43 @@ impl CurrentCursors {
     ///   that registers again after a recovery in place, whose chain starts afresh;
     /// - a registered app whose cursor hasn't moved needs every stub from its registration,
     ///   whose `seq` isn't kept here, so it holds every one; so does a cursor of another
-    ///   generation.
+    ///   sequence.
     ///
     /// No bound with no app holding one.
-    fn passed(&self, generation: u64) -> u64 {
+    fn passed(&self, head: &crate::store::AccountHead) -> u64 {
         self.cursors
             .iter()
             .filter_map(|(_, cursor)| match cursor {
                 Cursor::Unregistered => None,
-                Cursor::At(at) if at.generation == generation => Some(at.seq),
-                Cursor::Unmoved | Cursor::At(_) => Some(0),
+                Cursor::At(at) => Some(head.seq_in_sequence(*at).unwrap_or(0)),
+                Cursor::Unmoved => Some(0),
             })
             .min()
             .unwrap_or(u64::MAX)
     }
+
+    /// The newest `seq` of the current sequence that every current app's cursor has passed,
+    /// for forgetting deleted keys ([`deletes_passed`]).
+    pub(super) fn deletes_passed(&self, head: &crate::store::AccountHead) -> Option<u64> {
+        deletes_passed(&self.cursors, head)
+    }
+}
+
+/// The newest `seq` of `head`'s sequence that every one of `cursors` has passed, for
+/// forgetting deleted keys (Dispatch spec 10.3): `None` while some app holds every key, one
+/// not registered here or without a cursor yet, which may still read the delete or, after a
+/// provider loss, upload its copy of the record (spec 12.6), or one whose cursor is of
+/// another sequence. `u64::MAX` with no app. Positions compare by `seq` alone within the
+/// sequence (spec 12.5).
+fn deletes_passed(cursors: &[([u8; 16], Cursor)], head: &crate::store::AccountHead) -> Option<u64> {
+    let mut through = u64::MAX;
+    for (_, cursor) in cursors {
+        let Cursor::At(at) = cursor else {
+            return None;
+        };
+        through = through.min(head.seq_in_sequence(*at)?);
+    }
+    Some(through)
 }
 
 impl Service {
@@ -153,7 +176,7 @@ impl Service {
         let retained = txn.chain_retention().await?;
         let after = retained.dropped.map_or(0, |(seq, _)| seq);
         let limits = &self.limits;
-        let passed = current.passed(head.generation);
+        let passed = current.passed(&head);
         let old = base.checked_sub(limits.cursor_hold_ms);
         let may_go = |stub: &KeptStub| {
             stub.seq < head_mark.seq
@@ -202,7 +225,7 @@ impl Service {
             goes.last()
                 .filter(|stub| enough && stub.seq > checkpoint)
                 .map(|stub| ChainTip {
-                    generation: head.generation,
+                    generation: stub.generation,
                     seq: stub.seq,
                     chain_hash: stub.chain_hash,
                 })
@@ -220,8 +243,7 @@ impl Service {
             if !self.lock_is_fresh() {
                 return Ok(());
             }
-            let Some(signed) = sign_checkpoint(signer, &head.identity_key, &head.chain_tip(), &at)
-            else {
+            let Some(signed) = sign_checkpoint(signer, &head.identity_key, &head, &at) else {
                 return Ok(());
             };
             txn.keep_checkpoint(&signed).await?;
@@ -240,5 +262,76 @@ impl Service {
                 .await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(sequence_from: u64, generation: u64) -> crate::store::AccountHead {
+        crate::store::AccountHead {
+            id: "a".into(),
+            identity_key: [1; 32],
+            generation,
+            sequence_from,
+            last_seq: 200,
+            chain: None,
+            state_version: 0,
+            state_tag: [0; 16],
+            stamped_time_ms: 0,
+            stamped_by: [0; 16],
+            created_at_ms: 0,
+            activation: pubky_dispatch_core::records::AccountActivation::Ordinary,
+        }
+    }
+
+    fn at(generation: u64, seq: u64) -> Cursor {
+        Cursor::At(Position { generation, seq })
+    }
+
+    #[test]
+    fn test_retention_checkpoint_names_its_stubs_generation() {
+        // After a key change in place a kept stub of generation 1 is checkpointed under its
+        // own generation, so an app continuing from the checkpoint verifies the generation-1
+        // stubs after it (Dispatch spec 12.5; wire 10.5); one past the head's tip, or of a
+        // sequence a provider loss ended, is not signed.
+        let signer = ServiceSigner::new(std::sync::Arc::new(
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+        ));
+        let mut continued = head(1, 3);
+        continued.chain = Some((50, [4; 32]));
+        let stub = |generation, seq| ChainTip {
+            generation,
+            seq,
+            chain_hash: [5; 32],
+        };
+        let signed = sign_checkpoint(&signer, &[1; 32], &continued, &stub(1, 40))
+            .expect("a stub of the continued sequence");
+        assert_eq!((signed.generation, signed.seq), (1, 40));
+        assert!(sign_checkpoint(&signer, &[1; 32], &continued, &stub(3, 51)).is_none());
+        let mut lost = head(2, 3);
+        lost.chain = Some((50, [4; 32]));
+        assert!(sign_checkpoint(&signer, &[1; 32], &lost, &stub(1, 40)).is_none());
+        assert!(sign_checkpoint(&signer, &[1; 32], &lost, &stub(2, 40)).is_some());
+    }
+
+    #[test]
+    fn test_retention_deletes_passed_compares_by_seq_within_the_sequence() {
+        // After a key change in place, `2:30` is behind `1:95`: the lowest cursor is the
+        // lowest seq, not the lowest generation.
+        let cursors = [([1; 16], at(1, 95)), ([2; 16], at(2, 30))];
+        assert_eq!(deletes_passed(&cursors, &head(1, 2)), Some(30));
+        assert_eq!(deletes_passed(&[], &head(1, 2)), Some(u64::MAX));
+    }
+
+    #[test]
+    fn test_retention_deletes_passed_held_by_an_app_without_a_cursor_of_the_sequence() {
+        let ended = [([1; 16], at(1, 95)), ([2; 16], at(2, 30))];
+        assert_eq!(deletes_passed(&ended, &head(2, 2)), None);
+        for waiting in [Cursor::Unregistered, Cursor::Unmoved] {
+            let cursors = [([1; 16], at(2, 30)), ([2; 16], waiting)];
+            assert_eq!(deletes_passed(&cursors, &head(1, 2)), None);
+        }
     }
 }

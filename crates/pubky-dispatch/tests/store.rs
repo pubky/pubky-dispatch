@@ -350,6 +350,292 @@ async fn test_store_chain_head_must_follow_given_seqs() {
 }
 
 #[tokio::test]
+async fn test_store_chain_head_refuses_a_seq_given_before_a_key_change() {
+    // A key change in place continues the sequence (Dispatch spec 12.5): a seq an earlier
+    // request gave out, here to an inbox entry, stays given out under the next generation,
+    // so the chain head can't move to it; only to a seq given out after the change.
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    let head = append(&mut txn, 1);
+    let entry = txn.next_seq().expect("an inbox entry's seq");
+    txn.commit().await.expect("commit");
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    let next = txn.head().generation + 1;
+    txn.continue_sequence(next).await.expect("continue");
+    assert!(matches!(
+        txn.set_chain_head(entry, [2; 32]),
+        Err(StoreError::OutOfRange(_))
+    ));
+    let seq = append(&mut txn, 3);
+    assert!(seq > entry && entry > head);
+    drop(txn);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_recovery_lasts_through_a_key_change_in_place() {
+    // A key change in place continues the sequence a recovery began, so the recovery and its
+    // staged admission go on: an app that follows the loss late still registers any first `n`
+    // and uploads (Dispatch wire 7.4.14). An account whose sequence began with no recovery
+    // has none after a key change either.
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    fx.account(ID_B).await;
+    let at = T0 + 3_000;
+    let recovery = Some(Recovery {
+        recovery_from: 1,
+        declared_at_ms: at,
+        admission_staged: true,
+    });
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.start_afresh(2, 1, at, true).await.expect("afresh");
+    append(&mut txn, 1);
+    txn.commit().await.expect("commit");
+    for generation in [3, 4] {
+        let mut txn = fx
+            .store()
+            .begin(ID_A)
+            .await
+            .expect("begin")
+            .expect("account");
+        txn.continue_sequence(generation).await.expect("continue");
+        assert_eq!(txn.recovery().await.expect("recovery"), recovery);
+        txn.commit().await.expect("commit");
+        assert_eq!(
+            fx.store().recovery_from_of(ID_A).await.expect("lost"),
+            Some(1)
+        );
+    }
+    let mut txn = fx
+        .store()
+        .begin(ID_B)
+        .await
+        .expect("begin")
+        .expect("account");
+    let next = txn.head().generation + 1;
+    txn.continue_sequence(next).await.expect("continue");
+    assert_eq!(txn.recovery().await.expect("recovery"), None);
+    txn.commit().await.expect("commit");
+    assert_eq!(fx.store().recovery_from_of(ID_B).await.expect("lost"), None);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_continue_sequence_refuses_an_equal_lower_or_skipped_generation() {
+    // A key change in place moves the account to the next generation exactly (Dispatch wire
+    // 3.3): continuing under the generation it serves, an earlier one, or one past the next,
+    // is refused and changes nothing; the next one is taken.
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.start_afresh(2, 1, T0 + 3_000, false)
+        .await
+        .expect("afresh");
+    let seq = append(&mut txn, 1);
+    txn.commit().await.expect("commit");
+    for generation in [2, 1, 0, 4, u64::MAX] {
+        let mut txn = fx
+            .store()
+            .begin(ID_A)
+            .await
+            .expect("begin")
+            .expect("account");
+        assert!(
+            matches!(
+                txn.continue_sequence(generation).await,
+                Err(StoreError::OutOfRange("the next generation"))
+            ),
+            "{generation}"
+        );
+        assert_eq!(txn.head().generation, 2, "{generation}");
+        txn.commit().await.expect("commit");
+    }
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    assert_eq!(txn.head().generation, 2);
+    txn.continue_sequence(3).await.expect("the next generation");
+    assert!(append(&mut txn, 2) > seq);
+    txn.commit().await.expect("commit");
+    let txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    assert_eq!(txn.head().generation, 3);
+    drop(txn);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_recovery_through_a_key_change_keeps_an_ended_admission_and_yields_to_a_loss() {
+    // What a key change in place keeps of a recovery is the recovery as it stands: an
+    // admission that ended stays ended (Dispatch wire 7.4.14). A provider loss after the
+    // change begins a sequence of its own, with its own recovery (Dispatch wire 7.4.12).
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let at = T0 + 3_000;
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.start_afresh(2, 1, at, true).await.expect("afresh");
+    append(&mut txn, 1);
+    assert!(txn.end_admission().await.expect("end"));
+    txn.commit().await.expect("commit");
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.continue_sequence(3).await.expect("continue");
+    assert_eq!(
+        txn.recovery().await.expect("recovery"),
+        Some(Recovery {
+            recovery_from: 1,
+            declared_at_ms: at,
+            admission_staged: false,
+        })
+    );
+    assert!(!txn.admission_staged().await.expect("staged"));
+    txn.commit().await.expect("commit");
+    let later = at + 5_000;
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    txn.start_afresh(4, 3, later, true)
+        .await
+        .expect("a later loss");
+    assert_eq!(
+        txn.recovery().await.expect("recovery"),
+        Some(Recovery {
+            recovery_from: 3,
+            declared_at_ms: later,
+            admission_staged: true,
+        })
+    );
+    txn.commit().await.expect("commit");
+    assert_eq!(
+        fx.store().recovery_from_of(ID_A).await.expect("lost"),
+        Some(3)
+    );
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_check_schema_takes_a_database_this_build_made() {
+    // A database this build migrated has its schema, and migrating it again changes nothing.
+    let Some(fx) = fixture().await else { return };
+    fx.store()
+        .check_schema()
+        .await
+        .expect("this build's schema");
+    fx.store().migrate().await.expect("the same schema");
+    fx.store()
+        .check_schema()
+        .await
+        .expect("still this build's schema");
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_check_schema_refuses_a_database_made_by_an_earlier_schema() {
+    // The schema file is edited in place, with no migration after it: a database the build
+    // before created records another file under migration 1 and lacks the columns this one
+    // added. Neither the check nor a migration takes it, so the service doesn't start on it,
+    // whether it migrates or not, and it is created again (docs/known-issues.md, "Stores and
+    // backups").
+    let Some(fx) = fixture().await else { return };
+    fx.db
+        .make_earlier_schema()
+        .await
+        .expect("the earlier schema");
+    let refused = "migration: migration 1 was previously applied but has been modified";
+    let error = fx.store().check_schema().await.expect_err("refused");
+    assert_eq!(error.to_string(), refused);
+    let error = fx.store().migrate().await.expect_err("refused");
+    assert_eq!(error.to_string(), refused);
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_check_schema_refuses_a_missing_partial_or_unknown_migration() {
+    let Some(fx) = fixture().await else { return };
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    let mut refusal = async |statement: &str| {
+        sqlx::raw_sql(statement)
+            .execute(&mut conn)
+            .await
+            .expect("the record");
+        fx.store()
+            .check_schema()
+            .await
+            .expect_err("refused")
+            .to_string()
+    };
+    assert_eq!(
+        refusal("UPDATE _sqlx_migrations SET success = false WHERE version = 1").await,
+        "migration: migration 1 is partially applied; fix and remove row from \
+         `_sqlx_migrations` table"
+    );
+    assert_eq!(
+        refusal(
+            "UPDATE _sqlx_migrations SET success = true WHERE version = 1; \
+             INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+             execution_time) VALUES (2, 'later', true, '\\x00', 0)"
+        )
+        .await,
+        "migration: migration 2 was previously applied but is missing in the resolved \
+         migrations"
+    );
+    assert_eq!(
+        refusal("DELETE FROM _sqlx_migrations").await,
+        "migration 1 has not been applied: migrate the database, or start with \
+         database.migrate_on_start"
+    );
+    assert_eq!(
+        refusal("DROP TABLE _sqlx_migrations").await,
+        "migration 1 has not been applied: migrate the database, or start with \
+         database.migrate_on_start"
+    );
+    drop(conn);
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn test_store_dropped_request_leaves_no_trace() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
@@ -1404,6 +1690,60 @@ async fn test_store_kept_proof_generations_leave_out_uploaded_records() {
 }
 
 #[tokio::test]
+async fn test_store_kept_proof_generations_name_each_generation_once() {
+    // A key change in place keeps every proof, so they name generations from the start of the
+    // sequence to the current one (Dispatch spec 12.5; Dispatch wire 3.3 "Service keys"):
+    // each is named once, ascending. A batch whose proofs are gone and a generation with no
+    // proof kept name none.
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    let statements = [
+        "UPDATE accounts SET generation = 4, sequence_from = 1 WHERE id = $1",
+        // Records written under generations 1 and 3, two of each.
+        "INSERT INTO shared_records (account_id, key, collection, read_scope, write_scopes, \
+         permanent, generation, version, application_generation, application_seq, \
+         application_item_hash, deleted, value_bytes, writer, cert, op, proof) \
+         SELECT $1, decode(lpad(to_hex(i), 64, '0'), 'hex'), decode(repeat('01', 32), 'hex'), \
+         'tasks', '{tasks}', false, g, i, 1, i, decode(repeat('02', 32), 'hex'), false, 0, \
+         decode(repeat('03', 16), 'hex'), '\\x', '\\x', '\\x' \
+         FROM (VALUES (1, 1), (2, 1), (3, 3), (4, 3)) AS r (i, g)",
+        // Batch proofs kept under generation 1, and gone under generation 2.
+        "INSERT INTO batches (account_id, batch_id, ops_hash, proofs, at_ms, generation, \
+         first_seq, last_seq) \
+         SELECT $1, decode(lpad(to_hex(i), 32, '0'), 'hex'), decode(repeat('04', 32), 'hex'), \
+         p, 0, g, i, i \
+         FROM (VALUES (1, 1, '\\x5b5d'::BYTEA), (2, 1, '\\x5b5d'), (3, 2, NULL)) AS r (i, g, p)",
+        // A live claim's entries under generation 3.
+        "INSERT INTO claims (account_id, claim_key, state, tombstone, open_owners) \
+         VALUES ($1, decode(repeat('05', 32), 'hex'), '\\x00', false, '{}')",
+        "INSERT INTO claim_entries (account_id, claim_key, step, generation, seq, op, proof) \
+         SELECT $1, decode(repeat('05', 32), 'hex'), i, 3, 10 + i, '\\x', '\\x' \
+         FROM generate_series(0, 1) AS i",
+    ];
+    for statement in statements {
+        sqlx::query(statement)
+            .bind(ID_A)
+            .execute(&mut conn)
+            .await
+            .expect(statement);
+    }
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    assert_eq!(
+        txn.kept_proof_generations().await.expect("generations"),
+        (vec![1, 3], vec![1, 3])
+    );
+    drop(txn);
+}
+
+#[tokio::test]
 async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
     // Each sweep takes at most the bound it is given, the oldest first, and leaves the rest
     // for a later run: a run stopped after any of them leaves only rows a later one takes
@@ -1460,7 +1800,10 @@ async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
         .expect("begin")
         .expect("account");
     // No cursor waited for: every delete may go.
-    assert_eq!(txn.forget_deleted_keys(None, 2).await.expect("forget"), 2);
+    assert_eq!(
+        txn.forget_deleted_keys(u64::MAX, 2).await.expect("forget"),
+        2
+    );
     assert_eq!(
         txn.drop_expired_batch_proofs(later, 0, 2)
             .await
@@ -1495,17 +1838,11 @@ async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
         .expect("begin")
         .expect("account");
     // Only up to the lowest cursor waited for: the last delete is past it.
-    let through = pubky_dispatch_core::ops::Position {
-        generation: 1,
-        seq: 8,
-    };
+    assert_eq!(txn.forget_deleted_keys(8, 2).await.expect("forget"), 0);
     assert_eq!(
-        txn.forget_deleted_keys(Some(through), 2)
-            .await
-            .expect("forget"),
-        0
+        txn.forget_deleted_keys(u64::MAX, 2).await.expect("forget"),
+        1
     );
-    assert_eq!(txn.forget_deleted_keys(None, 2).await.expect("forget"), 1);
     assert_eq!(
         txn.drop_expired_batch_proofs(later, 0, 2)
             .await
@@ -1516,23 +1853,34 @@ async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
         txn.drop_spent_invite_codes(later, 2).await.expect("codes"),
         1
     );
-    assert_eq!(txn.forget_deleted_keys(None, 2).await.expect("forget"), 0);
+    assert_eq!(
+        txn.forget_deleted_keys(u64::MAX, 2).await.expect("forget"),
+        0
+    );
     txn.commit().await.expect("commit");
     conn.close().await.expect("close");
     fx.finish().await;
 }
 
 #[tokio::test]
-async fn test_store_forget_compares_whole_positions() {
-    // The lowest cursor waited for is a position, generation first: a delete of an earlier
-    // generation is before it whatever its seq, one later in the same generation isn't
-    // (Dispatch spec 10.3).
+async fn test_store_forget_compares_positions_by_seq_within_the_sequence() {
+    // Within the account's sequence a delete compares with the lowest cursor waited for by
+    // its seq alone, whatever generation names it: after a key change in place, a cursor
+    // `3:30` hasn't passed a delete at `2:90`, and one at `3:25` is passed (Dispatch spec
+    // 10.3, 12.5).
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
     let mut conn = PgConnection::connect_with(fx.db.options())
         .await
         .expect("conn");
-    for (key, generation, version) in [(1u8, 1i64, 100i64), (2, 2, 11)] {
+    sqlx::query(
+        "UPDATE accounts SET generation = 3, sequence_from = 2, last_seq = 100 WHERE id = $1",
+    )
+    .bind(ID_A)
+    .execute(&mut conn)
+    .await
+    .expect("continued sequence");
+    for (key, generation, version) in [(1u8, 2i64, 20i64), (2, 2, 90), (3, 3, 25), (4, 3, 31)] {
         sqlx::query(
             "INSERT INTO shared_records (account_id, key, collection, read_scope, write_scopes, \
              permanent, generation, version, application_generation, application_seq, application_item_hash, \
@@ -1555,24 +1903,20 @@ async fn test_store_forget_compares_whole_positions() {
         .await
         .expect("begin")
         .expect("account");
-    let through = pubky_dispatch_core::ops::Position {
-        generation: 2,
-        seq: 10,
-    };
-    assert_eq!(
-        txn.forget_deleted_keys(Some(through), 8)
-            .await
-            .expect("forget"),
-        1
-    );
+    assert_eq!(txn.forget_deleted_keys(30, 8).await.expect("forget"), 2);
     txn.commit().await.expect("commit");
-    let left: Vec<Vec<u8>> =
+    let mut left: Vec<Vec<u8>> =
         sqlx::query_scalar("SELECT key FROM shared_records WHERE account_id = $1")
             .bind(ID_A)
             .fetch_all(&mut conn)
             .await
             .expect("left");
-    assert_eq!(left, vec![vec![2u8; 32]]);
+    left.sort();
+    assert_eq!(
+        left,
+        vec![vec![2u8; 32], vec![4u8; 32]],
+        "the deletes at seq 90 and 31 wait; those at seq 20 and 25 go"
+    );
     conn.close().await.expect("close");
     fx.finish().await;
 }
@@ -2121,5 +2465,171 @@ async fn test_store_stub_hash_at_reads_the_held_stub() {
             "{id} ({generation}, {seq})"
         );
     }
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_stub_hash_at_reads_a_stub_of_an_earlier_generation_of_the_sequence() {
+    // A key change in place continues the sequence (Dispatch spec 12.5; wire 3.3): a position
+    // taken under generation 3 names the stub chained at its seq under generation 2. A
+    // generation outside the account's sequence, or one before the stub was chained, names
+    // none (Dispatch wire 7.3, Table 1).
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    sqlx::query(
+        "UPDATE accounts SET generation = 3, sequence_from = 2, last_seq = 2 WHERE id = $1",
+    )
+    .bind(ID_A)
+    .execute(&mut conn)
+    .await
+    .expect("continued sequence");
+    for (generation, seq, hash) in [(2i64, 1i64, 1u8), (3, 2, 2)] {
+        sqlx::query(
+            "INSERT INTO chain_items (account_id, generation, seq, item_type, envelope, \
+             chain_hash, server_time_ms) VALUES ($1, $2, $3, 'op', '\\x7b7d', $4, 0)",
+        )
+        .bind(ID_A)
+        .bind(generation)
+        .bind(seq)
+        .bind([hash; 32].as_slice())
+        .execute(&mut conn)
+        .await
+        .expect("chain item");
+    }
+    conn.close().await.expect("close");
+    let store = fx.store();
+    for (generation, seq, hash) in [(3, 1, 1u8), (2, 1, 1), (3, 2, 2)] {
+        assert_eq!(
+            store
+                .stub_hash_at(ID_A, generation, seq)
+                .await
+                .expect("stub"),
+            Some([hash; 32]),
+            "({generation}, {seq})"
+        );
+    }
+    for (generation, seq) in [(2, 2), (1, 1), (4, 1), (3, 3)] {
+        assert_eq!(
+            store
+                .stub_hash_at(ID_A, generation, seq)
+                .await
+                .expect("stub"),
+            None,
+            "({generation}, {seq})"
+        );
+    }
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_claim_entries_read_within_the_sequence_of_their_generation() {
+    // A claim read captured at generation 1 still reads the entries written then once a key
+    // change in place continued the sequence under generation 2 (Dispatch spec 12.5; wire
+    // 3.3, 7.4.8); once a recovery began another sequence, or under another creation time, it
+    // reads none.
+    let Some(fx) = fixture().await else { return };
+    let account = fx.account(ID_A).await;
+    let store = fx.store();
+    let key = [7u8; 32];
+    let read = async |generation: u64, created: u64| {
+        store
+            .claim_entries_before_at_generation(ID_A, &key, 2, generation, created)
+            .await
+            .expect("read")
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| (entry.step, entry.seq))
+                    .collect::<Vec<_>>()
+            })
+    };
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    let mut set = async |sql: &str| {
+        sqlx::query(sql)
+            .bind(ID_A)
+            .execute(&mut conn)
+            .await
+            .expect("update");
+    };
+    // A live claim with two entries written under generation 1.
+    set(
+        "INSERT INTO claims (account_id, claim_key, state, tombstone, open_owners) \
+         VALUES ($1, decode(repeat('07', 32), 'hex'), '\\x00', false, '{}')",
+    )
+    .await;
+    set(
+        "INSERT INTO claim_entries (account_id, claim_key, step, generation, seq, op, proof) \
+         SELECT $1, decode(repeat('07', 32), 'hex'), i, 1, 10 + i, \
+         convert_to('{\"body\":\"e30\",\"sig\":\"AA\"}', 'UTF8'), \
+         convert_to('{\"body\":\"e30\",\"sig\":\"AA\"}', 'UTF8') \
+         FROM generate_series(0, 1) AS i",
+    )
+    .await;
+    let written = Some(vec![(0, 10), (1, 11)]);
+    assert_eq!(read(1, account.created_at_ms).await, written);
+    let mut txn = store.begin(ID_A).await.expect("begin").expect("account");
+    txn.continue_sequence(2).await.expect("continue");
+    txn.commit().await.expect("commit");
+    assert_eq!(read(1, account.created_at_ms).await, written);
+    assert_eq!(read(2, account.created_at_ms).await, written);
+    assert_eq!(read(3, account.created_at_ms).await, None);
+    assert_eq!(read(1, account.created_at_ms + 1).await, None);
+    set("UPDATE accounts SET generation = 3, sequence_from = 3 WHERE id = $1").await;
+    assert_eq!(read(1, account.created_at_ms).await, None);
+    assert_eq!(read(2, account.created_at_ms).await, None);
+    assert!(read(3, account.created_at_ms).await.is_some());
+    conn.close().await.expect("close");
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn test_store_kept_stubs_name_their_own_generation() {
+    // After a key change in place the chain holds stubs of more than one generation of the
+    // sequence; each kept stub names the generation it was chained under, which a checkpoint
+    // at it carries (Dispatch spec 12.5; wire 10.5).
+    let Some(fx) = fixture().await else { return };
+    fx.account(ID_A).await;
+    let mut conn = PgConnection::connect_with(fx.db.options())
+        .await
+        .expect("conn");
+    sqlx::query("UPDATE accounts SET generation = 2, last_seq = 3 WHERE id = $1")
+        .bind(ID_A)
+        .execute(&mut conn)
+        .await
+        .expect("continued sequence");
+    for (generation, seq) in [(1i64, 1i64), (1, 2), (2, 3)] {
+        sqlx::query(
+            "INSERT INTO chain_items (account_id, generation, seq, item_type, envelope, \
+             chain_hash, server_time_ms) VALUES ($1, $2, $3, 'op', '\\x7b7d', $4, 0)",
+        )
+        .bind(ID_A)
+        .bind(generation)
+        .bind(seq)
+        .bind([1u8; 32].as_slice())
+        .execute(&mut conn)
+        .await
+        .expect("chain item");
+    }
+    conn.close().await.expect("close");
+    let mut txn = fx
+        .store()
+        .begin(ID_A)
+        .await
+        .expect("begin")
+        .expect("account");
+    let kept: Vec<(u64, u64)> = txn
+        .kept_stubs(0, 8)
+        .await
+        .expect("kept")
+        .iter()
+        .map(|stub| (stub.generation, stub.seq))
+        .collect();
+    assert_eq!(kept, [(1, 1), (1, 2), (2, 3)]);
+    drop(txn);
     fx.finish().await;
 }

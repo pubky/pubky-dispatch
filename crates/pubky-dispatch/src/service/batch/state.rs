@@ -299,6 +299,9 @@ pub struct OpsState {
     pub identity: [u8; 32],
     /// The generation the account serves.
     pub generation: u64,
+    /// The generation its sequence began at, `generation` unless a key change in place
+    /// continued it (Dispatch spec 12.5).
+    pub sequence_from: u64,
     /// The newest `seq` given out before the batch.
     pub newest_seq: u64,
     /// The service time of the batch.
@@ -354,6 +357,7 @@ impl OpsState {
         Self {
             identity,
             generation,
+            sequence_from: generation,
             newest_seq,
             now,
             doc: None,

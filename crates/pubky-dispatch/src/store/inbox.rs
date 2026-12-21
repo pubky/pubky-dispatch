@@ -296,17 +296,16 @@ impl AccountTxn {
         lagging: &[[u8; 16]],
     ) -> Result<u64, StoreError> {
         let head = self.head().clone();
-        let generation = to_db(head.generation, "generation")?;
+        let generation = to_db(head.sequence_from, "sequence_from")?;
         let rows = sqlx::query(
-            "DELETE FROM inbox_entries e WHERE e.account_id = $1 AND e.generation = $2 \
-             AND e.kind = 'entry' \
+            "DELETE FROM inbox_entries e WHERE e.account_id = $1 AND e.kind = 'entry' \
              AND EXISTS (SELECT 1 FROM unnest(e.targets) AS t(app_id) WHERE t.app_id = ANY($3)) \
              AND NOT EXISTS ( \
                  SELECT 1 FROM unnest(e.targets) AS t(app_id) \
                  WHERE t.app_id = ANY($3) AND NOT (t.app_id = ANY($4)) \
                  AND NOT EXISTS (SELECT 1 FROM apps a \
                                  WHERE a.account_id = e.account_id AND a.app_id = t.app_id \
-                                 AND a.cursor_generation = e.generation \
+                                 AND a.cursor_generation >= $2 \
                                  AND a.cursor_seq >= e.seq)) \
              RETURNING e.seq, e.targets, e.accepted_at_ms",
         )
@@ -340,22 +339,21 @@ impl AccountTxn {
         }
         deleted = deleted.saturating_add(
             sqlx::query(
-                "DELETE FROM inbox_entries e WHERE e.account_id = $1 AND e.generation = $2 \
-                 AND ( \
+                "DELETE FROM inbox_entries e WHERE e.account_id = $1 AND ( \
                      (e.kind = 'unreadable' AND cardinality($3::BYTEA[]) > 0 \
                       AND NOT EXISTS ( \
                           SELECT 1 FROM unnest($3::BYTEA[]) AS c(app_id) \
                           WHERE NOT EXISTS (SELECT 1 FROM apps a \
                                             WHERE a.account_id = e.account_id \
                                             AND a.app_id = c.app_id \
-                                            AND a.cursor_generation = e.generation \
+                                            AND a.cursor_generation >= $2 \
                                             AND a.cursor_seq >= e.seq))) \
                      OR (e.kind = 'missed' \
                          AND (NOT (e.targets[1] = ANY($3)) \
                               OR EXISTS (SELECT 1 FROM apps a \
                                          WHERE a.account_id = e.account_id \
                                          AND a.app_id = e.targets[1] \
-                                         AND a.cursor_generation = e.generation \
+                                         AND a.cursor_generation >= $2 \
                                          AND a.cursor_seq >= e.seq))))",
             )
             .bind(&head.id)
@@ -372,8 +370,7 @@ impl AccountTxn {
         Ok(deleted)
     }
 
-    /// The cursor position of each of `apps` in the generation the account serves, 0 before
-    /// any.
+    /// The cursor position of each of `apps` in the account's current sequence, 0 before any.
     async fn cursors(
         &mut self,
         apps: &[[u8; 16]],
@@ -386,11 +383,11 @@ impl AccountTxn {
         }
         let rows = sqlx::query(
             "SELECT app_id, cursor_seq FROM apps WHERE account_id = $1 AND app_id = ANY($2) \
-             AND cursor_generation = $3",
+             AND cursor_generation >= $3",
         )
         .bind(&head.id)
         .bind(app_ids(apps))
-        .bind(to_db(head.generation, "generation")?)
+        .bind(to_db(head.sequence_from, "sequence_from")?)
         .fetch_all(self.conn())
         .await
         .map_err(StoreError::from_db)?;
@@ -414,12 +411,11 @@ impl AccountTxn {
         let generation = to_db(head.generation, "generation")?;
         let cursor = self.cursors(&[*app]).await?.get(app).copied().unwrap_or(0);
         let unpassed = sqlx::query(
-            "DELETE FROM inbox_entries WHERE account_id = $1 AND generation = $2 \
-             AND kind = 'missed' AND targets[1] = $3 AND seq > $4 \
+            "DELETE FROM inbox_entries WHERE account_id = $1 \
+             AND kind = 'missed' AND targets[1] = $2 AND seq > $3 \
              RETURNING missed_entries, missed_from_ms, missed_until_ms",
         )
         .bind(&head.id)
-        .bind(generation)
         .bind(app.as_slice())
         .bind(to_db(cursor, "cursor")?)
         .fetch_all(self.conn())
@@ -471,11 +467,10 @@ impl AccountTxn {
         let head = self.head().clone();
         let generation = to_db(head.generation, "generation")?;
         let seqs: Vec<i64> = sqlx::query_scalar(
-            "SELECT seq FROM inbox_entries WHERE account_id = $1 AND generation = $2 \
-             AND kind = 'entry' AND NOT (targets && $3::BYTEA[]) ORDER BY seq",
+            "SELECT seq FROM inbox_entries WHERE account_id = $1 \
+             AND kind = 'entry' AND NOT (targets && $2::BYTEA[]) ORDER BY seq",
         )
         .bind(&head.id)
-        .bind(generation)
         .bind(app_ids(current))
         .fetch_all(self.conn())
         .await
@@ -483,9 +478,9 @@ impl AccountTxn {
         for old in &seqs {
             let seq = self.next_seq()?;
             sqlx::query(
-                "UPDATE inbox_entries SET seq = $4, kind = 'unreadable', envelope = '\\x', \
-                 invite_code_hash = NULL, quota_bytes = $5 \
-                 WHERE account_id = $1 AND generation = $2 AND seq = $3",
+                "UPDATE inbox_entries SET generation = $2, seq = $4, kind = 'unreadable', \
+                 envelope = '\\x', invite_code_hash = NULL, quota_bytes = $5 \
+                 WHERE account_id = $1 AND seq = $3",
             )
             .bind(&head.id)
             .bind(generation)
@@ -516,14 +511,14 @@ impl AccountTxn {
              least(coalesce(sum(e.quota_bytes), 0), 9223372036854775807)::BIGINT AS bytes \
              FROM unnest($3::BYTEA[]) AS c(app_id) \
              LEFT JOIN apps a ON a.account_id = $1 AND a.app_id = c.app_id \
-             LEFT JOIN inbox_entries e ON e.account_id = $1 AND e.generation = $2 \
+             LEFT JOIN inbox_entries e ON e.account_id = $1 \
                  AND ((e.kind = 'entry' AND c.app_id = ANY(e.targets)) OR e.kind = 'unreadable') \
-                 AND NOT coalesce(a.cursor_generation = e.generation AND a.cursor_seq >= e.seq, \
+                 AND NOT coalesce(a.cursor_generation >= $2 AND a.cursor_seq >= e.seq, \
                                   false) \
              GROUP BY c.app_id",
         )
         .bind(&head.id)
-        .bind(to_db(head.generation, "generation")?)
+        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(app_ids(current))
         .fetch_all(self.conn())
         .await
@@ -587,14 +582,14 @@ impl AccountTxn {
         let rows = sqlx::query(
             "WITH unread AS ( \
                  SELECT e.seq, t.app_id FROM inbox_entries e, unnest(e.targets) AS t(app_id) \
-                 WHERE e.account_id = $1 AND e.generation = $2 AND e.kind = 'entry' \
+                 WHERE e.account_id = $1 AND e.kind = 'entry' \
                  AND NOT EXISTS (SELECT 1 FROM apps a \
                                  WHERE a.account_id = e.account_id AND a.app_id = t.app_id \
-                                 AND a.cursor_generation = e.generation \
+                                 AND a.cursor_generation >= $2 \
                                  AND a.cursor_seq >= e.seq)), \
              current_targets AS ( \
                  SELECT e.seq, count(*) AS n FROM inbox_entries e, unnest(e.targets) AS t(app_id) \
-                 WHERE e.account_id = $1 AND e.generation = $2 AND e.kind = 'entry' \
+                 WHERE e.account_id = $1 AND e.kind = 'entry' \
                  AND t.app_id = ANY($3) \
                  GROUP BY e.seq) \
              SELECT u.app_id, count(*)::BIGINT AS unread, \
@@ -602,7 +597,7 @@ impl AccountTxn {
              FROM unread u LEFT JOIN current_targets c ON c.seq = u.seq GROUP BY u.app_id",
         )
         .bind(&head.id)
-        .bind(to_db(head.generation, "generation")?)
+        .bind(to_db(head.sequence_from, "sequence_from")?)
         .bind(current)
         .fetch_all(self.conn())
         .await

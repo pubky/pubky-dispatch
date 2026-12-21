@@ -218,7 +218,8 @@ pub fn check_delivery(
 
 /// The generations a document must keep the service key of (Dispatch wire 3.3, 7.4.12), the
 /// `proof_generations` that `GET /apps` reports: those some current record's kept proof names
-/// (`records`) and those some live claim's entry proof names (`claim_entries`), less the ones
+/// (`records`) and those some live claim's entry proof, or a batch proof kept for retries,
+/// names (`claim_entries`), less the ones
 /// `recovery_from` declares lost (it and earlier), ascending, each once.
 pub fn needed_generations(
     records: &[u64],

@@ -87,15 +87,14 @@ pub fn apply(state: &mut OpsState, batch: &Batch<'_>) -> Result<Vec<Applied>, Re
     Ok(applied)
 }
 
-/// `target`'s cursor position in the generation the account serves, 0 before any; a cursor of
-/// an earlier generation counts as 0, on the side of keeping parts.
+/// `target`'s cursor position in the account's sequence, 0 before any; a cursor of another
+/// sequence counts as 0, on the side of keeping parts.
 fn cursor_of(state: &OpsState, target: &[u8; 16]) -> u64 {
-    let generation = state.generation;
     state
         .apps
         .get(target)
         .and_then(|app| app.cursor)
-        .filter(|cursor| cursor.generation == generation)
+        .filter(|cursor| (state.sequence_from..=state.generation).contains(&cursor.generation))
         .map_or(0, |cursor| cursor.seq)
 }
 
@@ -151,11 +150,22 @@ fn set_cursor(
         ));
     };
     // The cursor only moves forward: a position at or behind it leaves it where it is, and
-    // isn't an error (Dispatch spec 8.3, Dispatch wire 6.2). No account continues another's
-    // sequence before cooperative moves are served.
+    // isn't an error (Dispatch spec 8.3, Dispatch wire 6.2). A position of a generation a key
+    // change in place continued is of the current sequence. A cursor held from outside the
+    // sequence is no position in it, as `cursor_of` reads it.
+    let sequence = state.sequence_from..=state.generation;
     let cursor = &mut state.apps.entry(cert.app_id()).or_default().cursor;
-    let held = cursor.map(|current| current.seq);
-    if check_cursor(position, state.generation, None, state.newest_seq, held)? == CursorMove::Moves
+    let held = cursor
+        .filter(|current| sequence.contains(&current.generation))
+        .map(|current| current.seq);
+    let continued = (state.sequence_from < state.generation).then_some(state.sequence_from);
+    if check_cursor(
+        position,
+        state.generation,
+        continued,
+        state.newest_seq,
+        held,
+    )? == CursorMove::Moves
     {
         *cursor = Some(position);
         // The parts it now holds the keys of go (Dispatch wire 6.2), unless a full-bundle
@@ -714,5 +724,48 @@ mod tests {
         );
         // Nothing else moved.
         assert_eq!(state.directory_version, 0);
+    }
+
+    #[test]
+    fn test_batch_cursor_of_another_sequence_holds_no_position() {
+        // A cursor held from outside the account's sequence is no position in it, as
+        // `cursor_of` reads it: a `cursor.set` within the sequence moves it, whatever its `seq`
+        // (Dispatch wire 6.2). Within the sequence, one at or behind the held cursor stays.
+        let chain = chain();
+        let record = wallet(&chain);
+        let cert = record.cert().clone();
+        let limits = Limits::default();
+        let mut state = OpsState::new(cert.identity(), 3, 4, 1_000);
+        state.sequence_from = 2;
+        let held = |generation, seq| HeldApp {
+            record: Some(record.clone()),
+            cursor: Some(Position { generation, seq }),
+            ..HeldApp::default()
+        };
+        let batch = |generation, seq| Batch {
+            ops: &[],
+            writer: Some(&cert),
+            cursor: Some(Position { generation, seq }),
+            first_seq: 5,
+            limits: &limits,
+        };
+        state.apps.insert(cert.app_id(), held(1, 9));
+        apply(&mut state, &batch(3, 2)).expect("cursor");
+        assert_eq!(
+            state.apps[&cert.app_id()].cursor,
+            Some(Position {
+                generation: 3,
+                seq: 2
+            })
+        );
+        state.apps.insert(cert.app_id(), held(2, 3));
+        apply(&mut state, &batch(3, 2)).expect("cursor");
+        assert_eq!(
+            state.apps[&cert.app_id()].cursor,
+            Some(Position {
+                generation: 2,
+                seq: 3
+            })
+        );
     }
 }

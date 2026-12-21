@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::chain::{
-    ItemType, ServiceTransition, SignedHead, TransitionProof, Verifier, ZERO_HASH,
+    ItemType, ServiceTransition, SignedHead, TransitionProof, Verifier,
 };
 use pubky_dispatch_core::enc::{b64, pubky_id, pubky_key, serde_b64_vec};
 use pubky_dispatch_core::http::{ErrorCode, Retry};
@@ -594,7 +594,7 @@ impl App {
             time_ms,
             sent: 0,
         };
-        let mut view = ChainView::anchored(generation, 0, ZERO_HASH);
+        let mut view = ChainView::sequence_start(generation, doc.body().recovery_from);
         view.write_all(&mut tx)?;
         self.state.chain = Some(view);
         // Registrations at the old service mean nothing at the new one; the retired keys go

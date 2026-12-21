@@ -11,11 +11,11 @@ use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::chain::{ItemType, ProofState};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{
-    AppPutEffect, BATCH_PROOFS_MS, BatchEffect, BatchRecord, CertPutEffect, CursorMove, Held,
-    KeyBundleEffect, KeyBundlePut, OpKind, Position, ReceiveKeyEffect, Refusal, RetryCheck,
-    SignedOp, Writer, batch_effect, check_app_put, check_batch, check_cert_put, check_conditions,
-    check_cursor, check_key_bundle_put, check_permission, check_receive_key_put_with_floor,
-    check_submission, ops_hash, retry_check,
+    AppPutEffect, BatchEffect, BatchRecord, CertPutEffect, CursorMove, Held, KeyBundleEffect,
+    KeyBundlePut, OpKind, Position, ReceiveKeyEffect, Refusal, RetryCheck, SignedOp, Writer,
+    batch_effect, check_app_put, check_batch, check_cert_put, check_conditions, check_cursor,
+    check_key_bundle_put, check_permission, check_receive_key_put_with_floor, check_submission,
+    ops_hash, retry_check,
 };
 use pubky_dispatch_core::records::{AppCert, AppRecord, ReceiveKeyRecord, Standing};
 use pubky_dispatch_core::sig::SignedDoc;
@@ -201,16 +201,12 @@ impl Inner {
             .map(|doc| SignedOp::verify(doc, &key, &identity, caller.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
         check_batch(&ops)?;
-        // Step 5: a retry gets the original proofs while they are kept.
+        // Step 5: a retry gets the original proofs while they are kept; the request's sweep
+        // dropped those past `BATCH_PROOFS_MS` already.
         let hash = match ops.first() {
             Some(first) => {
                 let hash = ops_hash(&ops)?;
-                let mut held = self.batches.get(&first.body().batch.id).cloned();
-                if let Some(record) = held.as_mut()
-                    && record.proofs_expired(now, BATCH_PROOFS_MS)
-                {
-                    record.proofs = None;
-                }
+                let held = self.batches.get(&first.body().batch.id).cloned();
                 if let RetryCheck::Retry(proofs) = retry_check(held.as_ref(), &hash)? {
                     return Ok(self.answer(&proofs));
                 }

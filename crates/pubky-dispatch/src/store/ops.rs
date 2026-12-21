@@ -594,8 +594,11 @@ impl AccountTxn {
                     "a record write of another collection or policy than the record it replaces",
                 ));
             }
+            // The replaced write's document goes if its item is in the chain served: one of
+            // any generation of the current sequence, a key change in place's earlier one
+            // included (Dispatch spec 12.5, wire 9.1).
             let generation: i64 = row.try_get("generation")?;
-            if from_db(generation, "generation")? == self.head().generation {
+            if self.head().in_sequence(from_db(generation, "generation")?) {
                 let version: i64 = row.try_get("version")?;
                 self.note_superseded([from_db(version, "version")?]);
             }
@@ -1134,8 +1137,8 @@ impl AccountTxn {
     ) -> Result<(), StoreError> {
         let id = self.head().id.clone();
         sqlx::query(
-            "INSERT INTO claim_entries (account_id, claim_key, step, seq, op, proof) \
-             SELECT $1, $2, $3, $4, $5, $6 WHERE NOT EXISTS (SELECT 1 FROM claims \
+            "INSERT INTO claim_entries (account_id, claim_key, step, generation, seq, op, proof) \
+             SELECT $1, $2, $3, $7, $4, $5, $6 WHERE NOT EXISTS (SELECT 1 FROM claims \
              WHERE account_id = $1 AND claim_key = $2 AND tombstone)",
         )
         .bind(id)
@@ -1144,6 +1147,7 @@ impl AccountTxn {
         .bind(to_db(entry.seq, "seq")?)
         .bind(encode_doc(&entry.op)?)
         .bind(encode_doc(&entry.proof)?)
+        .bind(to_db(self.head().generation, "generation")?)
         .execute(self.conn())
         .await
         .map_err(db)?;
@@ -1463,7 +1467,9 @@ pub(super) async fn claim_entries_before(
 }
 
 /// The first `steps` entries of a claim at one account lifetime, by step (Dispatch wire 7.4.8).
-/// `None` when the account no longer has that generation and creation time.
+/// `None` when the account no longer has that creation time, or `generation` is no longer
+/// in its sequence: a key change in place continues the sequence and its claims (Dispatch
+/// spec 12.5; wire 3.3), and a recovery or a start afresh begins another.
 pub(super) async fn claim_entries_before_at_generation(
     pool: &sqlx::PgPool,
     id: &str,
@@ -1476,7 +1482,8 @@ pub(super) async fn claim_entries_before_at_generation(
         "SELECT e.step, e.seq, e.op, e.proof FROM accounts a \
          LEFT JOIN claim_entries e ON e.account_id = a.id \
          AND e.claim_key = $2 AND e.step < $3 \
-         WHERE a.id = $1 AND a.generation = $4 AND a.created_at_ms = $5 ORDER BY e.step",
+         WHERE a.id = $1 AND a.sequence_from <= $4 AND a.generation >= $4 \
+         AND a.created_at_ms = $5 ORDER BY e.step",
     )
     .bind(id)
     .bind(claim_key.as_slice())

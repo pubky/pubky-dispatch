@@ -907,6 +907,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_embedder_start_refuses_a_database_made_by_an_earlier_schema() {
+        // `Service::start` checks the schema under the lock it takes, refuses a database the
+        // build before created, and lets the lock go; on this build's it serves, as
+        // `test_embedder_lock_serves_with_free_database` shows.
+        let Some(db) = crate::store::testing::test_database().await else {
+            return;
+        };
+        db.make_earlier_schema().await.expect("the earlier schema");
+        let dir = tempfile::tempdir().expect("directory");
+        let error = start_embedded(&db, dir.path()).await.expect_err("refused");
+        assert_eq!(
+            error.to_string(),
+            "migration: migration 1 was previously applied but has been modified"
+        );
+        let next = db
+            .store()
+            .hold_instance_lock(fast())
+            .await
+            .expect("released");
+        drop(next);
+        db.drop_database().await.expect("drop");
+    }
+
+    #[tokio::test]
     async fn test_embedder_lock_refuses_second_holder() {
         let Some(db) = crate::store::testing::test_database().await else {
             return;

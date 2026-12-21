@@ -1237,8 +1237,22 @@ pub struct Verifier {
     highest_time: Option<u64>,
 }
 
+/// The generation a sequence's first item names (Dispatch wire 6.6): `recovery_from` plus one
+/// of any `identity.json` of the sequence, the recovery record's, or 1 while `recovery_from`
+/// is null. A cooperative move or a key change in place continues the sequence, chain and
+/// stubs, into later generations, and a provider loss starts a new one; so whatever
+/// generation an app follows, reading a sequence from its start it meets the stubs of each
+/// generation from this one on, and none before it.
+pub fn sequence_start(recovery_from: Option<u64>) -> u64 {
+    recovery_from.map_or(1, |lost| lost.saturating_add(1))
+}
+
 impl Verifier {
-    /// A verifier for a chain of `generation` from its first item, after 32 zero bytes.
+    /// A verifier for a chain from its first item, after 32 zero bytes. `generation` is the
+    /// generation the sequence starts at, [`sequence_start`]: a stub of an earlier generation
+    /// is a regression, and the generation rises with the stubs to the one the app follows.
+    /// A verifier made for a later generation of the sequence would refuse the earlier
+    /// generations' stubs, which the sequence keeps.
     pub fn new(generation: u64) -> Self {
         let mut v = Self {
             generation,
@@ -1782,6 +1796,43 @@ mod tests {
         v.end_of_feed().unwrap();
         assert_eq!(v.last(), (5, tip.chain_hash));
         assert_eq!(v.highest_time(), Some(START + 2));
+    }
+
+    #[test]
+    fn test_verifier_from_the_sequence_start_takes_each_generation_of_the_sequence() {
+        // A loss at 2 (`recovery_from: 1`), then a key change in place at 3 that continues the
+        // sequence: its stubs name 2, then 3. Read from its start the sequence verifies from
+        // its first generation, whatever generation the reader follows; a verifier made for
+        // the generation followed refuses the recovery record's stub.
+        let start = ChainTip {
+            generation: 2,
+            seq: 0,
+            chain_hash: ZERO_HASH,
+        };
+        let (first, mut tip) = start
+            .append(1, START, ItemType::Service, [1; 32], None)
+            .unwrap();
+        tip.generation = 3;
+        let (second, _) = tip
+            .append(2, START + 1, ItemType::Identity, [2; 32], None)
+            .unwrap();
+        assert_eq!(sequence_start(None), 1);
+        assert_eq!(sequence_start(Some(1)), 2);
+        let mut v = Verifier::new(sequence_start(Some(1)));
+        v.push(&first).unwrap();
+        v.push(&second).unwrap();
+        assert_eq!(v.generation(), 3);
+        assert_eq!(
+            Verifier::new(3).push(&first).unwrap_err(),
+            ChainError::Generation { seq: 1 }
+        );
+        // A later loss starts a new sequence: the earlier one's stubs count for nothing.
+        assert_eq!(
+            Verifier::new(sequence_start(Some(3)))
+                .push(&first)
+                .unwrap_err(),
+            ChainError::Generation { seq: 1 }
+        );
     }
 
     #[test]

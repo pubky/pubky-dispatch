@@ -69,16 +69,9 @@ impl Service {
         let Some(current) = self.current_cursors(txn).await? else {
             return Ok(());
         };
-        let mut through: Option<pubky_dispatch_core::ops::Position> = None;
-        for (_, cursor) in &current.cursors {
-            let super::retention::Cursor::At(cursor) = cursor else {
-                return Ok(());
-            };
-            through = Some(match through {
-                Some(low) if (low.generation, low.seq) <= (cursor.generation, cursor.seq) => low,
-                _ => *cursor,
-            });
-        }
+        let Some(through) = current.deletes_passed(txn.head()) else {
+            return Ok(());
+        };
         txn.forget_deleted_keys(through, PER_MINUTE).await?;
         Ok(())
     }

@@ -19,8 +19,8 @@ use pubky_dispatch_core::http::{ErrorCode, ResponseParts, frozen_refuses, header
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::message::{Message, MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::{
-    BatchRecord, BatchRef, Condition, KeyBundlePut, OpKind, OpsRequest, Position, SignedOp,
-    random_batch_id, sign_batch,
+    BATCH_PROOFS_MS, BatchRecord, BatchRef, Condition, KeyBundlePut, OpKind, OpsRequest, Position,
+    SignedOp, random_batch_id, sign_batch,
 };
 use pubky_dispatch_core::records::{AccountActivation, AppCert, Freeze, IdentityDoc};
 use pubky_dispatch_core::recovery::{UploadBody, UploadChanges, UploadContext, check_upload};
@@ -950,6 +950,14 @@ impl ScriptedDispatch {
             })
             .collect();
         next.dropped_through = inner.dropped_through;
+        // A key change in place continues the sequence, and a recovery it began with goes on
+        // (Dispatch wire 7.4.14); a move's next service holds none.
+        if keep_proofs {
+            next.recovery_from = inner.recovery_from;
+            next.recovery_declared_at = inner.recovery_declared_at;
+            next.any_first_n = inner.any_first_n;
+            next.admission_staged = inner.admission_staged;
+        }
         next.staged = true;
         next.shared = inner.shared.clone();
         next.peers = inner.peers.clone();
@@ -1588,9 +1596,10 @@ impl ScriptedDispatch {
             }
             return Ok(inner.respond(request, status, &body));
         }
-        // The account's sweep, at each request of its own apps and its signer, before the
+        // The account's sweeps, at each request of its own apps and its signer, before the
         // request is handled, as the service sweeps at step 4 (Dispatch wire 7.3, 9.1).
         inner.sweep_chain();
+        inner.sweep_batch_proofs();
         let answer = match inner.route_shared(request, caller, &rest) {
             Some(answer) => Ok(answer),
             None => inner.route(request, caller, &rest),
@@ -1903,6 +1912,51 @@ impl ScriptedDispatch {
         self.inject_entries(keys, Some(keys.app_id_bytes()), vec![(conditions, kind)])
     }
 
+    /// The app `keys` signs a batch of `kinds` at the generation followed: its signed
+    /// operations, for [`ScriptedDispatch::send_batch`].
+    ///
+    /// # Errors
+    ///
+    /// When the batch doesn't sign.
+    #[cfg(test)]
+    pub(crate) fn app_batch(
+        &self,
+        keys: &AppKeys,
+        kinds: Vec<OpKind>,
+    ) -> Result<Vec<SignedDoc>, ScriptError> {
+        let inner = self.lock();
+        let ops = sign_batch(
+            keys,
+            &inner.identity.public(),
+            Some(keys.app_id_bytes()),
+            inner.tip.generation,
+            random_batch_id()?,
+            kinds.into_iter().map(|kind| (vec![], kind)).collect(),
+        )?;
+        Ok(ops.iter().map(|op| op.signed().clone()).collect())
+    }
+
+    /// App `app` sends the batch `signed`, the first time or again, as an app whose answer was
+    /// lost does: the answer's status and body. The account's sweeps run first, as before any
+    /// own app's request (Dispatch wire 6.4 steps 5 and 6, 9.1).
+    ///
+    /// # Errors
+    ///
+    /// When the script fails, such as a proof that doesn't sign.
+    #[cfg(test)]
+    pub(crate) fn send_batch(
+        &self,
+        app: [u8; 16],
+        signed: &[SignedDoc],
+    ) -> Result<Answer, ScriptError> {
+        let mut inner = self.lock();
+        inner.sweep_chain();
+        inner.sweep_batch_proofs();
+        let answer = inner.submit(Some(app), signed, None)?;
+        inner.settle_mark();
+        Ok(answer)
+    }
+
     fn inject(
         &self,
         writer: &impl Signs,
@@ -2177,6 +2231,18 @@ impl Inner {
 
     fn now(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    /// The batch proofs' sweep (Dispatch wire 6.4 step 5, 9.1): the proofs of every batch past
+    /// `BATCH_PROOFS_MS` go, from the stored record, so a retry is answered `409 conflict` and
+    /// the kept proofs no longer name their generation. The record stays.
+    fn sweep_batch_proofs(&mut self) {
+        let now = self.now();
+        for record in self.batches.values_mut() {
+            if record.proofs_expired(now, BATCH_PROOFS_MS) {
+                record.proofs = None;
+            }
+        }
     }
 
     /// The retention sweep (Dispatch wire 7.4.4, 9.1): a checkpoint signed once enough chain

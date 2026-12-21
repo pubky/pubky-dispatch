@@ -113,22 +113,29 @@ impl Service {
             .await
             .map_err(|e| store_error(&e))?
             .app_limit;
-        // The kept proofs all name the generation the account serves, whose key is this
-        // one; an earlier generation's come with generation changes, which carry its key.
+        // The kept proofs of the generation the account serves are its key's. Those of an
+        // earlier generation of its sequence, which only a key change in place keeps, are the
+        // key the version held gives that generation: each version was taken only once it
+        // gave the key every kept proof of it verifies with, and no proof of an earlier
+        // generation is kept after it ends (Dispatch spec 12.5; Dispatch wire 3.3).
         let (record_generations, entry_generations) = txn
             .kept_proof_generations()
             .await
             .map_err(|e| store_error(&e))?;
-        let generation = txn.head().generation;
+        let head = txn.head().clone();
         let keyed = |generations: Vec<u64>| -> Result<Vec<(u64, [u8; 32])>, ApiError> {
             generations
                 .into_iter()
                 .map(|g| {
-                    if g == generation {
-                        Ok((g, service_key))
-                    } else {
-                        tracing::error!(generation = g, "a kept proof of an earlier generation");
-                        Err(ApiError::unavailable("7.6: a temporary failure"))
+                    if g == head.generation {
+                        return Ok((g, service_key));
+                    }
+                    match held.and_then(|held| held.service_key_of(g)) {
+                        Some(key) if head.in_sequence(g) => Ok((g, key)),
+                        _ => {
+                            tracing::error!(generation = g, "a kept proof of no known key");
+                            Err(ApiError::unavailable("7.6: a temporary failure"))
+                        }
                     }
                 })
                 .collect()

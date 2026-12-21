@@ -84,22 +84,22 @@ pub async fn ids_after(
 
 /// The chain hash of the stub account `id` holds at `generation` and `seq`, if it holds one
 /// (Dispatch wire 7.3, Table 1: a state past the mark with another hash there is a fork).
+/// A position names the generation the account served when it was taken, and a key change
+/// in place continues the sequence, so the stub at `seq` may have been chained under an
+/// earlier generation of it.
 pub async fn stub_hash_at(
     conn: &mut PgConnection,
     id: &str,
     generation: u64,
     seq: u64,
 ) -> Result<Option<[u8; 32]>, StoreError> {
-    let hash: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT chain_hash FROM chain_items WHERE account_id = $1 AND generation = $2 \
-         AND seq = $3",
-    )
-    .bind(id)
-    .bind(to_db(generation, "generation")?)
-    .bind(to_db(seq, "seq")?)
-    .fetch_optional(conn)
-    .await
-    .map_err(StoreError::from_db)?;
+    let hash: Option<Vec<u8>> = sqlx::query_scalar(super::STUB_AT)
+        .bind(id)
+        .bind(to_db(generation, "generation")?)
+        .bind(to_db(seq, "seq")?)
+        .fetch_optional(conn)
+        .await
+        .map_err(StoreError::from_db)?;
     hash.map(|hash| {
         <[u8; 32]>::try_from(hash.as_slice()).map_err(|_| StoreError::Corrupt("chain_hash"))
     })
@@ -125,10 +125,14 @@ pub(crate) async fn evidence_at<'a>(
     let mut query = sqlx::QueryBuilder::new("SELECT ");
     if let Some((generation, seq)) = stub {
         query
-            .push("(SELECT chain_hash FROM chain_items WHERE account_id = a.id AND generation = ")
-            .push_bind(to_db(generation, "generation")?)
-            .push(" AND seq = ")
+            .push("(SELECT c.chain_hash FROM chain_items c WHERE c.account_id = a.id AND c.seq = ")
             .push_bind(to_db(seq, "seq")?)
+            .push(" AND c.generation <= ")
+            .push_bind(to_db(generation, "generation")?)
+            .push(" AND a.sequence_from <= ")
+            .push_bind(to_db(generation, "generation")?)
+            .push(" AND a.generation >= ")
+            .push_bind(to_db(generation, "generation")?)
             .push(")");
     } else {
         query.push("NULL::bytea");
