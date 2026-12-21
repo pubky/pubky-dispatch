@@ -317,6 +317,33 @@ async fn test_check_marks_counts_the_accounts_on_each_service_key() {
 }
 
 #[tokio::test]
+async fn test_check_marks_counts_a_copy_of_the_current_key_once() {
+    // A copy of the current key under `earlier/` is the same key: the summary lists it once,
+    // as the current one, and counts each account once (Dispatch spec 12.5).
+    let Some(replay) = replay().await else {
+        return;
+    };
+    serve_alice(&replay).await;
+    let current = service_public(&replay);
+    let earlier = replay.key_dir().join("earlier");
+    fs::create_dir_all(&earlier).expect("earlier");
+    fs::copy(
+        replay.key_dir().join("service-key"),
+        earlier.join(hex::encode(current)),
+    )
+    .expect("copy");
+    let report = check(&replay, true).await;
+    let uses = report
+        .summary
+        .service_keys
+        .iter()
+        .map(|used| (used.key.clone(), used.current, used.documents, used.marks))
+        .collect::<Vec<_>>();
+    assert_eq!(uses, [(hex::encode(current), true, 1, 1)]);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_check_marks_reports_behind_fork_and_mark_lost() {
     let Some(replay) = replay().await else { return };
     serve_alice(&replay).await;
