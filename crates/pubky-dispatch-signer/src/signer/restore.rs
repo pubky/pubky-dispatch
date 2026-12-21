@@ -2074,22 +2074,11 @@ impl Kept {
 
 impl Signer {
     /// Keep in the records every removal `copies` shows, the copies a write is about to
-    /// replace, and commit what changed, the flow in progress kept: the proof that write
-    /// takes ([`Kept`]).
+    /// replace, and commit what changed with the flow in progress: the proof that write takes
+    /// ([`Kept`]). A delivery's backup not yet written is sealed again from the records that
+    /// keep them, in the same commit, so the backup the delivery writes is never sealed from
+    /// records older than its flow's.
     pub(super) async fn keep_before_overwrite(&mut self, copies: VerifiedCopies) -> Result<Kept> {
-        self.keep_before_overwrite_with(copies, |_: &Self, _: &SignerState| Ok(None))
-            .await
-    }
-
-    /// [`Signer::keep_before_overwrite`], committing with what changed the flow `flow_for`
-    /// gives from the records that keep it, in place of the flow in progress, so what is
-    /// derived from those records, such as a backup sealed from them, is never committed
-    /// apart from them.
-    pub(super) async fn keep_before_overwrite_with(
-        &mut self,
-        copies: VerifiedCopies,
-        flow_for: impl FnOnce(&Self, &SignerState) -> Result<Option<Flow>>,
-    ) -> Result<Kept> {
         let mut state = self.state.clone();
         copies.keep_in(&mut state)?;
         // A recovery's enrollment in progress refuses a fixed set of App IDs, which the
@@ -2120,10 +2109,24 @@ impl Signer {
         }
         let changed = state != self.state;
         if changed {
+            // The backup on the Homeserver lacks what was kept until one sealed from these
+            // records is confirmed written (Dispatch spec 12.8).
             state.backup_behind = true;
-            let flow = match flow_for(self, &state)? {
-                Some(flow) => Some(flow),
-                None => self.flow.clone(),
+            let flow = match self.flow.clone() {
+                Some(Flow::Deliver {
+                    account,
+                    doc,
+                    prev,
+                    backup: Some(_),
+                    step: DeliverStep::Signed,
+                }) => Some(Flow::Deliver {
+                    backup: Some(self.seal_backup_with(&state, &doc, prev, &account)?),
+                    account,
+                    doc,
+                    prev,
+                    step: DeliverStep::Signed,
+                }),
+                other => other,
             };
             self.commit(state, flow).await?;
         }

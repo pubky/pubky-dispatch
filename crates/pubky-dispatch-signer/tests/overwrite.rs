@@ -452,3 +452,53 @@ async fn test_overwrite_restore_keeping_a_removal_publishes_once_it_is_backed_up
     assert!(world.backup().revoked_apps().contains(&id));
     assert_ne!(world.published().unwrap().hash(), older.hash());
 }
+
+#[tokio::test]
+async fn test_overwrite_backup_retried_after_keeping_writes_the_same_bytes() {
+    // The backup a delivery writes over revokes `a`, which the records lack. The write that
+    // holds the kept revocation applies, but its answer is lost, twice. Each retry writes
+    // the same bytes (Dispatch wire 3.13).
+    let world = World::new();
+    let (mut signer, memory) = world.enrolled().await;
+    let (a, b) = two_joined(&world, &mut signer).await;
+    let doc = signer.identity_doc().unwrap().unwrap();
+    drop(signer);
+    let id = a.keys.app_id_bytes();
+    let certs: Vec<_> = [&a, &b]
+        .iter()
+        .map(|app| world.dispatch.app(&app.keys.app_id_bytes()).cert.unwrap())
+        .collect();
+    let records = SignerRecords::new(
+        IdentityKey::from_secret(SECRET),
+        doc,
+        world.backup().account_created(),
+        &[id],
+        &certs,
+        Limits::default(),
+        &[],
+        world.backup().prev(),
+    )
+    .unwrap();
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap(),
+    );
+    let first = world.homeserver.writes.lock().unwrap().len();
+    *world.homeserver.losing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    signer.set_record_max_age(Some(60)).await.unwrap_err();
+    signer.resume().await.unwrap_err();
+    signer.resume().await.unwrap_err();
+    let writes = world.homeserver.writes.lock().unwrap()[first..]
+        .iter()
+        .filter(|(path, _)| path == SIGNER_BACKUP_PATH)
+        .map(|(_, bytes)| bytes.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(writes.len(), 3);
+    assert!(writes.iter().all(|bytes| *bytes == writes[0]));
+    *world.homeserver.losing_path.lock().unwrap() = None;
+    signer.resume().await.unwrap();
+    assert!(world.backup().revoked_apps().contains(&id));
+}

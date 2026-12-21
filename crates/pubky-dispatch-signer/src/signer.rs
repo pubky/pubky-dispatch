@@ -2084,42 +2084,15 @@ impl Signer {
                 backup
             }
         };
-        // The backup written over may hold a removal the records lack: the records that keep
-        // it are committed with the flow's backup sealed again from them, in one commit, so a
-        // retry writes a backup that holds it.
-        let reseal = |signer: &Self, records: &SignerState| -> Result<Option<Flow>> {
-            Ok(Some(Flow::Deliver {
-                account: account.clone(),
-                doc: doc.clone(),
-                prev,
-                backup: Some(signer.seal_backup_with(records, doc, prev, &account)?),
-                step: DeliverStep::Signed,
-            }))
-        };
-        let (raised, kept) = self.check_backup_write_with(reseal).await?;
-        let backup = match (&self.flow, kept.changed()) {
-            (
-                Some(Flow::Deliver {
-                    backup: Some(resealed),
-                    ..
-                }),
-                true,
-            ) => resealed.clone(),
-            // Records that kept a removal after the flow's backup was sealed, with no stop
-            // in between that resealed it: it is sealed again from them, and committed with
-            // them before the write, so a retry writes the same bytes.
-            _ if self.state.backup_behind => {
-                let resealed = self.seal_backup(doc, prev, &account)?;
-                let flow = Flow::Deliver {
-                    account: account.clone(),
-                    doc: doc.clone(),
-                    prev,
-                    backup: Some(resealed.clone()),
-                    step: DeliverStep::Signed,
-                };
-                self.commit(self.state.clone(), Some(flow)).await?;
-                resealed
-            }
+        // The backup written over may hold a removal the records lack: the keep commits the
+        // records that hold it with this flow's backup sealed again from them, so the write,
+        // and a retry, write a backup that holds it.
+        let (raised, kept) = self.check_backup_write().await?;
+        let backup = match &self.flow {
+            Some(Flow::Deliver {
+                backup: Some(resealed),
+                ..
+            }) if kept.changed() => resealed.clone(),
             _ => backup,
         };
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
@@ -2161,32 +2134,19 @@ impl Signer {
     /// The Homeserver has no conditional write, so a backup written between this read and
     /// the write can't be told apart: the check narrows the race to that window.
     async fn check_backup_write(&mut self) -> Result<(Option<Alert>, restore::Kept)> {
-        self.check_backup_write_with(|_: &Self, _: &SignerState| Ok(None))
-            .await
+        Box::pin(self.check_backup_write_steps()).await
     }
 
-    /// [`Signer::check_backup_write`], committing with the kept removals the flow `flow_for`
-    /// gives from the records that keep them, if any.
-    async fn check_backup_write_with(
-        &mut self,
-        flow_for: impl FnOnce(&Self, &SignerState) -> Result<Option<Flow>>,
-    ) -> Result<(Option<Alert>, restore::Kept)> {
-        Box::pin(self.check_backup_write_steps(flow_for)).await
-    }
-
-    /// The steps of [`Signer::check_backup_write_with`], which boxes them.
+    /// The steps of [`Signer::check_backup_write`], which boxes them.
     /// It is awaited in many flows: a small future keeps their stack frames small.
-    async fn check_backup_write_steps(
-        &mut self,
-        flow_for: impl FnOnce(&Self, &SignerState) -> Result<Option<Flow>>,
-    ) -> Result<(Option<Alert>, restore::Kept)> {
+    async fn check_backup_write_steps(&mut self) -> Result<(Option<Alert>, restore::Kept)> {
         self.check_named()?;
         let (raised, found) = self.judge_backup_write().await?;
         let mut copies = restore::VerifiedCopies::of(None);
         if let Some(found) = found {
             copies = copies.and_backup(found);
         }
-        let kept = self.keep_before_overwrite_with(copies, flow_for).await?;
+        let kept = self.keep_before_overwrite(copies).await?;
         Ok((raised, kept))
     }
 
