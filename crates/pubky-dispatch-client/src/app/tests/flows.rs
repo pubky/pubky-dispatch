@@ -4005,6 +4005,73 @@ async fn test_app_restore_ended_early_asks_on_the_page_that_reaches_the_end() {
 }
 
 #[tokio::test]
+async fn test_app_restore_key_check_registration_lost_on_the_network_is_sent_again() {
+    // The key check set the end of what the restore asks about at the key it registers, but
+    // that registration failed on the network: the next read sends it again, so the key is
+    // registered before the restore's checks finish (Dispatch spec 3.6, 12.4).
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = backup_then_rotate(&w, &mut app).await;
+    drop(app);
+    let (mut restored, _) = restored(&w, &backup).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert_eq!(restored.state.restore.as_ref().unwrap().own_key_n, Some(2));
+    assert!(!restored.state.receive_keys[&2].pending.is_empty());
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    // It fails again: the read stops before the feed, and the restore's checks wait.
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert!(!restored.restore_checked());
+    assert!(matches!(
+        restored.end_reconcile_for("sample").await,
+        Err(AppError::Refused(Refusal::NotNow(_)))
+    ));
+    assert!(!restored.receive(None).await.unwrap().more);
+    let held = &restored.state.receive_keys[&2];
+    assert!(held.pending.is_empty() && held.reg_seq.is_some());
+    assert!(restored.end_reconcile_for("sample").await.unwrap());
+    assert!(!w.dispatch.app(&restored.app_id()).departed);
+}
+
+#[tokio::test]
+async fn test_app_restore_key_check_number_taken_after_the_check_is_a_compromise() {
+    // The key check saw key 1 current and set the end of what the restore asks about at key
+    // 2, the one it registers; that registration failed, and a key no device of the app made
+    // took number 2 after the check. It isn't a registration since the backup the restore
+    // asks about, but another holder's: a compromise (Dispatch spec 3.6, 12.4).
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = backup_then_rotate(&w, &mut app).await;
+    drop(app);
+    let (mut restored, _) = restored(&w, &backup).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    thief_registers(&w, &restored.cert().clone(), 2);
+    let error = restored.receive(None).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Alarm(Alarm::Compromise { n: 2, .. })),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_app_restore_refused_registration_is_a_compromise() {
     let w = World::new();
     let mut app = w.join("wallet").await;

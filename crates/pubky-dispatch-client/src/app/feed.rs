@@ -620,6 +620,7 @@ impl App {
             self.check_key_after_restore(current, key_read, has_entry)
                 .await?;
         }
+        self.register_restore_key().await?;
         // A renewed certificate is taken before the kept effect goes again: the effect may
         // wait on it, refused for the expired one (`403 cert_expired`). So is one another
         // device took, which the feed showed only as a stub.
