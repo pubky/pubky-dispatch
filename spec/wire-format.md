@@ -882,8 +882,9 @@ and check the response against the prepared destination.
 Before approving or publishing, the signer checks the grant link, including any expected
 signer (`spk`), the binding to the signed request (3.9), the origin and the protocol's terms.
 It delivers and publishes the updated identity document before releasing the signed claim.
-It keeps the claim until the host reports it delivered, and drops it when the app is revoked,
-so a revoked app's claim is never released.
+It keeps the claim until the host reports it delivered, and drops it once its records cut the
+app off, by a revocation, a departure or a removal a verified copy shows, so a cut-off app's
+claim is never released. A host that finds no claim held for a request approves it again.
 The claim already includes the identity signature. Do not sign it again.
 
 **Messages.** Let `S` be the decoded auth secret. Channel names below are the base64url
