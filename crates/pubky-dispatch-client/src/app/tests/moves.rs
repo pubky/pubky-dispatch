@@ -11184,13 +11184,12 @@ fn change_key_during_loss(lost: &Lost) -> Arc<ScriptedDispatch> {
 }
 
 /// Follow the loss until `interrupt` stops it at `step`, change the service key, then load
-/// the app again and follow on: the recovery finishes at generation 3, each answer checked
-/// against the generation it came under with that generation's key.
-async fn assert_loss_finishes_after_a_key_change_at(
+/// the app again: the app, and the service now serving.
+async fn loss_interrupted_then_key_changed(
     step: crate::app::RecoveryStep,
     retain: bool,
     interrupt: impl FnOnce(&Lost),
-) -> (Lost, App) {
+) -> (Lost, App, Arc<ScriptedDispatch>) {
     let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
     let lost = lost_world(Arc::clone(&store)).await;
     let mut app = load_loss(&lost, Arc::clone(&store)).await.unwrap();
@@ -11209,13 +11208,34 @@ async fn assert_loss_finishes_after_a_key_change_at(
     let changed = change_key_during_loss(&lost);
     let mut app = load_loss(&lost, store).await.unwrap();
     app.refresh_identity().await.unwrap();
+    (lost, app, changed)
+}
+
+/// [`loss_interrupted_then_key_changed`], then follow on: the first read registers and
+/// uploads before it reads the feed, and the recovery finishes at generation 3, each answer
+/// checked against the generation it came under with that generation's key.
+async fn assert_loss_finishes_after_a_key_change_at(
+    step: crate::app::RecoveryStep,
+    retain: bool,
+    interrupt: impl FnOnce(&Lost),
+) -> (Lost, App) {
+    let (lost, mut app, changed) = loss_interrupted_then_key_changed(step, retain, interrupt).await;
     let mut events = Vec::new();
-    for _ in 0..3 {
+    for pass in 0..3 {
         match app.receive(None).await {
             Ok(report) => events.extend(report.events),
             Err(error) => panic!("{error:?} {:#?}", lost.router.log()),
         }
-        if app.recovery_info().await.unwrap().unwrap().steps_done {
+        let info = app.recovery_info().await.unwrap().unwrap();
+        if pass == 0 {
+            assert!(
+                info.steps_done || info.step > crate::app::RecoveryStep::Upload,
+                "{:?} {:#?}",
+                info.step,
+                lost.router.log()
+            );
+        }
+        if info.steps_done {
             break;
         }
     }
@@ -11259,6 +11279,59 @@ async fn test_loss_upload_unanswered_with_retention_finishes_after_a_key_change(
 }
 
 #[tokio::test]
+async fn test_loss_register_interrupted_finishes_after_a_key_change() {
+    use crate::app::RecoveryStep;
+    assert_loss_finishes_after_a_key_change_at(RecoveryStep::Register, false, |lost| {
+        lost.next
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_loss_upload_interrupted_by_a_key_change_runs_before_the_read() {
+    // The first read after the key change registers and uploads at generation 3 before it
+    // reads the feed, and goes on to read it: a message waiting there comes in the same
+    // read, the list step after it (Dispatch spec 12.5; wire 7.4.14).
+    use crate::app::RecoveryStep;
+    let (lost, mut app, changed) =
+        loss_interrupted_then_key_changed(RecoveryStep::Upload, false, |lost| {
+            lost.next.fail_next(Fault::LoseAnswer {
+                path: "recovery/upload".into(),
+            });
+        })
+        .await;
+    let seq = note_at(&lost.w, &changed, app.app_id(), "waiting at the new key");
+    let report = app
+        .receive(None)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+    assert!(received(&report.events, seq), "{:?}", report.events);
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert!(info.step > RecoveryStep::Upload, "{:?}", info.step);
+}
+
+#[tokio::test]
+async fn test_loss_followed_by_the_host_after_a_key_change_finishes_its_steps() {
+    // The host's own follow after the key change answers `Followed` only once the
+    // interrupted loss has gone on at generation 3 (Dispatch spec 12.5; wire 7.4.14).
+    use crate::app::{ProviderStatus, RecoveryStep};
+    let (lost, mut app, _) =
+        loss_interrupted_then_key_changed(RecoveryStep::Upload, false, |lost| {
+            lost.next.fail_next(Fault::LoseAnswer {
+                path: "recovery/upload".into(),
+            });
+        })
+        .await;
+    let status = app
+        .follow_provider()
+        .await
+        .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+    assert_eq!(status, ProviderStatus::Followed { generation: 3 });
+    assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+}
+
+#[tokio::test]
 async fn test_loss_list_upload_pending_finishes_after_a_key_change() {
     use crate::app::RecoveryStep;
     assert_loss_finishes_after_a_key_change_at(RecoveryStep::Lists, false, |lost| {
@@ -11268,6 +11341,39 @@ async fn test_loss_list_upload_pending_finishes_after_a_key_change() {
         });
     })
     .await;
+}
+
+#[tokio::test]
+async fn test_loss_at_the_list_step_after_a_key_change_is_followed_and_the_read_goes_on() {
+    // A loss whose list upload waits for the read's feed is followed at once: the read is
+    // not stopped, takes what waits there, and sends the list upload after its feed
+    // (Dispatch spec 12.6 step 3; wire 7.4.14).
+    use crate::app::RecoveryStep;
+    let (lost, mut app, changed) =
+        loss_interrupted_then_key_changed(RecoveryStep::Lists, false, |lost| {
+            lost.next.fail_next(Fault::LoseAnswerAfter {
+                path: "recovery/upload".into(),
+                after: 1,
+            });
+        })
+        .await;
+    let seq = note_at(&lost.w, &changed, app.app_id(), "waiting at the new key");
+    let start = lost.router.log().len();
+    let report = app
+        .receive(None)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+    assert!(!report.stopped);
+    assert!(received(&report.events, seq), "{:?}", report.events);
+    let log = lost.router.log().split_off(start);
+    let upload = log
+        .iter()
+        .position(|line| line.contains("/recovery/upload"))
+        .expect("the list upload");
+    assert!(
+        log[..upload].iter().any(|line| line.contains("/feed")),
+        "{log:#?}"
+    );
 }
 
 #[tokio::test]

@@ -802,6 +802,7 @@ impl App {
             }
         }
         let mut followed = None;
+        let mut passes_ran_out = true;
         for _ in 0..FOLLOW_PASSES {
             if let Some(loss) = self.loss_record().await?
                 && !loss.done()
@@ -812,6 +813,11 @@ impl App {
             if let Some(mv) = reader.get::<MoveRecord>(keys::MOVE).await?
                 && let Some(status) = self.run_move(mv).await?
             {
+                if matches!(status, ProviderStatus::Followed { .. }) && self.loss_runs_now().await?
+                {
+                    followed = Some(self.state.meta.generation);
+                    continue;
+                }
                 return Ok(status);
             }
             if Self::own_unlisted_in(&self.state.own_doc, &me) {
@@ -819,6 +825,7 @@ impl App {
                 return Ok(ProviderStatus::Gone);
             }
             if !self.provider_superseded() {
+                passes_ran_out = false;
                 break;
             }
             let status = self.follow_generation().await?;
@@ -827,14 +834,40 @@ impl App {
                 return Ok(ProviderStatus::Gone);
             }
             if !self.provider_superseded() {
+                // A loss that a key change in place interrupted goes on at the generation
+                // followed before anything reads its feed: its registration and upload come
+                // first (Dispatch spec 12.5; wire 7.4.14). The next pass runs it.
+                if matches!(status, ProviderStatus::Followed { .. }) && self.loss_runs_now().await?
+                {
+                    followed = Some(self.state.meta.generation);
+                    continue;
+                }
                 return Ok(status);
             }
+            followed = Some(self.state.meta.generation);
+        }
+        // The passes ran out right after a follow: the loss still runs before the step ends.
+        if passes_ran_out
+            && !self.provider_superseded()
+            && self.loss_runs_now().await?
+            && let Some(loss) = self.loss_record().await?
+            && self.run_loss(loss).await?
+        {
             followed = Some(self.state.meta.generation);
         }
         Ok(match followed {
             Some(generation) => ProviderStatus::Followed { generation },
             None => ProviderStatus::Current,
         })
+    }
+
+    /// Whether a provider loss is unfinished and can take its next step now: not when the
+    /// step left is the list step a read defers to after its feed.
+    async fn loss_runs_now(&self) -> Result<bool, AppError> {
+        Ok(self.loss_record().await?.is_some_and(|loss| {
+            !loss.done()
+                && !(self.defer_list_step && loss.step == super::recovery::RecoveryStep::Lists)
+        }))
     }
 
     /// Whether the newest own `identity.json` names a later generation than the app follows.
