@@ -1644,3 +1644,75 @@ async fn test_key_change_claim_batch_of_either_generation_meets_the_change() {
         [(1, 200), (1, 409), (2, 200), (2, 409)]
     );
 }
+
+#[tokio::test]
+async fn test_key_change_bounded_account_keeps_its_marks_key_at_an_enrollment() {
+    // An account a restore took back to before its first document, behind a mark that
+    // records a head under the outgoing key: an enrollment after a key change leaves the
+    // mark's key, which still signs the notice its clients check, and holds the App IDs it
+    // names for the start that comes next; the start names the new key, which the mark then
+    // takes, and keeps them (Dispatch wire 3.7, 7.3 Tables 2 and 3).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (_, at, outgoing) = enrolled_staged(&replay).await;
+    let created = mark_of(&replay).await.created_at_ms;
+    replay.marks.delete(&alice_id()).await.expect("delete");
+    let ahead = ChainTip {
+        generation: 1,
+        seq: 3,
+        chain_hash: [3; 32],
+    };
+    replay
+        .marks
+        .write_anew(&alice_id(), at_head(ahead), outgoing, created)
+        .await
+        .expect("the mark ahead");
+    let incoming = replay.change_service_key(Limits::default());
+    let revoked = app_id_of("executor");
+    assert_eq!(
+        enroll_alice_again_revoking(&replay, 7, Some(vec![revoked]), at).await,
+        incoming
+    );
+    assert_eq!(mark_of(&replay).await.key, outgoing);
+    assert_eq!(
+        count_for(
+            &replay,
+            "SELECT count(*) FROM held_revoked_apps WHERE account_id = $1 AND app_id = $2",
+            &revoked
+        )
+        .await,
+        1,
+        "held for the start"
+    );
+    let request = signer_request("GET", &format!("/v1/{}/apps", alice_id()), Vec::new(), at);
+    let sent = Sent::of(&request);
+    let notice = replay.service.handle(request).await;
+    assert_eq!(
+        (notice.status, json_of(&notice)["code"].clone()),
+        (503, json!("recovery_required"))
+    );
+    assert!(signed_with(&notice, &outgoing, &sent));
+    let mut first = IdentityDoc::verify(&first_document(incoming), &alice_key().public())
+        .expect("verify")
+        .body()
+        .clone();
+    first.apps.retain(|app| app.app_id != revoked);
+    let start = IdentityDoc::sign(
+        &alice_key(),
+        IdentityBody {
+            generation: 2,
+            recovery_from: Some(1),
+            ..first
+        },
+    )
+    .expect("sign")
+    .signed()
+    .clone();
+    let (answer, sent) = deliver_on(&replay, start, None, at).await;
+    ok(&answer);
+    assert!(signed_with(&answer, &incoming, &sent));
+    assert_eq!(mark_of(&replay).await.key, incoming);
+    assert_eq!(count_for(&replay, KEPT_REASON, &revoked).await, 1);
+    replay.db.drop_database().await.expect("drop");
+}

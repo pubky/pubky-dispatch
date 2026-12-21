@@ -80,9 +80,9 @@ struct Enrolled {
     /// The prior mark whose facts may be carried by a healthy commit.
     prior: Option<Box<AccountMark>>,
     /// The mark, as read under the lock, that takes the key the answer names, the current
-    /// one, as the last step before the commit: at an account that no document naming this
-    /// service serves, or one that requires recovery activation (Dispatch wire 3.7, 7.3
-    /// Table 3).
+    /// one, as the last step before the commit: at a staged account at its (0, 0) mark that
+    /// no document naming this service serves, or one that requires recovery activation
+    /// (Dispatch wire 3.7, 7.3 Table 3).
     takes_key: Option<AccountMark>,
 }
 
@@ -558,15 +558,15 @@ impl Service {
     }
 
     /// An enrollment at an account that exists (Dispatch wire 3.7, 7.3 Table 3), under the
-    /// identity's lock and the account's: it changes nothing by itself, but at a serving
-    /// account its `revoked_apps` are held for the next generation, and at a staged account
-    /// that no document names yet, or one requiring recovery activation, the mark's key
-    /// becomes the key the answer names, under the lock, durably, as the last step before
-    /// the commit. At a healthy account the mark moves to the count it commits before the
-    /// answer is released (Dispatch wire 7.3, "Moving it"). A refusal comes with the time
-    /// the account last committed, read under its lock under the time floor `mark_floor_ms`
-    /// of the mark read before it (Dispatch wire 7.3, "Trusted time"), or `None` where it came
-    /// before the lock.
+    /// identity's lock and the account's: it changes nothing by itself, but at an account
+    /// whose next generation comes by a start its `revoked_apps` are held for it, and at a
+    /// staged account at its (0, 0) mark that no document names yet, or one requiring
+    /// recovery activation, the mark's key becomes the key the answer names, under the lock,
+    /// durably, as the last step before the commit. At a healthy account the mark moves to
+    /// the count it commits before the answer is released (Dispatch wire 7.3, "Moving it").
+    /// A refusal comes with the time the account last committed, read under its lock under
+    /// the time floor `mark_floor_ms` of the mark read before it (Dispatch wire 7.3, "Trusted
+    /// time"), or `None` where it came before the lock.
     async fn enroll_at_account(
         &self,
         enrollment: &Enrollment,
@@ -736,17 +736,24 @@ impl Service {
             doc.inbox().url == self.origin
                 && self.keys.signer_for(&doc.inbox().service_key).is_some()
         });
-        // An enrollment holds App IDs for the next generation at a serving account, and at
-        // one that requires recovery activation, whose start comes next (Dispatch wire 3.7).
-        let serving = recovering || named;
-        // At a staged account that no document names yet, and at one that requires recovery
-        // activation, the mark takes the key the answer names, the current one, a retry's
-        // answer included: the signer pins the key from it, the service may have changed its
-        // key since the first answer, and the mark's key signs every later answer there
-        // (Dispatch wire 3.7, 7.3 Tables 2 and 3).
-        let takes_key = (recovering || !named)
-            .then(|| judged.mark().copied())
-            .flatten();
+        let starts_next = matches!(
+            judged.judgement.decision.verdict,
+            verdict::Verdict::Bounded { .. } | verdict::Verdict::Failing { .. }
+        );
+        // An enrollment holds App IDs for the next generation at a serving account, at one
+        // that requires recovery activation, and at one that is bounded or fails stop: each
+        // goes on to its next generation by a start, which keeps them (Dispatch wire 3.7).
+        let serving = recovering || named || starts_next;
+        // At a staged account at its (0, 0) mark that no document names yet, and at one that
+        // requires recovery activation, the mark takes the key the answer names, the current
+        // one, a retry's answer included: the signer pins the key from it, the service may
+        // have changed its key since the first answer, and the mark's key signs every later
+        // answer there. A mark that records a head keeps the key its clients pinned until a
+        // start names another (Dispatch wire 3.7, 7.3 Tables 2 and 3).
+        let takes_key = (recovering
+            || (!named && matches!(judged.judgement.decision.verdict, verdict::Verdict::Staged)))
+        .then(|| judged.mark().copied())
+        .flatten();
         // Read-only receipt recovery precedes freshness and never applies the intent again
         // (Dispatch account binding 3). Missing or evicted receipts prove no non-application.
         let time_ms = if let Some(receipt) = txn
