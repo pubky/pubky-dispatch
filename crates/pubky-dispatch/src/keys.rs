@@ -40,6 +40,16 @@ const SERVICE_KEY_FILE: &str = "service-key";
 /// The next service key's file, while a key change is under way ([`FileKeyStore::change_key`]).
 const NEXT_KEY_FILE: &str = "next-service-key";
 
+/// [`KeyStoreError::ChangeUnfinished`] while `root` holds a next key, whatever kind of entry
+/// it is; a read of the directory that fails is that failure, never a settled store.
+fn change_settled(root: &Path) -> Result<(), KeyStoreError> {
+    match fs::symlink_metadata(root.join(NEXT_KEY_FILE)) {
+        Ok(_) => Err(KeyStoreError::ChangeUnfinished),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The directory of the earlier service keys, each in a file named by its public key in hex.
 const EARLIER_DIR: &str = "earlier";
 
@@ -456,9 +466,7 @@ impl FileKeyStore {
             disk.sync_dir(&disk.root.join(dir))?;
         }
         disk.sync_dir(&disk.root)?;
-        if disk.root.join(NEXT_KEY_FILE).exists() {
-            return Err(KeyStoreError::ChangeUnfinished);
-        }
+        change_settled(&disk.root)?;
         let earlier = read_earlier_keys(&disk.root)?
             .into_iter()
             .map(|(public, key)| (public, Arc::new(key)))
@@ -1002,10 +1010,7 @@ impl KeyStoreView {
 
     /// [`KeyStoreError::ChangeUnfinished`] while a service key change is unfinished.
     fn settled(&self) -> Result<(), KeyStoreError> {
-        if self.root.join(NEXT_KEY_FILE).exists() {
-            return Err(KeyStoreError::ChangeUnfinished);
-        }
-        Ok(())
+        change_settled(&self.root)
     }
 
     /// The directory.
@@ -1443,6 +1448,28 @@ mod tests {
         ));
         fs::remove_file(dir.path().join(NEXT_KEY_FILE)).expect("remove");
         assert!(view.service_key().expect("read").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_key_store_dangling_next_key_link_is_an_unfinished_change() {
+        // A next key that is a link to nothing still marks the change unfinished: the store
+        // and the view refuse, and settle once it is gone.
+        let (dir, store) = open();
+        drop(store);
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join(NEXT_KEY_FILE))
+            .expect("link");
+        assert!(matches!(
+            FileKeyStore::open(dir.path()),
+            Err(KeyStoreError::ChangeUnfinished)
+        ));
+        assert!(matches!(
+            KeyStoreView::open(dir.path()),
+            Err(KeyStoreError::ChangeUnfinished)
+        ));
+        fs::remove_file(dir.path().join(NEXT_KEY_FILE)).expect("remove");
+        assert!(FileKeyStore::open(dir.path()).is_ok());
+        assert!(KeyStoreView::open(dir.path()).is_ok());
     }
 
     #[test]
