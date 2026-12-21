@@ -415,3 +415,40 @@ async fn test_overwrite_replay_to_a_service_set_back_raises_its_alarm() {
         signer.alerts()
     );
 }
+
+#[tokio::test]
+async fn test_overwrite_restore_keeping_a_removal_publishes_once_it_is_backed_up() {
+    // An older signed copy on the Homeserver removes `a`, which the backup restored from
+    // lacks. The restore keeps the removal; while the backup of its own version can't be
+    // written, nothing is written over that copy. Once the write goes through, the backup
+    // holds the revocation (Dispatch spec 12.8).
+    let world = World::new();
+    let (mut old, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut old).await;
+    let doc = old.identity_doc().unwrap().unwrap();
+    drop(old);
+    let id = a.keys.app_id_bytes();
+    let older = older_removal_of(&world, &doc, id, START_MS - 3_600_000);
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+    let memory = Arc::new(MemoryStore::new());
+    let restored = Signer::restore_new(world.env(memory.clone()), world.keyring(), confirmed())
+        .await
+        .is_ok();
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    let _ = signer.resume().await;
+    assert_eq!(
+        world.published().unwrap().hash(),
+        older.hash(),
+        "written over before the backup holds the removal (restored: {restored})"
+    );
+    assert!(!world.backup().revoked_apps().contains(&id));
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    signer.resume().await.unwrap();
+    assert!(world.backup().revoked_apps().contains(&id));
+    assert_ne!(world.published().unwrap().hash(), older.hash());
+}

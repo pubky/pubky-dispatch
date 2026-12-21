@@ -1178,8 +1178,13 @@ impl Signer {
         let (first, verified) = self
             .check_restore(&view, answer.identity.as_ref(), local.as_ref(), read)
             .await?;
+        let restored = (view.revoked_apps.clone(), view.pending_distrust.clone());
         let (view, kept_earlier) =
             self.keeping_verified_removals(view, local.as_ref(), verified.and(served));
+        // A removal another source shows that the backup restored from lacks: that backup,
+        // the one on the Homeserver, is behind the records until one sealed from them is
+        // confirmed written, and nothing is written over a copy meanwhile (Dispatch spec 12.8).
+        let behind = (&view.revoked_apps, &view.pending_distrust) != (&restored.0, &restored.1);
         // Verified by `check_restore`: the backup's version or the one before it.
         let held = answer
             .identity
@@ -1195,6 +1200,7 @@ impl Signer {
             true,
         )?;
         keep_found_removals(&mut state, &doc, &[], &kept_earlier);
+        state.backup_behind = behind;
         // The backup's version goes first, built on the Dispatch's copy: each app it removes
         // that this copy lists is revoked there before that version is delivered, whatever
         // the service's list shows, as one set back to an earlier copy of its database may
@@ -1884,11 +1890,10 @@ impl Signer {
         if let Some(alert) = raised {
             state.alert(alert);
         }
-        // The backup written was sealed from the records that keep every removal kept so far.
-        if written {
-            state.backup_behind = false;
-        }
         if confirmed {
+            // The backup written, and confirmed where a hand-over's outcome asks it, was
+            // sealed from the records that keep every removal kept so far.
+            state.backup_behind = false;
             state.backup_owed = false;
             // A replay holding an earlier time no backup carries keeps its publication
             // waiting for the version that carries it ([`Signer::publish`]).

@@ -3972,3 +3972,56 @@ async fn test_hand_over_homeserver_conflict_leaves_a_newer_own_backup_behind() {
     assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH).unwrap(), backup);
     assert_eq!(world.sent_docs().len(), sent);
 }
+
+#[tokio::test]
+async fn test_hand_over_publication_keeping_a_removal_waits_for_the_backup_read_back() {
+    // After a take-over, an older signed copy on the Homeserver removes an app the take-over
+    // lists. Publishing again keeps that removal, so the backup is written again first; its
+    // write goes through but the read back that confirms it fails. Nothing is written over
+    // the copy until the backup is confirmed (Dispatch spec 12.8; wire 3.12, 3.13).
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let other = App::with_keys(
+        AppKeys::from_secrets([5; 32], [6; 32]),
+        &["notes"],
+        None,
+        [10; 32],
+    );
+    approved(&world, &mut s.old, &other).await;
+    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    let mut new = Signer::receive_hand_over(
+        world.env(Arc::new(MemoryStore::new())),
+        &s.target,
+        empty_vault(),
+    )
+    .await
+    .unwrap();
+    let mark = new.identity_doc().unwrap().unwrap();
+    assert_eq!(world.published().unwrap().hash(), mark.hash());
+    let id = other.keys.app_id_bytes();
+    let mut body = mark.body().clone();
+    body.version -= 2;
+    body.signer = [7; 16];
+    body.apps.retain(|app| app.app_id != id);
+    body.removed.push(pubky_dispatch_core::records::RemovedApp {
+        app_id: id,
+        distrust_from: START_MS - 3_600_000,
+    });
+    let older = IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    let hs = Arc::clone(&world.homeserver);
+    *world.homeserver.after_put.lock().unwrap() = Some((
+        SIGNER_BACKUP_PATH.to_owned(),
+        Box::new(move || {
+            *hs.failing_read_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+        }),
+    ));
+    let _ = new.run_due().await;
+    assert!(world.backup().revoked_apps().contains(&id));
+    assert_eq!(world.published().unwrap().hash(), older.hash());
+    *world.homeserver.failing_read_path.lock().unwrap() = None;
+    let _ = new.run_due().await;
+    assert_ne!(world.published().unwrap().hash(), older.hash());
+}
