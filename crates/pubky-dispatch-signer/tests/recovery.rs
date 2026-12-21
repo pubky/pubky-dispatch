@@ -6571,6 +6571,118 @@ async fn test_provider_loss_declared_again_over_an_enrollment_keeps_a_tombstone_
 }
 
 #[tokio::test]
+async fn test_provider_loss_declared_again_refuses_an_enrollment_its_backup_makes_too_large() {
+    // A declaration's enrollment, refusing the many removed App IDs the records hold, goes
+    // unanswered, its flow left in place. The backup then shows as many others: each set fits
+    // `POST /enroll`, both together don't. Declared again, the enrollment is refused for size
+    // before anything is committed, and the one in place still completes (Dispatch spec 12.6
+    // step 1; wire 3.7).
+    use pubky_dispatch_client::store::{StateStore, WriteBatch};
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut signer = Signer::create(
+        world.env_with(store.clone(), notes()),
+        world.keyring(),
+        DISPATCH_ORIGIN,
+    )
+    .await
+    .unwrap();
+    signer.resume().await.unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut signer, &app).await;
+    drop(signer);
+    let held = world.backup();
+    let ids = |tag: u128, count: usize| -> Vec<[u8; 16]> {
+        (0..count as u128)
+            .map(|i| (tag << 120 | i).to_be_bytes())
+            .collect()
+    };
+    let policy = held.identity_doc().body().policy;
+    let fits = |count: usize| {
+        pubky_dispatch_core::records::Enrollment::max_request_len(&policy, None, &ids(0xa0, count))
+            .unwrap()
+            <= pubky_dispatch_core::http::body_cap("POST", "/v1/enroll").unwrap()
+    };
+    let (mut low, mut high) = (0, 1 << 16);
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let each = low;
+    let sealed_with = |extra: &[[u8; 16]]| {
+        let mut revoked = held.revoked_apps().to_vec();
+        revoked.extend_from_slice(extra);
+        let records = pubky_dispatch_core::records::SignerRecords::new(
+            pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
+            held.identity_doc().clone(),
+            held.account_created(),
+            &revoked,
+            held.certs(),
+            *held.limits(),
+            held.bundle_parts(),
+            held.prev(),
+        )
+        .unwrap();
+        let sealed =
+            pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
+        serde_json::to_vec(&sealed).unwrap()
+    };
+    let (first, second) = (ids(0xa0, each), ids(0xb0, each));
+    let ns = pubky_dispatch_signer::state::signer_namespace(&world.key.public());
+    let mut records: serde_json::Value =
+        serde_json::from_slice(&store.get(&ns, b"state").unwrap().unwrap()).unwrap();
+    let tombstones: Vec<[u8; 16]> = serde_json::from_value(records["tombstones"].clone()).unwrap();
+    records["tombstones"] = serde_json::to_value([tombstones, first.clone()].concat()).unwrap();
+    let mut batch = WriteBatch::new();
+    batch
+        .put(&ns, b"state", serde_json::to_vec(&records).unwrap())
+        .unwrap();
+    store.commit(batch).unwrap();
+    let (service, router) = new_service(&world);
+    router.remove(DISPATCH_ORIGIN);
+    let mut signer = reopened(&world, store.clone(), &router, notes()).await;
+    service.fail_next(Fault::Unreachable {
+        path: "/enroll".into(),
+        after: 0,
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    world.homeserver.set(
+        pubky_dispatch_core::records::SIGNER_BACKUP_PATH,
+        sealed_with(&second),
+    );
+    let stored = |key: &[u8]| store.get(&ns, key).unwrap();
+    let (state_before, flow_before) = (stored(b"state"), stored(b"flow"));
+    assert!(flow_before.is_some());
+    let _third = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
+    let refused = signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(SignerError::Refused(Refusal::IdentityTooLarge { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(stored(b"state"), state_before);
+    assert_eq!(stored(b"flow"), flow_before);
+    drop(signer);
+    let mut signer = reopened(&world, store.clone(), &router, notes()).await;
+    signer.resume().await.unwrap();
+    let recovered = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(service.identity_doc().unwrap().hash(), recovered.hash());
+    assert!(service.kept_app_ids().contains(&first[0]));
+    assert!(world.backup().revoked_apps().contains(&first[0]));
+}
+
+#[tokio::test]
 async fn test_provider_loss_declared_again_over_an_enrollment_keeps_what_each_backup_read_adds() {
     // As above, but the declaration reads the backup twice, and each read shows another
     // removed App ID the other lacks. What a verified backup gave the records stays: the new

@@ -206,7 +206,9 @@ impl Signer {
         // it, and the service's key is as long whatever it is.
         let lost = self.lost_generation(Some(&base))?;
         let until = self.env.clock.now_ms().saturating_add(CLOCK_TOLERANCE_MS);
-        self.recovery_body(Some(&base), lost, origin, [0; 32], until)?;
+        // Measured with the records it is committed with, which hold what the backup reads
+        // added: the enrollment refuses those App IDs too.
+        self.recovery_body_in(&state, Some(&base), lost, origin, [0; 32], until)?;
         if !pubky_dispatch_core::records::is_origin(origin) {
             return Err(SignerError::InvalidData(
                 pubky_dispatch_core::Error::Invalid(
@@ -440,6 +442,21 @@ impl Signer {
         service_key: [u8; 32],
         until: u64,
     ) -> Result<IdentityBody> {
+        self.recovery_body_in(&self.state, base, lost, origin, service_key, until)
+    }
+
+    /// [`Signer::recovery_body`], built and measured from the records `state`: those about
+    /// to be committed with the enrollment that delivers it, whose exclusions it is measured
+    /// with (Dispatch spec 12.6 step 1; wire 3.7).
+    pub(super) fn recovery_body_in(
+        &self,
+        state: &SignerState,
+        base: Option<&IdentityDoc>,
+        lost: u64,
+        origin: &str,
+        service_key: [u8; 32],
+        until: u64,
+    ) -> Result<IdentityBody> {
         let generation =
             lost.checked_add(1)
                 .ok_or(SignerError::Records(RecordsFault::Invariant(
@@ -447,13 +464,12 @@ impl Signer {
                 )))?;
         let Some(base) = base else {
             let mut body = IdentityBody::first(
-                self.state.identity,
-                self.state.install,
+                state.identity,
+                state.install,
                 Inbox::new(origin, service_key),
                 IdentityPolicy::default(),
             );
-            body.version = self
-                .state
+            body.version = state
                 .signed_through
                 .checked_add(1)
                 .ok_or(SignerError::Records(RecordsFault::Invariant(
@@ -461,19 +477,19 @@ impl Signer {
                 )))?;
             body.generation = generation;
             body.recovery_from = Some(lost);
-            return Self::measured_recovery(&self.state, body);
+            return Self::measured_recovery(state, body);
         };
         let owed = self.owed_in(base)?;
         let version = base
             .version()
-            .max(self.state.signed_through)
+            .max(state.signed_through)
             .checked_add(1)
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the version can't go higher",
             )))?;
         let mut body = base.body().clone();
         body.version = version;
-        body.signer = self.state.install;
+        body.signer = state.install;
         body.generation = generation;
         body.recovery_from = Some(lost);
         body.inbox = Inbox::new(origin, service_key);
@@ -482,8 +498,8 @@ impl Signer {
         for app in &owed {
             body.close_renewals(app, until);
         }
-        Self::apply_earlier_distrust(&self.state, &mut body);
-        Self::measured_recovery(&self.state, body)
+        Self::apply_earlier_distrust(state, &mut body);
+        Self::measured_recovery(state, body)
     }
 
     /// Continue only this recovery's preparation or original signed enrollment.
