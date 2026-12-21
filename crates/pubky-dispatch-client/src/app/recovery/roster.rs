@@ -23,52 +23,90 @@ fn pending_removal_key(version: u64) -> String {
 }
 
 /// The two chain items the service commits together to open the generation (Dispatch wire
-/// 7.4.2). Start at the zero hash even when the ordinary feed already passed the pair.
+/// 7.4.2), read from the zero hash even when the ordinary feed already passed the pair: the
+/// opening document and the recovery record's service time.
+///
+/// The document, the identity key's, is checked first: it is of the stub's generation, the
+/// loss's or an earlier one, it declares the loss `held` declares, and `held` is it or a
+/// successor. The key it names is that generation's one service key (Dispatch wire 3.3,
+/// "Service keys"), which verifies the recovery record, so the opening is kept also by an app
+/// that holds no key for that generation, such as one that was offline from before the loss
+/// across a key change in place. Where the app holds one, `pinned`, the document must name it.
+///
+/// # Errors
+///
+/// [`Alarm::Rollback`] when the document names another key than `pinned`: the service
+/// chained a document that contradicts the one the app took for that generation.
 pub(super) fn opening(
     first: &FeedItem,
     second: &FeedItem,
     held: &IdentityDoc,
     loss: &LossRecord,
-) -> Option<IdentityDoc> {
+    pinned: Option<[u8; 32]>,
+) -> Result<Option<(IdentityDoc, u64)>, Alarm> {
     let (FeedItem::Chain(first), FeedItem::Chain(second)) = (first, second) else {
-        return None;
+        return Ok(None);
     };
-    let generation = first.stub.open().ok()?.generation;
+    let Some(generation) = first.stub.open().ok().map(|envelope| envelope.generation) else {
+        return Ok(None);
+    };
     if generation > loss.generation {
-        return None;
+        return Ok(None);
     }
-    let service_key = held.service_key_of(generation)?;
     let mut verifier = Verifier::new(generation);
     for (item, seq, kind) in [
         (first, 1, ItemType::Service),
         (second, 2, ItemType::Identity),
     ] {
-        let envelope = verifier.push(&item.stub).ok()?;
+        let Ok(envelope) = verifier.push(&item.stub) else {
+            return Ok(None);
+        };
+        let checked = item
+            .item
+            .doc_bytes()
+            .ok()
+            .is_some_and(|bytes| Verifier::check_item(&envelope, kind, &bytes).is_ok());
         if envelope.seq != seq
             || item.seq != seq
             || envelope.generation != generation
             || item.item_type != kind
+            || !checked
         {
-            return None;
+            return Ok(None);
         }
-        Verifier::check_item(&envelope, kind, &item.item.doc_bytes().ok()?).ok()?;
     }
-    let ServiceTransition::Recovery { recovery_from, .. } =
-        ServiceTransition::verify(&first.item, &service_key, &held.identity()).ok()?
-    else {
-        return None;
+    let Ok(doc) = IdentityDoc::verify(&second.item, &held.identity()) else {
+        return Ok(None);
     };
-    let doc = IdentityDoc::verify(&second.item, &held.identity()).ok()?;
-    (doc.generation() == generation
-        && doc.inbox().service_key == service_key
-        && recovery_from >= loss.lost_generation
-        && held.body().recovery_from == Some(recovery_from)
-        && doc.body().recovery_from == Some(recovery_from)
-        && (matches!(
+    if doc.generation() != generation
+        || doc.body().recovery_from.is_none()
+        || doc.body().recovery_from != held.body().recovery_from
+        || !(matches!(
             doc.compare(held),
             VersionOrder::Same | VersionOrder::SameBody
-        ) || doc.check_successor(held).is_ok()))
-    .then_some(doc)
+        ) || doc.check_successor(held).is_ok())
+    {
+        return Ok(None);
+    }
+    let service_key = doc.inbox().service_key;
+    if pinned.is_some_and(|pinned| pinned != service_key) {
+        return Err(Alarm::Rollback {
+            reason: format!(
+                "Dispatch wire 3.3: the document that opens generation {generation} names \
+                 another service key than the one held for it"
+            ),
+        });
+    }
+    let Ok(ServiceTransition::Recovery {
+        recovery_from, at, ..
+    }) = ServiceTransition::verify(&first.item, &service_key, &held.identity())
+    else {
+        return Ok(None);
+    };
+    Ok(
+        (recovery_from >= loss.lost_generation && doc.body().recovery_from == Some(recovery_from))
+            .then_some((doc, at)),
+    )
 }
 
 impl App {
@@ -322,8 +360,17 @@ impl App {
             }
             None => return Ok(None),
         };
-        let Some(doc) = opening(first, second, &self.state.own_doc, &loss) else {
+        let FeedItem::Chain(opened) = first else {
             return Ok(None);
+        };
+        let Ok(envelope) = opened.stub.open() else {
+            return Ok(None);
+        };
+        let pinned = self.service_key_of(envelope.generation).await?;
+        let doc = match opening(first, second, &self.state.own_doc, &loss, pinned) {
+            Ok(Some((doc, _))) => doc,
+            Ok(None) => return Ok(None),
+            Err(alarm) => return Err(self.raise(alarm).await),
         };
         let mut tx = self.tx()?;
         self.keep_recovery_opening(&doc, &mut tx).await?;

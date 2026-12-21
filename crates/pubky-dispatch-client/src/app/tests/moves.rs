@@ -1053,6 +1053,45 @@ async fn test_key_change_in_place_is_followed_without_a_freeze() {
 }
 
 #[tokio::test]
+async fn test_key_changes_caught_up_take_the_skipped_generations_service_items() {
+    // An app offline across two key changes in place takes the newest identity.json first,
+    // whose `service_keys` leave out generation 2, which kept no proof. Reading on from its
+    // cursor it takes generation 2's own document from the sequence, and with it the key
+    // that verifies generation 2's service items, such as a revocation there (Dispatch wire
+    // 3.3, 6.6).
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let other = [9u8; 16];
+    let mut serving = Arc::clone(&w.dispatch);
+    for generation in 2..=3u64 {
+        let key = SigningKey::from_bytes(&seed(&format!("service/alice/change/{generation}")));
+        let changed = serving.change_key_into(key.to_bytes());
+        router.add(ORIGIN, &changed);
+        publish_at(
+            &w,
+            &changed,
+            Inbox::new(ORIGIN, key.verifying_key().to_bytes()),
+            generation,
+            None,
+        );
+        if generation == 2 {
+            changed.lock().revoke(other).unwrap();
+        }
+        serving = changed;
+    }
+    app.refresh_identity().await.unwrap();
+    assert_eq!(app.state.own_doc.generation(), 3);
+    assert!(app.state.own_doc.service_key_of(2).is_none());
+    for _ in 0..3 {
+        app.receive(None).await.unwrap();
+    }
+    assert_eq!(app.cursor().generation, 3);
+    assert!(app.alarm().is_none(), "{:?}", app.alarm());
+    assert!(app.state.departed.contains_key(&other));
+}
+
+#[tokio::test]
 async fn test_move_with_kept_batches_at_the_cap_completes() {
     let w = World::new();
     let router = Router::of(&w);
@@ -1754,6 +1793,10 @@ async fn test_loss_upload_inputs_and_application_survive_an_unanswered_request()
         app.loss_upload_inputs(kept).await.unwrap(),
         (inputs.clone(), local)
     );
+    // Inputs named for another send than the one kept are refused.
+    let mut other = kept.clone();
+    other.sent_generation += 1;
+    assert!(app.loss_upload_inputs(&other).await.is_err());
     let LossUploadOutcome::Answered { proof, .. } = &kept.outcome else {
         panic!("the checked retry is missing");
     };
@@ -11142,6 +11185,7 @@ async fn lost_then_key_changes(
 async fn assert_loss_followed_across_key_changes(changes: u64) {
     let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
     let (lost, serving) = lost_then_key_changes(Arc::clone(&store), changes).await;
+    let declared = lost.next.lock().recovery_declared_at.unwrap();
     let followed = follow_loss(&lost, store).await;
     let (mut app, events) = followed.unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
     let me = app.app_id();
@@ -11151,7 +11195,13 @@ async fn assert_loss_followed_across_key_changes(changes: u64) {
         AppEvent::ProviderRecovered { .. }
     )));
     assert_eq!(app.cursor().generation, 2 + changes);
-    assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert!(info.steps_done);
+    // Dated by the recovery record, which the opening document beside it verifies, and
+    // that document is kept as the roster's opening (Dispatch spec 12.6 steps 1 and 4).
+    assert_eq!(info.loss.declared_at_ms, declared);
+    let opening = app.recovery_roster().await.unwrap().expect("the opening");
+    assert_eq!(opening.generation(), 2);
     // The sequence's items from the recovery record on are verified, and later calls work.
     let seq = note_at(&lost.w, &serving, me, "after the key changes");
     let report = app.receive(None).await.unwrap();
@@ -11169,4 +11219,456 @@ async fn test_loss_followed_after_a_key_change_starts_at_the_recovery_record() {
 #[tokio::test]
 async fn test_loss_followed_after_two_key_changes_starts_at_the_recovery_record() {
     assert_loss_followed_across_key_changes(2).await;
+}
+
+/// The recovering service changes its key in place while the loss is followed: generation 3
+/// at [`NEXT`], keeping `recovery_from: 1`, so the recovery goes on. Its `identity.json`
+/// lists generation 2's key, which the loss's registration proofs kept from generation 2
+/// still need (Dispatch spec 12.5; wire 3.3, 7.4.14).
+fn change_key_during_loss(lost: &Lost) -> Arc<ScriptedDispatch> {
+    lost.next.lock().origin = NEXT.to_owned();
+    let key = SigningKey::from_bytes(&seed("service/next/change/during"));
+    let changed = lost.next.change_key_into(key.to_bytes());
+    lost.router.add(NEXT, &changed);
+    let doc = lost
+        .w
+        .signer
+        .sign_next(|body| {
+            body.generation = 3;
+            body.inbox = Inbox::new(NEXT, key.verifying_key().to_bytes());
+            body.recovery_from = Some(1);
+            body.service_keys = vec![pubky_dispatch_core::records::ServiceKeyEntry {
+                generation: 2,
+                key: next_key().verifying_key().to_bytes(),
+            }];
+        })
+        .unwrap();
+    changed.deliver_identity(&doc).unwrap();
+    changed
+}
+
+/// Follow the loss until `interrupt` stops it at `step`, change the service key, then load
+/// the app again: the app, and the service now serving.
+async fn loss_interrupted_then_key_changed(
+    step: crate::app::RecoveryStep,
+    retain: bool,
+    interrupt: impl FnOnce(&Lost),
+) -> (Lost, App, Arc<ScriptedDispatch>) {
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let lost = lost_world(Arc::clone(&store)).await;
+    let mut app = load_loss(&lost, Arc::clone(&store)).await.unwrap();
+    if retain {
+        app.retain_loss_uploads().await.unwrap();
+    }
+    interrupt(&lost);
+    app.refresh_identity().await.unwrap();
+    // The read reports the interrupted step, or fails at it.
+    let _ = app.receive(None).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.step, step, "{:#?}", lost.router.log());
+    assert_eq!(app.cursor().generation, 2);
+    drop(app);
+
+    let changed = change_key_during_loss(&lost);
+    let mut app = load_loss(&lost, store).await.unwrap();
+    app.refresh_identity().await.unwrap();
+    (lost, app, changed)
+}
+
+/// [`loss_interrupted_then_key_changed`], then follow on: the first read registers and
+/// uploads before it reads the feed, and the recovery finishes at generation 3, each answer
+/// checked against the generation it came under with that generation's key.
+async fn assert_loss_finishes_after_a_key_change_at(
+    step: crate::app::RecoveryStep,
+    retain: bool,
+    interrupt: impl FnOnce(&Lost),
+) -> (Lost, App) {
+    let (lost, mut app, changed) = loss_interrupted_then_key_changed(step, retain, interrupt).await;
+    let mut events = Vec::new();
+    for pass in 0..3 {
+        match app.receive(None).await {
+            Ok(report) => events.extend(report.events),
+            Err(error) => panic!("{error:?} {:#?}", lost.router.log()),
+        }
+        let info = app.recovery_info().await.unwrap().unwrap();
+        if pass == 0 {
+            assert!(
+                info.steps_done || info.step > crate::app::RecoveryStep::Upload,
+                "{:?} {:#?}",
+                info.step,
+                lost.router.log()
+            );
+        }
+        if info.steps_done {
+            break;
+        }
+    }
+    assert!(app.alarm().is_none(), "{:?} {events:?}", app.alarm());
+    assert!(
+        app.recovery_info().await.unwrap().unwrap().steps_done,
+        "{events:?}"
+    );
+    assert!(has(&events, |e| matches!(
+        e,
+        AppEvent::ProviderRecovered { generation: 2 }
+    )));
+    assert_eq!(app.cursor().generation, 3);
+    // Later calls work at the changed key.
+    let seq = note_at(&lost.w, &changed, app.app_id(), "after the key change");
+    let report = app.receive(None).await.unwrap();
+    assert!(received(&report.events, seq), "{:?}", report.events);
+    (lost, app)
+}
+
+#[tokio::test]
+async fn test_loss_upload_unanswered_with_retention_finishes_after_a_key_change() {
+    use crate::app::{LossUploadOutcome, RecoveryStep};
+    let (_lost, app) =
+        assert_loss_finishes_after_a_key_change_at(RecoveryStep::Upload, true, |lost| {
+            lost.next.fail_next(Fault::LoseAnswer {
+                path: "recovery/upload".into(),
+            });
+        })
+        .await;
+    // One observation for the loss, under its own generation: the inputs sent again at
+    // generation 3, answered there and verified with generation 3's key.
+    let kept = app.loss_uploads(2).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!((kept[0].generation, kept[0].sent_generation), (2, 3));
+    let LossUploadOutcome::Answered { head, .. } = &kept[0].outcome else {
+        panic!("{:?}", kept[0].outcome);
+    };
+    assert_eq!(head.generation, 3);
+    assert!(app.loss_uploads(3).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_loss_register_interrupted_finishes_after_a_key_change() {
+    use crate::app::RecoveryStep;
+    assert_loss_finishes_after_a_key_change_at(RecoveryStep::Register, false, |lost| {
+        lost.next
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_loss_upload_interrupted_by_a_key_change_runs_before_the_read() {
+    // The first read after the key change registers and uploads at generation 3 before it
+    // reads the feed, and goes on to read it: a message waiting there comes in the same
+    // read, the list step after it (Dispatch spec 12.5; wire 7.4.14).
+    use crate::app::RecoveryStep;
+    let (lost, mut app, changed) =
+        loss_interrupted_then_key_changed(RecoveryStep::Upload, false, |lost| {
+            lost.next.fail_next(Fault::LoseAnswer {
+                path: "recovery/upload".into(),
+            });
+        })
+        .await;
+    let seq = note_at(&lost.w, &changed, app.app_id(), "waiting at the new key");
+    let report = app
+        .receive(None)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+    assert!(received(&report.events, seq), "{:?}", report.events);
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert!(info.step > RecoveryStep::Upload, "{:?}", info.step);
+}
+
+#[tokio::test]
+async fn test_loss_followed_by_the_host_after_a_key_change_finishes_its_steps() {
+    // The host's own follow after the key change answers `Followed` only once the
+    // interrupted loss has gone on at generation 3 (Dispatch spec 12.5; wire 7.4.14).
+    use crate::app::{ProviderStatus, RecoveryStep};
+    let (lost, mut app, _) =
+        loss_interrupted_then_key_changed(RecoveryStep::Upload, false, |lost| {
+            lost.next.fail_next(Fault::LoseAnswer {
+                path: "recovery/upload".into(),
+            });
+        })
+        .await;
+    let status = app
+        .follow_provider()
+        .await
+        .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+    assert_eq!(status, ProviderStatus::Followed { generation: 3 });
+    assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+}
+
+#[tokio::test]
+async fn test_loss_list_upload_pending_finishes_after_a_key_change() {
+    use crate::app::RecoveryStep;
+    assert_loss_finishes_after_a_key_change_at(RecoveryStep::Lists, false, |lost| {
+        lost.next.fail_next(Fault::LoseAnswerAfter {
+            path: "recovery/upload".into(),
+            after: 1,
+        });
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_loss_at_the_list_step_after_a_key_change_is_followed_and_the_read_goes_on() {
+    // A loss whose list upload waits for the read's feed is followed at once: the read is
+    // not stopped, takes what waits there, and sends the list upload after its feed
+    // (Dispatch spec 12.6 step 3; wire 7.4.14).
+    use crate::app::RecoveryStep;
+    let (lost, mut app, changed) =
+        loss_interrupted_then_key_changed(RecoveryStep::Lists, false, |lost| {
+            lost.next.fail_next(Fault::LoseAnswerAfter {
+                path: "recovery/upload".into(),
+                after: 1,
+            });
+        })
+        .await;
+    let seq = note_at(&lost.w, &changed, app.app_id(), "waiting at the new key");
+    let start = lost.router.log().len();
+    let report = app
+        .receive(None)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+    assert!(!report.stopped);
+    assert!(received(&report.events, seq), "{:?}", report.events);
+    let log = lost.router.log().split_off(start);
+    let upload = log
+        .iter()
+        .position(|line| line.contains("/recovery/upload"))
+        .expect("the list upload");
+    assert!(
+        log[..upload].iter().any(|line| line.contains("/feed")),
+        "{log:#?}"
+    );
+}
+
+#[tokio::test]
+async fn test_loss_lists_owed_at_a_key_change_still_show_an_unfamiliar_kept_peer() {
+    // A key change in place while the loss still owes its lists: the switch adds nothing
+    // back, which the loss's list upload does, but still compares before any read takes the
+    // service's lists as the copy, so a kept peer the service holds and the app never saw
+    // is shown (Dispatch spec 12.5 step 4, 12.6 step 2).
+    use crate::app::RecoveryStep;
+    let (lost, mut app, changed) =
+        loss_interrupted_then_key_changed(RecoveryStep::Lists, false, |lost| {
+            lost.next.fail_next(Fault::LoseAnswerAfter {
+                path: "recovery/upload".into(),
+                after: 1,
+            });
+        })
+        .await;
+    // A kept peer at the service that no item of the feed shows, as another app's recovery
+    // upload adds one.
+    let erin = IdentityKey::from_secret(seed("erin/identity")).public();
+    changed.lock().shared.kept.insert(erin);
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        let report = app
+            .receive(None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+        events.extend(report.events);
+        if app.recovery_info().await.unwrap().unwrap().steps_done {
+            break;
+        }
+    }
+    assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+    assert!(
+        has(&events, |e| matches!(
+            e,
+            AppEvent::ListsDiffer {
+                added: 0,
+                unverified_kept_peers: 1,
+                withdrawn_codes: 0,
+            }
+        )),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_loss_after_a_key_change_switched_registers_before_its_upload() {
+    // Reopened with the key change's move switched but not registered, the app finishes
+    // the move, its directory check and re-registration, before the loss writes anything
+    // at the new generation (Dispatch spec 12.5 step 3; wire 7.4.14).
+    use crate::app::RecoveryStep;
+    use crate::app::provider::{MoveRecord, MoveStep, keys};
+    let (lost, mut app, changed) =
+        loss_interrupted_then_key_changed(RecoveryStep::Upload, false, |lost| {
+            lost.next.fail_next(Fault::LoseAnswer {
+                path: "recovery/upload".into(),
+            });
+        })
+        .await;
+    changed.fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.receive(None).await.is_err());
+    let store = Arc::clone(app.env.store.store());
+    drop(app);
+    let mut app = load_loss(&lost, store).await.unwrap();
+    let held = app.reader().get::<MoveRecord>(keys::MOVE).await.unwrap();
+    assert_eq!(held.map(|mv| mv.step), Some(MoveStep::Switched));
+    let start = lost.router.log().len();
+    app.receive(None)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+    let log = lost.router.log().split_off(start);
+    let at = |path: &str| log.iter().position(|line| line.contains(path));
+    let (directory, upload) = (at("/directory"), at("/recovery/upload"));
+    assert!(directory.is_some() && upload.is_some(), "{log:#?}");
+    assert!(directory < upload, "{log:#?}");
+}
+
+#[tokio::test]
+async fn test_loss_resend_interrupted_finishes_after_a_key_change() {
+    use crate::app::RecoveryStep;
+    let (lost, _app) =
+        assert_loss_finishes_after_a_key_change_at(RecoveryStep::Resend, false, |lost| {
+            *lost.protocol.failing.lock().unwrap() = 1;
+        })
+        .await;
+    assert!(!lost.protocol.losses.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_loss_reply_recovery_interrupted_finishes_after_a_key_change() {
+    use crate::app::RecoveryStep;
+    assert_loss_finishes_after_a_key_change_at(RecoveryStep::ReplyPeers, false, |lost| {
+        lost.next.fail_next(Fault::LoseAnswerAfter {
+            path: "ops".into(),
+            after: 1,
+        });
+    })
+    .await;
+}
+
+/// The loss followed after a key change in place at generation 3, whose own `identity.json`
+/// lists `listed` as generation 2's key, an hour after the loss was declared: the follow, and
+/// the time the recovering service declared the loss.
+async fn loss_after_a_key_change(
+    listed: Option<[u8; 32]>,
+) -> (Result<(App, Vec<AppEvent>), AppError>, u64) {
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let lost = lost_world(Arc::clone(&store)).await;
+    lost.next.lock().origin = NEXT.to_owned();
+    let declared = lost.next.lock().recovery_declared_at.unwrap();
+    let key = SigningKey::from_bytes(&seed("service/next/change/listed"));
+    let changed = lost.next.change_key_into(key.to_bytes());
+    lost.router.add(NEXT, &changed);
+    let doc = lost
+        .w
+        .signer
+        .sign_next(|body| {
+            body.generation = 3;
+            body.inbox = Inbox::new(NEXT, key.verifying_key().to_bytes());
+            body.recovery_from = Some(1);
+            body.service_keys = listed
+                .map(|key| pubky_dispatch_core::records::ServiceKeyEntry { generation: 2, key })
+                .into_iter()
+                .collect();
+        })
+        .unwrap();
+    changed.deliver_identity(&doc).unwrap();
+    lost.w.clock.advance_ms(3_600_000);
+    (follow_loss(&lost, store).await, declared)
+}
+
+/// [`loss_after_a_key_change`], which finishes without an alarm: the loss's time as the app
+/// took it, and the time the service declared it.
+async fn loss_time_after_a_key_change(listed: Option<[u8; 32]>) -> (u64, u64) {
+    let (followed, declared) = loss_after_a_key_change(listed).await;
+    let (app, events) = followed.unwrap();
+    assert!(app.alarm().is_none(), "{:?} {events:?}", app.alarm());
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert!(info.steps_done);
+    (info.loss.declared_at_ms, declared)
+}
+
+#[tokio::test]
+async fn test_loss_followed_after_a_key_change_dates_the_loss_by_its_recovery_record() {
+    // The recovery record at generation 2 verifies with generation 2's key, which the app
+    // takes from its own `identity.json` at generation 3: the loss's declaration time is the
+    // record's, not the latest answer's (Dispatch spec 12.6 step 1).
+    let listed = next_key().verifying_key().to_bytes();
+    let (taken, declared) = loss_time_after_a_key_change(Some(listed)).await;
+    assert_eq!(taken, declared);
+}
+
+#[tokio::test]
+async fn test_loss_followed_after_a_key_change_without_the_earlier_key_dates_it_by_the_opening() {
+    // With no key held for generation 2, the opening document beside the recovery record
+    // names it: that generation's one service key verifies the record, so the loss's time is
+    // still the record's (Dispatch wire 3.3, 7.4.2; spec 12.6 step 1).
+    let (taken, declared) = loss_time_after_a_key_change(None).await;
+    assert_eq!(taken, declared);
+}
+
+#[tokio::test]
+async fn test_loss_opening_naming_another_key_than_the_one_held_raises_a_rollback() {
+    // The app's own `identity.json` lists another key for generation 2 than the opening
+    // document the service chained there: two documents of one generation name two keys,
+    // which wire 3.3 rules out, so the service contradicts itself. The opening is not kept
+    // and the follow stops on the alarm (Dispatch wire 3.3; spec 10.1).
+    let other = SigningKey::from_bytes(&seed("service/next/other")).verifying_key();
+    let (followed, _) = loss_after_a_key_change(Some(other.to_bytes())).await;
+    let alarm = match followed {
+        Err(AppError::Alarm(alarm)) => alarm,
+        Ok((app, events)) => panic!("{:?} {events:?}", app.alarm()),
+        Err(error) => panic!("{error:?}"),
+    };
+    assert!(
+        matches!(&alarm, crate::app::Alarm::Rollback { reason } if reason.contains("opens generation 2")),
+        "{alarm:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_scripted_key_changes_take_a_cursor_from_the_sequences_first_generation() {
+    // After a loss at generation 2 and two key changes in place, to 4, the sequence began at
+    // 2: a cursor may name any generation from 2 to 4, as the service's `sequence_from`
+    // allows, and none before it (Dispatch wire 6.2).
+    use pubky_dispatch_core::ops::Position;
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let (lost, serving) = lost_then_key_changes(Arc::clone(&store), 2).await;
+    let (app, _) = follow_loss(&lost, store).await.unwrap();
+    let me = app.app_id();
+    let code = |position: Position| {
+        let (status, body) = serving.send_cursor(me, position).unwrap();
+        (status, body["code"].as_str().map(str::to_owned))
+    };
+    assert_eq!(
+        code(Position {
+            generation: 2,
+            seq: 1
+        })
+        .0,
+        200
+    );
+    assert_eq!(
+        code(Position {
+            generation: 3,
+            seq: 1
+        })
+        .0,
+        200
+    );
+    assert_eq!(
+        code(Position {
+            generation: 4,
+            seq: 2
+        })
+        .0,
+        200
+    );
+    assert_eq!(
+        code(Position {
+            generation: 1,
+            seq: 1
+        }),
+        (400, Some("bad_request".to_owned()))
+    );
+    assert_eq!(
+        code(Position {
+            generation: 5,
+            seq: 1
+        }),
+        (400, Some("bad_request".to_owned()))
+    );
 }

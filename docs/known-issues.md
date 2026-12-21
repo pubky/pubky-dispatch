@@ -14,6 +14,8 @@ Every signed and derived value of the Pubky Dispatch changes with its name. Sign
 
 Homeserver paths move to `/pub/pubky-dispatch/v1/` and `/priv/pubky-dispatch/v1/`: `identity.json`, app records (`app_record_path`), app backups and the signer backup (`SIGNER_BACKUP_PATH`). Document kinds are `pubky-dispatch.*` (`CERT_KIND`, `RECORD_KIND`, `IDENTITY_KIND` and the rest), the approval claim's parameter is `x-pubky-dispatch-claim` with claim type `pubky-dispatch.v1.approval`, and an invitation URI carries `?dispatch=invite`.
 
+`LossUpload` gains `sent_generation`, the generation of the send whose outcome it holds, which a key change in place during a provider loss moves past the loss's own `generation`; `service_key` is that send's key. Its members may still change: build it only from `App::loss_uploads`, and match it with `..` (Dispatch spec 12.5, 12.6).
+
 HTTP headers are `Dispatch-*` (`http::header::*`), and requests and answers sign them under those names. Envelopes start with the magic `PDI1` (`envelope::MAGIC`).
 
 `export::MAX_CHUNK_OVERHEAD` is 105 bytes, two more than before, and the export part bounds grow with the longer kinds (wire 10.3 "Part sizes"). Refusals and alarms cite "Dispatch wire" and "Dispatch spec": match on error codes, not on their text.

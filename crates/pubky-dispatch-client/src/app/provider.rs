@@ -802,8 +802,17 @@ impl App {
             }
         }
         let mut followed = None;
+        let mut passes_ran_out = true;
         for _ in 0..FOLLOW_PASSES {
-            if let Some(loss) = self.loss_record().await?
+            // A move that already switched finishes first: the app follows the next
+            // generation, whose re-registration, with its directory check, goes before any
+            // write of a loss there (Dispatch spec 12.5 step 3; wire 7.4.14).
+            let switched = reader
+                .get::<MoveRecord>(keys::MOVE)
+                .await?
+                .is_some_and(|mv| mv.step >= MoveStep::Switched);
+            if !switched
+                && let Some(loss) = self.loss_record().await?
                 && !loss.done()
                 && self.run_loss(loss).await?
             {
@@ -812,6 +821,11 @@ impl App {
             if let Some(mv) = reader.get::<MoveRecord>(keys::MOVE).await?
                 && let Some(status) = self.run_move(mv).await?
             {
+                if matches!(status, ProviderStatus::Followed { .. }) && self.loss_runs_now().await?
+                {
+                    followed = Some(self.state.meta.generation);
+                    continue;
+                }
                 return Ok(status);
             }
             if Self::own_unlisted_in(&self.state.own_doc, &me) {
@@ -819,6 +833,7 @@ impl App {
                 return Ok(ProviderStatus::Gone);
             }
             if !self.provider_superseded() {
+                passes_ran_out = false;
                 break;
             }
             let status = self.follow_generation().await?;
@@ -827,14 +842,40 @@ impl App {
                 return Ok(ProviderStatus::Gone);
             }
             if !self.provider_superseded() {
+                // A loss that a key change in place interrupted goes on at the generation
+                // followed before anything reads its feed: its registration and upload come
+                // first (Dispatch spec 12.5; wire 7.4.14). The next pass runs it.
+                if matches!(status, ProviderStatus::Followed { .. }) && self.loss_runs_now().await?
+                {
+                    followed = Some(self.state.meta.generation);
+                    continue;
+                }
                 return Ok(status);
             }
+            followed = Some(self.state.meta.generation);
+        }
+        // The passes ran out right after a follow: the loss still runs before the step ends.
+        if passes_ran_out
+            && !self.provider_superseded()
+            && self.loss_runs_now().await?
+            && let Some(loss) = self.loss_record().await?
+            && self.run_loss(loss).await?
+        {
             followed = Some(self.state.meta.generation);
         }
         Ok(match followed {
             Some(generation) => ProviderStatus::Followed { generation },
             None => ProviderStatus::Current,
         })
+    }
+
+    /// Whether a provider loss is unfinished and can take its next step now: not when the
+    /// step left is the list step a read defers to after its feed.
+    async fn loss_runs_now(&self) -> Result<bool, AppError> {
+        Ok(self.loss_record().await?.is_some_and(|loss| {
+            !loss.done()
+                && !(self.defer_list_step && loss.step == super::recovery::RecoveryStep::Lists)
+        }))
     }
 
     /// Whether the newest own `identity.json` names a later generation than the app follows.
@@ -1818,7 +1859,16 @@ impl App {
                 }
             }
         }
-        self.compare_lists().await?;
+        // A loss followed before a key change in place brings the lists back by its own list
+        // step, after its evidence (Dispatch spec 12.6 steps 2 and 3): until that step is
+        // done, the switch adds nothing back, which that upload does, but still compares,
+        // before any read of the lists takes the next service's as the copy (Dispatch spec
+        // 12.5 step 4).
+        let loss_lists_owed = self
+            .loss_record()
+            .await?
+            .is_some_and(|loss| loss.step <= super::recovery::RecoveryStep::Lists);
+        self.compare_lists(!loss_lists_owed).await?;
         self.push_after_provider_change().await
     }
 
@@ -1829,16 +1879,21 @@ impl App {
     /// app never registered, and those of apps that aren't current. The comparison reads the
     /// next service's lists, which needs `lists.read` (Dispatch wire 7.4.6): for an app without
     /// it the read is refused, and nothing is compared or added back.
-    async fn compare_lists(&mut self) -> Result<(), AppError> {
+    /// Without `add_back`, while a provider loss's list upload is owed, the comparison only
+    /// counts the kept peers the app never saw: what the next service lacks goes back with
+    /// that upload, and no write goes before it (Dispatch spec 12.6 step 2).
+    async fn compare_lists(&mut self, add_back: bool) -> Result<(), AppError> {
         let cert = &self.state.cert;
         let manage = cert.has_permission(Permission::ListsManage);
         let read = cert.has_permission(Permission::ListsRead);
-        let codes = cert.has_permission(Permission::ReplyAdd);
+        let codes = add_back && cert.has_permission(Permission::ReplyAdd);
         if !read {
             return Ok(());
         }
         // Batches kept from an earlier pass go first, so the lists are compared after them.
-        self.resume_batches().await?;
+        if add_back {
+            self.resume_batches().await?;
+        }
         let result = self.client.allow().await;
         let held = match self.take(result).await {
             Ok(held) => held,
@@ -1852,7 +1907,11 @@ impl App {
         if manage {
             // Deny entries go first: the batches stop at the first refusal, so a kept peer
             // the copy also denies never lands before its deny entry (Dispatch spec 12.5 step 4).
-            for pubky in copy.deny.iter().filter(|p| !held.deny.contains(p)) {
+            for pubky in copy
+                .deny
+                .iter()
+                .filter(|p| add_back && !held.deny.contains(p))
+            {
                 ops.push(OpKind::DenyPut { pubky: *pubky });
                 added = added.saturating_add(1);
             }
@@ -1866,7 +1925,7 @@ impl App {
                 }
             }
             for pubky in &copy.kept {
-                if kept.remove(pubky) || restored.contains(pubky) {
+                if kept.remove(pubky) || restored.contains(pubky) || !add_back {
                     continue;
                 }
                 ops.push(OpKind::AllowPut {
@@ -1874,6 +1933,12 @@ impl App {
                     reason: PeerReason::Kept,
                 });
                 added = added.saturating_add(1);
+            }
+            // Those the loss's own owed upload carries are the app's, not unfamiliar.
+            if !add_back {
+                for pubky in self.owed_contributed_kept().await? {
+                    kept.remove(&pubky);
+                }
             }
             unverified = u64::try_from(kept.len()).unwrap_or(u64::MAX);
         }

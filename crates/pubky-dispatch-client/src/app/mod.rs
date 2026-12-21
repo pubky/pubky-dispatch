@@ -5696,8 +5696,8 @@ impl App {
 
     /// `POST /ops` with a batch whose body the caller committed: the answer's head goes to
     /// the chain view, and a signed answer that contradicts itself is a rollback. Nothing
-    /// but a provider loss's registration goes before the loss's upload (Dispatch spec 12.6
-    /// step 3). A kept batch signed for an earlier generation has its proofs checked with
+    /// but a provider loss's registration, or a key change's re-registration after it, goes
+    /// before the loss's upload (Dispatch spec 12.6 step 3). A kept batch signed for an earlier generation has its proofs checked with
     /// that generation's key (Dispatch wire 6.4 step 6).
     pub(crate) async fn submit(&mut self, batch: &Batch) -> Result<Submitted, AppError> {
         let bounded = self.bound_service_cursor(batch, None)?;
