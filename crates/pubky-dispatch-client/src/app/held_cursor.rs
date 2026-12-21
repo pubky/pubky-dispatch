@@ -118,8 +118,12 @@ impl App {
     /// backup's committed one (3, by construction); the report is at or behind it (4); the
     /// restored receive key was the current one (6). A `missed` item after the position (5)
     /// goes to the protocol as always, and the verdict holds outside what it covers. That
-    /// no other copy of the restored state runs again (7) is the host's to know; an app whose
-    /// devices don't share its cursor ends a clean verdict at a later report ahead of it.
+    /// no other copy of the restored state moves the cursor after the restore (7) is seen at
+    /// later reads: an app whose devices don't share its cursor ends a clean verdict at a
+    /// later report ahead of it, and for one whose devices share it another device's later
+    /// move is ordinary. A copy can run without moving the cursor, so the verdict says
+    /// nothing of that; the app makes sure only one copy carries out a given attempt
+    /// (Dispatch spec 3.1, Several devices).
     /// Every other step of the restore runs whatever the verdict (8).
     ///
     /// A protocol may resume after a clean restore without asking its user about messages
