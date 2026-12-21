@@ -1005,16 +1005,17 @@ impl App {
         let now = self.now();
         let multi = self.state.device.multi_device;
         // The recovery record opens the sequence at the generation after the lost one, which
-        // a key change in place may have left since, even before the app followed the loss:
-        // it verifies with that generation's key, the one the app pinned there or its own
-        // `identity.json` lists (Dispatch spec 12.5; wire 3.3, 6.6).
+        // a key change in place may have left since, even before the app followed the loss.
+        // The opening document beside it names that generation's key; a key the app pinned
+        // there, or that its own `identity.json` lists, must agree (Dispatch spec 12.5; wire
+        // 3.3, 6.6).
         let start = self
             .state
             .own_doc
             .body()
             .recovery_from
             .and_then(|lost| lost.checked_add(1));
-        let start_key = match start {
+        let pinned = match start {
             Some(start) => self.service_key_of(start).await?,
             None => None,
         };
@@ -1035,18 +1036,10 @@ impl App {
         let bytes = item.item.doc_bytes()?;
         if item.item_type != ItemType::Service
             || Verifier::check_item(envelope, item.item_type, &bytes).is_err()
+            || Some(envelope.generation) != start
         {
             return Ok(fallback);
         }
-        let (true, Some(service_key)) = (Some(envelope.generation) == start, start_key) else {
-            return Ok(fallback);
-        };
-        let identity = self.state.meta.identity;
-        let Ok(ServiceTransition::Recovery { at, .. }) =
-            ServiceTransition::verify(&item.item, &service_key, &identity)
-        else {
-            return Ok(fallback);
-        };
         if item.seq == 1 && page.more {
             // The roster's historical read does not advance the ordinary feed position.
             let mut history = chain.clone();
@@ -1055,10 +1048,15 @@ impl App {
                 .await
             {
                 Ok(next) => {
-                    if let Some(second) = next.items.first()
-                        && let Some(doc) = roster::opening(first, second, &self.state.own_doc, loss)
-                    {
-                        self.keep_recovery_opening(&doc, tx).await?;
+                    if let Some(second) = next.items.first() {
+                        match roster::opening(first, second, &self.state.own_doc, loss, pinned) {
+                            Ok(Some((doc, at))) => {
+                                self.keep_recovery_opening(&doc, tx).await?;
+                                return Ok(at);
+                            }
+                            Ok(None) => {}
+                            Err(alarm) => return Err(self.raise(alarm).await),
+                        }
                     }
                 }
                 // An unavailable prefix can be requested later by recovery_roster.
@@ -1066,6 +1064,14 @@ impl App {
                 Err(error) => return Err(error),
             }
         }
+        // The record alone, without the document beside it: only a key the app holds for
+        // its generation verifies it.
+        let identity = self.state.meta.identity;
+        let Some(Ok(ServiceTransition::Recovery { at, .. })) = pinned
+            .map(|service_key| ServiceTransition::verify(&item.item, &service_key, &identity))
+        else {
+            return Ok(fallback);
+        };
         Ok(at)
     }
 

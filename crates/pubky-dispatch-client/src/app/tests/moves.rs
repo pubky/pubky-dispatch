@@ -11136,6 +11136,7 @@ async fn lost_then_key_changes(
 async fn assert_loss_followed_across_key_changes(changes: u64) {
     let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
     let (lost, serving) = lost_then_key_changes(Arc::clone(&store), changes).await;
+    let declared = lost.next.lock().recovery_declared_at.unwrap();
     let followed = follow_loss(&lost, store).await;
     let (mut app, events) = followed.unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
     let me = app.app_id();
@@ -11145,7 +11146,13 @@ async fn assert_loss_followed_across_key_changes(changes: u64) {
         AppEvent::ProviderRecovered { .. }
     )));
     assert_eq!(app.cursor().generation, 2 + changes);
-    assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert!(info.steps_done);
+    // Dated by the recovery record, which the opening document beside it verifies, and
+    // that document is kept as the roster's opening (Dispatch spec 12.6 steps 1 and 4).
+    assert_eq!(info.loss.declared_at_ms, declared);
+    let opening = app.recovery_roster().await.unwrap().expect("the opening");
+    assert_eq!(opening.generation(), 2);
     // The sequence's items from the recovery record on are verified, and later calls work.
     let seq = note_at(&lost.w, &serving, me, "after the key changes");
     let report = app.receive(None).await.unwrap();
@@ -11399,10 +11406,12 @@ async fn test_loss_reply_recovery_interrupted_finishes_after_a_key_change() {
     .await;
 }
 
-/// The declaration time an app offline since generation 1 takes for the loss at 2, after a
-/// key change to 3 whose `identity.json` lists generation 2's key when `listed`, and the
-/// recovery record's own time.
-async fn loss_time_after_a_key_change(listed: bool) -> (u64, u64) {
+/// The loss followed after a key change in place at generation 3, whose own `identity.json`
+/// lists `listed` as generation 2's key, an hour after the loss was declared: the follow, and
+/// the time the recovering service declared the loss.
+async fn loss_after_a_key_change(
+    listed: Option<[u8; 32]>,
+) -> (Result<(App, Vec<AppEvent>), AppError>, u64) {
     let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
     let lost = lost_world(Arc::clone(&store)).await;
     lost.next.lock().origin = NEXT.to_owned();
@@ -11417,19 +11426,22 @@ async fn loss_time_after_a_key_change(listed: bool) -> (u64, u64) {
             body.generation = 3;
             body.inbox = Inbox::new(NEXT, key.verifying_key().to_bytes());
             body.recovery_from = Some(1);
-            body.service_keys = if listed {
-                vec![pubky_dispatch_core::records::ServiceKeyEntry {
-                    generation: 2,
-                    key: next_key().verifying_key().to_bytes(),
-                }]
-            } else {
-                Vec::new()
-            };
+            body.service_keys = listed
+                .map(|key| pubky_dispatch_core::records::ServiceKeyEntry { generation: 2, key })
+                .into_iter()
+                .collect();
         })
         .unwrap();
     changed.deliver_identity(&doc).unwrap();
     lost.w.clock.advance_ms(3_600_000);
-    let (app, events) = follow_loss(&lost, store).await.unwrap();
+    (follow_loss(&lost, store).await, declared)
+}
+
+/// [`loss_after_a_key_change`], which finishes without an alarm: the loss's time as the app
+/// took it, and the time the service declared it.
+async fn loss_time_after_a_key_change(listed: Option<[u8; 32]>) -> (u64, u64) {
+    let (followed, declared) = loss_after_a_key_change(listed).await;
+    let (app, events) = followed.unwrap();
     assert!(app.alarm().is_none(), "{:?} {events:?}", app.alarm());
     let info = app.recovery_info().await.unwrap().unwrap();
     assert!(info.steps_done);
@@ -11441,16 +11453,37 @@ async fn test_loss_followed_after_a_key_change_dates_the_loss_by_its_recovery_re
     // The recovery record at generation 2 verifies with generation 2's key, which the app
     // takes from its own `identity.json` at generation 3: the loss's declaration time is the
     // record's, not the latest answer's (Dispatch spec 12.6 step 1).
-    let (taken, declared) = loss_time_after_a_key_change(true).await;
+    let listed = next_key().verifying_key().to_bytes();
+    let (taken, declared) = loss_time_after_a_key_change(Some(listed)).await;
     assert_eq!(taken, declared);
 }
 
 #[tokio::test]
-async fn test_loss_followed_after_a_key_change_without_the_earlier_key_takes_the_latest_answer() {
-    // With no key for generation 2, the record can't be verified: the app takes the time of
-    // its latest answer, an hour later, which only widens the window of doubt.
-    let (taken, declared) = loss_time_after_a_key_change(false).await;
-    assert!(taken >= declared + 3_600_000, "{taken} {declared}");
+async fn test_loss_followed_after_a_key_change_without_the_earlier_key_dates_it_by_the_opening() {
+    // With no key held for generation 2, the opening document beside the recovery record
+    // names it: that generation's one service key verifies the record, so the loss's time is
+    // still the record's (Dispatch wire 3.3, 7.4.2; spec 12.6 step 1).
+    let (taken, declared) = loss_time_after_a_key_change(None).await;
+    assert_eq!(taken, declared);
+}
+
+#[tokio::test]
+async fn test_loss_opening_naming_another_key_than_the_one_held_raises_a_rollback() {
+    // The app's own `identity.json` lists another key for generation 2 than the opening
+    // document the service chained there: two documents of one generation name two keys,
+    // which wire 3.3 rules out, so the service contradicts itself. The opening is not kept
+    // and the follow stops on the alarm (Dispatch wire 3.3; spec 10.1).
+    let other = SigningKey::from_bytes(&seed("service/next/other")).verifying_key();
+    let (followed, _) = loss_after_a_key_change(Some(other.to_bytes())).await;
+    let alarm = match followed {
+        Err(AppError::Alarm(alarm)) => alarm,
+        Ok((app, events)) => panic!("{:?} {events:?}", app.alarm()),
+        Err(error) => panic!("{error:?}"),
+    };
+    assert!(
+        matches!(&alarm, crate::app::Alarm::Rollback { reason } if reason.contains("opens generation 2")),
+        "{alarm:?}"
+    );
 }
 
 #[tokio::test]
