@@ -4,8 +4,8 @@ use crate::alert::FirstEnrollmentStop;
 use pubky_dispatch_core::records::{Enrollment, IdentityDoc};
 
 use super::{
-    BackupFound, BackupView, Held, KeyPlan, KeyRecoveryConfirmed, KeyRecoverySurvey, RestoreLocal,
-    Signer, UserConfirmed, gate, marks_of,
+    BackupView, Held, KeyPlan, KeyRecoveryConfirmed, KeyRecoverySurvey, RestoreLocal, Signer,
+    UserConfirmed, gate, marks_of,
 };
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
 use crate::state::{Flow, SignerState};
@@ -125,9 +125,11 @@ impl Signer {
         if current != *shown {
             return Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into());
         }
-        if let Some(view) = backup {
+        if let Some((view, published)) = backup {
             let local = RestoreLocal::intact(self.state.clone())?;
-            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None)).await?;
+            // The Homeserver's copy as this call read and verified it, not read again.
+            let read = Some(published);
+            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None, read)).await?;
         } else {
             let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&current.recovery, dropped);
             let marks = marks_of(&self.state)?;
@@ -148,7 +150,11 @@ impl Signer {
     async fn serving_first_account(
         &self,
         original: &Enrollment,
-    ) -> Result<(FirstEnrollmentRestore, KeyPlan, Option<BackupView>)> {
+    ) -> Result<(
+        FirstEnrollmentRestore,
+        KeyPlan,
+        Option<(BackupView, Option<IdentityDoc>)>,
+    )> {
         if let Some(error) = gate::refusal(&self.state) {
             return Err(error);
         }
@@ -167,18 +173,10 @@ impl Signer {
                 Some(old),
             )
             .await?;
-        let backup = if plan.survey.backup == BackupFound::Matches {
-            let view = sources.opened.flatten().ok_or(Refusal::StaleBackup)?;
-            if view.account_created != plan.created
-                || view.identity_doc.inbox() != plan.copy.inbox()
-                || view.identity_doc.generation() != plan.copy.generation()
-            {
-                return Err(Refusal::StaleBackup.into());
-            }
-            Some(view)
-        } else {
-            None
-        };
+        let backup = plan
+            .matched
+            .clone()
+            .map(|view| (view, sources.published.clone()));
         let shown = FirstEnrollmentRestore {
             created: plan.created,
             identity_doc: plan.copy.clone(),

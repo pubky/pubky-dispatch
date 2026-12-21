@@ -378,6 +378,158 @@ async fn test_revocation_correction_interrupted_restores_over_unusable_records()
     assert!(stopped_in_flow, "no stop left the correction's flow stored");
 }
 
+/// The removed app `i` that fills a version up to the size edge.
+fn filler(i: usize) -> RemovedApp {
+    RemovedApp {
+        app_id: (0xf0_u128 << 120 | i as u128).to_be_bytes(),
+        distrust_from: START_MS,
+    }
+}
+
+/// A version after `base`, signed for `install` at version 99, whose own delivery takes
+/// `PUT /identity`'s cap to the byte: the version after it, one digit longer, fits only
+/// without an entry.
+fn at_the_byte_edge(world: &World, base: &IdentityDoc, install: [u8; 16]) -> IdentityDoc {
+    use pubky_dispatch_core::http::{IdentityDelivery, body_cap};
+    let limit = body_cap("PUT", "/v1/id/identity").unwrap();
+    let delivery = |body: &pubky_dispatch_core::records::IdentityBody| {
+        IdentityDelivery {
+            identity: IdentityDoc::sign(&world.key, body.clone())
+                .unwrap()
+                .signed()
+                .clone(),
+            prev: Some(base.hash()),
+        }
+        .to_json()
+        .len()
+    };
+    let mut body = base.body().clone();
+    body.version = 99;
+    body.signer = install;
+    let edge = |(fill, age, pending): (usize, u32, u32)| {
+        let mut edge = body.clone();
+        edge.removed.extend((0..fill).map(filler));
+        edge.record_max_age = (age > 0).then(|| 10_u64.pow(age) - 1);
+        if pending > 0 {
+            edge.policy.connect_requests.max_pending = 10_u64.pow(pending) - 1;
+        }
+        edge
+    };
+    let (mut fits_in, mut over) = (0, limit / 64);
+    while over - fits_in > 1 {
+        let mid = (fits_in + over) / 2;
+        if delivery(&edge((mid, 0, 0))) <= limit {
+            fits_in = mid;
+        } else {
+            over = mid;
+        }
+    }
+    let found = (fits_in - 3..=fits_in)
+        .rev()
+        .flat_map(|fill| (0..=15_u32).map(move |age| (fill, age)))
+        .flat_map(|(fill, age)| (0..=15_u32).map(move |pending| (fill, age, pending)))
+        .map(edge)
+        .find(|edge| delivery(edge) == limit)
+        .unwrap();
+    IdentityDoc::sign(&world.key, found).unwrap()
+}
+
+#[tokio::test]
+async fn test_revocation_correction_that_drops_closed_entries_is_repaired() {
+    // `a`, removed with a closed renewal entry kept, then a version at the size edge, restored
+    // in place. The records hold an earlier time for `a`, as a repair finds one: the version
+    // that only moves it earlier is sized as a removal, and fits by dropping `a`'s closed
+    // entry. The process stops once it is stored, before its delivery. Restoring over the
+    // records rebuilds that version as it was signed, the entry dropped, and delivers it
+    // (Dispatch spec 12.2, wire 3.3).
+    let (earlier, first) = (START_MS + DAY_MS / 2, START_MS + DAY_MS - 3_600_000);
+    let mut stopped_in_flow = false;
+    for n in 1..=12 {
+        let world = World::new();
+        let (mut signer, memory) = world.enrolled().await;
+        let (a, b) = two_joined(&world, &mut signer).await;
+        let id = a.keys.app_id_bytes();
+        let closed = closed_then_open(&mut signer, id).await;
+        world.clock.advance_ms(DAY_MS);
+        let removing = signer.revoke(id, Some(first), confirmed()).await.unwrap();
+        assert!(removing.body().renewed.contains(&closed));
+        let full = at_the_byte_edge(&world, &removing, signer.install_id());
+        drop(signer);
+        let records = world.backup();
+        let backup = SignerRecords::new(
+            IdentityKey::from_secret(SECRET),
+            full.clone(),
+            records.account_created(),
+            records.revoked_apps(),
+            records.certs(),
+            *records.limits(),
+            records.bundle_parts(),
+            Some(removing.hash()),
+        )
+        .unwrap();
+        world.dispatch.deliver_identity(&full).unwrap();
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(full.signed()).unwrap());
+        world.homeserver.set(
+            SIGNER_BACKUP_PATH,
+            serde_json::to_vec(&SignerBackup::seal(&world.key, &backup).unwrap()).unwrap(),
+        );
+        let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
+            .await
+            .unwrap();
+        assert_eq!(
+            signer.restore(confirmed()).await.unwrap().hash(),
+            full.hash()
+        );
+        drop(signer);
+        let ns = signer_namespace(&world.key.public());
+        let picked = RemovedApp {
+            app_id: id,
+            distrust_from: earlier,
+        };
+        edit_record(&memory, &ns, b"state", |s| {
+            s["earlier_distrust"] = serde_json::json!([picked])
+        });
+        let kept = memory.clone();
+        let store = Arc::new(FaultStore::new(memory, Fault::StopAfter(n)));
+        let mut signer = Signer::open(world.env(store.clone()), world.keyring())
+            .await
+            .unwrap();
+        let _ = signer.complete_removals().await;
+        drop(signer);
+        let memory = kept;
+        let Some(flow) = memory.get(&ns, b"flow").unwrap() else {
+            continue;
+        };
+        let flow: Value = serde_json::from_slice(&flow).unwrap();
+        if flow["Renew"]["batches"] != serde_json::json!([]) {
+            continue;
+        }
+        stopped_in_flow = true;
+        edit_record(&memory, &ns, b"state", |s| {
+            s["newest"]["account"] = Value::Null
+        });
+        let restored = Box::pin(Signer::restore_over_unusable(
+            world.env(memory.clone()),
+            world.keyring(),
+            RecordsDiscarded::shown_and_confirmed(),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("{n} {error:?}"));
+        let doc = restored.identity_doc().unwrap().unwrap();
+        assert!(doc.body().removed.contains(&picked), "{n}");
+        assert!(!doc.body().renewed.contains(&closed), "{n}");
+        assert_eq!(doc.version(), 100);
+        assert!(doc.listed_cert(&b.keys.app_id_bytes()).is_some());
+        assert_eq!(
+            world.dispatch.identity_doc().unwrap().signed(),
+            doc.signed()
+        );
+    }
+    assert!(stopped_in_flow, "no stop left the correction's flow stored");
+}
+
 #[tokio::test]
 async fn test_revocation_keeps_the_app_id_before_the_dispatch_answers() {
     // The Dispatch can't be reached: the revocation is kept, so the App ID is refused already,
