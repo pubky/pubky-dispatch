@@ -110,6 +110,10 @@ pub async fn resume_approval(
             signer.resume().await?;
             let approved = match signer.approved(hash)? {
                 Some(approved) => approved,
+                // Signed and held back: the record stays, and a later resume releases it.
+                None if signer.holds_claim(hash)? => {
+                    return Err("the approval's claim is held back".into());
+                }
                 None => {
                     let fresh = match signer.review(&request, &auth) {
                         Ok(fresh) => fresh,

@@ -1440,7 +1440,8 @@ fn loss_found(records: state::ReadRecords, identity: [u8; 32], install: [u8; 16]
         _ => None,
     };
     // The backup a delivery sealed, and the App IDs a declared recovery's enrollment names
-    // revoked, count as the records' own, whether the state decodes or not.
+    // revoked, count as the records' own, whether the state decodes or not; so do those the
+    // recovery held apart, in a state that decodes.
     let sealed = match &flow {
         Some(Flow::Deliver {
             backup: Some(backup),
@@ -1467,7 +1468,8 @@ fn loss_found(records: state::ReadRecords, identity: [u8; 32], install: [u8; 16]
         marks.push(doc);
     }
     let mut kept = state.unwrap_or_else(|| SignerState::new(identity, install));
-    for app in enrolled_revoked {
+    let withheld = std::mem::take(&mut kept.withheld_removals);
+    for app in enrolled_revoked.into_iter().chain(withheld) {
         if !kept.tombstones.contains(&app) {
             kept.tombstones.push(app);
         }
@@ -2013,7 +2015,7 @@ impl Signer {
             let time = no_copy_time(self.env.clock.now_ms(), observation.body().observed_at);
             let spread = u64::from(u16::from_be_bytes(random_bytes()?) % 1_000);
             let floor = time.saturating_mul(1_000).saturating_add(spread);
-            let mut revoked = found.kept.tombstones.clone();
+            let mut revoked: Vec<[u8; 16]> = found.kept.revoked().copied().collect();
             revoked.sort_unstable();
             revoked.dedup();
             let revoked = enrollable(None, revoked)?;
@@ -2293,7 +2295,7 @@ pub(super) fn verified_removals(
     kept: &SignerState,
 ) -> (Vec<[u8; 16]>, Vec<RemovedApp>) {
     let listed = |app: &[u8; 16]| copy.listed_cert(app).is_some();
-    let mut revoked: Vec<[u8; 16]> = kept.tombstones.clone();
+    let mut revoked: Vec<[u8; 16]> = kept.revoked().copied().collect();
     let mut times: Vec<RemovedApp> = kept
         .revoking
         .iter()
@@ -2438,7 +2440,7 @@ fn fresh_records(
         state.alerts = restored_alerts(kept);
         // Its alerts keep their numbers, and its counter goes on.
         state.number_alerts(kept);
-        state.tombstones.clone_from(&kept.tombstones);
+        state.tombstones = kept.revoked().copied().collect();
         state.revoking.clone_from(&kept.revoking);
         state.cleanup.clone_from(&kept.cleanup);
         state.earlier_distrust.clone_from(&kept.earlier_distrust);
