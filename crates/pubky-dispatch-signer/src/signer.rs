@@ -4239,16 +4239,16 @@ mod tests {
                 over = mid;
             }
         }
-        let largest = (0..=15_u32)
-            .flat_map(|age| (0..=15_u32).map(move |pending| (age, pending)))
-            .map(|(age, pending)| with(count, age, pending))
-            .filter(|body| accepted(body))
-            .max_by_key(|body| {
-                delivery_measure(body, None)
-                    .unwrap()
-                    .map_or(0, |measure| measure.bytes)
-            })
-            .unwrap();
+        // The most digits each limit takes on top, the record age limit first.
+        let mut age = 0;
+        while age < 15 && accepted(&with(count, age + 1, 0)) {
+            age += 1;
+        }
+        let mut pending = 0;
+        while pending < 15 && accepted(&with(count, age, pending + 1)) {
+            pending += 1;
+        }
+        let largest = with(count, age, pending);
         // A version the recovery's own check takes, as large as it may be.
         assert!(accepted(&largest));
         let replay = IdentityDoc::sign(&IdentityKey::from_secret([31; 32]), largest).unwrap();

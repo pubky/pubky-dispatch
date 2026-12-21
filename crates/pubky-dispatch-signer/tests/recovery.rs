@@ -6581,27 +6581,34 @@ struct FullEnrollment {
 }
 
 /// The most removed App IDs one enrollment refusing them fits under the `POST /enroll`
-/// cap, for `policy` (Dispatch wire 3.7).
+/// cap, for `policy` (Dispatch wire 3.7). Each App ID adds about the same bytes to the
+/// enrollment, so two measures place the count, and a few more settle it against the real
+/// cap on both sides; it is measured once and shared.
 fn most_an_enrollment_refuses(policy: &pubky_dispatch_core::records::IdentityPolicy) -> usize {
-    let fits = |count: usize| {
+    static MOST: std::sync::OnceLock<(pubky_dispatch_core::records::IdentityPolicy, usize)> =
+        std::sync::OnceLock::new();
+    let len = |count: usize| {
         pubky_dispatch_core::records::Enrollment::max_request_len(
             policy,
             None,
             &filler_ids(0xa0, count),
         )
         .unwrap()
-            <= pubky_dispatch_core::http::body_cap("POST", "/v1/enroll").unwrap()
     };
-    let (mut low, mut high) = (0, 1 << 16);
-    while high - low > 1 {
-        let mid = (low + high) / 2;
-        if fits(mid) {
-            low = mid;
-        } else {
-            high = mid;
+    let (measured, most) = *MOST.get_or_init(|| {
+        let cap = pubky_dispatch_core::http::body_cap("POST", "/v1/enroll").unwrap();
+        let (one, two) = (len(1), len(2));
+        let mut most = 1 + (cap - one) / (two - one);
+        while len(most) > cap {
+            most -= 1;
         }
-    }
-    low
+        while len(most + 1) <= cap {
+            most += 1;
+        }
+        (*policy, most)
+    });
+    assert_eq!(&measured, policy);
+    most
 }
 
 /// `count` App IDs, none listed, told apart by `tag`.
@@ -6639,8 +6646,8 @@ fn stored_records(world: &World, store: &MemoryStore) -> (Option<Vec<u8>>, Optio
 }
 
 /// The records hold as many unlisted removed App IDs as one enrollment can refuse, a
-/// provider loss is declared, and the backup then shows as many others: each set fits
-/// `POST /enroll`, both together don't. `refused` makes the service refuse the recovery's
+/// provider loss is declared, and the backup then shows one more: the records' set fits
+/// `POST /enroll`, with the backup's it doesn't. `refused` makes the service refuse the recovery's
 /// version for good; otherwise its enrollment goes unanswered, the flow left in place.
 async fn full_enrollment_declared(world: &World, refused: bool) -> (Signer, FullEnrollment) {
     let store = Arc::new(MemoryStore::new());
@@ -6657,7 +6664,7 @@ async fn full_enrollment_declared(world: &World, refused: bool) -> (Signer, Full
     drop(signer);
     let held = world.backup();
     let each = most_an_enrollment_refuses(&held.identity_doc().body().policy);
-    let (records, added) = (filler_ids(0xa0, each), filler_ids(0xb0, each));
+    let (records, added) = (filler_ids(0xa0, each), filler_ids(0xb0, 1));
     tombstones_added(world, &store, &records);
     let (service, router) = new_service(world);
     router.remove(DISPATCH_ORIGIN);
