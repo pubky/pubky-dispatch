@@ -316,7 +316,10 @@ impl AccountTxn {
     /// service key change in place (Dispatch spec 12.5; Dispatch wire 3.3): its `seq`s, chain,
     /// cursors and state stay, and only the generation it serves moves. A recovery the
     /// sequence began with goes on, staged admission included: an app that follows the loss
-    /// late still registers and uploads (Dispatch wire 7.4.14).
+    /// late still registers and uploads (Dispatch wire 7.4.14). The kept checkpoint stays as
+    /// it is, signed with the outgoing key: the caller signs it again with the new key, at its
+    /// own generation, in the same transaction, before any page serves it (Dispatch wire
+    /// 7.4.4, 10.5).
     pub async fn continue_sequence(&mut self, generation: u64) -> Result<(), StoreError> {
         if self.head().generation.checked_add(1) != Some(generation) {
             return Err(StoreError::OutOfRange("the next generation"));
