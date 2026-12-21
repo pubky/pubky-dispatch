@@ -1417,26 +1417,15 @@ async fn test_protocol_set_reconcile_mode_ends_once_every_protocol_ends_it() {
     app.refresh_identity().await.unwrap();
     read(&mut app, 1).await;
     assert!(app.reconcile_mode());
-    assert!(
-        !app.end_reconcile_for("tasks", UserConfirmed::new())
-            .await
-            .unwrap()
-    );
+    assert!(!app.end_reconcile_for("tasks").await.unwrap());
     assert!(app.reconcile_mode());
-    usage(
-        app.end_reconcile_for("news", UserConfirmed::new()).await,
-        "no protocol `news`",
-    );
+    usage(app.end_reconcile_for("news").await, "no protocol `news`");
     // Kept across a load.
     let id = app.app_id();
     drop(app);
     let mut app = p.load(id).await.unwrap();
     assert!(app.reconcile_mode());
-    assert!(
-        app.end_reconcile_for("chat", UserConfirmed::new())
-            .await
-            .unwrap()
-    );
+    assert!(app.end_reconcile_for("chat").await.unwrap());
     assert!(!app.reconcile_mode());
 }
 
@@ -1464,9 +1453,9 @@ async fn stubs_dropped_behind(p: &Pair, writer: &mut App, app: &mut App) {
 }
 
 #[tokio::test]
-async fn test_protocol_set_reconcile_mode_started_again_asks_every_protocol_again() {
-    // `tasks` ended the reconcile mode a first continuity gap started; a second gap starts
-    // it again, so `chat` ending it doesn't end it: `tasks` reconciles again too.
+async fn test_protocol_set_reconcile_mode_with_continuity_unverified_ends_only_by_the_user() {
+    // With the continuity unverified no protocol ends the reconcile mode: continuing is the
+    // user's recovery decision (Dispatch spec 8.3, 12.4).
     let p = Pair::new();
     p.w.dispatch.set_retention(Some(crate::testing::Retention {
         checkpoint_behind: 3,
@@ -1484,25 +1473,21 @@ async fn test_protocol_set_reconcile_mode_started_again_asks_every_protocol_agai
     .unwrap();
     stubs_dropped_behind(&p, &mut writer, &mut app).await;
     app.receive(None).await.unwrap();
+    assert!(app.chain_gap());
+    for protocol in ["tasks", "chat"] {
+        let error = app.end_reconcile_for(protocol).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                AppError::Refused(Refusal::NotNow(reason)) if reason == "continuity unverified"
+            ),
+            "{error:?}"
+        );
+    }
     assert!(app.reconcile_mode());
-    assert!(
-        !app.end_reconcile_for("tasks", UserConfirmed::new())
-            .await
-            .unwrap()
-    );
-    stubs_dropped_behind(&p, &mut writer, &mut app).await;
-    app.receive(None).await.unwrap();
-    assert!(
-        !app.end_reconcile_for("chat", UserConfirmed::new())
-            .await
-            .unwrap()
-    );
-    assert!(app.reconcile_mode());
-    assert!(
-        app.end_reconcile_for("tasks", UserConfirmed::new())
-            .await
-            .unwrap()
-    );
+    assert!(app.chain_gap());
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!app.chain_gap());
     assert!(!app.reconcile_mode());
 }
 

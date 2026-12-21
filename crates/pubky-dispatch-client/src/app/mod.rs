@@ -4130,19 +4130,19 @@ impl App {
     }
 
     /// The protocol `protocol` finished its reconciliation (Dispatch spec 12.4 step 2.4):
-    /// reconcile mode is the app's, so it ends, as [`App::end_reconcile`] ends it, once
+    /// the protocol's call says its steps ran, and ending the mode needs no answer from the
+    /// user. Reconcile mode is the app's, so it ends, as [`App::end_reconcile`] ends it, once
     /// every registered protocol has ended it; until then the app stays in it, and the
     /// protocols that ended it are kept across loads. Whether the mode ended. Outside
-    /// reconcile mode nothing is kept, and it returns `true`.
+    /// reconcile mode nothing is kept, and it returns `true`. It never ends unverified
+    /// continuity: that is the user's recovery decision, [`App::end_reconcile`] (Dispatch
+    /// spec 8.3).
     ///
     /// # Errors
     ///
-    /// [`Refusal::Usage`] for a protocol not registered; as [`App::end_reconcile`].
-    pub async fn end_reconcile_for(
-        &mut self,
-        protocol: &str,
-        confirmed: UserConfirmed,
-    ) -> Result<bool, AppError> {
+    /// [`Refusal::Usage`] for a protocol not registered; [`Refusal::NotNow`] while the
+    /// continuity is unverified ([`App::chain_gap`]); as [`App::end_reconcile`].
+    pub async fn end_reconcile_for(&mut self, protocol: &str) -> Result<bool, AppError> {
         Box::pin(async move {
             self.check_registered(protocol)?;
             self.ready_local().await?;
@@ -4153,6 +4153,9 @@ impl App {
                 return Err(Refusal::RestoreQuestionOpen.into());
             }
             self.refuse_before_upload().await?;
+            if self.chain_gap() {
+                return Err(Refusal::NotNow("continuity unverified".into()).into());
+            }
             let mut ended: Vec<String> = self
                 .reader()
                 .get(key::RECONCILED)
@@ -4167,7 +4170,7 @@ impl App {
                 .iter()
                 .all(|name| ended.contains(name))
             {
-                self.end_reconcile(confirmed).await?;
+                self.close_reconcile().await?;
                 return Ok(true);
             }
             let mut tx = self.tx()?;
@@ -4178,8 +4181,10 @@ impl App {
         .await
     }
 
-    /// Reconciliation finished (Dispatch spec 12.4 step 2.4): reconcile mode ends, and with it
-    /// the unverified continuity, if any, for every protocol at once.
+    /// The user decided to continue (Dispatch spec 8.3, 12.4 step 2.4): reconcile mode ends,
+    /// and with it the unverified continuity, if any, for every protocol at once. With the
+    /// continuity unverified this is the only way the mode ends; otherwise each protocol
+    /// ends it with [`App::end_reconcile_for`].
     ///
     /// # Errors
     ///
@@ -4187,6 +4192,12 @@ impl App {
     /// [`Refusal::NotNow`] while a provider loss is followed and the app's evidence isn't
     /// uploaded yet (Dispatch spec 12.6 step 3); a store failure.
     pub async fn end_reconcile(&mut self, _confirmed: UserConfirmed) -> Result<(), AppError> {
+        self.close_reconcile().await
+    }
+
+    /// Ends reconcile mode for every protocol at once, and the unverified continuity with
+    /// it, unless the restore question is open or the evidence upload is owed.
+    async fn close_reconcile(&mut self) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             if !self.restore_question().is_empty() {

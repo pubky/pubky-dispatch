@@ -3826,6 +3826,30 @@ async fn test_app_restore_asks_about_registrations_since_the_backup() {
 }
 
 #[tokio::test]
+async fn test_app_restore_checked_ends_without_an_answer_from_the_user() {
+    // The protocol ends the reconcile mode of a checked restore with no consent value
+    // (Dispatch spec 12.4 step 2.4); only the open restore question holds it.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = backup_then_rotate(&w, &mut app).await;
+    let (mut restored, _) = restored(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert!(!restored.restore_question().is_empty());
+    assert!(matches!(
+        restored.end_reconcile_for("sample").await,
+        Err(AppError::Refused(Refusal::RestoreQuestionOpen))
+    ));
+    assert!(restored.reconcile_mode());
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(restored.end_reconcile_for("sample").await.unwrap());
+    assert!(!restored.reconcile_mode());
+    assert!(restored.may_attempt(false).is_ok());
+}
+
+#[tokio::test]
 async fn test_app_restore_refused_registration_is_a_compromise() {
     let w = World::new();
     let mut app = w.join("wallet").await;
