@@ -7249,3 +7249,62 @@ async fn test_provider_loss_over_the_cap_after_a_recovery_with_the_key() {
     let recovered = signer.identity_doc().unwrap().unwrap();
     assert_eq!(fourth.identity_doc().unwrap().hash(), recovered.hash());
 }
+
+#[tokio::test]
+async fn test_provider_loss_with_the_key_after_restoring_a_backup_past_the_cap() {
+    // The recovery lands through the fallback, and its backup revokes the App IDs held
+    // apart too. A new install restored from that backup takes them all as tombstones,
+    // more than one enrollment can carry: a provider loss declared there is refused for
+    // size, as over any records that don't fit by themselves, while one declared with the
+    // identity key alone lands, keeping what fits, and the signer goes on (Dispatch spec
+    // 12.6, 12.8; wire 3.7, 3.13).
+    let world = World::new();
+    let (mut signer, full) = full_enrollment_declared(&world, false).await;
+    full.router.remove(NEW_ORIGIN);
+    let third = service_on(&world, &full.router, THIRD_ORIGIN, 0x6e);
+    signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    recovered_without_what_the_backup_added(&world, &signer, &third, &full);
+    drop(signer);
+    let store = Arc::new(MemoryStore::new());
+    let env = || {
+        let mut env = world.env_with(store.clone(), notes());
+        env.transport = full.router.clone();
+        env
+    };
+    let mut signer = Signer::restore_new(env(), world.keyring(), confirmed())
+        .await
+        .unwrap();
+    full.router.remove(THIRD_ORIGIN);
+    let fourth = service_on(&world, &full.router, FOURTH_ORIGIN, 0x7e);
+    let refused = signer
+        .declare_provider_loss(FOURTH_ORIGIN, confirmed())
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(SignerError::Refused(Refusal::IdentityTooLarge { .. }))
+        ),
+        "{refused:?}"
+    );
+    drop(signer);
+    let shown = Signer::survey_provider_loss_with_key(env(), world.keyring(), FOURTH_ORIGIN)
+        .await
+        .unwrap();
+    let mut signer = Signer::declare_provider_loss_with_key(
+        env(),
+        world.keyring(),
+        pubky_dispatch_signer::KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap();
+    let recovered = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(fourth.identity_doc().unwrap().hash(), recovered.hash());
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let kept = fourth.kept_app_ids();
+    assert!(kept.contains(&full.records[0]));
+    assert!(kept.len() < full.records.len() + full.added.len());
+    signs_again(&world, &mut signer, &fourth).await;
+}
