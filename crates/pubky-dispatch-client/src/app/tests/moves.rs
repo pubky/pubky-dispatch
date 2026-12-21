@@ -1754,6 +1754,10 @@ async fn test_loss_upload_inputs_and_application_survive_an_unanswered_request()
         app.loss_upload_inputs(kept).await.unwrap(),
         (inputs.clone(), local)
     );
+    // Inputs named for another send than the one kept are refused.
+    let mut other = kept.clone();
+    other.sent_generation += 1;
+    assert!(app.loss_upload_inputs(&other).await.is_err());
     let LossUploadOutcome::Answered { proof, .. } = &kept.outcome else {
         panic!("the checked retry is missing");
     };
