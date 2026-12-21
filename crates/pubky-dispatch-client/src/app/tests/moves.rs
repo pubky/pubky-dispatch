@@ -11216,20 +11216,28 @@ async fn test_loss_followed_after_two_key_changes_starts_at_the_recovery_record(
 }
 
 /// The recovering service changes its key in place while the loss is followed: generation 3
-/// at [`NEXT`], keeping `recovery_from: 1`, so the recovery goes on (Dispatch spec 12.5;
-/// wire 7.4.14).
+/// at [`NEXT`], keeping `recovery_from: 1`, so the recovery goes on. Its `identity.json`
+/// lists generation 2's key, which the loss's registration proofs kept from generation 2
+/// still need (Dispatch spec 12.5; wire 3.3, 7.4.14).
 fn change_key_during_loss(lost: &Lost) -> Arc<ScriptedDispatch> {
     lost.next.lock().origin = NEXT.to_owned();
     let key = SigningKey::from_bytes(&seed("service/next/change/during"));
     let changed = lost.next.change_key_into(key.to_bytes());
     lost.router.add(NEXT, &changed);
-    publish_at(
-        &lost.w,
-        &changed,
-        Inbox::new(NEXT, key.verifying_key().to_bytes()),
-        3,
-        Some(1),
-    );
+    let doc = lost
+        .w
+        .signer
+        .sign_next(|body| {
+            body.generation = 3;
+            body.inbox = Inbox::new(NEXT, key.verifying_key().to_bytes());
+            body.recovery_from = Some(1);
+            body.service_keys = vec![pubky_dispatch_core::records::ServiceKeyEntry {
+                generation: 2,
+                key: next_key().verifying_key().to_bytes(),
+            }];
+        })
+        .unwrap();
+    changed.deliver_identity(&doc).unwrap();
     changed
 }
 
