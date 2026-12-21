@@ -2337,6 +2337,21 @@ impl Signer {
                 }
             }
         }
+        // What the service answered for a revocation holds only while it shows it: an answer
+        // that shows the app served again clears it here, whatever step read it, before that
+        // step selects a removal or delivers one (Dispatch spec 12.2). The lost service a
+        // recovery reads is no service a revocation goes to (Dispatch spec 12.6 step 1).
+        if let Ok((answer, _)) = &read
+            && !state.recovering
+        {
+            let newest = state.newest_doc()?;
+            let held = answer
+                .identity
+                .as_ref()
+                .and_then(|copy| IdentityDoc::verify(copy, &state.identity).ok());
+            let listing: Vec<&IdentityDoc> = newest.iter().chain(held.iter()).collect();
+            revocation::owe_again_where_served(&mut state, &answer.apps, &listing);
+        }
         let mut flow = self.flow.clone();
         if signed && let Some(Flow::Erase { first_404_ms, .. }) = flow.as_mut() {
             *first_404_ms = None;

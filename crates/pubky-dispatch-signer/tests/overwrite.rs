@@ -313,6 +313,14 @@ async fn test_overwrite_revocation_forgotten_keeps_no_time_while_its_retry_fails
         );
         // Its alert says it is pending, not taken at the service.
         assert!(!signer.alerts().contains(&taken), "{:?}", signer.alerts());
+        assert!(
+            signer.alerts().contains(&Alert::RevocationPending {
+                app_id: id,
+                at_dispatch: false,
+            }),
+            "{:?}",
+            signer.alerts()
+        );
     }
     signer.run_due().await.unwrap();
     let held = world.dispatch.identity_doc().unwrap();
@@ -320,6 +328,153 @@ async fn test_overwrite_revocation_forgotten_keeps_no_time_while_its_retry_fails
     assert!(held.listed_cert(&b.keys.app_id_bytes()).is_some());
     let removed = held.body().removed.iter().find(|r| r.app_id == id).unwrap();
     assert!(removed.distrust_from <= first);
+}
+
+#[tokio::test]
+async fn test_overwrite_revocation_forgotten_found_on_a_later_read_keeps_no_time() {
+    // As above, but the first `GET /apps` of each try fails too, so only a later read of the
+    // try shows the service serving `a` again. That read is enough: no version removes `a`
+    // on the time the service answered before while sending the revocation again fails.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, b) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    let first = world.dispatch.app(&id).revoked_at.unwrap();
+    world.dispatch.forget_removal(id);
+    world.clock.advance_ms(60_000);
+    for _ in 0..2 {
+        for path in ["/apps", "/revoke"] {
+            world.dispatch.fail_next(DispatchFault::Unreachable {
+                path: path.into(),
+                after: 0,
+            });
+        }
+        let _ = signer.complete_removals().await;
+        assert!(
+            world
+                .dispatch
+                .identity_doc()
+                .unwrap()
+                .listed_cert(&id)
+                .is_some(),
+            "a version removed `a` while the service serves it"
+        );
+        assert!(
+            signer.alerts().contains(&Alert::RevocationPending {
+                app_id: id,
+                at_dispatch: false,
+            }),
+            "{:?}",
+            signer.alerts()
+        );
+    }
+    signer.run_due().await.unwrap();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert!(held.listed_cert(&id).is_none());
+    assert!(held.listed_cert(&b.keys.app_id_bytes()).is_some());
+    assert!(world.dispatch.app(&id).revoked_at.is_some());
+    let removed = held.body().removed.iter().find(|r| r.app_id == id).unwrap();
+    assert!(removed.distrust_from <= first);
+}
+
+/// The requests to `/revoke` and the deliveries of `identity.json` since request `from`.
+fn revocations_and_deliveries(world: &World, from: usize) -> Vec<String> {
+    world.transport.requests()[from..]
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path_and_query))
+        .filter(|line| line.contains("/revoke") || line.ends_with("/identity"))
+        .collect()
+}
+
+/// Reopen `memory` after the service forgot `id`'s revocation, resume, and check that the
+/// revocation went to the service again before the version removing `id` was delivered.
+async fn resumed_removal_revokes_again(world: &World, memory: Arc<MemoryStore>, id: [u8; 16]) {
+    assert!(world.dispatch.app(&id).revoked_at.is_some());
+    world.dispatch.forget_removal(id);
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    let again = world.transport.requests().len();
+    signer.resume().await.unwrap();
+    let sent = revocations_and_deliveries(world, again);
+    let revoked = sent.iter().position(|line| line.contains("/revoke"));
+    let delivered = sent.iter().position(|line| line.starts_with("PUT"));
+    assert!(
+        revoked.is_some() && delivered.is_some() && revoked < delivered,
+        "{sent:?}"
+    );
+    assert!(world.dispatch.app(&id).revoked_at.is_some());
+    assert!(
+        world
+            .dispatch
+            .identity_doc()
+            .unwrap()
+            .listed_cert(&id)
+            .is_none()
+    );
+    assert!(
+        !signer
+            .alerts()
+            .iter()
+            .any(|alert| matches!(alert, Alert::RevocationPending { app_id, .. } if *app_id == id))
+    );
+}
+
+#[tokio::test]
+async fn test_overwrite_resumed_removal_revokes_what_the_service_forgot() {
+    // The service took `a`'s revocation, but the version removing `a` wasn't delivered. The
+    // service then forgets the revocation. Reopened, the install resumes that delivery: it
+    // sends the revocation again before the version (Dispatch spec 12.2).
+    let world = World::new();
+    let (mut signer, memory) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    drop(signer);
+    resumed_removal_revokes_again(&world, memory, id).await;
+}
+
+#[tokio::test]
+async fn test_overwrite_resumed_replay_revokes_what_the_service_forgot() {
+    // A restore replays a version removing `a`, which the service serves again: it revokes
+    // `a` there, but the version isn't delivered. The service then forgets the revocation
+    // once more. Reopened, the restored install sends it again before the version.
+    let world = World::new();
+    let (mut old, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut old).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    old.revoke(id, None, confirmed()).await.unwrap_err();
+    drop(old);
+    world.dispatch.forget_removal(id);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    let memory = Arc::new(MemoryStore::new());
+    let from = world.transport.requests().len();
+    Signer::restore_new(world.env(memory.clone()), world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    assert!(
+        revocations_and_deliveries(&world, from)
+            .iter()
+            .any(|line| line.contains("/revoke"))
+    );
+    resumed_removal_revokes_again(&world, memory, id).await;
 }
 
 #[tokio::test]

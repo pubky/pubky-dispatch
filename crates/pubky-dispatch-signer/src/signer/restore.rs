@@ -2246,12 +2246,7 @@ fn owe_again_where_not_taken(
     let mut owed = Vec::new();
     for revoking in &mut state.revoking {
         let app = revoking.app_id;
-        let served = answer.apps.iter().any(|status| {
-            status.app_id == app
-                && status.current
-                && status.revoked_at.is_none()
-                && status.departed_at.is_none()
-        });
+        let served = super::revocation::served_in(&answer.apps, &app);
         let elsewhere = doc.listed_cert(&app).is_some() && !revoking.taken_by(here);
         if served || elsewhere {
             revoking.owed_again_at_service();
