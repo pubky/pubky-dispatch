@@ -297,7 +297,10 @@ impl Signer {
     /// the approval until [`Signer::claim_delivered`], until the records cut the app off, or
     /// until they no longer hold the certificate it names (Dispatch wire 3.10.1).
     /// [`Signer::approved`] is `None` both for no claim and for a held-back one; a host
-    /// resuming an approval waits for the release while this is true. When it is false, these
+    /// resuming an approval waits for the release while this is true. It keeps a saved sealed
+    /// claim and the consent only if it recorded that no POST for the request was ever
+    /// started, and posts them once the signer releases exactly the same claim again;
+    /// otherwise it discards them and abandons the request. When it is false, these
     /// records hold no claim for the request. The host then approves it again, with the
     /// consent it saved, only while that consent still stands, the app isn't cut off, and the
     /// host recorded neither a delivery nor a grant attempt for the request; otherwise it

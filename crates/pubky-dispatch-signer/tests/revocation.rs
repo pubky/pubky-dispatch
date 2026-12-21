@@ -1406,6 +1406,32 @@ async fn test_revocation_drops_the_apps_undelivered_claim() {
 }
 
 #[tokio::test]
+async fn test_revocation_pending_in_loaded_records_holds_no_claim() {
+    // Records loaded with a revocation asked for and the app's claim still in them, no write
+    // since: the claim is never released, so none is held either (Dispatch wire 3.10.1).
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let request = signer.approve(review).await.unwrap().request;
+    drop(signer);
+    let ns = signer_namespace(&world.key.public());
+    edit_record(&store, &ns, b"state", |s| {
+        s["revoking"] = serde_json::json!([{
+            "app_id": app.keys.app_id_bytes(),
+            "distrust_from": null,
+            "revoked_at": null,
+            "taken_at": null,
+        }]);
+    });
+    let signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    assert!(signer.approved(&request).unwrap().is_none());
+    assert!(!signer.holds_claim(&request).unwrap());
+}
+
+#[tokio::test]
 async fn test_revocation_keeps_the_claim_of_an_app_not_revoked() {
     // A revocation refused before anything is kept leaves every claim in place.
     let world = World::new();

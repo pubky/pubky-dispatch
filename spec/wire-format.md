@@ -923,8 +923,13 @@ honor Retry-After when present.
 
 Before a retry, reconcile the signer and check that it still releases exactly the same
 claim and capabilities for this request hash. An error stops delivery. If the signer
-withholds the claim or either value changes, stop without posting or granting, discard
-the saved box and follow the abandonment rules below. Otherwise repost
+withholds the claim or either value changes, stop without posting or granting. Keep the
+saved box and the user's consent only while the signer still holds the claim for this
+request and the host recorded that no POST for it was ever started: a lost response or a
+crash without that record counts as a POST, and a grant recorded as unsent says nothing of
+the other POSTs. Then post nothing and grant nothing until the signer releases exactly the
+same claim and capabilities again, while that consent still stands. In every other case
+discard the saved box and follow the abandonment rules below. When the check passes, post
 the saved bytes, including the original nonce, refreshing every piece on its original
 channel within a new window. Never derive a nonce from the secret.
 

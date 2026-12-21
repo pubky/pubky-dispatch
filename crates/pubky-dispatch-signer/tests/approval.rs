@@ -1040,6 +1040,34 @@ async fn test_holds_claim_while_held_back_and_released() {
 }
 
 #[tokio::test]
+async fn test_holds_claim_released_again_unchanged_after_a_hold() {
+    // A released claim is withheld while an alarm about the Dispatch is held, and still held;
+    // once the alarm is cleared and a delivery confirms the Dispatch, the signer releases
+    // exactly the same claim again (Dispatch wire 3.10.1).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let first = signer.identity_doc().unwrap().unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let released = signer.approve(review).await.unwrap();
+    world.dispatch.deliver_identity(&first).unwrap();
+    let error = signer.set_record_max_age(Some(86_400)).await.unwrap_err();
+    let SignerError::Alarm(alert) = error else {
+        panic!("{error:?}")
+    };
+    assert!(signer.approved(&released.request).unwrap().is_none());
+    assert!(signer.holds_claim(&released.request).unwrap());
+    signer
+        .clear_alert(&occurrence(&signer, &alert))
+        .await
+        .unwrap();
+    assert_eq!(
+        signer.approved(&released.request).unwrap().as_ref(),
+        Some(&released)
+    );
+}
+
+#[tokio::test]
 async fn test_holds_claim_none_unknown_or_delivered() {
     let world = World::new();
     let (mut signer, _) = world.enrolled().await;
