@@ -1884,6 +1884,10 @@ impl Signer {
         if let Some(alert) = raised {
             state.alert(alert);
         }
+        // The backup written was sealed from the records that keep every removal kept so far.
+        if written {
+            state.backup_behind = false;
+        }
         if confirmed {
             state.backup_owed = false;
             // A replay holding an earlier time no backup carries keeps its publication
@@ -2111,6 +2115,7 @@ impl Signer {
         }
         let changed = state != self.state;
         if changed {
+            state.backup_behind = true;
             let flow = match flow_for(self, &state)? {
                 Some(flow) => Some(flow),
                 None => self.flow.clone(),

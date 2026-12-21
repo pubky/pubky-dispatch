@@ -314,3 +314,62 @@ async fn test_overwrite_revocation_forgotten_keeps_no_time_while_its_retry_fails
     let removed = held.body().removed.iter().find(|r| r.app_id == id).unwrap();
     assert!(removed.distrust_from <= first);
 }
+
+#[tokio::test]
+async fn test_overwrite_publication_stopped_after_keeping_writes_over_nothing_unkept() {
+    // A version is delivered but its publication fails. An older signed copy removing `a`
+    // from T1, which the records lack, then shows on the Homeserver. The install stops after
+    // each of its commits in turn while it publishes, and the next publication's write fails
+    // too. Reopened and resumed, it never writes over that copy before the backup holds
+    // the removal it kept (Dispatch spec 12.8).
+    for stop in 1..=4u64 {
+        for write_fails in [false, true] {
+            let world = World::new();
+            let (mut signer, memory) = world.enrolled().await;
+            let (a, _) = two_joined(&world, &mut signer).await;
+            let c = App::with_keys(
+                AppKeys::from_secrets([11; 32], [12; 32]),
+                &["notes", "notes_sync"],
+                None,
+                [13; 32],
+            );
+            let review = signer.review(&c.request, &c.auth).unwrap();
+            *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.into());
+            signer.approve(review).await.unwrap_err();
+            *world.homeserver.failing_path.lock().unwrap() = None;
+            let doc = signer.identity_doc().unwrap().unwrap();
+            drop(signer);
+            let id = a.keys.app_id_bytes();
+            let at = START_MS - 3_600_000;
+            let older = older_removal_of(&world, &doc, id, at);
+            world
+                .homeserver
+                .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+            let faulty: Arc<dyn StateStore> =
+                Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(stop)));
+            let mut signer = Signer::open(world.env(faulty), world.keyring())
+                .await
+                .unwrap();
+            let stopped = signer.resume().await.is_err();
+            drop(signer);
+            if write_fails {
+                *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+            }
+            let mut signer = Signer::open(world.env(memory), world.keyring())
+                .await
+                .unwrap();
+            let _ = signer.resume().await;
+            let shown = world
+                .published()
+                .unwrap()
+                .body()
+                .removed
+                .iter()
+                .any(|r| r.app_id == id);
+            assert!(
+                shown || world.backup().revoked_apps().contains(&id),
+                "stop {stop}, backup write fails {write_fails} (stopped: {stopped})"
+            );
+        }
+    }
+}

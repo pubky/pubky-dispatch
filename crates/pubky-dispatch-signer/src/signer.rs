@@ -2105,6 +2105,21 @@ impl Signer {
                 }),
                 true,
             ) => resealed.clone(),
+            // Records that kept a removal after the flow's backup was sealed, with no stop
+            // in between that resealed it: it is sealed again from them, and committed with
+            // them before the write, so a retry writes the same bytes.
+            _ if self.state.backup_behind => {
+                let resealed = self.seal_backup(doc, prev, &account)?;
+                let flow = Flow::Deliver {
+                    account: account.clone(),
+                    doc: doc.clone(),
+                    prev,
+                    backup: Some(resealed.clone()),
+                    step: DeliverStep::Signed,
+                };
+                self.commit(self.state.clone(), Some(flow)).await?;
+                resealed
+            }
             _ => backup,
         };
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
@@ -2115,8 +2130,9 @@ impl Signer {
         self.put_backup(bytes, kept)
             .await
             .map_err(SignerError::Homeserver)?;
-        // A newer backup replaces one a restore owed.
+        // A newer backup replaces one a restore owed, and holds every removal kept.
         state.backup_owed = false;
+        state.backup_behind = false;
         state.alerts.retain(|a| *a != Alert::BackupNotWritten);
         let flow = Flow::Deliver {
             account,
@@ -3265,22 +3281,25 @@ impl Signer {
         Ok(self.flow.is_none() && gate::refusal(&self.state).is_none())
     }
 
-    /// The proof a publication takes, `kept`, once the backup holds what it kept: when keeping
-    /// the copy written over changed the records, the version being published was signed
-    /// without those removals and its backup doesn't hold them, so that backup is written
-    /// again first (Dispatch spec 12.8). `None` while it is still owed: the publication waits.
+    /// The proof a publication takes, `kept`, once the backup holds what was kept: when keeping
+    /// a copy about to be written over changed the records, now or on an earlier run, the
+    /// version being published was signed without those removals and its backup doesn't hold
+    /// them ([`SignerState::backup_behind`]), so that backup is written again first (Dispatch
+    /// spec 12.8). `None` while it is still owed: the publication waits.
     async fn backed_up_for_publication(
         &mut self,
         kept: restore::Kept,
     ) -> Result<Option<restore::Kept>> {
-        if !kept.changed() {
+        if !self.state.backup_behind {
             return Ok(Some(kept));
         }
-        let mut state = self.state.clone();
-        state.backup_owed = true;
-        self.commit(state, self.flow.clone()).await?;
+        if !self.state.backup_owed {
+            let mut state = self.state.clone();
+            state.backup_owed = true;
+            self.commit(state, self.flow.clone()).await?;
+        }
         self.write_owed_backup().await?;
-        Ok((!self.state.backup_owed).then_some(kept))
+        Ok((!self.state.backup_behind).then_some(kept))
     }
 
     /// Write `bytes` as `identity.json`, over a copy whose removals `kept` says are kept.
@@ -3370,12 +3389,6 @@ impl Signer {
                     .await?,
             )
         };
-        // A restored install publishes nothing before its own version: the version it was
-        // restored from is another install's, and its own follows once signing may go on
-        // (Dispatch spec 12.8, wire 3.13). The copy above is kept already.
-        if !already && self.state.owes_own_version {
-            return Ok(());
-        }
         // A recovery's version, the one version delivered while an alarm may be held, waits
         // for the user to clear it, as a publication over another body does (Dispatch spec 12.6
         // step 1): only the Dispatch's alarms go with the lost service.
