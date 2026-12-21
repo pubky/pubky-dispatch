@@ -6570,15 +6570,79 @@ async fn test_provider_loss_declared_again_over_an_enrollment_keeps_a_tombstone_
     );
 }
 
-#[tokio::test]
-async fn test_provider_loss_declared_again_refuses_an_enrollment_its_backup_makes_too_large() {
-    // A declaration's enrollment, refusing the many removed App IDs the records hold, goes
-    // unanswered, its flow left in place. The backup then shows as many others: each set fits
-    // `POST /enroll`, both together don't. Declared again, the enrollment is refused for size
-    // before anything is committed, and the one in place still completes (Dispatch spec 12.6
-    // step 1; wire 3.7).
+/// What a full enrollment needs: the store, the router, the service of the declaration in
+/// place, the App IDs the records hold and those the backup adds.
+struct FullEnrollment {
+    store: Arc<MemoryStore>,
+    router: Arc<Router>,
+    service: Arc<ScriptedDispatch>,
+    records: Vec<[u8; 16]>,
+    added: Vec<[u8; 16]>,
+}
+
+/// The most removed App IDs one enrollment refusing them fits under the `POST /enroll`
+/// cap, for `policy` (Dispatch wire 3.7).
+fn most_an_enrollment_refuses(policy: &pubky_dispatch_core::records::IdentityPolicy) -> usize {
+    let fits = |count: usize| {
+        pubky_dispatch_core::records::Enrollment::max_request_len(
+            policy,
+            None,
+            &filler_ids(0xa0, count),
+        )
+        .unwrap()
+            <= pubky_dispatch_core::http::body_cap("POST", "/v1/enroll").unwrap()
+    };
+    let (mut low, mut high) = (0, 1 << 16);
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+/// `count` App IDs, none listed, told apart by `tag`.
+fn filler_ids(tag: u128, count: usize) -> Vec<[u8; 16]> {
+    (0..count as u128)
+        .map(|i| (tag << 120 | i).to_be_bytes())
+        .collect()
+}
+
+/// Add `ids` to the tombstones in the records of `store`.
+fn tombstones_added(world: &World, store: &MemoryStore, ids: &[[u8; 16]]) {
     use pubky_dispatch_client::store::{StateStore, WriteBatch};
-    let world = World::new();
+    let ns = pubky_dispatch_signer::state::signer_namespace(&world.key.public());
+    let mut records: serde_json::Value =
+        serde_json::from_slice(&store.get(&ns, b"state").unwrap().unwrap()).unwrap();
+    let mut tombstones: Vec<[u8; 16]> =
+        serde_json::from_value(records["tombstones"].clone()).unwrap();
+    tombstones.extend_from_slice(ids);
+    records["tombstones"] = serde_json::to_value(tombstones).unwrap();
+    let mut batch = WriteBatch::new();
+    batch
+        .put(&ns, b"state", serde_json::to_vec(&records).unwrap())
+        .unwrap();
+    store.commit(batch).unwrap();
+}
+
+/// The stored records and flow of `store`.
+fn stored_records(world: &World, store: &MemoryStore) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    use pubky_dispatch_client::store::StateStore;
+    let ns = pubky_dispatch_signer::state::signer_namespace(&world.key.public());
+    (
+        store.get(&ns, b"state").unwrap(),
+        store.get(&ns, b"flow").unwrap(),
+    )
+}
+
+/// The records hold as many unlisted removed App IDs as one enrollment can refuse, a
+/// provider loss is declared, and the backup then shows as many others: each set fits
+/// `POST /enroll`, both together don't. `refused` makes the service refuse the recovery's
+/// version for good; otherwise its enrollment goes unanswered, the flow left in place.
+async fn full_enrollment_declared(world: &World, refused: bool) -> (Signer, FullEnrollment) {
     let store = Arc::new(MemoryStore::new());
     let mut signer = Signer::create(
         world.env_with(store.clone(), notes()),
@@ -6592,31 +6656,33 @@ async fn test_provider_loss_declared_again_refuses_an_enrollment_its_backup_make
     world.approve(&mut signer, &app).await;
     drop(signer);
     let held = world.backup();
-    let ids = |tag: u128, count: usize| -> Vec<[u8; 16]> {
-        (0..count as u128)
-            .map(|i| (tag << 120 | i).to_be_bytes())
-            .collect()
-    };
-    let policy = held.identity_doc().body().policy;
-    let fits = |count: usize| {
-        pubky_dispatch_core::records::Enrollment::max_request_len(&policy, None, &ids(0xa0, count))
-            .unwrap()
-            <= pubky_dispatch_core::http::body_cap("POST", "/v1/enroll").unwrap()
-    };
-    let (mut low, mut high) = (0, 1 << 16);
-    while high - low > 1 {
-        let mid = (low + high) / 2;
-        if fits(mid) {
-            low = mid;
-        } else {
-            high = mid;
+    let each = most_an_enrollment_refuses(&held.identity_doc().body().policy);
+    let (records, added) = (filler_ids(0xa0, each), filler_ids(0xb0, each));
+    tombstones_added(world, &store, &records);
+    let (service, router) = new_service(world);
+    router.remove(DISPATCH_ORIGIN);
+    let mut signer = reopened(world, store.clone(), &router, notes()).await;
+    service.fail_next(if refused {
+        Fault::Error {
+            path: "/identity".into(),
+            code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+            current: serde_json::Value::Null,
         }
-    }
-    let each = low;
-    let sealed_with = |extra: &[[u8; 16]]| {
-        let mut revoked = held.revoked_apps().to_vec();
-        revoked.extend_from_slice(extra);
-        let records = pubky_dispatch_core::records::SignerRecords::new(
+    } else {
+        Fault::Unreachable {
+            path: "/enroll".into(),
+            after: 0,
+        }
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    let mut revoked = held.revoked_apps().to_vec();
+    revoked.extend_from_slice(&added);
+    let sealed = pubky_dispatch_core::records::SignerBackup::seal(
+        &world.key,
+        &pubky_dispatch_core::records::SignerRecords::new(
             pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
             held.identity_doc().clone(),
             held.account_created(),
@@ -6626,44 +6692,175 @@ async fn test_provider_loss_declared_again_refuses_an_enrollment_its_backup_make
             held.bundle_parts(),
             held.prev(),
         )
-        .unwrap();
-        let sealed =
-            pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
-        serde_json::to_vec(&sealed).unwrap()
-    };
-    let (first, second) = (ids(0xa0, each), ids(0xb0, each));
-    let ns = pubky_dispatch_signer::state::signer_namespace(&world.key.public());
-    let mut records: serde_json::Value =
-        serde_json::from_slice(&store.get(&ns, b"state").unwrap().unwrap()).unwrap();
-    let tombstones: Vec<[u8; 16]> = serde_json::from_value(records["tombstones"].clone()).unwrap();
-    records["tombstones"] = serde_json::to_value([tombstones, first.clone()].concat()).unwrap();
-    let mut batch = WriteBatch::new();
-    batch
-        .put(&ns, b"state", serde_json::to_vec(&records).unwrap())
-        .unwrap();
-    store.commit(batch).unwrap();
-    let (service, router) = new_service(&world);
-    router.remove(DISPATCH_ORIGIN);
-    let mut signer = reopened(&world, store.clone(), &router, notes()).await;
-    service.fail_next(Fault::Unreachable {
+        .unwrap(),
+    )
+    .unwrap();
+    world.homeserver.set(
+        pubky_dispatch_core::records::SIGNER_BACKUP_PATH,
+        serde_json::to_vec(&sealed).unwrap(),
+    );
+    (
+        signer,
+        FullEnrollment {
+            store,
+            router,
+            service,
+            records,
+            added,
+        },
+    )
+}
+
+/// The recovery landed at `service`, refusing the records' App IDs and not the backup's,
+/// which the records and the backup written afterwards don't hold either.
+fn recovered_without_what_the_backup_added(
+    world: &World,
+    signer: &Signer,
+    service: &ScriptedDispatch,
+    full: &FullEnrollment,
+) {
+    let recovered = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(service.identity_doc().unwrap().hash(), recovered.hash());
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let kept = service.kept_app_ids();
+    assert!(kept.contains(&full.records[0]));
+    assert!(!kept.contains(&full.added[0]));
+    let backup = world.backup();
+    assert!(backup.revoked_apps().contains(&full.records[0]));
+    assert!(!backup.revoked_apps().contains(&full.added[0]));
+    let (state, _) = stored_records(world, &full.store);
+    let state: serde_json::Value = serde_json::from_slice(&state.unwrap()).unwrap();
+    let tombstones: Vec<[u8; 16]> = serde_json::from_value(state["tombstones"].clone()).unwrap();
+    assert!(!tombstones.contains(&full.added[0]));
+}
+
+#[tokio::test]
+async fn test_provider_loss_declared_again_leaves_out_what_its_backup_adds_beyond_the_cap() {
+    // Declared again over the enrollment in place, the declaration goes ahead as one that
+    // read no backup: its enrollment refuses the records' App IDs, and the one that replaces
+    // it, interrupted, completes after a reopen (Dispatch spec 12.6 step 1; wire 3.7).
+    let world = World::new();
+    let (mut signer, full) = full_enrollment_declared(&world, false).await;
+    let third = service_on(&world, &full.router, THIRD_ORIGIN, 0x6e);
+    third.fail_next(Fault::Unreachable {
         path: "/enroll".into(),
         after: 0,
     });
     signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
         .await
         .unwrap_err();
-    world.homeserver.set(
-        pubky_dispatch_core::records::SIGNER_BACKUP_PATH,
-        sealed_with(&second),
+    assert_eq!(
+        signer.status(),
+        SignerStatus::Recovering {
+            origin: THIRD_ORIGIN.into()
+        }
     );
-    let stored = |key: &[u8]| store.get(&ns, key).unwrap();
-    let (state_before, flow_before) = (stored(b"state"), stored(b"flow"));
-    assert!(flow_before.is_some());
-    let _third = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
-    let refused = signer
+    drop(signer);
+    let mut signer = reopened(&world, full.store.clone(), &full.router, notes()).await;
+    signer.resume().await.unwrap();
+    recovered_without_what_the_backup_added(&world, &signer, &third, &full);
+    assert!(full.service.identity_doc().is_none());
+}
+
+#[tokio::test]
+async fn test_provider_loss_at_a_dead_service_moves_on_past_what_its_backup_adds() {
+    // The service the enrollment in place names is gone for good. Declared at another, the
+    // recovery lands there, without the App IDs the backup added beyond the cap (Dispatch
+    // spec 12.6 step 1; wire 3.7).
+    let world = World::new();
+    let (mut signer, full) = full_enrollment_declared(&world, false).await;
+    full.router.remove(NEW_ORIGIN);
+    let third = service_on(&world, &full.router, THIRD_ORIGIN, 0x6e);
+    signer
         .declare_provider_loss(THIRD_ORIGIN, confirmed())
-        .await;
+        .await
+        .unwrap();
+    recovered_without_what_the_backup_added(&world, &signer, &third, &full);
+}
+
+#[tokio::test]
+async fn test_provider_loss_refused_moves_on_past_what_its_backup_adds() {
+    // The service refused the recovery's version for good, and the recovery waits to be
+    // declared again. A backup read meanwhile saves no App ID the next enrollment may not
+    // carry, and the declaration at another service lands there without those the backup
+    // added beyond the cap (Dispatch spec 12.6 step 1; wire 3.7).
+    let world = World::new();
+    let (mut signer, full) = full_enrollment_declared(&world, true).await;
+    assert_eq!(
+        signer.status(),
+        SignerStatus::RecoveryRefused {
+            origin: NEW_ORIGIN.into()
+        }
+    );
+    signer.resume().await.unwrap();
+    let third = service_on(&world, &full.router, THIRD_ORIGIN, 0x6e);
+    signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    recovered_without_what_the_backup_added(&world, &signer, &third, &full);
+}
+
+#[tokio::test]
+async fn test_provider_loss_with_the_key_at_a_dead_service_past_what_its_backup_adds() {
+    // The same records, with the service the enrollment in place names gone for good: a
+    // provider loss declared with the identity key alone at another service lands there
+    // (Dispatch spec 12.6, 12.8).
+    let world = World::new();
+    let (signer, full) = full_enrollment_declared(&world, false).await;
+    drop(signer);
+    full.router.remove(NEW_ORIGIN);
+    let third = service_on(&world, &full.router, THIRD_ORIGIN, 0x6e);
+    let env = || {
+        let mut env = world.env_with(full.store.clone(), notes());
+        env.transport = full.router.clone();
+        env
+    };
+    let shown = Signer::survey_provider_loss_with_key(env(), world.keyring(), THIRD_ORIGIN)
+        .await
+        .unwrap();
+    let declared = Signer::declare_provider_loss_with_key(
+        env(),
+        world.keyring(),
+        pubky_dispatch_signer::KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await;
+    let signer = declared.unwrap();
+    let recovered = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(third.identity_doc().unwrap().hash(), recovered.hash());
+    assert!(third.kept_app_ids().contains(&full.records[0]));
+}
+
+#[tokio::test]
+async fn test_provider_loss_over_records_too_large_by_themselves_is_refused() {
+    // Records holding more unlisted removed App IDs than one enrollment can refuse: the
+    // declaration is refused for size before anything is committed (Dispatch spec 12.6
+    // step 1; wire 3.7).
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut signer = Signer::create(
+        world.env_with(store.clone(), notes()),
+        world.keyring(),
+        DISPATCH_ORIGIN,
+    )
+    .await
+    .unwrap();
+    signer.resume().await.unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut signer, &app).await;
+    drop(signer);
+    let policy = world.backup().identity_doc().body().policy;
+    tombstones_added(
+        &world,
+        &store,
+        &filler_ids(0xa0, most_an_enrollment_refuses(&policy) + 1),
+    );
+    let (_, router) = new_service(&world);
+    router.remove(DISPATCH_ORIGIN);
+    let mut signer = reopened(&world, store.clone(), &router, notes()).await;
+    let before = stored_records(&world, &store);
+    let refused = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
     assert!(
         matches!(
             refused,
@@ -6671,15 +6868,8 @@ async fn test_provider_loss_declared_again_refuses_an_enrollment_its_backup_make
         ),
         "{refused:?}"
     );
-    assert_eq!(stored(b"state"), state_before);
-    assert_eq!(stored(b"flow"), flow_before);
-    drop(signer);
-    let mut signer = reopened(&world, store.clone(), &router, notes()).await;
-    signer.resume().await.unwrap();
-    let recovered = signer.identity_doc().unwrap().unwrap();
-    assert_eq!(service.identity_doc().unwrap().hash(), recovered.hash());
-    assert!(service.kept_app_ids().contains(&first[0]));
-    assert!(world.backup().revoked_apps().contains(&first[0]));
+    assert_eq!(stored_records(&world, &store), before);
+    assert!(before.1.is_none());
 }
 
 #[tokio::test]

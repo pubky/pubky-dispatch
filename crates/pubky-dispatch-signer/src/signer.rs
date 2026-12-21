@@ -568,12 +568,15 @@ impl Signer {
     /// progress kept ([`restore::VerifiedCopies::keep_in`]). A recovery's enrollment in
     /// progress refuses a fixed set of App IDs, which the records' removals of apps its base
     /// doesn't list must match: one more such removal waits for the declaration that replaces
-    /// it, which reads the backup again and refuses it from the start, and is never saved
-    /// against the enrollment it can't join (Dispatch spec 12.6 step 1, 12.8).
+    /// it, which reads the backup again and refuses it from the start where it still fits,
+    /// and is never saved against the enrollment it can't join. So does one read at any
+    /// other point of a recovery: while a refused one waits for that declaration, or once
+    /// its enrollment is answered, which refused the set it was sent with (Dispatch spec
+    /// 12.6 step 1, 12.8).
     async fn keep_verified(&mut self, copies: restore::VerifiedCopies) -> Result<()> {
         let mut state = self.state.clone();
         copies.keep_in(&mut state)?;
-        if matches!(self.flow, Some(Flow::Recover { .. }))
+        if self.state.recovering
             && let Some(base) = state.recovery_base.as_ref()
         {
             // Withheld whole: neither its tombstone nor the deletion check kept beside it,

@@ -62,7 +62,11 @@ impl Signer {
     ///
     /// Declaring it again before the service takes that version, at the same service or
     /// another, replaces the recovery in progress: for an origin that never answers, or a
-    /// service that refused the version ([`crate::SignerStatus::RecoveryRefused`]).
+    /// service that refused the version ([`crate::SignerStatus::RecoveryRefused`]). Its
+    /// enrollment also refuses the unlisted App IDs a backup read during the recovery shows
+    /// removed, unless the enrollment or the version can't fit their caps with them: then it
+    /// goes ahead without any of them, as a declaration that read no backup (Dispatch wire
+    /// 3.13).
     ///
     /// # Errors
     ///
@@ -74,7 +78,7 @@ impl Signer {
     /// a restore owes has won or been refused for good, outside a recovery it restored, which [`Signer::resume`] signs
     /// or delivers first ([`Signer::declare_provider_loss_with_key`] stays open), unless that version is signed and
     /// the version in force names this install, when the recovery is built on it; [`Refusal::IdentityTooLarge`] for a version naming
-    /// `origin` that the cap can't take; an origin that isn't a Dispatch origin; otherwise as
+    /// `origin`, or its enrollment, that the cap can't take with the records alone; an origin that isn't a Dispatch origin; otherwise as
     /// [`Signer::resume`], with the recovery kept and resumed there. Declared again at the
     /// service its version is in flight to, the recovery goes on there, as
     /// [`Signer::resume`] would. [`Refusal::HomeserverCopyMissing`] or
@@ -187,10 +191,31 @@ impl Signer {
         let waived = self
             .check_homeserver_copy(&newest, records_confirmed)
             .await?;
-        let mut state = self.state.clone();
+        // A version the cap can't take is refused before anything is sent: the origin is in
+        // it, and the service's key is as long whatever it is. What the backup reads added
+        // goes into the records committed with the enrollment, which refuses those App IDs
+        // too, when the enrollment and the version still fit with them. When they don't, the
+        // declaration goes ahead without them, as one that read no backup: refusing it would
+        // leave a holder whose service is gone unable to move. Only records that don't fit
+        // by themselves are refused. The state measured is the state committed (Dispatch
+        // spec 12.6 step 1; wire 3.7).
+        let lost = self.lost_generation(Some(&base))?;
+        let until = self.env.clock.now_ms().saturating_add(CLOCK_TOLERANCE_MS);
+        let mut merged = self.state.clone();
         for read in kept {
-            read.keep_in(&mut state)?;
+            read.keep_in(&mut merged)?;
         }
+        let mut state =
+            match self.recovery_body_in(&merged, Some(&base), lost, origin, [0; 32], until) {
+                Ok(_) => merged,
+                Err(SignerError::Refused(Refusal::IdentityTooLarge { .. }))
+                    if merged != self.state =>
+                {
+                    self.recovery_body_in(&self.state, Some(&base), lost, origin, [0; 32], until)?;
+                    self.state.clone()
+                }
+                Err(error) => return Err(error),
+            };
         // The App IDs to refuse from the start, but those the version still lists: a
         // revocation not signed into a version yet is completed at the service once it
         // took the recovery's version, which can't also rotate (Dispatch spec 12.6 step 1).
@@ -202,13 +227,6 @@ impl Signer {
             .collect();
         revoked.sort_unstable();
         revoked.dedup();
-        // A version the cap can't take is refused before anything is sent: the origin is in
-        // it, and the service's key is as long whatever it is.
-        let lost = self.lost_generation(Some(&base))?;
-        let until = self.env.clock.now_ms().saturating_add(CLOCK_TOLERANCE_MS);
-        // Measured with the records it is committed with, which hold what the backup reads
-        // added: the enrollment refuses those App IDs too.
-        self.recovery_body_in(&state, Some(&base), lost, origin, [0; 32], until)?;
         if !pubky_dispatch_core::records::is_origin(origin) {
             return Err(SignerError::InvalidData(
                 pubky_dispatch_core::Error::Invalid(
