@@ -1983,14 +1983,21 @@ impl App {
                     self.note_processed(entry, &received, &[], read)?;
                     return Ok(self.dropped(entry.seq, 10, reason));
                 }
-                Outcome::Need(needs) => match self.read_needs(&needs, &mut fetched).await? {
-                    Needs::Read => continue,
-                    Needs::Wait => return Ok(Step::Hold),
-                    Needs::TooMany => {
-                        self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
-                        return Ok(Step::Pass);
+                Outcome::Need(needs) => {
+                    let before = fetched.len();
+                    let needs = self.read_needs(&needs, &mut fetched).await;
+                    // Whatever the reads end in, a wait or a failure included, each read that
+                    // committed is staged into the page before the page commits.
+                    self.restage_claims_read(&fetched[before..], read).await?;
+                    match needs? {
+                        Needs::Read => continue,
+                        Needs::Wait => return Ok(Step::Hold),
+                        Needs::TooMany => {
+                            self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
+                            return Ok(Step::Pass);
+                        }
                     }
-                },
+                }
                 Outcome::Retry(failure) => {
                     return self.retry_later(entry, &received.plaintext, parked, failure, read);
                 }
@@ -2203,6 +2210,25 @@ impl App {
         Ok(read)
     }
 
+    /// After claim reads a receive step asked for committed, the row of each claim read
+    /// that the page's transaction stages is staged again with what the read kept
+    /// ([`App::claim_row_after_read`]), so the page's commit doesn't undo it. Only a read
+    /// that found the claim wrote its row.
+    async fn restage_claims_read(
+        &self,
+        fetched: &[([u8; 32], ClaimFetch)],
+        read: &mut Read,
+    ) -> Result<(), AppError> {
+        for (claim_key, fetch) in fetched {
+            let key = super::claims::claim_key_of(claim_key);
+            if matches!(fetch, ClaimFetch::Read(_)) && read.tx.pending_state(&key) == Some(true) {
+                let row = self.claim_row_after_read(claim_key, &read.tx).await?;
+                read.tx.put(&key, &row)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The reads a receive step asked for ([`Outcome::Need`]), added to `fetched`: each
     /// claim read and checked as [`App::read_claim`] reads it, its view kept in that call's
     /// own commit, which records no cursor move. At most [`MAX_CLAIM_READS`] claims for one
@@ -2368,7 +2394,11 @@ impl App {
         // one, so an effect is never kept while the service can't be reached.
         self.fresh_service_time().await?;
         let batch = self.sign_ops(effect.ops, cursor_to)?;
+        let deadlines = self
+            .write_deadlines(written.deadlines, &mut read.tx)
+            .await?;
         let pending = PendingEffect {
+            deadlines,
             body: batch.body().to_vec(),
             seq: entry.seq,
             sender: entry.sender,
@@ -2381,11 +2411,6 @@ impl App {
             past_held,
             generation: entry.generation,
             stored: entry.stored,
-            deadlines: written
-                .deadlines
-                .iter()
-                .map(|(claim_key, deadline)| (pubky_dispatch_core::enc::b64(claim_key), *deadline))
-                .collect(),
             kept_ms: self.kept_stamp(),
             forget: written.forget.to_vec(),
             entry: KeptEntry {
@@ -2523,10 +2548,7 @@ impl App {
     ) -> Result<(), AppError> {
         let now = self.now();
         let mut tx = self.tx()?;
-        let settles = PendingBatch {
-            deadlines: pending.deadlines.clone(),
-            ..PendingBatch::default()
-        };
+        let settles = PendingBatch::default();
         for (index, op) in batch.ops().iter().enumerate() {
             if let Some(plan) = historical
                 && let Some(write) = plan.get(op, index)
@@ -2546,6 +2568,8 @@ impl App {
             now,
         )?;
         tx.local(&pending.local)?;
+        self.take_write_deadlines(&pending.deadlines, &mut tx)
+            .await?;
         for key in &pending.forget {
             tx.delete(key)?;
         }

@@ -40,6 +40,8 @@ enum Mode {
     NeedAgain,
     /// Ask for more claims than one entry gets.
     NeedTooMany,
+    /// Read the obligation's claim from the Dispatch, and apply nothing more.
+    Read,
 }
 
 /// What one call of the receive step saw.
@@ -55,6 +57,10 @@ struct ReadsProtocol {
     items: ItemsProtocol,
     mode: Mutex<Mode>,
     seen: Mutex<Vec<Seen>>,
+    /// Run once, as the receive step first asks for a claim.
+    on_need: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Another claim the receive step asks for, after the obligation's.
+    also_need: Mutex<Option<[u8; 32]>>,
 }
 
 impl ReadsProtocol {
@@ -63,6 +69,8 @@ impl ReadsProtocol {
             items: ItemsProtocol::default(),
             mode: Mutex::new(mode),
             seen: Mutex::new(Vec::new()),
+            on_need: Mutex::new(None),
+            also_need: Mutex::new(None),
         })
     }
 
@@ -141,9 +149,17 @@ impl Protocol for ReadsProtocol {
             fetched: fetched.clone(),
         });
         match mode {
-            Mode::Settle => {
+            Mode::Settle | Mode::Read => {
                 if fetched.is_none() {
-                    return Outcome::Need(vec![Need::Claim(claim_key)]);
+                    if let Some(on_need) = self.on_need.lock().unwrap().take() {
+                        on_need();
+                    }
+                    let mut needs = vec![Need::Claim(claim_key)];
+                    needs.extend(self.also_need.lock().unwrap().map(Need::Claim));
+                    return Outcome::Need(needs);
+                }
+                if mode == Mode::Read {
+                    return Outcome::Apply(Effect::default());
                 }
                 let evidence = *blake3::hash(message.message.msg_id.as_bytes()).as_bytes();
                 Self::settle(cx, claim_key, evidence);
@@ -303,6 +319,110 @@ async fn test_receive_need_reads_the_claim_and_settles_it_with_the_cursor() {
     let read = wallet.read_claim(&claim_key).await.unwrap().unwrap();
     assert!(read.view.tombstone);
     assert!(read.entries.is_empty());
+}
+
+#[tokio::test]
+async fn test_receive_need_read_is_not_undone_by_its_page() {
+    // On one feed page the app keeps another app's attempt on the claim; a receive step's
+    // read then commits the claim SETTLED at step 4, written meanwhile; a later entry of
+    // the page fails the first attempt at step 2. The next page fails, so nothing after
+    // repairs the row: the page's commit must keep the SETTLED row.
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::Settle);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    let claim_key = attempt_elsewhere(&mut phone).await;
+    w.note(wallet.app_id(), "receipt");
+    phone
+        .write_claim(
+            ClaimOp::failed(claim_key, 1, ATTEMPT),
+            vec![],
+            ObligationDeadline::NotKnown,
+        )
+        .await
+        .unwrap();
+    let dispatch = Arc::clone(&w.dispatch);
+    let keys = app_keys("phone");
+    *protocol.on_need.lock().unwrap() = Some(Box::new(move || {
+        let other = [9; 16];
+        dispatch
+            .app_op(
+                &keys,
+                ClaimOp::attempt(claim_key, 2, other, 3600, None).kind(),
+            )
+            .unwrap();
+        let done = ClaimOp::done(claim_key, 3, other, Basis::Evidence, Some([1; 32])).unwrap();
+        dispatch.app_op(&keys, done.kind()).unwrap();
+        dispatch.fail_next(Fault::Error {
+            path: "feed".into(),
+            code: ErrorCode::Unavailable,
+            current: json!({}),
+        });
+    }));
+    let _ = wallet.receive(None).await;
+    let kept = wallet.claim_evidence(&claim_key).await.unwrap().unwrap();
+    assert_eq!(
+        (kept.view.status, kept.view.step),
+        (ClaimStatus::Settled, 4)
+    );
+}
+
+#[tokio::test]
+async fn test_receive_need_read_is_not_undone_when_the_next_read_waits() {
+    // On one feed page the app keeps another app's attempt on the claim; a receive step
+    // asks for that claim and another: the first read commits the claim SETTLED at step 4,
+    // written meanwhile, and the second fails, so the entry waits. The page's commit must
+    // keep the SETTLED row.
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::Settle);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    let claim_key = attempt_elsewhere(&mut phone).await;
+    let other = [7; 32];
+    *protocol.also_need.lock().unwrap() = Some(other);
+    w.note(wallet.app_id(), "receipt");
+    let dispatch = Arc::clone(&w.dispatch);
+    let keys = app_keys("phone");
+    *protocol.on_need.lock().unwrap() = Some(Box::new(move || {
+        let done = ClaimOp::done(claim_key, 1, ATTEMPT, Basis::Evidence, Some([1; 32])).unwrap();
+        dispatch.app_op(&keys, done.kind()).unwrap();
+        for _ in 0..4 {
+            dispatch.fail_next(Fault::Error {
+                path: pubky_dispatch_core::enc::b64(&other),
+                code: ErrorCode::Unavailable,
+                current: json!({}),
+            });
+        }
+    }));
+    let _ = wallet.receive(None).await;
+    w.dispatch.lock().faults.clear();
+    let kept = wallet.claim_evidence(&claim_key).await.unwrap().unwrap();
+    assert_eq!(
+        (kept.view.status, kept.view.step),
+        (ClaimStatus::Settled, 2)
+    );
+}
+
+#[tokio::test]
+async fn test_receive_need_read_at_the_same_step_keeps_its_later_flags() {
+    // On one feed page the app keeps another app's attempt from its proof, not orphaned
+    // when written; the receive step's read, past the attempt's orphan interval, shows it
+    // orphaned at the same step. The page's commit keeps the read's view.
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::Read);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    let claim_key = attempt_elsewhere(&mut phone).await;
+    w.note(wallet.app_id(), "receipt");
+    w.clock.advance_ms(2 * 3_600_000);
+    wallet.receive(None).await.unwrap();
+    assert!(protocol.seen().iter().any(|seen| matches!(
+        &seen.fetched,
+        Some(ClaimFetch::Read(read)) if read.view.attempts[0].orphaned
+    )));
+    let kept = wallet.claim_evidence(&claim_key).await.unwrap().unwrap();
+    assert_eq!(kept.view.step, 1);
+    assert!(kept.view.attempts[0].orphaned);
 }
 
 #[tokio::test]

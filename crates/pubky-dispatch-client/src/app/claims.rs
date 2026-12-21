@@ -189,10 +189,55 @@ pub(crate) struct KeptClaim {
     #[serde(default)]
     observed_at_ms: Option<u64>,
     /// The deadline the app computes itself.
-    own_deadline: ObligationDeadline,
+    pub(crate) own_deadline: ObligationDeadline,
+    /// The number of the statement `own_deadline` comes from: statements of the deadline,
+    /// the host's settings and the writes kept with one, are numbered in the order they are
+    /// made ([`App::take_write_deadlines`]).
+    #[serde(default)]
+    stated: u64,
+    /// The number the last statement of the deadline was given.
+    #[serde(default)]
+    statements: u64,
+}
+
+/// The deadline a kept write carries for a claim it writes ([`OpBatch::obligation_deadline`],
+/// [`super::ReceiveContext::claim`]), kept with the write until the service takes it, with
+/// the number of its statement ([`App::take_write_deadlines`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WriteDeadline {
+    #[serde(with = "pubky_dispatch_core::enc::serde_b64")]
+    claim_key: [u8; 32],
+    deadline: ObligationDeadline,
+    stated: u64,
 }
 
 impl KeptClaim {
+    /// A row for a claim the app hasn't seen: no view, no evidence, only the own deadline
+    /// set before (Dispatch wire 6.8).
+    fn unseen() -> Self {
+        Self {
+            view: Value::Null,
+            settled_proof: None,
+            last_entry_ms: None,
+            observed_at_ms: None,
+            own_deadline: ObligationDeadline::NotKnown,
+            stated: 0,
+            statements: 0,
+        }
+    }
+
+    /// The next statement of the deadline: its number, counted on this row.
+    fn next_statement(&mut self) -> u64 {
+        self.statements = self.statements.saturating_add(1);
+        self.statements
+    }
+
+    /// Whether the app has seen the claim: a row without a view holds an own deadline only,
+    /// and is never evidence.
+    pub(crate) fn seen(&self) -> bool {
+        !self.view.is_null()
+    }
+
     pub(crate) fn view(&self) -> Result<ClaimView, AppError> {
         Ok(ClaimView::from_value(&self.view)?)
     }
@@ -416,12 +461,17 @@ fn finished_or_failed(view: &ClaimView) -> bool {
 }
 
 impl App {
-    /// What the app keeps of a claim.
+    /// What the app keeps of a claim it has seen; a row holding only an own deadline is
+    /// none ([`KeptClaim::seen`]).
     pub(crate) async fn kept_claim(
         &self,
         claim_key: &[u8; 32],
     ) -> Result<Option<KeptClaim>, AppError> {
-        self.reader().get(&claim_key_of(claim_key)).await
+        Ok(self
+            .reader()
+            .get::<KeptClaim>(&claim_key_of(claim_key))
+            .await?
+            .filter(KeptClaim::seen))
     }
 
     /// The evidence the app keeps for `claim_key`.
@@ -451,7 +501,11 @@ impl App {
     }
 
     /// Set the deadline the app computes itself for the obligation of `claim_key` (Dispatch
-    /// wire 6.8).
+    /// wire 6.8), at once: the host's newest statement, it always wins, `NotKnown`
+    /// included. It is kept on the claim's row (`claim/`) whether or not the app has seen
+    /// the claim yet: a row it hasn't seen is never evidence, and goes once nothing needs it
+    /// ([`App::prune_claim_evidence`]). A write's own deadline counts only once the service
+    /// takes the write (`App::take_write_deadlines`).
     ///
     /// # Errors
     ///
@@ -463,15 +517,120 @@ impl App {
     ) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let Some(mut kept) = self.kept_claim(claim_key).await? else {
-                return Ok(());
-            };
-            kept.own_deadline = deadline;
             let mut tx = self.tx()?;
-            tx.put(&claim_key_of(claim_key), &kept)?;
+            let mut row = self.claim_row_in(claim_key, &tx).await?;
+            row.own_deadline = deadline;
+            row.stated = row.next_statement();
+            tx.put(&claim_key_of(claim_key), &row)?;
             self.commit(tx).await
         })
         .await
+    }
+
+    /// The deadlines a write carries, as it is kept in `tx`: each given the next statement
+    /// number on its claim's row, which `tx` writes, the deadline unchanged. `NotKnown` says
+    /// nothing, and is not kept.
+    pub(crate) async fn write_deadlines(
+        &self,
+        deadlines: &[([u8; 32], ObligationDeadline)],
+        tx: &mut Tx,
+    ) -> Result<Vec<WriteDeadline>, AppError> {
+        let mut kept = Vec::new();
+        for (claim_key, deadline) in deadlines {
+            if *deadline == ObligationDeadline::NotKnown {
+                continue;
+            }
+            let mut row = self.claim_row_in(claim_key, tx).await?;
+            let stated = row.next_statement();
+            tx.put(&claim_key_of(claim_key), &row)?;
+            kept.push(WriteDeadline {
+                claim_key: *claim_key,
+                deadline: *deadline,
+                stated,
+            });
+        }
+        Ok(kept)
+    }
+
+    /// The rule for who writes the own deadline on `claim/<K>`, and when (Dispatch wire
+    /// 6.8):
+    /// - the host's [`App::set_obligation_deadline`] writes it at once, in its own commit,
+    ///   whatever the row holds: it is the newest statement, and always wins;
+    /// - a write's deadline ([`OpBatch::obligation_deadline`],
+    ///   [`super::ReceiveContext::claim`]) is kept with the write, not on the row, and is
+    ///   written here, into the commit in which the service is found to have taken the
+    ///   write (its answer, a resend's, the chain showing its ID, held proofs or a
+    ///   provider switch), on a row seen or not. Statements are numbered in the order they
+    ///   are made, a write's as it is kept, so a write's deadline replaces only one stated
+    ///   before it: the host's later setting, or a later write taken first, stays. A
+    ///   refused write, a `409` that leaves the write untaken (a claim conflict, `409
+    ///   stale_generation`), a repeated entry, a drop, sent or unsent, writes nothing; an
+    ///   earlier generation's `409 conflict` on the batch's imported ID shows the write
+    ///   applied, and writes it. `NotKnown` is no deadline, and never replaces one;
+    /// - nothing else writes it: no read, feed entry or replay of a proof;
+    /// - the prune keeps the claim, its evidence, deadline and count included, while a kept
+    ///   write writes the claim or carries a deadline for it, or a marked read of it waits
+    ///   ([`App::prune_claim_evidence`]).
+    pub(crate) async fn take_write_deadlines(
+        &self,
+        deadlines: &[WriteDeadline],
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        for kept in deadlines {
+            let mut row = self.claim_row_in(&kept.claim_key, tx).await?;
+            if kept.stated > row.stated {
+                row.own_deadline = kept.deadline;
+                row.stated = kept.stated;
+                tx.put(&claim_key_of(&kept.claim_key), &row)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The row a writer of `claim/<K>` starts from in `tx`, the one rule every writer of
+    /// the row follows: the newer of the row `tx` stages and the row the store holds, a
+    /// SETTLED view first, then the higher step, the staged one on a tie, with the own
+    /// deadline `tx` stages, since a transaction's own writes are the latest; a row with no
+    /// view when neither holds one (Dispatch wire 6.8).
+    /// So a commit that wrote the row while `tx` was open, such as a claim read a receive
+    /// step asked for during a feed page, is never undone by an older row `tx` staged
+    /// before it, and a writer then moves the row on only as its own rules allow.
+    pub(crate) async fn claim_row_in(
+        &self,
+        claim_key: &[u8; 32],
+        tx: &Tx,
+    ) -> Result<KeptClaim, AppError> {
+        let key = claim_key_of(claim_key);
+        let committed = self.reader().get::<KeptClaim>(&key).await?;
+        let staged = match tx.pending_get::<KeptClaim>(&key)? {
+            None => return Ok(committed.unwrap_or_else(KeptClaim::unseen)),
+            // Deleted in `tx`: nothing of the store's row stays.
+            Some(None) => return Ok(KeptClaim::unseen()),
+            Some(Some(staged)) => staged,
+        };
+        let Some(committed) = committed else {
+            return Ok(staged);
+        };
+        Ok(newer_row(staged, committed, false))
+    }
+
+    /// The row a feed page stages for `claim_key` once a claim read a receive step asked
+    /// for has committed while the page's `tx` was open: [`App::claim_row_in`]'s rule, but
+    /// the read is the later answer, so on a tie of status and step its view, with what a
+    /// same-step answer changes (such as `orphaned`), wins over the row the page staged
+    /// before it, as a read replaces a held view of its step ([`App::read_claim`]). The
+    /// page's own deadline and any settled proof or entry time it staged stay.
+    pub(crate) async fn claim_row_after_read(
+        &self,
+        claim_key: &[u8; 32],
+        tx: &Tx,
+    ) -> Result<KeptClaim, AppError> {
+        let key = claim_key_of(claim_key);
+        let committed = self.reader().get::<KeptClaim>(&key).await?;
+        match (tx.pending_get::<KeptClaim>(&key)?, committed) {
+            (Some(Some(staged)), Some(committed)) => Ok(newer_row(staged, committed, true)),
+            _ => self.claim_row_in(claim_key, tx).await,
+        }
     }
 
     /// Write one claim entry, with `conditions`, in a batch of its own (Dispatch wire 6.2), and
@@ -739,13 +898,8 @@ impl App {
             Err(reason) => return Err(self.raise(Alarm::Rollback { reason }).await),
         };
         let mut tx = self.tx()?;
-        let mut kept = self.kept_claim(claim_key).await?.unwrap_or(KeptClaim {
-            view: Value::Null,
-            settled_proof: None,
-            last_entry_ms: None,
-            observed_at_ms: None,
-            own_deadline: ObligationDeadline::NotKnown,
-        });
+        // The row as held, one with only an own deadline included: the deadline stays.
+        let mut kept = self.claim_row_in(claim_key, &tx).await?;
         let held_view = kept.view();
         let held_settled = held_view
             .as_ref()
@@ -831,7 +985,7 @@ impl App {
             let at = self.now();
             let mut tx = self.tx()?;
             for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
-                if !marked.contains(&rest) && followed(&kept, now) {
+                if kept.seen() && !marked.contains(&rest) && followed(&kept, now) {
                     tx.put(&format!("{REREAD_PREFIX}{rest}"), &at)?;
                 }
             }
@@ -849,7 +1003,9 @@ impl App {
                 .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
             let held = |kept: Option<KeptClaim>| kept.map(|kept| (kept.view, kept.settled_proof));
             let before = held(self.kept_claim(&claim_key).await?);
-            if before.is_none() {
+            // A row with only the app's own deadline is read too: its write applied without
+            // a proof ([`App::settle_op`]), and the read gives the row its view.
+            if before.is_none() && !self.reader().exists(&claim_key_of(&claim_key)).await? {
                 // No longer held: its evidence went.
                 let mut tx = self.tx()?;
                 tx.delete(&reread_key(&claim_key))?;
@@ -1063,7 +1219,13 @@ impl App {
     /// Drop the evidence whose retention has passed (Dispatch wire 6.8): every bound lies
     /// before the earlier of the highest verified service time and the device clock plus 24
     /// hours. Returns how many claims' evidence went. Without a verified service time
-    /// nothing goes.
+    /// nothing goes. The row is the own deadline's one home, and its evidence may be what
+    /// settles a kept write past its answer window (`App::settle_or_drop_unanswered`), so
+    /// a claim goes only once nothing needs it any more: no kept batch and no kept effect
+    /// writes the claim or carries a deadline for it, and no read of it is marked (a write
+    /// the old chain showed applied without its proof). While something does, the claim
+    /// stays whole, its view, entries, deadline and statement numbers; a row for a claim
+    /// the app hasn't seen goes at the first prune that finds nothing needing it.
     ///
     /// # Errors
     ///
@@ -1077,7 +1239,16 @@ impl App {
             let horizon = service.min(self.now().saturating_add(SERVICE_AHEAD_BOUND_MS));
             let mut tx = self.tx()?;
             let mut dropped = 0u64;
+            let mut written: Option<std::collections::BTreeSet<Vec<u8>>> = None;
             for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
+                let claim_key = unb64_array::<32>(&rest)
+                    .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+                if !kept.seen() {
+                    if !self.deadline_needed(&claim_key, &mut written).await? {
+                        tx.delete(&claim_key_of(&claim_key))?;
+                    }
+                    continue;
+                }
                 let Ok(view) = kept.view() else {
                     continue;
                 };
@@ -1088,11 +1259,9 @@ impl App {
                 else {
                     continue;
                 };
-                if until < horizon {
-                    let claim_key = unb64_array::<32>(&rest)
-                        .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-                    tx.delete(&claim_key_of(&claim_key))?;
+                if until < horizon && !self.deadline_needed(&claim_key, &mut written).await? {
                     tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(&claim_key)))?;
+                    tx.delete(&claim_key_of(&claim_key))?;
                     tx.delete(&reread_key(&claim_key))?;
                     dropped = dropped.saturating_add(1);
                 }
@@ -1101,6 +1270,50 @@ impl App {
             Ok(dropped)
         })
         .await
+    }
+
+    /// Whether a kept write or a marked read still needs the claim `claim_key`, its own
+    /// deadline or its evidence; `written` caches the claim keys the kept writes write or
+    /// carry a deadline for, read once per prune.
+    async fn deadline_needed(
+        &self,
+        claim_key: &[u8; 32],
+        written: &mut Option<std::collections::BTreeSet<Vec<u8>>>,
+    ) -> Result<bool, AppError> {
+        if written.is_none() {
+            *written = Some(self.claims_kept_writes_write().await?);
+        }
+        Ok(written
+            .as_ref()
+            .is_some_and(|written| written.contains(claim_key.as_slice()))
+            || self.reader().exists(&reread_key(claim_key)).await?)
+    }
+
+    /// The claim keys the kept `opq/` batches and the kept received effect write, or carry
+    /// an own deadline for: a write may carry one for a claim it doesn't write
+    /// ([`OpBatch::obligation_deadline`]), whose statement number counts on the row.
+    async fn claims_kept_writes_write(
+        &self,
+    ) -> Result<std::collections::BTreeSet<Vec<u8>>, AppError> {
+        use super::batch::{PENDING_PREFIX, PendingBatch};
+        let mut written = std::collections::BTreeSet::new();
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        for (_, pending) in self.reader().scan::<PendingBatch>(PENDING_PREFIX).await? {
+            written.extend(pending.deadlines.iter().map(|d| d.claim_key.to_vec()));
+            bodies.push(pending.body);
+        }
+        if let Some(effect) = self.state.pending_effect.as_ref() {
+            written.extend(effect.deadlines.iter().map(|d| d.claim_key.to_vec()));
+            bodies.push(effect.body.clone());
+        }
+        for body in bodies {
+            for op in crate::client::Batch::from_body(body)?.ops() {
+                if let OpKind::Claim(fields) = &op.body().kind {
+                    written.insert(fields.claim_key.clone());
+                }
+            }
+        }
+        Ok(written)
     }
 
     /// The doubtful and orphaned rules for `claim_key`, from the view and entries the app
@@ -1233,12 +1446,14 @@ impl App {
         Ok(out)
     }
 
-    /// An own claim entry the Dispatch answered: its proof and view kept.
+    /// An own claim entry the Dispatch answered: its proof and view kept. A `replayed` one
+    /// is an earlier answer's proof held from claim reads, settling a kept batch whose answer
+    /// was lost: it keeps a view the app holds from since then ([`App::keep_entry`]).
     pub(crate) async fn keep_claim_proof(
         &mut self,
         op: &SignedOp,
         proof: &TransitionProof,
-        deadline: Option<ObligationDeadline>,
+        replayed: bool,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         let OpKind::Claim(fields) = &op.body().kind else {
@@ -1247,7 +1462,7 @@ impl App {
         let Ok(entry) = fields.check() else {
             return Ok(());
         };
-        self.keep_entry(&entry, op.signed(), proof, deadline, tx)
+        self.keep_entry(&entry, op.signed(), proof, replayed, tx)
             .await
     }
 
@@ -1291,42 +1506,51 @@ impl App {
                 })
                 .await);
         }
-        self.keep_entry(&entry, &item.item, &proof, None, tx).await
+        self.keep_entry(&entry, &item.item, &proof, false, tx).await
     }
 
+    /// Keep a claim entry and its proof's view; the own deadline the claim's row holds
+    /// stays, whatever the entry's answer (Dispatch wire 6.8). A `replayed` entry, an earlier answer's proof held from claim reads, is older than what the app may
+    /// hold since: it replaces only a view of an earlier step, or none, so one held at its
+    /// step stays with its flags (`orphaned` as of that later answer), and its settled
+    /// proof moves only with the view (Dispatch wire 6.8).
     async fn keep_entry(
         &mut self,
         entry: &ClaimEntry,
         op: &SignedDoc,
         proof: &TransitionProof,
-        deadline: Option<ObligationDeadline>,
+        replayed: bool,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         let Ok(view) = ClaimView::from_value(&proof.body().state) else {
             return Ok(());
         };
         let claim_key = entry.claim_key;
-        let mut kept = self.kept_claim(&claim_key).await?.unwrap_or(KeptClaim {
-            view: Value::Null,
-            settled_proof: None,
-            last_entry_ms: None,
-            observed_at_ms: None,
-            own_deadline: ObligationDeadline::NotKnown,
-        });
+        // The newer of the row `tx` stages, an earlier entry of the same commit's included,
+        // and the row the store holds ([`App::claim_row_in`]); one holding only an own
+        // deadline included, which stays.
+        let mut kept = self.claim_row_in(&claim_key, tx).await?;
         let held = (kept.view.clone(), kept.settled_proof.clone());
         let held_view = kept.view();
         let held_settled = held_view
             .as_ref()
             .is_ok_and(|v| v.status == ClaimStatus::Settled);
+        let held_none = held_view.is_err();
         let held_step = held_view.map_or(0, |v| v.step);
         // Once this app holds a SETTLED view for the claim, a non-SETTLED entry must not
         // overwrite the kept SETTLED view or advance `last_entry_ms`, while still recording
         // the entry, `own_deadline`, and writer (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
         let preserve_settled = held_settled && view.status != ClaimStatus::Settled;
-        if !preserve_settled && view.step >= held_step {
+        let newer = if replayed {
+            held_none || view.step > held_step
+        } else {
+            view.step >= held_step
+        };
+        if !preserve_settled && newer {
             kept.view = view.to_value();
         }
-        if view.status == ClaimStatus::Settled {
+        // A replayed proof moves the settled proof with the view, or not at all.
+        if view.status == ClaimStatus::Settled && (!replayed || newer) {
             kept.settled_proof = Some(proof.signed().clone());
         }
         // Raised when what the app holds changed: an entry it already kept, met again (a
@@ -1335,9 +1559,6 @@ impl App {
         let at = proof.envelope().server_time;
         if !preserve_settled {
             kept.last_entry_ms = Some(kept.last_entry_ms.map_or(at, |t| t.max(at)));
-        }
-        if let Some(deadline) = deadline {
-            kept.own_deadline = deadline;
         }
         tx.put(&claim_key_of(&claim_key), &kept)?;
         tx.put(
@@ -1353,6 +1574,43 @@ impl App {
             self.events.push(AppEvent::ClaimChanged { claim_key });
         }
         Ok(())
+    }
+}
+
+/// The newer of a row `tx` stages and the row the store holds ([`App::claim_row_in`]): a
+/// SETTLED view first, then the higher step; on a tie the staged row, or, with
+/// `committed_later`, the stored row's view with the staged evidence it lacks. The own
+/// deadline and its statement numbers are always the staged ones (Dispatch wire 6.8).
+fn newer_row(staged: KeptClaim, committed: KeptClaim, committed_later: bool) -> KeptClaim {
+    let rank = |row: &KeptClaim| {
+        row.view()
+            .ok()
+            .map(|view| (view.status == ClaimStatus::Settled, view.step))
+    };
+    let (committed_rank, staged_rank) = (rank(&committed), rank(&staged));
+    if committed_rank < staged_rank || committed_rank == staged_rank && !committed_later {
+        return staged;
+    }
+    let tie = committed_rank == staged_rank;
+    KeptClaim {
+        settled_proof: match committed.settled_proof {
+            None if tie => staged.settled_proof,
+            proof => proof,
+        },
+        last_entry_ms: if tie {
+            committed.last_entry_ms.max(staged.last_entry_ms)
+        } else {
+            committed.last_entry_ms
+        },
+        observed_at_ms: if tie {
+            committed.observed_at_ms.or(staged.observed_at_ms)
+        } else {
+            committed.observed_at_ms
+        },
+        own_deadline: staged.own_deadline,
+        stated: staged.stated,
+        statements: staged.statements,
+        view: committed.view,
     }
 }
 

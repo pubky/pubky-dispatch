@@ -7894,6 +7894,7 @@ async fn test_loss_reports_the_attempts_of_a_kept_effect_it_drops() {
         .sign_ops(vec![(Vec::new(), attempt.kind())], None)
         .unwrap();
     let pending = crate::app::state::PendingEffect {
+        deadlines: Vec::new(),
         body: batch.body().to_vec(),
         seq: 99,
         sender: lost.w.bob.public(),
@@ -7906,7 +7907,6 @@ async fn test_loss_reports_the_attempts_of_a_kept_effect_it_drops() {
         past_held: false,
         generation: 1,
         stored: None,
-        deadlines: Vec::new(),
         kept_ms: lost.note_at_ms,
         forget: Vec::new(),
         entry: crate::app::state::KeptEntry {
@@ -7972,6 +7972,7 @@ async fn keep_an_effect(
         plaintext: b"kept".to_vec(),
     };
     let pending = crate::app::state::PendingEffect {
+        deadlines: Vec::new(),
         body: batch.body().to_vec(),
         seq,
         sender: w.bob.public(),
@@ -7984,7 +7985,6 @@ async fn keep_an_effect(
         past_held,
         generation: 1,
         stored: parked.then_some(seq),
-        deadlines: Vec::new(),
         kept_ms: w.clock.now_ms(),
         forget: Vec::new(),
         entry: entry.clone(),
@@ -8345,6 +8345,1085 @@ async fn test_kept_batch_of_an_earlier_generation_past_the_window_is_dropped_at_
             e,
             AppEvent::KeptBatchSignedAgain { .. }
         )));
+    }
+}
+
+/// An unaccounted registration: a restore question is open, outside reconcile mode.
+async fn open_restore_question(app: &mut App) {
+    let registration = crate::app::state::Registration {
+        kid: [0; 8],
+        seq: None,
+        at_ms: None,
+        status: crate::app::state::RegStatus::Unaccounted,
+    };
+    let mut tx = app.tx().unwrap();
+    tx.put(&crate::app::state::key::registration(1), &registration)
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.registrations.insert(1, registration);
+    assert_eq!(app.restore_question(), vec![1]);
+    assert!(matches!(
+        app.may_attempt(false),
+        Err(crate::app::Refusal::RestoreQuestionOpen)
+    ));
+}
+
+async fn begin_reconcile_during_carry(app: &mut App) {
+    app.state.restore = Some(crate::app::state::RestoreState {
+        reconcile: true,
+        ..Default::default()
+    });
+    let restore = app.state.restore.clone().unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::state::key::RESTORE, &restore).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(app.may_attempt(false).is_err());
+}
+
+/// A kept batch holding an attempt across a move or key change, while the app may not
+/// attempt (`reconcile`): in reconcile mode, or, with `question`, with a restore question
+/// open outside it.
+async fn carried_attempt_reconcile(
+    carry: crate::app::provider::Carry,
+    reconcile: bool,
+    past_window: bool,
+    question: bool,
+) {
+    use crate::app::provider::Carry;
+
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch.fail_next(match carry {
+        Carry::ReadToEnd => Fault::Unanswered {
+            path: "ops".into(),
+            after: 0,
+        },
+        Carry::ResendFirst => Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        },
+        Carry::AfterLoss => unreachable!("not a move carry"),
+    });
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    assert!(
+        app.submit_batch(kept_peer_batch(carol).op(attempt.kind()))
+            .await
+            .is_err()
+    );
+    let (id, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    assert_eq!(pending.kept_ms.is_none(), carry == Carry::ResendFirst);
+    if past_window {
+        w.clock
+            .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
+    }
+    let next = match carry {
+        Carry::ReadToEnd => {
+            let n_key = next_key();
+            w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+            let next = w.dispatch.import_into(n_key.to_bytes());
+            router.add(NEXT, &next);
+            next
+        }
+        Carry::ResendFirst => change_key(&w, &router),
+        Carry::AfterLoss => unreachable!("not a move carry"),
+    };
+    if carry == Carry::ReadToEnd {
+        assert!(app.receive(None).await.unwrap().stopped);
+        assert_eq!(
+            app.follow_provider().await.unwrap(),
+            ProviderStatus::AwaitingMove { next_generation: 2 }
+        );
+        let n_key = next_key();
+        publish_at(
+            &w,
+            &next,
+            Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+            2,
+            None,
+        );
+    }
+    if reconcile && question {
+        open_restore_question(&mut app).await;
+    } else if reconcile {
+        begin_reconcile_during_carry(&mut app).await;
+    }
+    assert_eq!(app.reconcile_mode(), reconcile && !question);
+    assert_eq!(app.may_attempt(false).is_err(), reconcile);
+    app.take_events();
+    if reconcile && !question {
+        // Stop right after the switch's commit, which drops nothing: the resume decides.
+        drop(app);
+        let fault = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
+        fault.apply_put_once_as_unknown(crate::app::provider::keys::MOVE.as_bytes());
+        let env = router.env(&w, fault as Arc<dyn StateStore>);
+        let id_bytes = app_keys("wallet").app_id_bytes();
+        let mut faulted = App::load(env, w.protocol.clone(), World::config(), id_bytes)
+            .await
+            .unwrap();
+        assert!(faulted.receive(None).await.is_err());
+        drop(faulted);
+        app = w_load(&w, &router).await;
+        assert_eq!(app.cursor().generation, 2, "{carry:?}: carry not committed");
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Kept { .. })
+        ));
+    }
+
+    let mut events = app.receive(None).await.unwrap().events;
+    app.resume_batches().await.unwrap();
+    events.extend(app.take_events());
+    if app.reconcile_mode() {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        app.resume_batches().await.unwrap();
+        events.extend(app.take_events());
+    }
+    let applied_ops = next.applied();
+    let at_next = |claims: bool| {
+        applied_ops
+            .iter()
+            .filter(|op| {
+                op.body().generation == 2
+                    && match &op.body().kind {
+                        OpKind::Claim(_) => claims,
+                        OpKind::AllowPut { pubky, .. } => !claims && *pubky == carol,
+                        _ => false,
+                    }
+            })
+            .count()
+    };
+    if reconcile {
+        assert_eq!(at_next(true), 0, "{carry:?}: reconcile created an attempt");
+        assert_eq!(
+            at_next(false),
+            0,
+            "{carry:?}: its sibling was carried without it"
+        );
+        assert!(!has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchSignedAgain { .. }
+        )));
+        dropped_with_its_attempt(&mut app).await;
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Dropped {
+                reason: crate::app::KeptBatchDrop::Unsent,
+                ..
+            })
+        ));
+    } else {
+        assert_eq!(
+            at_next(true),
+            1,
+            "{carry:?}: the control did not carry its attempt"
+        );
+        assert_eq!(
+            at_next(false),
+            1,
+            "{carry:?}: the control did not carry its sibling"
+        );
+        assert!(has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchSignedAgain { batch_id, .. } if *batch_id == id
+        )));
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_read_to_end_carry_does_not_create_attempt() {
+    for reconcile in [true, false] {
+        carried_attempt_reconcile(
+            crate::app::provider::Carry::ReadToEnd,
+            reconcile,
+            false,
+            false,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_never_sent_resend_first_carry_does_not_create_attempt() {
+    for reconcile in [true, false] {
+        carried_attempt_reconcile(
+            crate::app::provider::Carry::ResendFirst,
+            reconcile,
+            false,
+            false,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn test_restore_question_carry_does_not_create_attempt() {
+    // Outside reconcile mode, an open restore question holds attempts at a move and at a
+    // key change as reconcile mode does (`App::may_attempt`, Dispatch spec 12.4).
+    use crate::app::provider::Carry;
+    for (carry, past_window) in [
+        (Carry::ReadToEnd, false),
+        (Carry::ResendFirst, false),
+        (Carry::ResendFirst, true),
+    ] {
+        carried_attempt_reconcile(carry, true, past_window, true).await;
+    }
+}
+
+#[tokio::test]
+async fn test_never_sent_carry_ignores_expiry() {
+    for reconcile in [false, true] {
+        carried_attempt_reconcile(
+            crate::app::provider::Carry::ResendFirst,
+            reconcile,
+            true,
+            false,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn test_loss_drops_an_expired_attempt_its_held_proofs_show_applied() {
+    // An attempt batch applied at the service later lost, its answer lost, and a claim read
+    // holding the complete proof of it; the loss is declared past its answer window. The
+    // attempt of the lost generation is dropped and reported, never settled from those
+    // proofs, and its local write is not made (Dispatch spec 12.5 "Kept batches", 12.6
+    // step 5).
+    let store = Arc::new(MemoryStore::new());
+    let lost = lost_world_with(
+        Arc::clone(&store) as Arc<dyn StateStore>,
+        &Permission::ALL,
+        false,
+        true,
+    )
+    .await;
+    lost.w.dispatch.lock().not_hosted_unpinned = false;
+    let mut app = load_lost(&lost, Arc::clone(&store) as Arc<dyn StateStore>).await;
+    lost.w
+        .dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let batch = crate::app::OpBatch::for_protocol("sample")
+        .op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind())
+        .local(LocalWrite::Put {
+            key: b"paid".to_vec(),
+            value: b"1".to_vec(),
+        });
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    app.read_claim(&CLAIM).await.unwrap();
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let kept = crate::client::Batch::from_body(pending.body).unwrap();
+    assert!(app.shared_evidence_proofs(&kept).await.unwrap().is_some());
+    drop(app);
+    lost.w
+        .clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + 1);
+    lost.w.dispatch.lock().not_hosted_unpinned = true;
+    let (mut app, events) = follow_loss(&lost, store as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    assert!(!has(&events, |event| matches!(
+        event,
+        AppEvent::KeptBatchApplied { .. }
+    )));
+    dropped_with_its_attempt(&mut app).await;
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Uncertain,
+            ..
+        })
+    ));
+    assert_eq!(app.protocol_get("sample", b"paid").await.unwrap(), None);
+}
+
+async fn expired_after_loss(attempt: bool) {
+    let store = Arc::new(MemoryStore::new());
+    let lost = lost_world(Arc::clone(&store) as Arc<dyn StateStore>).await;
+    let mut app = load_lost(&lost, Arc::clone(&store) as Arc<dyn StateStore>).await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    lost.next.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    let mut batch = kept_peer_batch(carol);
+    if attempt {
+        batch = batch.op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind());
+    }
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    assert!(app.kept_batches().await.unwrap()[0].1.kept_ms.is_some());
+    lost.w
+        .clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
+    lost.next.lock().faults.clear();
+    let (mut app, events) = follow_loss(&lost, store as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    if attempt {
+        assert!(!has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchSignedAgain { .. }
+        )));
+        dropped_with_its_attempt(&mut app).await;
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Dropped {
+                reason: crate::app::KeptBatchDrop::Uncertain,
+                ..
+            })
+        ));
+        assert_eq!(
+            lost
+                .next
+                .applied()
+                .iter()
+                .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+                .count(),
+            0
+        );
+    } else {
+        assert!(has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchSignedAgain { batch_id, .. } if *batch_id == id
+        )));
+        assert!(!has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchDropped { .. }
+        )));
+        assert_eq!(
+            lost
+                .next
+                .applied()
+                .iter()
+                .filter(|op| {
+                    op.body().generation == 2
+                        && matches!(op.body().kind, OpKind::AllowPut { pubky, .. } if pubky == carol)
+                })
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_expired_after_loss_non_attempt_signs_again() {
+    expired_after_loss(false).await;
+}
+
+#[tokio::test]
+async fn test_expired_after_loss_attempt_drops_uncertain() {
+    expired_after_loss(true).await;
+}
+
+#[tokio::test]
+async fn test_gap_free_in_window_cooperative_effect_rebuilds_once() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    w.note(app.app_id(), "before");
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.receive(None).await.is_err());
+    let effect = app.state.pending_effect.clone().unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.delete(crate::app::state::key::PENDING_EFFECT).unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.pending_effect = None;
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    assert_eq!(
+        app.check_for_move().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::state::key::PENDING_EFFECT, &effect)
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.pending_effect = Some(effect.clone());
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    let built = w.protocol.received.lock().unwrap().len();
+
+    let mut events = app.receive(None).await.unwrap().events;
+    events.extend(app.receive(None).await.unwrap().events);
+    assert!(received(&events, effect.seq));
+    assert_eq!(w.protocol.received.lock().unwrap().len(), built + 1);
+    assert_eq!(reply_grants_at(&next), 1);
+    assert!(app.state.pending_effect.is_none());
+    assert!(app.cursor().seq >= effect.seq);
+}
+
+async fn applied_attempt_chain(w: &World, app: &mut App) -> ([u8; 16], [u8; 32], [u8; 16]) {
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    let id = app
+        .submit_batch(kept_peer_batch(carol).op(attempt.kind()))
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    // Let the old feed prove the batch without a successful resend settling it first.
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "claims".into(),
+        after: 0,
+    });
+    app.receive(None).await.unwrap();
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let wire = crate::client::Batch::from_body(pending.body)
+        .unwrap()
+        .id()
+        .unwrap();
+    assert!(app.state.chain.as_ref().unwrap().holds_batch(&wire));
+    (id, carol, wire)
+}
+
+async fn expired_read_to_end_attempt(reconcile: bool) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let (id, carol, wire) = applied_attempt_chain(&w, &mut app).await;
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
+    w.clock.advance_ms(DAY_MS);
+    w.dispatch
+        .app_op(&app_keys("wallet"), OpKind::DenyPut { pubky: [9; 32] })
+        .unwrap();
+    // Read the later chain without letting the sent batch's expiry settle it before the read.
+    let (queued, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    assert_eq!(queued, id);
+    let mut tx = app.tx().unwrap();
+    tx.delete(&crate::app::batch::pending_key(&id)).unwrap();
+    app.commit(tx).await.unwrap();
+    app.receive(None).await.unwrap();
+    let mut tx = app.tx().unwrap();
+    crate::app::batch::put_kept(&mut tx, &id, &pending).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(!app.state.chain.as_ref().unwrap().holds_batch(&wire));
+    assert!(!app.chain_gap());
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    let (queued, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    assert_eq!(queued, id);
+    let mut tx = app.tx().unwrap();
+    tx.delete(&crate::app::batch::pending_key(&id)).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(app.receive(None).await.unwrap().stopped);
+    let mut tx = app.tx().unwrap();
+    crate::app::batch::put_kept(&mut tx, &id, &pending).unwrap();
+    app.commit(tx).await.unwrap();
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    if reconcile {
+        begin_reconcile_during_carry(&mut app).await;
+    }
+    app.take_events();
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    let report = app.receive(None).await.unwrap();
+    let mut events = report.events;
+    app.resume_batches().await.unwrap();
+    events.extend(app.take_events());
+
+    assert!(!has(&events, |event| matches!(
+        event,
+        AppEvent::KeptBatchSignedAgain { .. }
+    )));
+    let applied = next.applied();
+    assert_eq!(
+        applied
+            .iter()
+            .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+            .count(),
+        0
+    );
+    assert_eq!(
+        applied
+            .iter()
+            .filter(|op| {
+                op.body().generation == 2
+                    && matches!(op.body().kind, OpKind::AllowPut { pubky, .. } if pubky == carol)
+            })
+            .count(),
+        0
+    );
+    dropped_with_its_attempt(&mut app).await;
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Uncertain,
+            ..
+        })
+    ));
+    assert_eq!(
+        w.dispatch
+            .applied()
+            .iter()
+            .filter(|op| op.body().generation == 1 && matches!(op.body().kind, OpKind::Claim(_)))
+            .count(),
+        1
+    );
+    assert_eq!(allow_ops_for(&w.dispatch.applied(), carol), 1);
+}
+
+#[tokio::test]
+async fn test_expired_read_to_end_carry_drops_uncertain_in_reconcile() {
+    expired_read_to_end_attempt(true).await;
+}
+
+#[tokio::test]
+async fn test_expired_read_to_end_chain_proof_settles_applied() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let (id, carol, wire) = applied_attempt_chain(&w, &mut app).await;
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
+    assert!(app.state.chain.as_ref().unwrap().holds_batch(&wire));
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    let (queued, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    assert_eq!(queued, id);
+    let mut tx = app.tx().unwrap();
+    tx.delete(&crate::app::batch::pending_key(&id)).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(app.receive(None).await.unwrap().stopped);
+    let mut tx = app.tx().unwrap();
+    crate::app::batch::put_kept(&mut tx, &id, &pending).unwrap();
+    app.commit(tx).await.unwrap();
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    begin_reconcile_during_carry(&mut app).await;
+    app.take_events();
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+
+    let report = app.receive(None).await.unwrap();
+    assert!(has(&report.events, |event| matches!(
+        event,
+        AppEvent::KeptBatchApplied { batch_id } if *batch_id == id
+    )));
+    assert!(!has(&report.events, |event| matches!(
+        event,
+        AppEvent::KeptBatchSignedAgain { .. }
+            | AppEvent::KeptBatchDropped { .. }
+            | AppEvent::AttemptDropped { .. }
+    )));
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    assert!(app.admits(&carol).await.unwrap());
+    assert!(next.applied().iter().all(|op| {
+        op.body().generation != 2
+            || !matches!(op.body().kind, OpKind::Claim(_) | OpKind::AllowPut { .. })
+    }));
+}
+
+#[tokio::test]
+async fn test_expired_carry_settles_from_shared_proofs() {
+    expired_carry_settles_from_shared_proofs(true).await;
+}
+
+#[tokio::test]
+async fn test_expired_carry_settles_from_shared_proofs_without_a_first_send_deadline() {
+    expired_carry_settles_from_shared_proofs(false).await;
+}
+
+/// An expired claim batch, `guarded` by a first-send deadline or not, whose operation and
+/// proof a claim read kept, settles as applied after a move.
+async fn expired_carry_settles_from_shared_proofs(guarded: bool) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let cutoff = w.clock.now_ms() + 600_000;
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let mut batch =
+        crate::app::OpBatch::new()
+            .op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(cutoff)).kind());
+    if guarded {
+        batch = batch.first_send_before(cutoff);
+    }
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    // The claim read keeps the original operation and its proof.
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_some());
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let wire = crate::client::Batch::from_body(pending.body.clone())
+        .unwrap()
+        .id()
+        .unwrap();
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    w.dispatch
+        .app_op(&app_keys("wallet"), OpKind::DenyPut { pubky: [9; 32] })
+        .unwrap();
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    // Read to the freeze without the read's resume settling the batch first.
+    let mut tx = app.tx().unwrap();
+    tx.delete(&crate::app::batch::pending_key(&id)).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(app.receive(None).await.unwrap().stopped);
+    let mut tx = app.tx().unwrap();
+    crate::app::batch::put_kept(&mut tx, &id, &pending).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(!app.state.chain.as_ref().unwrap().holds_batch(&wire));
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+
+    app.receive(None).await.unwrap();
+    app.resume_batches().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+}
+
+/// An attempt batch sent unanswered, then a move with a pending display read (`display`)
+/// or a recovery notice of the old generation, which the switch clears. Inside the batch's
+/// answer window it is signed again and applied once at the new generation; with `expired`
+/// the move is published past it, and the batch, which no held proof shows applied, goes
+/// as uncertain with its attempt (Dispatch spec 12.5 "Kept batches").
+async fn non_reconcile_hold_carry(display: bool, expired: bool) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    let id = app
+        .submit_batch(kept_peer_batch(carol).op(attempt.kind()))
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    assert!(app.receive(None).await.unwrap().stopped);
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    if display {
+        app.begin_display_read().await.unwrap();
+        assert!(app.pending_display_read().is_some());
+    } else {
+        w.dispatch.fail_next(Fault::Error {
+            path: "/feed".into(),
+            code: ErrorCode::RecoveryRequired,
+            current: pubky_dispatch_core::http::RecoveryNotice {
+                generation: 1,
+                reason: pubky_dispatch_core::http::NoticeReason::Behind,
+                permanent: false,
+            }
+            .to_current(),
+        });
+        let _ = app.receive(None).await;
+        assert_eq!(
+            app.recovery_required().map(|notice| notice.generation),
+            Some(1)
+        );
+    }
+    assert!(!app.reconcile_mode());
+    assert!(app.may_attempt(false).is_err());
+    app.take_events();
+    if expired {
+        w.clock
+            .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + 1);
+    }
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+
+    let report = app.receive(None).await.unwrap();
+    let mut events = report.events;
+    app.resume_batches().await.unwrap();
+    events.extend(app.take_events());
+    assert!(app.recovery_required().is_none());
+    assert!(app.pending_display_read().is_none());
+    assert!(app.may_attempt(false).is_ok());
+    if expired {
+        assert!(!has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchSignedAgain { .. }
+        )));
+        assert!(has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchDropped { batch_id, .. } if *batch_id == id
+        )));
+        assert!(has(&events, |event| matches!(
+            event,
+            AppEvent::AttemptDropped { .. }
+        )));
+        assert!(
+            !next
+                .applied()
+                .iter()
+                .any(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+        );
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Dropped { .. })
+        ));
+        return;
+    }
+    assert!(has(&events, |event| matches!(
+        event,
+        AppEvent::KeptBatchSignedAgain { batch_id, .. } if *batch_id == id
+    )));
+    assert!(!has(&events, |event| matches!(
+        event,
+        AppEvent::KeptBatchDropped { .. } | AppEvent::AttemptDropped { .. }
+    )));
+    let applied = next.applied();
+    assert_eq!(
+        applied
+            .iter()
+            .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        applied
+            .iter()
+            .filter(|op| {
+                op.body().generation == 2
+                    && matches!(op.body().kind, OpKind::AllowPut { pubky, .. } if pubky == carol)
+            })
+            .count(),
+        1
+    );
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_non_reconcile_recovery_notice_does_not_drop_carried_attempt() {
+    for expired in [false, true] {
+        non_reconcile_hold_carry(false, expired).await;
+    }
+}
+
+#[tokio::test]
+async fn test_non_reconcile_display_read_does_not_drop_carried_attempt() {
+    for expired in [false, true] {
+        non_reconcile_hold_carry(true, expired).await;
+    }
+}
+
+#[tokio::test]
+async fn test_transient_hold_stale_generation_resend_does_not_create_attempt() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let (id, pending, batch) = kept_attempt_batch(&w, &mut app).await;
+    let changed = change_key(&w, &router);
+    let mut followed = false;
+    for after in 0..6 {
+        changed.fail_next(Fault::Unreachable {
+            path: "ops".into(),
+            after,
+        });
+        let _ = app.receive(None).await;
+        changed.lock().faults.clear();
+        if app.cursor().generation == 2 && app.kept_batches().await.unwrap().len() == 1 {
+            followed = true;
+            break;
+        }
+    }
+    assert!(followed);
+    app.ready_local().await.unwrap();
+    assert!(!app.reconcile_mode());
+    // An open restore question holds attempts without holding the exact old-byte retry.
+    let registration = crate::app::state::Registration {
+        kid: [0; 8],
+        seq: None,
+        at_ms: None,
+        status: crate::app::state::RegStatus::Unaccounted,
+    };
+    let mut tx = app.tx().unwrap();
+    tx.put(&crate::app::state::key::registration(1), &registration)
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.registrations.insert(1, registration);
+    assert_eq!(app.restore_question(), vec![1]);
+    assert!(app.may_attempt(false).is_err());
+    app.take_events();
+
+    app.resend_earlier(&id, &pending, &batch).await.unwrap();
+    assert_eq!(
+        changed
+            .applied()
+            .iter()
+            .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+            .count(),
+        0
+    );
+    assert!(!has(&app.take_events(), |event| matches!(
+        event,
+        AppEvent::KeptBatchSignedAgain { .. }
+    )));
+    dropped_with_its_attempt(&mut app).await;
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Unsent,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn test_reconcile_read_to_end_carry_settles_applied_attempt_batch() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    let id = app
+        .submit_batch(kept_peer_batch(carol).op(attempt.kind()))
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    begin_reconcile_during_carry(&mut app).await;
+    app.take_events();
+
+    let report = app.receive(None).await.unwrap();
+    assert!(has(&report.events, |event| matches!(
+        event,
+        AppEvent::KeptBatchApplied { batch_id } if *batch_id == id
+    )));
+    assert!(!has(&report.events, |event| matches!(
+        event,
+        AppEvent::KeptBatchSignedAgain { .. }
+            | AppEvent::KeptBatchDropped { .. }
+            | AppEvent::AttemptDropped { .. }
+    )));
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    assert!(app.admits(&carol).await.unwrap());
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.resume_batches().await.unwrap();
+    assert!(next.applied().iter().all(|op| {
+        op.body().generation != 2
+            || !matches!(op.body().kind, OpKind::Claim(_) | OpKind::AllowPut { .. })
+    }));
+}
+
+#[tokio::test]
+async fn test_reconcile_stale_generation_resend_does_not_create_attempt() {
+    for reconcile in [true, false] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join_on(
+            &w,
+            &router,
+            Arc::clone(&w.store) as Arc<dyn StateStore>,
+            w.protocol.clone(),
+            &Permission::ALL,
+        )
+        .await;
+        let (id, pending, batch) = kept_attempt_batch(&w, &mut app).await;
+        let changed = change_key(&w, &router);
+        let mut followed = false;
+        for after in 0..6 {
+            changed.fail_next(Fault::Unreachable {
+                path: "ops".into(),
+                after,
+            });
+            let _ = app.receive(None).await;
+            changed.lock().faults.clear();
+            if app.cursor().generation == 2 && app.kept_batches().await.unwrap().len() == 1 {
+                followed = true;
+                break;
+            }
+        }
+        assert!(followed);
+        app.ready_local().await.unwrap();
+        app.state.restore = reconcile.then(|| crate::app::state::RestoreState {
+            reconcile: true,
+            ..Default::default()
+        });
+        assert!(!app.chain_gap(), "the control has no continuity gap");
+        assert_eq!(app.may_attempt(false).is_err(), reconcile);
+        app.take_events();
+
+        app.resend_earlier(&id, &pending, &batch).await.unwrap();
+        let attempts = changed
+            .applied()
+            .iter()
+            .filter(|op| op.body().generation == 2 && matches!(op.body().kind, OpKind::Claim(_)))
+            .count();
+        let events = app.take_events();
+        if reconcile {
+            assert_eq!(
+                attempts, 0,
+                "reconcile created a current-generation attempt"
+            );
+            assert!(!has(&events, |event| matches!(
+                event,
+                AppEvent::KeptBatchSignedAgain { .. }
+            )));
+            dropped_with_its_attempt(&mut app).await;
+            assert!(matches!(
+                app.kept_batch(id).await.unwrap(),
+                Some(crate::app::KeptBatchStatus::Dropped {
+                    reason: crate::app::KeptBatchDrop::Unsent,
+                    ..
+                })
+            ));
+        } else {
+            assert_eq!(attempts, 1, "the no-gap control did not reach re-signing");
+            assert!(has(&events, |event| matches!(
+                event,
+                AppEvent::KeptBatchSignedAgain { .. }
+            )));
+        }
     }
 }
 
@@ -11045,4 +12124,2679 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
         "{handed:?}"
     );
     assert_eq!(ops_at_next(&router), 0);
+}
+
+/// Hold the app behind a checkpoint until its chain has a continuity gap (Dispatch spec 8.3):
+/// a batch kept unanswered holds its cursor while later entries pass the checkpoint.
+async fn gapped(w: &World, app: &mut App) {
+    gapped_holding(w, app, || Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    })
+    .await;
+}
+
+/// As [`gapped`], the kept batch's sends failing with `fault`.
+async fn gapped_holding(w: &World, app: &mut App, fault: impl Fn() -> Fault) {
+    app.set_multi_device(true).await.unwrap();
+    w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        cursor_hold_ms: 0,
+        at_head: true,
+        per_request: 1000,
+    }));
+    for _ in 0..3 {
+        w.note(app.app_id(), "hidden by the checkpoint");
+    }
+    for _ in 0..6 {
+        w.dispatch.fail_next(fault());
+        app.receive(None).await.unwrap();
+        if app.chain_gap() {
+            break;
+        }
+        for _ in 0..3 {
+            w.note(app.app_id(), "past the app's cursor");
+        }
+    }
+    assert!(app.chain_gap());
+    w.dispatch.set_retention(None);
+}
+
+/// A cooperative move from `from` to a service at `origin` under `key` at `generation`, the
+/// app reaching the freeze before the next identity is published, through `check_for_move`
+/// or, with `by_receive`, a read, then following it.
+async fn cooperative_move(
+    w: &World,
+    router: &Router,
+    app: &mut App,
+    from: &ScriptedDispatch,
+    (origin, key): (&str, &SigningKey),
+    (generation, by_receive): (u64, bool),
+) -> Arc<ScriptedDispatch> {
+    let inbox = Inbox::new(origin, key.verifying_key().to_bytes());
+    let freeze = Freeze::sign(
+        &w.alice,
+        FreezeBody {
+            identity: w.alice.public(),
+            inbox: inbox.clone(),
+            next_generation: generation,
+            issued_at: w.clock.now_ms(),
+            nonce: [generation as u8; 16],
+        },
+    )
+    .unwrap();
+    from.freeze(&freeze).unwrap();
+    let next = from.import_into(key.to_bytes());
+    router.add(origin, &next);
+    if by_receive {
+        // The read goes on past a kept batch whose resend goes unanswered, to the freeze.
+        let mut stopped = false;
+        for _ in 0..4 {
+            stopped = app.receive(None).await.is_ok_and(|report| report.stopped);
+            if stopped {
+                break;
+            }
+        }
+        assert!(stopped);
+    } else {
+        assert_eq!(
+            app.check_for_move().await.unwrap(),
+            ProviderStatus::AwaitingMove {
+                next_generation: generation
+            }
+        );
+    }
+    publish_at(w, &next, inbox, generation, None);
+    for _ in 0..4 {
+        if matches!(app.follow_provider().await, Ok(ProviderStatus::Current)) {
+            break;
+        }
+    }
+    assert_eq!(app.cursor().generation, generation);
+    next
+}
+
+/// After a move, the guarded batch `id` is no longer kept with its old bytes, and a new
+/// write goes.
+async fn later_writes_go(app: &mut App, id: [u8; 16]) {
+    assert!(!matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Kept { .. })
+    ));
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    app.submit_batch(crate::app::OpBatch::new().op(OpKind::DenyPut { pubky: dave }))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_cooperative_move_after_a_gap_signs_a_later_guarded_batch_again() {
+    // A gap ended by reconciliation while a received effect was still unanswered; a guarded
+    // batch first sent after it, unanswered past its deadline. A move read to its end signs
+    // the batch for the new generation: the chain decides, and later writes go.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.submit_batch(kept_peer_batch(carol)).await.is_err());
+    gapped(&w, &mut app).await;
+    app.resume_batches().await.unwrap();
+    assert!(app.kept_batches().await.unwrap().is_empty());
+    w.note(app.app_id(), "its effect unanswered");
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.receive(None).await.is_err());
+    assert!(app.state.pending_effect.is_some());
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!app.chain_gap());
+
+    let cutoff = w.clock.now_ms() + 600_000;
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(cutoff + 3_600_000));
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(attempt.kind())
+                .first_send_before(cutoff),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    w.clock.advance_ms(1_200_000);
+    let dispatch = Arc::clone(&w.dispatch);
+    cooperative_move(
+        &w,
+        &router,
+        &mut app,
+        &dispatch,
+        (NEXT, &next_key()),
+        (2, false),
+    )
+    .await;
+    app.receive(None).await.unwrap();
+    later_writes_go(&mut app, id).await;
+}
+
+#[tokio::test]
+async fn test_key_change_drops_an_expired_batch_before_a_later_loss() {
+    // A kept peer added, its answer lost, then removed by another app. Past the answer
+    // window a key change drops the batch as uncertain at its switch, so a provider loss
+    // after it has nothing of it to sign again: the removed peer isn't kept at the
+    // replacement (Dispatch spec 12.5 "Kept batches", 12.6).
+    let w = World::new();
+    let router = Router::of(&w);
+    let permissions = [Permission::ListsManage, Permission::ReplyAdd];
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &permissions,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(kept_peer_batch(carol))
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let phone = w.other_app("phone", &[Permission::ListsManage]);
+    w.dispatch
+        .app_op(
+            &phone,
+            OpKind::AllowDelete {
+                pubky: carol,
+                reason: PeerReason::Kept,
+            },
+        )
+        .unwrap();
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    let changed = change_key(&w, &router);
+    app.refresh_identity().await.unwrap();
+    app.follow_provider().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Uncertain,
+            ..
+        })
+    ));
+
+    let n_key = next_key();
+    let replacement =
+        ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 3, 2)
+            .unwrap();
+    router.add(NEXT, &replacement);
+    publish_at(
+        &w,
+        &replacement,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        3,
+        Some(2),
+    );
+    changed.lock().not_hosted_unpinned = true;
+    app.refresh_identity().await.unwrap();
+    let _ = app.receive(None).await;
+    let _ = app.follow_provider().await;
+    assert_eq!(app.cursor().generation, 3);
+    assert_eq!(allow_ops_for(&replacement.applied(), carol), 0);
+}
+
+/// The guarded batch `id`, past its first-send deadline, ends unsent after a move, and a new
+/// write goes.
+async fn ends_unsent(app: &mut App, id: [u8; 16]) {
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Unsent,
+            ..
+        })
+    ));
+    later_writes_go(app, id).await;
+}
+
+/// A guarded deny-list write first sent while the app's chain has a gap, unanswered past its
+/// deadline, alone in the queue; the gap `ended` by reconciliation before a cooperative move
+/// or still open at it. The move reads its feed to the end and the chain decides: the write
+/// is signed for the new generation, too late to go, and later writes go.
+async fn guarded_write_in_a_gap(ended: bool) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.submit_batch(kept_peer_batch(carol)).await.is_err());
+    gapped(&w, &mut app).await;
+    app.resume_batches().await.unwrap();
+    assert!(app.kept_batches().await.unwrap().is_empty());
+    assert!(app.state.pending_effect.is_none());
+
+    let cutoff = w.clock.now_ms() + 600_000;
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(OpKind::DenyPut { pubky: dave })
+                .first_send_before(cutoff),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    if ended {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        assert!(!app.chain_gap());
+    } else {
+        assert!(app.chain_gap());
+    }
+    w.clock.advance_ms(1_200_000);
+    let dispatch = Arc::clone(&w.dispatch);
+    cooperative_move(
+        &w,
+        &router,
+        &mut app,
+        &dispatch,
+        (NEXT, &next_key()),
+        (2, false),
+    )
+    .await;
+    let _ = app.receive(None).await;
+    ends_unsent(&mut app, id).await;
+}
+
+#[tokio::test]
+async fn test_cooperative_move_signs_a_guarded_write_from_an_ended_gap_again() {
+    guarded_write_in_a_gap(true).await;
+}
+
+#[tokio::test]
+async fn test_cooperative_move_signs_a_guarded_write_from_an_open_gap_again() {
+    guarded_write_in_a_gap(false).await;
+}
+
+#[tokio::test]
+async fn test_cooperative_move_signs_a_replacement_batch_again() {
+    // A guarded batch confirmed by a signed refusal for now, kept across a gap that a
+    // reconciliation ended, moved, refused `409 stale_generation` and signed again under a
+    // new wire batch ID; the replacement's send never reaches the service. Past its
+    // deadline a second move reads its feed to the end: the replacement is signed for the
+    // third generation, too late to go, and later writes go.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let cutoff = w.clock.now_ms() + 600_000;
+    w.dispatch.fail_next(Fault::Error {
+        path: "ops".into(),
+        code: ErrorCode::Unavailable,
+        current: serde_json::Value::Null,
+    });
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(OpKind::DenyPut { pubky: dave })
+                .first_send_before(cutoff),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.resume_batches().await.is_err());
+    let (_, first) = app.kept_batches().await.unwrap().pop().unwrap();
+    gapped(&w, &mut app).await;
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+
+    let dispatch = Arc::clone(&w.dispatch);
+    dispatch.freeze(&freeze_for(&w, &next_key(), 2)).unwrap();
+    let next = dispatch.import_into(next_key().to_bytes());
+    router.add(NEXT, &next);
+    assert_eq!(
+        app.check_for_move().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, next_key().verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    // The batch sent again unchanged is refused `409 stale_generation`; its replacement
+    // never reaches the service.
+    next.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 1,
+    });
+    let _ = app.follow_provider().await;
+    assert_eq!(app.cursor().generation, 2);
+    let (queued, replacement) = app.kept_batches().await.unwrap().pop().unwrap();
+    assert_eq!(queued, id);
+    assert_ne!(replacement.body, first.body);
+    assert!(replacement.first_send.is_some());
+
+    let second = SigningKey::from_bytes(&seed("service/alice/second"));
+    let third = "https://third.example";
+    let inbox = Inbox::new(third, second.verifying_key().to_bytes());
+    let freeze = Freeze::sign(
+        &w.alice,
+        FreezeBody {
+            identity: w.alice.public(),
+            inbox: inbox.clone(),
+            next_generation: 3,
+            issued_at: w.clock.now_ms(),
+            nonce: [3; 16],
+        },
+    )
+    .unwrap();
+    next.freeze(&freeze).unwrap();
+    let last = next.import_into(second.to_bytes());
+    router.add(third, &last);
+    // The frozen service answers the replacement's send `410 moved` with its freeze, which
+    // the app keeps, and the replacement for the switch.
+    assert!(matches!(
+        app.check_for_move().await,
+        Err(AppError::Dispatch(_))
+    ));
+    w.clock.advance_ms(1_200_000);
+    publish_at(&w, &last, inbox, 3, None);
+    let mut statuses = Vec::new();
+    for _ in 0..3 {
+        let status = app.follow_provider().await;
+        let current = matches!(status, Ok(ProviderStatus::Current));
+        statuses.push(format!("{status:?}"));
+        if current {
+            break;
+        }
+    }
+    assert_eq!(app.cursor().generation, 3, "{statuses:?}");
+    let _ = app.receive(None).await;
+    ends_unsent(&mut app, id).await;
+}
+
+#[tokio::test]
+async fn test_key_change_settles_a_proved_claim_before_a_restart_and_loss() {
+    // A claim batch whose answer was lost and whose operation and proof a claim read kept.
+    // Past the answer window a key change settles it as applied at its switch, so neither
+    // a restart nor a provider loss after it drops it or sends its claim again.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind()),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_some());
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    let changed = change_key(&w, &router);
+    app.refresh_identity().await.unwrap();
+    app.follow_provider().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    drop(app);
+    let mut app = App::load(
+        router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        app_keys("wallet").app_id_bytes(),
+    )
+    .await
+    .unwrap();
+
+    let n_key = next_key();
+    let replacement =
+        ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 3, 2)
+            .unwrap();
+    router.add(NEXT, &replacement);
+    publish_at(
+        &w,
+        &replacement,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        3,
+        Some(2),
+    );
+    changed.lock().not_hosted_unpinned = true;
+    app.refresh_identity().await.unwrap();
+    let _ = app.receive(None).await;
+    let _ = app.follow_provider().await;
+    assert_eq!(app.cursor().generation, 3);
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_some());
+    assert!(
+        replacement
+            .applied()
+            .iter()
+            .all(|op| !matches!(op.body().kind, OpKind::Claim(_)))
+    );
+}
+
+/// How an attempt batch kept at generation 1 stands when its app moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AttemptSent {
+    /// Its sends never reached the service.
+    Never,
+    /// Sent and unanswered, inside its answer window.
+    InWindow,
+    /// Sent and unanswered, past its answer window.
+    Expired,
+}
+
+/// After a move read to its end, no kept batch signed for an earlier generation keeps a send
+/// time but a displaced record replacement, which goes again unchanged for its original
+/// answer: each was settled, dropped, signed again or kept as never sent, so none waits on
+/// an answer the new service can't give.
+async fn no_sent_batch_of_an_earlier_generation(app: &App) {
+    for (id, pending) in app.kept_batches().await.unwrap() {
+        if pending.record_deletion.is_some() {
+            continue;
+        }
+        let batch = crate::client::Batch::from_body(pending.body.clone()).unwrap();
+        let generation = crate::app::batch_generation(&batch).unwrap();
+        assert!(
+            generation == app.cursor().generation || pending.kept_ms.is_none(),
+            "{id:?} of generation {generation} kept with a send time"
+        );
+    }
+}
+
+/// The kept batches, out of `opq/` while `read` runs, then back: a read that would settle
+/// or drop them first leaves them to the switch.
+async fn kept_through<T>(app: &mut App, read: impl AsyncFnOnce(&mut App) -> T) -> T {
+    let kept = app.kept_batches().await.unwrap();
+    let mut tx = app.tx().unwrap();
+    for (id, _) in &kept {
+        tx.delete(&crate::app::batch::pending_key(id)).unwrap();
+    }
+    app.commit(tx).await.unwrap();
+    let out = read(app).await;
+    let mut tx = app.tx().unwrap();
+    for (id, pending) in &kept {
+        crate::app::batch::put_kept(&mut tx, id, pending).unwrap();
+    }
+    app.commit(tx).await.unwrap();
+    out
+}
+
+/// An attempt batch kept at generation 1 as `sent`, `guarded` by a first-send deadline or
+/// not, while a continuity gap puts the app in reconcile mode; then a cooperative move read
+/// to its end, the batch still kept at the switch, by an app with `lists.read` or not,
+/// reconciliation `ended` between the switch and the resume or not. Following the move, the
+/// resume, reading and a later write all go. Returns how the batch ended and how many
+/// claims the next service applied.
+async fn reconcile_attempt_move(
+    sent: AttemptSent,
+    guarded: bool,
+    ended: bool,
+    lists_read: bool,
+) -> (crate::app::KeptBatchStatus, usize) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let permissions: Vec<Permission> = Permission::ALL
+        .iter()
+        .copied()
+        .filter(|p| lists_read || *p != Permission::ListsRead)
+        .collect();
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &permissions,
+    )
+    .await;
+    let fault = move || match sent {
+        AttemptSent::Never => Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        },
+        AttemptSent::InWindow | AttemptSent::Expired => Fault::Unanswered {
+            path: "ops".into(),
+            after: 0,
+        },
+    };
+    w.dispatch.fail_next(fault());
+    let mut batch =
+        crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind());
+    if guarded {
+        batch = batch.first_send_before(w.clock.now_ms() + 3 * DAY_MS);
+    }
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    gapped_holding(&w, &mut app, fault).await;
+    assert!(app.reconcile_mode());
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    assert_eq!(pending.kept_ms.is_none(), sent == AttemptSent::Never);
+    if sent == AttemptSent::Expired {
+        w.clock
+            .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    }
+
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    if sent == AttemptSent::InWindow {
+        // Its resend at the frozen service goes unanswered too.
+        w.dispatch.fail_next(fault());
+        assert!(app.receive(None).await.unwrap().stopped);
+    } else {
+        // In reconcile mode a read drops a never-sent attempt, and one past its window.
+        let read = kept_through(&mut app, async |app: &mut App| app.receive(None).await).await;
+        assert!(read.unwrap().stopped);
+    }
+    assert!(
+        app.kept_batch(id)
+            .await
+            .unwrap()
+            .is_some_and(|status| matches!(status, crate::app::KeptBatchStatus::Kept { .. }))
+    );
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    app.follow_provider().await.unwrap();
+    assert_eq!(app.cursor().generation, 2);
+    no_sent_batch_of_an_earlier_generation(&app).await;
+    if ended {
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    }
+    app.resume_batches().await.unwrap();
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::Current
+    );
+    app.receive(None).await.unwrap();
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    app.submit_batch(crate::app::OpBatch::new().op(OpKind::DenyPut { pubky: dave }))
+        .await
+        .unwrap();
+    let claims = next
+        .applied()
+        .iter()
+        .filter(|op| matches!(op.body().kind, OpKind::Claim(_)))
+        .count();
+    (app.kept_batch(id).await.unwrap().unwrap(), claims)
+}
+
+/// Every case of [`reconcile_attempt_move`] for `sent`: none blocks the app, and the batch
+/// ends as `expected` says for (`ended`, `lists_read`).
+async fn reconcile_attempt_moves(
+    sent: AttemptSent,
+    expected: impl Fn(bool, bool) -> (Option<crate::app::KeptBatchDrop>, usize),
+) {
+    for guarded in [true, false] {
+        for ended in [false, true] {
+            for lists_read in [true, false] {
+                let (status, claims) =
+                    reconcile_attempt_move(sent, guarded, ended, lists_read).await;
+                let ended_as = match status {
+                    crate::app::KeptBatchStatus::Dropped { reason, .. } => Some(reason),
+                    crate::app::KeptBatchStatus::Applied { .. } => None,
+                    other => panic!("{sent:?} {guarded} {ended} {lists_read}: {other:?}"),
+                };
+                assert_eq!(
+                    (ended_as, claims),
+                    expected(ended, lists_read),
+                    "{sent:?} guarded {guarded} ended {ended} lists.read {lists_read}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_move_drops_a_never_sent_attempt_unsent() {
+    reconcile_attempt_moves(AttemptSent::Never, |ended, lists_read| {
+        if ended && !lists_read {
+            (None, 1)
+        } else {
+            (Some(crate::app::KeptBatchDrop::Unsent), 0)
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_reconcile_move_keeps_an_unanswered_attempt_as_never_sent() {
+    // Not applied by the chain read to its end, the batch is dropped unsent while the app
+    // may not attempt, or applied once by its first send at the new generation after
+    // reconciliation ends before the resume, which an app with `lists.read` runs at the
+    // switch.
+    reconcile_attempt_moves(AttemptSent::InWindow, |ended, lists_read| {
+        if ended && !lists_read {
+            (None, 1)
+        } else {
+            (Some(crate::app::KeptBatchDrop::Unsent), 0)
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_reconcile_move_drops_an_expired_attempt_uncertain() {
+    reconcile_attempt_moves(AttemptSent::Expired, |_, _| {
+        (Some(crate::app::KeptBatchDrop::Uncertain), 0)
+    })
+    .await;
+}
+
+/// A guarded attempt sent unanswered while a gap puts the app in reconcile mode. Across
+/// the switch of a move read to its end the device clock alone reads past the batch's
+/// answer window, and it is set right before the next call. The switch drops the batch as
+/// uncertain, so nothing is left that the corrected clock reopens. Without `lists.read` the
+/// app follows the move, writes before and after reconciliation ends and after a restart;
+/// `interrupted`, with `lists.read`, it stops right after the switch's commit, and once
+/// restarted follows, reads and writes.
+async fn device_clock_ahead_move(interrupted: bool) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let permissions: Vec<Permission> = Permission::ALL
+        .iter()
+        .copied()
+        .filter(|p| interrupted || *p != Permission::ListsRead)
+        .collect();
+    let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
+    let joined = join_on(&w, &router, store.clone(), w.protocol.clone(), &permissions).await;
+    drop(joined);
+    let clock = Arc::new(TestClock::new(w.clock.now_ms()));
+    let load = |store: Arc<dyn StateStore>| {
+        let mut env = router.env(&w, store);
+        env.clock = Arc::clone(&clock) as Arc<dyn crate::clock::Clock>;
+        App::load(
+            env,
+            w.protocol.clone(),
+            World::config(),
+            app_keys("wallet").app_id_bytes(),
+        )
+    };
+    let fault = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
+    let mut app = load(fault.clone() as Arc<dyn StateStore>).await.unwrap();
+    let unanswered = || Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    };
+    w.dispatch.fail_next(unanswered());
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind())
+                .first_send_before(w.clock.now_ms() + 3 * DAY_MS),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    gapped_holding(&w, &mut app, unanswered).await;
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    w.dispatch.fail_next(unanswered());
+    assert!(app.receive(None).await.unwrap().stopped);
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+
+    clock.advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    let write = || crate::app::OpBatch::new().op(OpKind::DenyPut { pubky: dave });
+    if interrupted {
+        fault.apply_put_once_as_unknown(crate::app::provider::keys::MOVE.as_bytes());
+        assert!(app.follow_provider().await.is_err());
+        drop(app);
+        clock.set_ms(w.clock.now_ms());
+        app = load(Arc::clone(&w.store) as Arc<dyn StateStore>)
+            .await
+            .unwrap();
+        assert_eq!(app.cursor().generation, 2);
+        no_sent_batch_of_an_earlier_generation(&app).await;
+    } else {
+        for _ in 0..3 {
+            if app.follow_provider().await.is_ok() {
+                break;
+            }
+        }
+        assert_eq!(app.cursor().generation, 2);
+        no_sent_batch_of_an_earlier_generation(&app).await;
+        clock.set_ms(w.clock.now_ms());
+        app.submit_batch(write()).await.unwrap();
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        app.submit_batch(write()).await.unwrap();
+        drop(app);
+        app = load(Arc::clone(&w.store) as Arc<dyn StateStore>)
+            .await
+            .unwrap();
+    }
+    for _ in 0..3 {
+        if matches!(app.follow_provider().await, Ok(ProviderStatus::Current)) {
+            break;
+        }
+    }
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::Current
+    );
+    app.resume_batches().await.unwrap();
+    app.receive(None).await.unwrap();
+    app.submit_batch(write()).await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Uncertain,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn test_move_on_a_device_clock_ahead_strands_no_attempt() {
+    device_clock_ahead_move(false).await;
+}
+
+#[tokio::test]
+async fn test_move_on_a_device_clock_ahead_interrupted_at_the_switch_strands_no_attempt() {
+    device_clock_ahead_move(true).await;
+}
+
+/// An unguarded attempt pinned ten minutes ahead, its batch carrying the obligation's own
+/// deadline as that pin with `carried`, else as not known, its answer lost, its proof read,
+/// then the claim finished by another device of the app and read SETTLED, and the own
+/// deadline set to day 60. On day 31 the batch settles from that evidence, at a key
+/// change's switch or, with `key_change` false, at the ordinary resume: the settlement
+/// keeps the later own deadline, so pruning and a restart keep the claim until day 90
+/// (Dispatch wire 6.8).
+async fn settled_claim_survives_pruning(key_change: bool, carried: bool) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let start = w.clock.now_ms();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(start + 600_000)).kind())
+                .obligation_deadline(
+                    CLAIM,
+                    if carried {
+                        ObligationDeadline::At(start + 600_000)
+                    } else {
+                        ObligationDeadline::NotKnown
+                    },
+                ),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_some());
+    let done = crate::app::ClaimOp::done(
+        CLAIM,
+        1,
+        ATTEMPT,
+        pubky_dispatch_core::claims::Basis::Owner,
+        None,
+    )
+    .unwrap();
+    w.dispatch.app_op(&app_keys("wallet"), done.kind()).unwrap();
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(
+        read.view.status,
+        pubky_dispatch_core::claims::ClaimStatus::Settled
+    );
+    let own = start + 60 * DAY_MS;
+    app.set_obligation_deadline(&CLAIM, ObligationDeadline::At(own))
+        .await
+        .unwrap();
+
+    w.clock.set_ms(start + 31 * DAY_MS);
+    if key_change {
+        change_key(&w, &router);
+        app.refresh_identity().await.unwrap();
+        app.follow_provider().await.unwrap();
+    } else {
+        app.resume_batches().await.unwrap();
+    }
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    app.fresh_service_time().await.unwrap();
+    assert!(app.state.service_time.unwrap().highest_ms >= start + 31 * DAY_MS);
+    app.prune_claim_evidence().await.unwrap();
+    drop(app);
+    let app = w_load(&w, &router).await;
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.own_deadline, ObligationDeadline::At(own));
+    assert_eq!(
+        evidence.keep_until_ms,
+        Some(own + pubky_dispatch_core::claims::RECONCILIATION_MS)
+    );
+}
+
+#[tokio::test]
+async fn test_key_change_settlement_keeps_the_own_claim_deadline() {
+    settled_claim_survives_pruning(true, true).await;
+    settled_claim_survives_pruning(true, false).await;
+}
+
+#[tokio::test]
+async fn test_resume_settlement_keeps_the_own_claim_deadline() {
+    settled_claim_survives_pruning(false, true).await;
+    settled_claim_survives_pruning(false, false).await;
+}
+
+#[tokio::test]
+async fn test_resume_settlement_keeps_a_later_orphaned_view() {
+    // An attempt whose answer was lost, its proof read, then the claim read again at the
+    // same step once the attempt was orphaned. Past the answer window the batch settles from
+    // the held proof: the claim as that entry left it, observed earlier, doesn't replace
+    // the orphaned view (Dispatch wire 6.8).
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind()),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let first = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert!(!first.view.attempts[0].orphaned);
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    let later = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(later.view.step, first.view.step);
+    assert!(later.view.attempts[0].orphaned);
+    app.resume_batches().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert!(evidence.view.attempts[0].orphaned);
+}
+
+#[tokio::test]
+async fn test_resume_settlement_keeps_a_later_settled_proof() {
+    // Attempts A and B fail and C opens at step 5. This app's `done` for A settles the
+    // claim at step 6, its answer lost; another device's `done` for B settles it again at
+    // step 7 while C stays open, and this app reads it. Past the answer window the batch
+    // settles from the held step-6 proof: the step-7 view and settled proof stay, and the
+    // claim isn't reported changed (Dispatch wire 6.8).
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let other = app_keys("wallet");
+    let (a, b, c) = ([1; 16], [2; 16], [3; 16]);
+    for (step, op) in [
+        (0, ClaimOp::attempt(CLAIM, 0, a, 3600, None)),
+        (1, ClaimOp::failed(CLAIM, 1, a)),
+        (2, ClaimOp::attempt(CLAIM, 2, b, 3600, None)),
+        (3, ClaimOp::failed(CLAIM, 3, b)),
+        (4, ClaimOp::attempt(CLAIM, 4, c, 3600, None)),
+    ] {
+        assert_eq!(op.entry().expected_step, step);
+        w.dispatch.app_op(&other, op.kind()).unwrap();
+    }
+    // Each `done` settles a failed attempt on evidence (Dispatch wire 6.8 row 3).
+    let basis = pubky_dispatch_core::claims::Basis::Evidence;
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new().op(ClaimOp::done(CLAIM, 5, a, basis, Some([5; 32]))
+                .unwrap()
+                .kind()),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    w.dispatch
+        .app_op(
+            &other,
+            ClaimOp::done(CLAIM, 6, b, basis, Some([6; 32]))
+                .unwrap()
+                .kind(),
+        )
+        .unwrap();
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(read.view.step, 7);
+    assert_eq!(
+        read.view.status,
+        pubky_dispatch_core::claims::ClaimStatus::Settled
+    );
+    let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert!(held.settled_proof.is_some());
+    app.take_events();
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    app.resume_batches().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.view.step, 7);
+    assert_eq!(evidence.settled_proof, held.settled_proof);
+    assert!(
+        !app.take_events()
+            .iter()
+            .any(|e| matches!(e, AppEvent::ClaimChanged { .. }))
+    );
+    let held_proof = held.settled_proof.unwrap();
+    drop(app);
+    let app = w_load(&w, &router).await;
+    let evidence = app.shared_evidence().await.unwrap();
+    assert!(evidence.proofs.contains(&held_proof));
+    assert_eq!(
+        app.claim_evidence(&CLAIM)
+            .await
+            .unwrap()
+            .unwrap()
+            .settled_proof,
+        Some(held_proof)
+    );
+}
+
+/// How the `done` of [`claim_after_settling`] gets its outcome.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DoneSettles {
+    /// Its answer arrives on time.
+    OnTime,
+    /// Its answer is lost; a resend inside the answer window gets the original one.
+    Resend,
+    /// Its answer is lost; on day 31 the resume settles it from the held proof.
+    Resume,
+    /// Its answer is lost; on day 31 a prune runs before the resume, which settles it from
+    /// the held proof the prune kept for it.
+    PruneThenResume,
+    /// Its answer is lost; on day 31 a key change's switch settles it from the held proof.
+    KeyChange,
+    /// Its answer is lost; on day 31, the old chain no longer holding its ID, a cooperative
+    /// move's switch settles it from the held proof.
+    Move,
+}
+
+/// On day 31, a kept batch whose answer was lost settles as `settles` says.
+async fn settle_on_day_31(w: &World, router: &Router, app: &mut App, settles: DoneSettles) {
+    match settles {
+        DoneSettles::KeyChange => {
+            change_key(w, router);
+            app.refresh_identity().await.unwrap();
+            app.follow_provider().await.unwrap();
+        }
+        DoneSettles::Move => move_cooperatively(w, router, app).await,
+        DoneSettles::Resume => app.resume_batches().await.unwrap(),
+        DoneSettles::PruneThenResume => {
+            app.fresh_service_time().await.unwrap();
+            app.prune_claim_evidence().await.unwrap();
+            app.resume_batches().await.unwrap();
+        }
+        DoneSettles::OnTime | DoneSettles::Resend => (),
+    }
+}
+
+/// The app's provider freezes its account and the next imports it; the app reads to the
+/// old chain's end and follows the move to generation 2.
+async fn move_cooperatively(w: &World, router: &Router, app: &mut App) {
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    assert!(app.receive(None).await.unwrap().stopped);
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    publish_at(
+        w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cursor().generation, 2);
+}
+
+/// A claim's view, the step and state its settled proof shows, its own deadline and its
+/// retention bound.
+type KeptClaimSeen = (
+    pubky_dispatch_core::claims::ClaimView,
+    Option<(Option<u64>, serde_json::Value)>,
+    ObligationDeadline,
+    Option<u64>,
+);
+
+/// What the app keeps of the claim after a restart: its view, the step and state its
+/// settled proof shows, its own deadline and retention bound, its doubt, and whether the
+/// six entries and the settlement proof survive a prune at a verified service time and a
+/// second restart. The proof's bytes differ from one run to the next.
+#[derive(Debug, PartialEq)]
+struct ClaimAfter {
+    evidence: Option<KeptClaimSeen>,
+    doubt: Option<crate::app::ClaimDoubt>,
+    kept: bool,
+}
+
+impl ClaimAfter {
+    fn own_deadline(&self) -> ObligationDeadline {
+        self.evidence.as_ref().unwrap().2
+    }
+
+    fn early_pin(&self) -> bool {
+        self.doubt.as_ref().unwrap().early_pin
+    }
+}
+
+/// Attempts A and B fail and C opens, each written by this app with its own deadline the
+/// ten-minute pin. The app sends `done` for A on evidence, `guarded` by a first-send deadline
+/// or not, with `entry` as the obligation's own deadline, which settles as `settles` says; a
+/// claim read keeps its step-6 proof while C is open; then the app sets `later` as its own
+/// deadline, when given; another device fails C and the claim is read again. On day 31,
+/// after any settlement, a verified service time, a prune and a restart: what the app keeps.
+async fn claim_after_settling(
+    settles: DoneSettles,
+    guarded: bool,
+    entry: ObligationDeadline,
+    later: Option<ObligationDeadline>,
+) -> ClaimAfter {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let start = w.clock.now_ms();
+    let pin = start + 600_000;
+    let (a, b, c) = ([1; 16], [2; 16], [3; 16]);
+    for op in [
+        ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin)),
+        ClaimOp::failed(CLAIM, 1, a),
+        ClaimOp::attempt(CLAIM, 2, b, 3600, Some(pin)),
+        ClaimOp::failed(CLAIM, 3, b),
+        ClaimOp::attempt(CLAIM, 4, c, 3600, Some(pin)),
+    ] {
+        app.write_claim(op, vec![], ObligationDeadline::At(pin))
+            .await
+            .unwrap();
+    }
+    let done = ClaimOp::done(
+        CLAIM,
+        5,
+        a,
+        pubky_dispatch_core::claims::Basis::Evidence,
+        Some([5; 32]),
+    )
+    .unwrap();
+    let mut batch = crate::app::OpBatch::new()
+        .op(done.kind())
+        .obligation_deadline(CLAIM, entry);
+    if guarded {
+        batch = batch.first_send_before(pin);
+    }
+    let id = if settles == DoneSettles::OnTime {
+        app.submit_batch(batch).await.unwrap();
+        None
+    } else {
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        Some(
+            app.submit_batch(batch)
+                .await
+                .unwrap_err()
+                .kept_batch()
+                .unwrap(),
+        )
+    };
+    assert_eq!(app.read_claim(&CLAIM).await.unwrap().unwrap().view.step, 6);
+    if let Some(later) = later {
+        app.set_obligation_deadline(&CLAIM, later).await.unwrap();
+    }
+    w.dispatch
+        .app_op(&app_keys("wallet"), ClaimOp::failed(CLAIM, 6, c).kind())
+        .unwrap();
+    assert_eq!(app.read_claim(&CLAIM).await.unwrap().unwrap().view.step, 7);
+    if settles == DoneSettles::Resend {
+        app.resume_batches().await.unwrap();
+        let status = app.kept_batch(id.unwrap()).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{guarded} {status:?}"
+        );
+    }
+
+    w.clock.set_ms(start + 31 * DAY_MS);
+    settle_on_day_31(&w, &router, &mut app, settles).await;
+    if let Some(id) = id.filter(|_| settles != DoneSettles::Resend) {
+        let status = app.kept_batch(id).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{settles:?} {guarded} {status:?}"
+        );
+    }
+    drop(app);
+    let mut app = w_load(&w, &router).await;
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().map(|e| {
+        let proof = e.settled_proof.map(|p| {
+            let proof = pubky_dispatch_core::chain::TransitionProof::peek(&p).unwrap();
+            (proof.body().step, proof.body().state.clone())
+        });
+        (e.view, proof, e.own_deadline, e.keep_until_ms)
+    });
+    let doubt = app.claim_doubt(&CLAIM).await.unwrap();
+    app.fresh_service_time().await.unwrap();
+    assert!(app.state.service_time.unwrap().highest_ms >= start + 31 * DAY_MS);
+    app.prune_claim_evidence().await.unwrap();
+    drop(app);
+    let app = w_load(&w, &router).await;
+    let shared = app.shared_evidence().await.unwrap();
+    ClaimAfter {
+        evidence,
+        doubt,
+        kept: (shared.ops.len(), shared.proofs.len()) == (6, 1),
+    }
+}
+
+/// Each way of settling the lost `done` leaves the claim exactly as the on-time answer
+/// followed by the app's later deadline does: its view, settled proof, own deadline, doubt
+/// and retention bound (Dispatch wire 6.8, spec 12.5 "Kept batches").
+async fn settles_as_on_time(
+    ways: &[DoneSettles],
+    guarded: bool,
+    entry: ObligationDeadline,
+    later: Option<ObligationDeadline>,
+) -> ClaimAfter {
+    let on_time = claim_after_settling(DoneSettles::OnTime, guarded, entry, later).await;
+    for way in ways {
+        let after = claim_after_settling(*way, guarded, entry, later).await;
+        assert_eq!(after, on_time, "{way:?}");
+    }
+    on_time
+}
+
+const REPLAYS: &[DoneSettles] = &[
+    DoneSettles::Resume,
+    DoneSettles::PruneThenResume,
+    DoneSettles::KeyChange,
+];
+
+fn day(n: u64) -> ObligationDeadline {
+    ObligationDeadline::At(World::new().clock.now_ms() + n * DAY_MS)
+}
+
+#[tokio::test]
+async fn test_replayed_settlement_takes_a_later_batch_deadline() {
+    // A deadline held from before the batch, the ten-minute pin, and the batch's day 60:
+    // the batch's is the app's latest, kept to day 90.
+    let after = settles_as_on_time(REPLAYS, false, day(60), None).await;
+    assert_eq!(after.own_deadline(), day(60));
+    assert!(after.early_pin());
+    assert!(after.kept);
+}
+
+#[tokio::test]
+async fn test_replayed_settlement_keeps_a_later_set_deadline() {
+    // The batch's day 2, then day 60 set: day 60 stays.
+    let after = settles_as_on_time(REPLAYS, false, day(2), Some(day(60))).await;
+    assert_eq!(after.own_deadline(), day(60));
+}
+
+#[tokio::test]
+async fn test_replayed_settlement_keeps_an_early_pin_doubt_set_later() {
+    // The batch carries no deadline; day 60 set later: the early pin stays doubtful.
+    let after = settles_as_on_time(
+        REPLAYS,
+        false,
+        ObligationDeadline::NoDeadline,
+        Some(day(60)),
+    )
+    .await;
+    assert!(after.early_pin());
+}
+
+#[tokio::test]
+async fn test_replayed_settlement_keeps_a_deadline_corrected_to_the_pin() {
+    // The batch carries day 60; the app later corrects it to the pin: no early pin doubt.
+    let pin = ObligationDeadline::At(World::new().clock.now_ms() + 600_000);
+    let after = settles_as_on_time(REPLAYS, false, day(60), Some(pin)).await;
+    assert_eq!(after.own_deadline(), pin);
+    assert!(!after.early_pin());
+    // Kept only to the pin's window, as on time.
+    assert!(!after.kept);
+}
+
+#[tokio::test]
+async fn test_late_answer_keeps_a_deadline_set_after_the_send() {
+    // A deadline set while the batch was kept stays, however its outcome arrives: the
+    // in-window resend's answer, and, with a first-send deadline, the resume past the window
+    // from held proofs (Dispatch wire 6.8).
+    let pin = ObligationDeadline::At(World::new().clock.now_ms() + 600_000);
+    for (entry, later) in [
+        (pin, day(60)),
+        (day(60), pin),
+        (ObligationDeadline::NoDeadline, day(60)),
+    ] {
+        settles_as_on_time(&[DoneSettles::Resend], false, entry, Some(later)).await;
+        settles_as_on_time(&[DoneSettles::Resend], true, entry, Some(later)).await;
+        settles_as_on_time(&[DoneSettles::Resume], true, entry, Some(later)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_guarded_resume_settlement_takes_the_entry_deadline() {
+    // A batch with a first-send deadline settled from held proofs past its window is kept
+    // as any answer is: the entry's own deadline is applied (Dispatch wire 6.8).
+    let after = settles_as_on_time(&[DoneSettles::Resume], true, day(60), None).await;
+    assert_eq!(after.own_deadline(), day(60));
+}
+
+/// The app's first entry for the claim, attempt A pinned ten minutes ahead, is sent with
+/// `entry` as the obligation's own deadline, if any, `guarded` by a first-send deadline or not, and
+/// settles as `settles` says. Before any claim read, so while the app keeps no claim, it
+/// sets `later`; then it reads the claim. On day 31, after any settlement, a restart and a
+/// verified service time: the claim's view, settled proof, own deadline and retention bound,
+/// and its doubt.
+async fn first_entry_after_settling(
+    settles: DoneSettles,
+    guarded: bool,
+    entry: Option<ObligationDeadline>,
+    later: ObligationDeadline,
+) -> (Option<KeptClaimSeen>, Option<crate::app::ClaimDoubt>) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let start = w.clock.now_ms();
+    let pin = start + 600_000;
+    let mut batch =
+        crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, Some(pin)).kind());
+    if let Some(entry) = entry {
+        batch = batch.obligation_deadline(CLAIM, entry);
+    }
+    if guarded {
+        batch = batch.first_send_before(pin);
+    }
+    let id = if settles == DoneSettles::OnTime {
+        app.submit_batch(batch).await.unwrap();
+        None
+    } else {
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        Some(
+            app.submit_batch(batch)
+                .await
+                .unwrap_err()
+                .kept_batch()
+                .unwrap(),
+        )
+    };
+    if settles != DoneSettles::OnTime {
+        assert!(app.claim_evidence(&CLAIM).await.unwrap().is_none());
+    }
+    app.set_obligation_deadline(&CLAIM, later).await.unwrap();
+    assert_eq!(app.read_claim(&CLAIM).await.unwrap().unwrap().view.step, 1);
+    if settles == DoneSettles::Resend {
+        app.resume_batches().await.unwrap();
+        let status = app.kept_batch(id.unwrap()).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{guarded} {status:?}"
+        );
+    }
+    w.clock.set_ms(start + 31 * DAY_MS);
+    settle_on_day_31(&w, &router, &mut app, settles).await;
+    if let Some(id) = id.filter(|_| settles != DoneSettles::Resend) {
+        let status = app.kept_batch(id).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{settles:?} {guarded} {status:?}"
+        );
+    }
+    drop(app);
+    let mut app = w_load(&w, &router).await;
+    app.fresh_service_time().await.unwrap();
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().map(|e| {
+        let proof = e.settled_proof.map(|p| {
+            let proof = pubky_dispatch_core::chain::TransitionProof::peek(&p).unwrap();
+            (proof.body().step, proof.body().state.clone())
+        });
+        (e.view, proof, e.own_deadline, e.keep_until_ms)
+    });
+    (evidence, app.claim_doubt(&CLAIM).await.unwrap())
+}
+
+#[tokio::test]
+async fn test_settlement_of_a_first_entry_keeps_a_deadline_set_before_any_claim() {
+    // The batch carries the pin; day 60 is set while the app keeps no claim yet. Each way
+    // of settling the lost answer leaves what the answer on time, then the setting, leaves.
+    for (guarded, ways) in [
+        (
+            false,
+            &[
+                DoneSettles::Resend,
+                DoneSettles::Resume,
+                DoneSettles::KeyChange,
+            ][..],
+        ),
+        (true, &[DoneSettles::Resend, DoneSettles::Resume][..]),
+    ] {
+        // With the pin as the batch's deadline, and with none (a batch built without one).
+        for entry in [
+            Some(ObligationDeadline::At(
+                World::new().clock.now_ms() + 600_000,
+            )),
+            None,
+        ] {
+            let on_time =
+                first_entry_after_settling(DoneSettles::OnTime, guarded, entry, day(60)).await;
+            assert_eq!(on_time.0.as_ref().unwrap().2, day(60));
+            assert!(on_time.1.as_ref().unwrap().early_pin);
+            for way in ways {
+                let after = first_entry_after_settling(*way, guarded, entry, day(60)).await;
+                assert_eq!(after, on_time, "{way:?} {guarded} {entry:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_claims_set_deadline_without_claim_or_batch_shows_no_claim() {
+    // Neither a kept claim nor a kept batch for it: the deadline is kept, but no claim is
+    // shown, and the app's first entry for the claim keeps its own deadline.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    app.set_obligation_deadline(&CLAIM, day(60)).await.unwrap();
+    assert!(app.claim_evidence(&CLAIM).await.unwrap().is_none());
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, None),
+        vec![],
+        day(2),
+    )
+    .await
+    .unwrap();
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(evidence.own_deadline, day(2));
+}
+/// The claim after its first entry and a received effect: attempt A, pinned ten minutes
+/// ahead, is sent with `entry` as the obligation's own deadline and settles as `settles`
+/// says; a claim read keeps its proof. A received message's effect then writes `done` for
+/// A with `effect` as the own deadline; when the batch's answer was lost, the batch's
+/// resend before the feed page fails to connect, so the batch stays kept. On day 31, after
+/// any settlement, a claim read, a restart and a verified service time: what the app keeps,
+/// and the entries and proofs it holds after a prune and another restart.
+async fn claim_after_an_effect(
+    settles: DoneSettles,
+    entry: ObligationDeadline,
+    effect: ObligationDeadline,
+) -> (ClaimAfter, (usize, usize)) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let start = w.clock.now_ms();
+    let pin = start + 600_000;
+    let a = [1; 16];
+    let batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin)).kind())
+        .obligation_deadline(CLAIM, entry);
+    let id = if settles == DoneSettles::OnTime {
+        app.submit_batch(batch).await.unwrap();
+        None
+    } else {
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        Some(
+            app.submit_batch(batch)
+                .await
+                .unwrap_err()
+                .kept_batch()
+                .unwrap(),
+        )
+    };
+    assert_eq!(app.read_claim(&CLAIM).await.unwrap().unwrap().view.step, 1);
+    let done = ClaimOp::done(
+        CLAIM,
+        1,
+        a,
+        pubky_dispatch_core::claims::Basis::Evidence,
+        Some([5; 32]),
+    )
+    .unwrap();
+    *w.protocol.claim_effect.lock().unwrap() = Some((done, effect));
+    if id.is_some() {
+        w.dispatch.fail_next(Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        });
+    }
+    let seq = w.note(app.app_id(), "paid").0;
+    assert!(received(&app.receive(None).await.unwrap().events, seq));
+    if let Some(id) = id {
+        assert!(
+            app.kept_batch(id)
+                .await
+                .unwrap()
+                .is_some_and(|status| matches!(status, crate::app::KeptBatchStatus::Kept { .. }))
+        );
+    }
+    let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!((held.view.step, held.own_deadline), (2, effect));
+
+    w.clock.set_ms(start + 31 * DAY_MS);
+    settle_on_day_31(&w, &router, &mut app, settles).await;
+    if let Some(id) = id {
+        let status = app.kept_batch(id).await.unwrap();
+        assert!(
+            matches!(status, Some(crate::app::KeptBatchStatus::Applied { .. })),
+            "{settles:?} {status:?}"
+        );
+    }
+    // The read a settlement without its proof marks, which keeps the claim from a prune
+    // until it is made.
+    app.read_claim(&CLAIM).await.unwrap();
+    drop(app);
+    let mut app = w_load(&w, &router).await;
+    app.fresh_service_time().await.unwrap();
+    assert!(app.state.service_time.unwrap().highest_ms >= start + 31 * DAY_MS);
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().map(|e| {
+        let proof = e.settled_proof.map(|p| {
+            let proof = pubky_dispatch_core::chain::TransitionProof::peek(&p).unwrap();
+            (proof.body().step, proof.body().state.clone())
+        });
+        (e.view, proof, e.own_deadline, e.keep_until_ms)
+    });
+    let doubt = app.claim_doubt(&CLAIM).await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    drop(app);
+    let app = w_load(&w, &router).await;
+    let shared = app.shared_evidence().await.unwrap();
+    let after = ClaimAfter {
+        evidence,
+        doubt,
+        kept: !shared.ops.is_empty(),
+    };
+    (after, (shared.ops.len(), shared.proofs.len()))
+}
+
+/// A lost batch settled on day 31 by a replay, at the resume, at a key change and at a
+/// cooperative move after the old chain forgot its ID, leaves
+/// the claim as its answer on time followed by the received effect does: the effect's
+/// deadline is the app's latest (Dispatch wire 6.8).
+async fn effect_settles_as_on_time(
+    entry: ObligationDeadline,
+    effect: ObligationDeadline,
+) -> ClaimAfter {
+    let on_time = claim_after_an_effect(DoneSettles::OnTime, entry, effect).await;
+    for way in [
+        DoneSettles::Resume,
+        DoneSettles::KeyChange,
+        DoneSettles::Move,
+    ] {
+        let after = claim_after_an_effect(way, entry, effect).await;
+        assert_eq!(after, on_time, "{way:?}");
+    }
+    assert_eq!(on_time.0.own_deadline(), effect);
+    on_time.0
+}
+
+#[tokio::test]
+async fn test_replayed_settlement_keeps_a_later_effect_deadline() {
+    // The batch carries the pin; the effect sets day 60: kept to day 90, the early pin
+    // doubtful.
+    let pin = ObligationDeadline::At(World::new().clock.now_ms() + 600_000);
+    let after = effect_settles_as_on_time(pin, day(60)).await;
+    assert!(after.early_pin());
+    assert!(after.kept);
+}
+
+#[tokio::test]
+async fn test_replayed_settlement_keeps_an_effect_deadline_corrected_to_the_pin() {
+    // The batch carries day 60; the effect sets the pin: no early pin doubt.
+    let pin = ObligationDeadline::At(World::new().clock.now_ms() + 600_000);
+    let after = effect_settles_as_on_time(day(60), pin).await;
+    assert!(!after.early_pin());
+}
+
+#[tokio::test]
+async fn test_replayed_settlement_keeps_an_effect_deadline_over_not_known() {
+    // The batch carries `NotKnown`; the effect sets day 60.
+    let after = effect_settles_as_on_time(ObligationDeadline::NotKnown, day(60)).await;
+    assert_eq!(after.own_deadline(), day(60));
+}
+
+/// A fresh app with every permission.
+async fn claims_app(w: &World, router: &Router) -> App {
+    join_on(
+        w,
+        router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await
+}
+
+/// The `claim/` row the store holds for `CLAIM`, whether the app has seen the claim or not.
+async fn claim_row(app: &App) -> Option<crate::app::claims::KeptClaim> {
+    app.reader()
+        .get(&crate::app::claims::claim_key_of(&CLAIM))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_claims_deadline_only_row_is_never_evidence() {
+    // A deadline set for a claim the app hasn't seen is kept, but it is no claim: nothing
+    // shows it, counts it doubtful or uploads it, and a write conditions on step 0.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    app.set_obligation_deadline(&CLAIM, day(60)).await.unwrap();
+    assert!(claim_row(&app).await.is_some_and(|row| !row.seen()));
+    assert!(app.claim_evidence(&CLAIM).await.unwrap().is_none());
+    assert!(app.claim_doubt(&CLAIM).await.unwrap().is_none());
+    assert!(app.doubtful_claims().await.unwrap().is_empty());
+    let shared = app.shared_evidence().await.unwrap();
+    assert_eq!((shared.ops.len(), shared.proofs.len()), (0, 0));
+    assert_eq!(
+        app.claim_condition(&CLAIM).await.unwrap(),
+        pubky_dispatch_core::ops::Condition::ClaimStep {
+            claim_key: CLAIM,
+            step: 0
+        }
+    );
+    // No kept write names the claim: the next prune takes the row.
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    assert!(claim_row(&app).await.is_none());
+}
+
+#[tokio::test]
+async fn test_claims_dropped_unapplied_batch_leaves_no_row_after_a_prune() {
+    // A batch refused for good never applied: its deadline never counts, and the row its
+    // keeping numbered goes at the next prune, with the batch gone.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    w.dispatch.fail_next(Fault::Error {
+        path: "ops".into(),
+        code: ErrorCode::BadRequest,
+        current: json!(null),
+    });
+    let batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, None).kind())
+        .obligation_deadline(CLAIM, day(60));
+    assert!(app.submit_batch(batch).await.is_err());
+    assert!(app.kept_batches().await.unwrap().is_empty());
+    assert!(claim_row(&app).await.is_some_and(|row| !row.seen()));
+    assert!(app.claim_evidence(&CLAIM).await.unwrap().is_none());
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    assert!(claim_row(&app).await.is_none());
+}
+
+#[tokio::test]
+async fn test_claims_kept_batch_keeps_its_deadline_only_row_through_a_prune() {
+    // A kept batch still writes the claim: its row stays through a prune.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    let batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, None).kind())
+        .obligation_deadline(CLAIM, day(60));
+    assert!(app.submit_batch(batch).await.is_err());
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    assert!(claim_row(&app).await.is_some_and(|row| !row.seen()));
+}
+
+#[tokio::test]
+async fn test_claims_prune_keeps_the_deadline_a_kept_write_set_on_an_expired_row() {
+    // The claim, pinned ten minutes ahead, failed a month ago and its evidence is past
+    // retention; the key is used again by a batch whose answer is lost, carrying its own
+    // deadline. The prune keeps the claim whole, its view, entries, deadline and statement
+    // numbers, while the batch is kept, and takes it once the batch goes.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    let pin = w.clock.now_ms() + 600_000;
+    let a = [1; 16];
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin)),
+        vec![],
+        ObligationDeadline::At(pin),
+    )
+    .await
+    .unwrap();
+    app.write_claim(
+        ClaimOp::failed(CLAIM, 1, a),
+        vec![],
+        ObligationDeadline::At(pin),
+    )
+    .await
+    .unwrap();
+    w.clock.advance_ms(31 * DAY_MS);
+    app.fresh_service_time().await.unwrap();
+    let expired = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert!(
+        expired
+            .keep_until_ms
+            .is_some_and(|until| until < w.clock.now_ms())
+    );
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    // The obligation's own date, the pin: retention ends with the old view's.
+    let deadline = ObligationDeadline::At(pin);
+    let batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt(CLAIM, 2, [2; 16], 3600, None).kind())
+        .obligation_deadline(CLAIM, deadline);
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    let before = claim_row(&app).await.unwrap();
+    assert_eq!(before.own_deadline, deadline);
+    for _ in 0..2 {
+        assert_eq!(app.prune_claim_evidence().await.unwrap(), 0);
+        assert_eq!(claim_row(&app).await.unwrap(), before);
+        assert_eq!(app.shared_evidence().await.unwrap().ops.len(), 2);
+    }
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let kept = crate::client::Batch::from_body(pending.body.clone()).unwrap();
+    let mut tx = app.tx().unwrap();
+    app.kept_batch_dropped(&id, &pending, &kept, &mut tx)
+        .await
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    assert!(claim_row(&app).await.is_none());
+}
+
+#[tokio::test]
+async fn test_claims_prune_keeps_the_row_of_a_deadline_a_kept_batch_carries_without_writing() {
+    // The host sets the claim's deadline; a batch that writes another claim carries a
+    // deadline for this one, and its answer is lost. A prune keeps the row and its
+    // statement numbers, so the host's next setting stays over the batch's once it is taken.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    app.set_obligation_deadline(&CLAIM, day(60)).await.unwrap();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt([7; 32], 0, [1; 16], 3600, None).kind())
+        .obligation_deadline(CLAIM, day(2));
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    assert!(claim_row(&app).await.is_some_and(|row| !row.seen()));
+    app.set_obligation_deadline(&CLAIM, day(90)).await.unwrap();
+    app.resume_batches().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    assert_eq!(claim_row(&app).await.unwrap().own_deadline, day(90));
+}
+
+/// Attempt A, pinned ten minutes ahead, is kept with no deadline of its own: with `lost`,
+/// its answer is lost and its resends fail to connect; otherwise it is answered on time.
+/// The app sets day 60, then another device fails A, and the app learns it by a claim read
+/// or, with `by_feed`, from its feed. On day 31, after a restart, a verified service time,
+/// a prune and the resume of a kept batch: what the app keeps of the claim, and whether
+/// its entries survive.
+async fn deadline_before_the_claim(lost: bool, by_feed: bool) -> (Option<KeptClaimSeen>, bool) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    let start = w.clock.now_ms();
+    let pin = start + 600_000;
+    let a = [1; 16];
+    let batch =
+        crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin)).kind());
+    let id = if lost {
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        app.submit_batch(batch).await.unwrap_err().kept_batch()
+    } else {
+        app.submit_batch(batch).await.unwrap();
+        None
+    };
+    app.set_obligation_deadline(&CLAIM, day(60)).await.unwrap();
+    w.dispatch
+        .app_op(&app_keys("wallet"), ClaimOp::failed(CLAIM, 1, a).kind())
+        .unwrap();
+    if lost {
+        // The kept batch's resends before the feed or the read fail to connect.
+        w.dispatch.fail_next(Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        });
+    }
+    if by_feed {
+        let _ = app.receive(None).await;
+    } else {
+        let _ = app.read_claim(&CLAIM).await;
+        if app.claim_evidence(&CLAIM).await.unwrap().is_none() {
+            app.read_claim(&CLAIM).await.unwrap();
+        }
+    }
+    w.dispatch.lock().faults.clear();
+    let seen = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!((seen.view.step, seen.own_deadline), (2, day(60)));
+    if lost {
+        assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+    }
+    w.clock.set_ms(start + 31 * DAY_MS);
+    drop(app);
+    let mut app = w_load(&w, &router).await;
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    // The lost answer is recovered after the prune, from the evidence it kept.
+    if let Some(id) = id {
+        app.resume_batches().await.unwrap();
+        assert!(matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Applied { .. })
+        ));
+    }
+    let evidence = app.claim_evidence(&CLAIM).await.unwrap().map(|e| {
+        let proof = e.settled_proof.map(|p| {
+            let proof = pubky_dispatch_core::chain::TransitionProof::peek(&p).unwrap();
+            (proof.body().step, proof.body().state.clone())
+        });
+        (e.view, proof, e.own_deadline, e.keep_until_ms)
+    });
+    let shared = app.shared_evidence().await.unwrap();
+    (evidence, !shared.ops.is_empty())
+}
+
+#[tokio::test]
+async fn test_claims_deadline_set_before_the_claim_is_taken_by_a_read_and_a_feed_entry() {
+    // The row a read or a feed entry creates holds the deadline set before it: a prune on
+    // day 31 keeps the evidence to day 90, as after the answer on time.
+    for by_feed in [false, true] {
+        let on_time = deadline_before_the_claim(false, by_feed).await;
+        assert_eq!(on_time.0.as_ref().unwrap().2, day(60));
+        assert!(on_time.1);
+        assert_eq!(
+            deadline_before_the_claim(true, by_feed).await,
+            on_time,
+            "{by_feed}"
+        );
+    }
+}
+
+/// A received effect writes attempt A with `entry` as its own deadline; with `lost` its
+/// answer is lost, the app then sets `later`, and the next read sends the effect again
+/// inside its window. Otherwise it is answered on time and the app sets `later` after.
+/// After a restart: what the app keeps of the claim.
+async fn effect_resent_after_a_setting(
+    lost: bool,
+    entry: ObligationDeadline,
+    later: ObligationDeadline,
+) -> Option<KeptClaimSeen> {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    let pin = w.clock.now_ms() + 600_000;
+    *w.protocol.claim_effect.lock().unwrap() =
+        Some((ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, Some(pin)), entry));
+    if lost {
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    }
+    w.note(app.app_id(), "pay");
+    let _ = app.receive(None).await;
+    assert_eq!(app.state.pending_effect.is_some(), lost);
+    app.set_obligation_deadline(&CLAIM, later).await.unwrap();
+    if lost {
+        app.receive(None).await.unwrap();
+        assert!(app.state.pending_effect.is_none());
+    }
+    app.read_claim(&CLAIM).await.unwrap();
+    drop(app);
+    let app = w_load(&w, &router).await;
+    app.claim_evidence(&CLAIM).await.unwrap().map(|e| {
+        let proof = e.settled_proof.map(|p| {
+            let proof = pubky_dispatch_core::chain::TransitionProof::peek(&p).unwrap();
+            (proof.body().step, proof.body().state.clone())
+        });
+        (e.view, proof, e.own_deadline, e.keep_until_ms)
+    })
+}
+
+#[tokio::test]
+async fn test_resent_effect_keeps_a_deadline_set_after_it_was_kept() {
+    let pin = ObligationDeadline::At(World::new().clock.now_ms() + 600_000);
+    for (entry, later) in [(pin, day(60)), (day(60), pin)] {
+        let on_time = effect_resent_after_a_setting(false, entry, later).await;
+        assert_eq!(on_time.as_ref().unwrap().2, later);
+        assert_eq!(
+            effect_resent_after_a_setting(true, entry, later).await,
+            on_time
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_refused_write_deadline_does_not_count() {
+    // Another device holds the claim, pinned ten minutes ahead; this app's attempt, with
+    // its own deadline day 60, is refused. The service never took the write, so its
+    // deadline says nothing: the claim the app then reads has no own deadline, and is not
+    // pinned early.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    let pin = w.clock.now_ms() + 600_000;
+    w.dispatch
+        .app_op(
+            &app_keys("wallet"),
+            ClaimOp::attempt(CLAIM, 0, [2; 16], 3600, Some(pin)).kind(),
+        )
+        .unwrap();
+    let batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, Some(pin)).kind())
+        .obligation_deadline(CLAIM, day(60));
+    assert!(app.submit_batch(batch).await.is_err());
+    assert!(app.kept_batches().await.unwrap().is_empty());
+    app.read_claim(&CLAIM).await.unwrap();
+    let kept = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.own_deadline, ObligationDeadline::NotKnown);
+    assert!(!app.claim_doubt(&CLAIM).await.unwrap().unwrap().early_pin);
+}
+
+/// A write of the claim the service doesn't take ([`write_not_taken`]).
+#[derive(Clone, Copy, Debug)]
+enum NotTaken {
+    /// The first attempt written again, with its pin as the deadline: a repeated entry.
+    RepeatPin,
+    /// The same, with `NotKnown`.
+    RepeatNotKnown,
+    /// Another attempt at step 0, with the pin: `409 conflict`.
+    Conflict,
+    /// A received message's effect with the pin, refused for the inbox quota.
+    QuotaEffect,
+    /// A batch with the pin whose first send is already too late: dropped unsent.
+    DroppedUnsent,
+}
+
+/// This app writes attempt A, pinned ten minutes ahead, with the pin as its own deadline;
+/// the host then sets `set`; another device settles A, and this app reads the claim. Then
+/// a write of the claim the service doesn't take, as `how` says. The host's deadline
+/// stays, with the early pin a date gives, and a prune on day 31 keeps the claim and its
+/// entries.
+async fn write_not_taken(set: ObligationDeadline, how: NotTaken) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    let start = w.clock.now_ms();
+    let pin = start + 600_000;
+    let a = [1; 16];
+    let attempt = ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin));
+    app.write_claim(attempt, vec![], ObligationDeadline::At(pin))
+        .await
+        .unwrap();
+    app.set_obligation_deadline(&CLAIM, set).await.unwrap();
+    let done = ClaimOp::done(
+        CLAIM,
+        1,
+        a,
+        pubky_dispatch_core::claims::Basis::Evidence,
+        Some([5; 32]),
+    )
+    .unwrap();
+    w.dispatch.app_op(&app_keys("wallet"), done.kind()).unwrap();
+    app.read_claim(&CLAIM).await.unwrap();
+    // A later date than the pin is an early pin; no deadline keeps the evidence for good.
+    let early = matches!(set, ObligationDeadline::At(_));
+    assert_eq!(
+        app.claim_doubt(&CLAIM).await.unwrap().unwrap().early_pin,
+        early
+    );
+    let held = app.shared_evidence().await.unwrap();
+    let held = (held.ops.len(), held.proofs.len());
+    let other = ClaimOp::attempt(CLAIM, 0, [2; 16], 3600, Some(pin));
+    match how {
+        NotTaken::RepeatPin => {
+            let _ = app
+                .write_claim(attempt, vec![], ObligationDeadline::At(pin))
+                .await;
+        }
+        NotTaken::RepeatNotKnown => {
+            let _ = app
+                .write_claim(attempt, vec![], ObligationDeadline::NotKnown)
+                .await;
+        }
+        NotTaken::Conflict => {
+            let _ = app
+                .write_claim(other, vec![], ObligationDeadline::At(pin))
+                .await;
+        }
+        NotTaken::QuotaEffect => {
+            *w.protocol.claim_effect.lock().unwrap() = Some((other, ObligationDeadline::At(pin)));
+            w.dispatch.fail_next(Fault::Error {
+                path: "ops".into(),
+                code: ErrorCode::QuotaExceeded,
+                current: json!(null),
+            });
+            w.note(app.app_id(), "paid");
+            let _ = app.receive(None).await;
+        }
+        NotTaken::DroppedUnsent => {
+            let batch = crate::app::OpBatch::new()
+                .first_send_before(start)
+                .op(other.kind())
+                .obligation_deadline(CLAIM, ObligationDeadline::At(pin));
+            let _ = app.submit_batch(batch).await;
+            let _ = app.resume_batches().await;
+        }
+    }
+    let kept = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.own_deadline, set, "{how:?} {set:?}");
+    assert_eq!(
+        app.claim_doubt(&CLAIM).await.unwrap().unwrap().early_pin,
+        early,
+        "{how:?} {set:?}"
+    );
+    w.clock.set_ms(start + 31 * DAY_MS);
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    let after = app.shared_evidence().await.unwrap();
+    assert!(
+        (after.ops.len(), after.proofs.len()) >= held && held.0 > 0,
+        "{how:?} {set:?}: {held:?}"
+    );
+    assert!(
+        app.claim_evidence(&CLAIM)
+            .await
+            .unwrap()
+            .is_some_and(|kept| kept.own_deadline == set),
+        "{how:?} {set:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_claims_write_repeated_with_the_pin_keeps_the_host_deadline() {
+    for set in [day(60), ObligationDeadline::NoDeadline] {
+        write_not_taken(set, NotTaken::RepeatPin).await;
+    }
+}
+
+#[tokio::test]
+async fn test_claims_write_repeated_with_not_known_keeps_the_host_deadline() {
+    for set in [day(60), ObligationDeadline::NoDeadline] {
+        write_not_taken(set, NotTaken::RepeatNotKnown).await;
+    }
+}
+
+#[tokio::test]
+async fn test_claims_write_refused_as_a_conflict_keeps_the_host_deadline() {
+    for set in [day(60), ObligationDeadline::NoDeadline] {
+        write_not_taken(set, NotTaken::Conflict).await;
+    }
+}
+
+#[tokio::test]
+async fn test_claims_write_effect_refused_for_the_quota_keeps_the_host_deadline() {
+    for set in [day(60), ObligationDeadline::NoDeadline] {
+        write_not_taken(set, NotTaken::QuotaEffect).await;
+    }
+}
+
+#[tokio::test]
+async fn test_claims_write_dropped_unsent_keeps_the_host_deadline() {
+    for set in [day(60), ObligationDeadline::NoDeadline] {
+        write_not_taken(set, NotTaken::DroppedUnsent).await;
+    }
+}
+
+#[tokio::test]
+async fn test_key_change_switch_failing_its_commit_reports_no_settlement() {
+    // A batch settled from held proofs inside a key change's switch: its events go out
+    // only once the switch commits.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    let start = w.clock.now_ms();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let batch = crate::app::OpBatch::new()
+        .op(ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, None).kind())
+        .obligation_deadline(CLAIM, day(60));
+    let id = app
+        .submit_batch(batch)
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    app.read_claim(&CLAIM).await.unwrap();
+    w.clock.set_ms(start + 31 * DAY_MS);
+    change_key(&w, &router);
+    drop(app);
+    let fault = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
+    fault.fail_put_once(b"kb/");
+    let env = router.env(&w, Arc::clone(&fault) as Arc<dyn StateStore>);
+    let mut faulted = App::load(
+        env,
+        w.protocol.clone(),
+        World::config(),
+        app_keys("wallet").app_id_bytes(),
+    )
+    .await
+    .unwrap();
+    faulted.take_events();
+    let _ = faulted.refresh_identity().await;
+    assert!(faulted.follow_provider().await.is_err());
+    let events = faulted.take_events();
+    assert!(
+        !has(&events, |event| matches!(
+            event,
+            AppEvent::KeptBatchApplied { .. } | AppEvent::ClaimChanged { .. }
+        )),
+        "{events:?}"
+    );
+    drop(faulted);
+    let mut app = w_load(&w, &router).await;
+    app.refresh_identity().await.unwrap();
+    app.follow_provider().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_claims_deadline_survives_a_move_confirming_its_first_write_without_a_proof() {
+    // Attempt A's answer is lost and the app sets day 60 before any claim read. After a
+    // restart, a cooperative move finds the batch's ID in the old chain: applied, with no
+    // proof. The row keeps day 60 whichever read gives it the claim's view, and `failed`
+    // for A, sent with no deadline of its own,
+    // settles under day 60: on day 31 a prune and a restart keep the settlement.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = claims_app(&w, &router).await;
+    let start = w.clock.now_ms();
+    let pin = start + 600_000;
+    let a = [1; 16];
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .submit_batch(
+            crate::app::OpBatch::new()
+                .op(ClaimOp::attempt(CLAIM, 0, a, 3600, Some(pin)).kind())
+                .obligation_deadline(CLAIM, ObligationDeadline::At(pin)),
+        )
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    app.set_obligation_deadline(&CLAIM, day(60)).await.unwrap();
+    drop(app);
+    let mut app = w_load(&w, &router).await;
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    assert!(app.receive(None).await.unwrap().stopped);
+    assert_eq!(
+        app.follow_provider().await.unwrap(),
+        ProviderStatus::AwaitingMove { next_generation: 2 }
+    );
+    publish_at(
+        &w,
+        &next,
+        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cursor().generation, 2);
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    assert_eq!(claim_row(&app).await.unwrap().own_deadline, day(60));
+    let seen = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!((seen.view.step, seen.own_deadline), (1, day(60)));
+    app.submit_batch(crate::app::OpBatch::new().op(ClaimOp::failed(CLAIM, 1, a).kind()))
+        .await
+        .unwrap();
+    w.clock.set_ms(start + 31 * DAY_MS);
+    drop(app);
+    let mut app = w_load(&w, &router).await;
+    app.fresh_service_time().await.unwrap();
+    app.prune_claim_evidence().await.unwrap();
+    drop(app);
+    let app = w_load(&w, &router).await;
+    let kept = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!((kept.view.step, kept.own_deadline), (2, day(60)));
+    assert_eq!(kept.keep_until_ms, Some(start + 90 * DAY_MS));
+    assert_eq!(app.shared_evidence().await.unwrap().ops.len(), 2);
+}
+
+#[tokio::test]
+async fn test_claims_write_applied_without_its_proof_is_read_before_its_row_goes() {
+    // A kept batch the old chain shows applied settles with no proof: the claim is marked
+    // for a read, in the commit that gives it a row when its batch carried no deadline, a
+    // prune keeps the row while the mark stands, and the read at the end of the next feed
+    // read gives the row its view, the deadline kept.
+    for deadline in [Some(day(60)), None] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = claims_app(&w, &router).await;
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        let mut batch =
+            crate::app::OpBatch::new().op(ClaimOp::attempt(CLAIM, 0, [1; 16], 3600, None).kind());
+        if let Some(deadline) = deadline {
+            batch = batch.obligation_deadline(CLAIM, deadline);
+        }
+        let id = app
+            .submit_batch(batch)
+            .await
+            .unwrap_err()
+            .kept_batch()
+            .unwrap();
+        let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+        let mut tx = app.tx().unwrap();
+        app.settle_kept_batch(
+            &id,
+            &pending,
+            &crate::app::list_settlement::OldListWrites::default(),
+            &mut tx,
+        )
+        .await
+        .unwrap();
+        app.commit(tx).await.unwrap();
+        assert!(app.kept_batches().await.unwrap().is_empty());
+        assert!(
+            app.reader()
+                .exists(&crate::app::claims::reread_key(&CLAIM))
+                .await
+                .unwrap()
+        );
+        app.fresh_service_time().await.unwrap();
+        app.prune_claim_evidence().await.unwrap();
+        assert!(claim_row(&app).await.is_some_and(|row| !row.seen()));
+        app.receive(None).await.unwrap();
+        let seen = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(
+            (seen.view.step, seen.own_deadline),
+            (1, deadline.unwrap_or(ObligationDeadline::NotKnown))
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_kept_batch_unanswered_with_held_proofs_settles_as_applied() {
+    // Applied with its answer lost, its complete proof held from a claim read: a resend
+    // refused before the lookup for its own bytes, or about the caller past the window,
+    // settles it as applied with its local write (Dispatch spec 12.5 "Kept batches").
+    for (code, past) in [(ErrorCode::TooLarge, false), (ErrorCode::CertExpired, true)] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = claims_app(&w, &router).await;
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        let batch = crate::app::OpBatch::for_protocol("sample")
+            .op(ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None).kind())
+            .local(LocalWrite::Put {
+                key: b"paid".to_vec(),
+                value: b"1".to_vec(),
+            });
+        let id = app
+            .submit_batch(batch)
+            .await
+            .unwrap_err()
+            .kept_batch()
+            .unwrap();
+        app.read_claim(&CLAIM).await.unwrap();
+        let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+        let batch = crate::client::Batch::from_body(pending.body.clone()).unwrap();
+        if past {
+            w.clock
+                .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
+        }
+        app.kept_refused_before_lookup(&id, &pending, &batch, refused(code))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                app.kept_batch(id).await.unwrap(),
+                Some(crate::app::KeptBatchStatus::Applied { .. })
+            ),
+            "{code:?}"
+        );
+        assert_eq!(
+            app.protocol_get("sample", b"paid").await.unwrap(),
+            Some(b"1".to_vec()),
+            "{code:?}"
+        );
+    }
+}
+
+/// A provider change.
+#[derive(Debug, Clone, Copy)]
+enum SwitchBy {
+    KeyChange,
+    Move,
+}
+
+/// What a [`Watched`] store saw, in order: the test's mark just before the call that
+/// switches, and each commit with whether it ended a kept batch (`kb/`), with the requests
+/// sent so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Mark { requests: usize },
+    Commit { requests: usize, ends_a_batch: bool },
+}
+
+/// A store that records [`Seen`], counting the Dispatch requests the router logged and the
+/// Homeserver reads made.
+struct Watched {
+    inner: Arc<dyn StateStore>,
+    router: Arc<testing::Router>,
+    homeserver_reads: Arc<std::sync::atomic::AtomicUsize>,
+    seen: Mutex<Vec<Seen>>,
+}
+
+impl Watched {
+    fn requests(&self) -> usize {
+        self.router.log().len()
+            + self
+                .homeserver_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Marks the start of the call that switches.
+    fn mark(&self) {
+        let requests = self.requests();
+        self.seen.lock().unwrap().push(Seen::Mark { requests });
+    }
+
+    fn committed(&self, batch: &crate::store::WriteBatch) {
+        let ends_a_batch = batch.writes().iter().any(|write| {
+            matches!(write, crate::store::Write::Put { key, .. } if key.starts_with(b"kb/"))
+        });
+        let requests = self.requests();
+        self.seen.lock().unwrap().push(Seen::Commit {
+            requests,
+            ends_a_batch,
+        });
+    }
+}
+
+impl StateStore for Watched {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<crate::store::KeyValue>, StoreError> {
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: crate::store::WriteBatch) -> Result<(), StoreError> {
+        self.committed(&batch);
+        self.inner.commit(batch)
+    }
+
+    fn acquire(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+    ) -> Result<crate::store::AcquireOutcome, StoreError> {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+        batch: crate::store::WriteBatch,
+    ) -> Result<crate::store::CommitOutcome, StoreError> {
+        self.committed(&batch);
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+/// A Homeserver reader counting its reads.
+struct CountedHomeserver {
+    inner: Arc<dyn crate::app::HomeserverReader>,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::app::HomeserverReader for CountedHomeserver {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> crate::transport::BoxFuture<'_, Result<Option<Vec<u8>>, crate::error::TransportError>>
+    {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(identity, path)
+    }
+}
+
+/// An own record write, kept after its answer was lost, under a policy with operation
+/// scopes, whose op and proof a record read holds. Past its answer window the provider
+/// changes (`way`: a key change or a cooperative move), and the identity document followed
+/// no longer lists the certificate the write was made under, so accepting the write anew
+/// would look for a newer document. The switch settles it as applied from what is held:
+/// from the call that switches, the document already read, to the switch's commit no
+/// request leaves and nothing else commits, and the own document stays the one followed.
+async fn switch_settles_a_held_record_write(way: SwitchBy) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let collection = Collection::new(
+        "sample.scoped",
+        pubky_dispatch_core::ident::Policy::new("sample-a", &["sample-a"])
+            .with_delete_scope("sample-a"),
+    );
+    w.protocol
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watched = Arc::new(Watched {
+        inner: Arc::clone(&w.store) as Arc<dyn StateStore>,
+        router: Arc::clone(&router.0),
+        homeserver_reads: Arc::clone(&reads),
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut env = router.env(&w, Arc::clone(&watched) as Arc<dyn StateStore>);
+    env.homeserver = Arc::new(CountedHomeserver {
+        inner: env.homeserver,
+        reads,
+    });
+    let mut app = App::join(
+        env,
+        w.protocol.clone(),
+        World::config(),
+        approve_with(&w, &Permission::ALL),
+    )
+    .await
+    .unwrap();
+    let target = crate::app::RecordTarget::new(collection, b"scoped");
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let id = app
+        .put_record(&target, b"{}", vec![])
+        .await
+        .unwrap_err()
+        .kept_batch()
+        .unwrap();
+    // The read holds the write and its proof.
+    assert!(app.read_record(&target).await.unwrap().is_some());
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let wire = crate::client::Batch::from_body(pending.body.clone())
+        .unwrap()
+        .id()
+        .unwrap();
+    w.clock
+        .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS + DAY_MS);
+    let me = app_keys("wallet").app_id_bytes();
+    // The next document lists another certificate for the app, the write's not renewed.
+    let unlisted = |body: &mut pubky_dispatch_core::records::IdentityBody| {
+        for listed in body.apps.iter_mut().filter(|a| a.app_id == me) {
+            listed.cert = [7; 32];
+        }
+        body.renewed.retain(|r| r.app_id != me);
+    };
+    let followed = match way {
+        SwitchBy::KeyChange => {
+            let pending_key = SigningKey::from_bytes(&seed("service/alice/pending"));
+            let changed = w.dispatch.change_key_into(pending_key.to_bytes());
+            router.add(ORIGIN, &changed);
+            let doc = w
+                .signer
+                .sign_next(|body| {
+                    body.generation = 2;
+                    body.inbox = Inbox::new(ORIGIN, pending_key.verifying_key().to_bytes());
+                    unlisted(body);
+                })
+                .unwrap();
+            changed.deliver_identity(&doc).unwrap();
+            app.refresh_identity().await.unwrap();
+            watched.mark();
+            // The service refuses the app after the switch, which doesn't matter here.
+            let _ = app.follow_provider().await;
+            doc
+        }
+        SwitchBy::Move => {
+            w.dispatch
+                .app_op(&app_keys("wallet"), OpKind::DenyPut { pubky: [9; 32] })
+                .unwrap();
+            let n_key = next_key();
+            w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+            let next = w.dispatch.import_into(n_key.to_bytes());
+            router.add(NEXT, &next);
+            // Read to the freeze without the read's resume settling the batch first.
+            let mut tx = app.tx().unwrap();
+            tx.delete(&crate::app::batch::pending_key(&id)).unwrap();
+            app.commit(tx).await.unwrap();
+            assert!(app.receive(None).await.unwrap().stopped);
+            let mut tx = app.tx().unwrap();
+            crate::app::batch::put_kept(&mut tx, &id, &pending).unwrap();
+            app.commit(tx).await.unwrap();
+            assert!(!app.state.chain.as_ref().unwrap().holds_batch(&wire));
+            assert_eq!(
+                app.follow_provider().await.unwrap(),
+                ProviderStatus::AwaitingMove { next_generation: 2 }
+            );
+            let doc = w
+                .signer
+                .sign_next(|body| {
+                    body.generation = 2;
+                    body.inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+                    unlisted(body);
+                })
+                .unwrap();
+            next.deliver_identity(&doc).unwrap();
+            app.refresh_identity().await.unwrap();
+            watched.mark();
+            let _ = app.follow_provider().await;
+            let _ = app.receive(None).await;
+            doc
+        }
+    };
+    assert!(
+        matches!(
+            app.kept_batch(id).await.unwrap(),
+            Some(crate::app::KeptBatchStatus::Applied { .. })
+        ),
+        "{way:?}"
+    );
+    let seen = watched.seen.lock().unwrap().clone();
+    let switch = seen
+        .iter()
+        .position(|s| {
+            matches!(
+                s,
+                Seen::Commit {
+                    ends_a_batch: true,
+                    ..
+                }
+            )
+        })
+        .expect("the switch's commit");
+    let start = seen[..switch]
+        .iter()
+        .rposition(|s| matches!(s, Seen::Mark { .. }))
+        .expect("the mark before the switch");
+    let Seen::Mark { requests: before } = seen[start] else {
+        unreachable!()
+    };
+    let Seen::Commit {
+        requests: after, ..
+    } = seen[switch]
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        after, before,
+        "{way:?}: a request inside the switch: {seen:?}"
+    );
+    assert!(
+        seen[start + 1..switch]
+            .iter()
+            .all(|s| !matches!(s, Seen::Commit { .. })),
+        "{way:?}: another commit inside the switch: {seen:?}"
+    );
+    assert_eq!(app.state.own_doc.version(), followed.version(), "{way:?}");
+}
+
+#[tokio::test]
+async fn test_switch_settles_a_held_record_write_without_a_request_or_another_commit() {
+    for way in [SwitchBy::KeyChange, SwitchBy::Move] {
+        switch_settles_a_held_record_write(way).await;
+    }
 }
