@@ -294,10 +294,12 @@ impl Signer {
     }
 
     /// Whether the signer holds a signed claim for `request_hash`, released or not: true from
-    /// the approval until [`Signer::claim_delivered`] or the app's revocation (Dispatch wire
-    /// 3.10.1). [`Signer::approved`] is `None` both for no claim and for a held-back one; a host
-    /// resuming an approval waits for the release while this is true, and otherwise knows no
-    /// approval is signed for the request.
+    /// the approval until [`Signer::claim_delivered`], until the records cut the app off, or
+    /// until they no longer hold the certificate it names (Dispatch wire 3.10.1).
+    /// [`Signer::approved`] is `None` both for no claim and for a held-back one; a host
+    /// resuming an approval waits for the release while this is true. When it is false, these
+    /// records hold no claim for the request, and the host approves it again, with the consent
+    /// it saved.
     ///
     /// `request_hash` must be 32 bytes. A signer call, which waits its turn behind the call the
     /// signer is running: never awaited from inside a host callback of this signer
