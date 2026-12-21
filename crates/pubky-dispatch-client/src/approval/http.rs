@@ -3,7 +3,7 @@
 use std::time::{Duration, SystemTime};
 
 use inbox_http::header::{HeaderMap, RETRY_AFTER};
-use inbox_http::{Client, Method, RequestBuilder, Response, StatusCode};
+use inbox_http::{Client, Method, Request, RequestBuilder, Response, StatusCode};
 use url::Url;
 
 use super::{Error, PART};
@@ -72,18 +72,33 @@ fn check_status(method: &Method, status: StatusCode, headers: &HeaderMap) -> Res
     })
 }
 
+async fn prepare(
+    client: &impl InboxHttp,
+    method: Method,
+    url: Url,
+    body: Option<Vec<u8>>,
+) -> Result<(Client, Request, Url), Error> {
+    let mut builder = client.request(method, url).await?;
+    if let Some(body) = body {
+        builder = builder.body(body);
+    }
+    let (client, request) = builder.build_split();
+    let request = request.map_err(transport)?;
+    // The host may resolve a Pubky name before sending. Only a subsequent
+    // change of destination takes the response away from that endpoint.
+    let destination = request.url().clone();
+    Ok((client, request, destination))
+}
+
 async fn send(
     client: &impl InboxHttp,
     method: Method,
     url: Url,
     body: Option<Vec<u8>>,
 ) -> Result<Response, Error> {
-    let mut request = client.request(method.clone(), url.clone()).await?;
-    if let Some(body) = body {
-        request = request.body(body);
-    }
-    let response = request.send().await.map_err(transport)?;
-    check_destination(&url, response.url())?;
+    let (client, request, destination) = prepare(client, method.clone(), url, body).await?;
+    let response = client.execute(request).await.map_err(transport)?;
+    check_destination(&destination, response.url())?;
     check_status(&method, response.status(), response.headers())?;
     Ok(response)
 }
@@ -228,6 +243,39 @@ mod tests {
         headers.insert(RETRY_AFTER, HeaderValue::from_static("5"));
         headers.append(RETRY_AFTER, HeaderValue::from_static("6"));
         assert_eq!(retry_after(&headers, now), None);
+    }
+
+    #[tokio::test]
+    async fn test_inbox_uses_the_destination_chosen_by_the_request_builder() {
+        struct Resolving(Client);
+        impl InboxHttp for Resolving {
+            async fn request(&self, method: Method, mut url: Url) -> Result<RequestBuilder, Error> {
+                url.set_host(Some("resolved.example")).unwrap();
+                Ok(self.0.request(method, url))
+            }
+        }
+        let client = Resolving(
+            Client::builder()
+                .redirect(inbox_http::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        );
+        let original = Url::parse("https://relay.example/inbox/message").unwrap();
+        let resolved = Url::parse("https://resolved.example/inbox/message").unwrap();
+        for method in [Method::GET, Method::POST, Method::DELETE] {
+            let body = (method == Method::POST).then(|| vec![1, 2, 3]);
+            let (_, request, destination) =
+                prepare(&client, method.clone(), original.clone(), body)
+                    .await
+                    .unwrap();
+            assert_eq!(request.method(), method);
+            assert_eq!(request.url(), &resolved);
+            assert_eq!(check_destination(&destination, &resolved), Ok(()));
+            assert_eq!(
+                check_destination(&destination, &original),
+                Err(Error::Unavailable)
+            );
+        }
     }
 
     #[tokio::test]

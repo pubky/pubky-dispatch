@@ -43,7 +43,9 @@ The [Rust host example](../crates/pubky-dispatch-client/examples/app_host.rs) jo
 
 On native targets, enable `approval-inbox` and supply a reqwest 0.13 client with redirects disabled. Follow [Dispatch wire 3.10.1](../spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox). Protect the original link across restarts. If `Inbox::read` returns `None`, the approval is pending. Read again within the retention period without requesting another grant.
 
-Verify the signed claim against the authenticated issuer and original request. Save acceptance and `delivery.receipt` together in one durable write before calling `Inbox::acknowledge`. If cleanup fails, save the updated receipt and retry time. Retry only cleanup. Never repeat a grant whose outcome is uncertain.
+Verify the signed claim against the authenticated issuer and original request. For a new app, `App::join` commits its own state without the receipt. If that commit survives a restart, load the same App ID and resume as above. Do not join twice.
+
+Before calling `Inbox::acknowledge`, save the host's acceptance record and `delivery.receipt` together in one durable write. If that write is missing, the original link can recover the receipt while the relay retains the message. After a failed acknowledgment, save the updated receipt and retry time. Retry only cleanup.
 
 | Case in `approval` | What happened and what to do |
 |---|---|

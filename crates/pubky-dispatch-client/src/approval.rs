@@ -157,12 +157,13 @@ impl Inbox {
         })
     }
 
-    /// Read a complete claim within one deadline. A missing piece or timeout
-    /// returns `None`. Reuse the same inbox to read again while messages remain.
+    /// Read a complete claim within one deadline. A timeout, including HTTP 408,
+    /// returns `None`. Read again on the same inbox while messages remain.
     ///
     /// # Errors
     ///
-    /// Returns transport errors and rejects malformed or mixed messages.
+    /// Rejects malformed or mixed messages and reports transport errors.
+    /// A GET returning 404 is an [`Error::Server`], not a long-poll timeout.
     pub async fn read(
         &self,
         client: &impl InboxHttp,

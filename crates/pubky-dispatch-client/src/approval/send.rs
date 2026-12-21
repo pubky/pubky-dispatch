@@ -13,8 +13,9 @@ use super::{
 
 const WINDOW: Duration = Duration::from_secs(60);
 
-/// Check the encrypted length, including the nonce and tag. This cannot
-/// reserve slots or account for other senders sharing the same quota.
+/// Check the encrypted length, including the nonce and tag, against the
+/// configured relay quota (`slots`). A retry refreshes the same channels.
+/// This check neither measures current occupancy nor reserves space.
 ///
 /// # Errors
 ///
@@ -238,7 +239,7 @@ impl Abandoned {
             .map(Ok)
             .try_for_each_concurrent(PARALLEL, |url| async move {
                 match http::delete(client, url).await {
-                    Err(e) if e.backoff().is_some() => Err(e),
+                    Err(e) if e == Error::Timeout || e.backoff().is_some() => Err(e),
                     _ => Ok(()),
                 }
             });
@@ -292,5 +293,31 @@ mod tests {
         let mut exclusive = Abandoned::default();
         exclusive.add_exclusive_root(&inbox).unwrap();
         assert!(exclusive.channels().eq([inbox.channel().unwrap()]));
+    }
+
+    #[tokio::test]
+    async fn test_approval_discard_stops_on_the_first_request_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct TimedOut(AtomicUsize);
+        impl InboxHttp for TimedOut {
+            async fn request(
+                &self,
+                method: inbox_http::Method,
+                _: Url,
+            ) -> Result<inbox_http::RequestBuilder, Error> {
+                assert_eq!(method, inbox_http::Method::DELETE);
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Timeout)
+            }
+        }
+        let client = TimedOut(AtomicUsize::new(0));
+        let inbox =
+            Inbox::new(Url::parse("https://relay.example/inbox").unwrap(), [8; 32]).unwrap();
+        let mut abandoned = Abandoned::default();
+        abandoned
+            .add(&inbox, &inbox.seal(&vec![0; PART * 8]).unwrap())
+            .unwrap();
+        assert_eq!(abandoned.discard(&client).await, Err(Error::Timeout));
+        assert!((1..=PARALLEL).contains(&client.0.load(Ordering::Relaxed)));
     }
 }
