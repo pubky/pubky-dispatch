@@ -41,7 +41,9 @@ The [Rust host example](../crates/pubky-dispatch-client/examples/app_host.rs) jo
 
 ### Receiving an approval through Pubky Auth
 
-On native targets, enable `approval-inbox` and supply a reqwest 0.13 client with redirects disabled. Follow [Dispatch wire 3.10.1](../spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox). Protect the original link across restarts. If `Inbox::read` returns `None`, the approval is pending. Read again within the retention period without requesting another grant.
+On native targets, enable `approval-inbox` and supply a reqwest 0.13 client with `redirect::Policy::none()`. Checking the final URL cannot prevent a redirect. Use a dedicated client if the host's normal client follows redirects. Set extra Dispatch ports only from the local operator's configuration.
+
+Follow [Dispatch wire 3.10.1](../spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox). Protect the original link across restarts. If `Inbox::read` returns `None`, the approval is pending. Read again within the retention period without requesting another grant.
 
 Verify the signed claim against the authenticated issuer and original request. For a new app, `App::join` commits its own state without the receipt. If that commit survives a restart, load the same App ID and resume as above. Do not join twice.
 

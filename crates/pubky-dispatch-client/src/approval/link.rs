@@ -32,7 +32,13 @@ pub struct ApprovalLink {
 type Query<'a> = HashMap<Cow<'a, str>, Cow<'a, str>>;
 
 fn parameters(url: &Url) -> Result<Query<'_>, Error> {
-    if !matches!(url.scheme(), "pubkyauth" | "pubkyring") || url.host_str() != Some("signin_grant")
+    if !matches!(url.scheme(), "pubkyauth" | "pubkyring")
+        || url.host_str() != Some("signin_grant")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || !matches!(url.path(), "" | "/")
+        || url.fragment().is_some()
     {
         return Err(Error::InvalidLink);
     }
@@ -60,6 +66,21 @@ impl ApprovalLink {
         signed_request: &[u8],
         origin: Option<&str>,
     ) -> Result<String, Error> {
+        Self::attach_with_ports(grant, signed_request, origin, &[])
+    }
+
+    /// Like [`Self::attach`], also accepting Dispatch ports allowed by the
+    /// local operator (Dispatch wire 7.1). The default is 443 only.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::attach`], using the supplied port policy.
+    pub fn attach_with_ports(
+        grant: &str,
+        signed_request: &[u8],
+        origin: Option<&str>,
+        extra_ports: &[u16],
+    ) -> Result<String, Error> {
         let mut url = Url::parse(grant).map_err(|_| Error::InvalidLink)?;
         let query = parameters(&url)?;
         if [CLAIM_PARAMETER, REQUEST, ORIGIN]
@@ -68,7 +89,7 @@ impl ApprovalLink {
         {
             return Err(Error::InvalidLink);
         }
-        Self::checked(&query, signed_request, origin)?;
+        Self::checked(&query, signed_request, origin, extra_ports)?;
         url.query_pairs_mut()
             .append_pair(CLAIM_PARAMETER, APPROVAL_CLAIM_TYPE)
             .append_pair(REQUEST, &enc::b64(signed_request));
@@ -85,6 +106,16 @@ impl ApprovalLink {
     /// Refuses missing, malformed or repeated parameters, an invalid origin or inbox,
     /// or a request that fails verification or names another sign-in.
     pub fn parse(link: &str) -> Result<Self, Error> {
+        Self::parse_with_ports(link, &[])
+    }
+
+    /// Like [`Self::parse`], also accepting Dispatch ports allowed by the
+    /// local operator (Dispatch wire 7.1). Never take this list from the link.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::parse`], using the supplied port policy.
+    pub fn parse_with_ports(link: &str, extra_ports: &[u16]) -> Result<Self, Error> {
         let url = Url::parse(link).map_err(|_| Error::InvalidLink)?;
         let query = parameters(&url)?;
         if query.get(CLAIM_PARAMETER).map(Cow::as_ref) != Some(APPROVAL_CLAIM_TYPE) {
@@ -92,10 +123,20 @@ impl ApprovalLink {
         }
         let encoded = query.get(REQUEST).ok_or(Error::InvalidLink)?;
         let signed = enc::unb64(encoded).map_err(|_| Error::InvalidRequest)?;
-        Self::checked(&query, &signed, query.get(ORIGIN).map(Cow::as_ref))
+        Self::checked(
+            &query,
+            &signed,
+            query.get(ORIGIN).map(Cow::as_ref),
+            extra_ports,
+        )
     }
 
-    fn checked(query: &Query<'_>, signed: &[u8], origin: Option<&str>) -> Result<Self, Error> {
+    fn checked(
+        query: &Query<'_>,
+        signed: &[u8],
+        origin: Option<&str>,
+        extra_ports: &[u16],
+    ) -> Result<Self, Error> {
         let required = |name: &str| {
             query
                 .get(name)
@@ -118,7 +159,7 @@ impl ApprovalLink {
         let inbox = Inbox::new(relay, auth.secret)?;
         if let Some(origin) = origin {
             let policy = UrlUse::DispatchOrigin {
-                extra_ports: Vec::new(),
+                extra_ports: extra_ports.to_vec(),
             };
             if !is_origin(origin) || check_url(origin, &policy).is_err() {
                 return Err(Error::InvalidOrigin);
@@ -228,6 +269,66 @@ mod tests {
             assert_eq!(parsed.expected_signer(), identity);
             assert!(ApprovalLink::attach(&link, &signed, None).is_err());
         }
+    }
+
+    #[test]
+    fn test_approval_link_requires_a_signin_route() {
+        let (grant, _, signed) = grant();
+        for scheme in ["pubkyauth", "pubkyring"] {
+            let grant = grant.replacen("pubkyauth", scheme, 1);
+            let slash = grant.replacen("signin_grant", "signin_grant/", 1);
+            let link = ApprovalLink::attach(&slash, &signed, None).unwrap();
+            ApprovalLink::parse(&link).unwrap();
+            for route in [
+                "user@signin_grant",
+                "user:pass@signin_grant",
+                "signin_grant:443",
+                "signin_grant/extra",
+            ] {
+                let invalid = |s: &str| s.replacen("signin_grant", route, 1);
+                assert!(matches!(
+                    ApprovalLink::attach(&invalid(&grant), &signed, None),
+                    Err(Error::InvalidLink)
+                ));
+                assert!(matches!(
+                    ApprovalLink::parse(&invalid(&link)),
+                    Err(Error::InvalidLink)
+                ));
+            }
+            assert!(matches!(
+                ApprovalLink::attach(&format!("{grant}#"), &signed, None),
+                Err(Error::InvalidLink)
+            ));
+            assert!(matches!(
+                ApprovalLink::parse(&format!("{link}#fragment")),
+                Err(Error::InvalidLink)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_approval_link_applies_local_dispatch_ports_on_both_sides() {
+        let (grant, _, signed) = grant();
+        let origin = Some("https://dispatch.example:8443");
+        assert!(matches!(
+            ApprovalLink::attach(&grant, &signed, origin),
+            Err(Error::InvalidOrigin)
+        ));
+        let link = ApprovalLink::attach_with_ports(&grant, &signed, origin, &[8443]).unwrap();
+        assert!(matches!(
+            ApprovalLink::parse(&link),
+            Err(Error::InvalidOrigin)
+        ));
+        assert!(matches!(
+            ApprovalLink::parse_with_ports(&link, &[9443]),
+            Err(Error::InvalidOrigin)
+        ));
+        assert_eq!(
+            ApprovalLink::parse_with_ports(&link, &[8443])
+                .unwrap()
+                .origin(),
+            origin
+        );
     }
 
     #[test]

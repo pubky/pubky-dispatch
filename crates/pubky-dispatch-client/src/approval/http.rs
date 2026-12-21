@@ -9,11 +9,13 @@ use url::Url;
 use super::{Error, PART};
 
 /// Builds relay requests using the host's network settings. A reqwest 0.13
-/// client implements this directly. A host using a Pubky client can delegate
-/// to its asynchronous request builder.
+/// client implements this directly. Use [`inbox_http::redirect::Policy::none`]
+/// on the sending client. Do not delegate to a builder that follows redirects.
+/// Checking the response URL cannot prevent a redirect already followed.
 ///
-/// Configure TLS and disable redirects on the client. Keep channel URLs out
-/// of logs and errors. The caller sets a deadline for the whole operation.
+/// Production hosts should require HTTPS and restrict the relay to approved
+/// destinations before connecting. Keep channel URLs out of logs and errors.
+/// The caller sets a deadline for the whole operation.
 pub trait InboxHttp: Sync {
     /// Prepare one request without sending it or setting its body.
     ///
@@ -74,20 +76,35 @@ fn check_status(method: &Method, status: StatusCode, headers: &HeaderMap) -> Res
 
 async fn prepare(
     client: &impl InboxHttp,
-    method: Method,
+    method: &Method,
     url: Url,
     body: Option<Vec<u8>>,
 ) -> Result<(Client, Request, Url), Error> {
-    let mut builder = client.request(method, url).await?;
+    let mut builder = client.request(method.clone(), url.clone()).await?;
     if let Some(body) = body {
         builder = builder.body(body);
     }
     let (client, request) = builder.build_split();
     let request = request.map_err(transport)?;
-    // The host may resolve a Pubky name before sending. Only a subsequent
-    // change of destination takes the response away from that endpoint.
-    let destination = request.url().clone();
+    let destination = prepared_destination(method, &url, &request)?;
     Ok((client, request, destination))
+}
+
+fn prepared_destination(method: &Method, url: &Url, request: &Request) -> Result<Url, Error> {
+    // Resolution may replace the relay host and port (Dispatch wire 3.10.1).
+    let target = request.url();
+    if request.method() != method
+        || target.scheme() != url.scheme()
+        || !target.has_host()
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.path() != url.path()
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(target.clone())
 }
 
 async fn send(
@@ -96,7 +113,7 @@ async fn send(
     url: Url,
     body: Option<Vec<u8>>,
 ) -> Result<Response, Error> {
-    let (client, request, destination) = prepare(client, method.clone(), url, body).await?;
+    let (client, request, destination) = prepare(client, &method, url, body).await?;
     let response = client.execute(request).await.map_err(transport)?;
     check_destination(&destination, response.url())?;
     check_status(&method, response.status(), response.headers())?;
@@ -184,6 +201,9 @@ mod tests {
         let headers = HeaderMap::new();
         for method in [Method::GET, Method::POST, Method::DELETE] {
             check_status(&method, StatusCode::OK, &headers).unwrap();
+            for status in [StatusCode::FOUND, StatusCode::TEMPORARY_REDIRECT] {
+                assert!(check_status(&method, status, &headers).is_err());
+            }
             let gone = check_status(&method, StatusCode::NOT_FOUND, &headers);
             assert_eq!(gone.is_ok(), method == Method::DELETE);
             let timeout = check_status(&method, StatusCode::REQUEST_TIMEOUT, &headers);
@@ -251,6 +271,7 @@ mod tests {
         impl InboxHttp for Resolving {
             async fn request(&self, method: Method, mut url: Url) -> Result<RequestBuilder, Error> {
                 url.set_host(Some("resolved.example")).unwrap();
+                url.set_port(Some(8443)).unwrap();
                 Ok(self.0.request(method, url))
             }
         }
@@ -261,18 +282,36 @@ mod tests {
                 .unwrap(),
         );
         let original = Url::parse("https://relay.example/inbox/message").unwrap();
-        let resolved = Url::parse("https://resolved.example/inbox/message").unwrap();
+        let resolved = Url::parse("https://resolved.example:8443/inbox/message").unwrap();
         for method in [Method::GET, Method::POST, Method::DELETE] {
             let body = (method == Method::POST).then(|| vec![1, 2, 3]);
-            let (_, request, destination) =
-                prepare(&client, method.clone(), original.clone(), body)
-                    .await
-                    .unwrap();
+            let (_, request, destination) = prepare(&client, &method, original.clone(), body)
+                .await
+                .unwrap();
             assert_eq!(request.method(), method);
             assert_eq!(request.url(), &resolved);
             assert_eq!(check_destination(&destination, &resolved), Ok(()));
             assert_eq!(
                 check_destination(&destination, &original),
+                Err(Error::Unavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn test_inbox_resolution_preserves_the_operation() {
+        let url = Url::parse("https://relay.example/inbox/message").unwrap();
+        for (method, target) in [
+            (Method::POST, url.as_str()),
+            (Method::GET, "http://relay.example/inbox/message"),
+            (Method::GET, "https://relay.example/inbox/other"),
+            (Method::GET, "https://relay.example/inbox/message?extra"),
+            (Method::GET, "https://relay.example/inbox/message#extra"),
+            (Method::GET, "https://user@relay.example/inbox/message"),
+        ] {
+            let request = Request::new(method, Url::parse(target).unwrap());
+            assert_eq!(
+                prepared_destination(&Method::GET, &url, &request),
                 Err(Error::Unavailable)
             );
         }

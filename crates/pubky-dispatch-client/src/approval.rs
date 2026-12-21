@@ -80,6 +80,8 @@ pub enum Error {
 
 impl Error {
     /// Minimum delay before another request on a throttled or busy relay.
+    /// Use checked arithmetic when scheduling. If the delay exceeds the
+    /// remaining delivery window, stop instead of shortening it.
     pub fn backoff(&self) -> Option<Duration> {
         match self {
             Self::Server {
