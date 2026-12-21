@@ -14,6 +14,11 @@ crate-type = ["lib"]
 
 [features]
 default = ["http"]
+# Pubky Auth approval messages for native callers (Dispatch wire 3.10.1).
+approval-inbox = [
+    "dep:blake3", "dep:crypto_secretbox", "dep:futures-util", "dep:httpdate",
+    "dep:inbox-http", "dep:tokio", "tokio?/time", "dep:url", "dep:zeroize",
+]
 # The HTTPS transport on reqwest and rustls, with the public-address resolver.
 http = [
     "dep:reqwest", "dep:tokio", "dep:url", "dep:hyper", "dep:hyper-util",
@@ -46,6 +51,14 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+crypto_secretbox = { version = "0.1.1", optional = true }
+futures-util = { workspace = true, optional = true, features = ["alloc"] }
+httpdate = { version = "1", optional = true }
+# Use the request builder of the host's Pubky HTTP client. The host configures TLS.
+inbox-http = { package = "reqwest", version = "0.13", default-features = false, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 blake3.workspace = true

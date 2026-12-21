@@ -26,6 +26,8 @@
 //! Async is used only at the network edge; every public type is plain owned data.
 
 pub mod app;
+#[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
+pub mod approval;
 pub mod client;
 pub mod clock;
 pub mod error;

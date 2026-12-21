@@ -861,6 +861,102 @@ Example (`documents.json` `approval`, the wallet's at data epoch 2, its signed m
 }
 ```
 
+#### 3.10.1 Delivery over a Pubky Auth inbox
+
+This is an optional transport for the signed claim in 3.10. It adds no Dispatch service endpoint.
+The signer must already have a Homeserver account. Use a shared-secret `signin_grant` with
+one explicit `secret` and one explicit `relay`. The link uses `pubkyauth` or `pubkyring`,
+the host `signin_grant`, no user information, port or fragment, and an empty path or `/`.
+Check any proposed Dispatch origin against the local operator's port policy (7.1).
+The link carries the claim pair in 3.10, `x-pubky-dispatch-request` (base64url without
+padding of the signed app request JSON
+in 3.9) and optionally `x-pubky-dispatch-origin` (the proposed Dispatch origin). Append these
+to the original grant link once. Refuse repeated parameters, empty required values, a missing
+or malformed 32-byte secret, and a relay other than an absolute HTTP(S) URL with a host and
+a path ending in `/inbox` or `/inbox/`. The relay stores messages on POST, retains them
+across GETs and supports DELETE and acknowledgment status. A synchronous link endpoint
+does not suffice. A host can resolve the relay name and port before sending. Keep the
+method, scheme and channel path unchanged. Send no query or fragment. Disable redirects
+and check the response against the prepared destination.
+
+Before approving or publishing, the signer checks the grant link, including any expected
+signer (`spk`), the binding to the signed request (3.9), the origin and the protocol's terms.
+It delivers and publishes the updated identity document before releasing the signed claim.
+The claim already includes the identity signature. Do not sign it again.
+
+**Messages.** Let `S` be the decoded auth secret. Channel names below are the base64url
+encoding without padding of a 32-byte BLAKE3 digest. The original channel hashes
+`UTF8("pubky-dispatch.v1.approval|") || S`. A box uses XSalsa20-Poly1305 secretbox under
+`S` with a fresh random 24-byte nonce. Send the nonce followed by the 16-byte tag and
+ciphertext. All integers below are unsigned and big-endian.
+
+Box the complete signed claim once and save those exact bytes with the pending request
+before the first POST. For a box of at most 2,048 bytes, POST it on the original channel.
+For a larger box:
+
+1. Let `size` be its length, `digest` its 32-byte BLAKE3 hash and `count = ceil(size / 2048)`.
+   Split it into consecutive 2,048-byte pieces. Only the last may be shorter.
+2. POST piece `i` (zero-based) as the whole body on the same relay, on the channel that hashes
+   `UTF8("pubky-dispatch.v1.approval.part|") || S || digest || i[2]`. Bound concurrent requests.
+3. Only after every piece succeeds, POST a new box on the original channel. Its 42-byte
+   plaintext is `UTF8("PKA1") || size[4] || count[2] || digest`.
+
+Reject a box over 1,048,576 bytes as an invalid claim. Insufficient relay capacity is a
+delivery error. Check capacity before posting. A single box and grant
+need two slots. A split box needs `count + 2` for pieces, index and grant. A 100-slot quota
+allows at most 98 pieces (200,704 bytes) when empty. The full format needs 514 free slots.
+Retrying on the same channels refreshes the stored messages in place. The quota check
+does not measure current occupancy. Other senders can share the quota. There is no reservation.
+
+**Delivery and retry.** Limit the time from the first POST through the grant, including time
+asleep. Each message expires separately. Leave time to read the first piece, for example
+by allowing 60 seconds for delivery with 300-second retention. Recheck the window and the
+user's consent before granting. If an upload fails, is cancelled or runs out of time, do
+not grant. Do not repeat an oversized POST (413) unchanged. Back off on 429 or 503 and
+honor Retry-After when present.
+
+Before a retry, reconcile the signer and check that it still releases exactly the same
+claim and capabilities for this request hash. An error stops delivery. If the signer
+withholds the claim or either value changes, stop without posting or granting, discard
+the saved box and follow the abandonment rules below. Otherwise repost
+the saved bytes, including the original nonce, refreshing every piece on its original
+channel within a new window. Never derive a nonce from the secret.
+
+Only after successful companion delivery, issue exactly the approved capabilities in
+request order, omitting declined paths. If signer state can change during upload, check
+release again before granting. Durably record the attempt first. Never automatically
+repeat a grant with an uncertain outcome. Check with the requesting app. On confirmed
+delivery, persist success, notify the signer of delivery for that request hash, then
+remove the pending request and box. After a restart with success recorded, finish
+only that notification and cleanup.
+
+On final abandonment before any grant attempt, stop retries. Where no other delivery
+can use the channels, make a bounded best effort to delete the original message or index
+and attempted pieces. A lost POST response can still mean a stored message. Do not do this
+if the grant may have gone out. Remaining messages occupy slots until expiry. Relay
+failure does not roll back publication. If an app cannot complete enrollment, offer
+revocation (spec 12.2). A revoked App ID cannot be reused.
+
+**Read and acknowledgment.** Use one deadline for the original GET and the piece reads.
+Bound the original body to 2,048 bytes while streaming. Refuse a box shorter than 40 bytes
+before opening it. Open the original once. A signed claim is at least 64 bytes. For shorter
+plaintext require exactly the index above, with `2048 < size <= 1048576` and the implied count.
+Read pieces with bounded concurrency below the relay's wait limit, for example six at a time.
+Bound each response to its expected length while streaming and require that exact length.
+Stop remaining reads on failure. Concatenate in order and check the digest before opening
+the result as a signed claim. Never interpret the result as another index.
+
+A timed-out read (including 408) is pending. A 404 on GET is a relay error. A piece
+may be missing or expired. Honor the same backoff as for sending. A retry can read stored
+messages again without another grant but cannot recreate an expired piece. Missing, mixed
+or expired pieces cannot complete approval. Keep the link in protected storage until
+acknowledgment, expiry or abandonment.
+
+Check the signed claim against the authenticated issuer and original request (3.10).
+Only after durable acceptance, acknowledge the single message or delete the pieces first
+and the original channel last. DELETE returning 404 counts as already gone. Retry a failed
+acknowledgment separately with bounded waits. Do not undo acceptance or repeat installation.
+
 ### 3.11 Export transfer
 
 The signer's authorization for the next service N to fetch one export's chunks from the old service O itself, so the export doesn't pass through the signer's device (spec 12.5 step 3). A signed document (2.2) under the identity key, label `pubky-dispatch/v1/export-transfer`, signed over `lp(label, body)`. The signer signs it once per manifest and keeps it (2.1, Sign once).
