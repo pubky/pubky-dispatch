@@ -29,18 +29,20 @@
 
 use pubky_dispatch_client::ClientError;
 use pubky_dispatch_client::client::answers::AppStatus;
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
     IdentityBody, IdentityDoc, ListedApp, RemovedApp, SIGNER_BACKUP_PATH, app_record_path,
     seal_bundle_parts,
 };
+use pubky_dispatch_core::sig::SignedDoc;
 
 use super::Signer;
 use super::clients::Named;
 use super::renewal::{Op, keyed, push_parts};
 use crate::alert::Alert;
 use crate::error::{RecordsFault, Refusal, Result, SignerError};
-use crate::state::{Flow, RefusedRequest, RenewBatch, Revoking, SignerState, TakenAt};
+use crate::state::{self, Flow, RefusedRequest, RenewBatch, Revoking, SignerState, TakenAt};
 
 /// The host's word that it showed the user what a step does and the user confirmed it: a
 /// revocation cuts an app off for good (design note, section 5).
@@ -124,7 +126,7 @@ impl Signer {
             return Err(Refusal::NotListed.into());
         }
         let mut state = self.state.clone();
-        if !state.tombstones.contains(&app_id) {
+        if !state.revoked().any(|kept| *kept == app_id) {
             state.tombstones.push(app_id);
         }
         let held = state.revoking.iter().find(|r| r.app_id == app_id);
@@ -361,7 +363,7 @@ impl Signer {
         // A removed app is renewed no more: its count and its alert go with it.
         super::renewal::renewals_taken_in(&mut state, &cut);
         for removed in &removing {
-            if !state.tombstones.contains(&removed.app_id) {
+            if !state.revoked().any(|kept| *kept == removed.app_id) {
                 state.tombstones.push(removed.app_id);
             }
             if !state.cleanup.contains(&removed.app_id) {
@@ -591,6 +593,18 @@ impl Signer {
                 !(self.state.revocation_taken(app) && timed) || served(app)
             })
             .collect();
+        // What the service answered before for an app it shows served again was cleared by
+        // the read itself ([`owe_again_where_served`]).
+        self.revoke_each(&named, &pending).await
+    }
+
+    /// Send `POST /revoke` for each of `pending`, keeping with each answer the account and
+    /// generation it went to and the time of its proof. Returns the requests that failed.
+    async fn revoke_each(
+        &mut self,
+        named: &Named,
+        pending: &[[u8; 16]],
+    ) -> Result<Vec<([u8; 16], SignerError)>> {
         // The account and generation the requests go to, kept with each answer it takes.
         let service = self.service()?;
         let to = TakenAt {
@@ -604,8 +618,8 @@ impl Signer {
         };
         let client = self.account_client(&service)?;
         let mut failures = Vec::new();
-        for app_id in &pending {
-            let answer = match client.revoke(&named, app_id).await {
+        for app_id in pending {
+            let answer = match client.revoke(named, app_id).await {
                 Ok(answer) => answer,
                 Err(error) => {
                     failures.push((*app_id, error.into()));
@@ -636,6 +650,77 @@ impl Signer {
             }
         }
         Ok(failures)
+    }
+
+    /// Before `doc` is delivered, revoke at the service each app it removes whose revocation
+    /// is pending and was never sent, or whose answer the service no longer shows, as for a
+    /// backup's version a restore replays, or a delivery resumed, while the service serves the
+    /// app again: the service takes the revocation before the version removing the app
+    /// (Dispatch spec 12.2). A revocation that fails stays pending, its alert says so, and the
+    /// delivery waits: the first failure is returned. During a recovery nothing goes out
+    /// before the new service takes its version (Dispatch spec 12.6 step 1).
+    pub(super) async fn revoke_before_removing(&mut self, doc: &SignedDoc) -> Result<()> {
+        if self.state.recovering {
+            return Ok(());
+        }
+        let doc = state::stored_identity(doc, &self.state.identity)?;
+        let removes = |app: &[u8; 16]| {
+            doc.listed_cert(app).is_none()
+                && doc
+                    .body()
+                    .removed
+                    .iter()
+                    .any(|removed| removed.app_id == *app)
+        };
+        // What the service answered for an app `doc` removes holds only while it still shows
+        // the revocation: one read of its list tells, before the delivery, also when it is
+        // resumed after the service forgot the revocation ([`owe_again_where_served`]).
+        if self
+            .state
+            .revoking
+            .iter()
+            .any(|r| has_receipt(r) && removes(&r.app_id))
+        {
+            self.read_apps().await?;
+        }
+        let pending: Vec<[u8; 16]> = self
+            .state
+            .revoking
+            .iter()
+            .filter(|r| !has_receipt(r))
+            .map(|r| r.app_id)
+            .filter(removes)
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // The delivery checked who signs; the Dispatch's copy is the one before `doc`, which
+        // the delivery's own compare-and-swap judges, so it isn't judged against the mark here.
+        let named = Named::check(&self.state)?;
+        let mut failures = self.revoke_each(&named, &pending).await?;
+        // A service that holds no such app serves it to no one: nothing is left to cut off
+        // there, and the delivery goes on, whose own check finds a service set back to before
+        // the app joined (Dispatch wire 7.4.12, Dispatch spec 4.3). The revocation stays
+        // pending for the service that takes the version.
+        failures.retain(|(_, error)| {
+            !matches!(error, SignerError::Dispatch(e) if e.code() == Some(ErrorCode::NotFound))
+        });
+        // As for any revocation sent: a failure raises the alert, which goes once the removal
+        // lands.
+        let mut state = self.state.clone();
+        for (app_id, _) in &failures {
+            state.alert(Alert::RevocationPending {
+                app_id: *app_id,
+                at_dispatch: false,
+            });
+        }
+        if state != self.state {
+            self.commit(state, self.flow.clone()).await?;
+        }
+        match failures.into_iter().next() {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// The listed apps to remove, each with its `distrust_from`, the alerts that go with
@@ -994,6 +1079,57 @@ pub(super) fn remove_from_document(body: &mut IdentityBody, removing: &[RemovedA
         body.renewed
             .retain(|r| r.app_id != removed.app_id || r.until.is_some());
         body.removed.push(*removed);
+    }
+}
+
+/// Whether `revoking` holds anything a service answered for it: a time or the service that
+/// took it.
+fn has_receipt(revoking: &Revoking) -> bool {
+    revoking.revoked_at.is_some() || revoking.taken_at.is_some()
+}
+
+/// Whether `apps`, a service's `GET /apps`, shows `app` served: present and current, neither
+/// revoked nor departed (Dispatch wire 7.4.12).
+pub(super) fn served_in(apps: &[AppStatus], app: &[u8; 16]) -> bool {
+    apps.iter().any(|status| {
+        &status.app_id == app
+            && status.current
+            && status.revoked_at.is_none()
+            && status.departed_at.is_none()
+    })
+}
+
+/// Clear what a service answered for each revocation in `state` whose app `apps`, a fresh
+/// `GET /apps` of that service, shows served again, as one set back to an earlier copy of its
+/// database does: the one place that decides whether a saved answer still stands, for every
+/// step that reads the list ([`Signer::read_apps`]). Each is reset as
+/// [`Revoking::owed_again_at_service`] says, so no removal counts the time it answered as the
+/// service's, a delivery removing the app sends the revocation again first, and that time
+/// counts only as the earliest `distrust_from` (Dispatch spec 12.2). Its alert says it is
+/// pending, not at the service, when one of `listing` lists the app. A revocation the service
+/// never answered is left as it is: its own send raises its alert.
+pub(super) fn owe_again_where_served(
+    state: &mut SignerState,
+    apps: &[AppStatus],
+    listing: &[&IdentityDoc],
+) {
+    let mut owed = Vec::new();
+    for revoking in &mut state.revoking {
+        if has_receipt(revoking) && served_in(apps, &revoking.app_id) {
+            revoking.owed_again_at_service();
+            owed.push(revoking.app_id);
+        }
+    }
+    for app in owed {
+        state.alerts.retain(
+            |alert| !matches!(alert, Alert::RevocationPending { app_id, .. } if *app_id == app),
+        );
+        if listing.iter().any(|doc| doc.listed_cert(&app).is_some()) {
+            state.alert(Alert::RevocationPending {
+                app_id: app,
+                at_dispatch: false,
+            });
+        }
     }
 }
 

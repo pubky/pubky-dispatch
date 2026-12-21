@@ -1016,6 +1016,46 @@ async fn test_approval_claim_waits_for_its_delivery() {
 }
 
 #[tokio::test]
+async fn test_holds_claim_while_held_back_and_released() {
+    // A claim held back and a released one are both held, so a host resuming an approval
+    // tells them from a request with no claim (Dispatch wire 3.10.1).
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let request = review.request_hash();
+    *world.homeserver.failing_puts.lock().unwrap() = true;
+    signer.approve(review).await.unwrap_err();
+    assert!(signer.approved(&request).unwrap().is_none());
+    assert!(signer.holds_claim(&request).unwrap());
+    drop(signer);
+    let mut signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    assert!(signer.holds_claim(&request).unwrap());
+    *world.homeserver.failing_puts.lock().unwrap() = false;
+    signer.resume().await.unwrap();
+    assert!(signer.approved(&request).unwrap().is_some());
+    assert!(signer.holds_claim(&request).unwrap());
+}
+
+#[tokio::test]
+async fn test_holds_claim_none_unknown_or_delivered() {
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let request = review.request_hash();
+    assert!(!signer.holds_claim(&request).unwrap());
+    assert!(!signer.holds_claim(&[0; 32]).unwrap());
+    signer.approve(review).await.unwrap();
+    assert!(signer.holds_claim(&request).unwrap());
+    signer.claim_delivered(&request).await.unwrap();
+    assert!(!signer.holds_claim(&request).unwrap());
+    assert!(signer.approved(&request).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn test_approval_claim_of_a_refused_delivery_is_never_released() {
     let world = World::new();
     let (mut signer, _) = world.enrolled().await;

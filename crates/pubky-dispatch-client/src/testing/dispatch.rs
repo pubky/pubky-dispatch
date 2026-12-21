@@ -1107,6 +1107,18 @@ impl ScriptedDispatch {
         Ok(())
     }
 
+    /// A faulty service set back to an earlier copy of its database that holds `doc`: it
+    /// knows only the apps `doc` lists or removes, and nothing it kept for any other.
+    pub fn set_back_to(&self, doc: &IdentityDoc) {
+        let mut inner = self.lock();
+        let known = |app: &[u8; 16]| {
+            doc.listed_cert(app).is_some() || doc.body().removed.iter().any(|r| r.app_id == *app)
+        };
+        inner.apps.retain(|app, _| known(app));
+        inner.kept_app_ids.retain(|app| known(app));
+        inner.doc = Some(doc.clone());
+    }
+
     /// A faulty service: `app` stays revoked or departed, but `GET /apps` shows no time for it.
     pub fn forget_removal_time(&self, app: [u8; 16]) {
         let mut inner = self.lock();

@@ -148,7 +148,7 @@ impl Signer {
                 && s.cert_expires_at.is_none_or(|at| at > now)
         });
         let revoking = self.state.revoking.iter().any(|r| r.app_id == to_app);
-        if !target_current || revoking || self.state.tombstones.contains(&to_app) {
+        if !target_current || revoking || self.state.revoked().any(|kept| *kept == to_app) {
             return Err(Refusal::TargetNotCurrent.into());
         }
         let issued = self
@@ -181,12 +181,14 @@ impl Signer {
             return Box::pin(self.hand_over_to(to_app, confirmed)).await;
         }
         let limits = account.limits;
+        // Every App ID revoked, those a recovery held apart included (Dispatch wire 3.12).
+        let revoked: Vec<[u8; 16]> = self.state.revoked().copied().collect();
         let handover = {
             let key = self.signing_key()?;
             key.seal_hand_over(
                 doc,
                 account.created,
-                &self.state.tombstones,
+                &revoked,
                 &issued,
                 limits,
                 &self.state.bundle_parts,

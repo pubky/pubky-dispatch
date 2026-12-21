@@ -45,7 +45,7 @@ use pubky_dispatch_client::ClientError;
 use super::clients::{RequestClient, Target};
 use super::erasure::withdraw_reminders;
 use super::revocation::UserConfirmed;
-use super::{Signer, gate};
+use super::{Signer, gate, restore};
 use crate::alert::{Alert, Source};
 use crate::error::{RecordsFault, Refusal, Result, SignerError};
 use crate::state::{self, DeliverStep, Flow, RecoveryEnrollment, Service, SignerState};
@@ -146,8 +146,8 @@ impl Signer {
         // must never be superseded by an earlier one the pre-read would take.
         let goes_to = self.recovery_goes_to(origin);
         // What a backup read here adds is kept at once, but an App ID an enrollment in
-        // progress can't refuse, which goes into the records with the enrollment this
-        // declaration starts ([`Signer::keep_verified`]; Dispatch spec 12.6 step 1, 12.8).
+        // progress can't refuse is held apart, for the enrollment this declaration starts
+        // ([`Signer::keep_verified`]; Dispatch spec 12.6 step 1, 12.8).
         // Every read's is kept: a later read lacking what an earlier one showed takes
         // nothing away (Dispatch wire 3.13).
         let mut kept = Vec::new();
@@ -155,19 +155,19 @@ impl Signer {
             self.keep_verified(read.clone()).await?;
             kept.push(read);
         }
+        let held_apart = !self.state.withheld_removals.is_empty();
         if goes_to || self.taken_under_an_earlier_key(origin, false).await? {
             // A recovery delivered under an earlier key ends the enrollment that couldn't
-            // refuse what a read here added: the records take it now, and the backup written
-            // with that version is written again to hold it (Dispatch spec 12.8; wire 3.13).
-            if !matches!(self.flow, Some(Flow::Recover { .. })) {
+            // refuse what a read here, or an earlier one, held apart: the records keep it
+            // apart, and the backup written with that version is written again to revoke it
+            // (Dispatch spec 12.8; wire 3.13).
+            if held_apart
+                && !self.state.backup_owed
+                && !matches!(self.flow, Some(Flow::Recover { .. }))
+            {
                 let mut state = self.state.clone();
-                for read in kept {
-                    read.keep_in(&mut state)?;
-                }
-                if state != self.state {
-                    state.backup_owed = true;
-                    self.commit(state, self.flow.clone()).await?;
-                }
+                state.backup_owed = true;
+                self.commit(state, self.flow.clone()).await?;
             }
             self.resume().await?;
             self.complete_listed_revocations().await?;
@@ -205,6 +205,9 @@ impl Signer {
         for read in kept {
             read.keep_in(&mut merged)?;
         }
+        // With those an earlier read held apart, all or none (Dispatch spec 12.6 step 1).
+        let withheld = std::mem::take(&mut merged.withheld_removals);
+        restore::keep_found_removals(&mut merged, &newest, &withheld, &[]);
         let mut state =
             match self.recovery_body_in(&merged, Some(&base), lost, origin, [0; 32], until) {
                 Ok(_) => merged,

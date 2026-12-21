@@ -1507,11 +1507,20 @@ async fn test_records_restore_removal_with_a_listed_app_that_never_joined() {
     check_pending_removal(PendingRemoval::UnjoinedSurvivor).await;
 }
 
+#[tokio::test]
+async fn test_records_restore_removal_whose_backup_revokes_an_app_id_held_apart() {
+    // The records hold apart an App ID a recovery couldn't refuse, and the backup this install
+    // wrote revokes it too: the backup is still the records' own, and the removal is repaired.
+    check_pending_removal(PendingRemoval::HeldApart).await;
+}
+
 #[derive(PartialEq)]
 enum PendingRemoval {
     Departure,
     Revocation,
     UnjoinedSurvivor,
+    /// A departure, the records holding an App ID apart that the backup revokes.
+    HeldApart,
 }
 
 async fn check_pending_removal(case: PendingRemoval) {
@@ -1576,9 +1585,35 @@ async fn check_pending_removal(case: PendingRemoval) {
         predecessor.signed()
     );
     assert_eq!(world.backup().identity_doc().signed(), predecessor.signed());
+    let held_apart = [0x0d; 16];
     let damaged = change(&snapshot(&world, &store), b"state", |s| {
-        s["newest"]["account"] = Value::Null
+        s["newest"]["account"] = Value::Null;
+        if case == PendingRemoval::HeldApart {
+            s["withheld_removals"] = serde_json::json!([held_apart]);
+        }
     });
+    if case == PendingRemoval::HeldApart {
+        // As this install seals its backups while it holds an App ID apart.
+        use pubky_dispatch_core::records::{SIGNER_BACKUP_PATH, SignerBackup, SignerRecords};
+        let held = world.backup();
+        let mut revoked = held.revoked_apps().to_vec();
+        revoked.push(held_apart);
+        let records = SignerRecords::new(
+            pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
+            held.identity_doc().clone(),
+            held.account_created(),
+            &revoked,
+            held.certs(),
+            *held.limits(),
+            held.bundle_parts(),
+            held.prev(),
+        )
+        .unwrap();
+        world.homeserver.set(
+            SIGNER_BACKUP_PATH,
+            serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap(),
+        );
+    }
     let no_cleanup = change(&damaged, b"state", |s| s["cleanup"] = serde_json::json!([]));
     assert_confirmed_refusal(&world, &store, &no_cleanup, Refusal::FlowInProgress.into()).await;
     if revoked {
@@ -1606,6 +1641,9 @@ async fn check_pending_removal(case: PendingRemoval) {
     assert_eq!(backup.prev(), Some(predecessor.hash()));
     assert_eq!(backup.identity_doc().signed(), &signed);
     assert!(backup.revoked_apps().contains(&a_id));
+    if case == PendingRemoval::HeldApart {
+        assert!(backup.revoked_apps().contains(&held_apart));
+    }
     world.assert_request_attempts(before, "POST", "/ops", 2);
     world.assert_request_attempts(before, "PUT", "/identity", 1);
     assert!(
@@ -2805,4 +2843,119 @@ async fn test_records_alarm_repair_keeps_an_earlier_time_for_an_app_already_remo
         Some(t1)
     );
     assert_eq!(world.dispatch.identity_doc().unwrap().hash(), doc.hash());
+}
+
+#[tokio::test]
+async fn test_records_without_the_withheld_removals_are_refused() {
+    // Records an earlier build wrote, without the removals a recovery holds apart, don't
+    // read: they are refused, never taken as holding none.
+    let world = World::new();
+    let (signer, store) = world.enrolled().await;
+    drop(signer);
+    let mut damaged = snapshot(&world, &store);
+    let state = &mut damaged
+        .iter_mut()
+        .find(|(key, _)| key == b"state")
+        .unwrap()
+        .1;
+    let mut records: serde_json::Value = serde_json::from_slice(state).unwrap();
+    assert!(
+        records
+            .as_object_mut()
+            .unwrap()
+            .remove("withheld_removals")
+            .is_some()
+    );
+    *state = serde_json::to_vec(&records).unwrap();
+    replace(&world, &store, &damaged);
+    assert!(matches!(
+        Signer::open(world.env(store.clone()), world.keyring()).await,
+        Err(SignerError::Records(RecordsFault::Undecodable {
+            record: SignerRecord::State,
+            ..
+        }))
+    ));
+    assert_eq!(snapshot(&world, &store), damaged);
+}
+
+#[tokio::test]
+async fn test_records_withheld_removals_out_of_order_or_kept_too_are_refused() {
+    // The removals held apart are stored in strictly ascending order and apart from the
+    // tombstones. Records holding them out of order, twice, or also as tombstones are
+    // damaged: they don't read, and the stored bytes stay as they were.
+    let world = World::new();
+    let (signer, store) = world.enrolled().await;
+    drop(signer);
+    let original = snapshot(&world, &store);
+    let (low, high) = ([0x01; 16], [0x02; 16]);
+    let damages: [(serde_json::Value, serde_json::Value); 3] = [
+        (serde_json::json!([]), serde_json::json!([high, low])),
+        (serde_json::json!([]), serde_json::json!([low, low])),
+        (serde_json::json!([high]), serde_json::json!([low, high])),
+    ];
+    for (tombstones, withheld) in damages {
+        let damaged = change(&original, b"state", |s| {
+            s["tombstones"] = tombstones.clone();
+            s["withheld_removals"] = withheld.clone();
+        });
+        replace(&world, &store, &damaged);
+        let opened = Signer::open(world.env(store.clone()), world.keyring()).await;
+        assert!(
+            matches!(
+                opened,
+                Err(SignerError::Records(RecordsFault::Invariant(_)))
+            ),
+            "{:?}",
+            opened.err()
+        );
+        assert_eq!(snapshot(&world, &store), damaged);
+    }
+    // In order and apart, they read.
+    replace(
+        &world,
+        &store,
+        &change(&original, b"state", |s| {
+            s["tombstones"] = serde_json::json!([high]);
+            s["withheld_removals"] = serde_json::json!([low]);
+        }),
+    );
+    Signer::open(world.env(store.clone()), world.keyring())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_records_approval_refuses_an_app_id_held_apart() {
+    // An App ID a recovery holds apart from the tombstones is refused at approval as a
+    // tombstoned one is (Dispatch spec 12.2).
+    let world = World::new();
+    let (signer, store) = world.enrolled().await;
+    drop(signer);
+    let app = App::new(&["notes"], None, [9; 32]);
+    let original = snapshot(&world, &store);
+    let mut refusals = Vec::new();
+    for member in ["tombstones", "withheld_removals"] {
+        let id = app.keys.app_id_bytes();
+        replace(
+            &world,
+            &store,
+            &change(&original, b"state", |s| s[member] = serde_json::json!([id])),
+        );
+        let signer = Signer::open(world.env(store.clone()), world.keyring())
+            .await
+            .unwrap();
+        refusals.push(signer.review(&app.request, &app.auth).unwrap_err());
+    }
+    assert!(
+        matches!(
+            &refusals[0],
+            SignerError::Refused(Refusal::AppRequest {
+                step: AppRequestStep::RemovedApp,
+                ..
+            })
+        ),
+        "{:?}",
+        refusals[0]
+    );
+    assert_eq!(refusals[0], refusals[1]);
 }
