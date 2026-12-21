@@ -7130,3 +7130,28 @@ async fn test_provider_loss_declared_again_where_it_was_taken_keeps_what_the_bac
     assert_eq!(world.backup().identity_doc().hash(), taken.hash());
     assert!(world.backup().revoked_apps().contains(&added));
 }
+
+#[tokio::test]
+async fn test_provider_loss_publication_revokes_what_the_copy_it_writes_over_removes() {
+    // The new service took the recovery's version, whose publication failed. An older signed
+    // copy on the Homeserver then removes the app the version lists. The publication keeps
+    // that removal, and the app's revocation goes to the new service before the version is
+    // published (Dispatch spec 12.6 step 1, 12.8).
+    let world = World::new();
+    let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
+    let lost = signer.identity_doc().unwrap().unwrap();
+    let id = lost.body().apps[0].app_id;
+    *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.to_owned());
+    let _ = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    assert!(service.identity_doc().unwrap().listed_cert(&id).is_some());
+    older_removal_on_the_homeserver(&world, &lost, id);
+    let seen = log_at_publication(&world, &router);
+    let _ = signer.resume().await;
+    let sent = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("a version was published");
+    assert!(revoked_at_the_new_service(&sent), "{sent:?}");
+}

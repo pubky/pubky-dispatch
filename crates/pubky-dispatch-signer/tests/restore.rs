@@ -4165,3 +4165,70 @@ async fn test_restore_refusal_of_its_own_version_waits_for_the_dispatch_read_bef
         assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
     }
 }
+
+#[tokio::test]
+async fn test_restore_stopped_publishes_nothing_before_its_own_version_once_confirmed() {
+    // The stopped restore owes its own version. A `GET /apps` without a copy raises a rollback
+    // alarm, which the user clears while the Dispatch can't be reached, so the Dispatch stays
+    // unconfirmed and signing waits. The next run confirms the Dispatch at the publication,
+    // with an older signed copy removing `a` on the Homeserver: that copy is kept, and the
+    // version the install was restored from, which another install signed, isn't published
+    // over it. The install then signs its own version, which removes `a` from T1 (Dispatch
+    // spec 12.8, wire 3.13).
+    let world = World::new();
+    let (memory, a, b, doc) = restore_stopped_before_its_own_version(&world, false).await;
+    let id = a.keys.app_id_bytes();
+    let at = START_MS - 3_600_000;
+    let mut signer = Signer::open(world.env(memory), world.keyring())
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::Replace {
+        path: "/apps".into(),
+        member: "identity".into(),
+        value: serde_json::Value::Null,
+    });
+    let SignerError::Alarm(alert) = signer.resume().await.unwrap_err() else {
+        panic!("no alarm")
+    };
+    assert!(
+        matches!(alert, Alert::Rollback { version: None, .. }),
+        "{alert:?}"
+    );
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/apps".into(),
+        after: 0,
+    });
+    let _ = signer.clear_alert(&occurrence(&signer, &alert)).await;
+    assert!(!signer.alerts().contains(&alert), "{:?}", signer.alerts());
+    let older = older_removal_of(&world, &doc, id, at);
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    let since = world.homeserver.writes.lock().unwrap().len();
+    signer.resume().await.unwrap();
+    let install = signer.install_id();
+    for (path, bytes) in world.homeserver.writes.lock().unwrap()[since..].iter() {
+        if path == IDENTITY_PATH {
+            let signed: pubky_dispatch_core::sig::SignedDoc =
+                serde_json::from_slice(bytes).unwrap();
+            let written = IdentityDoc::verify(&signed, &world.key.public()).unwrap();
+            assert_eq!(
+                written.body().signer,
+                install,
+                "a version this install doesn't sign is published"
+            );
+        }
+    }
+    signer.complete_removals().await.unwrap();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert!(held.listed_cert(&id).is_none());
+    assert_eq!(
+        held.body().removed.iter().find(|r| r.app_id == id),
+        Some(&RemovedApp {
+            app_id: id,
+            distrust_from: at,
+        })
+    );
+    assert!(held.listed_cert(&b.keys.app_id_bytes()).is_some());
+    assert_eq!(world.published().unwrap().hash(), held.hash());
+}

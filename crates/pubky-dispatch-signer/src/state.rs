@@ -287,6 +287,11 @@ pub(crate) struct SignerState {
     /// A restore's backup write is owed: it raced another signer, so it is written once its
     /// delivery has won (Dispatch wire 3.13).
     pub(crate) backup_owed: bool,
+    /// Keeping the removals of a copy about to be written over changed the records after
+    /// the newest version's backup was sealed: that backup lacks them. The backup is sealed
+    /// again from the records and written before any copy is written over (Dispatch spec
+    /// 12.8). Set in the commit that keeps them, so no stop between the two loses it.
+    pub(crate) backup_behind: bool,
     /// The hand-over this install is making, until it takes effect or is aborted (Dispatch wire
     /// 3.12): it signs nothing for the identity but the abort meanwhile.
     pub(crate) handing_over: Option<HandingOver>,
@@ -680,6 +685,7 @@ impl SignerState {
             grant_reminded: Vec::new(),
             deletion_checks: Vec::new(),
             backup_owed: false,
+            backup_behind: false,
             handing_over: None,
             taking_over: false,
             handed_over_to: None,

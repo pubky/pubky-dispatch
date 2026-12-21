@@ -48,6 +48,8 @@ enum Kind {
 enum Stop {
     /// After its first commit: the version naming the install is owed.
     Owed,
+    /// That version signed and committed, not sent yet, and its backup owed.
+    Signed,
     /// That version signed, its delivery not answered.
     Pending,
     /// That version taken by the Dispatch, its answer lost.
@@ -423,6 +425,44 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
     let after = usize::from(matches!(kind, Kind::OwnAhead));
     match stop {
         Stop::Owed | Stop::TooLarge => {}
+        Stop::Signed => {
+            // One commit at a time, until the flow holds the own version signed and not sent,
+            // its backup owed once it wins.
+            let install = signer.install_id();
+            drop(signer);
+            let ns = pubky_dispatch_signer::state::signer_namespace(&world.key.public());
+            let signed_own = || {
+                let Some(flow) = store.get(&ns, b"flow").unwrap() else {
+                    return false;
+                };
+                let flow: serde_json::Value = serde_json::from_slice(&flow).unwrap();
+                if flow["Deliver"]["step"] != "BackupWritten" {
+                    return false;
+                }
+                let doc: pubky_dispatch_core::sig::SignedDoc =
+                    serde_json::from_value(flow["Deliver"]["doc"].clone()).unwrap();
+                let doc = IdentityDoc::verify(&doc, &world.key.public()).unwrap();
+                doc.body().signer == install && doc.version() > newest.version()
+            };
+            let mut reached = signed_own();
+            for _ in 0..12 {
+                if reached {
+                    break;
+                }
+                let faulty: Arc<dyn StateStore> =
+                    Arc::new(FaultStore::new(store.clone(), StoreFault::StopAfter(1)));
+                if let Ok(mut stopping) = Signer::open(world.env(faulty), world.keyring()).await {
+                    let _ = stopping.resume().await;
+                }
+                reached = signed_own();
+            }
+            signer = Signer::open(world.env(store.clone()), world.keyring())
+                .await
+                .unwrap();
+            if !reached {
+                return Err("the own version isn't signed on this path");
+            }
+        }
         Stop::Pending => {
             world.dispatch.fail_next(DispatchFault::Unreachable {
                 path: "/identity".into(),
@@ -1423,6 +1463,118 @@ Other TooLarge HomeserverDown CloseAccount => S fl=-/o new=0oth disp=0oth bk=0ot
 Other TooLarge HomeserverDown ServeFullBundles => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=Homeserver
 Other TooLarge Revocation CloseAccount => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=ok
 Other TooLarge Revocation ServeFullBundles => S fl=-/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress signed=+0/+0 purge=ok
+Fresh Signed None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Fresh Signed None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Fresh Signed None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Fresh Signed None CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed None SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed None DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed None CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed ServiceDown Resume => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch
+Fresh Signed ServiceDown ResumeAll => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch after 1
+Fresh Signed ServiceDown RunDue => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n Dispatch
+Fresh Signed ServiceDown CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed ServiceDown CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed HomeserverDown Resume => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver
+Fresh Signed HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver after 1
+Fresh Signed HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0src pub=0src rev=n Homeserver
+Fresh Signed HomeserverDown CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed HomeserverDown CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0src pub=0src rev=n FlowInProgress
+Fresh Signed Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Fresh Signed Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Fresh Signed Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Fresh Signed Revocation CompleteRemovals => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=y FlowInProgress
+Fresh Signed Revocation SetRecordMaxAge => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Signed Revocation DeclareProviderLoss => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
+Fresh Signed Revocation CloseAccount => S fl=Deliver/o new=0src disp=0src bk=0srcr pub=0src rev=n FlowInProgress
+Own Signed None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Own Signed None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Own Signed None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Own Signed None CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed None SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed None DeclareProviderLoss => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
+Own Signed None CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed ServiceDown Resume => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch
+Own Signed ServiceDown ResumeAll => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch after 1
+Own Signed ServiceDown RunDue => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch
+Own Signed ServiceDown CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed ServiceDown DeclareProviderLoss => Recovering fl=Recover/o new=0me disp=0me bk=0me pub=0me rev=n Dispatch
+Own Signed ServiceDown CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed HomeserverDown Resume => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver
+Own Signed HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver after 1
+Own Signed HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0me pub=0me rev=n Homeserver
+Own Signed HomeserverDown CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n Homeserver
+Own Signed HomeserverDown CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Own Signed Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Own Signed Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Own Signed Revocation CompleteRemovals => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=y FlowInProgress
+Own Signed Revocation SetRecordMaxAge => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+Own Signed Revocation DeclareProviderLoss => S fl=- new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok
+Own Signed Revocation CloseAccount => S fl=Deliver/o new=0me disp=0me bk=0me pub=0me rev=n FlowInProgress
+OwnAhead Signed None Resume => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
+OwnAhead Signed None ResumeAll => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok after 1
+OwnAhead Signed None RunDue => S fl=- new=2me disp=2me bk=2me pub=2me rev=n ok
+OwnAhead Signed None CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed None SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed None DeclareProviderLoss => S fl=- new=3me disp=3me bk=3me pub=3me rev=n ok
+OwnAhead Signed None CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed ServiceDown Resume => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch
+OwnAhead Signed ServiceDown ResumeAll => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch after 1
+OwnAhead Signed ServiceDown RunDue => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch
+OwnAhead Signed ServiceDown CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed ServiceDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed ServiceDown DeclareProviderLoss => Recovering fl=Recover/o new=1me disp=1me bk=1me pub=0me rev=n Dispatch
+OwnAhead Signed ServiceDown CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed HomeserverDown Resume => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver
+OwnAhead Signed HomeserverDown ResumeAll => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver after 1
+OwnAhead Signed HomeserverDown RunDue => S fl=- new=2me disp=2me bk=1me pub=0me rev=n Homeserver
+OwnAhead Signed HomeserverDown CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n Homeserver
+OwnAhead Signed HomeserverDown CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed Revocation Resume => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok
+OwnAhead Signed Revocation ResumeAll => S fl=- new=2me disp=2me bk=2mer pub=2me rev=n ok after 1
+OwnAhead Signed Revocation RunDue => S fl=- new=3mex disp=3mex bk=3mexr pub=3mex rev=y ok
+OwnAhead Signed Revocation CompleteRemovals => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=y FlowInProgress
+OwnAhead Signed Revocation SetRecordMaxAge => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+OwnAhead Signed Revocation DeclareProviderLoss => S fl=- new=4mex disp=4mex bk=4mexr pub=4mex rev=y ok
+OwnAhead Signed Revocation CloseAccount => S fl=Deliver/o new=1me disp=1me bk=1me pub=0me rev=n FlowInProgress
+Other Signed None Resume => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Other Signed None ResumeAll => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok after 1
+Other Signed None RunDue => S fl=- new=1me disp=1me bk=1me pub=1me rev=n ok
+Other Signed None CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed None SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed None DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed None CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed ServiceDown Resume => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch
+Other Signed ServiceDown ResumeAll => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch after 1
+Other Signed ServiceDown RunDue => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n Dispatch
+Other Signed ServiceDown CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed ServiceDown SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed ServiceDown DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed ServiceDown CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed HomeserverDown Resume => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver
+Other Signed HomeserverDown ResumeAll => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver after 1
+Other Signed HomeserverDown RunDue => S fl=- new=1me disp=1me bk=0oth pub=-1me rev=n Homeserver
+Other Signed HomeserverDown CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed HomeserverDown SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed HomeserverDown DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed HomeserverDown CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed Revocation Resume => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok
+Other Signed Revocation ResumeAll => S fl=- new=1me disp=1me bk=1mer pub=1me rev=n ok after 1
+Other Signed Revocation RunDue => S fl=- new=2mex disp=2mex bk=2mexr pub=2mex rev=y ok
+Other Signed Revocation CompleteRemovals => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=y FlowInProgress
+Other Signed Revocation SetRecordMaxAge => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed Revocation DeclareProviderLoss => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
+Other Signed Revocation CloseAccount => S fl=Deliver/o new=0oth disp=0oth bk=0oth pub=-1me rev=n FlowInProgress
 ";
 
 /// Run every cell of `kind`, check each end against `EXPECTED`, and check that every entry
@@ -1444,6 +1596,7 @@ async fn walk(kind: Kind) {
     let mut differ = Vec::new();
     for stop in [
         Stop::Owed,
+        Stop::Signed,
         Stop::Pending,
         Stop::Lost,
         Stop::Refused,
