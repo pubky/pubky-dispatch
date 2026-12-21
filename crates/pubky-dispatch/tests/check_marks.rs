@@ -978,3 +978,31 @@ fn test_check_marks_options_from_config() {
     assert!(options.all);
     assert!(CheckOptions::from_config(&config, Some("not a url"), false).is_err());
 }
+
+#[tokio::test]
+async fn test_check_marks_reports_an_account_whose_key_was_removed_as_unknown() {
+    // An earlier key removed while an account's newest identity.json still names it: the
+    // account is judged as the service judges it, behind a store that can't be read, and
+    // needs attention; with the key back it is healthy (Dispatch spec 12.5; wire 7.3,
+    // Table 1).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    serve_alice(&replay).await;
+    let outgoing = service_public(&replay);
+    replay.change_service_key(pubky_dispatch::limits::Limits::default());
+    let file = replay.key_dir().join("earlier").join(hex::encode(outgoing));
+    let seed = fs::read(&file).expect("the earlier key");
+    fs::remove_file(&file).expect("remove");
+    let report = check(&replay, false).await;
+    let line = find(&report.accounts, &alice_id());
+    assert_eq!(line.state, MarkState::Unknown);
+    assert!(report.needs_attention());
+    fs::write(&file, seed).expect("restore");
+    let report = check(&replay, true).await;
+    assert_eq!(
+        find(&report.accounts, &alice_id()).state,
+        MarkState::Healthy
+    );
+    replay.db.drop_database().await.expect("drop");
+}

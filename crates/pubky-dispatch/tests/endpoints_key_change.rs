@@ -1073,8 +1073,8 @@ async fn test_key_change_an_app_the_enrollment_revoked_keeps_its_reason_when_lis
 #[tokio::test]
 async fn test_key_change_removed_key_still_in_use_fails_safely() {
     // An earlier key removed while an account still names it: the store opens, the account
-    // signs nothing and changes nothing, and once the key's file is back it serves on
-    // (Dispatch spec 12.5).
+    // signs nothing and changes nothing, its signer's enrollment included, and once the
+    // key's file is back it serves on (Dispatch spec 12.5; wire 7.3, Table 1).
     let Some(mut replay) = replay().await else {
         return;
     };
@@ -1083,6 +1083,9 @@ async fn test_key_change_removed_key_still_in_use_fails_safely() {
     let chain_before = chain(&replay).await;
     let mark_before = mark_of(&replay).await;
     let incoming = replay.change_service_key(Limits::default());
+    // Made while the account can still be read: the enrollment carries its time.
+    let revoked = app_id_of("executor");
+    let enrollment = alice_enrollment_again(&replay, 6, Some(vec![revoked]), at).await;
     let file = replay.key_dir().join("earlier").join(hex::encode(outgoing));
     let seed = std::fs::read(&file).expect("the earlier key");
     std::fs::remove_file(&file).expect("remove");
@@ -1113,9 +1116,41 @@ async fn test_key_change_removed_key_still_in_use_fails_safely() {
     assert_eq!(held(&replay).await.hash(), before.hash());
     assert_eq!(chain(&replay).await, chain_before);
     assert_eq!(mark_of(&replay).await, mark_before);
+    let refused = replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", enrollment.clone(), at))
+        .await;
+    assert_eq!(
+        (refused.status, json_of(&refused)["code"].clone()),
+        (503, json!("unavailable"))
+    );
+    let receipts: i64 = query(
+        &replay,
+        "SELECT count(*) FROM enrollment_answers WHERE account_id = $1",
+    )
+    .await;
+    let held_apps = "SELECT count(*) FROM held_revoked_apps WHERE account_id = $1 AND app_id = $2";
+    assert_eq!(count_for(&replay, held_apps, &revoked).await, 0);
+    assert_eq!(mark_of(&replay).await, mark_before);
     std::fs::write(&file, seed).expect("restore");
     reopen(&mut replay);
     apps_signed_by(&replay, &outgoing, at).await;
+    ok(&replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", enrollment, at))
+        .await);
+    let after: i64 = query(
+        &replay,
+        "SELECT count(*) FROM enrollment_answers WHERE account_id = $1",
+    )
+    .await;
+    assert_eq!(
+        after,
+        receipts + 1,
+        "the enrollment applied once the key is back"
+    );
+    assert_eq!(count_for(&replay, held_apps, &revoked).await, 1);
+    assert_eq!(mark_of(&replay).await.key, outgoing);
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -1238,29 +1273,48 @@ async fn test_key_change_an_app_behind_the_checkpoint_continues_across_the_chang
     replay.db.drop_database().await.expect("drop");
 }
 
-#[tokio::test]
-async fn test_key_change_staged_mark_takes_the_new_key_only_once_the_enrollment_commits() {
-    // A staged account's mark takes the key an enrollment answer names after the enrollment
-    // commits: one whose commit fails is answered `503 unavailable` and leaves the mark's
-    // key, which keeps signing the account's answers, and the enrollment sent again takes
-    // it (Dispatch wire 3.7, 7.3 Table 3).
-    let Some(mut replay) = replay().await else {
-        return;
-    };
-    let (_, at, outgoing) = enrolled_staged(&replay).await;
-    let incoming = replay.change_service_key(Limits::default());
+/// Refuse every enrollment answer the service keeps, at its insertion when `immediate`,
+/// else at the commit; `None` allows them again.
+async fn refuse_enrollment_answers(replay: &Replay, refuse: Option<bool>) {
     let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
         .await
         .expect("conn");
-    sqlx::raw_sql(
-        "CREATE FUNCTION refuse_answer() RETURNS trigger LANGUAGE plpgsql AS \
-         $$ BEGIN RAISE EXCEPTION 'answer refused'; END $$; \
-         CREATE CONSTRAINT TRIGGER refuse_answer AFTER INSERT ON enrollment_answers \
-         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_answer()",
-    )
-    .execute(&mut conn)
-    .await
-    .expect("trigger");
+    let sql = match refuse {
+        Some(immediate) => format!(
+            "CREATE FUNCTION refuse_answer() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'answer refused'; END $$; \
+             CREATE CONSTRAINT TRIGGER refuse_answer AFTER INSERT ON enrollment_answers \
+             {} FOR EACH ROW EXECUTE FUNCTION refuse_answer()",
+            if immediate {
+                "NOT DEFERRABLE"
+            } else {
+                "DEFERRABLE INITIALLY DEFERRED"
+            }
+        ),
+        None => "DROP TRIGGER refuse_answer ON enrollment_answers; \
+                 DROP FUNCTION refuse_answer()"
+            .to_owned(),
+    };
+    sqlx::raw_sql(&sql)
+        .execute(&mut conn)
+        .await
+        .expect("trigger");
+    conn.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn test_key_change_staged_mark_takes_the_new_key_before_the_enrollment_commits() {
+    // A staged account's mark takes the key an enrollment answer names under the account's
+    // lock, as the last step before the commit: one whose commit then fails is answered
+    // `503 unavailable` and leaves the mark on the new key, which no answer named yet; the
+    // enrollment sent again is answered with it, and the first document naming it is taken
+    // (Dispatch wire 3.7, 7.3 Table 3).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (_, at, _) = enrolled_staged(&replay).await;
+    let incoming = replay.change_service_key(Limits::default());
+    refuse_enrollment_answers(&replay, Some(false)).await;
     let body = alice_enrollment_again(&replay, 9, None, at).await;
     let failed = replay
         .service
@@ -1272,18 +1326,102 @@ async fn test_key_change_staged_mark_takes_the_new_key_only_once_the_enrollment_
         "{}",
         String::from_utf8_lossy(&failed.body)
     );
-    assert_eq!(mark_of(&replay).await.key, outgoing);
-    sqlx::raw_sql("DROP TRIGGER refuse_answer ON enrollment_answers")
-        .execute(&mut conn)
-        .await
-        .expect("drop trigger");
-    conn.close().await.expect("close");
+    assert_eq!(mark_of(&replay).await.key, incoming);
+    refuse_enrollment_answers(&replay, None).await;
     let again = replay
         .service
         .handle(signer_request("POST", "/v1/enroll", body, at))
         .await;
     ok(&again);
-    assert_eq!(mark_of(&replay).await.key, incoming);
+    assert_eq!(
+        json_of(&again)["service_key"],
+        json!(pubky_dispatch_core::enc::b64(&incoming))
+    );
+    let (answer, sent) = deliver_on(&replay, first_document(incoming), None, at).await;
+    ok(&answer);
+    assert!(signed_with(&answer, &incoming, &sent));
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_enrollment_refused_under_the_lock_leaves_the_marks_key() {
+    // An enrollment refused under the account's lock, before its commit, leaves the mark's
+    // key as it was: the key moves only after every check that can refuse it (Dispatch wire
+    // 3.7, 7.3 Table 3).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (_, at, outgoing) = enrolled_staged(&replay).await;
+    replay.change_service_key(Limits::default());
+    refuse_enrollment_answers(&replay, Some(true)).await;
+    let body = alice_enrollment_again(&replay, 9, None, at).await;
+    let refused = replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", body, at))
+        .await;
+    assert_eq!(
+        refused.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&refused.body)
+    );
+    assert_eq!(mark_of(&replay).await.key, outgoing);
+    let (answer, sent) = deliver_on(&replay, first_document(outgoing), None, at).await;
+    ok(&answer);
+    assert!(signed_with(&answer, &outgoing, &sent));
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_key_change_first_document_meets_the_key_an_enrollment_gave_the_mark() {
+    // The signer's first document, delivered while its enrollment after a key change writes
+    // the mark's key, meets the key as the enrollment leaves it: a document naming the
+    // outgoing key is refused once the mark holds the new one, and the mark never holds
+    // another key than the document the account takes names (Dispatch wire 3.3, 7.3
+    // Table 3).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (_, at, outgoing) = enrolled_staged(&replay).await;
+    let incoming = replay.change_service_key(Limits::default());
+    let body = alice_enrollment_again(&replay, 9, None, at).await;
+    let pause = replay.service.pause_next_mark_move();
+    let enrollment = replay
+        .service
+        .handle(signer_request("POST", "/v1/enroll", body, at));
+    let delivery = async {
+        pause.reached().await;
+        let delivery = deliver_on(&replay, first_document(outgoing), None, at);
+        tokio::pin!(delivery);
+        // While the enrollment holds the lock the delivery waits for it; let it go once
+        // the delivery is answered or has waited a while.
+        tokio::select! {
+            answered = &mut delivery => {
+                pause.release();
+                answered
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                pause.release();
+                delivery.await
+            }
+        }
+    };
+    let (enrolled, (delivered, _)) = tokio::join!(enrollment, delivery);
+    ok(&enrolled);
+    let mark = mark_of(&replay).await;
+    let doc: Option<Vec<u8>> =
+        query(&replay, "SELECT identity_doc FROM accounts WHERE id = $1").await;
+    match doc {
+        None => {
+            assert_eq!(delivered.status, 400);
+            assert_eq!(mark.key, incoming);
+        }
+        Some(_) => assert_eq!(
+            mark.key,
+            held(&replay).await.inbox().service_key,
+            "the mark holds another key than the document taken"
+        ),
+    }
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -1540,4 +1678,76 @@ async fn test_key_change_claim_batch_of_either_generation_meets_the_change() {
         seen.into_iter().collect::<Vec<_>>(),
         [(1, 200), (1, 409), (2, 200), (2, 409)]
     );
+}
+
+#[tokio::test]
+async fn test_key_change_bounded_account_keeps_its_marks_key_at_an_enrollment() {
+    // An account a restore took back to before its first document, behind a mark that
+    // records a head under the outgoing key: an enrollment after a key change leaves the
+    // mark's key, which still signs the notice its clients check, and holds the App IDs it
+    // names for the start that comes next; the start names the new key, which the mark then
+    // takes, and keeps them (Dispatch wire 3.7, 7.3 Tables 2 and 3).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (_, at, outgoing) = enrolled_staged(&replay).await;
+    let created = mark_of(&replay).await.created_at_ms;
+    replay.marks.delete(&alice_id()).await.expect("delete");
+    let ahead = ChainTip {
+        generation: 1,
+        seq: 3,
+        chain_hash: [3; 32],
+    };
+    replay
+        .marks
+        .write_anew(&alice_id(), at_head(ahead), outgoing, created)
+        .await
+        .expect("the mark ahead");
+    let incoming = replay.change_service_key(Limits::default());
+    let revoked = app_id_of("executor");
+    assert_eq!(
+        enroll_alice_again_revoking(&replay, 7, Some(vec![revoked]), at).await,
+        incoming
+    );
+    assert_eq!(mark_of(&replay).await.key, outgoing);
+    assert_eq!(
+        count_for(
+            &replay,
+            "SELECT count(*) FROM held_revoked_apps WHERE account_id = $1 AND app_id = $2",
+            &revoked
+        )
+        .await,
+        1,
+        "held for the start"
+    );
+    let request = signer_request("GET", &format!("/v1/{}/apps", alice_id()), Vec::new(), at);
+    let sent = Sent::of(&request);
+    let notice = replay.service.handle(request).await;
+    assert_eq!(
+        (notice.status, json_of(&notice)["code"].clone()),
+        (503, json!("recovery_required"))
+    );
+    assert!(signed_with(&notice, &outgoing, &sent));
+    let mut first = IdentityDoc::verify(&first_document(incoming), &alice_key().public())
+        .expect("verify")
+        .body()
+        .clone();
+    first.apps.retain(|app| app.app_id != revoked);
+    let start = IdentityDoc::sign(
+        &alice_key(),
+        IdentityBody {
+            generation: 2,
+            recovery_from: Some(1),
+            ..first
+        },
+    )
+    .expect("sign")
+    .signed()
+    .clone();
+    let (answer, sent) = deliver_on(&replay, start, None, at).await;
+    ok(&answer);
+    assert!(signed_with(&answer, &incoming, &sent));
+    assert_eq!(mark_of(&replay).await.key, incoming);
+    assert_eq!(count_for(&replay, KEPT_REASON, &revoked).await, 1);
+    replay.db.drop_database().await.expect("drop");
 }
