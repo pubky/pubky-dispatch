@@ -70,14 +70,14 @@ CREATE TABLE accounts (
     -- The recovery the generation the account serves began with (Dispatch spec 12.6; Dispatch
     -- wire 3.3, 3.7, 7.4.2, 7.4.12): the generation it declares lost, and the `recovery`
     -- transition's service time. Both null for a generation that began any other way.
-    -- `GET /apps` reports it as `recovery` while the account serves the generation after
-    -- `recovery_from`.
+    -- `GET /apps` reports it as `recovery` while the account serves the sequence the
+    -- recovery began, from the generation after `recovery_from`.
     recovery_from   BIGINT   CHECK (recovery_from >= 1),
     recovery_declared_at_ms BIGINT CHECK (recovery_declared_at_ms >= 0),
     -- Staged admission after a provider loss (Dispatch spec 12.6 step 2; Dispatch wire 7.4.14):
     -- set at the `recovery` transition when the recovery document lists an app, cleared for
     -- good at `POST /recovery/admission` or at the first qualifying upload. It counts only
-    -- while the account serves the generation the recovery began (`recovery_from`).
+    -- while the account serves the sequence the recovery began (after `recovery_from`).
     admission_staged BOOLEAN NOT NULL DEFAULT false,
     -- The service time of an account's last once-a-minute sweep (Dispatch wire 9.1): forgotten
     -- deleted keys, spent invite codes and batch proofs past `batch_proofs_ms` go at most

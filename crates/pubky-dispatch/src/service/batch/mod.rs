@@ -399,18 +399,20 @@ pub(super) async fn load_apps_and_rows(
 }
 
 /// A change outside a batch to the directory and to which apps are current: an
-/// `identity.json` delivery (`delivered` replacing `held`) or a revocation (`revoked`).
+/// `identity.json` delivery (`delivered` replacing `held`), and the App IDs it keeps for good
+/// from then (`kept`): a revocation's, or those the enrollments held for a key change in
+/// place's generation (Dispatch wire 3.7).
 /// `directory_version` moves, since the directory's `identity` or apps change with it;
 /// `apps_version` moves if the set of reachable apps changed, and an app that became
 /// reachable takes the new version (Dispatch wire 7.4.10, [`OpsState::settle_directory`]);
 /// the inbox entries every current target has passed go (9.1); and the push registration
-/// of an app no longer current goes, its key owed deleting (8.1). Called before the
-/// revocation is written, so the state before it is read from the store.
+/// of an app no longer current goes, its key owed deleting (8.1). Called before `kept` are
+/// written, so the state before them is read from the store.
 pub(super) async fn settle_change(
     txn: &mut AccountTxn,
     held: Option<&IdentityDoc>,
     delivered: Option<&IdentityDoc>,
-    revoked: Option<[u8; 16]>,
+    kept: &[[u8; 16]],
     now: u64,
     release: Release,
 ) -> Result<CurrentApps, StoreError> {
@@ -421,9 +423,7 @@ pub(super) async fn settle_change(
         after.doc = Some(doc.clone());
         after.cut_off_reduced_receive_keys(&before);
     }
-    if let Some(app) = revoked {
-        after.kept.insert(app);
-    }
+    after.kept.extend(kept.iter().copied());
     after.directory_version = after.directory_version.saturating_add(1);
     after.settle_directory(&before);
     save_apps(txn, &before, &after, release).await?;

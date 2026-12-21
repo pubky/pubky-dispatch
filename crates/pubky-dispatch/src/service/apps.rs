@@ -227,7 +227,7 @@ pub(crate) fn statuses(
 }
 
 /// The `recovery` member (Dispatch wire 7.4.12): `{ "recovery_from", "declared_at",
-/// "admission_staged" }` while the account serves the generation a recovery began, else
+/// "admission_staged" }` while the account serves the sequence a recovery began, else
 /// `null`.
 fn recovery_member(recovery: Option<&crate::store::Recovery>) -> Vec<u8> {
     match recovery {

@@ -4414,3 +4414,70 @@ async fn test_recovery_enrollment_after_a_service_key_change_keeps_the_marks_key
     assert_eq!(mark_of(&replay).await.key, old_key, "and kept its key");
     replay.db.drop_database().await.expect("drop");
 }
+
+#[tokio::test]
+async fn test_recovery_lasts_through_a_key_change_in_place() {
+    // A key change in place continues the sequence a recovery began, and the recovery with
+    // it (Dispatch wire 7.4.14): `GET /apps` still names it, its admission stays staged, and
+    // an app that follows the loss only now registers a first receive key above zero and
+    // uploads its evidence, at the generation after the change.
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving_with_a_held_app(&replay).await;
+    let lost = held(&replay).await;
+    let (answer, _) = deliver(
+        &replay,
+        next_generation(&lost, outgoing, Some(1)),
+        Some(lost.hash()),
+        at,
+    )
+    .await;
+    assert_eq!(answer.status, 200);
+    let generation_2 = held(&replay).await;
+    let incoming = replay.change_service_key(pubky_dispatch::limits::Limits::default());
+    assert_eq!(
+        answered_key(&enroll(&replay, enrollment(9, None), at).await),
+        incoming
+    );
+    let mut change: IdentityBody = generation_2.body().clone();
+    change.version += 1;
+    change.generation = 3;
+    change.inbox.service_key = incoming;
+    let change = IdentityDoc::sign(&alice_key(), change)
+        .expect("sign")
+        .signed()
+        .clone();
+    let (answer, _) = deliver(&replay, change, Some(generation_2.hash()), at).await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(
+        scalar_i64(&replay, "SELECT generation FROM accounts WHERE id = $1").await,
+        3
+    );
+    assert_eq!(admission_staged(&replay, at).await, json!(true));
+    let (status, body) = wallet_registers(&replay, 77, 3, 3, true, at).await;
+    assert_eq!(status, 200, "{body}");
+    // Any first `n` is the app's first registration in the sequence only: its next one
+    // must be one more (Dispatch wire 6.2).
+    let (status, body) = wallet_registers(&replay, 78, 3, 5, false, at).await;
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = wallet_registers(&replay, 79, 3, 4, false, at).await;
+    assert_eq!(status, 200, "{body}");
+    let evidence = json!({
+        "lost_identity": lost.signed(),
+        "records": [uploaded_op(6, Some(CREATED))],
+    });
+    let answer = upload(&replay, &evidence, at).await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    replay.db.drop_database().await.expect("drop");
+}

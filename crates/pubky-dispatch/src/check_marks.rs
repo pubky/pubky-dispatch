@@ -101,6 +101,47 @@ pub enum DatabaseChoice {
     Replica,
 }
 
+/// The service keys the key store holds: the current one, and the earlier ones a key change
+/// kept (Dispatch spec 12.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceKeys {
+    /// The current key.
+    pub current: [u8; 32],
+    /// The earlier keys, ascending, the current one left out.
+    pub earlier: Vec<[u8; 32]>,
+}
+
+impl ServiceKeys {
+    /// The keys `view`'s store holds, each once: a copy of the current key under `earlier/`
+    /// is the current key.
+    pub fn read(view: &KeyStoreView) -> Result<Self, CheckError> {
+        let current = view.service_key()?.ok_or(CheckError::NoServiceKey)?;
+        let mut earlier = view.earlier_keys()?;
+        earlier.retain(|key| *key != current);
+        Ok(Self { current, earlier })
+    }
+
+    /// Whether the store holds `key`.
+    pub fn holds(&self, key: &[u8; 32]) -> bool {
+        self.current == *key || self.earlier.contains(key)
+    }
+}
+
+/// How many accounts name one service key (Dispatch spec 12.5): an operator changing the
+/// key sees how many have yet to move to the new one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KeyUse {
+    /// The key, in hex.
+    pub key: String,
+    /// Whether it is the current key.
+    pub current: bool,
+    /// The accounts whose newest `identity.json` names it at this origin.
+    pub documents: u64,
+    /// The marks that hold it, the key the account is answered with until a generation
+    /// start there names another (Dispatch wire 7.3, Table 3).
+    pub marks: u64,
+}
+
 /// What the check reads.
 #[derive(Clone, Debug)]
 pub struct CheckOptions {
@@ -203,6 +244,13 @@ pub struct AccountReport {
     pub mark_count: Option<u64>,
     /// The tag of that count, in hex; `None` without a mark.
     pub mark_tag: Option<String>,
+    /// The service key its newest `identity.json` names at this origin, in hex, where the
+    /// key store holds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named_key: Option<String>,
+    /// The service key its mark holds, in hex; `None` without a mark.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark_key: Option<String>,
 }
 
 impl AccountReport {
@@ -225,6 +273,8 @@ pub struct Summary {
     pub needs_attention: u64,
     /// The lines in each state, every state listed.
     pub states: BTreeMap<MarkState, u64>,
+    /// How many accounts name each service key the store holds, the current one first.
+    pub service_keys: Vec<KeyUse>,
 }
 
 /// The result of a check.
@@ -239,7 +289,16 @@ pub struct Report {
 }
 
 impl Report {
-    fn new(database: DatabaseChoice) -> Self {
+    fn new(database: DatabaseChoice, keys: &ServiceKeys) -> Self {
+        let service_keys = std::iter::once(&keys.current)
+            .chain(&keys.earlier)
+            .map(|key| KeyUse {
+                key: hex::encode(key),
+                current: *key == keys.current,
+                documents: 0,
+                marks: 0,
+            })
+            .collect();
         Self {
             accounts: Vec::new(),
             summary: Summary {
@@ -248,6 +307,7 @@ impl Report {
                 serving: 0,
                 needs_attention: 0,
                 states: MarkState::ALL.iter().map(|state| (*state, 0)).collect(),
+                service_keys,
             },
         }
     }
@@ -289,8 +349,33 @@ impl Report {
         }
         let count = summary.states.entry(line.state).or_insert(0);
         *count = count.saturating_add(1);
+        self.count_keys(line.named_key.as_deref(), line.mark_key.as_deref());
         if attention || all {
             self.accounts.push(line);
+        }
+    }
+
+    /// Add `line`, judged with `mark`, where the identity reports one; a mark of an identity
+    /// that reports nothing, such as one an enrollment wrote before a crash left no account,
+    /// still counts for its key, which the operator must keep while any mark holds it
+    /// (Dispatch spec 12.5).
+    fn add_judged(&mut self, line: Option<AccountReport>, mark: &MarkInput, all: bool) {
+        match (line, mark) {
+            (Some(line), _) => self.add(line, all),
+            (None, MarkInput::Mark(mark)) => self.count_keys(None, Some(&hex::encode(mark.key))),
+            (None, _) => {}
+        }
+    }
+
+    /// Count a document naming `named` and a mark holding `marked`, each a key in hex.
+    fn count_keys(&mut self, named: Option<&str>, marked: Option<&str>) {
+        for used in &mut self.summary.service_keys {
+            if named == Some(used.key.as_str()) {
+                used.documents = used.documents.saturating_add(1);
+            }
+            if marked == Some(used.key.as_str()) {
+                used.marks = used.marks.saturating_add(1);
+            }
         }
     }
 }
@@ -320,9 +405,9 @@ pub fn state_of(verdict: &Verdict, erased_again: bool) -> Option<MarkState> {
 }
 
 /// The account the verdict judges, as the service judges it ([`Account::judged`]): its
-/// newest `identity.json` naming `origin` and a key the key store holds, `service_key`, its
-/// one key. Returns it and whether it serves.
-fn account_of(head: &StoredHead, origin: &str, service_key: &[u8; 32]) -> (Account, bool) {
+/// newest `identity.json` naming `origin` and a key the key store holds, one of `keys`.
+/// Returns it and whether it serves.
+fn account_of(head: &StoredHead, origin: &str, keys: &ServiceKeys) -> (Account, bool) {
     let body = head
         .identity_doc
         .as_deref()
@@ -330,7 +415,7 @@ fn account_of(head: &StoredHead, origin: &str, service_key: &[u8; 32]) -> (Accou
         .and_then(|doc| doc.peek::<IdentityBody>().ok());
     let account = Account::judged(
         origin,
-        |key| key == service_key,
+        |key| keys.holds(key),
         head.generation,
         head.chain,
         head.count(),
@@ -365,9 +450,9 @@ pub(crate) fn judge_identity(
     marks: &MarkView,
     retired: &[u64],
     origin: &str,
-    service_key: &[u8; 32],
+    keys: &ServiceKeys,
 ) -> Result<Judged, MarkStoreError> {
-    let judged = head.map(|head| account_of(head, origin, service_key));
+    let judged = head.map(|head| account_of(head, origin, keys));
     let judgement = verdict::judge(&Inputs {
         account: judged.as_ref().map(|(account, _)| account),
         mark,
@@ -375,7 +460,7 @@ pub(crate) fn judge_identity(
         tag_at_mark: evidence.tag,
         erasure_at_ms: marks.erasure(identity)?,
         retired,
-        current_key: *service_key,
+        current_key: keys.current,
     });
     Ok(Judged {
         judgement,
@@ -403,18 +488,11 @@ fn judge_line(
     evidence: MarkEvidence,
     marks: &MarkView,
     origin: &str,
-    service_key: &[u8; 32],
+    keys: &ServiceKeys,
 ) -> Result<Option<AccountReport>, MarkStoreError> {
     let retired = marks.retired(identity)?;
     let judged = judge_identity(
-        identity,
-        head,
-        mark,
-        evidence,
-        marks,
-        &retired,
-        origin,
-        service_key,
+        identity, head, mark, evidence, marks, &retired, origin, keys,
     )?;
     let Some(state) = state_of(
         &judged.judgement.decision.verdict,
@@ -441,6 +519,11 @@ fn judge_line(
         head_tag: head.map(|head| hex::encode(head.state_tag)),
         mark_count: marked.map(|mark| mark.state_version),
         mark_tag: marked.map(|mark| hex::encode(mark.state_tag)),
+        named_key: judged
+            .account
+            .and_then(|account| account.named_key)
+            .map(hex::encode),
+        mark_key: marked.map(|mark| hex::encode(mark.key)),
     }))
 }
 
@@ -481,9 +564,9 @@ pub(crate) async fn read_identity(
 pub async fn run(options: &CheckOptions) -> Result<Report, CheckError> {
     let keys = KeyStoreView::open(&options.key_dir)?;
     let marks = MarkView::open(&options.key_dir)?;
-    let service_key = keys.service_key()?.ok_or(CheckError::NoServiceKey)?;
+    let keys = ServiceKeys::read(&keys)?;
     let mut conn = heads::open_read_only_with(&options.database).await?;
-    let report = check(&mut conn, &marks, &options.origin, &service_key, options).await;
+    let report = check(&mut conn, &marks, &options.origin, &keys, options).await;
     let _ = sqlx::Connection::close(conn).await;
     report
 }
@@ -492,10 +575,10 @@ async fn check(
     conn: &mut PgConnection,
     marks: &MarkView,
     origin: &str,
-    service_key: &[u8; 32],
+    keys: &ServiceKeys,
     options: &CheckOptions,
 ) -> Result<Report, CheckError> {
-    let mut report = Report::new(options.choice);
+    let mut report = Report::new(options.choice, keys);
     let mut seen = HashSet::new();
     let mut after: Option<String> = None;
     loop {
@@ -517,11 +600,8 @@ async fn check(
                 continue;
             };
             let evidence = evidence_at(conn, marks, head, mark).await?;
-            if let Some(line) =
-                judge_line(id, Some(head), mark, evidence, marks, origin, service_key)?
-            {
-                report.add(line, options.all);
-            }
+            let line = judge_line(id, Some(head), mark, evidence, marks, origin, keys)?;
+            report.add_judged(line, mark, options.all);
         }
         after = Some(last);
     }
@@ -532,17 +612,16 @@ async fn check(
         }
         // Read again: one made meanwhile is a new account's.
         let read = read_identity(conn, marks, &identity).await?;
-        if let Some(line) = judge_line(
+        let line = judge_line(
             &identity,
             read.head.as_ref(),
             &read.mark,
             read.evidence,
             marks,
             origin,
-            service_key,
-        )? {
-            report.add(line, options.all);
-        }
+            keys,
+        )?;
+        report.add_judged(line, &read.mark, options.all);
     }
     Ok(report)
 }
@@ -623,6 +702,7 @@ mod tests {
                 enrolled_generation: 1,
             },
             named_key: Some(KEY),
+            unheld_key: false,
         }
     }
 
@@ -706,7 +786,10 @@ mod tests {
                     MarkEvidence::default(),
                     &view,
                     "https://dispatch.example",
-                    &KEY
+                    &ServiceKeys {
+                        current: KEY,
+                        earlier: Vec::new(),
+                    }
                 )
                 .expect("known absence")
                 .is_none()
@@ -724,7 +807,10 @@ mod tests {
                     MarkEvidence::default(),
                     &view,
                     "https://dispatch.example",
-                    &KEY
+                    &ServiceKeys {
+                        current: KEY,
+                        earlier: Vec::new(),
+                    }
                 )
                 .is_err()
             );

@@ -1118,13 +1118,28 @@ impl AccountTxn {
         .execute(self.conn())
         .await
         .map_err(db)?;
-        sqlx::query("DELETE FROM invite_codes WHERE account_id = $1 AND writer = $2")
+        self.withdraw_invite_codes(&[*app_id]).await?;
+        self.note_change();
+        Ok(())
+    }
+
+    /// Withdraw the invite codes `apps` wrote: an App ID kept for good writes none that
+    /// still count (Dispatch wire 7.4.3, 9.1).
+    pub(super) async fn withdraw_invite_codes(
+        &mut self,
+        apps: &[[u8; 16]],
+    ) -> Result<(), StoreError> {
+        if apps.is_empty() {
+            return Ok(());
+        }
+        let id = self.head().id.clone();
+        let apps: Vec<Vec<u8>> = apps.iter().map(|app| app.to_vec()).collect();
+        sqlx::query("DELETE FROM invite_codes WHERE account_id = $1 AND writer = ANY($2)")
             .bind(&id)
-            .bind(app_id.as_slice())
+            .bind(&apps)
             .execute(self.conn())
             .await
             .map_err(db)?;
-        self.note_change();
         Ok(())
     }
 

@@ -231,6 +231,119 @@ async fn test_check_marks_serving_account_is_healthy() {
 }
 
 #[tokio::test]
+async fn test_check_marks_refuses_an_unfinished_key_change() {
+    // A key change stopped before its next key took the current one's place: the current
+    // and earlier keys aren't settled, so the check refuses, as the service does, rather
+    // than count one key twice (Dispatch spec 12.5).
+    let Some(replay) = replay().await else {
+        return;
+    };
+    fs::write(replay.key_dir().join("next-service-key"), [5u8; 32]).expect("next key");
+    let refused = check_marks::run(&options(&replay.db, replay.key_dir(), false)).await;
+    assert!(
+        matches!(
+            refused,
+            Err(check_marks::CheckError::Keys(
+                pubky_dispatch::keys::KeyStoreError::ChangeUnfinished
+            ))
+        ),
+        "{refused:?}"
+    );
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_check_marks_counts_the_accounts_on_each_service_key() {
+    // After a service key change, each account names the outgoing key until it follows,
+    // by its newest identity.json and by its mark (Dispatch spec 12.5; wire 7.3, Table 3);
+    // an account that hasn't followed is still serving and healthy. Every mark counts.
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    serve_alice(&replay).await;
+    create(&replay, "other", true).await;
+    let outgoing = service_public(&replay);
+    // A (0, 0) mark an enrollment left without an account, which reports no line, holds
+    // the key all the same.
+    replay
+        .marks
+        .create_zero("zero", outgoing, T0)
+        .await
+        .expect("mark");
+    let incoming = replay.change_service_key(pubky_dispatch::limits::Limits::default());
+    let uses = |report: &Report| {
+        report
+            .summary
+            .service_keys
+            .iter()
+            .map(|used| (used.key.clone(), used.current, used.documents, used.marks))
+            .collect::<Vec<_>>()
+    };
+    let report = check(&replay, true).await;
+    let line = find(&report.accounts, &alice_id());
+    assert_eq!((line.state, line.serving), (MarkState::Healthy, true));
+    assert_eq!(line.named_key, Some(hex::encode(outgoing)));
+    assert_eq!(line.mark_key, Some(hex::encode(outgoing)));
+    assert_eq!(
+        uses(&report),
+        [
+            (hex::encode(incoming), true, 0, 0),
+            (hex::encode(outgoing), false, 2, 3)
+        ]
+    );
+    assert!(!report.needs_attention());
+
+    // alice follows; the other account hasn't yet.
+    let at = pubky_dispatch::time::Clock::now_ms(&*replay.clock) + 60_000;
+    set_time(&replay.clock, &pubky_dispatch_core::time::rfc3339(at));
+    assert_eq!(enroll_alice_again(&replay, 5, at).await, incoming);
+    let held = alice_held(&replay).await;
+    deliver_next(&replay, &held, at, |body| {
+        change_to_key(body, incoming, Some(outgoing));
+    })
+    .await;
+    let report = check(&replay, true).await;
+    let line = find(&report.accounts, &alice_id());
+    assert_eq!(line.state, MarkState::Healthy);
+    assert_eq!(line.mark_key, Some(hex::encode(incoming)));
+    assert_eq!(
+        uses(&report),
+        [
+            (hex::encode(incoming), true, 1, 1),
+            (hex::encode(outgoing), false, 1, 2)
+        ]
+    );
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_check_marks_counts_a_copy_of_the_current_key_once() {
+    // A copy of the current key under `earlier/` is the same key: the summary lists it once,
+    // as the current one, and counts each account once (Dispatch spec 12.5).
+    let Some(replay) = replay().await else {
+        return;
+    };
+    serve_alice(&replay).await;
+    let current = service_public(&replay);
+    let earlier = replay.key_dir().join("earlier");
+    fs::create_dir_all(&earlier).expect("earlier");
+    fs::copy(
+        replay.key_dir().join("service-key"),
+        earlier.join(hex::encode(current)),
+    )
+    .expect("copy");
+    let report = check(&replay, true).await;
+    let uses = report
+        .summary
+        .service_keys
+        .iter()
+        .map(|used| (used.key.clone(), used.current, used.documents, used.marks))
+        .collect::<Vec<_>>();
+    assert_eq!(uses, [(hex::encode(current), true, 1, 1)]);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_check_marks_reports_behind_fork_and_mark_lost() {
     let Some(replay) = replay().await else { return };
     serve_alice(&replay).await;
@@ -698,7 +811,9 @@ async fn test_check_marks_summary_and_exit_status() {
             "account": "behind", "hosted": true, "serving": true, "state": "behind",
             "generation": 1, "permanent": false, "retired": [], "head_seq": 1, "mark_seq": 3,
             "head_count": 1, "mark_count": 0, "head_tag": head_tag,
-            "mark_tag": "00000000000000000000000000000000"
+            "mark_tag": "00000000000000000000000000000000",
+            "named_key": hex::encode(service_public(&replay)),
+            "mark_key": hex::encode(service_public(&replay))
         })
     );
     assert_eq!(lines[3]["summary"]["needs_attention"], 3);
@@ -889,4 +1004,32 @@ fn test_check_marks_options_from_config() {
     assert_eq!(options.origin, ORIGIN);
     assert!(options.all);
     assert!(CheckOptions::from_config(&config, Some("not a url"), false).is_err());
+}
+
+#[tokio::test]
+async fn test_check_marks_reports_an_account_whose_key_was_removed_as_unknown() {
+    // An earlier key removed while an account's newest identity.json still names it: the
+    // account is judged as the service judges it, behind a store that can't be read, and
+    // needs attention; with the key back it is healthy (Dispatch spec 12.5; wire 7.3,
+    // Table 1).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    serve_alice(&replay).await;
+    let outgoing = service_public(&replay);
+    replay.change_service_key(pubky_dispatch::limits::Limits::default());
+    let file = replay.key_dir().join("earlier").join(hex::encode(outgoing));
+    let seed = fs::read(&file).expect("the earlier key");
+    fs::remove_file(&file).expect("remove");
+    let report = check(&replay, false).await;
+    let line = find(&report.accounts, &alice_id());
+    assert_eq!(line.state, MarkState::Unknown);
+    assert!(report.needs_attention());
+    fs::write(&file, seed).expect("restore");
+    let report = check(&replay, true).await;
+    assert_eq!(
+        find(&report.accounts, &alice_id()).state,
+        MarkState::Healthy
+    );
+    replay.db.drop_database().await.expect("drop");
 }

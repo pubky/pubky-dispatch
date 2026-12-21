@@ -1,8 +1,10 @@
 //! The service key and the push keys (Dispatch spec 6.5, Dispatch wire 7.1, 8.1).
 //!
-//! The service signs with one key, the service key, for every account it hosts and for every
-//! answer it can't tie to an account (Dispatch wire 7.1). The key store holds it and the push
-//! keys that sign webhooks (Dispatch wire 8.1). The mark store lies beside it, in the same
+//! The service signs with its current key, the service key, for every answer it can't tie to
+//! an account and every account whose newest `identity.json` names it (Dispatch wire 7.1,
+//! 7.3). After the operator changes the service key, the store keeps each earlier key, which
+//! answers the accounts that haven't moved to the new one yet (Dispatch spec 12.5). The key
+//! store holds them and the push keys that sign webhooks (Dispatch wire 8.1). The mark store lies beside it, in the same
 //! directory: the per-account marks, the retirements and the erasures' records
 //! ([`crate::marks`]).
 //!
@@ -34,6 +36,22 @@ const MAX_IDENTITY_LEN: usize = 64;
 
 /// The service key's file under the store's directory: its 32-byte secret seed.
 const SERVICE_KEY_FILE: &str = "service-key";
+
+/// The next service key's file, while a key change is under way ([`FileKeyStore::change_key`]).
+const NEXT_KEY_FILE: &str = "next-service-key";
+
+/// [`KeyStoreError::ChangeUnfinished`] while `root` holds a next key, whatever kind of entry
+/// it is; a read of the directory that fails is that failure, never a settled store.
+fn change_settled(root: &Path) -> Result<(), KeyStoreError> {
+    match fs::symlink_metadata(root.join(NEXT_KEY_FILE)) {
+        Ok(_) => Err(KeyStoreError::ChangeUnfinished),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The directory of the earlier service keys, each in a file named by its public key in hex.
+const EARLIER_DIR: &str = "earlier";
 
 /// The key store settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +170,9 @@ pub enum KeyStoreError {
     /// No randomness for a new key.
     #[error("no randomness for a new key")]
     Random,
+    /// A service key change was left unfinished ([`FileKeyStore::change_key`]).
+    #[error("a service key change is unfinished: run change-service-key again")]
+    ChangeUnfinished,
 }
 
 /// A future returned by a [`KeyStore`] method.
@@ -162,12 +183,13 @@ pub type KeyFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, KeyStoreError>
 /// Every write is durable when its future resolves. A write runs to its end, in order with
 /// the store's other writes, even if its caller stops waiting.
 pub trait KeyStore: Send + Sync {
-    /// The service key's signer: the one key the service signs with, for every account and
-    /// every answer it can't tie to one (Dispatch wire 7.1).
+    /// The current service key's signer: the key the service's enrollments answer and every
+    /// answer it can't tie to an account is signed with (Dispatch wire 7.1).
     fn current(&self) -> ServiceSigner;
 
-    /// The signer of the service key whose public key is `public`, if the store holds it:
-    /// the key an account is answered with (Dispatch wire 7.3, Table 2).
+    /// The signer of the service key whose public key is `public`, if the store holds it,
+    /// the current key or an earlier one: the key an account is answered with (Dispatch wire
+    /// 7.3, Table 2).
     fn signer_for(&self, public: &[u8; 32]) -> Option<ServiceSigner>;
 
     /// Generate a new push key under `id`, an ID the caller chose ([`KeyId::random`]), so the
@@ -250,6 +272,9 @@ pub fn sign_checkpoint(
 ///
 /// - `service-key`: the service key's 32-byte secret seed, made when the store is first
 ///   opened;
+/// - `earlier/<public key in hex>`: each earlier service key's seed, kept after a key change
+///   ([`FileKeyStore::change_key`]) for the accounts that still name it;
+/// - `next-service-key`: the next service key's seed, while a key change is under way;
 /// - `keys/<id>`: a push key's 32-byte secret seed;
 /// - `accounts/`: the mark store: the marks, the retirements, the erasures' records and the
 ///   store's identity ([`crate::marks`]).
@@ -261,7 +286,10 @@ pub fn sign_checkpoint(
 /// a retry that finds its file in place repeats the sync before it reports success, writes
 /// the file again or is refused, and the store syncs its directories when it opens, before it
 /// reads them. Put the directory on a disk that database backups don't cover, and back up
-/// the service key on its own: losing it loses the key every client pinned.
+/// the service keys on their own: losing one loses the key the clients pinned.
+///
+/// The store refuses to open while a key change is unfinished, or when an earlier key's file
+/// doesn't read as the key its name says.
 ///
 /// One process at a time may use a directory.
 ///
@@ -284,6 +312,8 @@ struct Inner {
     disk: Disk,
     /// The service key, read or made at open.
     service: Arc<SigningKey>,
+    /// The earlier service keys, by public key, read at open.
+    earlier: HashMap<[u8; 32], Arc<SigningKey>>,
     keys: Mutex<HashMap<KeyId, Arc<SigningKey>>>,
     /// Held around every deletion, inside the blocking task
     /// that does it. A caller that stops waiting can't release it early: the task runs to its
@@ -292,7 +322,7 @@ struct Inner {
 }
 
 /// The directories under the store's root.
-const DIRS: [&str; 1] = ["keys"];
+const DIRS: [&str; 2] = ["keys", EARLIER_DIR];
 
 /// Whether a file name is one the store writes in a directory ([`KEY_FILES`]).
 type IsKeyFile = fn(&str) -> bool;
@@ -300,10 +330,19 @@ type IsKeyFile = fn(&str) -> bool;
 /// The files the store writes, by their directory under the store's root (`""` for the root
 /// itself). Opening the store removes the temporary files of these names a crash left behind
 /// ([`temp_file_target`]), and leaves every other entry alone.
-const KEY_FILES: [(&str, IsKeyFile); 2] = [
-    ("", |name| name == SERVICE_KEY_FILE),
+const KEY_FILES: [(&str, IsKeyFile); 3] = [
+    ("", |name| name == SERVICE_KEY_FILE || name == NEXT_KEY_FILE),
     ("keys", |name| KeyId::parse(name).is_ok()),
+    (EARLIER_DIR, is_earlier_key_name),
 ];
+
+/// Whether `name` is an earlier service key file's: its public key in lowercase hex.
+fn is_earlier_key_name(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 /// Directory syncs that fail on request, and a model of a crash: every rename and removal
 /// no directory sync covers yet, which a crash may undo.
@@ -312,6 +351,8 @@ const KEY_FILES: [(&str, IsKeyFile); 2] = [
 pub(crate) struct Faults {
     /// How many of a directory's next syncs fail.
     failing: HashMap<PathBuf, usize>,
+    /// A directory whose one sync fails after this many more succeed.
+    delayed: HashMap<PathBuf, usize>,
     /// Each rename or removal not yet covered by a sync of its directory, with the content
     /// the file had before it, if it existed.
     unsynced: Vec<(PathBuf, Option<Vec<u8>>)>,
@@ -324,8 +365,20 @@ impl Faults {
         self.failing.insert(dir.to_path_buf(), times);
     }
 
+    /// Fail one sync of `dir`, after the next `skip` succeed.
+    pub(crate) fn fail_sync_after(&mut self, dir: &Path, skip: usize) {
+        self.delayed.insert(dir.to_path_buf(), skip);
+    }
+
     /// Whether this sync of `dir` fails.
     pub(crate) fn fails(&mut self, dir: &Path) -> bool {
+        if let Some(left) = self.delayed.get_mut(dir) {
+            if *left == 0 {
+                self.delayed.remove(dir);
+                return true;
+            }
+            *left -= 1;
+        }
         match self.failing.get_mut(dir) {
             Some(left) if *left > 0 => {
                 *left -= 1;
@@ -413,6 +466,11 @@ impl FileKeyStore {
             disk.sync_dir(&disk.root.join(dir))?;
         }
         disk.sync_dir(&disk.root)?;
+        change_settled(&disk.root)?;
+        let earlier = read_earlier_keys(&disk.root)?
+            .into_iter()
+            .map(|(public, key)| (public, Arc::new(key)))
+            .collect();
         let path = disk.root.join(SERVICE_KEY_FILE);
         let service = match read_seed_file(&path) {
             Ok(key) => key,
@@ -431,6 +489,7 @@ impl FileKeyStore {
             inner: Arc::new(Inner {
                 disk,
                 service: Arc::new(service),
+                earlier,
                 keys: Mutex::new(HashMap::new()),
                 writes: Mutex::new(()),
             }),
@@ -440,6 +499,66 @@ impl FileKeyStore {
     /// The directory.
     pub fn root(&self) -> &Path {
         &self.inner.disk.root
+    }
+
+    /// Change the service key of the store at `root`, which `_lock` holds for this process,
+    /// with the service stopped (`pubky-dispatch change-service-key`). Returns the new key's
+    /// public key. The outgoing key is kept as an earlier key, and still answers every
+    /// account that names it until a generation start there names the new one (Dispatch
+    /// spec 12.5; Dispatch wire 7.3, Table 3).
+    ///
+    /// Every step is durable before the next, and the change survives a crash at any point:
+    ///
+    /// 1. the next key is written to `next-service-key`, unless an unfinished change left
+    ///    one, which is taken;
+    /// 2. the current key is written to `earlier/`;
+    /// 3. `next-service-key` is renamed onto `service-key`.
+    ///
+    /// A crash before step 1 is durable changes nothing. From then until step 3 is durable,
+    /// the store refuses to open, and running the change again finishes it with the same
+    /// next key. After it, the change is done, and the new key is returned only then.
+    pub fn change_key(
+        root: impl AsRef<Path>,
+        _lock: &KeyDirLock,
+    ) -> Result<[u8; 32], KeyStoreError> {
+        Self::change_key_on(&Disk::new(root.as_ref().to_path_buf()))
+    }
+
+    fn change_key_on(disk: &Disk) -> Result<[u8; 32], KeyStoreError> {
+        let earlier_dir = disk.root.join(EARLIER_DIR);
+        create_private_dir(&earlier_dir)?;
+        // Whatever an earlier run landed counts once a sync covers it.
+        disk.sync_dir(&earlier_dir)?;
+        disk.sync_dir(&disk.root)?;
+        let current_path = disk.root.join(SERVICE_KEY_FILE);
+        let next_path = disk.root.join(NEXT_KEY_FILE);
+        let current = read_seed_file(&current_path)?;
+        let next = match read_seed_file(&next_path) {
+            Ok(next) => next,
+            Err(KeyStoreError::NotFound) => {
+                let mut fresh = Zeroizing::new([0u8; 32]);
+                getrandom::fill(fresh.as_mut()).map_err(|_| KeyStoreError::Random)?;
+                disk.write_atomic(&next_path, fresh.as_ref(), true)?;
+                SigningKey::from_bytes(&fresh)
+            }
+            Err(error) => return Err(error),
+        };
+        let outgoing = current.verifying_key().to_bytes();
+        let incoming = next.verifying_key().to_bytes();
+        if incoming == outgoing {
+            return Err(KeyStoreError::Corrupt(
+                "the next key is the current one".into(),
+            ));
+        }
+        let seed = Zeroizing::new(current.to_bytes());
+        disk.write_atomic(
+            &earlier_dir.join(hex::encode(outgoing)),
+            seed.as_ref(),
+            false,
+        )?;
+        disk.rename(&next_path, &current_path)?;
+        disk.sync_dir(&disk.root)?;
+        Ok(incoming)
     }
 
     /// Hold the directory `root` for this process alone, as long as the lock lives: an
@@ -551,6 +670,20 @@ impl Disk {
         self.sync_dir(dir)
     }
 
+    /// Rename `from` onto `to`, in the same directory. Durable once the directory is synced.
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), KeyStoreError> {
+        #[cfg(test)]
+        let (before_to, before_from) = (fs::read(to).ok(), fs::read(from).ok());
+        fs::rename(from, to)?;
+        #[cfg(test)]
+        {
+            let mut faults = self.faults.lock();
+            faults.changed(from, before_from);
+            faults.changed(to, before_to);
+        }
+        Ok(())
+    }
+
     /// Remove the file at `path`, if it is there. The removal is durable once its directory
     /// is synced, which the caller does also when the file was already gone: an earlier
     /// removal may have landed without its sync.
@@ -623,7 +756,13 @@ impl KeyStore for FileKeyStore {
 
     fn signer_for(&self, public: &[u8; 32]) -> Option<ServiceSigner> {
         let current = self.current();
-        (current.public_key() == *public).then_some(current)
+        if current.public_key() == *public {
+            return Some(current);
+        }
+        let earlier = self.inner.earlier.get(public)?;
+        Some(ServiceSigner(
+            earlier.clone() as Arc<dyn Signs + Send + Sync>
+        ))
     }
 
     fn generate_as<'a>(&'a self, id: &'a KeyId) -> KeyFuture<'a, ServiceKey> {
@@ -807,9 +946,43 @@ fn read_seed_file(path: &Path) -> Result<SigningKey, KeyStoreError> {
     Ok(SigningKey::from_bytes(&seed))
 }
 
+/// The earlier service keys under `root`, by public key: every file of `earlier/` but a
+/// write's temporary one is a seed whose public key its name gives, or the store doesn't
+/// open.
+fn read_earlier_keys(root: &Path) -> Result<Vec<([u8; 32], SigningKey)>, KeyStoreError> {
+    let dir = root.join(EARLIER_DIR);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut keys = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| KeyStoreError::Corrupt("an earlier key's file name".into()))?;
+        if is_temp_file(name) {
+            continue;
+        }
+        let key = read_seed_file(&dir.join(name))?;
+        let public = key.verifying_key().to_bytes();
+        if name != hex::encode(public) {
+            return Err(KeyStoreError::Corrupt(format!(
+                "earlier key {name}: not the key its name gives"
+            )));
+        }
+        keys.push((public, key));
+    }
+    keys.sort_by_key(|(public, _)| *public);
+    Ok(keys)
+}
+
 /// A read-only view of a [`FileKeyStore`]'s directory, for an operator's check beside a
 /// running service: it creates, writes, locks and caches nothing. It hands out the service
-/// key's public key only: the seed is read to derive it and dropped.
+/// key's public key only: the seed is read to derive it and dropped. Like the store, it
+/// refuses a directory a service key change left unfinished, whose current and earlier keys
+/// aren't settled until the change runs again.
 #[derive(Debug)]
 pub struct KeyStoreView {
     root: PathBuf,
@@ -820,7 +993,8 @@ impl KeyStoreView {
     ///
     /// # Errors
     ///
-    /// [`KeyStoreError::Io`] when its `keys` directory isn't there or doesn't read.
+    /// [`KeyStoreError::Io`] when its `keys` directory isn't there or doesn't read;
+    /// [`KeyStoreError::ChangeUnfinished`] while a service key change is unfinished.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, KeyStoreError> {
         let root = root.into();
         fs::read_dir(root.join("keys")).map_err(|error| {
@@ -829,7 +1003,14 @@ impl KeyStoreView {
                 format!("the key store's keys directory: {error}"),
             ))
         })?;
-        Ok(Self { root })
+        let view = Self { root };
+        view.settled()?;
+        Ok(view)
+    }
+
+    /// [`KeyStoreError::ChangeUnfinished`] while a service key change is unfinished.
+    fn settled(&self) -> Result<(), KeyStoreError> {
+        change_settled(&self.root)
     }
 
     /// The directory.
@@ -838,12 +1019,32 @@ impl KeyStoreView {
     }
 
     /// The service key's public key; `None` when there is no service key file.
+    ///
+    /// # Errors
+    ///
+    /// The file doesn't read; [`KeyStoreError::ChangeUnfinished`] while a service key change
+    /// is unfinished.
     pub fn service_key(&self) -> Result<Option<[u8; 32]>, KeyStoreError> {
+        self.settled()?;
         match read_seed_file(&self.root.join(SERVICE_KEY_FILE)) {
             Ok(key) => Ok(Some(key.verifying_key().to_bytes())),
             Err(KeyStoreError::NotFound) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// The earlier service keys' public keys, ascending.
+    ///
+    /// # Errors
+    ///
+    /// A file doesn't read; [`KeyStoreError::ChangeUnfinished`] while a service key change
+    /// is unfinished.
+    pub fn earlier_keys(&self) -> Result<Vec<[u8; 32]>, KeyStoreError> {
+        self.settled()?;
+        Ok(read_earlier_keys(&self.root)?
+            .into_iter()
+            .map(|(public, _)| public)
+            .collect())
     }
 }
 
@@ -907,6 +1108,69 @@ mod tests {
         let temp = dir.join(temp_file_name(name, &[fill; TEMP_SUFFIX_LEN]));
         fs::write(&temp, [fill; 32]).expect("stale temporary file");
         temp
+    }
+
+    #[test]
+    fn test_key_store_open_keeps_an_unfinished_change_and_earlier_keys() {
+        // A store that changed its key once and stopped in a second change, with the
+        // temporary files a crash leaves beside each: opening removes those, keeps the next
+        // key and the earlier ones, and refuses until the change runs again; then it opens
+        // with every key (Dispatch spec 12.5).
+        let (dir, store, faults) = open_faulty();
+        let first = store.current().public_key();
+        drop(store);
+        let second = change_with(&dir, &faults).expect("first change");
+        let root = dir.path();
+        let next = root.join(NEXT_KEY_FILE);
+        fs::write(&next, [9u8; 32]).expect("the next key, written");
+        let pending = read_seed_file(&next)
+            .expect("next")
+            .verifying_key()
+            .to_bytes();
+        let earlier = root.join(EARLIER_DIR);
+        let first_file = earlier.join(hex::encode(first));
+        let files = [
+            (
+                root.join(SERVICE_KEY_FILE),
+                fs::read(root.join(SERVICE_KEY_FILE)).expect("service key"),
+            ),
+            (next.clone(), fs::read(&next).expect("next key")),
+            (
+                first_file.clone(),
+                fs::read(&first_file).expect("earlier key"),
+            ),
+        ];
+        let stale = [
+            writer_temp(root, NEXT_KEY_FILE, 0xa1),
+            writer_temp(&earlier, &hex::encode(second), 0xb2),
+        ];
+        let kept = [
+            writer_temp(&earlier, &hex::encode(second).to_uppercase(), 0xc3),
+            writer_temp(&earlier, NEXT_KEY_FILE, 0xd4),
+        ];
+        for _ in 0..2 {
+            assert!(matches!(
+                FileKeyStore::open(root),
+                Err(KeyStoreError::ChangeUnfinished)
+            ));
+            for (path, bytes) in &files {
+                assert_eq!(&fs::read(path).expect("kept"), bytes, "{path:?}");
+            }
+            for temp in &stale {
+                assert!(!temp.exists(), "{temp:?}");
+            }
+            for path in &kept {
+                assert!(path.exists(), "{path:?}");
+            }
+        }
+        for path in &kept {
+            fs::remove_file(path).expect("remove");
+        }
+        assert_eq!(change_with(&dir, &faults).expect("finished"), pending);
+        let store = FileKeyStore::open(root).expect("open");
+        assert_eq!(store.current().public_key(), pending);
+        assert!(signs_with(&store, &first));
+        assert!(signs_with(&store, &second));
     }
 
     #[tokio::test]
@@ -1163,6 +1427,52 @@ mod tests {
     }
 
     #[test]
+    fn test_key_store_view_refuses_an_unfinished_key_change() {
+        // While a key change is unfinished the current and earlier keys aren't settled:
+        // the view refuses, as the store does, and reads again once the change is done.
+        let (dir, store) = open();
+        drop(store);
+        let view = KeyStoreView::open(dir.path()).expect("view");
+        fs::write(dir.path().join(NEXT_KEY_FILE), [5u8; 32]).expect("next key");
+        assert!(matches!(
+            KeyStoreView::open(dir.path()),
+            Err(KeyStoreError::ChangeUnfinished)
+        ));
+        assert!(matches!(
+            view.service_key(),
+            Err(KeyStoreError::ChangeUnfinished)
+        ));
+        assert!(matches!(
+            view.earlier_keys(),
+            Err(KeyStoreError::ChangeUnfinished)
+        ));
+        fs::remove_file(dir.path().join(NEXT_KEY_FILE)).expect("remove");
+        assert!(view.service_key().expect("read").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_key_store_dangling_next_key_link_is_an_unfinished_change() {
+        // A next key that is a link to nothing still marks the change unfinished: the store
+        // and the view refuse, and settle once it is gone.
+        let (dir, store) = open();
+        drop(store);
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join(NEXT_KEY_FILE))
+            .expect("link");
+        assert!(matches!(
+            FileKeyStore::open(dir.path()),
+            Err(KeyStoreError::ChangeUnfinished)
+        ));
+        assert!(matches!(
+            KeyStoreView::open(dir.path()),
+            Err(KeyStoreError::ChangeUnfinished)
+        ));
+        fs::remove_file(dir.path().join(NEXT_KEY_FILE)).expect("remove");
+        assert!(FileKeyStore::open(dir.path()).is_ok());
+        assert!(KeyStoreView::open(dir.path()).is_ok());
+    }
+
+    #[test]
     fn test_key_store_view_open_refuses_a_missing_directory_and_creates_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("absent");
@@ -1214,5 +1524,121 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// The store at `dir`'s key change, on a disk with `faults`.
+    fn change_with(
+        dir: &tempfile::TempDir,
+        faults: &Arc<Mutex<Faults>>,
+    ) -> Result<[u8; 32], KeyStoreError> {
+        let mut disk = Disk::new(dir.path().to_path_buf());
+        disk.faults = faults.clone();
+        FileKeyStore::change_key_on(&disk)
+    }
+
+    fn signs_with(store: &FileKeyStore, key: &[u8; 32]) -> bool {
+        let fields: [&[u8]; 1] = [b"body"];
+        store.signer_for(key).is_some_and(|signer| {
+            let signature = signer.sign_fields(labels::sig::HTTP_RESPONSE, &fields);
+            sig::verify(key, labels::sig::HTTP_RESPONSE, &fields, &signature).is_ok()
+        })
+    }
+
+    #[test]
+    fn test_key_store_change_key_keeps_every_earlier_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = FileKeyStore::open(dir.path())
+            .expect("open")
+            .current()
+            .public_key();
+        let lock = FileKeyStore::lock_dir(dir.path()).expect("lock");
+        let second = FileKeyStore::change_key(dir.path(), &lock).expect("change");
+        let third = FileKeyStore::change_key(dir.path(), &lock).expect("again");
+        drop(lock);
+        let store = FileKeyStore::open(dir.path()).expect("reopen");
+        assert_eq!(store.current().public_key(), third);
+        for key in [first, second, third] {
+            assert!(signs_with(&store, &key));
+        }
+        assert!(store.signer_for(&[9; 32]).is_none());
+        let view = KeyStoreView::open(dir.path()).expect("view");
+        assert_eq!(view.service_key().expect("read"), Some(third));
+        let mut earlier = vec![first, second];
+        earlier.sort_unstable();
+        assert_eq!(view.earlier_keys().expect("read"), earlier);
+    }
+
+    #[test]
+    fn test_key_store_change_key_survives_a_crash_at_each_step() {
+        let root = |dir: &tempfile::TempDir| dir.path().to_path_buf();
+        let earlier = |dir: &tempfile::TempDir| dir.path().join(EARLIER_DIR);
+        // Each step's sync fails and the machine crashes: the root's syncs are at the start,
+        // after the next key's write and after the rename; the earlier keys' directory's at
+        // the start and after the outgoing key's write.
+        type Dir = fn(&tempfile::TempDir) -> PathBuf;
+        let steps: [(Dir, usize, bool); 3] =
+            [(root, 1, false), (earlier, 1, true), (root, 2, true)];
+        for (failing, skip, next_kept) in steps {
+            let (dir, store, faults) = open_faulty();
+            let outgoing = store.current().public_key();
+            drop(store);
+            faults.lock().fail_sync_after(&failing(&dir), skip);
+            assert!(change_with(&dir, &faults).is_err());
+            faults.lock().crash();
+            let next = dir.path().join(NEXT_KEY_FILE);
+            assert_eq!(next.exists(), next_kept);
+            if next_kept {
+                // Unfinished: the store doesn't open until the change runs again, which
+                // takes the same next key.
+                let pending = read_seed_file(&next)
+                    .expect("next")
+                    .verifying_key()
+                    .to_bytes();
+                assert!(matches!(
+                    FileKeyStore::open_with_faults(dir.path(), faults.clone()),
+                    Err(KeyStoreError::ChangeUnfinished)
+                ));
+                assert_eq!(change_with(&dir, &faults).expect("finished"), pending);
+            } else {
+                // Nothing changed: the store opens with its key.
+                let store = crash_and_reopen(&dir, &faults);
+                assert_eq!(store.current().public_key(), outgoing);
+                drop(store);
+                change_with(&dir, &faults).expect("changed");
+            }
+            faults.lock().crash();
+            let store = crash_and_reopen(&dir, &faults);
+            assert_ne!(store.current().public_key(), outgoing);
+            assert!(signs_with(&store, &outgoing));
+            assert!(!dir.path().join(NEXT_KEY_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn test_key_store_refuses_an_earlier_key_that_does_not_read() {
+        let (dir, store) = open();
+        let public = store.current().public_key();
+        drop(store);
+        let lock = FileKeyStore::lock_dir(dir.path()).expect("lock");
+        FileKeyStore::change_key(dir.path(), &lock).expect("change");
+        drop(lock);
+        let file = dir.path().join(EARLIER_DIR).join(hex::encode(public));
+        let seed = fs::read(&file).expect("seed");
+        // Short, or under another key's name: the store refuses to open, and the error
+        // carries no key material.
+        fs::write(&file, &seed[..31]).expect("truncate");
+        let error = FileKeyStore::open(dir.path()).expect_err("refused");
+        assert!(matches!(error, KeyStoreError::Corrupt(_)));
+        assert!(!error.to_string().contains(&hex::encode(&seed)));
+        fs::write(&file, &seed).expect("restore");
+        let other = dir.path().join(EARLIER_DIR).join(hex::encode([1u8; 32]));
+        fs::rename(&file, &other).expect("rename");
+        assert!(matches!(
+            FileKeyStore::open(dir.path()),
+            Err(KeyStoreError::Corrupt(_))
+        ));
+        fs::rename(&other, &file).expect("rename back");
+        let store = FileKeyStore::open(dir.path()).expect("opens again");
+        assert!(store.signer_for(&public).is_some());
     }
 }

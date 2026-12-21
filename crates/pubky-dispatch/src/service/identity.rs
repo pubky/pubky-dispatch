@@ -13,7 +13,7 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 
-use super::{Answer, Service, marking::Judged, store_error, verdict};
+use super::{Answer, PublicKeyBytes as _, Service, marking::Judged, store_error, verdict};
 use crate::{
     http::{
         DispatchRequest,
@@ -54,6 +54,26 @@ pub(super) fn write_answer(proofs: &[&SignedDoc], head: &[u8]) -> Result<Vec<u8>
     Ok(body)
 }
 
+/// A version [`Service::chain_delivery`] takes: `doc`, replacing `previous`, and `joining`, the
+/// App IDs the enrollments held that are kept for good from it, those of a key change in
+/// place's generation (Dispatch wire 3.7), none for every other delivery.
+struct Delivered<'a> {
+    previous: Option<&'a IdentityDoc>,
+    doc: &'a IdentityDoc,
+    joining: &'a [[u8; 16]],
+}
+
+impl<'a> Delivered<'a> {
+    /// `doc`, replacing `previous`, with no App ID joining.
+    fn new(previous: Option<&'a IdentityDoc>, doc: &'a IdentityDoc) -> Self {
+        Self {
+            previous,
+            doc,
+            joining: &[],
+        }
+    }
+}
+
 /// The proof and head produced when a new identity document is chained (Dispatch wire 7.4.2).
 struct AppliedIdentity {
     proof: SignedDoc,
@@ -66,6 +86,8 @@ impl AppliedIdentity {
         Ok(Answer::ok(body).with_head(Some(self.head)))
     }
 
+    /// The answer to a delivery that starts a generation, signed with the key `doc` names,
+    /// which the mark takes (Dispatch wire 7.3, Table 3; 7.4.2).
     fn into_recovery_answer(self, doc: &IdentityDoc) -> Result<Answer, ApiError> {
         let mut answer = self.into_answer()?;
         answer.key = Some(doc.inbox().service_key);
@@ -186,18 +208,14 @@ impl Service {
                 .recover_in_place(txn, held, &doc, trusted, time_ms)
                 .await?
                 .into_recovery_answer(&doc),
-            // Without `recovery_from`, a service key change: its key differs from the ending
-            // generation's (Dispatch wire 3.3).
-            Ok(Delivery::New(Some(GenerationChange::KeyRotation)))
-                if held.is_some_and(|held| held.inbox().service_key == doc.inbox().service_key) =>
-            {
-                Err(ApiError::bad_request(
-                    "3.3: a service key change names another key than the ending generation's",
-                ))
-            }
-            // A key change to a key the service changed to, and the move to a staged account,
-            // aren't served.
-            Ok(Delivery::New(Some(_))) => Err(ApiError::unavailable(
+            // A key change to the key the service changed to: the sequence and chain continue
+            // under the next generation (Dispatch spec 12.5; Dispatch wire 3.3).
+            Ok(Delivery::New(Some(GenerationChange::KeyRotation))) => self
+                .change_key(txn, held, &doc, trusted, time_ms)
+                .await?
+                .into_recovery_answer(&doc),
+            // The move to a staged account isn't served.
+            Ok(Delivery::New(Some(GenerationChange::Staged))) => Err(ApiError::unavailable(
                 "7.4.2: a generation change isn't served yet",
             )),
             // A first document that starts a recovery: the account takes its generation, and
@@ -219,11 +237,24 @@ impl Service {
                 self.chain_recovery(txn, signer, recovery_from, time_ms)
                     .await?;
                 let mut answer = self
-                    .chain_delivery(txn, signer, None, &doc, trusted, time_ms)
+                    .chain_delivery(txn, signer, Delivered::new(None, &doc), trusted, time_ms)
                     .await?
                     .into_answer()?;
                 answer.starts_generation = true;
                 Ok(answer)
+            }
+            // A first document naming this service names the key the account is answered with,
+            // the one in its mark, which the signer pinned from its enrollment answer: one
+            // naming another would be taken under one key and served under the other (Dispatch
+            // wire 3.3, 7.4.1). One naming another origin stays staged.
+            Ok(Delivery::New(None))
+                if held.is_none()
+                    && doc.inbox().url == self.origin
+                    && doc.inbox().service_key != service_key =>
+            {
+                Err(ApiError::bad_request(
+                    "3.3: a first document naming this service names the account's key",
+                ))
             }
             // A first document at another generation than the account's, an account enrolled
             // with a document: not taken without a recovery.
@@ -236,7 +267,7 @@ impl Service {
             }
             Ok(Delivery::New(None)) => {
                 let mut answer = self
-                    .chain_delivery(txn, signer, held, &doc, trusted, time_ms)
+                    .chain_delivery(txn, signer, Delivered::new(held, &doc), trusted, time_ms)
                     .await?
                     .into_answer()?;
                 // An account's first document starts its first generation (Dispatch wire 7.3,
@@ -249,8 +280,8 @@ impl Service {
 
     /// The start a failing or bounded account takes (Dispatch wire 3.3, 7.3 Table 2): `doc`,
     /// at a generation above both the held document's and the mark's with `recovery_from`
-    /// its generation less one, which the verdict checked, naming this origin and a key the
-    /// service holds, at a higher version than the one held. The account starts afresh,
+    /// its generation less one, which the verdict checked, naming this origin and the key the
+    /// service's enrollments answer, at a higher version than the one held. The account starts afresh,
     /// without the compare-and-swap of `prev`: its chain begins with the `recovery`
     /// transition, and `doc` is taken as its first document.
     /// Answered as the account stands after the commit, with the key `doc` names.
@@ -293,11 +324,15 @@ impl Service {
                 "7.4.2: a recovery's document names this service",
             ));
         }
-        let Some(new_signer) = self.keys.signer_for(&doc.inbox().service_key) else {
+        // The key it names is the one enrollments answer, the current key: an outgoing key,
+        // which the store still holds for the accounts that haven't followed, starts nothing
+        // (Dispatch wire 3.3, 7.3 Table 2).
+        let new_signer = self.keys.current();
+        if doc.inbox().service_key != new_signer.public_key_bytes() {
             return Err(ApiError::bad_request(
-                "7.4.2: a recovery's document names this service's key",
+                "7.4.2: a recovery's document names the key this service's enrollments answer",
             ));
-        };
+        }
         let app_limit = txn
             .announced_limits()
             .await
@@ -325,6 +360,68 @@ impl Service {
             ));
         }
         self.start_recovered_generation(txn, held, doc, &new_signer, trusted, time_ms)
+            .await
+    }
+
+    /// A service key change in place (Dispatch spec 12.5; Dispatch wire 3.3, 7.4.2): `doc`, at
+    /// the next generation exactly, without a recovery of the one that ends, names this
+    /// origin and the key the service's enrollments answer, its current key, as the
+    /// delivery's rules checked at a serving account. Nothing is exported and nothing
+    /// starts afresh: the account keeps its creation, state, sequence and chain, its cursors
+    /// and the App IDs it keeps for good, which those the enrollments since the generation
+    /// began named join (Dispatch wire 3.7). The sequence continues under the new
+    /// generation, whose items, proofs and heads are the new key's: the delivery's own, and
+    /// the checkpoint every page carries, signed again with the new key at the generation of
+    /// its own stub, so an app continuing from it verifies the kept stubs after it (Dispatch
+    /// wire 7.4.4, 10.5). The proofs kept from before stay, signed with the outgoing key, which the
+    /// version names for their generations.
+    async fn change_key(
+        &self,
+        txn: &mut AccountTxn,
+        held: Option<&IdentityDoc>,
+        doc: &IdentityDoc,
+        trusted: bool,
+        time_ms: u64,
+    ) -> Result<AppliedIdentity, ApiError> {
+        let temporary = || ApiError::unavailable("7.6: a temporary failure");
+        let current = self.keys.current();
+        if held.is_none()
+            || doc.body().recovery_from == Some(txn.head().generation)
+            || doc.inbox().service_key != current.public_key_bytes()
+        {
+            return Err(temporary());
+        }
+        let held_revoked = txn.held_revoked_apps().await.map_err(|e| store_error(&e))?;
+        if doc
+            .body()
+            .apps
+            .iter()
+            .any(|app| held_revoked.contains(&app.app_id))
+        {
+            return Err(ApiError::bad_request(
+                "3.3: apps lists an App ID the service revoked or saw depart",
+            ));
+        }
+        txn.continue_sequence(doc.generation())
+            .await
+            .map_err(|e| store_error(&e))?;
+        let retained = txn.chain_retention().await.map_err(|e| store_error(&e))?;
+        if let Some(kept) = retained.checkpoint {
+            let at = pubky_dispatch_core::chain::ChainTip {
+                generation: kept.generation,
+                seq: kept.seq,
+                chain_hash: kept.chain_hash,
+            };
+            let signed = self.checkpoint(txn, &current, &at).ok_or_else(temporary)?;
+            txn.keep_checkpoint(&signed)
+                .await
+                .map_err(|e| store_error(&e))?;
+        }
+        let delivered = Delivered {
+            joining: &held_revoked,
+            ..Delivered::new(held, doc)
+        };
+        self.chain_delivery(txn, &current, delivered, trusted, time_ms)
             .await
     }
 
@@ -410,7 +507,7 @@ impl Service {
         .map_err(|e| store_error(&e))?;
         self.chain_recovery(txn, signer, recovery_from, time_ms)
             .await?;
-        self.chain_delivery(txn, signer, None, doc, trusted, time_ms)
+        self.chain_delivery(txn, signer, Delivered::new(None, doc), trusted, time_ms)
             .await
     }
 
@@ -437,11 +534,15 @@ impl Service {
         &self,
         txn: &mut AccountTxn,
         signer: &ServiceSigner,
-        previous: Option<&IdentityDoc>,
-        doc: &IdentityDoc,
+        delivered: Delivered<'_>,
         trusted: bool,
         time_ms: u64,
     ) -> Result<AppliedIdentity, ApiError> {
+        let Delivered {
+            previous,
+            doc,
+            joining,
+        } = delivered;
         let failure = |_| ApiError::unavailable("7.6: a temporary failure");
         let seq = txn.next_seq().map_err(|e| store_error(&e))?;
         let item_bytes = doc.signed().doc_bytes().map_err(failure)?;
@@ -473,9 +574,21 @@ impl Service {
         // An app it no longer makes current stops holding entries at once (Dispatch wire
         // 7.4.2, 9.1). Read the old app set before retaining the new document's exclusions.
         let release = self.release(trusted);
-        let current = super::batch::settle_change(txn, previous, Some(doc), None, time_ms, release)
-            .await
-            .map_err(|e| store_error(&e))?;
+        // The App IDs `joining`, those the enrollments held for the generation a key change
+        // in place begins, are kept for good from the delivery: the old app set is read
+        // before they join, so `apps_version` and the shares move for an app they make
+        // unreachable (Dispatch wire 3.7, 7.4.10); they join before the document's own
+        // exclusions, so each keeps the enrollment as its reason, and their invite codes
+        // go as a removal's do; and the purge below sees them.
+        let current =
+            super::batch::settle_change(txn, previous, Some(doc), joining, time_ms, release)
+                .await
+                .map_err(|e| store_error(&e))?;
+        if !joining.is_empty() {
+            txn.join_held_revoked_apps(time_ms)
+                .await
+                .map_err(|e| store_error(&e))?;
+        }
         txn.set_identity(&HeldIdentity {
             doc: doc.signed().clone(),
             proof: Some(proof.clone()),

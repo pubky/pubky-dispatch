@@ -7,7 +7,7 @@
 
 use axum::http::{HeaderName, HeaderValue};
 use pubky_dispatch_core::{
-    chain::{ProofBody, ServiceTransition, SignedHead, TransitionProof},
+    chain::{ChainTip, ProofBody, ServiceTransition, SignedHead, TransitionProof},
     enc::b64,
     http::{self as wire_http, BodyField, ReceivedHeaders, ReceivedRequest, Uncompared, header},
     sig::SignedDoc,
@@ -17,7 +17,7 @@ use pubky_dispatch_core::{
 use super::{Answer, Service};
 use crate::{
     http::{DispatchRequest, DispatchResponse, Refusal, SignedHeaders, error::ApiError},
-    keys::{ServiceSigner, sign_head},
+    keys::{ServiceSigner, sign_checkpoint, sign_head},
     store::AccountTxn,
 };
 
@@ -376,6 +376,24 @@ impl Service {
         let head = txn.head();
         Some(sign_head(signer, &head.identity_key, &head.chain_tip()))
     }
+
+    /// Sign a checkpoint at `at`, in the account's chain as it will be committed, with
+    /// `signer`, under the account's lock: the kept one again after a key change in place,
+    /// whose pages carry it to readers that pin the new key (Dispatch wire 7.4.4). `None`,
+    /// signing nothing, while the instance lock isn't confirmed (Dispatch spec 6.5).
+    pub(super) fn checkpoint(
+        &self,
+        txn: &AccountTxn,
+        signer: &ServiceSigner,
+        at: &ChainTip,
+    ) -> Option<SignedHead> {
+        if !self.lock_is_fresh() {
+            tracing::error!("the instance lock isn't confirmed: no checkpoint signed");
+            return None;
+        }
+        let head = txn.head();
+        sign_checkpoint(signer, &head.identity_key, head, at)
+    }
 }
 
 #[cfg(test)]
@@ -632,8 +650,9 @@ mod tests {
     /// Every place the service signs state, by file, with how many calls:
     /// each checks the instance lock right before it signs (Dispatch spec 6.5). A new place is
     /// added here only with that check.
-    const SIGNING: [(&str, &str, usize); 5] = [
+    const SIGNING: [(&str, &str, usize); 6] = [
         ("signed.rs", "sign_head(", 1),
+        ("signed.rs", "sign_checkpoint(", 1),
         ("feed.rs", "sign_head(", 1),
         ("retention.rs", "sign_checkpoint(", 1),
         ("signed.rs", "TransitionProof::sign(", 1),

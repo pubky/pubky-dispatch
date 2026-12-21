@@ -66,6 +66,11 @@ enum Command {
         /// Generation to retire for this identity. Use the generation selected by the account verdict.
         generation: u64,
     },
+    /// Change the service key: make the next key and keep the current one as an earlier
+    /// key, which answers the accounts that still name it. Refused while the service runs
+    /// on the key store; run it again after a failure to finish the change. Prints a JSON
+    /// line with the new key.
+    ChangeServiceKey,
 }
 
 fn main() -> ExitCode {
@@ -99,8 +104,48 @@ fn main() -> ExitCode {
             identity,
             generation,
         } => retire_command(&config, &identity, generation),
+        Command::ChangeServiceKey => change_service_key_command(&config),
         Command::Run => run(config),
     }
+}
+
+fn change_service_key_command(config: &Config) -> ExitCode {
+    use std::io::Write;
+    let changed = (|| -> Result<[u8; 32], Box<dyn std::error::Error>> {
+        let key_dir = config
+            .keys
+            .path
+            .clone()
+            .ok_or("no key store: set keys.path")?;
+        change_service_key(&key_dir)
+    })();
+    match changed {
+        Ok(key) => {
+            let line = format!(
+                "{}\n",
+                serde_json::json!({ "service_key": hex::encode(key) })
+            );
+            print!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "pubky-dispatch: change-service-key: {error}"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Change the key of the key store at `key_dir`, under its lock; the new public key. A
+/// directory that doesn't exist is refused before the lock, which would make it.
+fn change_service_key(key_dir: &std::path::Path) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    if !key_dir.is_dir() {
+        return Err(format!("no key store at {}", key_dir.display()).into());
+    }
+    let lock = FileKeyStore::lock_dir(key_dir)?;
+    Ok(FileKeyStore::change_key(key_dir, &lock)?)
 }
 
 fn retire_command(config: &Config, identity: &str, generation: u64) -> ExitCode {
@@ -596,6 +641,24 @@ mod tests {
         loop {
             std::thread::park();
         }
+    }
+
+    #[test]
+    fn test_change_service_key_refuses_a_key_store_that_does_not_exist() {
+        // A mistyped `keys.path` makes no directory: the change is refused, and nothing is
+        // left behind.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("keys");
+        let refused = change_service_key(&missing).expect_err("refused");
+        assert!(refused.to_string().contains("no key store"), "{refused}");
+        assert!(!missing.exists());
+        // An existing store changes its key.
+        drop(FileKeyStore::open(dir.path()).expect("the key store"));
+        let view = || pubky_dispatch::keys::KeyStoreView::open(dir.path()).expect("the view");
+        let outgoing = view().service_key().expect("read");
+        let incoming = change_service_key(dir.path()).expect("changed");
+        assert_ne!(Some(incoming), outgoing);
+        assert_eq!(view().service_key().expect("read"), Some(incoming));
     }
 
     #[test]

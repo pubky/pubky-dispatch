@@ -186,6 +186,21 @@ pub fn check_delivery(
             "Dispatch wire 3.3: not a higher version at no lower generation",
         ));
     }
+    // One generation names one service key, and `recovery_from` changes only at the start of
+    // a provider loss, so no later version exempts the kept proofs of a generation nobody
+    // lost (Dispatch wire 3.3; Dispatch spec 4.3).
+    if body.generation == held_generation && body.inbox.service_key != held_body.inbox.service_key {
+        return Err(DeliveryRefusal::BadRequest(
+            "Dispatch wire 3.3: a later version of a generation names its service key",
+        ));
+    }
+    let starts_loss = body.generation > held_generation
+        && body.recovery_from.and_then(|lost| lost.checked_add(1)) == Some(body.generation);
+    if body.recovery_from != held_body.recovery_from && !starts_loss {
+        return Err(DeliveryRefusal::BadRequest(
+            "Dispatch wire 3.3: recovery_from changes only at the start of a provider loss",
+        ));
+    }
     let change = if body.generation == held_generation {
         None
     } else if account.staged {
@@ -193,6 +208,13 @@ pub fn check_delivery(
     } else if next_in_place {
         if recovers {
             Some(GenerationChange::ProviderLoss)
+        } else if body.inbox.service_key == held_body.inbox.service_key {
+            // Without a loss, a service key change: its key differs from the ending
+            // generation's (Dispatch wire 3.3).
+            return Err(DeliveryRefusal::BadRequest(
+                "Dispatch wire 3.3: a service key change names another key than the ending \
+                 generation's",
+            ));
         } else {
             Some(GenerationChange::KeyRotation)
         }
@@ -431,6 +453,38 @@ mod tests {
     }
 
     #[test]
+    fn test_delivery_generation_change_after_a_loss() {
+        // After a loss at 2 (`recovery_from: 1`), the next generation in place is a key change
+        // when it keeps `recovery_from: 1`, and a loss of 2 when it names 2; dropping the
+        // field, or naming another generation, is no change the rules allow (Dispatch wire
+        // 3.3).
+        let mut held = body(2);
+        held.generation = 2;
+        held.recovery_from = Some(1);
+        let held = sign(held);
+        let at = account(Some(&held));
+        let mut next = body(3);
+        next.generation = 3;
+        next.inbox.service_key = [9; 32];
+        for (recovery_from, change) in [
+            (Some(1), Ok(GenerationChange::KeyRotation)),
+            (Some(2), Ok(GenerationChange::ProviderLoss)),
+            (None, Err(())),
+            (Some(0), Err(())),
+        ] {
+            next.recovery_from = recovery_from;
+            let answer = check_delivery(&at, &sign(next.clone()), Some(&held.hash()));
+            match change {
+                Ok(change) => assert_eq!(answer, Ok(Delivery::New(Some(change)))),
+                Err(()) => assert!(
+                    matches!(answer, Err(DeliveryRefusal::BadRequest(_))),
+                    "{recovery_from:?} {answer:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
     fn test_delivery_generation_changes() {
         let v1 = sign(body(1));
         let mut next = body(2);
@@ -469,6 +523,120 @@ mod tests {
             check_delivery(&account(Some(&v1)), &sign(skip), Some(&v1.hash())),
             Err(DeliveryRefusal::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn test_delivery_key_change_names_another_key() {
+        // The next generation in place without a loss is a service key change only where it
+        // names another key than the ending generation's (Dispatch wire 3.3).
+        let mut held = body(1);
+        held.inbox.service_key = [9; 32];
+        let v1 = sign(held);
+        let mut next = body(2);
+        next.generation = 2;
+        next.inbox.service_key = [9; 32];
+        assert_eq!(
+            check_delivery(&account(Some(&v1)), &sign(next.clone()), Some(&v1.hash())),
+            Err(DeliveryRefusal::BadRequest(
+                "Dispatch wire 3.3: a service key change names another key than the ending \
+                 generation's"
+            ))
+        );
+        // A loss in place may name the same key.
+        next.recovery_from = Some(1);
+        assert_eq!(
+            check_delivery(&account(Some(&v1)), &sign(next), Some(&v1.hash())),
+            Ok(Delivery::New(Some(GenerationChange::ProviderLoss)))
+        );
+    }
+
+    #[test]
+    fn test_delivery_one_generation_names_one_service_key() {
+        // A later version of the same generation keeps the key; naming another, the
+        // service's new one or an outgoing one, is a key change only at the next generation.
+        let v1 = sign(body(1));
+        let same = sign(body(2));
+        assert_eq!(
+            check_delivery(&account(Some(&v1)), &same, Some(&v1.hash())),
+            Ok(Delivery::New(None))
+        );
+        let mut other = body(2);
+        other.inbox.service_key = [9; 32];
+        let mut staged = account(Some(&v1));
+        staged.staged = true;
+        for at in [account(Some(&v1)), staged] {
+            assert_eq!(
+                check_delivery(&at, &sign(other.clone()), Some(&v1.hash())),
+                Err(DeliveryRefusal::BadRequest(
+                    "Dispatch wire 3.3: a later version of a generation names its service key"
+                ))
+            );
+        }
+        // A first document has nothing to keep.
+        let mut first = body(1);
+        first.inbox.service_key = [9; 32];
+        assert_eq!(
+            check_delivery(&account(None), &sign(first), None),
+            Ok(Delivery::New(None))
+        );
+    }
+
+    #[test]
+    fn test_delivery_recovery_from_changes_only_at_a_provider_loss() {
+        // Kept proofs of generation 1 need its key; a version that declared generation 1 lost
+        // without a loss would exempt them (Dispatch wire 3.3).
+        let refused = Err(DeliveryRefusal::BadRequest(
+            "Dispatch wire 3.3: recovery_from changes only at the start of a provider loss",
+        ));
+        let mut held = body(1);
+        held.generation = 2;
+        let v1 = sign(held.clone());
+        let mut lost = held.clone();
+        lost.version = 2;
+        lost.recovery_from = Some(1);
+        assert_eq!(
+            check_delivery(&account(Some(&v1)), &sign(lost), Some(&v1.hash())),
+            refused
+        );
+        // Nor at a key change in place.
+        let mut rotation = held.clone();
+        rotation.version = 2;
+        rotation.generation = 3;
+        rotation.inbox.service_key = [9; 32];
+        rotation.recovery_from = Some(1);
+        assert_eq!(
+            check_delivery(
+                &account(Some(&v1)),
+                &sign(rotation.clone()),
+                Some(&v1.hash())
+            ),
+            refused
+        );
+        // Kept, it is taken; and the start of a loss sets it.
+        rotation.recovery_from = None;
+        assert_eq!(
+            check_delivery(
+                &account(Some(&v1)),
+                &sign(rotation.clone()),
+                Some(&v1.hash())
+            ),
+            Ok(Delivery::New(Some(GenerationChange::KeyRotation)))
+        );
+        rotation.recovery_from = Some(2);
+        assert_eq!(
+            check_delivery(&account(Some(&v1)), &sign(rotation), Some(&v1.hash())),
+            Ok(Delivery::New(Some(GenerationChange::ProviderLoss)))
+        );
+        // A later version keeps a recovery_from already set.
+        let mut after_loss = held;
+        after_loss.recovery_from = Some(1);
+        let v1 = sign(after_loss.clone());
+        after_loss.version = 2;
+        after_loss.recovery_from = None;
+        assert_eq!(
+            check_delivery(&account(Some(&v1)), &sign(after_loss), Some(&v1.hash())),
+            refused
+        );
     }
 
     #[test]

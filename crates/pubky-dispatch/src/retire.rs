@@ -254,7 +254,7 @@ pub async fn run(options: &RetireOptions) -> Result<Retired, RetireError> {
     ) {
         return Err(RetireError::Refused(Refusal::InvalidIdentity));
     }
-    let service_key = keys.service_key()?.ok_or(CheckError::NoServiceKey)?;
+    let keys = check_marks::ServiceKeys::read(&keys)?;
     let mut conn = heads::open_read_only_with(&options.database)
         .await
         .map_err(CheckError::from)?;
@@ -271,7 +271,7 @@ pub async fn run(options: &RetireOptions) -> Result<Retired, RetireError> {
             &view,
             retired,
             &options.origin,
-            &service_key,
+            &keys,
         )
     };
     let (generation, notice) =
@@ -342,6 +342,7 @@ mod tests {
                 enrolled_generation: 2,
             },
             named_key: Some(KEY),
+            unheld_key: false,
         }
     }
 

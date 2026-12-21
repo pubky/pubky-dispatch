@@ -39,7 +39,7 @@ use pubky_dispatch_core::{
     envelope::{Recipient, seal},
     http::verify_webhook,
     keys::AppKeys,
-    ops::{OpKind, OpsRequest, sign_batch},
+    ops::{OpKind, OpsRequest, Position, sign_batch},
     sig::SignedDoc,
     time::parse_rfc3339,
 };
@@ -894,6 +894,89 @@ async fn test_push_delivery_sends_signed_webhooks_and_drops_the_rows() {
     assert!(verify_webhook(&service_public(replay), RELAY, &seen[0].body, &signature).is_err());
     // Nothing more is due.
     assert_eq!(replay.service.deliver_pushes().await, PushRound::default());
+    setup.replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_push_delivery_goes_on_across_a_service_key_change() {
+    // After the operator changes the service key, alice hasn't followed yet: her newest
+    // `identity.json` names the outgoing key, which the service keeps, so her webhooks still
+    // go (Dispatch spec 12.5; Dispatch wire 3.7). Once she follows, the entry she hadn't read
+    // reads on in the sequence the change continues, and her webhooks go on.
+    let Some((mut setup, key)) = registered(&[H1]).await else {
+        return;
+    };
+    append(&setup.replay, 1, true).await;
+    let outgoing = service_public(&setup.replay);
+    let incoming = setup.replay.change_service_key(Limits::default());
+    setup.replay.service = setup.instance();
+    let replay = &setup.replay;
+    let sent = PushRound {
+        delivered: 1,
+        ..PushRound::default()
+    };
+    assert_eq!(replay.service.deliver_pushes().await, sent);
+    let seen = setup.relay.seen();
+    assert_eq!(seen.len(), 1);
+    let now = replay.time.read().base_ms;
+    assert_eq!(relay_checks(&seen[0], &key, &[H1], now), H1);
+
+    let mut db = conn(replay).await;
+    let entry: i64 = sqlx::query_scalar(
+        "SELECT seq FROM inbox_entries WHERE account_id = $1 AND kind = 'entry'",
+    )
+    .bind(alice_id())
+    .fetch_one(&mut db)
+    .await
+    .expect("the unread entry");
+    db.close().await.expect("close");
+    let at = ms(&at());
+    assert_eq!(enroll_alice_again(replay, 5, at).await, incoming);
+    let held = alice_held(replay).await;
+    deliver_next(replay, &held, at, |body| {
+        change_to_key(body, incoming, Some(outgoing));
+    })
+    .await;
+    let keys = vectors("keys.json");
+    let request = app_request(
+        app(&keys, "wallet"),
+        "GET",
+        &format!("/v1/{}/feed?after=1:{}", alice_id(), entry - 1),
+        Vec::new(),
+        at,
+    );
+    let signature = Sent::of(&request);
+    let answer = replay.service.handle(request).await;
+    assert_eq!(answer.status, 200);
+    assert!(signed_with(&answer, &incoming, &signature));
+    let page = body(&answer);
+    assert_eq!(page["items"][0]["seq"], entry);
+    assert_eq!(page["items"][0]["type"], "entry");
+    // A cursor at a position of the generation the change continued moves on by its seq.
+    let seq = u64::try_from(entry).expect("seq");
+    let cursor = OpsRequest::new(&[], Some(Position { generation: 1, seq })).to_json();
+    let path = format!("/v1/{}/ops", alice_id());
+    let moved = replay
+        .service
+        .handle(app_request(app(&keys, "wallet"), "POST", &path, cursor, at))
+        .await;
+    assert_eq!(
+        moved.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&moved.body)
+    );
+    let request = app_request(
+        app(&keys, "wallet"),
+        "GET",
+        &format!("/v1/{}/feed?after=2:{seq}", alice_id()),
+        Vec::new(),
+        at,
+    );
+    assert_eq!(body(&replay.service.handle(request).await)["cursor"], entry);
+
+    append(replay, 2, true).await;
+    assert_eq!(replay.service.deliver_pushes().await, sent);
     setup.replay.db.drop_database().await.expect("drop");
 }
 

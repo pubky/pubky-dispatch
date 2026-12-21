@@ -1670,9 +1670,12 @@ impl Service {
                 .await
             };
             if moved != marking::MarkMove::Done {
-                // The keys stay owed, for the deletion at the next start.
+                // The keys stay owed, for the deletion at the next start. Only a success is
+                // signed with a generation start's own key: the signer checks every other
+                // status with the key it has pinned, the one the account was answered with
+                // (Dispatch wire 7.4.2 "Which key signs the answer").
                 return Self::signed_error(
-                    &answer_signer,
+                    &signer,
                     asked,
                     AnswerTime::Account(time_ms),
                     &unavailable(),

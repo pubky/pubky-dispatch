@@ -24,6 +24,11 @@ pub struct Account {
     pub model: account::Account,
     /// The key named at this origin, where the service holds it.
     pub named_key: Option<[u8; 32]>,
+    /// Whether the newest document of an ordinary account names this origin and a key the
+    /// key store doesn't hold, such as an earlier key removed while still in use: [`judge`]
+    /// then reads the account as behind a store that can't be read (Dispatch wire 7.3,
+    /// Table 1).
+    pub unheld_key: bool,
 }
 
 impl Account {
@@ -47,9 +52,15 @@ impl Account {
         doc: Option<&IdentityBody>,
         activation: AccountActivation,
     ) -> Self {
-        let named_key = doc
-            .filter(|body| body.inbox.url == origin && holds(&body.inbox.service_key))
+        let here = doc.filter(|body| body.inbox.url == origin);
+        let named_key = here
+            .filter(|body| holds(&body.inbox.service_key))
             .map(|body| body.inbox.service_key);
+        // Only the key the document names: a mark holding a key the store lacks, at a staged
+        // account, is left to the signer's next enrollment, which gives it the current key,
+        // so such an account keeps its way out (Dispatch wire 7.3, Table 3).
+        let unheld_key =
+            activation != AccountActivation::Recovery && here.is_some() && named_key.is_none();
         let (seq, chain_hash) = chain.unwrap_or((0, ZERO_HASH));
         let tip = ChainTip {
             generation,
@@ -75,6 +86,7 @@ impl Account {
                 enrolled_generation: generation,
             },
             named_key,
+            unheld_key,
         }
     }
 }
@@ -177,9 +189,29 @@ pub struct Judgement {
 
 /// Judge the persisted inputs with the shared model and select the response key.
 pub fn judge(inputs: &Inputs<'_>) -> Judgement {
+    // The account's own key missing from the key store is a store that can't be read: every
+    // request is answered `503 unavailable` and nothing is committed or signed for the
+    // account until the key is back (Dispatch wire 7.3, Table 1; spec 12.5). It reads the
+    // store column of the account's own row, so it comes after what Table 1 reads before
+    // that row: the first row, which erases a restored account again whatever its document
+    // names, and the common association, which may leave the account apart from its mark.
+    // It can't come before the recovery-activation row, which `unheld_key` never marks, nor
+    // the rows "None", which have no account. Within the row the columns are read from the
+    // right, so it precedes the retired column as a store that can't be read does.
+    let unheld = !account::erased_again(
+        inputs.account.map(|account| &account.model),
+        inputs.erasure_at_ms,
+    ) && inputs.account.is_some_and(|account| account.unheld_key)
+        && account_binding(inputs.account, inputs.mark)
+            .is_ok_and(|binding| binding.association() == AccountAssociation::Account);
+    let mark = if unheld {
+        account::MarkInput::StoreUnreadable
+    } else {
+        inputs.mark.model()
+    };
     let decision = account::judge(&account::Inputs {
         account: inputs.account.map(|account| &account.model),
-        mark: &inputs.mark.model(),
+        mark: &mark,
         stub_at_mark: inputs.stub_at_mark,
         tag_at_mark: inputs.tag_at_mark,
         erasure_at_ms: inputs.erasure_at_ms,
@@ -326,6 +358,7 @@ mod tests {
                 enrolled_generation: 2,
             },
             named_key: None,
+            unheld_key: false,
         };
         let serving = |state| Account {
             model: account::Account {
@@ -340,6 +373,7 @@ mod tests {
                 enrolled_generation: 2,
             },
             named_key: Some(DOC_KEY),
+            unheld_key: false,
         };
         match row {
             Row::None | Row::NoneErased => None,
@@ -483,6 +517,7 @@ mod tests {
                 enrolled_generation: 2,
             },
             named_key: Some(CURRENT),
+            unheld_key: false,
         };
         let judged = judge(&Inputs {
             account: Some(&serving),
@@ -1028,6 +1063,7 @@ mod tests {
                 enrolled_generation: 3,
             },
             named_key: None,
+            unheld_key: false,
         };
         assert_eq!(import.model.generation(), 3);
         let at = |account: &Account, mark: MarkInput, retired: &[u64]| {
@@ -1320,12 +1356,122 @@ mod tests {
                 AccountState::StagedImport(tip(2, 10, 1))
             );
             assert_eq!(staged.named_key, None);
+            assert_eq!(staged.unheld_key, std::ptr::eq(doc, &unheld));
             assert_eq!(
                 judged(Some(doc), None).model.state,
                 AccountState::StagedNoChain
             );
         }
         assert_eq!(judged(None, None).model.document_generation, None);
+        assert!(!served.unheld_key);
+    }
+
+    #[test]
+    fn test_verdict_named_key_the_store_lacks_is_unknown() {
+        // An ordinary account whose newest document names this origin and a key the key store
+        // doesn't hold is judged as behind a store that can't be read: unknown, answered with
+        // the current key, every route refused (Dispatch wire 7.3, Tables 1 and 2). With the
+        // key held it serves.
+        let doc = |key: [u8; 32]| IdentityBody {
+            generation: 2,
+            ..IdentityBody::first(
+                [9; 32],
+                [4; 16],
+                pubky_dispatch_core::records::Inbox::new("https://dispatch.example", key),
+                pubky_dispatch_core::records::IdentityPolicy::default(),
+            )
+        };
+        let holds = |key: &[u8; 32]| *key == DOC_KEY || *key == CURRENT;
+        let account = |activation, key| {
+            Account::judged(
+                "https://dispatch.example",
+                holds,
+                2,
+                Some((STATE.seq, STATE.chain_hash)),
+                account::Count::default(),
+                100,
+                Some(&doc(key)),
+                activation,
+            )
+        };
+        let at = |account: &Account| {
+            judge(&Inputs {
+                account: Some(account),
+                mark: &mark(2, 10, 1),
+                stub_at_mark: Some(STATE.chain_hash),
+                tag_at_mark: None,
+                erasure_at_ms: None,
+                retired: &[],
+                current_key: CURRENT,
+            })
+        };
+        let removed = account(AccountActivation::Ordinary, [7; 32]);
+        assert!(removed.unheld_key);
+        let judged = at(&removed);
+        assert_eq!(judged.decision.verdict, Verdict::Unknown);
+        assert_eq!(judged.key, CURRENT);
+        for class in [
+            RequestClass::Enroll,
+            RequestClass::Ordinary,
+            RequestClass::Erase,
+        ] {
+            assert_eq!(answer(&judged, &class, CURRENT).route, Route::Unavailable);
+        }
+        let held = at(&account(AccountActivation::Ordinary, DOC_KEY));
+        assert_eq!(held.decision.verdict, Verdict::Healthy);
+        assert_eq!(held.key, DOC_KEY);
+        // An account requiring recovery activation isn't named by its retained baseline.
+        assert!(!account(AccountActivation::Recovery, [7; 32]).unheld_key);
+    }
+
+    #[test]
+    fn test_verdict_erased_again_comes_before_a_key_the_store_lacks() {
+        // An erased account that a database restore brings back, whose newest document names
+        // a key removed since, is erased again: Table 1's first row comes before every other,
+        // the store column the key's absence reads as included. Without the account the
+        // identity is judged as the rows "None" give (Dispatch wire 7.3, Table 1).
+        let doc = IdentityBody {
+            generation: 2,
+            ..IdentityBody::first(
+                [9; 32],
+                [4; 16],
+                pubky_dispatch_core::records::Inbox::new("https://dispatch.example", [7; 32]),
+                pubky_dispatch_core::records::IdentityPolicy::default(),
+            )
+        };
+        let restored = Account::judged(
+            "https://dispatch.example",
+            |key: &[u8; 32]| *key == CURRENT,
+            2,
+            Some((STATE.seq, STATE.chain_hash)),
+            account::Count::default(),
+            100,
+            Some(&doc),
+            AccountActivation::Ordinary,
+        );
+        assert!(restored.unheld_key);
+        let at = |mark: &MarkInput| {
+            judge(&Inputs {
+                account: Some(&restored),
+                mark,
+                stub_at_mark: Some(STATE.chain_hash),
+                tag_at_mark: None,
+                erasure_at_ms: Some(ERASED_AT),
+                retired: &[],
+                current_key: CURRENT,
+            })
+        };
+        // The erasure deleted the mark; a restore of the mark store too leaves its leftover.
+        for (mark, delete_mark) in [(MarkInput::Missing, false), (mark(2, 10, 1), true)] {
+            let judged = at(&mark);
+            assert!(judged.decision.erase_account_again);
+            assert_eq!(judged.decision.verdict, Verdict::NotHosted { delete_mark });
+            assert_eq!(judged.key, CURRENT);
+        }
+        // A mark store that can't be read still judges unknown, and erases nothing.
+        let unreadable = at(&MarkInput::StoreUnreadable);
+        assert!(!unreadable.decision.erase_account_again);
+        assert_eq!(unreadable.decision.verdict, Verdict::Unknown);
     }
 
     #[test]
