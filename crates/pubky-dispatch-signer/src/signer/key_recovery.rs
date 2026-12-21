@@ -2015,7 +2015,7 @@ impl Signer {
             let time = no_copy_time(self.env.clock.now_ms(), observation.body().observed_at);
             let spread = u64::from(u16::from_be_bytes(random_bytes()?) % 1_000);
             let floor = time.saturating_mul(1_000).saturating_add(spread);
-            let mut revoked = found.kept.tombstones.clone();
+            let mut revoked: Vec<[u8; 16]> = found.kept.revoked().copied().collect();
             revoked.sort_unstable();
             revoked.dedup();
             let revoked = enrollable(None, revoked)?;
@@ -2295,7 +2295,7 @@ pub(super) fn verified_removals(
     kept: &SignerState,
 ) -> (Vec<[u8; 16]>, Vec<RemovedApp>) {
     let listed = |app: &[u8; 16]| copy.listed_cert(app).is_some();
-    let mut revoked: Vec<[u8; 16]> = kept.tombstones.clone();
+    let mut revoked: Vec<[u8; 16]> = kept.revoked().copied().collect();
     let mut times: Vec<RemovedApp> = kept
         .revoking
         .iter()
@@ -2440,7 +2440,7 @@ fn fresh_records(
         state.alerts = restored_alerts(kept);
         // Its alerts keep their numbers, and its counter goes on.
         state.number_alerts(kept);
-        state.tombstones.clone_from(&kept.tombstones);
+        state.tombstones = kept.revoked().copied().collect();
         state.revoking.clone_from(&kept.revoking);
         state.cleanup.clone_from(&kept.cleanup);
         state.earlier_distrust.clone_from(&kept.earlier_distrust);

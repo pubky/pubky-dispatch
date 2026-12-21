@@ -254,7 +254,8 @@ pub(crate) struct SignerState {
     /// Every new version is signed above it, so no version is signed twice with two bodies
     /// (Dispatch spec 4.3, 13.2).
     pub(crate) signed_through: u64,
-    /// Every App ID revoked or seen departing, kept for good (Dispatch spec 12.2).
+    /// The App IDs revoked or seen departing, kept for good (Dispatch spec 12.2), but those
+    /// held apart in `withheld_removals`: [`SignerState::revoked`] gives them all.
     pub(crate) tombstones: Vec<[u8; 16]>,
     /// The certificates the newest document references, as signed.
     pub(crate) certs: Vec<SignedDoc>,
@@ -426,9 +427,10 @@ pub(crate) struct SignerState {
     pub(crate) recovery_serving: Option<Service>,
     /// The removed App IDs, in order, that a backup read during the recovery in progress
     /// showed and the recovery's base doesn't list, which its enrollment, refusing a fixed
-    /// set, can't refuse (Dispatch spec 12.6 step 1, 12.8): kept here, apart from
-    /// `tombstones`, until a declaration whose enrollment refuses them moves them there; a
-    /// recovery that ends without one keeps them here. Every backup revokes them.
+    /// set, can't refuse (Dispatch spec 12.6 step 1, 12.8): kept here, never also in
+    /// `tombstones`, until a declaration whose enrollment refuses them all moves them there;
+    /// a recovery that ends without one keeps them here. Only a reconstruction of the records
+    /// takes them as tombstones, as it takes a backup's (Dispatch wire 3.13).
     pub(crate) withheld_removals: Vec<[u8; 16]>,
     /// The later step of [`crate::Signer::run_due`] the next run starts from: the one a run
     /// whose time passed didn't start, so each comes in turn whatever the device clock does
@@ -774,6 +776,13 @@ impl SignerState {
             }
             _ => true,
         });
+    }
+
+    /// Every App ID the records revoke for good: the tombstones, then those held apart from
+    /// them (Dispatch spec 12.2, 12.6 step 1). Only an enrollment's body, sized against its
+    /// cap, reads the tombstones alone.
+    pub(crate) fn revoked(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.tombstones.iter().chain(&self.withheld_removals)
     }
 
     /// The newest document, verified.
@@ -1456,6 +1465,14 @@ pub(crate) async fn save(
     }
     if !state.alerts_numbered() {
         return Err(RecordsFault::Invariant("the alerts to write aren't numbered").into());
+    }
+    // The removals held apart are kept in order.
+    if state
+        .tombstones
+        .iter()
+        .any(|app| state.withheld_removals.binary_search(app).is_ok())
+    {
+        return Err(RecordsFault::Invariant("a removal is held apart and kept too").into());
     }
     state.check_copies().map_err(|_| {
         RecordsFault::Invariant("the state to write contains an invalid signed copy")

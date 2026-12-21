@@ -529,7 +529,7 @@ fn confirm_rotation(
             for removed in &found.apps {
                 let id = &removed.app_id;
                 let status = answer.apps.iter().find(|status| &status.app_id == id);
-                if !state.tombstones.contains(id)
+                if !state.revoked().any(|kept| kept == id)
                     || !state.cleanup.contains(id)
                     || status.is_none_or(|s| {
                         (s.revoked_at.is_none() && s.departed_at.is_none())
@@ -574,7 +574,7 @@ fn confirm_rotation(
         || backup
             .revoked_apps
             .iter()
-            .any(|id| !state.tombstones.contains(id) && !state.withheld_removals.contains(id))
+            .any(|id| !state.revoked().any(|kept| kept == id))
         || backup
             .certs
             .iter()
@@ -624,7 +624,7 @@ fn confirm_rotation(
         if !status.current
             || status.revoked_at.is_some()
             || status.departed_at.is_some()
-            || state.tombstones.contains(&listed.app_id)
+            || state.revoked().any(|kept| *kept == listed.app_id)
             || state.revoking.iter().any(|r| r.app_id == listed.app_id)
         {
             return Err(Refusal::FlowInProgress.into());
@@ -1345,7 +1345,7 @@ impl Signer {
         let mut tombstones: Vec<[u8; 16]> = removed_at_dispatch(answer, doc).collect();
         let kept = local.and_then(|local| local.state.as_ref());
         let cleanup = if let Some(kept) = kept {
-            tombstones.extend(kept.tombstones.iter().copied());
+            tombstones.extend(kept.revoked().copied());
             kept.cleanup.clone()
         } else {
             Vec::new()
@@ -2028,7 +2028,7 @@ impl VerifiedCopies {
 /// `picked` the earliest time picked to distrust each from (Dispatch spec 12.2, 12.8).
 ///
 /// - Each App ID found is kept for good: a tombstone, which only says the App ID is never
-///   listed again, not that its removal is done.
+///   listed again, not that its removal is done; one the records hold apart stays apart.
 /// - One `newest` lists is revoked again: a pending revocation, with its alert, unless one
 ///   is pending already, whatever the tombstones hold. Before the first publication of a
 ///   generation, a recovery's, it goes to the service first ([`Signer::publish`]).
@@ -2044,7 +2044,7 @@ pub(super) fn keep_found_removals(
 ) {
     for &app in found {
         let listed = newest.listed_cert(&app).is_some();
-        if !state.tombstones.contains(&app) {
+        if !state.revoked().any(|kept| *kept == app) {
             state.tombstones.push(app);
             if !listed && !state.cleanup.contains(&app) && !state.deletion_checks.contains(&app) {
                 state.deletion_checks.push(app);

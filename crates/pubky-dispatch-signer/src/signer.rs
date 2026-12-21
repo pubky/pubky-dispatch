@@ -572,9 +572,11 @@ impl Signer {
     /// fits, and is never saved against the enrollment it can't join. So does one read at any
     /// other point of a recovery: while a refused one waits for that declaration, or once
     /// its enrollment is answered, which refused the set it was sent with (Dispatch spec
-    /// 12.6 step 1, 12.8).
+    /// 12.6 step 1, 12.8). A backup a delivery sealed before such a removal was held apart
+    /// doesn't revoke it: it is dropped, and sealed again before it is written.
     async fn keep_verified(&mut self, copies: restore::VerifiedCopies) -> Result<()> {
         let mut state = self.state.clone();
+        let mut flow = self.flow.clone();
         copies.keep_in(&mut state)?;
         if self.state.recovering
             && let Some(base) = state.recovery_base.as_ref()
@@ -596,12 +598,21 @@ impl Signer {
             state
                 .deletion_checks
                 .retain(|app| self.state.deletion_checks.contains(app) || !withheld.contains(app));
+            if !withheld.is_empty()
+                && let Some(Flow::Deliver {
+                    backup: sealed @ Some(_),
+                    step: DeliverStep::Signed,
+                    ..
+                }) = &mut flow
+            {
+                *sealed = None;
+            }
             state.withheld_removals.extend(withheld);
             state.withheld_removals.sort_unstable();
             state.withheld_removals.dedup();
         }
         if state != self.state {
-            self.commit(state, self.flow.clone()).await?;
+            self.commit(state, flow).await?;
         }
         Ok(())
     }
@@ -2096,25 +2107,32 @@ impl Signer {
         backup: Option<SignerBackup>,
     ) -> Result<()> {
         self.check_named()?;
-        let backup = match backup {
-            Some(backup) => backup,
-            None => {
-                // Sealed once and kept, so a retry writes the same bytes. Sealed and committed
-                // before the check, so only the check's read comes before the write.
-                let backup = self.seal_backup(doc, prev, &account)?;
-                let flow = Flow::Deliver {
-                    account: account.clone(),
-                    doc: doc.clone(),
-                    prev,
-                    backup: Some(backup.clone()),
-                    step: DeliverStep::Signed,
-                };
-                self.commit(self.state.clone(), Some(flow)).await?;
-                backup
-            }
+        if backup.is_none() {
+            // Sealed once and kept, so a retry writes the same bytes. Sealed and committed
+            // before the check, so only the check's read comes before the write.
+            let backup = self.seal_backup(doc, prev, &account)?;
+            let flow = Flow::Deliver {
+                account: account.clone(),
+                doc: doc.clone(),
+                prev,
+                backup: Some(backup),
+                step: DeliverStep::Signed,
+            };
+            self.commit(self.state.clone(), Some(flow)).await?;
+        }
+        let raised = self.check_backup_write().await?;
+        // The one the flow keeps, unless a removal held apart since it was sealed dropped it
+        // ([`Signer::keep_verified`]): then sealed again, revoking that one too.
+        let backup = if let Some(Flow::Deliver {
+            backup: Some(sealed),
+            ..
+        }) = &self.flow
+        {
+            sealed.clone()
+        } else {
+            self.seal_backup(doc, prev, &account)?
         };
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
-        let raised = self.check_backup_write().await?;
         let mut state = self.state.clone();
         if let Some(alert) = raised {
             state.alert(alert);
@@ -2500,13 +2518,7 @@ impl Signer {
         };
         // The removals a recovery holds apart are revoked in its backups too, which may be
         // their only other copy (Dispatch spec 12.8).
-        let revoked: Vec<[u8; 16]> = self
-            .state
-            .tombstones
-            .iter()
-            .chain(&self.state.withheld_removals)
-            .copied()
-            .collect();
+        let revoked: Vec<[u8; 16]> = self.state.revoked().copied().collect();
         Ok(key.seal_backup(
             doc,
             account.created,

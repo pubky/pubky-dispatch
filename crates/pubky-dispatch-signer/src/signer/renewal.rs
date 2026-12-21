@@ -637,7 +637,7 @@ impl Signer {
                 continue;
             };
             // An app cut off meanwhile, revoked or to be, is told of by its removal.
-            let cut_off = state.tombstones.contains(&app.app_id)
+            let cut_off = state.revoked().any(|kept| *kept == app.app_id)
                 || state.revoking.iter().any(|r| r.app_id == app.app_id);
             if listed == app.cert || cut_off {
                 continue;
@@ -663,10 +663,10 @@ impl Signer {
         Ok(())
     }
 
-    /// Whether the records cut `app_id` off: a tombstone, or a revocation asked for. Such an
-    /// app gets no key bundle part (Dispatch spec 12.2).
+    /// Whether the records cut `app_id` off: revoked for good, or a revocation asked for. Such
+    /// an app gets no key bundle part (Dispatch spec 12.2).
     pub(super) fn cut_off(&self, app_id: &[u8; 16]) -> bool {
-        self.state.tombstones.contains(app_id)
+        self.state.revoked().any(|kept| kept == app_id)
             || self.state.revoking.iter().any(|r| &r.app_id == app_id)
     }
 

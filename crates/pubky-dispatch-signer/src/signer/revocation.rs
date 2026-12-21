@@ -124,7 +124,7 @@ impl Signer {
             return Err(Refusal::NotListed.into());
         }
         let mut state = self.state.clone();
-        if !state.tombstones.contains(&app_id) {
+        if !state.revoked().any(|kept| *kept == app_id) {
             state.tombstones.push(app_id);
         }
         let held = state.revoking.iter().find(|r| r.app_id == app_id);
@@ -361,7 +361,7 @@ impl Signer {
         // A removed app is renewed no more: its count and its alert go with it.
         super::renewal::renewals_taken_in(&mut state, &cut);
         for removed in &removing {
-            if !state.tombstones.contains(&removed.app_id) {
+            if !state.revoked().any(|kept| *kept == removed.app_id) {
                 state.tombstones.push(removed.app_id);
             }
             if !state.cleanup.contains(&removed.app_id) {

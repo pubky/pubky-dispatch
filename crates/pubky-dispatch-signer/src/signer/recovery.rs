@@ -146,8 +146,8 @@ impl Signer {
         // must never be superseded by an earlier one the pre-read would take.
         let goes_to = self.recovery_goes_to(origin);
         // What a backup read here adds is kept at once, but an App ID an enrollment in
-        // progress can't refuse, which goes into the records with the enrollment this
-        // declaration starts ([`Signer::keep_verified`]; Dispatch spec 12.6 step 1, 12.8).
+        // progress can't refuse is held apart, for the enrollment this declaration starts
+        // ([`Signer::keep_verified`]; Dispatch spec 12.6 step 1, 12.8).
         // Every read's is kept: a later read lacking what an earlier one showed takes
         // nothing away (Dispatch wire 3.13).
         let mut kept = Vec::new();
@@ -158,18 +158,16 @@ impl Signer {
         let held_apart = !self.state.withheld_removals.is_empty();
         if goes_to || self.taken_under_an_earlier_key(origin, false).await? {
             // A recovery delivered under an earlier key ends the enrollment that couldn't
-            // refuse what a read here added, or an earlier one held apart: the records take it
-            // now, and the backup written with that version is written again to hold it
+            // refuse what a read here, or an earlier one, held apart: the records keep it
+            // apart, and the backup written with that version is written again to revoke it
             // (Dispatch spec 12.8; wire 3.13).
-            if !matches!(self.flow, Some(Flow::Recover { .. })) {
+            if held_apart
+                && !self.state.backup_owed
+                && !matches!(self.flow, Some(Flow::Recover { .. }))
+            {
                 let mut state = self.state.clone();
-                for read in kept {
-                    read.keep_in(&mut state)?;
-                }
-                if state != self.state || held_apart {
-                    state.backup_owed = true;
-                    self.commit(state, self.flow.clone()).await?;
-                }
+                state.backup_owed = true;
+                self.commit(state, self.flow.clone()).await?;
             }
             self.resume().await?;
             self.complete_listed_revocations().await?;

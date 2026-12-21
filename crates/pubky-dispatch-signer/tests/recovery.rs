@@ -7308,3 +7308,179 @@ async fn test_provider_loss_with_the_key_after_restoring_a_backup_past_the_cap()
     assert!(kept.len() < full.records.len() + full.added.len());
     signs_again(&world, &mut signer, &fourth).await;
 }
+
+/// The App IDs in the stored records of `store`: its tombstones and those it holds apart.
+fn kept_removals(world: &World, store: &MemoryStore) -> (Vec<[u8; 16]>, Vec<[u8; 16]>) {
+    let (state, _) = stored_records(world, store);
+    let state: serde_json::Value = serde_json::from_slice(&state.unwrap()).unwrap();
+    (
+        serde_json::from_value(state["tombstones"].clone()).unwrap(),
+        serde_json::from_value(state["withheld_removals"].clone()).unwrap(),
+    )
+}
+
+/// Once the backup has been read `reads` times, the Homeserver holds one of the same version
+/// that also revokes the removed App ID returned, which no version lists.
+fn revoked_after_reads(world: &World, reads: usize) -> [u8; 16] {
+    use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+    let added = [0x0d; 16];
+    let revoking = backup_revoking(world, &world.backup(), added);
+    let homeserver = Arc::clone(&world.homeserver);
+    *world.homeserver.after_get.lock().unwrap() = Some((
+        SIGNER_BACKUP_PATH.to_owned(),
+        reads,
+        Box::new(move || homeserver.set(SIGNER_BACKUP_PATH, revoking)),
+    ));
+    added
+}
+
+/// A provider loss declared at the new service of [`lost_with_an_app_in`] whose backup
+/// shows a removed App ID only once the declaration has read it: the check before the
+/// recovery's backup is written is the first to see it, and the recovery, whose enrollment
+/// can't refuse it any more, holds it apart. Returns the signer, the service, the store and
+/// that App ID.
+async fn recovered_holding_apart(
+    world: &World,
+) -> (Signer, Arc<ScriptedDispatch>, Arc<MemoryStore>, [u8; 16]) {
+    let store = Arc::new(MemoryStore::new());
+    let (mut signer, service, _) = lost_with_an_app_in(world, notes(), store.clone()).await;
+    // The declaration reads the backup twice before it enrolls.
+    let added = revoked_after_reads(world, 2);
+    let recovered = signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    assert_eq!(service.identity_doc().unwrap().hash(), recovered.hash());
+    assert!(!service.kept_app_ids().contains(&added));
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    (signer, service, store, added)
+}
+
+#[tokio::test]
+async fn test_provider_loss_backup_revokes_what_its_own_check_held_apart() {
+    // The backup of the recovery's version, sealed before the check that reads the one there,
+    // is sealed again once that check holds a removed App ID apart, and the backup written
+    // revokes it (Dispatch spec 12.8; wire 3.13).
+    let world = World::new();
+    let (signer, _, store, added) = recovered_holding_apart(&world).await;
+    let backup = world.backup();
+    assert_eq!(
+        backup.identity_doc().hash(),
+        signer.identity_doc().unwrap().unwrap().hash()
+    );
+    assert!(backup.revoked_apps().contains(&added));
+    let (tombstones, withheld) = kept_removals(&world, &store);
+    assert!(!tombstones.contains(&added));
+    assert_eq!(withheld, [added]);
+}
+
+#[tokio::test]
+async fn test_provider_loss_held_apart_stays_apart_once_signing_again() {
+    // Once the recovery has ended, the check before an ordinary version's backup reads the
+    // install's own backup, which revokes the App ID held apart: it stays apart, never also
+    // a tombstone, and every backup revokes it (Dispatch spec 12.6 step 1, 12.8; wire 3.13).
+    let world = World::new();
+    let (mut signer, service, store, added) = recovered_holding_apart(&world).await;
+    signs_again(&world, &mut signer, &service).await;
+    signs_again(&world, &mut signer, &service).await;
+    let (tombstones, withheld) = kept_removals(&world, &store);
+    assert!(!tombstones.contains(&added));
+    assert_eq!(withheld, [added]);
+    assert!(world.backup().revoked_apps().contains(&added));
+}
+
+#[tokio::test]
+async fn test_provider_loss_backup_retried_revokes_what_was_held_apart_meanwhile() {
+    // The write of the recovery's backup fails. Before it is retried, a declaration at
+    // another service reads a backup showing a removed App ID, holds it apart, and stops at
+    // its next read. The retry seals the backup again, and the one written revokes it
+    // (Dispatch spec 12.8; wire 3.13).
+    use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let (mut signer, service, router) = lost_with_an_app_in(&world, notes(), store.clone()).await;
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    let failed = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+    assert!(
+        matches!(failed, Err(SignerError::Homeserver(_))),
+        "{failed:?}"
+    );
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let added = [0x0d; 16];
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        backup_revoking(&world, &world.backup(), added),
+    );
+    let homeserver = Arc::clone(&world.homeserver);
+    *world.homeserver.after_get.lock().unwrap() = Some((
+        SIGNER_BACKUP_PATH.to_owned(),
+        1,
+        Box::new(move || {
+            *homeserver.failing_read_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+        }),
+    ));
+    service_on(&world, &router, THIRD_ORIGIN, 0x6e);
+    let failed = signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await;
+    assert!(
+        matches!(failed, Err(SignerError::Homeserver(_))),
+        "{failed:?}"
+    );
+    assert_eq!(kept_removals(&world, &store).1, [added]);
+    *world.homeserver.failing_read_path.lock().unwrap() = None;
+    signer.resume().await.unwrap();
+    let recovered = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(service.identity_doc().unwrap().hash(), recovered.hash());
+    let backup = world.backup();
+    assert_eq!(backup.identity_doc().hash(), recovered.hash());
+    assert!(backup.revoked_apps().contains(&added));
+}
+
+#[tokio::test]
+async fn test_provider_loss_held_apart_once_its_backup_was_written_stays_revoked() {
+    // The recovery's backup is written and its delivery goes unanswered. A declaration at
+    // another service reads a backup there showing a removed App ID, holds it apart, and
+    // stops at its next read; the delivery then lands. The backup that showed it stays,
+    // and the next one written revokes it too (Dispatch spec 12.8; wire 3.13).
+    use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let (mut signer, service, router) = lost_with_an_app_in(&world, notes(), store.clone()).await;
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    let added = [0x0d; 16];
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        backup_revoking(&world, &world.backup(), added),
+    );
+    let homeserver = Arc::clone(&world.homeserver);
+    *world.homeserver.after_get.lock().unwrap() = Some((
+        SIGNER_BACKUP_PATH.to_owned(),
+        1,
+        Box::new(move || {
+            *homeserver.failing_read_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+        }),
+    ));
+    service_on(&world, &router, THIRD_ORIGIN, 0x6e);
+    signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    assert_eq!(kept_removals(&world, &store).1, [added]);
+    *world.homeserver.failing_read_path.lock().unwrap() = None;
+    signer.resume().await.unwrap();
+    let recovered = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(service.identity_doc().unwrap().hash(), recovered.hash());
+    let backup = world.backup();
+    assert_eq!(backup.identity_doc().hash(), recovered.hash());
+    assert!(backup.revoked_apps().contains(&added));
+    signs_again(&world, &mut signer, &service).await;
+    assert!(world.backup().revoked_apps().contains(&added));
+}

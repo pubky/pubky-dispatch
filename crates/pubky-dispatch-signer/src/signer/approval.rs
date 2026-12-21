@@ -350,13 +350,7 @@ impl Signer {
         let knows = |scope: &str| self.env.protocols.knows_scope(scope);
         // A removal held apart from the tombstones is never approved again either (Dispatch
         // spec 12.2).
-        let revoked: Vec<[u8; 16]> = self
-            .state
-            .tombstones
-            .iter()
-            .chain(&self.state.withheld_removals)
-            .copied()
-            .collect();
+        let revoked: Vec<[u8; 16]> = self.state.revoked().copied().collect();
         let view = SignerView {
             revoked: &revoked,
             identity: &doc,

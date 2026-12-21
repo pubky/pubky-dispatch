@@ -3972,3 +3972,39 @@ async fn test_hand_over_homeserver_conflict_leaves_a_newer_own_backup_behind() {
     assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH).unwrap(), backup);
     assert_eq!(world.sent_docs().len(), sent);
 }
+
+#[tokio::test]
+async fn test_hand_over_carries_an_app_id_held_apart() {
+    // The old signer's records hold apart an App ID a recovery couldn't refuse. The hand-over
+    // revokes it with the rest, so the new signer keeps it revoked for good and its backup
+    // revokes it too (Dispatch spec 12.2; wire 3.12, 3.13).
+    let world = World::new();
+    let s = setup(&world).await;
+    drop(s.old);
+    let held_apart = [0x0d; 16];
+    let ns = signer_namespace(&IdentityKey::from_secret(SECRET).public());
+    let mut records: serde_json::Value =
+        serde_json::from_slice(&s.old_store.get(&ns, b"state").unwrap().unwrap()).unwrap();
+    records["withheld_removals"] = json!([held_apart]);
+    let mut batch = WriteBatch::new();
+    batch
+        .put(&ns, b"state", serde_json::to_vec(&records).unwrap())
+        .unwrap();
+    s.old_store.commit(batch).unwrap();
+    let mut old = Signer::open(world.env(s.old_store.clone()), world.keyring())
+        .await
+        .unwrap();
+    old.hand_over_to(s.target.cert.app_id(), confirmed())
+        .await
+        .unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let new = Signer::receive_hand_over(world.env(store.clone()), &s.target, empty_vault())
+        .await
+        .unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    let records: serde_json::Value =
+        serde_json::from_slice(&store.get(&ns, b"state").unwrap().unwrap()).unwrap();
+    let tombstones: Vec<[u8; 16]> = serde_json::from_value(records["tombstones"].clone()).unwrap();
+    assert!(tombstones.contains(&held_apart));
+    assert!(world.backup().revoked_apps().contains(&held_apart));
+}
