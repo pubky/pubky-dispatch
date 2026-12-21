@@ -11435,6 +11435,38 @@ async fn test_loss_at_the_list_step_after_a_key_change_is_followed_and_the_read_
 }
 
 #[tokio::test]
+async fn test_loss_after_a_key_change_switched_registers_before_its_upload() {
+    // Reopened with the key change's move switched but not registered, the app finishes
+    // the move, its directory check and re-registration, before the loss writes anything
+    // at the new generation (Dispatch spec 12.5 step 3; wire 7.4.14).
+    use crate::app::RecoveryStep;
+    use crate::app::provider::{MoveRecord, MoveStep, keys};
+    let (lost, mut app, changed) =
+        loss_interrupted_then_key_changed(RecoveryStep::Upload, false, |lost| {
+            lost.next.fail_next(Fault::LoseAnswer {
+                path: "recovery/upload".into(),
+            });
+        })
+        .await;
+    changed.fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.receive(None).await.is_err());
+    let store = Arc::clone(app.env.store.store());
+    drop(app);
+    let mut app = load_loss(&lost, store).await.unwrap();
+    let held = app.reader().get::<MoveRecord>(keys::MOVE).await.unwrap();
+    assert_eq!(held.map(|mv| mv.step), Some(MoveStep::Switched));
+    let start = lost.router.log().len();
+    app.receive(None)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+    let log = lost.router.log().split_off(start);
+    let at = |path: &str| log.iter().position(|line| line.contains(path));
+    let (directory, upload) = (at("/directory"), at("/recovery/upload"));
+    assert!(directory.is_some() && upload.is_some(), "{log:#?}");
+    assert!(directory < upload, "{log:#?}");
+}
+
+#[tokio::test]
 async fn test_loss_resend_interrupted_finishes_after_a_key_change() {
     use crate::app::RecoveryStep;
     let (lost, _app) =

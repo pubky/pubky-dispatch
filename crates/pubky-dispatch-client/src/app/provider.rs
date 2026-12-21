@@ -804,7 +804,15 @@ impl App {
         let mut followed = None;
         let mut passes_ran_out = true;
         for _ in 0..FOLLOW_PASSES {
-            if let Some(loss) = self.loss_record().await?
+            // A move that already switched finishes first: the app follows the next
+            // generation, whose re-registration, with its directory check, goes before any
+            // write of a loss there (Dispatch spec 12.5 step 3; wire 7.4.14).
+            let switched = reader
+                .get::<MoveRecord>(keys::MOVE)
+                .await?
+                .is_some_and(|mv| mv.step >= MoveStep::Switched);
+            if !switched
+                && let Some(loss) = self.loss_record().await?
                 && !loss.done()
                 && self.run_loss(loss).await?
             {
