@@ -128,7 +128,7 @@ impl App {
     ///
     /// A protocol may resume after a clean restore without asking its user about messages
     /// that may be lost; whether it does is the protocol's. The verdict goes when the
-    /// restore's reconcile mode ends with its key check done.
+    /// restore's reconcile mode ends with its checks done.
     pub fn restore_held_cursor(&self) -> Option<HeldCursor> {
         let check = self.state.restore_cursor?;
         let verdict = check.verdict?;

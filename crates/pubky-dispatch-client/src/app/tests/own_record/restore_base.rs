@@ -2213,3 +2213,51 @@ async fn test_restore_key_check_runs_again_when_unverified_entry_later_verifies(
     assert_eq!(restored.restore_question(), vec![2]);
     assert!(restored.state.receive_keys.contains_key(&3));
 }
+
+#[tokio::test]
+async fn test_restore_end_for_a_protocol_waits_for_the_key_check() {
+    // The first read after the restore found the own directory entry unverified, so the
+    // key check is still to run and nothing is asked yet: the protocol's call is refused for
+    // now, and the key check at a later read asks about the registration since the backup
+    // (Dispatch spec 3.6 "After a restore", 12.4 step 2.4).
+    let w = World::new();
+    let (app, backup) = backed_up(&w).await;
+    let id = app.app_id();
+    let cert = app.cert().clone();
+    drop(app);
+    let newer_key = pubky_dispatch_core::keys::ReceiveKey::generate(2).unwrap();
+    let newer_rec = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
+        &app_keys("wallet"),
+        &cert,
+        pubky_dispatch_core::records::ReceiveKeyBody::new(&cert, &newer_key),
+    )
+    .unwrap();
+    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = Some(newer_rec.signed().clone());
+    let saved_key = unverifiable_entry(&w, id);
+    let mut restored = restored_publishing(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert!(!restored.state.restore.as_ref().unwrap().key_checked);
+    assert!(restored.restore_question().is_empty());
+    let error = restored.end_reconcile_for(PROTO).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::NotNow(_))),
+        "{error:?}"
+    );
+    assert!(restored.reconcile_mode());
+
+    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = saved_key;
+    w.clock.advance_ms(1_000);
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.restore_question(), vec![2]);
+    assert!(matches!(
+        restored.end_reconcile_for(PROTO).await,
+        Err(AppError::Refused(Refusal::RestoreQuestionOpen))
+    ));
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(restored.end_reconcile_for(PROTO).await.unwrap());
+    assert!(!restored.reconcile_mode());
+    assert!(restored.state.restore.is_none());
+}

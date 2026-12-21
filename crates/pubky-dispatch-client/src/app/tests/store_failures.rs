@@ -9,7 +9,8 @@ use std::sync::Mutex;
 use super::*;
 use crate::app::{
     AppBackup, AppError, AppEvent, BackupRefusal, DeferCustody, Need, ParkReason, Peeked,
-    ProtocolLayer, RETRY_EVENT_READS, ReceiveContext, RestoreContext, StoreFailure,
+    ProtocolLayer, RETRY_EVENT_READS, ReceiveContext, Refusal, RestoreContext, StoreFailure,
+    UserConfirmed,
 };
 use crate::error::StoreError;
 use crate::store::{Fault as StoreFault, FaultStore, MAX_BATCH_BYTES, MAX_VALUE_BYTES};
@@ -3474,15 +3475,11 @@ async fn test_certificate_adoption_unknown_save_reloads_exact_record() {
     assert!(app.state.pending_record.is_none());
 }
 
-#[tokio::test]
-async fn test_restore_cutoff_registration_store_failure_keeps_own_key_n_and_key_current_false() {
-    // Regression test for the `holds_listed` post-cutoff branch in `check_key_after_restore`:
-    // if the store fails when committing `key_registered(n)` after the service already accepted
-    // the fresh key `n = 4` above cutoff `highest_n = 3`, the next `receive()` must recover
-    // `own_key_n = Some(4)` and `key_current = Some(false)` instead of falling into the generic
-    // branch with `own_key_n = Some(n_floor + 1)` and `key_current = Some(true)` (Dispatch spec
-    // 3.6, 12.4; Dispatch wire 6.2).
-    let w = World::new();
+/// A restore whose key was cut off by a scope-removing renewal, stopped by a store failure
+/// right after the service accepted its fresh key `n = 4`: the store holds the restore's key
+/// check done with no `own_key_n` yet, the registrations `n = 1..3` since the backup still to
+/// meet in the feed (Dispatch spec 3.6, 12.4; Dispatch wire 6.2).
+async fn cut_off_mid_restore(w: &World) -> (App, Arc<MemoryStore>, [u8; 16]) {
     let request = w.approve(&app_keys("wallet"), &["sample-a", "sample-b"]);
     let mut wallet = App::join(w.env(), w.protocol.clone(), World::config(), request)
         .await
@@ -3501,7 +3498,7 @@ async fn test_restore_cutoff_registration_store_failure_keeps_own_key_n_and_key_
     // the old cert so the service cuts off receive key `n = 3` (`current: None, highest_n: 3`).
     w.clock.advance_ms(1_000);
     let old_cert = wallet.cert().clone();
-    let renewed = super::flows::renew_listed(&w, &wallet);
+    let renewed = super::flows::renew_listed(w, &wallet);
     let until = w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
     w.next_doc(|body| {
         body.renewed
@@ -3567,6 +3564,19 @@ async fn test_restore_cutoff_registration_store_failure_keeps_own_key_n_and_key_
     // the store holds the pre-register deferred state (`key_checked = true, own_key_n = None,
     // key_current = Some(false)`), and `restored` is marked for reload.
     assert!(restored.reload);
+    (restored, inner, me)
+}
+
+#[tokio::test]
+async fn test_restore_cutoff_registration_store_failure_keeps_own_key_n_and_key_current_false() {
+    // Regression test for the `holds_listed` post-cutoff branch in `check_key_after_restore`:
+    // if the store fails when committing `key_registered(n)` after the service already accepted
+    // the fresh key `n = 4` above cutoff `highest_n = 3`, the next `receive()` must recover
+    // `own_key_n = Some(4)` and `key_current = Some(false)` instead of falling into the generic
+    // branch with `own_key_n = Some(n_floor + 1)` and `key_current = Some(true)` (Dispatch spec
+    // 3.6, 12.4; Dispatch wire 6.2).
+    let w = World::new();
+    let (mut restored, inner, me) = cut_off_mid_restore(&w).await;
     let reloaded = App::load(
         w.env_on(inner.clone()),
         Arc::new(SampleProtocol::default()),
@@ -3590,4 +3600,73 @@ async fn test_restore_cutoff_registration_store_failure_keeps_own_key_n_and_key_
     assert_eq!(done.key_current, Some(false));
     assert!(restored.state.receive_keys.contains_key(&4));
     assert_eq!(restored.restore_question(), vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn test_restore_cut_off_key_ending_reconcile_keeps_the_restore_rule() {
+    // The key check is done, but the fresh key it registers isn't noted yet (`own_key_n`
+    // none): the restore isn't checked, so the protocol's call is refused for now, and the
+    // user's end of reconcile mode keeps the restore's rule, so the registrations since the
+    // backup the next read meets are asked about, never a compromise (Dispatch spec 3.6,
+    // 12.4).
+    let w = World::new();
+    let (restored, inner, me) = cut_off_mid_restore(&w).await;
+    drop(restored);
+    let mut app = App::load(
+        w.env_on(inner.clone()),
+        Arc::new(SampleProtocol::default()),
+        World::config(),
+        me,
+    )
+    .await
+    .unwrap();
+    // Held by the key check alone, as once a page was read since the restore.
+    let mut tx = app.tx().unwrap();
+    tx.delete(crate::app::state::key::RESTORE_PAGE).unwrap();
+    app.commit(tx).await.unwrap();
+    app.state.restore_page_owed = false;
+    let error = app.end_reconcile_for("sample").await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::NotNow(_))),
+        "{error:?}"
+    );
+    assert!(app.reconcile_mode());
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!app.reconcile_mode());
+    assert!(app.state.restore.is_some());
+    app.receive(None).await.unwrap();
+    assert!(app.alarm().is_none(), "alarm: {:?}", app.alarm());
+    assert_eq!(app.state.restore.as_ref().unwrap().own_key_n, Some(4));
+    assert_eq!(app.restore_question(), vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn test_restore_end_reconcile_store_failure_keeps_reconcile_mode() {
+    // The commit that ends reconcile mode fails: the app answers as the store holds it,
+    // still in reconcile mode, until a commit that ends it is done.
+    let w = World::new();
+    let app = w.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
+    let mut restored = App::restore(
+        w.env_on(store.clone()),
+        w.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    store.fail_put_once(crate::app::state::key::RESTORE.as_bytes());
+    assert!(matches!(
+        restored.end_reconcile(UserConfirmed::new()).await,
+        Err(AppError::Store(StoreError::Unavailable))
+    ));
+    assert!(restored.reconcile_mode());
+    assert!(restored.may_attempt(false).is_err());
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!restored.reconcile_mode());
 }

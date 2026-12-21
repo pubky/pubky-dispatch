@@ -1040,6 +1040,34 @@ async fn test_holds_claim_while_held_back_and_released() {
 }
 
 #[tokio::test]
+async fn test_holds_claim_released_again_unchanged_after_a_hold() {
+    // A released claim is withheld while an alarm about the Dispatch is held, and still held;
+    // once the alarm is cleared and a delivery confirms the Dispatch, the signer releases
+    // exactly the same claim again (Dispatch wire 3.10.1).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let first = signer.identity_doc().unwrap().unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let released = signer.approve(review).await.unwrap();
+    world.dispatch.deliver_identity(&first).unwrap();
+    let error = signer.set_record_max_age(Some(86_400)).await.unwrap_err();
+    let SignerError::Alarm(alert) = error else {
+        panic!("{error:?}")
+    };
+    assert!(signer.approved(&released.request).unwrap().is_none());
+    assert!(signer.holds_claim(&released.request).unwrap());
+    signer
+        .clear_alert(&occurrence(&signer, &alert))
+        .await
+        .unwrap();
+    assert_eq!(
+        signer.approved(&released.request).unwrap().as_ref(),
+        Some(&released)
+    );
+}
+
+#[tokio::test]
 async fn test_holds_claim_none_unknown_or_delivered() {
     let world = World::new();
     let (mut signer, _) = world.enrolled().await;
@@ -1311,26 +1339,93 @@ async fn test_approval_withholds_renewal_claim_after_removal_delivery_fails() {
     assert!(reopened.approved(&issued.request).unwrap().is_none());
 }
 
+/// Neither `signer` nor the records in `store`, opened again, release or hold a claim for
+/// `request`.
+async fn holds_no_claim(
+    world: &World,
+    signer: Signer,
+    store: std::sync::Arc<pubky_dispatch_client::store::MemoryStore>,
+    request: &[u8; 32],
+) {
+    assert!(signer.approved(request).unwrap().is_none());
+    assert!(!signer.holds_claim(request).unwrap());
+    drop(signer);
+    let signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    assert!(signer.approved(request).unwrap().is_none());
+    assert!(!signer.holds_claim(request).unwrap());
+}
+
 #[tokio::test]
-async fn test_approval_claim_is_held_while_another_install_signs() {
+async fn test_approval_claim_is_dropped_once_another_install_signs() {
+    // Another install's newer version, still listing the app: this install never signs or
+    // releases again in these records, so it holds no claim either (Dispatch spec 4.3;
+    // Dispatch wire 3.10.1).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     let review = signer.review(&app.request, &app.auth).unwrap();
     let approved = signer.approve(review).await.unwrap();
     let newest = signer.identity_doc().unwrap().unwrap();
-    world
-        .dispatch
-        .deliver_identity(&world.other_install_version(&newest, [7; 16]))
-        .unwrap();
-    signer.set_record_max_age(Some(86_400)).await.unwrap_err();
-    assert!(signer.approved(&approved.request).unwrap().is_none());
+    let theirs = world.other_install_version(&newest, [7; 16]);
+    assert!(theirs.listed_cert(&approved.app_id).is_some());
+    world.dispatch.deliver_identity(&theirs).unwrap();
+    assert_eq!(
+        signer.set_record_max_age(Some(86_400)).await.unwrap_err(),
+        SignerError::NotNamed { install: [7; 16] }
+    );
+    holds_no_claim(&world, signer, store, &approved.request).await;
 }
 
 #[tokio::test]
-async fn test_approval_claim_is_held_while_the_records_are_behind() {
+async fn test_approval_claim_is_dropped_once_another_installs_backup_takes_over() {
+    // Another install's backup at the next version, not delivered: this install stops with
+    // its own newest version kept, which still lists the app, and holds no claim (Dispatch
+    // spec 4.3; Dispatch wire 3.10.1, 3.13).
+    use pubky_dispatch_core::keys::IdentityKey;
+    use pubky_dispatch_core::records::{SIGNER_BACKUP_PATH, SignerBackup, SignerRecords};
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let approved = signer.approve(review).await.unwrap();
+    let newest = signer.identity_doc().unwrap().unwrap();
+    let theirs = world.other_install_version(&newest, [7; 16]);
+    let held = world.backup();
+    let records = SignerRecords::new(
+        IdentityKey::from_secret(world.key.secret_bytes()),
+        theirs,
+        held.account_created(),
+        held.revoked_apps(),
+        held.certs(),
+        *held.limits(),
+        held.bundle_parts(),
+        Some(newest.hash()),
+    )
+    .unwrap();
+    let backup = SignerBackup::seal(&world.key, &records).unwrap();
+    world
+        .homeserver
+        .set(SIGNER_BACKUP_PATH, serde_json::to_vec(&backup).unwrap());
+    assert_eq!(
+        signer.set_record_max_age(Some(86_400)).await.unwrap_err(),
+        SignerError::NotNamed { install: [7; 16] }
+    );
+    assert_eq!(
+        signer.identity_doc().unwrap().unwrap().signed(),
+        newest.signed()
+    );
+    holds_no_claim(&world, signer, store, &approved.request).await;
+}
+
+#[tokio::test]
+async fn test_approval_claim_is_dropped_once_the_records_are_behind() {
+    // A newer version of this install's own: nothing is signed or released in these records
+    // until a restore replaces them, without their claims, so none is held (Dispatch spec
+    // 4.3, 12.8; Dispatch wire 3.10.1).
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     let review = signer.review(&app.request, &app.auth).unwrap();
     let approved = signer.approve(review).await.unwrap();
@@ -1346,7 +1441,7 @@ async fn test_approval_claim_is_held_while_the_records_are_behind() {
         matches!(error, SignerError::Refused(Refusal::RecordsBehind { .. })),
         "{error:?}"
     );
-    assert!(signer.approved(&approved.request).unwrap().is_none());
+    holds_no_claim(&world, signer, store, &approved.request).await;
 }
 
 #[tokio::test]
