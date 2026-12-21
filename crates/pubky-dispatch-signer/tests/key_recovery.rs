@@ -6542,3 +6542,83 @@ async fn test_key_recovery_in_place_keeps_its_version_while_the_answer_doesnt_ve
     let next = signer.set_record_max_age(Some(60)).await.unwrap();
     assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
 }
+
+/// An enrolled install whose records hold apart the App ID returned, as a recovery that
+/// couldn't refuse it leaves them, over a backup that doesn't revoke it.
+async fn holding_apart(world: &World) -> (Arc<MemoryStore>, [u8; 16]) {
+    let (signer, store) = world.enrolled().await;
+    drop(signer);
+    let held_apart = [0x0d; 16];
+    edit_state(world, &store, |state| {
+        state["withheld_removals"] = serde_json::json!([held_apart]);
+    });
+    assert!(!world.backup().revoked_apps().contains(&held_apart));
+    (store, held_apart)
+}
+
+/// The tombstones in the stored records of `store`.
+fn stored_tombstones(world: &World, store: &MemoryStore) -> Vec<[u8; 16]> {
+    let ns = signer_namespace(&world.key.public());
+    let state: serde_json::Value =
+        serde_json::from_slice(&store.get(&ns, b"state").unwrap().unwrap()).unwrap();
+    serde_json::from_value(state["tombstones"].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn test_key_recovery_restore_in_place_keeps_an_app_id_held_apart() {
+    // A restore in place takes the App ID the records hold apart as revoked for good, as it
+    // takes the records' tombstones (Dispatch spec 12.2, 12.8; wire 3.13).
+    let world = World::new();
+    let (store, held_apart) = holding_apart(&world).await;
+    let mut signer = Signer::open(world.env(store.clone()), world.keyring())
+        .await
+        .unwrap();
+    signer.restore(confirmed()).await.unwrap();
+    assert!(stored_tombstones(&world, &store).contains(&held_apart));
+}
+
+#[tokio::test]
+async fn test_key_recovery_in_place_keeps_an_app_id_held_apart() {
+    // A recovery with the key alone in place shows, and keeps, the App ID the records hold
+    // apart among those revoked (Dispatch spec 12.2, 12.8).
+    let world = World::new();
+    let (store, held_apart) = holding_apart(&world).await;
+    let mut signer = Signer::open(world.env(store.clone()), world.keyring())
+        .await
+        .unwrap();
+    let shown = signer.survey_key_recovery().await.unwrap();
+    assert!(shown.revoked.contains(&held_apart));
+    signer
+        .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+        .await
+        .unwrap();
+    assert!(stored_tombstones(&world, &store).contains(&held_apart));
+}
+
+#[tokio::test]
+async fn test_key_recovery_over_unusable_records_keeps_an_app_id_held_apart() {
+    // Over records that no longer read and no backup, a recovery with the key alone still
+    // keeps the App ID they hold apart (Dispatch spec 12.2, 12.8).
+    let world = World::new();
+    let (store, held_apart) = holding_apart(&world).await;
+    edit_state(&world, &store, |state| {
+        state["newest"]["account"] = serde_json::Value::Null;
+    });
+    world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH);
+    let shown = survey(&world, &store).await.unwrap();
+    assert!(shown.revoked.contains(&held_apart));
+    Box::pin(Signer::restore_over_unusable(
+        world.env(store.clone()),
+        world.keyring(),
+        RecordsDiscarded::shown_and_confirmed()
+            .and_key_recovery(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[])),
+    ))
+    .await
+    .unwrap();
+    assert!(stored_tombstones(&world, &store).contains(&held_apart));
+}
