@@ -865,14 +865,19 @@ Example (`documents.json` `approval`, the wallet's at data epoch 2, its signed m
 
 This is an optional transport for the signed claim in 3.10. It adds no Dispatch service endpoint.
 The signer must already have a Homeserver account. Use a shared-secret `signin_grant` with
-one explicit `secret` and one explicit `relay`. The link carries the claim pair
-in 3.10, `x-pubky-dispatch-request` (base64url without padding of the signed app request JSON
+one explicit `secret` and one explicit `relay`. The link uses `pubkyauth` or `pubkyring`,
+the host `signin_grant`, no user information, port or fragment, and an empty path or `/`.
+Check any proposed Dispatch origin against the local operator's port policy (7.1).
+The link carries the claim pair in 3.10, `x-pubky-dispatch-request` (base64url without
+padding of the signed app request JSON
 in 3.9) and optionally `x-pubky-dispatch-origin` (the proposed Dispatch origin). Append these
 to the original grant link once. Refuse repeated parameters, empty required values, a missing
 or malformed 32-byte secret, and a relay other than an absolute HTTP(S) URL with a host and
 a path ending in `/inbox` or `/inbox/`. The relay stores messages on POST, retains them
 across GETs and supports DELETE and acknowledgment status. A synchronous link endpoint
-does not suffice.
+does not suffice. A host can resolve the relay name and port before sending. Keep the
+method, scheme and channel path unchanged. Send no query or fragment. Disable redirects
+and check the response against the prepared destination.
 
 Before approving or publishing, the signer checks the grant link, including any expected
 signer (`spk`), the binding to the signed request (3.9), the origin and the protocol's terms.
@@ -900,7 +905,8 @@ Reject a box over 1,048,576 bytes as an invalid claim. Insufficient relay capaci
 delivery error. Check capacity before posting. A single box and grant
 need two slots. A split box needs `count + 2` for pieces, index and grant. A 100-slot quota
 allows at most 98 pieces (200,704 bytes) when empty. The full format needs 514 free slots.
-Other senders can share this quota. There is no reservation.
+Retrying on the same channels refreshes the stored messages in place. The quota check
+does not measure current occupancy. Other senders can share the quota. There is no reservation.
 
 **Delivery and retry.** Limit the time from the first POST through the grant, including time
 asleep. Each message expires separately. Leave time to read the first piece, for example
@@ -940,10 +946,11 @@ Bound each response to its expected length while streaming and require that exac
 Stop remaining reads on failure. Concatenate in order and check the digest before opening
 the result as a signed claim. Never interpret the result as another index.
 
-A timed-out read (including 408) is pending. A piece may be missing or expired. Honor the
-same backoff as for sending. A retry can read stored messages again without another grant
-but cannot recreate an expired piece. Missing, mixed or expired pieces cannot complete
-approval. Keep the link in protected storage until acknowledgment, expiry or abandonment.
+A timed-out read (including 408) is pending. A 404 on GET is a relay error. A piece
+may be missing or expired. Honor the same backoff as for sending. A retry can read stored
+messages again without another grant but cannot recreate an expired piece. Missing, mixed
+or expired pieces cannot complete approval. Keep the link in protected storage until
+acknowledgment, expiry or abandonment.
 
 Check the signed claim against the authenticated issuer and original request (3.10).
 Only after durable acceptance, acknowledge the single message or delete the pieces first
