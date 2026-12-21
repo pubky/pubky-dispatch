@@ -1357,6 +1357,38 @@ async fn test_erasure_records_behind_its_own_clone_keeps_it_and_sends_nothing() 
 }
 
 #[tokio::test]
+async fn test_erasure_records_behind_with_the_erasure_kept_holds_no_claim() {
+    // An approval's claim is undelivered when an erasure starts and its request is in doubt;
+    // a clone then delivers: records behind, the erasure kept. These records never release
+    // again, so they hold no claim, opened again included (Dispatch spec 4.3; Dispatch wire
+    // 3.10.1).
+    let world = World::new();
+    let (mut signer, _, store) = with_an_app(&world).await;
+    let app = App::new(&["notes"], None, [10; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let request = signer.approve(review).await.unwrap().request;
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/erase".into(),
+        after: 0,
+    });
+    signer.close_account(confirmed()).await.unwrap_err();
+    assert!(signer.holds_claim(&request).unwrap());
+    a_clone_delivers_and_backs_up(&world, &signer);
+    assert!(matches!(
+        signer.resume().await.unwrap_err(),
+        SignerError::Refused(Refusal::RecordsBehind { .. })
+    ));
+    assert_eq!(signer.status(), SignerStatus::Erasing);
+    assert!(signer.approved(&request).unwrap().is_none());
+    assert!(!signer.holds_claim(&request).unwrap());
+    drop(signer);
+    let signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    assert!(!signer.holds_claim(&request).unwrap());
+}
+
+#[tokio::test]
 async fn test_erasure_held_request_landing_after_a_clone_delivered_erases_nothing() {
     // A request is held on the way; a clone delivers: records behind, the erasure kept. The
     // held request then lands, naming the mark it followed: the Dispatch holds the clone's

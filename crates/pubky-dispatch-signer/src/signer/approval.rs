@@ -43,8 +43,10 @@
 //! 3. **Approve.** On the user's yes, call [`Signer::approve`]. When it fails, the approval may
 //!    still finish: call [`Signer::resume`] later, then [`Signer::approved`]. `approve` takes
 //!    the review. Save the original requests and [`AppReview::consent`] on this device.
-//!    If a successful resume leaves no claim, use [`ApprovalConsent::apply_to`] on a fresh
-//!    review before approving. On [`Refusal::ApprovalChanged`], obtain new user consent.
+//!    While `approved` gives `None` and [`Signer::holds_claim`] is true, the claim is held
+//!    back: keep the saved approval and resume later. If a successful resume leaves no claim
+//!    held, and the host recorded neither a delivery nor a grant attempt for the request, use
+//!    [`ApprovalConsent::apply_to`] on a fresh review before approving. On [`Refusal::ApprovalChanged`], obtain new user consent.
 //!    If the claim was already issued, deliver that claim and its original capabilities.
 //! 4. **Deliver the claim.** Once [`Signer::approve`] or [`Signer::approved`] returns an
 //!    [`ApprovedRequest`], deliver its `claim` bytes, exactly as given, to the auth request's
@@ -54,7 +56,10 @@
 //!    For inbox delivery (Dispatch wire 3.10.1), keep the sealed bytes. Before retrying,
 //!    resume the signer, then call [`Signer::approved`] with the saved request hash.
 //!    Repost those bytes only if consent is still valid and the
-//!    signer still releases the same claim and capabilities. Deliver the claim by itself: a
+//!    signer still releases the same claim and capabilities. While it withholds a claim it
+//!    still holds ([`Signer::holds_claim`]) and the host recorded that no POST for the
+//!    request was ever started, keep the bytes and the consent and wait for that release;
+//!    otherwise discard them and abandon the request (Dispatch wire 3.10.1). Deliver the claim by itself: a
 //!    companion-claims helper that also approves the grant approves the auth request's own
 //!    capabilities, the declined paths included. The grant is approved separately, at the
 //!    next step.
@@ -530,10 +535,13 @@ impl Signer {
     /// version is delivered, published, then answered (Dispatch wire 3.9).
     ///
     /// `None` for a request this signer holds no claim for, or whose version isn't the newest
-    /// published one listing its certificate; also while another install is the signer, and
-    /// after a rollback or an equivocation until a delivery to the Dispatch has succeeded again,
-    /// since the Dispatch may not hold that version ([`Signer::clear_alert`]).
-    /// A local revocation withholds the claim even while the published version lists the app.
+    /// published one listing its certificate; also after a rollback or an equivocation until
+    /// a delivery to the Dispatch has succeeded again, since the Dispatch may not hold that
+    /// version ([`Signer::clear_alert`]). The records hold a claim only while they can still
+    /// release it: once they cut the app off, a revocation asked for included, once another
+    /// install is the signer, or once they are behind a newer version of this install's own,
+    /// the claim is dropped, even while the newest version still lists the app, and only a
+    /// restore or a recovery, which holds no claim, ends the last two.
     /// [`Signer::holds_claim`] tells a held-back claim from none.
     ///
     /// # Errors
@@ -541,14 +549,10 @@ impl Signer {
     /// [`SignerError::StoredData`] when the stored newest document no longer verifies.
     pub fn approved(&self, request: &[u8; 32]) -> Result<Option<ApprovedRequest>> {
         self.check_owned_state()?;
-        let Some(held) = self.state.claims.iter().find(|c| &c.request == request) else {
+        let Some(held) = self.state.held_claim(request) else {
             return Ok(None);
         };
-        if self.cut_off(&held.app_id)
-            || self.state.dispatch_unconfirmed
-            || self.state.managed_by.is_some()
-            || self.state.records_behind.is_some()
-        {
+        if self.state.dispatch_unconfirmed {
             return Ok(None);
         }
         let published = self.state.newest.as_ref().is_some_and(|n| n.published);
@@ -567,12 +571,19 @@ impl Signer {
 
     /// Whether the records hold a signed claim for `request`, released or not: true from the
     /// approval's commit until the host reports it delivered ([`Signer::claim_delivered`]),
-    /// the records cut the app off, or they no longer hold the certificate it names, as after
-    /// a later renewal, a delivery that wasn't taken or a restore (Dispatch wire 3.10.1).
+    /// the records cut the app off, another install is the signer, the records are behind a
+    /// newer version of this install's own, or they no longer hold the certificate it names,
+    /// as after a later renewal, a delivery that wasn't taken or a restore. The records hold
+    /// a claim only while they can still release it, so this is never true of one that will
+    /// never be released (Dispatch wire 3.10.1).
     ///
     /// [`Signer::approved`] answers `None` both for a request with no claim and for one whose
     /// claim is held back; this tells them apart. A host resuming an approval waits for the
-    /// release while this is true. When it is false, these records hold no claim for the
+    /// release while this is true. It keeps a saved sealed claim and the consent only if it
+    /// recorded that no POST for the request was ever started, and posts the saved claim once
+    /// the signer releases exactly the same claim and capabilities again, while that consent
+    /// still stands; otherwise it discards them and abandons the request (Dispatch wire
+    /// 3.10.1). When it is false, these records hold no claim for the
     /// request. The host then approves it again, with the consent it saved, only while that
     /// consent still stands, the app isn't cut off, and the host recorded neither a delivery
     /// nor a grant attempt for the request; otherwise it starts from a new request or stops.
@@ -583,7 +594,7 @@ impl Signer {
     /// commit is unknown.
     pub fn holds_claim(&self, request: &[u8; 32]) -> Result<bool> {
         self.check_owned_state()?;
-        Ok(self.state.claims.iter().any(|c| &c.request == request))
+        Ok(self.state.held_claim(request).is_some())
     }
 
     /// The certificates the signer issued and keeps, verified: those of the newest version's

@@ -612,13 +612,30 @@ impl SignerState {
             || self.revoking.iter().any(|r| &r.app_id == app_id)
     }
 
-    /// Drop the claims of every app the records cut off, however it was cut off: a claim of
-    /// such an app is never released, so none is kept (Dispatch wire 3.10.1).
-    fn drop_cut_off_claims(&mut self) {
+    /// Whether these records hold `claim`: only while they can still release it. They never
+    /// release the claim of an app they cut off, however it was cut off, nor any claim once
+    /// another install manages them or they are behind a newer version of this install's own.
+    /// Neither of those two ends in place: only a restore or a recovery ends them, and it
+    /// builds new records, which hold no claim (Dispatch spec 4.3, 12.8; Dispatch wire 3.10.1).
+    /// A claim these records don't hold is neither released nor kept.
+    pub(crate) fn holds(&self, claim: &PendingClaim) -> bool {
+        self.managed_by.is_none() && self.records_behind.is_none() && !self.cut_off(&claim.app_id)
+    }
+
+    /// The claim these records hold for `request` ([`SignerState::holds`]), as loaded, before
+    /// any write has dropped the claims they no longer hold.
+    pub(crate) fn held_claim(&self, request: &[u8; 32]) -> Option<&PendingClaim> {
+        self.claims
+            .iter()
+            .find(|claim| &claim.request == request && self.holds(claim))
+    }
+
+    /// Drop every claim these records no longer hold ([`SignerState::holds`]).
+    fn drop_unheld_claims(&mut self) {
         let claims = std::mem::take(&mut self.claims);
         self.claims = claims
             .into_iter()
-            .filter(|claim| !self.cut_off(&claim.app_id))
+            .filter(|claim| self.holds(claim))
             .collect();
     }
 
@@ -626,7 +643,9 @@ impl SignerState {
     /// `renewed` entries, the claims of certificates it lists, and the untaken renewals of
     /// certificates it references: a version that wasn't delivered leaves none of its own
     /// behind, nor counts as a renewal the app left untaken. A declared recovery's base
-    /// counts as the newest version too, since the recovery's version is built on it.
+    /// counts as the newest version too, since the recovery's version is built on it. The
+    /// claims of records another install manages, or that are behind, are dropped at every
+    /// write whatever the versions list ([`SignerState::holds`]).
     pub(crate) fn prune_unreferenced(&mut self) -> Result<()> {
         let identity = self.identity;
         let docs: Vec<IdentityDoc> = self
@@ -1484,13 +1503,13 @@ struct StoredAlerts {
 /// Commit the records and the flow together, in one atomic write. Before writing, it numbers
 /// `state`'s alerts against the records it replaces, when they are the same install's, and
 /// so takes `state` by `&mut`: the caller keeps the state as written. Every write drops the
-/// claims of the apps the records cut off, whichever step cut them off.
+/// claims the records no longer hold ([`SignerState::holds`]), whichever step ended them.
 pub(crate) async fn save(
     store: &mut OwnedStoreHandle,
     state: &mut SignerState,
     flow: Option<&Flow>,
 ) -> Result<()> {
-    state.drop_cut_off_claims();
+    state.drop_unheld_claims();
     // Numbered against the records this write replaces, when they are this install's: an
     // alert they hold keeps its number, and the counter never goes below theirs, whatever
     // the state was built from. A later occurrence of an alert a host cleared can then never
