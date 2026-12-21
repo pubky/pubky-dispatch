@@ -895,6 +895,18 @@ impl SignerState {
             })
     }
 
+    /// Whether the removals held apart are in strictly ascending order and none is also a
+    /// tombstone.
+    fn withheld_removals_kept_apart(&self) -> bool {
+        self.withheld_removals
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+            && !self
+                .tombstones
+                .iter()
+                .any(|app| self.withheld_removals.binary_search(app).is_ok())
+    }
+
     /// Add `alert` unless it is held already.
     pub(crate) fn alert(&mut self, alert: Alert) {
         if !self.alerts.contains(&alert) {
@@ -1421,6 +1433,12 @@ pub(crate) async fn read(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Resul
             if !state.alerts_numbered() {
                 return Err(RecordsFault::Invariant("the stored alerts aren't numbered").into());
             }
+            if !state.withheld_removals_kept_apart() {
+                return Err(RecordsFault::Invariant(
+                    "the stored removals held apart aren't in order or are kept too",
+                )
+                .into());
+            }
             Ok(state)
         })
         .transpose();
@@ -1466,13 +1484,11 @@ pub(crate) async fn save(
     if !state.alerts_numbered() {
         return Err(RecordsFault::Invariant("the alerts to write aren't numbered").into());
     }
-    // The removals held apart are kept in order.
-    if state
-        .tombstones
-        .iter()
-        .any(|app| state.withheld_removals.binary_search(app).is_ok())
-    {
-        return Err(RecordsFault::Invariant("a removal is held apart and kept too").into());
+    if !state.withheld_removals_kept_apart() {
+        return Err(RecordsFault::Invariant(
+            "the removals held apart aren't in order or are kept too",
+        )
+        .into());
     }
     state.check_copies().map_err(|_| {
         RecordsFault::Invariant("the state to write contains an invalid signed copy")

@@ -2879,6 +2879,52 @@ async fn test_records_without_the_withheld_removals_are_refused() {
 }
 
 #[tokio::test]
+async fn test_records_withheld_removals_out_of_order_or_kept_too_are_refused() {
+    // The removals held apart are stored in strictly ascending order and apart from the
+    // tombstones. Records holding them out of order, twice, or also as tombstones are
+    // damaged: they don't read, and the stored bytes stay as they were.
+    let world = World::new();
+    let (signer, store) = world.enrolled().await;
+    drop(signer);
+    let original = snapshot(&world, &store);
+    let (low, high) = ([0x01; 16], [0x02; 16]);
+    let damages: [(serde_json::Value, serde_json::Value); 3] = [
+        (serde_json::json!([]), serde_json::json!([high, low])),
+        (serde_json::json!([]), serde_json::json!([low, low])),
+        (serde_json::json!([high]), serde_json::json!([low, high])),
+    ];
+    for (tombstones, withheld) in damages {
+        let damaged = change(&original, b"state", |s| {
+            s["tombstones"] = tombstones.clone();
+            s["withheld_removals"] = withheld.clone();
+        });
+        replace(&world, &store, &damaged);
+        let opened = Signer::open(world.env(store.clone()), world.keyring()).await;
+        assert!(
+            matches!(
+                opened,
+                Err(SignerError::Records(RecordsFault::Invariant(_)))
+            ),
+            "{:?}",
+            opened.err()
+        );
+        assert_eq!(snapshot(&world, &store), damaged);
+    }
+    // In order and apart, they read.
+    replace(
+        &world,
+        &store,
+        &change(&original, b"state", |s| {
+            s["tombstones"] = serde_json::json!([high]);
+            s["withheld_removals"] = serde_json::json!([low]);
+        }),
+    );
+    Signer::open(world.env(store.clone()), world.keyring())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn test_records_approval_refuses_an_app_id_held_apart() {
     // An App ID a recovery holds apart from the tombstones is refused at approval as a
     // tombstoned one is (Dispatch spec 12.2).
