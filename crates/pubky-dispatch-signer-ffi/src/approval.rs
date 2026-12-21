@@ -298,8 +298,10 @@ impl Signer {
     /// until they no longer hold the certificate it names (Dispatch wire 3.10.1).
     /// [`Signer::approved`] is `None` both for no claim and for a held-back one; a host
     /// resuming an approval waits for the release while this is true. When it is false, these
-    /// records hold no claim for the request, and the host approves it again, with the consent
-    /// it saved.
+    /// records hold no claim for the request. The host then approves it again, with the
+    /// consent it saved, only while that consent still stands, the app isn't cut off, and the
+    /// host recorded neither a delivery nor a grant attempt for the request; otherwise it
+    /// starts from a new request or stops.
     ///
     /// `request_hash` must be 32 bytes. A signer call, which waits its turn behind the call the
     /// signer is running: never awaited from inside a host callback of this signer

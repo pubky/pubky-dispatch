@@ -570,7 +570,9 @@ impl Signer {
     /// [`Signer::approved`] answers `None` both for a request with no claim and for one whose
     /// claim is held back; this tells them apart. A host resuming an approval waits for the
     /// release while this is true. When it is false, these records hold no claim for the
-    /// request, and the host approves it again, with the consent it saved.
+    /// request. The host then approves it again, with the consent it saved, only while that
+    /// consent still stands, the app isn't cut off, and the host recorded neither a delivery
+    /// nor a grant attempt for the request; otherwise it starts from a new request or stops.
     ///
     /// # Errors
     ///
