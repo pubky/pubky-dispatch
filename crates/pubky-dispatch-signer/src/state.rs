@@ -288,6 +288,11 @@ pub(crate) struct SignerState {
     /// A restore's backup write is owed: it raced another signer, so it is written once its
     /// delivery has won (Dispatch wire 3.13).
     pub(crate) backup_owed: bool,
+    /// Keeping the removals of a copy about to be written over changed the records after
+    /// the newest version's backup was sealed: that backup lacks them. The backup is sealed
+    /// again from the records and written before any copy is written over (Dispatch spec
+    /// 12.8). Set in the commit that keeps them, so no stop between the two loses it.
+    pub(crate) backup_behind: bool,
     /// The hand-over this install is making, until it takes effect or is aborted (Dispatch wire
     /// 3.12): it signs nothing for the identity but the abort meanwhile.
     pub(crate) handing_over: Option<HandingOver>,
@@ -600,6 +605,21 @@ pub(crate) struct PendingClaim {
 }
 
 impl SignerState {
+    /// Whether the records cut `app_id` off: a tombstone, or a revocation asked for.
+    pub(crate) fn cut_off(&self, app_id: &[u8; 16]) -> bool {
+        self.tombstones.contains(app_id) || self.revoking.iter().any(|r| &r.app_id == app_id)
+    }
+
+    /// Drop the claims of every app the records cut off, however it was cut off: a claim of
+    /// such an app is never released, so none is kept (Dispatch wire 3.10.1).
+    fn drop_cut_off_claims(&mut self) {
+        let claims = std::mem::take(&mut self.claims);
+        self.claims = claims
+            .into_iter()
+            .filter(|claim| !self.cut_off(&claim.app_id))
+            .collect();
+    }
+
     /// Keep only the certificates the newest version references, of its apps and its
     /// `renewed` entries, the claims of certificates it lists, and the untaken renewals of
     /// certificates it references: a version that wasn't delivered leaves none of its own
@@ -673,6 +693,7 @@ impl SignerState {
             grant_reminded: Vec::new(),
             deletion_checks: Vec::new(),
             backup_owed: false,
+            backup_behind: false,
             handing_over: None,
             taking_over: false,
             handed_over_to: None,
@@ -1460,12 +1481,14 @@ struct StoredAlerts {
 
 /// Commit the records and the flow together, in one atomic write. Before writing, it numbers
 /// `state`'s alerts against the records it replaces, when they are the same install's, and
-/// so takes `state` by `&mut`: the caller keeps the state as written.
+/// so takes `state` by `&mut`: the caller keeps the state as written. Every write drops the
+/// claims of the apps the records cut off, whichever step cut them off.
 pub(crate) async fn save(
     store: &mut OwnedStoreHandle,
     state: &mut SignerState,
     flow: Option<&Flow>,
 ) -> Result<()> {
+    state.drop_cut_off_claims();
     // Numbered against the records this write replaces, when they are this install's: an
     // alert they hold keeps its number, and the counter never goes below theirs, whatever
     // the state was built from. A later occurrence of an alert a host cleared can then never

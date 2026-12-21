@@ -534,6 +534,7 @@ impl Signer {
     /// after a rollback or an equivocation until a delivery to the Dispatch has succeeded again,
     /// since the Dispatch may not hold that version ([`Signer::clear_alert`]).
     /// A local revocation withholds the claim even while the published version lists the app.
+    /// [`Signer::holds_claim`] tells a held-back claim from none.
     ///
     /// # Errors
     ///
@@ -562,6 +563,27 @@ impl Signer {
             caps: held.caps.clone(),
             claim: held.plaintext.clone(),
         }))
+    }
+
+    /// Whether the records hold a signed claim for `request`, released or not: true from the
+    /// approval's commit until the host reports it delivered ([`Signer::claim_delivered`]),
+    /// the records cut the app off, or they no longer hold the certificate it names, as after
+    /// a later renewal, a delivery that wasn't taken or a restore (Dispatch wire 3.10.1).
+    ///
+    /// [`Signer::approved`] answers `None` both for a request with no claim and for one whose
+    /// claim is held back; this tells them apart. A host resuming an approval waits for the
+    /// release while this is true. When it is false, these records hold no claim for the
+    /// request. The host then approves it again, with the consent it saved, only while that
+    /// consent still stands, the app isn't cut off, and the host recorded neither a delivery
+    /// nor a grant attempt for the request; otherwise it starts from a new request or stops.
+    ///
+    /// # Errors
+    ///
+    /// The store's error when this install no longer owns the store or the outcome of its last
+    /// commit is unknown.
+    pub fn holds_claim(&self, request: &[u8; 32]) -> Result<bool> {
+        self.check_owned_state()?;
+        Ok(self.state.claims.iter().any(|c| &c.request == request))
     }
 
     /// The certificates the signer issued and keeps, verified: those of the newest version's

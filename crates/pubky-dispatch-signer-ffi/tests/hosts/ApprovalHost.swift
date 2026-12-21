@@ -62,6 +62,13 @@ func checkApproval() async {
                 verify(true, "short request hash is invalid input")
             }
 
+            do {
+                _ = try await signer.holdsClaim(requestHash: Data(count: 31))
+                check(false, "short request hash was accepted by holdsClaim")
+            } catch SignerFfiError.InvalidInput {
+                verify(true, "short request hash is invalid input for holdsClaim")
+            }
+
             let review = try await signer.review(request: fixture.request, auth: fixture.auth,
                                                  authSecret: fixture.authSecret)
             let summary = try review.summary()
@@ -169,9 +176,13 @@ func checkApproval() async {
 
             let held = try await signer.approved(requestHash: approved.request)
             verify(held == approved, "signer.approved returns the held claim")
+            verify(try await signer.holdsClaim(requestHash: approved.request),
+                   "signer.holdsClaim sees the held claim")
             try await signer.claimDelivered(requestHash: approved.request)
             verify(try await signer.approved(requestHash: approved.request) == nil,
                    "claim_delivered drops the held claim")
+            verify(try await signer.holdsClaim(requestHash: approved.request) == false,
+                   "claim_delivered leaves no claim held")
             try await signer.claimDelivered(requestHash: approved.request)
 
             let kept = try await signer.review(request: otherFixture.request, auth: otherFixture.auth,
@@ -187,7 +198,7 @@ func checkApproval() async {
                 verify(reason == "the signer is closed", "kept review approve is refused as closed")
             }
         }
-        check(completed == 19, "every approval check ran")
+        check(completed == 22, "every approval check ran")
     } catch {
         check(false, "unexpected signer approval failure")
     }
