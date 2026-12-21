@@ -3152,3 +3152,114 @@ async fn test_account_takeover_retried_after_a_key_change_moves_the_mark_to_the_
     assert_eq!(mark.created_at_ms, committed.created_at_ms);
     assert_eq!(mark.key, incoming);
 }
+
+/// An account requiring recovery activation, created by a takeover, beside an older
+/// unassociated mark restored from before it, on the service key the takeover replaced:
+/// the replay, the takeover, the older mark's bytes and creation, and the account's.
+async fn recovery_beside_an_older_mark_after_a_key_change()
+-> Option<(Replay, Enrollment, Vec<u8>, u64, u64)> {
+    let (mut replay, _, _, marked) = retained_lifetimes().await?;
+    let mark_path = replay
+        .key_dir()
+        .join("accounts")
+        .join("marks")
+        .join(key().id());
+    let older_mark = std::fs::read(&mark_path).unwrap();
+    let observation = discover(&replay, NOW + 4000).await;
+    let takeover = make_enrollment(
+        EnrollmentIntent::Takeover {
+            created: marked,
+            observation,
+        },
+        113,
+    );
+    let answer = replay
+        .service
+        .handle(enrollment_request(&takeover, NOW + 4000))
+        .await;
+    status(&answer, 200);
+    let current = parse_rfc3339(value(&answer)["created"].as_str().unwrap()).unwrap();
+    assert!(current > marked);
+    let committed = replay
+        .db
+        .store()
+        .lookup(&key().id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (committed.created_at_ms, committed.activation),
+        (
+            current,
+            pubky_dispatch_core::records::AccountActivation::Recovery
+        )
+    );
+    std::fs::write(&mark_path, &older_mark).unwrap();
+    replay.marks = MarkStore::open(replay.key_dir()).unwrap();
+    replay.change_service_key(pubky_dispatch::limits::Limits::default());
+    let MarkRead::Mark(mark) = replay.marks.read(&key().id()).await.unwrap() else {
+        panic!("readable mark");
+    };
+    assert_eq!(mark.created_at_ms, marked);
+    Some((replay, takeover, older_mark, marked, current))
+}
+
+/// The mark's file still holds `older_mark`, its key included, and reads with its creation.
+async fn older_mark_unchanged(replay: &Replay, older_mark: &[u8], older: u64) {
+    let mark_path = replay
+        .key_dir()
+        .join("accounts")
+        .join("marks")
+        .join(key().id());
+    let MarkRead::Mark(mark) = MarkStore::open(replay.key_dir())
+        .unwrap()
+        .read(&key().id())
+        .await
+        .unwrap()
+    else {
+        panic!("readable mark");
+    };
+    assert_eq!(mark.created_at_ms, older);
+    assert_eq!(std::fs::read(mark_path).unwrap(), older_mark);
+}
+
+#[tokio::test]
+async fn test_account_recovery_enrollment_after_a_key_change_leaves_an_older_mark() {
+    // Dispatch account binding 3.2, Dispatch wire 7.3 Table 3: an enrollment at the newer
+    // account never sets the older unassociated mark's key.
+    let Some((replay, _, older_mark, older, current)) =
+        recovery_beside_an_older_mark_after_a_key_change().await
+    else {
+        return;
+    };
+    let enrollment = make_enrollment(EnrollmentIntent::Existing { created: current }, 114);
+    replay.clock.set_wall_ms(NOW + 5000);
+    let answer = replay
+        .service
+        .handle(enrollment_request(&enrollment, NOW + 5000))
+        .await;
+    status(&answer, 200);
+    assert_eq!(value(&answer)["created"], rfc3339(current));
+    assert!(support::header_text(&answer, header::HEAD).is_none());
+    older_mark_unchanged(&replay, &older_mark, older).await;
+}
+
+#[tokio::test]
+async fn test_account_recovery_takeover_retry_after_a_key_change_leaves_an_older_mark() {
+    // Dispatch account binding 3.2, Dispatch wire 7.3 Table 3: a receipt retry at the newer
+    // account never sets the older unassociated mark's key.
+    let Some((replay, takeover, older_mark, older, current)) =
+        recovery_beside_an_older_mark_after_a_key_change().await
+    else {
+        return;
+    };
+    replay.clock.set_wall_ms(NOW + 5000);
+    let answer = replay
+        .service
+        .handle(enrollment_request(&takeover, NOW + 5000))
+        .await;
+    status(&answer, 200);
+    assert_eq!(value(&answer)["created"], rfc3339(current));
+    assert!(support::header_text(&answer, header::HEAD).is_none());
+    older_mark_unchanged(&replay, &older_mark, older).await;
+}
