@@ -637,9 +637,7 @@ impl Signer {
                 continue;
             };
             // An app cut off meanwhile, revoked or to be, is told of by its removal.
-            let cut_off = state.revoked().any(|kept| *kept == app.app_id)
-                || state.revoking.iter().any(|r| r.app_id == app.app_id);
-            if listed == app.cert || cut_off {
+            if listed == app.cert || state.cut_off(&app.app_id) {
                 continue;
             }
             // What the user asked, judged from the two certificates; an automatic renewal's

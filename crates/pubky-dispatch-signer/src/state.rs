@@ -605,9 +605,11 @@ pub(crate) struct PendingClaim {
 }
 
 impl SignerState {
-    /// Whether the records cut `app_id` off: a tombstone, or a revocation asked for.
+    /// Whether the records cut `app_id` off: revoked for good, a removal a recovery holds
+    /// apart included ([`SignerState::revoked`]), or a revocation asked for.
     pub(crate) fn cut_off(&self, app_id: &[u8; 16]) -> bool {
-        self.tombstones.contains(app_id) || self.revoking.iter().any(|r| &r.app_id == app_id)
+        self.revoked().any(|kept| kept == app_id)
+            || self.revoking.iter().any(|r| &r.app_id == app_id)
     }
 
     /// Drop the claims of every app the records cut off, however it was cut off: a claim of
@@ -1609,6 +1611,29 @@ mod tests {
         other.number_alerts(&SignerState::new([1; 32], [3; 16]));
         save(&mut owned, &mut other, None).await.unwrap();
         assert_eq!(other.alert_numbers, [0]);
+    }
+
+    /// Every write drops the claim of an app the records cut off, one a recovery holds apart
+    /// from the tombstones included, and keeps the claim of an app they don't.
+    #[tokio::test]
+    async fn test_state_save_drops_the_claim_of_a_removal_held_apart() {
+        use pubky_dispatch_client::store::{MemoryStore, StoreHandle};
+        let store = StoreHandle::new(std::sync::Arc::new(MemoryStore::new()));
+        let mut owned = store.acquire(&signer_namespace(&[1; 32])).await.unwrap();
+        let claim = |app_id: [u8; 16]| PendingClaim {
+            request: [app_id[0]; 32],
+            app_id,
+            cert: [7; 32],
+            caps: String::new(),
+            plaintext: Vec::new(),
+        };
+        let (held_apart, kept) = ([4; 16], [5; 16]);
+        let mut state = SignerState::new([1; 32], [2; 16]);
+        state.withheld_removals.push(held_apart);
+        state.claims = vec![claim(held_apart), claim(kept)];
+        assert!(state.cut_off(&held_apart));
+        save(&mut owned, &mut state, None).await.unwrap();
+        assert_eq!(state.claims, [claim(kept)]);
     }
 
     #[test]
