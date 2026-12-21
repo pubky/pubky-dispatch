@@ -851,8 +851,9 @@ pub(crate) struct AppState {
     pub(crate) go_ahead: GoAhead,
     /// The last restore's check of the cursor the service holds (`hcur`).
     pub(crate) restore_cursor: Option<held_cursor::RestoreCursor>,
-    /// After a restore, no feed page read since was checked against the chain yet (`rpage`):
-    /// a continuity gap from the backup's position would not show (Dispatch spec 8.3).
+    /// After a restore, no read reached the end of the feed yet once its key check closed
+    /// the registrations it asks about (`rpage`): one of them, or a continuity gap from the
+    /// backup's position, may still be ahead (Dispatch spec 8.3, 12.4 step 2.4).
     pub(crate) restore_page_owed: bool,
     pub(crate) leave: Option<LeaveState>,
     pub(crate) service_time: Option<ServiceTime>,
@@ -4149,12 +4150,16 @@ impl App {
     /// spec 8.3).
     ///
     /// After a restore it waits for the restore's own checks: the receive key check has
-    /// closed the registrations the restore asks about, and a feed page read since was
-    /// checked against the chain, where a continuity gap from the backup's position shows.
-    /// Each runs at a [`App::receive`]; a call before them is refused for now, nothing kept,
-    /// and the protocol calls again after a later read. A read that can't finish them, as
-    /// while the own directory entry doesn't verify, holds the call each time;
-    /// [`App::end_reconcile`] ends the mode then, as the user's decision.
+    /// closed the registrations the restore asks about, and after it a read has reached the
+    /// end of the feed, a page with nothing more to follow processed to its end. By then
+    /// every registration the restore asks about was judged, as they all lie before that
+    /// end, and the chain decided the continuity from the backup's position, which it defers
+    /// only while more follows, so a gap from there shows. Each runs at a [`App::receive`];
+    /// a call before them is refused for now, nothing kept, and the protocol calls again
+    /// after a later read. A read that can't finish them, as while the own directory entry
+    /// doesn't verify, holds the call each time; [`App::end_reconcile`] ends the mode then,
+    /// as the user's decision, and the restore's rule still judges the registrations met
+    /// until they finish.
     ///
     /// # Errors
     ///
@@ -4219,15 +4224,21 @@ impl App {
 
     /// Whether the last restore's own checks are done, so its reconcile mode may end without
     /// the user (Dispatch spec 8.3, 12.4): its receive key check closed the registrations it
-    /// asks about (`own_key_n`, set once the key it registers is noted), and a feed page read
-    /// since was checked against the chain. True without a restore, as after a provider loss
-    /// alone, whose own steps hold the mode until its upload.
+    /// asks about, and a read since reached the end of the feed (`rpage` gone), so every
+    /// registration it asks about was judged and the continuity from the backup's position
+    /// decided. True without a restore, as after a provider loss alone, whose own steps hold
+    /// the mode until its upload.
     fn restore_checked(&self) -> bool {
+        self.restore_key_closed() && !self.state.restore_page_owed
+    }
+
+    /// Whether the last restore's receive key check closed the registrations it asks about
+    /// (`own_key_n`, set once the key it registers is noted); true without a restore.
+    fn restore_key_closed(&self) -> bool {
         self.state
             .restore
             .as_ref()
             .is_none_or(|r| r.key_checked && r.own_key_n.is_some())
-            && !self.state.restore_page_owed
     }
 
     /// Ends reconcile mode for every protocol at once, and the unverified continuity with
@@ -4242,7 +4253,9 @@ impl App {
             let mut tx = self.tx()?;
             // With its checks done and nothing left to ask, the restore is over: its record
             // goes, and no registration is judged by the restore rule again. Before that the
-            // record stays, out of reconcile mode, so the checks still to run judge by it.
+            // record stays, out of reconcile mode, so the checks still to run judge by it; it
+            // goes with the read that finishes them, or with the answer to a question that
+            // read asked (`App::confirm_restored_registrations`).
             let over = self.state.restore.is_some() && self.restore_checked();
             let mut kept = None;
             if over {

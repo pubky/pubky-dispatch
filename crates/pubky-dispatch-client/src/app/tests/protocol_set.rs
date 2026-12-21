@@ -1518,6 +1518,119 @@ async fn test_protocol_set_reconcile_mode_with_continuity_unverified_ends_only_b
     assert!(!app.reconcile_mode());
 }
 
+/// A restore, read one item a page, of an app backed up before six messages it left unread
+/// and before `writer`'s chain items whose stubs dropped behind a checkpoint, more than 30
+/// days old (Dispatch wire 7.4.4): its first page's checkpoint lies pages ahead. The restored
+/// app's store and its config.
+async fn restored_before_dropped_stubs(p: &Pair) -> (Arc<MemoryStore>, AppConfig, App) {
+    p.w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 3,
+        ..crate::testing::Retention::default()
+    }));
+    let deny = |n: u8| OpBatch::new().op(OpKind::DenyPut { pubky: [n; 32] });
+    let mut writer = p.join_with(&[Permission::ListsManage]).await;
+    let request = p.approve("phone", &[Permission::ListsManage]);
+    let mut app = App::join(
+        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        p.set(),
+        World::config(),
+        request,
+    )
+    .await
+    .unwrap();
+    for reader in [&mut writer, &mut app] {
+        p.send(reader.app_id(), "tasks.item");
+        reader.receive(None).await.unwrap();
+        reader.submit_batch(deny(0xee)).await.unwrap();
+    }
+    let backup = app.backup_layered().await.unwrap();
+    let at = p.w.dispatch.lock().apps[&app.app_id()].cursor;
+    drop(app);
+    for _ in 0..6 {
+        p.send(backup.meta.app_id, "tasks.item");
+    }
+    for n in 1..=5 {
+        writer.submit_batch(deny(n)).await.unwrap();
+    }
+    p.send(writer.app_id(), "tasks.item");
+    writer.receive(None).await.unwrap();
+    writer.submit_batch(deny(0xee)).await.unwrap();
+    p.w.clock
+        .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    writer.submit_batch(deny(6)).await.unwrap();
+    assert!(p.w.dispatch.retained().1 > at, "the stubs went");
+    let store = Arc::new(MemoryStore::new());
+    let mut config = World::config();
+    config.page_size = 1;
+    let mut app = App::restore(
+        p.w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        p.set(),
+        config.clone(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    app.refresh_identity().await.unwrap();
+    (store, config, app)
+}
+
+/// Every protocol's call is refused for now, and the app makes no attempt.
+async fn reconcile_held(app: &mut App) {
+    for protocol in ["tasks", "chat"] {
+        let error = app.end_reconcile_for(protocol).await.unwrap_err();
+        assert!(
+            matches!(error, AppError::Refused(Refusal::NotNow(_))),
+            "{error:?}"
+        );
+    }
+    assert!(app.reconcile_mode());
+    assert!(app.may_attempt(true).is_err());
+}
+
+#[tokio::test]
+async fn test_protocol_set_restore_ends_reconcile_only_once_the_checkpoint_is_decided() {
+    // The first read stops pages before its checkpoint, so the continuity from the backup's
+    // position isn't decided yet: no protocol ends reconcile mode until a read shows the gap
+    // (Dispatch spec 8.3, 12.4 step 2.4).
+    let p = Pair::new();
+    let (_store, _config, mut app) = restored_before_dropped_stubs(&p).await;
+    let report = app.receive(None).await.unwrap();
+    assert!(report.more);
+    assert!(!app.chain_gap());
+    reconcile_held(&mut app).await;
+    while app.receive(None).await.unwrap().more {}
+    assert!(app.chain_gap());
+    reconcile_held(&mut app).await;
+}
+
+#[tokio::test]
+async fn test_protocol_set_restore_checkpoint_pending_holds_reconcile_across_a_reload() {
+    // The second page of the first read fails: after a reload the checkpoint is still ahead,
+    // and every protocol's call is refused for now (Dispatch spec 8.3, 12.4 step 2.4).
+    let p = Pair::new();
+    let (store, config, mut app) = restored_before_dropped_stubs(&p).await;
+    let id = app.app_id();
+    p.w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 1,
+    });
+    assert!(app.receive(None).await.is_err());
+    drop(app);
+    let mut app = App::load(
+        p.w.env_on(store as Arc<dyn StateStore>),
+        p.set(),
+        config,
+        id,
+    )
+    .await
+    .unwrap();
+    assert!(!app.chain_gap());
+    reconcile_held(&mut app).await;
+    while app.receive(None).await.unwrap().more {}
+    assert!(app.chain_gap());
+    reconcile_held(&mut app).await;
+}
+
 #[tokio::test]
 async fn test_protocol_set_kept_effect_lost_answer_lands_both_protocols_writes_once() {
     let p = Pair::with(

@@ -3879,6 +3879,131 @@ async fn test_app_restore_ends_for_a_protocol_only_after_a_feed_page() {
     assert!(restored.state.restore.is_none());
 }
 
+/// A backup at key 0, six notes queued after it and three rotations since, restored to read
+/// one item a page: the key check asks about key 3 at the first read, and the registrations
+/// of keys 1 and 2 come pages later.
+async fn restored_three_rotations_on(w: &World) -> App {
+    let mut app = w.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    for _ in 0..6 {
+        w.note(app.app_id(), "queued");
+    }
+    for _ in 0..3 {
+        w.note(app.app_id(), "before the rotation");
+        app.receive(None).await.unwrap();
+        w.clock.advance_ms(25 * HOUR);
+        app.receive(None).await.unwrap();
+    }
+    assert_eq!(app.receive_key_numbers().last(), Some(&3));
+    drop(app);
+    let (mut restored, _) = restored(w, &backup).await;
+    restored.config.page_size = 1;
+    let report = restored.receive(None).await.unwrap();
+    assert!(report.more);
+    assert_eq!(restored.restore_question(), vec![3]);
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    restored
+}
+
+/// Read to the end of the feed, confirming each registration asked about; the ones asked.
+async fn read_to_the_end_confirming(app: &mut App) -> Vec<u64> {
+    let mut asked = Vec::new();
+    loop {
+        let report = app.receive(None).await.unwrap();
+        let question = app.restore_question();
+        if !question.is_empty() {
+            asked.extend(question);
+            app.confirm_restored_registrations(UserConfirmed::new())
+                .await
+                .unwrap();
+        }
+        if !report.more {
+            return asked;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_app_restore_ends_for_a_protocol_only_once_the_feed_reached_its_end() {
+    // The registrations of keys 1 and 2 since the backup are still on later pages: the
+    // protocol's call is refused for now, and the later reads ask about them, not a
+    // compromise (Dispatch spec 12.4 step 2.4).
+    let w = World::new();
+    let mut restored = restored_three_rotations_on(&w).await;
+    let error = restored.end_reconcile_for("sample").await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::NotNow(_))),
+        "{error:?}"
+    );
+    assert!(restored.reconcile_mode());
+    assert_eq!(read_to_the_end_confirming(&mut restored).await, vec![1, 2]);
+    assert!(restored.end_reconcile_for("sample").await.unwrap());
+    assert!(!restored.reconcile_mode());
+    assert!(restored.state.restore.is_none());
+    assert!(!w.dispatch.app(&restored.app_id()).departed);
+}
+
+#[tokio::test]
+async fn test_app_restore_ended_early_by_the_user_still_asks_about_later_pages() {
+    // The user ends reconcile mode before the feed reached the registrations of keys 1 and
+    // 2: the restore record stays, so the later reads ask about them, and it goes with the
+    // read that reaches the end of the feed (Dispatch spec 12.4 step 2.4).
+    let w = World::new();
+    let mut restored = restored_three_rotations_on(&w).await;
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!restored.reconcile_mode());
+    assert!(restored.state.restore.is_some());
+    assert_eq!(read_to_the_end_confirming(&mut restored).await, vec![1, 2]);
+    assert!(restored.state.restore.is_none());
+    assert!(restored.may_attempt(false).is_ok());
+    assert!(!w.dispatch.app(&restored.app_id()).departed);
+}
+
+#[tokio::test]
+async fn test_app_restore_ended_early_goes_with_the_answer_the_last_read_asked() {
+    // The user ends reconcile mode after the key check's question, before any feed page: the
+    // read that reaches the end of the feed asks about key 1, so the restore record stays
+    // until the answer, and goes with it (Dispatch spec 12.4 step 2.4).
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    for _ in 0..2 {
+        w.note(app.app_id(), "before the rotation");
+        app.receive(None).await.unwrap();
+        w.clock.advance_ms(25 * HOUR);
+        app.receive(None).await.unwrap();
+    }
+    assert_eq!(app.receive_key_numbers().last(), Some(&2));
+    drop(app);
+    let (mut restored, _) = restored(&w, &backup).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert_eq!(restored.restore_question(), vec![2]);
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!restored.reconcile_mode());
+    assert!(restored.state.restore.is_some());
+    assert!(!restored.receive(None).await.unwrap().more);
+    assert_eq!(restored.restore_question(), vec![1]);
+    assert!(restored.state.restore.is_some());
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(restored.state.restore.is_none());
+    assert!(restored.may_attempt(false).is_ok());
+    assert!(!w.dispatch.app(&restored.app_id()).departed);
+}
+
 #[tokio::test]
 async fn test_app_restore_refused_registration_is_a_compromise() {
     let w = World::new();
