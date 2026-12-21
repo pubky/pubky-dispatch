@@ -56,6 +56,14 @@ suspend fun checkApproval() {
                     }
                     verify(shortHash, "short request hash is invalid input")
 
+                    val shortHeldHash = try {
+                        signer.holdsClaim(ByteArray(31))
+                        false
+                    } catch (_: SignerFfiException.InvalidInput) {
+                        true
+                    }
+                    verify(shortHeldHash, "short request hash is invalid input for holdsClaim")
+
                     val savedConsent = signer.review(fixture.request, fixture.auth, fixture.authSecret).use { review ->
                         val summary = review.summary()
                         verify(
@@ -177,7 +185,7 @@ suspend fun checkApproval() {
                 }
             }
         }
-        require(completed == 19, "every approval check ran")
+        require(completed == 22, "every approval check ran")
     } finally {
         root.toFile().deleteRecursively()
     }
