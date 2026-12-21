@@ -544,7 +544,7 @@ fn confirm_rotation(
             for removed in &found.apps {
                 let id = &removed.app_id;
                 let status = answer.apps.iter().find(|status| &status.app_id == id);
-                if !state.tombstones.contains(id)
+                if !state.revoked().any(|kept| kept == id)
                     || !state.cleanup.contains(id)
                     || status.is_none_or(|s| {
                         (s.revoked_at.is_none() && s.departed_at.is_none())
@@ -589,7 +589,7 @@ fn confirm_rotation(
         || backup
             .revoked_apps
             .iter()
-            .any(|id| !state.tombstones.contains(id))
+            .any(|id| !state.revoked().any(|kept| kept == id))
         || backup
             .certs
             .iter()
@@ -639,7 +639,7 @@ fn confirm_rotation(
         if !status.current
             || status.revoked_at.is_some()
             || status.departed_at.is_some()
-            || state.tombstones.contains(&listed.app_id)
+            || state.revoked().any(|kept| *kept == listed.app_id)
             || state.revoking.iter().any(|r| r.app_id == listed.app_id)
         {
             return Err(Refusal::FlowInProgress.into());
@@ -1392,7 +1392,7 @@ impl Signer {
         let mut tombstones: Vec<[u8; 16]> = removed_at_dispatch(answer, doc).collect();
         let kept = local.and_then(|local| local.state.as_ref());
         let cleanup = if let Some(kept) = kept {
-            tombstones.extend(kept.tombstones.iter().copied());
+            tombstones.extend(kept.revoked().copied());
             kept.cleanup.clone()
         } else {
             Vec::new()
@@ -1848,7 +1848,7 @@ impl Signer {
         // Sealed before the check, so only the check's read comes before the write; sealed
         // again when the backup the check read held a removal the records lacked.
         let account = self.newest_account()?;
-        let mut backup = self.seal_backup(&newest.doc, newest.prev, &account)?;
+        let mut backup = self.seal_backup(&self.state, &newest.doc, newest.prev, &account)?;
         let (raised, kept) = match self.check_backup_write().await {
             Ok(checked) => checked,
             Err(SignerError::Homeserver(_) | SignerError::Dispatch(_)) => {
@@ -1862,7 +1862,7 @@ impl Signer {
             Err(error) => return Err(error),
         };
         if kept.changed() {
-            backup = self.seal_backup(&newest.doc, newest.prev, &account)?;
+            backup = self.seal_backup(&self.state, &newest.doc, newest.prev, &account)?;
         }
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
         let written = self.put_backup(bytes, kept).await.is_ok();
@@ -2096,20 +2096,21 @@ impl Signer {
     /// Keep in the records every removal `copies` shows, the copies a write is about to
     /// replace, and commit what changed with the flow in progress: the proof that write takes
     /// ([`Kept`]). A delivery's backup not yet written is sealed again from the records that
-    /// keep them, in the same commit, so the backup the delivery writes is never sealed from
-    /// records older than its flow's.
+    /// keep them, in the same commit, so the backup the delivery writes, and a retry, is never
+    /// sealed from records older than its flow's: this is the one place a delivery's backup is
+    /// sealed again.
     pub(super) async fn keep_before_overwrite(&mut self, copies: VerifiedCopies) -> Result<Kept> {
         let mut state = self.state.clone();
         copies.keep_in(&mut state)?;
         // A recovery's enrollment in progress refuses a fixed set of App IDs, which the
-        // records' removals of apps its base doesn't list must match: one more such removal
-        // is never saved against it, and waits for the declaration that replaces it, which
-        // refuses it from the start where it still fits. So does one read at any other point
-        // of a recovery: while a refused one waits for that declaration, or once its
-        // enrollment is answered, which refused the set it was sent with (Dispatch spec 12.6
-        // step 1, 12.8). It is withheld whole: neither its tombstone nor the deletion check
-        // kept beside it, which would delete the record of an app the records don't yet
-        // refuse.
+        // records' tombstones of apps its base doesn't list must match: one more such removal
+        // is never saved against it as a tombstone. It is held apart, in `withheld_removals`,
+        // so a later step that fails loses nothing, for the declaration that replaces the
+        // enrollment, which refuses it from the start where it still fits. So does one read
+        // at any other point of a recovery: while a refused one waits for that declaration,
+        // or once its enrollment is answered, which refused the set it was sent with (Dispatch
+        // spec 12.6 step 1, 12.8). Its deletion check is withheld too, which would delete the
+        // record of an app the enrollment doesn't yet refuse; the declaration keeps both.
         if self.state.recovering
             && let Some(base) = state.recovery_base.as_ref()
         {
@@ -2126,6 +2127,9 @@ impl Signer {
             state
                 .deletion_checks
                 .retain(|app| self.state.deletion_checks.contains(app) || !withheld.contains(app));
+            state.withheld_removals.extend(withheld);
+            state.withheld_removals.sort_unstable();
+            state.withheld_removals.dedup();
         }
         let changed = state != self.state;
         if changed {
@@ -2140,13 +2144,21 @@ impl Signer {
                     backup: Some(_),
                     step: DeliverStep::Signed,
                 }) => Some(Flow::Deliver {
-                    backup: Some(self.seal_backup_with(&state, &doc, prev, &account)?),
+                    backup: Some(self.seal_backup(&state, &doc, prev, &account)?),
                     account,
                     doc,
                     prev,
                     step: DeliverStep::Signed,
                 }),
-                other => other,
+                other => {
+                    // A removal held apart is revoked in no backup written so far, and the
+                    // one that showed it may not stay: with no delivery's backup to seal
+                    // again, a backup revoking it is owed (Dispatch spec 12.8; wire 3.13).
+                    if state.withheld_removals != self.state.withheld_removals {
+                        state.backup_owed = true;
+                    }
+                    other
+                }
             };
             self.commit(state, flow).await?;
         }
@@ -2161,7 +2173,7 @@ impl Signer {
 /// `picked` the earliest time picked to distrust each from (Dispatch spec 12.2, 12.8).
 ///
 /// - Each App ID found is kept for good: a tombstone, which only says the App ID is never
-///   listed again, not that its removal is done.
+///   listed again, not that its removal is done; one the records hold apart stays apart.
 /// - One `newest` lists is revoked again: a pending revocation, with its alert, unless one
 ///   is pending already, whatever the tombstones hold. Before the first publication of a
 ///   generation, a recovery's, it goes to the service first ([`Signer::publish`]).
@@ -2177,7 +2189,7 @@ pub(super) fn keep_found_removals(
 ) {
     for &app in found {
         let listed = newest.listed_cert(&app).is_some();
-        if !state.tombstones.contains(&app) {
+        if !state.revoked().any(|kept| *kept == app) {
             state.tombstones.push(app);
             if !listed && !state.cleanup.contains(&app) && !state.deletion_checks.contains(&app) {
                 state.deletion_checks.push(app);

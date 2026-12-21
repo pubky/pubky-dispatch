@@ -348,8 +348,11 @@ impl Signer {
             .map(|cert| AppCert::verify(cert, &identity).map_err(SignerError::StoredData))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let knows = |scope: &str| self.env.protocols.knows_scope(scope);
+        // A removal held apart from the tombstones is never approved again either (Dispatch
+        // spec 12.2).
+        let revoked: Vec<[u8; 16]> = self.state.revoked().copied().collect();
         let view = SignerView {
-            revoked: &self.state.tombstones,
+            revoked: &revoked,
             identity: &doc,
             listed: &listed,
             app_limit: self.service()?.limits.app_limit,

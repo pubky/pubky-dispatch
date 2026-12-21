@@ -254,7 +254,8 @@ pub(crate) struct SignerState {
     /// Every new version is signed above it, so no version is signed twice with two bodies
     /// (Dispatch spec 4.3, 13.2).
     pub(crate) signed_through: u64,
-    /// Every App ID revoked or seen departing, kept for good (Dispatch spec 12.2).
+    /// The App IDs revoked or seen departing, kept for good (Dispatch spec 12.2), but those
+    /// held apart in `withheld_removals`: [`SignerState::revoked`] gives them all.
     pub(crate) tombstones: Vec<[u8; 16]>,
     /// The certificates the newest document references, as signed.
     pub(crate) certs: Vec<SignedDoc>,
@@ -429,6 +430,13 @@ pub(crate) struct SignerState {
     /// the key the version names shows the lost generation served there no more: that version
     /// taken, by this install or another, or the account one the enrollment made.
     pub(crate) recovery_serving: Option<Service>,
+    /// The removed App IDs, in order, that a backup read during the recovery in progress
+    /// showed and the recovery's base doesn't list, which its enrollment, refusing a fixed
+    /// set, can't refuse (Dispatch spec 12.6 step 1, 12.8): kept here, never also in
+    /// `tombstones`, until a declaration whose enrollment refuses them all moves them there;
+    /// a recovery that ends without one keeps them here. Only a reconstruction of the records
+    /// takes them as tombstones, as it takes a backup's (Dispatch wire 3.13).
+    pub(crate) withheld_removals: Vec<[u8; 16]>,
     /// The later step of [`crate::Signer::run_due`] the next run starts from: the one a run
     /// whose time passed didn't start, so each comes in turn whatever the device clock does
     /// (design note, section 4.5). Zero, the first, otherwise.
@@ -597,9 +605,11 @@ pub(crate) struct PendingClaim {
 }
 
 impl SignerState {
-    /// Whether the records cut `app_id` off: a tombstone, or a revocation asked for.
+    /// Whether the records cut `app_id` off: revoked for good, a removal a recovery holds
+    /// apart included ([`SignerState::revoked`]), or a revocation asked for.
     pub(crate) fn cut_off(&self, app_id: &[u8; 16]) -> bool {
-        self.tombstones.contains(app_id) || self.revoking.iter().any(|r| &r.app_id == app_id)
+        self.revoked().any(|kept| kept == app_id)
+            || self.revoking.iter().any(|r| &r.app_id == app_id)
     }
 
     /// Drop the claims of every app the records cut off, however it was cut off: a claim of
@@ -716,6 +726,7 @@ impl SignerState {
             recovery_origin: None,
             recovery_services: Vec::new(),
             recovery_serving: None,
+            withheld_removals: Vec::new(),
             due_from: 0,
             owes_own_version: false,
             admission_owed: false,
@@ -788,6 +799,13 @@ impl SignerState {
             }
             _ => true,
         });
+    }
+
+    /// Every App ID the records revoke for good: the tombstones, then those held apart from
+    /// them (Dispatch spec 12.2, 12.6 step 1). Only an enrollment's body, sized against its
+    /// cap, reads the tombstones alone.
+    pub(crate) fn revoked(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.tombstones.iter().chain(&self.withheld_removals)
     }
 
     /// The newest document, verified.
@@ -898,6 +916,18 @@ impl SignerState {
             && self.alert_numbers.iter().enumerate().all(|(at, number)| {
                 *number < self.next_alert_number && !self.alert_numbers[..at].contains(number)
             })
+    }
+
+    /// Whether the removals held apart are in strictly ascending order and none is also a
+    /// tombstone.
+    fn withheld_removals_kept_apart(&self) -> bool {
+        self.withheld_removals
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+            && !self
+                .tombstones
+                .iter()
+                .any(|app| self.withheld_removals.binary_search(app).is_ok())
     }
 
     /// Add `alert` unless it is held already.
@@ -1426,6 +1456,12 @@ pub(crate) async fn read(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Resul
             if !state.alerts_numbered() {
                 return Err(RecordsFault::Invariant("the stored alerts aren't numbered").into());
             }
+            if !state.withheld_removals_kept_apart() {
+                return Err(RecordsFault::Invariant(
+                    "the stored removals held apart aren't in order or are kept too",
+                )
+                .into());
+            }
             Ok(state)
         })
         .transpose();
@@ -1472,6 +1508,12 @@ pub(crate) async fn save(
     }
     if !state.alerts_numbered() {
         return Err(RecordsFault::Invariant("the alerts to write aren't numbered").into());
+    }
+    if !state.withheld_removals_kept_apart() {
+        return Err(RecordsFault::Invariant(
+            "the removals held apart aren't in order or are kept too",
+        )
+        .into());
     }
     state.check_copies().map_err(|_| {
         RecordsFault::Invariant("the state to write contains an invalid signed copy")
@@ -1569,6 +1611,29 @@ mod tests {
         other.number_alerts(&SignerState::new([1; 32], [3; 16]));
         save(&mut owned, &mut other, None).await.unwrap();
         assert_eq!(other.alert_numbers, [0]);
+    }
+
+    /// Every write drops the claim of an app the records cut off, one a recovery holds apart
+    /// from the tombstones included, and keeps the claim of an app they don't.
+    #[tokio::test]
+    async fn test_state_save_drops_the_claim_of_a_removal_held_apart() {
+        use pubky_dispatch_client::store::{MemoryStore, StoreHandle};
+        let store = StoreHandle::new(std::sync::Arc::new(MemoryStore::new()));
+        let mut owned = store.acquire(&signer_namespace(&[1; 32])).await.unwrap();
+        let claim = |app_id: [u8; 16]| PendingClaim {
+            request: [app_id[0]; 32],
+            app_id,
+            cert: [7; 32],
+            caps: String::new(),
+            plaintext: Vec::new(),
+        };
+        let (held_apart, kept) = ([4; 16], [5; 16]);
+        let mut state = SignerState::new([1; 32], [2; 16]);
+        state.withheld_removals.push(held_apart);
+        state.claims = vec![claim(held_apart), claim(kept)];
+        assert!(state.cut_off(&held_apart));
+        save(&mut owned, &mut state, None).await.unwrap();
+        assert_eq!(state.claims, [claim(kept)]);
     }
 
     #[test]
