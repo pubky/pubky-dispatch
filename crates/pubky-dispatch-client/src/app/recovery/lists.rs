@@ -636,6 +636,25 @@ impl App {
         }
     }
 
+    /// The kept peers of the loss's own contribution while its list upload is owed, sent or
+    /// not: the new service may hold them from a page it took, before the copy does (Dispatch
+    /// spec 12.6 step 2).
+    pub(in crate::app) async fn owed_contributed_kept(
+        &self,
+    ) -> Result<BTreeSet<[u8; 32]>, AppError> {
+        if !self
+            .loss_record()
+            .await?
+            .is_some_and(|loss| loss.step <= RecoveryStep::Lists)
+        {
+            return Ok(BTreeSet::new());
+        }
+        let Some(input) = StoredList::read(&self.reader(), INPUT).await? else {
+            return Ok(BTreeSet::new());
+        };
+        Ok(ids(&input.kept)?.iter().copied().collect())
+    }
+
     /// The deny entries of the loss's own contribution, sent or not, less those the user left
     /// out: until a list read after the upload replaces the copy, the copy may lack them
     /// (Dispatch spec 12.6 step 2).

@@ -11435,6 +11435,50 @@ async fn test_loss_at_the_list_step_after_a_key_change_is_followed_and_the_read_
 }
 
 #[tokio::test]
+async fn test_loss_lists_owed_at_a_key_change_still_show_an_unfamiliar_kept_peer() {
+    // A key change in place while the loss still owes its lists: the switch adds nothing
+    // back, which the loss's list upload does, but still compares before any read takes the
+    // service's lists as the copy, so a kept peer the service holds and the app never saw
+    // is shown (Dispatch spec 12.5 step 4, 12.6 step 2).
+    use crate::app::RecoveryStep;
+    let (lost, mut app, changed) =
+        loss_interrupted_then_key_changed(RecoveryStep::Lists, false, |lost| {
+            lost.next.fail_next(Fault::LoseAnswerAfter {
+                path: "recovery/upload".into(),
+                after: 1,
+            });
+        })
+        .await;
+    // A kept peer at the service that no item of the feed shows, as another app's recovery
+    // upload adds one.
+    let erin = IdentityKey::from_secret(seed("erin/identity")).public();
+    changed.lock().shared.kept.insert(erin);
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        let report = app
+            .receive(None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
+        events.extend(report.events);
+        if app.recovery_info().await.unwrap().unwrap().steps_done {
+            break;
+        }
+    }
+    assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+    assert!(
+        has(&events, |e| matches!(
+            e,
+            AppEvent::ListsDiffer {
+                added: 0,
+                unverified_kept_peers: 1,
+                withdrawn_codes: 0,
+            }
+        )),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_loss_after_a_key_change_switched_registers_before_its_upload() {
     // Reopened with the key change's move switched but not registered, the app finishes
     // the move, its directory check and re-registration, before the loss writes anything

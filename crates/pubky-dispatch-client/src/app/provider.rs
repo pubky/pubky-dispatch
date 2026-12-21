@@ -1861,14 +1861,14 @@ impl App {
         }
         // A loss followed before a key change in place brings the lists back by its own list
         // step, after its evidence (Dispatch spec 12.6 steps 2 and 3): until that step is
-        // done, the switch compares nothing.
+        // done, the switch adds nothing back, which that upload does, but still compares,
+        // before any read of the lists takes the next service's as the copy (Dispatch spec
+        // 12.5 step 4).
         let loss_lists_owed = self
             .loss_record()
             .await?
             .is_some_and(|loss| loss.step <= super::recovery::RecoveryStep::Lists);
-        if !loss_lists_owed {
-            self.compare_lists().await?;
-        }
+        self.compare_lists(!loss_lists_owed).await?;
         self.push_after_provider_change().await
     }
 
@@ -1879,16 +1879,21 @@ impl App {
     /// app never registered, and those of apps that aren't current. The comparison reads the
     /// next service's lists, which needs `lists.read` (Dispatch wire 7.4.6): for an app without
     /// it the read is refused, and nothing is compared or added back.
-    async fn compare_lists(&mut self) -> Result<(), AppError> {
+    /// Without `add_back`, while a provider loss's list upload is owed, the comparison only
+    /// counts the kept peers the app never saw: what the next service lacks goes back with
+    /// that upload, and no write goes before it (Dispatch spec 12.6 step 2).
+    async fn compare_lists(&mut self, add_back: bool) -> Result<(), AppError> {
         let cert = &self.state.cert;
         let manage = cert.has_permission(Permission::ListsManage);
         let read = cert.has_permission(Permission::ListsRead);
-        let codes = cert.has_permission(Permission::ReplyAdd);
+        let codes = add_back && cert.has_permission(Permission::ReplyAdd);
         if !read {
             return Ok(());
         }
         // Batches kept from an earlier pass go first, so the lists are compared after them.
-        self.resume_batches().await?;
+        if add_back {
+            self.resume_batches().await?;
+        }
         let result = self.client.allow().await;
         let held = match self.take(result).await {
             Ok(held) => held,
@@ -1902,7 +1907,11 @@ impl App {
         if manage {
             // Deny entries go first: the batches stop at the first refusal, so a kept peer
             // the copy also denies never lands before its deny entry (Dispatch spec 12.5 step 4).
-            for pubky in copy.deny.iter().filter(|p| !held.deny.contains(p)) {
+            for pubky in copy
+                .deny
+                .iter()
+                .filter(|p| add_back && !held.deny.contains(p))
+            {
                 ops.push(OpKind::DenyPut { pubky: *pubky });
                 added = added.saturating_add(1);
             }
@@ -1916,7 +1925,7 @@ impl App {
                 }
             }
             for pubky in &copy.kept {
-                if kept.remove(pubky) || restored.contains(pubky) {
+                if kept.remove(pubky) || restored.contains(pubky) || !add_back {
                     continue;
                 }
                 ops.push(OpKind::AllowPut {
@@ -1924,6 +1933,12 @@ impl App {
                     reason: PeerReason::Kept,
                 });
                 added = added.saturating_add(1);
+            }
+            // Those the loss's own owed upload carries are the app's, not unfamiliar.
+            if !add_back {
+                for pubky in self.owed_contributed_kept().await? {
+                    kept.remove(&pubky);
+                }
             }
             unverified = u64::try_from(kept.len()).unwrap_or(u64::MAX);
         }
