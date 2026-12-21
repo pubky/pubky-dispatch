@@ -39,6 +39,26 @@ The [Rust host example](../crates/pubky-dispatch-client/examples/app_host.rs) jo
 | `CertificateRefusal::UnownedRoot` | No registered protocol owns a scope root in the renewal. Correct the renewal or register the missing protocol at restore. |
 | `CertificateRefusal::Protocol` | The named protocol rejected this certificate. Use its reason to request a corrected one. |
 
+### Receiving an approval through Pubky Auth
+
+On native targets, enable `approval-inbox` and supply a reqwest 0.13 client with redirects disabled. Follow [Dispatch wire 3.10.1](../spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox). Protect the original link across restarts. If `Inbox::read` returns `None`, the approval is pending. Read again within the retention period without requesting another grant.
+
+Verify the signed claim against the authenticated issuer and original request. Save acceptance and `delivery.receipt` together in one durable write before calling `Inbox::acknowledge`. If cleanup fails, save the updated receipt and retry time. Retry only cleanup. Never repeat a grant whose outcome is uncertain.
+
+| Case in `approval` | What happened and what to do |
+|---|---|
+| `Error::InvalidLink` | The sign-in link is incomplete or ambiguous. Reject it. |
+| `Error::InvalidRequest` | The signed request is invalid or belongs to another sign-in. Stop approval. |
+| `Error::InvalidOrigin` | Reject the proposed Dispatch origin. |
+| `Error::InvalidInbox` | The relay URL cannot name a retained inbox. Check the relay configuration. |
+| `Error::InvalidMessage` | Reject inconsistent messages. For a receipt error, check that the receipt belongs to the original link. |
+| `Error::InvalidClaim` | The claim is missing, malformed or too large. Do not use it. |
+| `Error::Capacity` | The approval and grant do not fit the configured quota. Stop before posting. |
+| `Error::Timeout` | The operation ran out of time. If the upload times out, do not issue the grant. If cleanup times out, resume it from the saved receipt. |
+| `Error::Unavailable` | The operation could not start or finish. Check the client and relay before retrying. |
+| `Error::Oversized` | Reject a message over the indicated byte limit. |
+| `Error::Server` | Honor `backoff()` for 429 and 503. Do not repeat a 413 unchanged. |
+
 ## Receiving and waking the app
 
 Call `receive(None)` on startup and after a wake. Act on the report's events. Inspect `take_events()` after other calls, including failures. A report with `more` has bounded work left to do now, so read again. If `stopped` is set, act on the reason. Use `cursor` for the committed local position, `service_cursor` for the position last confirmed at the service, and `flush_cursor` to send a deferred move. A local cursor can advance before that send. `received_order` lets a protocol order inputs the client has handed it.
