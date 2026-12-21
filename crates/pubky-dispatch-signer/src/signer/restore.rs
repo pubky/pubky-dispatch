@@ -1812,7 +1812,12 @@ impl Signer {
             }
             Err(error) => return Err(error),
         };
-        let backup = self.seal_backup(&newest.doc, newest.prev, &self.newest_account()?)?;
+        let backup = self.seal_backup(
+            &self.state,
+            &newest.doc,
+            newest.prev,
+            &self.newest_account()?,
+        )?;
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
         let written = self
             .env
