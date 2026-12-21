@@ -6712,7 +6712,8 @@ async fn full_enrollment_declared(world: &World, refused: bool) -> (Signer, Full
 }
 
 /// The recovery landed at `service`, refusing the records' App IDs and not the backup's,
-/// which the records and the backup written afterwards don't hold either.
+/// which the records hold apart from their tombstones and the backup written afterwards
+/// revokes.
 fn recovered_without_what_the_backup_added(
     world: &World,
     signer: &Signer,
@@ -6727,11 +6728,14 @@ fn recovered_without_what_the_backup_added(
     assert!(!kept.contains(&full.added[0]));
     let backup = world.backup();
     assert!(backup.revoked_apps().contains(&full.records[0]));
-    assert!(!backup.revoked_apps().contains(&full.added[0]));
+    assert!(backup.revoked_apps().contains(&full.added[0]));
     let (state, _) = stored_records(world, &full.store);
     let state: serde_json::Value = serde_json::from_slice(&state.unwrap()).unwrap();
     let tombstones: Vec<[u8; 16]> = serde_json::from_value(state["tombstones"].clone()).unwrap();
     assert!(!tombstones.contains(&full.added[0]));
+    let withheld: Vec<[u8; 16]> =
+        serde_json::from_value(state["withheld_removals"].clone()).unwrap();
+    assert_eq!(withheld, full.added);
 }
 
 #[tokio::test]
@@ -6782,9 +6786,10 @@ async fn test_provider_loss_at_a_dead_service_moves_on_past_what_its_backup_adds
 #[tokio::test]
 async fn test_provider_loss_refused_moves_on_past_what_its_backup_adds() {
     // The service refused the recovery's version for good, and the recovery waits to be
-    // declared again. A backup read meanwhile saves no App ID the next enrollment may not
+    // declared again. A backup read meanwhile adds no tombstone the next enrollment may not
     // carry, and the declaration at another service lands there without those the backup
-    // added beyond the cap (Dispatch spec 12.6 step 1; wire 3.7).
+    // added beyond the cap, which the records keep apart (Dispatch spec 12.6 step 1; wire
+    // 3.7).
     let world = World::new();
     let (mut signer, full) = full_enrollment_declared(&world, true).await;
     assert_eq!(
@@ -7022,4 +7027,225 @@ async fn test_provider_loss_declared_again_where_it_was_taken_keeps_what_the_bac
     assert_eq!(recovered.hash(), taken.hash());
     assert_eq!(world.backup().identity_doc().hash(), taken.hash());
     assert!(world.backup().revoked_apps().contains(&added));
+}
+
+/// The backup of the records `held` hold, revoking `extra` too.
+fn backup_revoking(
+    world: &World,
+    held: &pubky_dispatch_core::records::SignerRecords,
+    extra: [u8; 16],
+) -> Vec<u8> {
+    let mut revoked = held.revoked_apps().to_vec();
+    revoked.push(extra);
+    let records = pubky_dispatch_core::records::SignerRecords::new(
+        pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
+        held.identity_doc().clone(),
+        held.account_created(),
+        &revoked,
+        held.certs(),
+        *held.limits(),
+        held.bundle_parts(),
+        held.prev(),
+    )
+    .unwrap();
+    serde_json::to_vec(
+        &pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap(),
+    )
+    .unwrap()
+}
+
+/// A recovery's first declaration stopped by `fault` at the new service; declared again at
+/// a third, the first backup read shows the removed App ID `a`, which the recovery in
+/// progress can't refuse, and the second read fails; after a reopen, declared there again
+/// over a backup of the same version showing `b` instead. Returns the third service and the
+/// two App IDs, once the last declaration completed.
+async fn declared_again_after_a_failed_read(
+    world: &World,
+    fault: Fault,
+) -> (Arc<ScriptedDispatch>, Arc<MemoryStore>, [u8; 16], [u8; 16]) {
+    use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+    let store = Arc::new(MemoryStore::new());
+    let (mut signer, service, router) = lost_with_an_app_in(world, notes(), store.clone()).await;
+    service.fail_next(fault);
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    let held = world.backup();
+    let (a, b) = ([0x0b; 16], [0x0c; 16]);
+    world
+        .homeserver
+        .set(SIGNER_BACKUP_PATH, backup_revoking(world, &held, a));
+    let homeserver = Arc::clone(&world.homeserver);
+    *world.homeserver.after_get.lock().unwrap() = Some((
+        SIGNER_BACKUP_PATH.to_owned(),
+        1,
+        Box::new(move || {
+            *homeserver.failing_read_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+        }),
+    ));
+    let third = service_on(world, &router, THIRD_ORIGIN, 0x6e);
+    let failed = signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await;
+    assert!(
+        matches!(failed, Err(SignerError::Homeserver(_))),
+        "{failed:?}"
+    );
+    drop(signer);
+    *world.homeserver.failing_read_path.lock().unwrap() = None;
+    world
+        .homeserver
+        .set(SIGNER_BACKUP_PATH, backup_revoking(world, &held, b));
+    let mut signer = reopened(world, store.clone(), &router, notes()).await;
+    let recovered = signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    assert_eq!(third.identity_doc().unwrap().hash(), recovered.hash());
+    (third, store, a, b)
+}
+
+/// The service, the backup written after the recovery and the records' tombstones all keep
+/// `a` and `b`, which the declaration carried: none is held apart any more.
+fn keeps_both(
+    world: &World,
+    (third, store, a, b): (Arc<ScriptedDispatch>, Arc<MemoryStore>, [u8; 16], [u8; 16]),
+) {
+    let (state, _) = stored_records(world, &store);
+    let state: serde_json::Value = serde_json::from_slice(&state.unwrap()).unwrap();
+    let tombstones: Vec<[u8; 16]> = serde_json::from_value(state["tombstones"].clone()).unwrap();
+    assert!(tombstones.contains(&a) && tombstones.contains(&b));
+    assert_eq!(state["withheld_removals"], serde_json::json!([]));
+    assert!(third.kept_app_ids().contains(&a));
+    assert!(third.kept_app_ids().contains(&b));
+    assert!(world.backup().revoked_apps().contains(&a));
+    assert!(world.backup().revoked_apps().contains(&b));
+}
+
+#[tokio::test]
+async fn test_provider_loss_held_apart_removal_outlives_a_failed_read_while_enrolling() {
+    // The enrollment goes unanswered. What the first backup read of the next declaration
+    // shows outlives the failure of its second read: the declaration after a reopen, over a
+    // backup showing another App ID instead, refuses both (Dispatch spec 12.6 step 1, 12.8;
+    // wire 3.13).
+    let world = World::new();
+    let held = declared_again_after_a_failed_read(
+        &world,
+        Fault::Unreachable {
+            path: "/enroll".into(),
+            after: 0,
+        },
+    )
+    .await;
+    keeps_both(&world, held);
+}
+
+#[tokio::test]
+async fn test_provider_loss_held_apart_removal_outlives_a_failed_read_after_a_refusal() {
+    // As above, once the service refused the recovery's version for good
+    // ([`SignerStatus::RecoveryRefused`]).
+    let world = World::new();
+    let held = declared_again_after_a_failed_read(
+        &world,
+        Fault::Error {
+            path: "/identity".into(),
+            code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+            current: serde_json::Value::Null,
+        },
+    )
+    .await;
+    keeps_both(&world, held);
+}
+
+#[tokio::test]
+async fn test_provider_loss_held_apart_removal_outlives_a_failed_read_in_delivery() {
+    // As above, while the recovery's version is in flight to the new service, its delivery
+    // unanswered, and the user declares again at another.
+    let world = World::new();
+    let held = declared_again_after_a_failed_read(
+        &world,
+        Fault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        },
+    )
+    .await;
+    keeps_both(&world, held);
+}
+
+/// The fourth service a provider loss goes to.
+const FOURTH_ORIGIN: &str = "https://fourth.example";
+
+/// [`full_enrollment_declared`], the recovery then landed at a third service: its records
+/// hold more removed App IDs than one enrollment refusing them can carry. That service is
+/// then lost too.
+async fn over_the_cap_after_a_recovery(world: &World) -> (Signer, FullEnrollment) {
+    let (mut signer, full) = full_enrollment_declared(world, false).await;
+    full.router.remove(NEW_ORIGIN);
+    let third = service_on(world, &full.router, THIRD_ORIGIN, 0x6e);
+    signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    recovered_without_what_the_backup_added(world, &signer, &third, &full);
+    full.router.remove(THIRD_ORIGIN);
+    (signer, full)
+}
+
+#[tokio::test]
+async fn test_provider_loss_over_the_cap_after_a_recovery_declared_again() {
+    // A provider loss declared again once that recovery landed: with the App IDs held apart
+    // its enrollment can't carry them, so it lands without them, and they stay held apart
+    // and revoked in the backup, which is written and reads back at that size (Dispatch spec
+    // 12.6 step 1, 12.8; wire 3.13).
+    let world = World::new();
+    let (mut signer, full) = over_the_cap_after_a_recovery(&world).await;
+    let fourth = service_on(&world, &full.router, FOURTH_ORIGIN, 0x7e);
+    let recovered = signer
+        .declare_provider_loss(FOURTH_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    assert_eq!(fourth.identity_doc().unwrap().hash(), recovered.hash());
+    assert_eq!(world.backup().identity_doc().hash(), recovered.hash());
+    assert!(fourth.kept_app_ids().contains(&full.records[0]));
+    assert!(!fourth.kept_app_ids().contains(&full.added[0]));
+    let revoked = world.backup().revoked_apps().to_vec();
+    assert!(
+        full.records
+            .iter()
+            .chain(&full.added)
+            .all(|app| revoked.contains(app))
+    );
+    let (state, _) = stored_records(&world, &full.store);
+    let state: serde_json::Value = serde_json::from_slice(&state.unwrap()).unwrap();
+    let withheld: Vec<[u8; 16]> =
+        serde_json::from_value(state["withheld_removals"].clone()).unwrap();
+    assert_eq!(withheld, full.added);
+}
+
+#[tokio::test]
+async fn test_provider_loss_over_the_cap_after_a_recovery_with_the_key() {
+    // The same records, declared lost with the identity key alone (Dispatch spec 12.6, 12.8).
+    let world = World::new();
+    let (signer, full) = over_the_cap_after_a_recovery(&world).await;
+    drop(signer);
+    let fourth = service_on(&world, &full.router, FOURTH_ORIGIN, 0x7e);
+    let env = || {
+        let mut env = world.env_with(full.store.clone(), notes());
+        env.transport = full.router.clone();
+        env
+    };
+    let shown = Signer::survey_provider_loss_with_key(env(), world.keyring(), FOURTH_ORIGIN)
+        .await
+        .unwrap();
+    let signer = Signer::declare_provider_loss_with_key(
+        env(),
+        world.keyring(),
+        pubky_dispatch_signer::KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap();
+    let recovered = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(fourth.identity_doc().unwrap().hash(), recovered.hash());
 }

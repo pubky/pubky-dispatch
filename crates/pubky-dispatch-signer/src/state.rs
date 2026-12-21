@@ -424,6 +424,12 @@ pub(crate) struct SignerState {
     /// the key the version names shows the lost generation served there no more: that version
     /// taken, by this install or another, or the account one the enrollment made.
     pub(crate) recovery_serving: Option<Service>,
+    /// The removed App IDs, in order, that a backup read during the recovery in progress
+    /// showed and the recovery's base doesn't list, which its enrollment, refusing a fixed
+    /// set, can't refuse (Dispatch spec 12.6 step 1, 12.8): kept here, apart from
+    /// `tombstones`, until a declaration whose enrollment refuses them moves them there; a
+    /// recovery that ends without one keeps them here. Every backup revokes them.
+    pub(crate) withheld_removals: Vec<[u8; 16]>,
     /// The later step of [`crate::Signer::run_due`] the next run starts from: the one a run
     /// whose time passed didn't start, so each comes in turn whatever the device clock does
     /// (design note, section 4.5). Zero, the first, otherwise.
@@ -695,6 +701,7 @@ impl SignerState {
             recovery_origin: None,
             recovery_services: Vec::new(),
             recovery_serving: None,
+            withheld_removals: Vec::new(),
             due_from: 0,
             owes_own_version: false,
             admission_owed: false,

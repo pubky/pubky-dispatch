@@ -1202,7 +1202,8 @@ fn loss_found(records: state::ReadRecords, identity: [u8; 32], install: [u8; 16]
         _ => None,
     };
     // The backup a delivery sealed, and the App IDs a declared recovery's enrollment names
-    // revoked, count as the records' own, whether the state decodes or not.
+    // revoked, count as the records' own, whether the state decodes or not; so do those the
+    // recovery held apart, in a state that decodes.
     let sealed = match &flow {
         Some(Flow::Deliver {
             backup: Some(backup),
@@ -1229,7 +1230,8 @@ fn loss_found(records: state::ReadRecords, identity: [u8; 32], install: [u8; 16]
         marks.push(doc);
     }
     let mut kept = state.unwrap_or_else(|| SignerState::new(identity, install));
-    for app in enrolled_revoked {
+    let withheld = std::mem::take(&mut kept.withheld_removals);
+    for app in enrolled_revoked.into_iter().chain(withheld) {
         if !kept.tombstones.contains(&app) {
             kept.tombstones.push(app);
         }

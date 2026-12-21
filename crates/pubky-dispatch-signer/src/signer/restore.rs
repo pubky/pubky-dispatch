@@ -546,7 +546,7 @@ fn confirm_rotation(
         || backup
             .revoked_apps
             .iter()
-            .any(|id| !state.tombstones.contains(id))
+            .any(|id| !state.tombstones.contains(id) && !state.withheld_removals.contains(id))
         || backup
             .certs
             .iter()

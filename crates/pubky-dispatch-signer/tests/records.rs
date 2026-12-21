@@ -2806,3 +2806,36 @@ async fn test_records_alarm_repair_keeps_an_earlier_time_for_an_app_already_remo
     );
     assert_eq!(world.dispatch.identity_doc().unwrap().hash(), doc.hash());
 }
+
+#[tokio::test]
+async fn test_records_without_the_withheld_removals_are_refused() {
+    // Records an earlier build wrote, without the removals a recovery holds apart, don't
+    // read: they are refused, never taken as holding none.
+    let world = World::new();
+    let (signer, store) = world.enrolled().await;
+    drop(signer);
+    let mut damaged = snapshot(&world, &store);
+    let state = &mut damaged
+        .iter_mut()
+        .find(|(key, _)| key == b"state")
+        .unwrap()
+        .1;
+    let mut records: serde_json::Value = serde_json::from_slice(state).unwrap();
+    assert!(
+        records
+            .as_object_mut()
+            .unwrap()
+            .remove("withheld_removals")
+            .is_some()
+    );
+    *state = serde_json::to_vec(&records).unwrap();
+    replace(&world, &store, &damaged);
+    assert!(matches!(
+        Signer::open(world.env(store.clone()), world.keyring()).await,
+        Err(SignerError::Records(RecordsFault::Undecodable {
+            record: SignerRecord::State,
+            ..
+        }))
+    ));
+    assert_eq!(snapshot(&world, &store), damaged);
+}

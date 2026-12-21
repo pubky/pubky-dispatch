@@ -567,9 +567,9 @@ impl Signer {
     /// Keep in the records every removal `copies` shows, and commit what changed, the flow in
     /// progress kept ([`restore::VerifiedCopies::keep_in`]). A recovery's enrollment in
     /// progress refuses a fixed set of App IDs, which the records' removals of apps its base
-    /// doesn't list must match: one more such removal waits for the declaration that replaces
-    /// it, which reads the backup again and refuses it from the start where it still fits,
-    /// and is never saved against the enrollment it can't join. So does one read at any
+    /// doesn't list must match: one more such removal is kept apart, in `withheld_removals`,
+    /// for the declaration that replaces it, which refuses it from the start where it still
+    /// fits, and is never saved against the enrollment it can't join. So does one read at any
     /// other point of a recovery: while a refused one waits for that declaration, or once
     /// its enrollment is answered, which refused the set it was sent with (Dispatch spec
     /// 12.6 step 1, 12.8).
@@ -580,8 +580,9 @@ impl Signer {
             && let Some(base) = state.recovery_base.as_ref()
         {
             // Withheld whole: neither its tombstone nor the deletion check kept beside it,
-            // which would delete the record of an app the records don't yet refuse. The
-            // declaration that replaces the enrollment keeps both.
+            // which would delete the record of an app the records don't yet refuse. Its App
+            // ID is kept apart, so a later step that fails loses nothing; the declaration
+            // that replaces the enrollment keeps both.
             let base = state::stored_identity(base, &state.identity)?;
             let withheld: Vec<[u8; 16]> = state
                 .tombstones
@@ -595,6 +596,9 @@ impl Signer {
             state
                 .deletion_checks
                 .retain(|app| self.state.deletion_checks.contains(app) || !withheld.contains(app));
+            state.withheld_removals.extend(withheld);
+            state.withheld_removals.sort_unstable();
+            state.withheld_removals.dedup();
         }
         if state != self.state {
             self.commit(state, self.flow.clone()).await?;
@@ -2485,10 +2489,19 @@ impl Signer {
         } else {
             self.signing_key()?
         };
+        // The removals a recovery holds apart are revoked in its backups too, which may be
+        // their only other copy (Dispatch spec 12.8).
+        let revoked: Vec<[u8; 16]> = self
+            .state
+            .tombstones
+            .iter()
+            .chain(&self.state.withheld_removals)
+            .copied()
+            .collect();
         Ok(key.seal_backup(
             doc,
             account.created,
-            &self.state.tombstones,
+            &revoked,
             &issued,
             limits,
             &self.state.bundle_parts,
