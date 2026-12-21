@@ -199,6 +199,45 @@ impl std::fmt::Debug for SignerFfiError {
     }
 }
 
+/// Why receiving a hand-over, or resuming a take-over, failed (Dispatch wire 3.12): the
+/// receiving app's keys, or a failure every other signer call reports too. It carries no key
+/// material and no inner error's text.
+// It carries the call's error by value, as every export returns it: the bindings copy it
+// into the host's error at once, and can't take it boxed.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, thiserror::Error, uniffi::Error)]
+pub enum TakeOverError {
+    /// The receiving app's keys or the host's vault that holds them failed, never the
+    /// identity's (Dispatch spec 3.1): `Missing` for an empty vault, `Malformed` for keys
+    /// that aren't 64 bytes, `Mismatch` for keys that aren't the certificate's app's, its
+    /// signing key and its bundle key, and `Vault` for a vault that failed. Nothing was sent,
+    /// and the store's records weren't taken. A take-over resumed has no certificate to
+    /// compare: keys of another app answer `Failed` with `InvalidData` there.
+    #[error("app keys: {kind:?}")]
+    AppKeys {
+        /// Which key failure (Dispatch spec 3.1).
+        kind: KeyFailure,
+    },
+    /// Any other failure, as every other signer call reports it (Dispatch spec 4.3).
+    #[error("{error}")]
+    Failed {
+        /// The failure (Dispatch spec 4.3).
+        error: SignerFfiError,
+    },
+}
+
+impl std::fmt::Debug for TakeOverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl From<SignerFfiError> for TakeOverError {
+    fn from(error: SignerFfiError) -> Self {
+        Self::Failed { error }
+    }
+}
+
 /// The identity key's failures (the signer's `KeyError`, Dispatch spec 3.1). What to do for
 /// each: [signer host guide, 2.2 The key vault](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#22-the-key-vault).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -501,7 +540,8 @@ failure_kinds! {
         /// What to do: at a restore, [signer host guide, 2.13 Backup and restore](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore);
         /// before the first delivery, [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         UnreadableBackup,
-        /// A flow is in progress, which resuming finishes first (Dispatch wire 2.1). What to do:
+        /// A flow is in progress, or a restore's version naming this install is owed or in
+        /// flight, which resuming finishes first (Dispatch wire 2.1, 3.13). What to do:
         /// [signer host guide, 2.9 Provider loss and recovery](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#29-provider-loss-and-recovery).
         FlowInProgress,
         /// A provider loss is declared and the new service hasn't taken its version yet:
@@ -650,6 +690,9 @@ failure_kinds! {
         /// The Dispatch reported a removal time before a version that lists the app (Dispatch
         /// wire 3.3).
         RemovalTimeBounded { .. },
+        /// A restored recovery's version is published without an earlier removal time the
+        /// records hold (Dispatch wire 3.13).
+        EarlierRemovalNotPublished { .. },
         /// The Dispatch refused the key bundle answering an app's full-bundle request (Dispatch
         /// wire 3.5).
         FullBundleRefused { .. },
@@ -2504,6 +2547,14 @@ mod tests {
                     distrust_from: 2,
                 },
                 K::RemovalTimeBounded,
+            ),
+            (
+                Alert::EarlierRemovalNotPublished {
+                    app_id,
+                    distrust_from: 1,
+                    published: 2,
+                },
+                K::EarlierRemovalNotPublished,
             ),
             (Alert::FullBundleRefused { app_id }, K::FullBundleRefused),
             (

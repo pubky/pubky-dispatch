@@ -301,6 +301,17 @@ pub enum AlertFacts {
         /// The time it was removed from (Dispatch wire 3.3).
         distrust_from: u64,
     },
+    /// A restored recovery's version is published removing this app from a later time than
+    /// one the records hold, since no version carrying the earlier time fits the cap
+    /// (Dispatch wire 3.13).
+    EarlierRemovalNotPublished {
+        /// The app (Dispatch wire 3.13).
+        app_id: Vec<u8>,
+        /// The earlier time the records hold (Dispatch wire 3.13).
+        distrust_from: u64,
+        /// The time the published version removes it from (Dispatch wire 3.13).
+        published: u64,
+    },
     /// The Dispatch refused the key bundle answering this app's full-bundle request
     /// (Dispatch wire 3.5).
     FullBundleRefused {
@@ -472,6 +483,15 @@ impl From<&Alert> for AlertFacts {
                 app_id: app_id.to_vec(),
                 reported: *reported,
                 distrust_from: *distrust_from,
+            },
+            Alert::EarlierRemovalNotPublished {
+                app_id,
+                distrust_from,
+                published,
+            } => Self::EarlierRemovalNotPublished {
+                app_id: app_id.to_vec(),
+                distrust_from: *distrust_from,
+                published: *published,
             },
             Alert::FullBundleRefused { app_id } => Self::FullBundleRefused {
                 app_id: app_id.to_vec(),
@@ -794,6 +814,18 @@ mod tests {
                     app_id: app_id.to_vec(),
                     reported: 2,
                     distrust_from: 51,
+                },
+            ),
+            (
+                A::EarlierRemovalNotPublished {
+                    app_id,
+                    distrust_from: 40,
+                    published: 52,
+                },
+                F::EarlierRemovalNotPublished {
+                    app_id: app_id.to_vec(),
+                    distrust_from: 40,
+                    published: 52,
                 },
             ),
             (

@@ -1122,9 +1122,11 @@ impl ScriptedDispatch {
     }
 
     /// A faulty service, such as one set back to an earlier copy of its database: it no
-    /// longer knows that `app` was revoked or departed, and serves it again.
+    /// longer knows that `app` was revoked or departed, nor that its enrollment kept it for
+    /// good, and serves it again.
     pub fn forget_removal(&self, app: [u8; 16]) {
         let mut inner = self.lock();
+        inner.kept_app_ids.retain(|kept| *kept != app);
         let held = inner.apps.entry(app).or_default();
         held.departed = false;
         held.revoked_at = None;

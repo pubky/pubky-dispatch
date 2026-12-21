@@ -2425,9 +2425,8 @@ impl App {
     }
 
     /// Restore from a backup (Dispatch spec 12.4) into the store, replacing whatever the store
-    /// holds for the app. The host asked the user first whether the device the backup came
-    /// from is still in the user's hands; for a lost or stolen one it revokes the app and
-    /// joins a new one instead.
+    /// holds for the app. Nothing is asked about the device the backup came from; for one
+    /// the user says is lost or stolen the host revokes the app and joins a new one instead.
     ///
     /// The app enters reconcile mode. At its next call it takes the certificate its current
     /// `identity.json` lists, read with its own record from the directory, if the backup
