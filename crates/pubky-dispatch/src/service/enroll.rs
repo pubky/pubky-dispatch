@@ -79,10 +79,11 @@ struct Enrolled {
     mark_key: Option<[u8; 32]>,
     /// The prior mark whose facts may be carried by a healthy commit.
     prior: Option<Box<AccountMark>>,
-    /// The mark takes the key the answer names, the current one, once the commit is durable:
-    /// at an account that no document naming this service serves, or one that requires
-    /// recovery activation (Dispatch wire 3.7, 7.3 Table 3).
-    takes_key: bool,
+    /// The mark, as read under the lock, that takes the key the answer names, the current
+    /// one, as the last step before the commit: at an account that no document naming this
+    /// service serves, or one that requires recovery activation (Dispatch wire 3.7, 7.3
+    /// Table 3).
+    takes_key: Option<AccountMark>,
 }
 
 impl Service {
@@ -485,7 +486,7 @@ impl Service {
             mark_key: None,
             prior: None,
             // A new account's mark is written with the current key.
-            takes_key: false,
+            takes_key: None,
         }))
     }
 
@@ -559,9 +560,10 @@ impl Service {
     /// An enrollment at an account that exists (Dispatch wire 3.7, 7.3 Table 3), under the
     /// identity's lock and the account's: it changes nothing by itself, but at a serving
     /// account its `revoked_apps` are held for the next generation, and at a staged account
-    /// that no document names yet the mark's key becomes the key the answer names, durably
-    /// before the commit. At a healthy account the mark moves to the count it commits before
-    /// the answer is released (Dispatch wire 7.3, "Moving it"). A refusal comes with the time
+    /// that no document names yet, or one requiring recovery activation, the mark's key
+    /// becomes the key the answer names, under the lock, durably, as the last step before
+    /// the commit. At a healthy account the mark moves to the count it commits before the
+    /// answer is released (Dispatch wire 7.3, "Moving it"). A refusal comes with the time
     /// the account last committed, read under its lock under the time floor `mark_floor_ms`
     /// of the mark read before it (Dispatch wire 7.3, "Trusted time"), or `None` where it came
     /// before the lock.
@@ -593,8 +595,35 @@ impl Service {
             .await
             .map_err(refused)?;
         // A commit that may move a mark waits for no stale instance lock (Dispatch spec 6.5).
-        if enrolled.mark_key.is_some() && !self.lock_is_fresh() {
+        if (enrolled.mark_key.is_some() || enrolled.takes_key.is_some()) && !self.lock_is_fresh() {
             return Err(refused(unavailable()));
+        }
+        // The mark takes the key the answer names after every check that can refuse the
+        // enrollment, and before the commit, under the lock: no delivery reads the mark's key
+        // between the two, so the first document the signer delivers names the key the mark
+        // holds (Dispatch wire 3.3, 7.3 Table 3). Only the mark read under the lock changes;
+        // one that moved since is refused. A commit that then fails leaves the mark on the key
+        // no answer named yet: only the signer, which got none, is answered under it at such
+        // an account, and the enrollment it sends again is answered with that key.
+        if let Some(read) = enrolled.takes_key
+            && read.key != self.current_key()
+        {
+            #[cfg(any(test, feature = "test-util"))]
+            self.wait_before_mark_move().await;
+            match self
+                .marks
+                .set_key(identity_text, read, self.current_key())
+                .await
+            {
+                Ok(crate::marks::MarkWrite::Written(_)) => {}
+                Ok(crate::marks::MarkWrite::Unchanged(_)) => {
+                    return Err(refused(unavailable()));
+                }
+                Err(failure) => {
+                    tracing::error!(%failure, "a mark taking the current key");
+                    return Err(refused(unavailable()));
+                }
+            }
         }
         let coverage = if enrolled.mark_key.is_some() {
             crate::store::MarkCoverage::ServingPosition
@@ -626,15 +655,6 @@ impl Service {
             {
                 return Err((unavailable(), Some(enrolled.time_ms)));
             }
-        }
-        if enrolled.takes_key
-            && let Err(failure) = self
-                .marks
-                .set_key(identity_text, self.current_key(), enrolled.created)
-                .await
-        {
-            tracing::error!(%failure, "a mark taking the current key");
-            return Err((unavailable(), Some(enrolled.time_ms)));
         }
         Ok(enrolled)
     }
@@ -723,9 +743,10 @@ impl Service {
         // activation, the mark takes the key the answer names, the current one, a retry's
         // answer included: the signer pins the key from it, the service may have changed its
         // key since the first answer, and the mark's key signs every later answer there
-        // (Dispatch wire 3.7, 7.3 Tables 2 and 3). After the commit: a crash before it leaves
-        // the key, and the retried enrollment takes it.
-        let takes_key = recovering || !named;
+        // (Dispatch wire 3.7, 7.3 Tables 2 and 3).
+        let takes_key = (recovering || !named)
+            .then(|| judged.mark().copied())
+            .flatten();
         // Read-only receipt recovery precedes freshness and never applies the intent again
         // (Dispatch account binding 3). Missing or evicted receipts prove no non-application.
         let time_ms = if let Some(receipt) = txn

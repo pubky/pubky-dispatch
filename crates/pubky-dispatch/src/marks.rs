@@ -788,11 +788,12 @@ impl MarkStore {
         .await
     }
 
-    /// The mark's key becomes `key`, its head and creation time staying (Dispatch wire 7.3,
-    /// Table 3: an enrollment at a staged account that no document names yet, after a
-    /// service key change). Only the mark of the account created at `created_at_ms`
-    /// changes: without a mark, with another account's, or with that key already, nothing
-    /// changes.
+    /// The mark's key becomes `key`, all else staying (Dispatch wire 7.3, Table 3: an
+    /// enrollment at a staged account that no document names yet, after a service key
+    /// change). Only the mark at `read`'s position and creation changes, `read` being the
+    /// mark the caller judged under the account's lock, whose time floor may have risen
+    /// since: a mark that moved, another account's, none, or one with that key already is
+    /// left as it is.
     ///
     /// # Errors
     ///
@@ -800,15 +801,21 @@ impl MarkStore {
     pub async fn set_key(
         &self,
         identity: &str,
+        read: AccountMark,
         key: [u8; 32],
-        created_at_ms: u64,
     ) -> Result<MarkWrite, MarkStoreError> {
         self.check_gate()?;
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         self.write(move |gate| {
             inner.write_sync(gate.as_ref(), &identity, |held| match held {
-                MarkRead::Mark(mark) if mark.key != key && mark.created_at_ms == created_at_ms => {
+                MarkRead::Mark(mark)
+                    if mark.key != key
+                        && mark.created_at_ms == read.created_at_ms
+                        && mark.head() == read.head()
+                        && mark.state_version == read.state_version
+                        && mark.state_tag == read.state_tag =>
+                {
                     Some(AccountMark { key, ..mark })
                 }
                 MarkRead::Mark(_) | MarkRead::Missing | MarkRead::NotAMark => None,
@@ -2635,15 +2642,18 @@ mod tests {
             ..mark
         };
         assert_eq!(
-            store.set_key(ALICE, OTHER_KEY, 100).await.expect("set"),
+            store.set_key(ALICE, mark, OTHER_KEY).await.expect("set"),
             MarkWrite::Written(changed)
         );
         assert_eq!(
-            store.set_key(ALICE, OTHER_KEY, 100).await.expect("again"),
+            store
+                .set_key(ALICE, changed, OTHER_KEY)
+                .await
+                .expect("again"),
             MarkWrite::Unchanged(MarkRead::Mark(changed))
         );
         assert_eq!(
-            store.set_key(BOB, OTHER_KEY, 100).await.expect("none"),
+            store.set_key(BOB, mark, OTHER_KEY).await.expect("none"),
             MarkWrite::Unchanged(MarkRead::Missing)
         );
     }
@@ -2691,7 +2701,7 @@ mod tests {
         };
         assert_eq!(material(created).await.as_deref(), Some(&source));
         let MarkWrite::Written(changed) = store
-            .set_key(&identity, OTHER_KEY, 100)
+            .set_key(&identity, created, OTHER_KEY)
             .await
             .expect("set key")
         else {
@@ -2888,14 +2898,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_marks_set_key_refuses_another_creation_time() {
+    async fn test_marks_set_key_refuses_a_mark_other_than_the_one_read() {
+        // Only the mark the caller read changes: one of another creation, or one a delivery
+        // moved since, keeps its key (Dispatch wire 7.3, Table 3).
         let (_dir, store) = open();
-        let mark = with_mark(&store, ALICE, head(1, 3, 1)).await;
+        store.create_zero(ALICE, KEY, 100).await.expect("zero");
+        let MarkRead::Mark(read) = store.read(ALICE).await.expect("read") else {
+            panic!("a mark");
+        };
+        let other_creation = AccountMark {
+            created_at_ms: read.created_at_ms - 1,
+            ..read
+        };
         assert_eq!(
-            store.set_key(ALICE, OTHER_KEY, 99).await.expect("other"),
-            MarkWrite::Unchanged(MarkRead::Mark(mark))
+            store
+                .set_key(ALICE, other_creation, OTHER_KEY)
+                .await
+                .expect("other"),
+            MarkWrite::Unchanged(MarkRead::Mark(read))
         );
-        assert_eq!(store.read(ALICE).await.expect("read"), MarkRead::Mark(mark));
+        let Advance::Moved(moved) = store
+            .advance(ALICE, at(head(1, 1, 1)), KEY, read.created_at_ms)
+            .await
+            .expect("advance")
+        else {
+            panic!("the mark moved");
+        };
+        assert_eq!(
+            store.set_key(ALICE, read, OTHER_KEY).await.expect("moved"),
+            MarkWrite::Unchanged(MarkRead::Mark(moved))
+        );
+        assert_eq!(
+            store.read(ALICE).await.expect("read"),
+            MarkRead::Mark(moved)
+        );
     }
 
     #[tokio::test]
@@ -3017,7 +3053,7 @@ mod tests {
         let original = with_mark(&store, ALICE, head(1, 2, 3)).await;
         let store_id = store.identity().await.expect("store identity");
         store
-            .set_key(ALICE, [9; 32], 100)
+            .set_key(ALICE, original, [9; 32])
             .await
             .expect("changed key");
         let changed = store.read(ALICE).await.expect("read");
@@ -3746,7 +3782,7 @@ mod tests {
                     "list" => store.list().await.map(|_| ()),
                     "create" => store.create_zero("carol", KEY, 1).await.map(|_| ()),
                     "take" => store.take(ALICE, mark, KEY, 200).await.map(|_| ()),
-                    "set_key" => store.set_key(ALICE, [8; 32], 100).await.map(|_| ()),
+                    "set_key" => store.set_key(ALICE, mark, [8; 32]).await.map(|_| ()),
                     "advance" => store
                         .advance(ALICE, at(mark.head()), KEY, 100)
                         .await
@@ -3874,7 +3910,7 @@ mod tests {
                 match action {
                     "create" => store.create_zero(BOB, KEY, 2_000).await.map(|_| ()),
                     "take" => store.take(ALICE, mark, OTHER_KEY, 2_000).await.map(|_| ()),
-                    "set_key" => store.set_key(ALICE, OTHER_KEY, 100).await.map(|_| ()),
+                    "set_key" => store.set_key(ALICE, mark, OTHER_KEY).await.map(|_| ()),
                     "advance" => store
                         .advance(ALICE, at(head(1, 5, 2)), KEY, 100)
                         .await
@@ -3987,7 +4023,7 @@ mod tests {
         };
         stale(store.create_zero(BOB, KEY, 1).await.map(|_| ()));
         stale(store.take(ALICE, mark, OTHER_KEY, 9).await.map(|_| ()));
-        stale(store.set_key(ALICE, OTHER_KEY, 100).await.map(|_| ()));
+        stale(store.set_key(ALICE, mark, OTHER_KEY).await.map(|_| ()));
         stale(store.raise_floor(ALICE, 100, 5_000).await.map(|_| ()));
         stale(
             store
@@ -4089,7 +4125,10 @@ mod tests {
                     "{fault}"
                 );
                 assert_eq!(
-                    store.set_key(ALICE, OTHER_KEY, 100).await.expect("set key"),
+                    store
+                        .set_key(ALICE, mark, OTHER_KEY)
+                        .await
+                        .expect("set key"),
                     MarkWrite::Unchanged(lost),
                     "{fault}"
                 );
@@ -4287,7 +4326,7 @@ mod tests {
                         store.list().await.map(|_| ()),
                         store.create_zero(ALICE, KEY, 100).await.map(|_| ()),
                         store.take(ALICE, mark, KEY, 200).await.map(|_| ()),
-                        store.set_key(ALICE, OTHER_KEY, 100).await.map(|_| ()),
+                        store.set_key(ALICE, mark, OTHER_KEY).await.map(|_| ()),
                         store
                             .advance(ALICE, at(head(1, 5, 5)), KEY, 100)
                             .await

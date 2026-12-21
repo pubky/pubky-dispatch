@@ -1002,7 +1002,7 @@ impl Service {
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    async fn wait_before_mark_move(&self) {
+    pub(super) async fn wait_before_mark_move(&self) {
         let pause = self.mark_move_pause.lock().take();
         if let Some(pause) = pause {
             pause.wait().await;
