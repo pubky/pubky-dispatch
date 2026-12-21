@@ -222,8 +222,14 @@ pub enum BackupFound {
 }
 
 /// The user's confirmation of a recovery with the identity key alone, bound to the whole
-/// survey they were shown, with the listed apps they chose to drop (Dispatch spec 12.8). This
-/// is the host's attestation, not verification that a user interface was shown.
+/// survey, with the listed apps they chose to drop (Dispatch spec 12.8). This is the host's
+/// attestation, not verification that a user interface was shown.
+///
+/// Where a restore finds the signer backup missing or unreadable, or still stale at a second
+/// try, the user's action that started it (restoring the app, signing in, or starting the
+/// take-over) confirms the survey: the host asks nothing more and drops no app. Not after a
+/// transport, Homeserver or store failure, nor while the service doesn't serve the account:
+/// the host retries those.
 #[derive(Clone, Debug)]
 pub struct KeyRecoveryConfirmed {
     digest: [u8; 32],
@@ -244,7 +250,8 @@ impl KeyRecoveryConfirmed {
     }
 
     /// Made by the host only after showing `survey` and what it loses, with `dropped` the
-    /// apps of the survey the user chose to revoke too.
+    /// apps of the survey the user chose to revoke too, or, with none dropped, where the
+    /// user's action that started a restore confirms it ([`KeyRecoveryConfirmed`]).
     #[must_use]
     pub fn shown_and_confirmed(survey: &KeyRecoverySurvey, dropped: &[[u8; 16]]) -> Self {
         Self {

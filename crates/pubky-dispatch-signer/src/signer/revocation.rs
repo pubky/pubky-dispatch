@@ -45,12 +45,15 @@ use crate::error::{RecordsFault, Refusal, Result, SignerError};
 use crate::state::{self, Flow, RefusedRequest, RenewBatch, Revoking, SignerState, TakenAt};
 
 /// The host's word that it showed the user what a step does and the user confirmed it: a
-/// revocation cuts an app off for good (design note, section 5).
+/// revocation cuts an app off for good (design note, section 5). For a restore from the
+/// signer backup, the user's own restore of the app or sign-in can be that confirmation,
+/// with no separate question ([`Signer::restore_new`], Dispatch spec 12.8).
 #[derive(Clone, Copy, Debug)]
 pub struct UserConfirmed(());
 
 impl UserConfirmed {
-    /// Made by the host only once the user has seen the consequence and confirmed it.
+    /// Made by the host only once the user has seen the consequence and confirmed it, or,
+    /// for a restore, has taken the action [`Signer::restore_new`] names.
     #[must_use]
     pub fn shown_and_confirmed() -> Self {
         Self(())

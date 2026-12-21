@@ -742,7 +742,9 @@ impl Signer {
         self.state.identity
     }
 
-    /// This install's signer ID (Dispatch spec 4.3).
+    /// This install's signer ID (Dispatch spec 4.3). The host keeps it in the app's own
+    /// backup, which tells a later restore whose install `identity.json` names (Dispatch
+    /// spec 12.8).
     pub fn install_id(&self) -> [u8; 16] {
         self.state.install
     }

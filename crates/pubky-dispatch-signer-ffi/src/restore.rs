@@ -57,6 +57,13 @@ impl SignerEnvironment {
     /// `RecoveryRefused` when the service refuses the version, and the host follows that
     /// status.
     ///
+    /// When the newest `identity.json` names the signer ID the app remembers for its own
+    /// install, kept in the app's own backup, the user's own restore of the app, or sign-in to
+    /// the identity, is the `confirmation`: the host asks nothing more. When it names another
+    /// install, or the app remembers no signer ID, the host calls this only once the user
+    /// starts the take-over it offers (Dispatch spec 12.8). Once this returns, the host saves
+    /// the signer's `install_id` in that backup.
+    ///
     /// Shut down an open signer for this identity on the store first: while one holds its
     /// records, this is refused with `StoreErrorKind::InUse`. A store that holds usable
     /// records for the identity is refused with `RefusalKind::AlreadySetUp` and left as it is;
