@@ -3341,6 +3341,7 @@ impl Signer {
         let already = self.judge_homeserver_copy(&mine, copy.clone()).await?;
         // The copy this publication would write over is kept at once, as soon as it is
         // judged, also when an alarm then holds the publication (Dispatch spec 12.8).
+        let revoking = self.state.revoking.clone();
         let kept = if already {
             None
         } else {
@@ -3361,6 +3362,14 @@ impl Signer {
             let Some(kept) = self.backed_up_for_publication(kept).await? else {
                 return Ok(());
             };
+            // A revocation of an app a recovery's version lists, kept from the copy or the
+            // backup, goes to the service before the version is published (Dispatch spec 12.6
+            // step 1): then the publication starts over, its checks read again.
+            if self.state.revoking != revoking && self.revoke_before_publication()? {
+                drop(kept);
+                self.revoke_at_dispatch().await?;
+                return self.publish().await;
+            }
             let bytes = serde_json::to_vec(&newest.doc).map_err(|_| RecordsFault::Encode)?;
             self.put_identity(bytes, kept)
                 .await
