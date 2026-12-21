@@ -4095,3 +4095,73 @@ async fn test_restore_after_a_refused_replay_owes_its_version_while_the_dispatch
         assert!(signed_next, "{code:?}: the next version was never sent");
     }
 }
+
+#[tokio::test]
+async fn test_restore_refusal_of_its_own_version_waits_for_the_dispatch_read_before_ending() {
+    // The Dispatch and the backup hold this install's own version 9. The restore signs 10,
+    // whose delivery goes unanswered. Resumed, 10 is refused for good, and the read at the mark
+    // that would confirm 9 in force fails. Reopened and resumed, the install signs nothing
+    // past 10: the delivery is asked again, and only a refusal confirmed at the mark ends what
+    // is owed, in the same commit as the flow (Dispatch wire 3.13).
+    for code in [ErrorCode::BadRequest, ErrorCode::TooLarge] {
+        let world = World::new();
+        let (signer, memory) = world.enrolled().await;
+        let first = signer.identity_doc().unwrap().unwrap();
+        drop(signer);
+        let (nine, backup) = own_newer(&world, &first, 9);
+        world.dispatch.deliver_identity(&nine).unwrap();
+        world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+        let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
+            .await
+            .unwrap();
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        });
+        signer.restore(confirmed()).await.unwrap_err();
+        let refuse = || {
+            world.dispatch.fail_next(DispatchFault::Error {
+                path: "/identity".into(),
+                code,
+                current: serde_json::Value::Null,
+            })
+        };
+        refuse();
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/apps".into(),
+            after: 0,
+        });
+        signer.resume().await.unwrap_err();
+        drop(signer);
+        let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
+            .await
+            .unwrap();
+        refuse();
+        let _ = signer.resume().await;
+        let _ = signer.run_due().await;
+        let _ = signer.resume().await;
+        let sent = world.sent_docs();
+        let highest = sent.iter().map(|d| d.version()).max();
+        assert_eq!(highest, Some(10), "{code:?}");
+        // The same version 10 each time, its bytes asked again after the reopen.
+        let tens: std::collections::BTreeSet<_> = sent
+            .iter()
+            .filter(|d| d.version() == 10)
+            .map(|d| d.hash())
+            .collect();
+        assert_eq!(tens.len(), 1, "{code:?}");
+        assert!(
+            sent.iter().filter(|d| d.version() == 10).count() >= 3,
+            "{code:?}"
+        );
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), nine.hash());
+        assert_eq!(signer.status(), SignerStatus::Signing, "{code:?}");
+        // Settled: nothing more goes out, and the next step signs version 11.
+        let _ = signer.resume().await;
+        let _ = signer.run_due().await;
+        assert_eq!(world.sent_docs().len(), sent.len(), "{code:?}");
+        let next = signer.set_record_max_age(Some(60)).await.unwrap();
+        assert_eq!(next.version(), 11, "{code:?}");
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
+    }
+}

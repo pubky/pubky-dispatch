@@ -458,7 +458,6 @@ fn confirm_rotation(
     expected.version = successor.version();
     expected.data_epoch = epoch;
     let rotation = Rotation::of(predecessor, successor);
-    let removal = rotation == Rotation::Removal;
     match rotation {
         Rotation::Correction => {
             // It sends no keys, so the epoch kept must be the one the keys sent show: at
@@ -527,7 +526,14 @@ fn confirm_rotation(
         }
     }
     Signer::apply_earlier_distrust(state, &mut expected);
-    if removal {
+    // Sized as it was signed: every rotation's version is signed leaving a removal its room,
+    // and the one decision of whether it is sized as a removal is taken again on what it was
+    // built from (Dispatch wire 3.3).
+    if super::sized_as_removal(
+        predecessor.body(),
+        &expected,
+        super::SizeCheck::LeaveRemovalRoom,
+    ) {
         expected = Signer::select_removal_entries(state, expected, predecessor.hash())?;
     }
     let next_epoch = if rotation == Rotation::Correction {
@@ -602,7 +608,7 @@ fn confirm_rotation(
         }
         // Approval lists the app before it joins. The removal sends no rotation bundle
         // to an app for which the service has never taken a record (wire 3.5, 7.4.12).
-        if removal && status.record_cert.is_none() {
+        if rotation == Rotation::Removal && status.record_cert.is_none() {
             if status.record_at.is_some()
                 || status.last_seen.is_some()
                 || status.full_bundle_requested.is_some()
@@ -1761,9 +1767,8 @@ impl Signer {
             }
             return Ok(());
         }
-        // Sealed before the check, so only the check's read comes before the write.
-        let backup = self.seal_backup(&newest.doc, newest.prev, &self.newest_account()?)?;
-        let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
+        // Sealed after the check, so what it keeps from a backup of the same version goes in;
+        // only the check's read comes before the write.
         let raised = match self.check_backup_write().await {
             Ok(raised) => raised,
             Err(SignerError::Homeserver(_) | SignerError::Dispatch(_)) => {
@@ -1776,6 +1781,8 @@ impl Signer {
             }
             Err(error) => return Err(error),
         };
+        let backup = self.seal_backup(&newest.doc, newest.prev, &self.newest_account()?)?;
+        let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
         let written = self
             .env
             .homeserver
@@ -1823,7 +1830,12 @@ impl Signer {
         }
         if confirmed {
             state.backup_owed = false;
-            state.publish_after_backup = false;
+            // A replay holding an earlier time no backup carries keeps its publication
+            // waiting for the version that carries it ([`Signer::publish`]).
+            let mark = state.newest_doc()?;
+            if mark.is_none_or(|mark| super::revocation::earlier_picks(&state, &mark).is_empty()) {
+                state.publish_after_backup = false;
+            }
             state.alerts.retain(|a| *a != Alert::BackupNotWritten);
         } else {
             state.alert(Alert::BackupNotWritten);
@@ -1918,6 +1930,7 @@ pub(super) fn no_copy() -> AppsAnswer {
 /// later, when a version signed already is published or its backup written, isn't carried
 /// here.
 #[must_use = "every removal a verified copy shows is kept"]
+#[derive(Clone)]
 pub(super) struct VerifiedCopies {
     docs: Vec<IdentityDoc>,
     backup: Option<BackupView>,
