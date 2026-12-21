@@ -1358,6 +1358,99 @@ async fn test_revocation_refuses_an_app_that_isnt_listed() {
 }
 
 #[tokio::test]
+async fn test_revocation_drops_the_apps_undelivered_claim() {
+    // `a`'s revocation stays pending at the Dispatch: its claim is gone at once and after a
+    // reload, while `b`'s claim is kept and still released (Dispatch wire 3.10.1).
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let a = App::with_keys(
+        AppKeys::from_secrets([3; 32], [4; 32]),
+        &["notes"],
+        None,
+        [9; 32],
+    );
+    let b = App::with_keys(
+        AppKeys::from_secrets([5; 32], [6; 32]),
+        &["notes"],
+        None,
+        [10; 32],
+    );
+    let mut requests = Vec::new();
+    for app in [&a, &b] {
+        let review = signer.review(&app.request, &app.auth).unwrap();
+        requests.push(signer.approve(review).await.unwrap().request);
+    }
+    let (a_request, b_request) = (requests[0], requests[1]);
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    signer
+        .revoke(a.keys.app_id_bytes(), None, confirmed())
+        .await
+        .unwrap_err();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert!(doc.listed_cert(&a.keys.app_id_bytes()).is_some());
+    let check = |signer: &Signer| {
+        assert!(!signer.holds_claim(&a_request).unwrap());
+        assert!(signer.approved(&a_request).unwrap().is_none());
+        assert!(signer.holds_claim(&b_request).unwrap());
+        assert!(signer.approved(&b_request).unwrap().is_some());
+    };
+    check(&signer);
+    drop(signer);
+    let signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    check(&signer);
+}
+
+#[tokio::test]
+async fn test_revocation_keeps_the_claim_of_an_app_not_revoked() {
+    // A revocation refused before anything is kept leaves every claim in place.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let request = signer.approve(review).await.unwrap().request;
+    assert_eq!(
+        signer.revoke([7; 16], None, confirmed()).await.unwrap_err(),
+        Refusal::NotListed.into()
+    );
+    assert!(signer.holds_claim(&request).unwrap());
+    assert!(signer.approved(&request).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn test_revocation_departure_drops_the_apps_claim_when_its_removal_isnt_delivered() {
+    // The app joined without its claim reported delivered, then left at the Dispatch. The
+    // version removing it isn't delivered: the app is cut off, and its claim goes with it at
+    // once and after a reload (Dispatch wire 3.10.1).
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let approved = signer.approve(review).await.unwrap();
+    world.join(&app, &approved);
+    let id = app.keys.app_id_bytes();
+    assert!(signer.holds_claim(&approved.request).unwrap());
+    world.dispatch.leave(id).unwrap();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.complete_removals().await.unwrap_err();
+    assert!(refused_for_good(&signer, &app));
+    assert!(!signer.holds_claim(&approved.request).unwrap());
+    assert!(signer.approved(&approved.request).unwrap().is_none());
+    drop(signer);
+    let signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    assert!(!signer.holds_claim(&approved.request).unwrap());
+}
+
+#[tokio::test]
 async fn test_revocation_cut_short_is_completed_at_the_next_run() {
     let world = World::new();
     let (mut signer, _) = world.enrolled().await;

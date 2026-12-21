@@ -666,8 +666,7 @@ impl Signer {
     /// Whether the records cut `app_id` off: a tombstone, or a revocation asked for. Such an
     /// app gets no key bundle part (Dispatch spec 12.2).
     pub(super) fn cut_off(&self, app_id: &[u8; 16]) -> bool {
-        self.state.tombstones.contains(app_id)
-            || self.state.revoking.iter().any(|r| &r.app_id == app_id)
+        self.state.cut_off(app_id)
     }
 
     /// Every certificate the signer holds, verified.
