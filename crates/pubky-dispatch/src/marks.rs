@@ -791,9 +791,10 @@ impl MarkStore {
     /// The mark's key becomes `key`, all else staying (Dispatch wire 7.3, Table 3: an
     /// enrollment at a staged account that no document names yet, after a service key
     /// change). Only the mark at `read`'s position and creation changes, `read` being the
-    /// mark the caller judged under the account's lock, whose time floor may have risen
-    /// since: a mark that moved, another account's, none, or one with that key already is
-    /// left as it is.
+    /// account's own mark as the caller judged it under the account's lock, whose time floor
+    /// may have risen since: a mark that moved, one of another creation, none, or one with
+    /// that key already is left as it is. The caller never passes an older unassociated mark
+    /// beside the account (Dispatch account binding 3.2).
     ///
     /// # Errors
     ///

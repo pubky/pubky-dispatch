@@ -81,8 +81,9 @@ struct Enrolled {
     prior: Option<Box<AccountMark>>,
     /// The mark, as read under the lock, that takes the key the answer names, the current
     /// one, as the last step before the commit: at a staged account at its (0, 0) mark that
-    /// no document naming this service serves, or one that requires recovery activation
-    /// (Dispatch wire 3.7, 7.3 Table 3).
+    /// no document naming this service serves, or one that requires recovery activation;
+    /// only a mark of the account's own creation (Dispatch wire 3.7, 7.3 Table 3; account
+    /// binding 3.2).
     takes_key: Option<AccountMark>,
 }
 
@@ -750,11 +751,14 @@ impl Service {
         // one, a retry's answer included: the signer pins the key from it, the service may
         // have changed its key since the first answer, and the mark's key signs every later
         // answer there. A mark that records a head keeps the key its clients pinned until a
-        // start names another (Dispatch wire 3.7, 7.3 Tables 2 and 3).
+        // start names another (Dispatch wire 3.7, 7.3 Tables 2 and 3). Only the account's own
+        // mark: an older unassociated one beside it, from an earlier lifetime and perhaps an
+        // earlier key, keeps its key (Dispatch account binding 3.2).
         let takes_key = (recovering
             || (!named && matches!(judged.judgement.decision.verdict, verdict::Verdict::Staged)))
         .then(|| judged.mark().copied())
-        .flatten();
+        .flatten()
+        .filter(|mark| mark.created_at_ms == created);
         // Read-only receipt recovery precedes freshness and never applies the intent again
         // (Dispatch account binding 3). Missing or evicted receipts prove no non-application.
         let time_ms = if let Some(receipt) = txn
