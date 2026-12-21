@@ -3850,6 +3850,36 @@ async fn test_app_restore_checked_ends_without_an_answer_from_the_user() {
 }
 
 #[tokio::test]
+async fn test_app_restore_ends_for_a_protocol_only_after_a_feed_page() {
+    // The restore's key check ran, but no feed page was read since, so a continuity gap
+    // would not show yet: the protocol's call is refused for now, and goes through after a
+    // later read (Dispatch spec 8.3, 12.4 step 2.4).
+    let w = World::new();
+    let app = w.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    let (mut restored, _) = restored(&w, &backup).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert!(restored.state.restore.as_ref().unwrap().key_checked);
+    assert!(restored.restore_question().is_empty());
+    let error = restored.end_reconcile_for("sample").await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::NotNow(_))),
+        "{error:?}"
+    );
+    assert!(restored.reconcile_mode());
+    assert!(restored.may_attempt(false).is_err());
+    restored.receive(None).await.unwrap();
+    assert!(restored.end_reconcile_for("sample").await.unwrap());
+    assert!(!restored.reconcile_mode());
+    assert!(restored.state.restore.is_none());
+}
+
+#[tokio::test]
 async fn test_app_restore_refused_registration_is_a_compromise() {
     let w = World::new();
     let mut app = w.join("wallet").await;

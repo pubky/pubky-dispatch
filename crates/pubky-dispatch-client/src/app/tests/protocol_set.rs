@@ -1429,6 +1429,33 @@ async fn test_protocol_set_reconcile_mode_ends_once_every_protocol_ends_it() {
     assert!(!app.reconcile_mode());
 }
 
+#[tokio::test]
+async fn test_protocol_set_reconcile_mode_started_again_asks_every_protocol_again() {
+    // `tasks` ended the reconcile mode of a checked restore; a restore in place starts it
+    // again, so `chat` ending it doesn't end it: `tasks` reconciles again too (Dispatch spec
+    // 12.4 step 2.4).
+    let p = Pair::new();
+    let (_app, backup) = with_state(&p).await;
+    let env = p.w.env_on(Arc::clone(&p.store) as Arc<dyn StateStore>);
+    let mut app = App::restore(env.clone(), p.set(), World::config(), &backup)
+        .await
+        .unwrap();
+    app.refresh_identity().await.unwrap();
+    read(&mut app, 1).await;
+    assert!(!app.end_reconcile_for("tasks").await.unwrap());
+    drop(app);
+    let mut app = App::restore(env, p.set(), World::config(), &backup)
+        .await
+        .unwrap();
+    app.refresh_identity().await.unwrap();
+    read(&mut app, 1).await;
+    assert!(app.reconcile_mode());
+    assert!(!app.end_reconcile_for("chat").await.unwrap());
+    assert!(app.reconcile_mode());
+    assert!(app.end_reconcile_for("tasks").await.unwrap());
+    assert!(!app.reconcile_mode());
+}
+
 /// The stubs after `app`'s cursor dropped behind a checkpoint, more than 30 days old, by
 /// `writer`'s chain items (Dispatch wire 7.4.4): `app`'s next read continues from the
 /// checkpoint with its continuity unverified.

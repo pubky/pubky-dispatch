@@ -306,6 +306,9 @@ struct Read {
     /// The restore's check of the held cursor as this page settled it, taken once the
     /// page's commit is done.
     restore_cursor: Option<super::held_cursor::RestoreCursor>,
+    /// This page is the first one checked against the chain since a restore (`rpage`),
+    /// taken once the page's commit is done.
+    restore_paged: bool,
 }
 
 /// How a page of the feed ended, when the read didn't stop on it.
@@ -333,6 +336,7 @@ impl Read {
             left: std::collections::BTreeSet::new(),
             run: std::collections::BTreeSet::new(),
             restore_cursor: None,
+            restore_paged: false,
         }
     }
 
@@ -1104,6 +1108,12 @@ impl App {
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut read.tx)?;
         }
+        // The chain checked a page since the restore: a gap from the backup's position has
+        // shown, if there is one (Dispatch spec 8.3, 12.4 step 2.4).
+        if self.state.restore_page_owed {
+            read.tx.delete(key::RESTORE_PAGE)?;
+            read.restore_paged = true;
+        }
         // Continuity unverified starts reconcile mode anew: every protocol reconciles again,
         // whichever ended the mode before (Dispatch spec 12.4 step 2.4).
         if history_gap.is_some() {
@@ -1496,6 +1506,9 @@ impl App {
         self.commit(read.tx).await?;
         if let Some(check) = read.restore_cursor {
             self.state.restore_cursor = Some(check);
+        }
+        if read.restore_paged {
+            self.state.restore_page_owed = false;
         }
         Ok(())
     }

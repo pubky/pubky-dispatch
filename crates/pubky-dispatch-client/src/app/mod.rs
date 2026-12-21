@@ -851,6 +851,9 @@ pub(crate) struct AppState {
     pub(crate) go_ahead: GoAhead,
     /// The last restore's check of the cursor the service holds (`hcur`).
     pub(crate) restore_cursor: Option<held_cursor::RestoreCursor>,
+    /// After a restore, no feed page read since was checked against the chain yet (`rpage`):
+    /// a continuity gap from the backup's position would not show (Dispatch spec 8.3).
+    pub(crate) restore_page_owed: bool,
     pub(crate) leave: Option<LeaveState>,
     pub(crate) service_time: Option<ServiceTime>,
     /// The app isn't current any more, or its account is gone: every read stops.
@@ -1324,6 +1327,7 @@ impl App {
                 base_entry: None,
                 go_ahead: GoAhead::None,
                 restore_cursor: None,
+                restore_page_owed: false,
                 leave: None,
                 service_time: None,
                 health: health::ServiceHealth::default(),
@@ -1712,6 +1716,7 @@ impl App {
             base_entry,
             go_ahead: GoAhead::None,
             restore_cursor: reader.get(key::RESTORE_CURSOR).await?,
+            restore_page_owed: reader.exists(key::RESTORE_PAGE).await?,
             leave,
             service_time: reader.get(key::SERVICE_TIME).await?,
             gone: reader.get(provider::keys::GONE).await?,
@@ -3304,6 +3309,7 @@ impl App {
                     restored_at_ms: env.clock.now_ms(),
                     verdict: None,
                 }),
+                restore_page_owed: true,
                 leave: None,
                 service_time: None,
                 health: previous_health,
@@ -3970,6 +3976,9 @@ impl App {
         if let Some(check) = &s.restore_cursor {
             tx.put(key::RESTORE_CURSOR, check)?;
         }
+        if s.restore_page_owed {
+            tx.put(key::RESTORE_PAGE, &true)?;
+        }
         if let Some(restore) = &s.restore {
             tx.put(key::RESTORE, restore)?;
         }
@@ -4072,9 +4081,11 @@ impl App {
         }
     }
 
-    /// Whether the app is in reconcile mode: after a restore, or with continuity unverified
-    /// (Dispatch spec 8.3, 12.4). The protocol makes no new attempts until its reconciliation
-    /// ends it ([`App::end_reconcile`]).
+    /// Whether the app is in reconcile mode: after a restore or a provider loss, or with
+    /// continuity unverified (Dispatch spec 8.3, 12.4, 12.6). The protocol makes no new
+    /// attempts until its reconciliation ends it: each protocol ends it with
+    /// [`App::end_reconcile_for`], and the user's decision with [`App::end_reconcile`], the
+    /// only way while continuity is unverified.
     pub fn reconcile_mode(&self) -> bool {
         self.state.restore.as_ref().is_some_and(|r| r.reconcile) || self.chain_gap()
     }
@@ -4138,10 +4149,19 @@ impl App {
     /// continuity: that is the user's recovery decision, [`App::end_reconcile`] (Dispatch
     /// spec 8.3).
     ///
+    /// After a restore it waits for the restore's own checks: the receive key check has
+    /// closed the registrations the restore asks about, and a feed page read since was
+    /// checked against the chain, where a continuity gap from the backup's position shows.
+    /// Each runs at a [`App::receive`]; a call before them is refused for now, nothing kept,
+    /// and the protocol calls again after a later read. A read that can't finish them, as
+    /// while the own directory entry doesn't verify, holds the call each time;
+    /// [`App::end_reconcile`] ends the mode then, as the user's decision.
+    ///
     /// # Errors
     ///
     /// [`Refusal::Usage`] for a protocol not registered; [`Refusal::NotNow`] while the
-    /// continuity is unverified ([`App::chain_gap`]); as [`App::end_reconcile`].
+    /// restore's checks aren't done, or while the continuity is unverified
+    /// ([`App::chain_gap`]); as [`App::end_reconcile`].
     pub async fn end_reconcile_for(&mut self, protocol: &str) -> Result<bool, AppError> {
         Box::pin(async move {
             self.check_registered(protocol)?;
@@ -4153,6 +4173,9 @@ impl App {
                 return Err(Refusal::RestoreQuestionOpen.into());
             }
             self.refuse_before_upload().await?;
+            if !self.restore_checked() {
+                return Err(Refusal::NotNow("the restore's checks aren't done".into()).into());
+            }
             if self.chain_gap() {
                 return Err(Refusal::NotNow("continuity unverified".into()).into());
             }
@@ -4195,6 +4218,19 @@ impl App {
         self.close_reconcile().await
     }
 
+    /// Whether the last restore's own checks are done, so its reconcile mode may end without
+    /// the user (Dispatch spec 8.3, 12.4): its receive key check closed the registrations it
+    /// asks about (`own_key_n`, set once the key it registers is noted), and a feed page read
+    /// since was checked against the chain. True without a restore, as after a provider loss
+    /// alone, whose own steps hold the mode until its upload.
+    fn restore_checked(&self) -> bool {
+        self.state
+            .restore
+            .as_ref()
+            .is_none_or(|r| r.key_checked && r.own_key_n.is_some())
+            && !self.state.restore_page_owed
+    }
+
     /// Ends reconcile mode for every protocol at once, and the unverified continuity with
     /// it, unless the restore question is open or the evidence upload is owed.
     async fn close_reconcile(&mut self) -> Result<(), AppError> {
@@ -4205,25 +4241,43 @@ impl App {
             }
             self.refuse_before_upload().await?;
             let mut tx = self.tx()?;
-            // With its key check done and nothing left to ask, the restore is over: its
-            // record goes, and no registration is judged by the restore rule again.
-            let over = self.state.restore.as_ref().is_some_and(|r| r.key_checked);
+            // With its checks done and nothing left to ask, the restore is over: its record
+            // goes, and no registration is judged by the restore rule again. Before that the
+            // record stays, out of reconcile mode, so the checks still to run judge by it.
+            let over = self.state.restore.is_some() && self.restore_checked();
+            let mut kept = None;
             if over {
                 tx.delete(key::RESTORE)?;
                 tx.delete(key::RESTORE_CURSOR)?;
-            } else if let Some(restore) = self.state.restore.as_mut() {
-                restore.reconcile = false;
-                tx.put(key::RESTORE, restore)?;
+            } else if let Some(restore) = &self.state.restore {
+                let restore = RestoreState {
+                    reconcile: false,
+                    ..restore.clone()
+                };
+                tx.put(key::RESTORE, &restore)?;
+                kept = Some(restore);
             }
-            if let Some(chain) = self.state.chain.as_mut() {
+            let mut chain = self
+                .state
+                .chain
+                .as_ref()
+                .filter(|c| c.gap.is_some())
+                .cloned();
+            if let Some(chain) = chain.as_mut() {
                 chain.gap = None;
                 chain.write(&mut tx)?;
             }
             tx.delete(key::RECONCILED)?;
+            // Memory follows the store only once the commit is done.
             self.commit(tx).await?;
             if over {
                 self.state.restore = None;
                 self.state.restore_cursor = None;
+            } else if kept.is_some() {
+                self.state.restore = kept;
+            }
+            if chain.is_some() {
+                self.state.chain = chain;
             }
             Ok(())
         })
