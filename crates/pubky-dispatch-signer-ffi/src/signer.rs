@@ -22,7 +22,8 @@ pub enum SignerStatus {
     /// Set up, but no Dispatch has accepted a first `identity.json` yet, and `resume` finishes
     /// the enrollment (Dispatch wire 7.4.1).
     Enrolling,
-    /// Setup waits at the original step (Dispatch account binding 3).
+    /// The identity was set up elsewhere while this install's signed first creation was
+    /// pending: offer a confirmed `restore` (Dispatch account binding 3, Dispatch spec 12.8).
     FirstEnrollmentHeld,
     /// The selected service already held an account or its mark before this install signed
     /// a creation (Dispatch account binding 3).

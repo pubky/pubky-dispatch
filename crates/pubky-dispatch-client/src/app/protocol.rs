@@ -991,9 +991,22 @@ pub struct DenyListGap {
 /// # Callbacks and the store
 ///
 /// Every callback is synchronous and runs on the app's task, in the middle of one of its
-/// calls. A callback may read the host's store synchronously: the receive step through its
-/// [`ReceiveContext`], [`Protocol::sends_to`] and [`Protocol::provider_lost`]
-/// through a [`LocalView`], any callback through a handle of its own on the host's store.
+/// calls. A callback may read the host's store synchronously, through what it is given:
+///
+/// - a [`ReceiveContext`]: [`Protocol::receive`], [`Protocol::observe_record`],
+///   [`Protocol::record_lifetime_ended`], [`Protocol::record_put_back`] and
+///   [`Protocol::record_put_back_successor`];
+/// - a [`super::DeliveryView`]: [`Protocol::may_send`], [`Protocol::append_records`] and
+///   [`Protocol::judge_append`];
+/// - a [`LocalView`]: [`Protocol::sends_to`] and [`Protocol::provider_lost`];
+/// - a [`RestoreContext`]: [`Protocol::restore_layer`], which reads the store only in a
+///   restore in place.
+///
+/// Any callback may also read through a handle of its own on the host's store. These reads
+/// go straight to the store on the app's async task, not through the blocking pool, so the
+/// store's `get` and `scan` must answer at local speed ([`crate::store::StateStore`],
+/// "Where the calls run").
+///
 /// No callback writes the store: the app commits the protocol's local state only as the
 /// [`LocalWrite`]s a callback returns, or a batch or [`super::App::protocol_commit`]
 /// carries, each at the commit point its crash rules give it (`STATE.md`). A write made

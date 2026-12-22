@@ -372,12 +372,15 @@ pub enum Refusal {
     /// (Dispatch spec 12.8). A signed delivery or other pending work resumes normally.
     #[error("refused: no ordinary key recovery is pending before its signed version")]
     NoPendingKeyRecovery,
-    /// The original first creation cannot be restarted under the same absent account
-    /// binding (Dispatch account binding 3). Resume the pending action or use recovery.
+    /// The original first creation expired and can't be replaced under the same account
+    /// binding, or the call needs a first creation that isn't pending (Dispatch account
+    /// binding 3).
     #[error("refused: first enrollment cannot be restarted at this service")]
     FirstEnrollmentUnavailable,
-    /// Setup waits at the saved first step until the user addresses its alert.
-    #[error("refused: first enrollment is waiting for the user")]
+    /// The identity was set up elsewhere while this install's signed first creation was
+    /// pending ([`crate::Alert::FirstEnrollmentHeld`]). The user can restore the signer
+    /// (Dispatch account binding 3 and spec 12.8).
+    #[error("refused: this identity was set up elsewhere during first enrollment")]
     FirstEnrollmentHeld,
     /// First discovery found an account or its mark before this install signed a creation.
     /// The user can restore the signer (Dispatch account binding 3 and spec 12.8).
@@ -413,8 +416,10 @@ pub enum Refusal {
     #[error("refused: the Homeserver holds no identity.json")]
     HomeserverCopyMissing,
     /// The Homeserver's `identity.json` doesn't verify, which the signer's own steps never
-    /// leave: it is refused as [`Refusal::HomeserverCopyMissing`] is, with the same way past
-    /// it.
+    /// leave. At a provider loss it is refused as [`Refusal::HomeserverCopyMissing`] is, with
+    /// the same way past it. Found before a new first creation takes an expired one's place,
+    /// nothing is signed: [`crate::Signer::resume`] goes on once the user removed the file or
+    /// it verifies again (Dispatch account binding 3).
     #[error("refused: the Homeserver's identity.json doesn't verify")]
     HomeserverCopyUnreadable,
     /// The Dispatch holds a newer `identity.json` that this install didn't sign, which it

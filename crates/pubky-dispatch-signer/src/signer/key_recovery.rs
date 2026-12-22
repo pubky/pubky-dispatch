@@ -127,6 +127,8 @@ pub struct KeyRecoverySurvey {
     /// signed, or none: the takeover keeps its removals and earliest times, so the
     /// confirmation binds it too.
     matched_published: Option<[u8; 32]>,
+    /// The install the matching backup's version names, which `matched_backup` binds.
+    matched_signer: Option<[u8; 16]>,
     digest: [u8; 32],
 }
 
@@ -429,10 +431,17 @@ impl KeyRecoverySurvey {
             carried: None,
             matched_backup: None,
             matched_published: None,
+            matched_signer: None,
             digest: [0; 32],
         };
         survey.digest = digest_of(&survey);
         survey
+    }
+
+    /// The install named by the version a recovery under this survey goes on from: a matching
+    /// backup's, which is restored from in the recovery's place, or the service's copy.
+    pub(super) fn goes_on_from(&self) -> [u8; 16] {
+        self.matched_signer.unwrap_or(self.signer)
     }
 }
 
@@ -455,13 +464,10 @@ impl Signer {
     /// [`SignerError::Alarm`] while an alarm is held; the Dispatch's or the Homeserver's error.
     pub async fn survey_key_recovery(&mut self) -> Result<KeyRecoverySurvey> {
         self.refresh().await?;
-        let pending = self
-            .flow
-            .as_ref()
-            .filter(|flow| !matches!(flow, Flow::KeyRecover { .. }));
-        check_local_restore(&self.state, pending.is_some_and(Flow::blocks_restore))?;
+        let recovering = matches!(self.flow, Some(Flow::KeyRecover { .. }));
+        check_local_restore(&self.state, !recovering && self.flow_blocks_restore())?;
         let marks = marks_of(&self.state)?;
-        let first = self.flow.as_ref().and_then(Flow::first_account_origin);
+        let first = self.first_enrollment_origin()?;
         let selected = self.first_key_selection()?;
         let origin = selected
             .as_ref()
@@ -584,6 +590,25 @@ impl Signer {
                 first.as_deref(),
                 None,
             )
+            .await?
+            .survey)
+    }
+
+    /// The survey the recovery pending on this store goes on under, read as
+    /// [`Signer::restore_or_key_recovery`] reads it: at the service and the account its
+    /// enrollment selected, also when no other copy names them any more.
+    pub(super) async fn survey_pending(&mut self) -> Result<KeyRecoverySurvey> {
+        self.refresh().await?;
+        let Some(Flow::KeyRecover {
+            origin, enrollment, ..
+        }) = &self.flow
+        else {
+            return Err(Refusal::NoPendingKeyRecovery.into());
+        };
+        let (observed, _) = enrollment.existing(&self.state.identity, origin)?;
+        let marks = marks_of(&self.state)?;
+        Ok(self
+            .key_plan(&self.state, &marks, Some(origin), None, Some(&observed))
             .await?
             .survey)
     }
@@ -720,8 +745,8 @@ impl Signer {
     /// service's copy and the recovery `may_stop`, the backup is restored from in its place,
     /// and the revocations it carries are made at once, as the recovery makes them; the apps
     /// the user dropped are never revoked then. `None` when the recovery goes on. In place, a
-    /// refusal of the restore by the records is the error. Over unusable records nothing is
-    /// taken: that restore reads the backup itself first.
+    /// refusal of the restore by the records is the error. Over unusable records, the restore
+    /// that read the backup first refused it, so one that matches now came back since.
     async fn take_backup_over_recovery(
         &mut self,
         plan: &KeyPlan,
@@ -737,7 +762,11 @@ impl Signer {
                 check_local_restore(&self.state, false)?;
                 Some(RestoreLocal::intact(self.state.clone())?)
             }
-            Held::Unusable => return Ok(None),
+            Held::Unusable => {
+                let identity = self.state.identity;
+                let records = state::read(&self.store, &identity).await?;
+                Some(RestoreLocal::unusable(records, &identity)?)
+            }
         };
         // How the takeover and the recovery differ: both take the removals and earliest times
         // of the verified sources by one rule, `verified_removals`, but the takeover judges
@@ -1274,6 +1303,7 @@ impl Signer {
             .as_ref()
             .and(published.as_ref())
             .map(IdentityDoc::hash);
+        survey.matched_signer = matched.as_ref().map(|view| view.identity_doc.body().signer);
         survey.digest = digest_of(&survey);
         let view = fates.view(&copy, created, Limits::default());
         Ok(KeyPlan {
@@ -2065,6 +2095,7 @@ impl Signer {
                 carried: None,
                 matched_backup: None,
                 matched_published: None,
+                matched_signer: None,
                 digest: [0; 32],
             };
             survey.digest = digest_of(&survey);
@@ -2701,6 +2732,7 @@ mod tests {
             carried: None,
             matched_backup: None,
             matched_published: None,
+            matched_signer: None,
             digest: [0; 32],
         };
         let changes: Vec<fn(&mut KeyRecoverySurvey)> = vec![

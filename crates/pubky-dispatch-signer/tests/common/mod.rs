@@ -192,12 +192,14 @@ impl Homeserver for TestHomeserver {
     }
 }
 
-/// A store whose commits fail with `Unavailable`, applying nothing, while `failing` is set.
+/// A store whose commits fail with `Unavailable`, applying nothing, while `failing` is set or
+/// once the commits [`FlakyStore::fail_after`] allows went through.
 pub struct FlakyStore {
     pub inner: Arc<MemoryStore>,
     pub failing: Mutex<bool>,
     /// How many reads from now the one that fails is; none fails at 0.
     pub failing_read: Mutex<usize>,
+    pub commits_left: Mutex<Option<usize>>,
 }
 
 impl FlakyStore {
@@ -206,6 +208,7 @@ impl FlakyStore {
             inner,
             failing: Mutex::new(false),
             failing_read: Mutex::new(0),
+            commits_left: Mutex::new(None),
         })
     }
 
@@ -216,6 +219,11 @@ impl FlakyStore {
     /// Fail read number `nth` from now, counted from 1, and no other.
     pub fn fail_read(&self, nth: usize) {
         *self.failing_read.lock().unwrap() = nth;
+    }
+
+    /// Fail every owned commit after `commits` more; `None` fails none.
+    pub fn fail_after(&self, commits: Option<usize>) {
+        *self.commits_left.lock().unwrap() = commits;
     }
 }
 
@@ -267,6 +275,9 @@ impl StateStore for FlakyStore {
     {
         if *self.failing.lock().unwrap() {
             return Err(StoreError::Unavailable);
+        }
+        if let Some(left) = self.commits_left.lock().unwrap().as_mut() {
+            *left = left.checked_sub(1).ok_or(StoreError::Unavailable)?;
         }
         self.inner.commit_if(ns, owner, batch)
     }
@@ -352,7 +363,12 @@ pub struct World {
 
 impl World {
     pub fn new() -> Self {
-        let key = IdentityKey::from_secret(SECRET);
+        Self::of(SECRET)
+    }
+
+    /// The world of the identity whose key is `secret`.
+    pub fn of(secret: [u8; 32]) -> Self {
+        let key = IdentityKey::from_secret(secret);
         let clock = Arc::new(TestClock::new(START_MS));
         let dispatch = ScriptedDispatch::unenrolled(&key, SERVICE_SECRET, Arc::clone(&clock));
         Self {
@@ -360,7 +376,7 @@ impl World {
             dispatch,
             homeserver: Arc::new(TestHomeserver::default()),
             clock,
-            vault: Arc::new(Vault(Mutex::new(Some(SECRET)))),
+            vault: Arc::new(Vault(Mutex::new(Some(secret)))),
             approval_keys: Mutex::new(HashMap::new()),
             key,
         }
@@ -719,50 +735,44 @@ pub async fn signs_on(world: &World, signer: &mut Signer) {
     assert_eq!(world.backup().identity_doc().signed(), later.signed());
 }
 
-/// The env of `store` at a service that changed its key: the new current key answers successful
-/// enrollments, while this account remains served under the previous key (Dispatch spec 12.5,
-/// Dispatch wire 3.7).
-pub fn env_answering_enrollments_with_a_new_key(
-    world: &World,
-    store: Arc<dyn StateStore>,
-) -> SignerEnv {
+/// A service whose successful enrollment answers are signed with a different key, named in
+/// them only for a rotation (Dispatch wire 7.4.1). The account remains served under the
+/// previous key meanwhile (Dispatch spec 12.5, Dispatch wire 3.7).
+pub fn other_enrollment_key(world: &World, name_key: bool) -> Arc<MockTransport> {
     use pubky_dispatch_client::client::SentRequest;
-    use pubky_dispatch_client::transport::{Header, Response};
     use pubky_dispatch_core::http::{ResponseParts, header, sign_response};
     use pubky_dispatch_core::records::EnrollmentAnswer;
 
     let dispatch = world.dispatch.clone();
     let current = IdentityKey::from_secret([82; 32]);
-    let mut env = world.env(store);
-    env.transport = Arc::new(MockTransport::with_handler(move |request| {
-        let response = dispatch.handle(request)?;
+    Arc::new(MockTransport::with_handler(move |request| {
+        let mut response = dispatch.handle(request)?;
         if request.path_and_query != "/v1/enroll" || response.status != 200 {
             return Ok(response);
         }
-        let mut answer = EnrollmentAnswer::from_json(&response.body).unwrap();
-        answer.service_key = current.public();
-        let body = answer.to_json().unwrap();
-        let time = response.header(header::SERVER_TIME).unwrap();
+        if name_key {
+            let mut answer = EnrollmentAnswer::from_json(&response.body).unwrap();
+            answer.service_key = current.public();
+            response.body = answer.to_json().unwrap();
+        }
         let signature = sign_response(
             &current,
             &ResponseParts {
-                status: 200,
+                status: response.status,
                 request: SentRequest::of(request).received(true),
-                server_time: time,
+                server_time: response.header(header::SERVER_TIME).unwrap(),
                 head: None,
-                body: &body,
+                body: &response.body,
             },
         );
-        Ok(Response {
-            status: 200,
-            headers: vec![
-                Header::new(header::SERVER_TIME, time),
-                Header::new(header::SERVICE_SIGNATURE, &b64(&signature)),
-            ],
-            body,
-        })
-    }));
-    env
+        let signed = response
+            .headers
+            .iter_mut()
+            .find(|h| h.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE))
+            .unwrap();
+        signed.value = b64(&signature);
+        Ok(response)
+    }))
 }
 
 /// The signer backup of the account created at `created`, holding `doc` and `revoked`.

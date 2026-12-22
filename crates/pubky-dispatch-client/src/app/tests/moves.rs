@@ -877,7 +877,7 @@ async fn test_move_compares_the_admission_lists() {
         op.body().kind,
         OpKind::InviteCodeDelete { code_hash } if code_hash == planted
     )));
-    // Erin is shown, not removed.
+    // Erin counts toward unverified_kept_peers and stays on the list.
     assert!(
         !applied
             .iter()
@@ -11441,11 +11441,11 @@ async fn test_loss_at_the_list_step_after_a_key_change_is_followed_and_the_read_
 }
 
 #[tokio::test]
-async fn test_loss_lists_owed_at_a_key_change_still_show_an_unfamiliar_kept_peer() {
+async fn test_loss_lists_owed_at_a_key_change_still_count_an_unfamiliar_kept_peer() {
     // A key change in place while the loss still owes its lists: the switch adds nothing
     // back, which the loss's list upload does, but still compares before any read takes the
     // service's lists as the copy, so a kept peer the service holds and the app never saw
-    // is shown (Dispatch spec 12.5 step 4, 12.6 step 2).
+    // is counted (Dispatch spec 12.5 step 4, 12.6 step 2).
     use crate::app::RecoveryStep;
     let (lost, mut app, changed) =
         loss_interrupted_then_key_changed(RecoveryStep::Lists, false, |lost| {

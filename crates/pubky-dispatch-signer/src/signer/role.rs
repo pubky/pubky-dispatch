@@ -106,28 +106,16 @@ impl Signer {
             Ok(set_up) => set_up,
             Err(error) => local_damage(error).map(|()| false)?,
         };
-        let mut signer = if usable {
+        let (mut signer, first) = if usable {
             let mut signer = Self::open_owned(env, keyring, store).await?;
-            match Box::pin(signer.go_on()).await {
-                Ok(cut_off) => return Ok(signer.restored(cut_off)),
-                // What a restore settles: another install is named, the records are behind, a
-                // first setup found the account, or what a pending recovery was confirmed on
-                // changed.
-                Err(
-                    SignerError::NotNamed { .. }
-                    | SignerError::Refused(
-                        Refusal::RecordsBehind { .. }
-                        | Refusal::FirstAccountPresent
-                        | Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged),
-                    ),
-                ) => {}
-                Err(error) => return Err(error),
-            }
-            signer
+            let first = Box::pin(signer.go_on_or_restore(own)).await;
+            (signer, first)
         } else {
-            Self::restore_target(env, keyring, store)?
+            let mut signer = Self::restore_target(env, keyring, store)?;
+            let first = Box::pin(signer.restore_or_recover(own)).await;
+            (signer, first)
         };
-        let cut_off = match Box::pin(signer.restore_or_recover(own)).await {
+        let cut_off = match first {
             // A copy changed between the survey and the signing. What is there now decides.
             Err(SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged))) => {
                 Box::pin(signer.restore_or_recover(own)).await?
@@ -145,23 +133,47 @@ impl Signer {
         }
     }
 
+    /// Go on with records that read, or restore where another copy has to settle what was found:
+    /// another install is named, the records are behind, a first setup found the identity set
+    /// up elsewhere, or what a pending recovery was confirmed on changed.
+    async fn go_on_or_restore(&mut self, kept_id: Option<[u8; 16]>) -> Result<Vec<[u8; 16]>> {
+        match Box::pin(self.go_on()).await {
+            Err(
+                SignerError::NotNamed { .. }
+                | SignerError::Refused(
+                    Refusal::RecordsBehind { .. }
+                    | Refusal::FirstAccountPresent
+                    | Refusal::FirstEnrollmentHeld
+                    | Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged),
+                ),
+            ) => Box::pin(self.restore_or_recover(kept_id)).await,
+            gone_on => gone_on,
+        }
+    }
+
     /// Finish what a stopped call left on these records, and check that every copy still shows
     /// this install as the signer. Returns the apps a recovery with the key alone cut off, as
     /// far as they were still listed.
     async fn go_on(&mut self) -> Result<Vec<[u8; 16]>> {
         let mut cut_off = self.unheld_apps()?;
-        self.resume().await?;
+        let resumed = self.resume().await;
+        // A provider loss still in progress, whose service doesn't answer or refused its
+        // version: the signer is returned, as by the restore that found it in the backup, and
+        // its status says how to go on (Dispatch spec 12.6 step 1).
+        if self.state.recovering && matches!(resumed, Ok(()) | Err(SignerError::Dispatch(_))) {
+            return Ok(Vec::new());
+        }
+        resumed?;
         cut_off.extend(self.unheld_apps()?);
         self.complete_removals().await?;
-        cut_off.sort_unstable();
-        cut_off.dedup();
         self.no_longer_listed(cut_off)
     }
 
     /// Restore from the backup, and past one refused for itself, recover with the key alone,
-    /// under a survey read now. What either builds on is checked for `own` ([`check_own`]).
+    /// under a survey read now. What either builds on is checked for `kept_id`, the signer ID
+    /// the app kept, or the install these records hold ([`check_own`]).
     /// Returns the apps cut off.
-    async fn restore_or_recover(&mut self, own: Option<[u8; 16]>) -> Result<Vec<[u8; 16]>> {
+    async fn restore_or_recover(&mut self, kept_id: Option<[u8; 16]>) -> Result<Vec<[u8; 16]>> {
         let identity = self.state.identity;
         let (fresh, unusable) = match state::set_up(&self.store, &identity).await {
             Ok(set_up) => (!set_up, false),
@@ -173,7 +185,7 @@ impl Signer {
             self.flow = None;
             self.unsure = false;
         }
-        let mut own = own.map(|own| [own, self.state.install]);
+        let mut own = kept_id.map(|kept_id| [kept_id, self.state.install]);
         let pending = matches!(self.flow, Some(Flow::KeyRecover { .. }));
         let restored = if unusable {
             let records = state::read(&self.store, &identity).await?;
@@ -182,8 +194,8 @@ impl Signer {
             if let (Some([_, here]), Some(kept)) = (&mut own, &local.state) {
                 *here = kept.install;
             }
-            if self.repair_signed_step(&mut local).await? {
-                return Box::pin(self.go_on()).await;
+            if self.repair_signed_step(&mut local, own).await? {
+                return self.go_on_or_restore(kept_id).await;
             }
             self.restore_over(local, idle, true, own).await
         } else if pending {
@@ -192,8 +204,7 @@ impl Signer {
             let local = if fresh {
                 None
             } else {
-                let flow = self.flow.as_ref().is_some_and(Flow::blocks_restore);
-                check_local_restore(&self.state, flow)?;
+                check_local_restore(&self.state, self.flow_blocks_restore())?;
                 Some(RestoreLocal::intact(self.state.clone())?)
             };
             let restored = Box::pin(self.restore_records(local, true, own)).await;
@@ -202,7 +213,7 @@ impl Signer {
         match restored {
             Err(error) if backup_refused(&error) => {}
             // A held alarm kept the records, which are repaired: it is the error.
-            Ok(false) => return Box::pin(self.go_on()).await,
+            Ok(false) => return self.go_on_or_restore(kept_id).await,
             restored => return restored.map(|_| Vec::new()),
         }
         // The survey reads the backup once more, which another install's restore writes a moment
@@ -214,10 +225,12 @@ impl Signer {
             (self.survey_over(&local).await?, Found::Fresh(Some(local)))
         } else if fresh {
             (self.survey_key_recovery().await?, Found::Fresh(None))
+        } else if pending {
+            (self.survey_pending().await?, Found::InPlace)
         } else {
             (self.survey_key_recovery().await?, Found::InPlace)
         };
-        check_own(own, survey.signer)?;
+        check_own(own, survey.goes_on_from())?;
         let confirmed = KeyRecoveryConfirmed::of(&survey, &[]);
         if pending {
             Box::pin(self.restore_or_key_recovery(confirmed)).await?;
@@ -230,11 +243,13 @@ impl Signer {
         self.no_longer_listed(survey.apps.iter().filter_map(unfound).collect())
     }
 
-    /// Those of `apps` the newest version doesn't list any more: a backup that came back
-    /// meanwhile keeps the others connected.
+    /// Those of `apps` the newest version doesn't list any more, ascending: a backup that came
+    /// back meanwhile keeps the others connected.
     fn no_longer_listed(&self, mut apps: Vec<[u8; 16]>) -> Result<Vec<[u8; 16]>> {
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
         apps.retain(|app| newest.listed_cert(app).is_none());
+        apps.sort_unstable();
+        apps.dedup();
         Ok(apps)
     }
 }
