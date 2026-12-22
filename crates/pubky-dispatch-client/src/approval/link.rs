@@ -7,8 +7,9 @@ use pubky_dispatch_core::enc;
 use pubky_dispatch_core::json::parse_json;
 use pubky_dispatch_core::net::{UrlUse, check_url};
 use pubky_dispatch_core::records::{
-    APPROVAL_CLAIM_TYPE, AppRequest, AuthRequest, CLAIM_PARAMETER, is_origin,
+    APPROVAL_CLAIM_TYPE, AppRequest, AppRequestBody, AuthRequest, CLAIM_PARAMETER, is_origin,
 };
+use pubky_dispatch_core::scopes::{MAX_SCOPE_PART, MAX_SCOPES};
 use pubky_dispatch_core::sig::SignedDoc;
 use url::Url;
 
@@ -16,6 +17,11 @@ use super::{Error, Inbox};
 
 const REQUEST: &str = "x-pubky-dispatch-request";
 const ORIGIN: &str = "x-pubky-dispatch-origin";
+
+/// The longest request value: two keys, a signature and the most scopes of the longest form,
+/// `name:<sub>`, each scope after a `.` (Dispatch wire 3.10.1).
+const MAX_REQUEST: usize =
+    43 + 1 + 43 + 1 + 86 + MAX_SCOPES * (1 + MAX_SCOPE_PART + 1 + MAX_SCOPE_PART);
 
 /// A verified app request bound to the client, capabilities and secret of a Pubky sign-in.
 ///
@@ -53,14 +59,63 @@ fn parameters(url: &Url) -> Result<Query<'_>, Error> {
     Ok(query)
 }
 
+/// The members of a request that the grant doesn't carry, as the link writes them:
+/// `<signing_key>.<bundle_key>.<signature>`, then `.<scope>` for each scope in order
+/// (Dispatch wire 3.10.1).
+fn write_request(request: &AppRequest) -> String {
+    let body = request.body();
+    let mut text = [
+        enc::b64(&body.signing_key),
+        enc::b64(&body.bundle_key),
+        request.signed().sig.clone(),
+    ]
+    .join(".");
+    for scope in &body.scopes {
+        text.push('.');
+        text.push_str(scope);
+    }
+    text
+}
+
+/// The signed request that [`write_request`] shortened, its body bytes built again from the
+/// link (Dispatch wire 3.10.1). The caller verifies it.
+fn read_request(text: &str, auth: &AuthRequest) -> Result<SignedDoc, Error> {
+    // Bound the input before building anything from it. A dot precedes the bundle key, the
+    // signature and each scope.
+    if text.len() > MAX_REQUEST || text.matches('.').count() > 2 + MAX_SCOPES {
+        return Err(Error::InvalidRequest);
+    }
+    let mut parts = text.split('.');
+    let mut next = || parts.next().ok_or(Error::InvalidRequest);
+    let signing_key = enc::unb64_array(next()?).map_err(|_| Error::InvalidRequest)?;
+    let bundle_key = enc::unb64_array(next()?).map_err(|_| Error::InvalidRequest)?;
+    let signature = enc::unb64_array(next()?).map_err(|_| Error::InvalidRequest)?;
+    let body = AppRequestBody {
+        app_id: enc::app_id_bytes(&signing_key),
+        signing_key,
+        bundle_key,
+        scopes: parts.map(str::to_owned).collect(),
+        client_id: auth.client_id.clone(),
+        client_key: auth.client_key,
+        caps: auth.caps.clone(),
+        secret_hash: auth.secret_hash(),
+    };
+    let bytes = body.to_json().map_err(|_| Error::InvalidRequest)?;
+    Ok(SignedDoc::from_parts(&bytes, &signature))
+}
+
 impl ApprovalLink {
-    /// Append the claim, original signed app request JSON and optional Dispatch origin
-    /// to a shared-secret sign-in grant. Keep the resulting link in protected storage.
+    /// Append the claim, the app request and an optional Dispatch origin to a shared-secret
+    /// sign-in grant. `signed_request` is the signed app request's JSON. The link carries only
+    /// what the grant lacks: the app's keys, its scopes and the signature. Keep the resulting
+    /// link in protected storage.
     ///
     /// # Errors
     ///
     /// Refuses a grant that already carries Dispatch parameters or fails the checks of
-    /// [`Self::parse`].
+    /// [`Self::parse`], and a request whose body isn't written as Dispatch wire 3.10.1 fixes
+    /// it, since the reader couldn't build the signed bytes again. [`AppRequest::sign`]
+    /// writes that form.
     pub fn attach(
         grant: &str,
         signed_request: &[u8],
@@ -89,17 +144,29 @@ impl ApprovalLink {
         {
             return Err(Error::InvalidLink);
         }
-        Self::checked(&query, signed_request, origin, extra_ports)?;
+        let link = Self::checked(&query, origin, extra_ports, |_| {
+            // A signed document is a JSON object (Dispatch wire 2.2). A struct
+            // deserializer alone would also accept a positional array.
+            if !signed_request.trim_ascii_start().starts_with(b"{") {
+                return Err(Error::InvalidRequest);
+            }
+            parse_json(signed_request).map_err(|_| Error::InvalidRequest)
+        })?;
+        let request = write_request(&link.request);
+        if read_request(&request, &link.auth)? != *link.request.signed() {
+            return Err(Error::InvalidRequest);
+        }
         url.query_pairs_mut()
             .append_pair(CLAIM_PARAMETER, APPROVAL_CLAIM_TYPE)
-            .append_pair(REQUEST, &enc::b64(signed_request));
+            .append_pair(REQUEST, &request);
         if let Some(origin) = origin {
             url.query_pairs_mut().append_pair(ORIGIN, origin);
         }
         Ok(url.into())
     }
 
-    /// Read the Dispatch parameters and verify the signed request against the grant.
+    /// Read the Dispatch parameters, build the signed request again from the link and verify
+    /// it against the grant.
     ///
     /// # Errors
     ///
@@ -121,21 +188,20 @@ impl ApprovalLink {
         if query.get(CLAIM_PARAMETER).map(Cow::as_ref) != Some(APPROVAL_CLAIM_TYPE) {
             return Err(Error::InvalidLink);
         }
-        let encoded = query.get(REQUEST).ok_or(Error::InvalidLink)?;
-        let signed = enc::unb64(encoded).map_err(|_| Error::InvalidRequest)?;
+        let request = query.get(REQUEST).ok_or(Error::InvalidLink)?;
         Self::checked(
             &query,
-            &signed,
             query.get(ORIGIN).map(Cow::as_ref),
             extra_ports,
+            |auth| read_request(request, auth),
         )
     }
 
     fn checked(
         query: &Query<'_>,
-        signed: &[u8],
         origin: Option<&str>,
         extra_ports: &[u16],
+        signed: impl FnOnce(&AuthRequest) -> Result<SignedDoc, Error>,
     ) -> Result<Self, Error> {
         let required = |name: &str| {
             query
@@ -166,13 +232,7 @@ impl ApprovalLink {
             }
         }
 
-        // A signed document is a JSON object (Dispatch wire 2.2). A struct
-        // deserializer alone would also accept a positional array.
-        if !signed.trim_ascii_start().starts_with(b"{") {
-            return Err(Error::InvalidRequest);
-        }
-        let doc: SignedDoc = parse_json(signed).map_err(|_| Error::InvalidRequest)?;
-        let request = AppRequest::verify(&doc).map_err(|_| Error::InvalidRequest)?;
+        let request = AppRequest::verify(&signed(&auth)?).map_err(|_| Error::InvalidRequest)?;
         if !request.binds(&auth) {
             return Err(Error::InvalidRequest);
         }
@@ -185,7 +245,8 @@ impl ApprovalLink {
         })
     }
 
-    /// The app request with its original signed document.
+    /// The verified app request. [`AppRequest::signed`] is the full document the app signed
+    /// and [`AppRequest::hash`] its document hash, both the same as before the link.
     pub fn request(&self) -> &AppRequest {
         &self.request
     }
@@ -220,14 +281,22 @@ mod tests {
 
     fn grant() -> (String, AuthRequest, Vec<u8>) {
         let keys = AppKeys::generate().unwrap();
+        grant_for(&keys, "tasks.example", vec!["tasks".into()])
+    }
+
+    fn grant_for(
+        keys: &AppKeys,
+        client_id: &str,
+        scopes: Vec<String>,
+    ) -> (String, AuthRequest, Vec<u8>) {
         let auth = AuthRequest {
-            client_id: "tasks.example".into(),
+            client_id: client_id.into(),
             client_key: IdentityKey::generate().unwrap().public(),
             caps: format!("{}:rw", app_record_path(&keys.app_id_bytes())),
             secret: enc::random_bytes().unwrap(),
         };
-        let body = AppRequestBody::new(&keys, vec!["tasks".into()], &auth);
-        let request = AppRequest::sign(&keys, body).unwrap();
+        let body = AppRequestBody::new(keys, scopes, &auth);
+        let request = AppRequest::sign(keys, body).unwrap();
         let mut url = Url::parse("pubkyauth://signin_grant").unwrap();
         url.query_pairs_mut()
             .append_pair("caps", &auth.caps)
@@ -236,7 +305,7 @@ mod tests {
             .append_pair("cpk", &enc::pubky_id(&auth.client_key))
             .append_pair("secret", &enc::b64(&auth.secret))
             .append_pair("x-success", "tasks://done?id=42");
-        // The app supplies exact bytes, even when their spacing differs.
+        // The spacing around the signed document isn't part of its signed bytes.
         (
             url.into(),
             auth,
@@ -244,8 +313,32 @@ mod tests {
         )
     }
 
+    /// The request value of `link`, decoded.
+    fn request_value(link: &str) -> String {
+        let url = Url::parse(link).unwrap();
+        let (_, value) = url.query_pairs().find(|(key, _)| key == REQUEST).unwrap();
+        value.into_owned()
+    }
+
+    /// `link` with another request value.
+    fn with_request(link: &str, value: &str) -> String {
+        let mut url = Url::parse(link).unwrap();
+        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(pairs.iter().map(|(key, old)| {
+                let new = if key == REQUEST { value } else { old };
+                (key, new)
+            }));
+        url.into()
+    }
+
+    fn refused(link: &str) -> bool {
+        matches!(ApprovalLink::parse(link), Err(Error::InvalidRequest))
+    }
+
     #[test]
-    fn test_approval_link_preserves_grant_and_signed_bytes() {
+    fn test_approval_link_preserves_grant_and_signed_document() {
         let (grant, auth, signed) = grant();
         let origin = "https://dispatch.example";
         let signer = IdentityKey::generate().unwrap();
@@ -257,12 +350,10 @@ mod tests {
         {
             let link = ApprovalLink::attach(&original, &signed, origin).unwrap();
             assert!(link.starts_with(&format!("{original}&")));
-            let url = Url::parse(&link).unwrap();
-            assert!(
-                url.query_pairs()
-                    .any(|(k, v)| k == REQUEST && v == enc::b64(&signed))
-            );
             let parsed = ApprovalLink::parse(&link).unwrap();
+            let document: SignedDoc = parse_json(&signed).unwrap();
+            assert_eq!(parsed.request().signed(), &document);
+            assert_eq!(parsed.request().hash(), document.doc_hash().unwrap());
             assert!(parsed.auth() == &auth);
             assert!(parsed.request().binds(&auth));
             assert_eq!(parsed.origin(), origin);
@@ -367,6 +458,157 @@ mod tests {
     }
 
     #[test]
+    fn test_approval_link_matches_the_wire_example() {
+        let spec = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec");
+        let read = |name: &str| std::fs::read_to_string(format!("{spec}/{name}")).unwrap();
+        let file: serde_json::Value =
+            serde_json::from_str(&read("vectors/documents.json")).unwrap();
+        let auth = &file["auth_request"];
+        let member = |name: &str| auth[name].as_str().unwrap();
+        let entry = file["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "wallet app request")
+            .unwrap();
+        let client_key = enc::unb64_array(member("client_key")).unwrap();
+        let mut url = Url::parse("pubkyauth://signin_grant").unwrap();
+        url.query_pairs_mut()
+            .append_pair("caps", member("caps"))
+            .append_pair("relay", "https://relay.example/inbox/")
+            .append_pair("cid", member("client_id"))
+            .append_pair("cpk", &enc::pubky_id(&client_key))
+            .append_pair("secret", member("secret"));
+        let signed = serde_json::to_vec(&entry["signed"]).unwrap();
+        let link = ApprovalLink::attach(url.as_str(), &signed, None).unwrap();
+        assert!(
+            read("wire-format.md").contains(&format!("\n{REQUEST}={}\n", request_value(&link)))
+        );
+        let parsed = ApprovalLink::parse(&link).unwrap();
+        assert_eq!(enc::b64(&parsed.request().hash()), entry["doc_hash"]);
+        // The whole link, which a QR code shows: three scopes and one capability.
+        assert_eq!(link.len(), 564);
+    }
+
+    #[test]
+    fn test_approval_link_rebuilds_escaped_strings_and_scopes() {
+        let keys = AppKeys::generate().unwrap();
+        let client = "a\"b\\c/d\u{8}\t\n\u{c}\r\u{1}\u{1f}\u{7f}\u{e9}\u{2028}\u{1f600}+ &.e";
+        let most: Vec<String> = (0..MAX_SCOPES)
+            .map(|i| format!("{:n<32}:{:s<32}", format!("n{i}"), "s"))
+            .collect();
+        for scopes in [
+            vec![],
+            vec![
+                "tasks_assign:team1".into(),
+                "notes-read".into(),
+                "tasks".into(),
+            ],
+            most,
+        ] {
+            let (grant, auth, signed) = grant_for(&keys, client, scopes.clone());
+            let link = ApprovalLink::attach(&grant, &signed, None).unwrap();
+            let parsed = ApprovalLink::parse(&link).unwrap();
+            assert_eq!(parsed.request().body().scopes, scopes);
+            assert_eq!(parsed.auth().client_id, client);
+            assert!(parsed.request().binds(&auth));
+            let body = parsed.request().signed().body_bytes().unwrap();
+            let escaped =
+                "a\\\"b\\\\c/d\\b\\t\\n\\f\\r\\u0001\\u001f\u{7f}\u{e9}\u{2028}\u{1f600}+ &.e";
+            assert!(
+                String::from_utf8(body)
+                    .unwrap()
+                    .contains(&format!("\"client_id\":\"{escaped}\""))
+            );
+            if scopes.len() == MAX_SCOPES {
+                assert_eq!(request_value(&link).len(), MAX_REQUEST);
+            }
+        }
+    }
+
+    #[test]
+    fn test_approval_link_rejects_each_changed_request_part() {
+        let keys = AppKeys::generate().unwrap();
+        let scopes = vec!["tasks_assign:team1".into(), "notes".into()];
+        let (grant, _, signed) = grant_for(&keys, "tasks.example", scopes);
+        let link = ApprovalLink::attach(&grant, &signed, None).unwrap();
+        let value = request_value(&link);
+        ApprovalLink::parse(&with_request(&link, &value)).unwrap();
+        let other = AppKeys::generate().unwrap();
+        let parts: Vec<&str> = value.split('.').collect();
+        let [signing, bundle, signature, first, second] = parts[..] else {
+            panic!("the request has five parts");
+        };
+        let (other_signing, other_bundle) = (
+            enc::b64(&other.signing_public()),
+            enc::b64(&other.bundle_public()),
+        );
+        let (zeros, short) = (enc::b64(&[0; 64]), enc::b64(&[1; 31]));
+        for changed in [
+            vec![&other_signing, bundle, signature, first, second],
+            vec![signing, &other_bundle, signature, first, second],
+            vec![signing, bundle, &zeros, first, second],
+            vec![signing, bundle, signature, "tasks_assign:team2", second],
+            vec![signing, bundle, signature, second, first],
+            vec![signing, bundle, signature, first],
+            vec![signing, bundle, signature, first, second, ""],
+            vec![signing, bundle, signature, first, second, second],
+            vec![&short, bundle, signature, first, second],
+            vec![signing, &short, signature, first, second],
+            vec![signing, bundle, &short, first, second],
+            vec![signing, bundle],
+            vec![signing],
+            vec![""],
+        ] {
+            assert!(refused(&with_request(&link, &changed.join("."))));
+        }
+        // The signed document itself isn't a request value.
+        assert!(refused(&with_request(&link, &enc::b64(&signed))));
+    }
+
+    #[test]
+    fn test_approval_link_bounds_the_request_before_reading_it() {
+        let (_, auth, _) = grant();
+        let fixed = [enc::b64(&[1; 32]), enc::b64(&[2; 32]), enc::b64(&[3; 64])].join(".");
+        let most = format!("{fixed}{}", ".s".repeat(MAX_SCOPES));
+        assert!(read_request(&most, &auth).is_ok());
+        assert!(read_request(&format!("{most}.s"), &auth).is_err());
+        let longest = format!("{fixed}.{}", "s".repeat(MAX_REQUEST - fixed.len() - 1));
+        assert!(read_request(&longest, &auth).is_ok());
+        assert!(read_request(&format!("{longest}s"), &auth).is_err());
+    }
+
+    #[test]
+    fn test_approval_link_refuses_a_body_it_cannot_rebuild() {
+        let keys = AppKeys::generate().unwrap();
+        let (grant, auth, signed) = grant_for(&keys, "tasks/example", vec!["tasks".into()]);
+        ApprovalLink::attach(&grant, &signed, None).unwrap();
+        let document: SignedDoc = parse_json(&signed).unwrap();
+        let body = String::from_utf8(document.body_bytes().unwrap()).unwrap();
+        let moved = body
+            .replacen("\"v\":1,", "", 1)
+            .replacen('}', ",\"v\":1}", 1);
+        for other in [
+            body.replacen(':', ": ", 1),
+            format!("{body}\n"),
+            body.replacen("tasks/example", "tasks\\/example", 1),
+            body.replacen("tasks/example", "\\u0074asks/example", 1),
+            moved,
+        ] {
+            assert_ne!(other, body);
+            let label = pubky_dispatch_core::labels::sig::APP_REQUEST;
+            let document = keys.sign_doc(label, &[], other.into_bytes());
+            // The request is sound and binds the grant, but the link can't carry its bytes.
+            assert!(AppRequest::verify(&document).unwrap().binds(&auth));
+            let signed = serde_json::to_vec(&document).unwrap();
+            assert!(matches!(
+                ApprovalLink::attach(&grant, &signed, None),
+                Err(Error::InvalidRequest)
+            ));
+        }
+    }
+
+    #[test]
     fn test_approval_link_rejects_ambiguous_or_incomplete_signin() {
         let (grant, auth, signed) = grant();
         let link = ApprovalLink::attach(&grant, &signed, None).unwrap();
@@ -386,6 +628,7 @@ mod tests {
             format!("{link}&%63id=tasks.example"),
             format!("{link}&x-success=other"),
             format!("{link}&{CLAIM_PARAMETER}={APPROVAL_CLAIM_TYPE}"),
+            format!("{link}&{REQUEST}={}", request_value(&link)),
         ] {
             assert!(ApprovalLink::parse(&invalid).is_err());
         }
