@@ -15,9 +15,10 @@ use pubky_dispatch_client::transport::MockTransport;
 use pubky_dispatch_client::{ClientError, Credentials, DispatchClient, StoreError, TransportError};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{
-    ACCOUNT_OBSERVATION_VALIDITY_MS, Enrollment, EnrollmentBody, EnrollmentIntent, IdentityPolicy,
+    ACCOUNT_OBSERVATION_VALIDITY_MS, Enrollment, EnrollmentBody, EnrollmentIntent, IDENTITY_PATH,
+    IdentityPolicy, SIGNER_BACKUP_PATH,
 };
-use pubky_dispatch_signer::{Signer, SignerError, SignerStatus, UserConfirmed};
+use pubky_dispatch_signer::{Refusal, Signer, SignerError, SignerStatus, UserConfirmed};
 
 /// The service the signer recovers at.
 const NEW_ORIGIN: &str = "https://recovery.example";
@@ -112,6 +113,23 @@ fn enrollments(world: &World) -> Vec<Enrollment> {
     sent
 }
 
+/// A run in which `service` answers the enrollment as expired, though it isn't: the signer
+/// observes the account again, once, and the answer is the run's outcome.
+async fn answered_expired(world: &World, service: &ScriptedDispatch, signer: &mut Signer) {
+    let observed = || {
+        let requests = world.transport.requests();
+        let accounts = requests
+            .iter()
+            .filter(|request| request.path_and_query.ends_with("/account"));
+        accounts.count()
+    };
+    let before = observed();
+    answer_expired(service);
+    let error = signer.resume().await.unwrap_err();
+    assert!(expired(&error), "{error:?}");
+    assert_eq!(observed(), before + 1);
+}
+
 /// The recovery ended, delivered and published.
 fn recovered(world: &World, service: &ScriptedDispatch, signer: &Signer) {
     assert_eq!(signer.status(), SignerStatus::Signing);
@@ -187,9 +205,7 @@ async fn test_provider_loss_keeps_an_enrollment_its_fresh_observation_shows_as_c
     world
         .clock
         .set_ms(START_MS + ACCOUNT_OBSERVATION_VALIDITY_MS - 1);
-    answer_expired(&service);
-    let error = signer.resume().await.unwrap_err();
-    assert!(expired(&error), "{error:?}");
+    answered_expired(&world, &service, &mut signer).await;
     signer.resume().await.unwrap();
     assert_eq!(enrollments(&world).len(), 1);
     recovered(&world, &service, &signer);
@@ -266,9 +282,7 @@ async fn test_provider_loss_isnt_renewed_for_another_account_state() {
         let mut signer = open(&world, store).await;
         let sent = enrollments(&world).len();
         for _ in 0..2 {
-            answer_expired(&there);
-            let error = signer.resume().await.unwrap_err();
-            assert!(expired(&error), "{changed:?}: {error:?}");
+            answered_expired(&world, &there, &mut signer).await;
         }
         let origin = NEW_ORIGIN.to_owned();
         assert_eq!(signer.status(), SignerStatus::Recovering { origin });
@@ -281,4 +295,22 @@ async fn test_provider_loss_isnt_renewed_for_another_account_state() {
             .unwrap();
         recovered(&world, &there, &signer);
     }
+}
+
+#[tokio::test]
+async fn test_provider_loss_waits_once_the_identity_was_erased_elsewhere() {
+    // Another install erased the identity meanwhile, and the service forgot it: the account
+    // is absent again, as when the loss was declared. The Homeserver's copy is gone too, so
+    // nothing is signed or published without the user.
+    let (world, service, mut signer) = expired_recovery(Arc::new(MemoryStore::new())).await;
+    let mut files = world.homeserver.files.lock().unwrap();
+    files.remove(IDENTITY_PATH);
+    files.remove(SIGNER_BACKUP_PATH);
+    drop(files);
+    for _ in 0..2 {
+        let missing = Refusal::HomeserverCopyMissing.into();
+        assert_eq!(signer.resume().await, Err(missing));
+    }
+    assert!(service.identity_doc().is_none());
+    assert!(world.published().is_none());
 }
