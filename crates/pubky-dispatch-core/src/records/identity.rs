@@ -516,6 +516,17 @@ impl IdentityDoc {
         self.body.removed.iter().any(|r| &r.app_id == app_id)
     }
 
+    /// Whether this version trusts the app of `time` past that time: it still lists the app,
+    /// or `removed` distrusts it only from a later one.
+    pub fn trusts_past(&self, time: &RemovedApp) -> bool {
+        self.listed_cert(&time.app_id).is_some()
+            || self
+                .body
+                .removed
+                .iter()
+                .any(|r| r.app_id == time.app_id && time.distrust_from < r.distrust_from)
+    }
+
     /// The standing of the certificate with hash `cert` for `app_id` (Dispatch wire 3.8).
     pub fn standing(&self, app_id: &[u8; 16], cert: &[u8; 32]) -> Standing {
         if let Some(removed) = self.body.removed.iter().find(|r| &r.app_id == app_id) {

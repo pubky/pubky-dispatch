@@ -2178,6 +2178,49 @@ mod tests {
     }
 
     #[test]
+    fn test_scripted_key_change_signs_the_kept_checkpoint_again() {
+        // A key change in place keeps the dropped stubs dropped and the checkpoint every page
+        // carries, signed again with the new key at its own generation, as the service does
+        // (Dispatch spec 12.5; wire 7.4.4, 10.5).
+        use super::super::Retention;
+        let identity = pubky_dispatch_core::keys::IdentityKey::from_secret([1; 32]);
+        let clock = Arc::new(TestClock::new(crate::testing::START_MS));
+        let dispatch = ScriptedDispatch::unenrolled_at(
+            &identity,
+            [2; 32],
+            Arc::clone(&clock),
+            DISPATCH_ORIGIN,
+        );
+        dispatch.set_retention(Some(Retention {
+            checkpoint_behind: 3,
+            per_request: 8,
+            ..Retention::default()
+        }));
+        let enrollment = enrollment_for(&dispatch, &identity, 1, None);
+        assert_eq!(enroll_at(&dispatch, &identity, &enrollment).0, 200);
+        retention_chain(&dispatch, &identity, 1, 12);
+        clock.advance_ms(31 * 24 * 60 * 60 * 1_000);
+        retention_read(&dispatch, &identity);
+        let (kept, through) = dispatch.retained();
+        let kept = kept.expect("a checkpoint before the change");
+        let outgoing = dispatch.service_key();
+        let next = dispatch.change_key_into([9; 32]);
+        let incoming = next.service_key();
+        let (checkpoint, after) = next.retained();
+        assert_eq!(after, through, "the dropped stubs stay dropped");
+        let checkpoint = checkpoint.expect("the checkpoint is kept");
+        assert_eq!(
+            (checkpoint.generation, checkpoint.seq, checkpoint.chain_hash),
+            (kept.generation, kept.seq, kept.chain_hash)
+        );
+        let public = identity.public();
+        checkpoint
+            .verify(&incoming, &public)
+            .expect("signed with the new key");
+        assert!(checkpoint.verify(&outgoing, &public).is_err());
+    }
+
+    #[test]
     fn test_scripted_retention_after_erasure_keeps_disabled_sweeps() {
         let identity = pubky_dispatch_core::keys::IdentityKey::from_secret([1; 32]);
         let clock = Arc::new(TestClock::new(crate::testing::START_MS));

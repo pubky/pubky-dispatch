@@ -12,17 +12,18 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{App, FlakyStore, NotesGiving, TAGS_PATH, World};
-use pubky_dispatch_client::StoreError;
+use common::{App, FlakyStore, NotesGiving, TAGS_PATH, Vault, World, occurrence};
 use pubky_dispatch_client::approval::ApprovalLink;
-use pubky_dispatch_client::store::StateStore;
-use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_client::store::{MemoryStore, StateStore};
+use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault};
+use pubky_dispatch_client::{ClientError, StoreError};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::{AppRequestStep, IDENTITY_PATH};
+use pubky_dispatch_core::records::{AppRequestStep, IDENTITY_PATH, IdentityDoc};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
-    ApprovalOutcome, ApprovedRequest, GrantOutcome, Protocols, Refusal, ResumedApproval, Signer,
-    SignerError, UserConfirmed,
+    Alert, ApprovalOutcome, ApprovedRequest, GrantOutcome, Protocols, ReceivingApp, Refusal,
+    ResumedApproval, Signer, SignerError, Source, UserConfirmed,
 };
 use relay::{Answer, Host, Relay};
 
@@ -109,11 +110,44 @@ impl Rig {
         resumed.approvals.iter().map(|a| a.outcome).collect()
     }
 
-    /// The step saved for each approval, and the number of claims held.
-    fn saved(&self) -> (Vec<String>, usize) {
+    /// The signer's records, as the store holds them.
+    fn records(&self) -> serde_json::Value {
         let ns = pubky_dispatch_signer::state::signer_namespace(&self.world.key.public());
         let bytes = self.store.get(&ns, b"state").unwrap().unwrap();
-        let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The app reads its approval and joins, then asks again, for `scopes`.
+    async fn joins_and_asks_again(&mut self, scopes: &[&str]) {
+        self.joins().await;
+        self.app = App::new(scopes, None, [11; 32]);
+        self.link = self.relay.link(&self.app, Some(&self.world.key.id()));
+    }
+
+    /// Another body of the newest version is published, which only the identity key can sign:
+    /// the alarm it raises.
+    fn publish_another_body(&self, signer: &Signer) -> Alert {
+        let mut body = signer.identity_doc().unwrap().unwrap().body().clone();
+        body.record_max_age = Some(3_600);
+        let other = IdentityDoc::sign(&self.world.key, body).unwrap();
+        self.world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(other.signed()).unwrap());
+        Alert::Equivocation {
+            source: Source::Homeserver,
+            version: other.version(),
+        }
+    }
+
+    /// An hour passes, for the clock the signer reads.
+    fn hour(&self) -> Box<dyn FnOnce() + Send> {
+        let clock = Arc::clone(&self.world.clock);
+        Box::new(move || clock.advance_ms(HOUR_MS))
+    }
+
+    /// The step saved for each approval, and the number of claims held.
+    fn saved(&self) -> (Vec<String>, usize) {
+        let state = self.records();
         let step = |approval: &serde_json::Value| match &approval["step"] {
             serde_json::Value::String(step) => step.clone(),
             step => step.as_object().unwrap().keys().next().unwrap().clone(),
@@ -448,7 +482,8 @@ async fn test_link_approval_lapses_an_hour_after_the_yes() {
         rig.world.clock.advance_ms(HOUR_MS);
         let outcomes = rig.resume(&mut signer).await;
         assert_eq!(outcomes, Vec::from_iter(reported), "{step}");
-        assert_eq!(rig.saved().0, [""; 0], "{step}");
+        // The claim signed for it went too.
+        assert_eq!(rig.saved(), (vec![], 0), "{step}");
         assert_eq!(rig.relay.count("POST"), posts, "{step}");
         assert_eq!(rig.host.granted(), grants, "{step}");
         assert_eq!(rig.resume(&mut signer).await, [], "{step}");
@@ -649,4 +684,347 @@ async fn test_link_approval_refuses_a_link_it_cannot_answer() {
     // A link that names no identity is for whichever the user picks.
     let open = rig.relay.link(&rig.app, None);
     signer.review_link(&open).unwrap();
+}
+
+/// Two apps' approvals, saved with their claims sealed and nothing sent.
+async fn two_sealed() -> (Rig, Signer) {
+    let (rig, mut signer) = Rig::new().await;
+    let keys = AppKeys::from_secrets([5; 32], [6; 32]);
+    let other = App::with_keys(keys, &["notes"], None, [10; 32]);
+    *rig.host.offline.lock().unwrap() = true;
+    rig.approve(&mut signer).await.unwrap().unwrap();
+    let review = signer.review_link(&rig.relay.link(&other, None)).unwrap();
+    signer.approve_link(review, &rig.host).await.unwrap();
+    assert_eq!(rig.saved(), (vec!["Sealed".to_owned(); 2], 2));
+    let signer = rig.restart(signer).await;
+    (rig, signer)
+}
+
+#[tokio::test]
+async fn test_link_approval_checks_the_hour_again_before_each_step() {
+    // The hour ends while the first approval's copies are checked: neither is sent.
+    let (rig, mut signer) = two_sealed().await;
+    *rig.world.homeserver.after_get.lock().unwrap() =
+        Some((IDENTITY_PATH.to_owned(), 1, rig.hour()));
+    assert_eq!(
+        rig.resume(&mut signer).await,
+        [ApprovalOutcome::Dropped, ApprovalOutcome::Dropped]
+    );
+    assert_eq!(rig.saved(), (vec![], 0));
+    assert_eq!((rig.relay.count("POST"), rig.host.granted()), (0, 0));
+
+    // It ends while an earlier version is published: nothing is signed for the app.
+    let (rig, mut signer) = Rig::new().await;
+    rig.no_publication();
+    signer.set_record_max_age(Some(86_400)).await.unwrap_err();
+    rig.approve(&mut signer).await.unwrap().unwrap();
+    assert_eq!(rig.saved(), (vec!["Confirmed".to_owned()], 0));
+    let mut signer = rig.restart(signer).await;
+    *rig.world.homeserver.after_put.lock().unwrap() = Some((IDENTITY_PATH.to_owned(), rig.hour()));
+    assert_eq!(rig.resume(&mut signer).await, [ApprovalOutcome::Dropped]);
+    assert_eq!(rig.certificates(), 0);
+}
+
+#[tokio::test]
+async fn test_link_approval_refuses_a_review_of_another_identity() {
+    let (rig, mut signer) = Rig::new().await;
+    *rig.host.offline.lock().unwrap() = true;
+    rig.approve(&mut signer).await.unwrap().unwrap();
+    let before = rig.records();
+    let other = World::of([12; 32]);
+    let (others, _) = other.enrolled().await;
+    // A link for whichever identity the user picks, and one that names the other.
+    for named in [None, Some(other.key.id())] {
+        let link = rig.relay.link(&rig.app, named.as_deref());
+        let mut review = others.review_link(&link).unwrap();
+        review.decline(&[TAGS_PATH]).unwrap();
+        assert!(matches!(
+            signer.approve_link(review, &rig.host).await,
+            Err(SignerError::Refused(Refusal::AppRequest {
+                step: AppRequestStep::Request,
+                ..
+            }))
+        ));
+        assert_eq!(rig.records(), before);
+    }
+}
+
+#[tokio::test]
+async fn test_link_approval_keeps_the_app_of_the_request() {
+    let (rig, mut signer) = Rig::new().await;
+    *rig.host.offline.lock().unwrap() = true;
+    let mut review = signer.review_link(&rig.link).unwrap();
+    // A host may change what it displays.
+    review.app_id = [0; 16];
+    signer.approve_link(review, &rig.host).await.unwrap();
+    let mut signer = rig.restart(signer).await;
+    let resumed = signer.resume_approvals(&rig.host).await.unwrap();
+    let completed = ResumedApproval {
+        app_id: rig.app.keys.app_id_bytes(),
+        outcome: ApprovalOutcome::Completed,
+    };
+    assert_eq!(resumed.approvals, [completed]);
+}
+
+#[tokio::test]
+async fn test_link_approval_says_how_the_grant_went_whatever_fails() {
+    for grant in [GrantOutcome::Unknown, GrantOutcome::Done] {
+        let (rig, mut signer) = Rig::new().await;
+        rig.host.answer(move || Some(grant));
+        let outcome = rig.approve(&mut signer).await.unwrap().unwrap();
+        // The signer's own work fails now, before and after the approvals.
+        rig.no_publication();
+        signer.set_record_max_age(Some(86_400)).await.unwrap_err();
+        let unknown = grant == GrantOutcome::Unknown;
+        let reported = Vec::from_iter(unknown.then_some(ApprovalOutcome::Unconfirmed));
+        let resumed = signer.resume_approvals(&rig.host).await.unwrap();
+        assert!(resumed.due.is_err());
+        let outcomes: Vec<_> = resumed.approvals.iter().map(|a| a.outcome).collect();
+        assert_eq!(outcomes, reported);
+        assert_eq!(rig.approve(&mut signer).await.unwrap().unwrap(), outcome);
+
+        // The app is cut off, which says nothing of its grant.
+        let mut signer = rig.restart(signer).await;
+        let app_id = rig.app.keys.app_id_bytes();
+        signer
+            .revoke(app_id, None, UserConfirmed::shown_and_confirmed())
+            .await
+            .unwrap();
+        assert_eq!(rig.resume(&mut signer).await, reported);
+        assert_eq!(rig.saved(), (vec![], 0));
+        assert_eq!(rig.host.granted(), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_link_approval_returns_the_stores_error() {
+    let (rig, mut signer) = two_sealed().await;
+    rig.store.fail_after(Some(0));
+    let failed = signer.resume_approvals(&rig.host).await;
+    assert_eq!(failed.unwrap_err(), StoreError::Unavailable.into());
+    assert_eq!(rig.host.granted(), 0);
+    let mut signer = rig.restart(signer).await;
+    assert_eq!(
+        rig.resume(&mut signer).await,
+        [ApprovalOutcome::Completed, ApprovalOutcome::Completed]
+    );
+}
+
+#[tokio::test]
+async fn test_link_approval_returns_the_hand_over() {
+    for approves in [false, true] {
+        let (rig, mut signer) = Rig::new().await;
+        // Another app joins, and the identity is handed over to it.
+        let keys = AppKeys::from_secrets([5; 32], [6; 32]);
+        let target = App::with_keys(keys, &["notes"], None, [10; 32]);
+        let review = signer.review(&target.request, &target.auth).unwrap();
+        let approved = signer.approve(review).await.unwrap();
+        signer.claim_delivered(&approved.request).await.unwrap();
+        let cert = rig.world.join(&target, &approved);
+        *rig.host.offline.lock().unwrap() = true;
+        rig.approve(&mut signer).await.unwrap().unwrap();
+        let review = signer.review_link(&rig.link).unwrap();
+        signer
+            .hand_over_to(cert.app_id(), UserConfirmed::shown_and_confirmed())
+            .await
+            .unwrap();
+        let app = ReceivingApp {
+            keys: target.keys,
+            cert,
+            origin: DISPATCH_ORIGIN.to_owned(),
+            service_key: rig.world.dispatch.service_key(),
+        };
+        let env = rig.world.env(Arc::new(MemoryStore::new()));
+        let vault = Arc::new(Vault(std::sync::Mutex::new(None)));
+        let new = Signer::receive_hand_over(env, &app, vault).await.unwrap();
+
+        let error = if approves {
+            signer.approve_link(review, &rig.host).await.unwrap_err()
+        } else {
+            signer.resume_approvals(&rig.host).await.unwrap_err()
+        };
+        let install = new.install_id();
+        assert_eq!(error, SignerError::HandedOver { install });
+        assert_eq!((rig.relay.count("POST"), rig.host.granted()), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn test_link_approval_ends_a_sent_claim_held_back_by_an_alarm() {
+    // The approval finds the alarm itself, or it is held already.
+    for held in [false, true] {
+        let (rig, mut signer) = Rig::new().await;
+        rig.relay_answers(Answer::Lost);
+        rig.approve(&mut signer).await.unwrap().unwrap();
+        assert_eq!(rig.saved(), (vec!["Sealed".to_owned()], 1));
+        let alert = rig.publish_another_body(&signer);
+        let mut signer = rig.restart(signer).await;
+        if held {
+            signer.run_due().await.unwrap_err();
+            assert!(signer.alerts().contains(&alert));
+        }
+        let posts = rig.relay.count("POST");
+        let resumed = signer.resume_approvals(&rig.host).await.unwrap();
+        assert_eq!(resumed.approvals.len(), 1);
+        assert_eq!(resumed.approvals[0].outcome, ApprovalOutcome::Dropped);
+        assert_eq!(rig.saved(), (vec![], 0));
+        assert!(rig.relay.messages.lock().unwrap().is_empty());
+
+        // The end of the alarm brings nothing back.
+        signer
+            .clear_alert(&occurrence(&signer, &alert))
+            .await
+            .unwrap();
+        assert_eq!(rig.resume(&mut signer).await, []);
+        assert_eq!((rig.relay.count("POST"), rig.host.granted()), (posts, 0));
+    }
+}
+
+#[tokio::test]
+async fn test_link_approval_keeps_an_unsent_claim_through_an_alarm() {
+    let (rig, mut signer) = Rig::new().await;
+    rig.no_publication();
+    rig.approve(&mut signer).await.unwrap().unwrap();
+    let alert = rig.publish_another_body(&signer);
+    let mut signer = rig.restart(signer).await;
+    let resumed = signer.resume_approvals(&rig.host).await.unwrap();
+    assert_eq!(resumed.approvals[0].outcome, ApprovalOutcome::Pending);
+    assert_eq!(rig.saved(), (vec!["Confirmed".to_owned()], 1));
+    assert_eq!(rig.relay.count("POST"), 0);
+    signer
+        .clear_alert(&occurrence(&signer, &alert))
+        .await
+        .unwrap();
+    assert_eq!(rig.resume(&mut signer).await, [ApprovalOutcome::Completed]);
+    assert_eq!(rig.certificates(), 1);
+}
+
+#[tokio::test]
+async fn test_link_approval_ends_on_a_refusal_and_not_on_a_failure() {
+    let app = App::new(&["notes", "notes_sync"], None, [9; 32]);
+    let (mut rig, mut signer) = Rig::with(app).await;
+    let keys = AppKeys::from_secrets([5; 32], [6; 32]);
+    let other = App::with_keys(keys, &["notes", "notes_sync"], None, [10; 32]);
+    rig.world.approve(&mut signer, &other).await;
+    rig.approve(&mut signer).await.unwrap().unwrap();
+    // The app asks for less, which rotates the keys it loses. The Dispatch refuses the version.
+    rig.joins_and_asks_again(&["notes_sync"]).await;
+    rig.world.dispatch.fail_next(Fault::Error {
+        path: "/identity".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    assert!(matches!(
+        rig.approve(&mut signer).await.unwrap(),
+        Err(SignerError::Dispatch(ClientError::Dispatch { .. }))
+    ));
+    let granted = "Granted".to_owned();
+    assert_eq!(rig.saved(), (vec![granted.clone()], 0));
+
+    // Accepted again: a version that completes the rotation comes first, and isn't delivered.
+    // Nothing was signed for the app, and nothing refused it.
+    rig.no_delivery();
+    assert_eq!(
+        rig.approve(&mut signer).await.unwrap().unwrap(),
+        ApprovalOutcome::Pending
+    );
+    assert_eq!(rig.saved(), (vec![granted, "Confirmed".to_owned()], 0));
+    let mut signer = rig.restart(signer).await;
+    assert_eq!(rig.resume(&mut signer).await, [ApprovalOutcome::Completed]);
+    assert_eq!(rig.host.granted(), 2);
+}
+
+#[tokio::test]
+async fn test_link_approval_accepted_over_another_relay_stays_at_its_own() {
+    let (rig, mut signer) = Rig::new().await;
+    *rig.host.offline.lock().unwrap() = true;
+    rig.approve(&mut signer).await.unwrap().unwrap();
+    assert_eq!(rig.saved(), (vec!["Sealed".to_owned()], 1));
+    let mut signer = rig.restart(signer).await;
+    let other = Relay::start();
+    let link = other.link(&rig.app, Some(&rig.world.key.id()));
+    let review = signer.review_link(&link).unwrap();
+    assert_eq!(
+        signer.approve_link(review, &rig.host).await.unwrap(),
+        ApprovalOutcome::Completed
+    );
+    assert_eq!(rig.host.grants.lock().unwrap()[0].0, rig.link);
+    assert_eq!(other.count("POST"), 0);
+    rig.joins().await;
+}
+
+#[tokio::test]
+async fn test_link_approval_accepted_after_its_hour_ends_the_earlier_one() {
+    let (rig, mut signer) = Rig::new().await;
+    rig.relay_answers(Answer::Lost);
+    rig.approve(&mut signer).await.unwrap().unwrap();
+    rig.relay_answers(Answer::Stored);
+    let posts = rig.relay.count("POST");
+    rig.world.clock.advance_ms(HOUR_MS);
+    // The claim of the earlier yes isn't used for this one, which renews an app that never
+    // joined.
+    assert_eq!(
+        rig.approve(&mut signer).await.unwrap().unwrap_err(),
+        Refusal::NotJoined.into()
+    );
+    assert_eq!(rig.saved(), (vec![], 0));
+    assert!(rig.relay.messages.lock().unwrap().is_empty());
+    assert_eq!((rig.relay.count("POST"), rig.host.granted()), (posts, 0));
+}
+
+#[tokio::test]
+async fn test_link_approval_ends_with_the_account() {
+    let (rig, mut signer) = Rig::new().await;
+    *rig.host.offline.lock().unwrap() = true;
+    rig.approve(&mut signer).await.unwrap().unwrap();
+    signer
+        .close_account(UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    assert!(rig.world.dispatch.erased());
+    assert_eq!(rig.saved(), (vec![], 0));
+    let mut signer = rig.restart(signer).await;
+    let resumed = signer.resume_approvals(&rig.host).await;
+    assert_eq!(resumed.unwrap_err(), Refusal::Erased.into());
+}
+
+#[tokio::test]
+async fn test_link_approval_ends_with_an_app_gone_at_the_dispatch() {
+    for revoked in [false, true] {
+        let (mut rig, mut signer) = Rig::new().await;
+        rig.approve(&mut signer).await.unwrap().unwrap();
+        rig.joins_and_asks_again(&["notes"]).await;
+        *rig.host.offline.lock().unwrap() = true;
+        rig.approve(&mut signer).await.unwrap().unwrap();
+        let steps = ["Granted".to_owned(), "Sealed".to_owned()];
+        assert_eq!(rig.saved(), (steps.to_vec(), 1));
+        // The records don't know yet that the app is gone.
+        let app_id = rig.app.keys.app_id_bytes();
+        if revoked {
+            rig.world.dispatch.revoke(app_id).unwrap();
+        } else {
+            rig.world.dispatch.leave(app_id).unwrap();
+        }
+        let mut signer = rig.restart(signer).await;
+        let posts = rig.relay.count("POST");
+        assert_eq!(rig.resume(&mut signer).await, [ApprovalOutcome::Dropped]);
+        assert_eq!((rig.relay.count("POST"), rig.host.granted()), (posts, 1));
+        let doc = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(doc.listed_cert(&app_id), None);
+    }
+}
+
+#[tokio::test]
+async fn test_review_link_is_refused_before_the_set_up() {
+    let world = World::new();
+    let env = world.env(Arc::new(MemoryStore::new()));
+    let signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    let link = Relay::start().link(&app, None);
+    assert_eq!(
+        signer.review_link(&link).unwrap_err(),
+        Refusal::NotSetUp.into()
+    );
 }

@@ -271,7 +271,7 @@ impl Inner {
             if check_cursor(
                 position,
                 generation,
-                self.continued_from,
+                self.sequence_from,
                 self.seq,
                 Some(*held),
             )? == CursorMove::Moves

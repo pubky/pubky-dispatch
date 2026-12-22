@@ -45,12 +45,12 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use serde_json::Value;
 
-use crate::alert::{Alert, AlertOccurrence, FirstEnrollmentStop, Source};
+use crate::alert::{Alert, AlertOccurrence, Source};
 use crate::error::{RecordsFault, Refusal, Result, SignerError, SizedBody};
 use crate::homeserver::Homeserver;
 use crate::key::{BackupView, IdentityKeyring, SigningKey};
 use crate::protocol::Protocols;
-use crate::state::{self, DeliverStep, Flow, Newest, Service, SignerState};
+use crate::state::{self, BackedUp, DeliverStep, Flow, Newest, Service, SignerState};
 
 mod approval;
 mod apps;
@@ -145,8 +145,9 @@ pub enum SignerStatus {
     /// Set up, but no Dispatch has accepted a first `identity.json` yet: [`Signer::resume`]
     /// finishes the enrollment.
     Enrolling,
-    /// Setup waits at the original step. Show [`Alert::FirstEnrollmentHeld`] before
-    /// offering a retry or the applicable same-service recovery (Dispatch account binding 3).
+    /// The identity was set up elsewhere while this install's signed first creation was
+    /// pending ([`Alert::FirstEnrollmentHeld`]). Offer a confirmed [`Signer::restore`]
+    /// (Dispatch account binding 3, Dispatch spec 12.8).
     FirstEnrollmentHeld,
     /// The selected service already held an account or its mark before this install signed
     /// a creation. Offer a confirmed [`Signer::restore`] (Dispatch spec 12.8).
@@ -391,6 +392,19 @@ impl Signer {
         Box::pin(self.resume_steps()).await
     }
 
+    /// Before a recovery's generation is published, which is how apps find the service that
+    /// took it, before the backup it owes, whose write can fail, and before the version a
+    /// restore owes, whose delivery can: each revocation of an app the version lists that this
+    /// service hasn't taken goes there first, so no app revoked is current there meanwhile,
+    /// alarm held or not. The version removing them follows (Dispatch spec 12.6 step 1). It is
+    /// asked from the records alone, so no read and no failed step holds it back.
+    pub(super) async fn revoke_first(&mut self) -> Result<()> {
+        if self.revoke_before_publication()? {
+            self.revoke_at_dispatch().await?;
+        }
+        Ok(())
+    }
+
     /// The steps of [`Signer::resume`], which boxes them.
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn resume_steps(&mut self) -> Result<()> {
@@ -409,6 +423,8 @@ impl Signer {
             if self.state.recovering {
                 return Ok(());
             }
+            // `publish` is reached from this loop alone, so always past this.
+            self.revoke_first().await?;
             // A restore's recovery taken after the restore: the version naming this install
             // comes next, as the restore would have signed it (Dispatch wire 3.13), after the
             // copies a restore checks first. The Dispatch's is the version just delivered. The
@@ -422,16 +438,6 @@ impl Signer {
                 self.check_before_own_version().await?;
                 self.sign_own_version().await?;
                 continue;
-            }
-            // Before a recovery's generation is published, which is how apps find the service
-            // that took it, and before the backup it owes, whose write can fail: each
-            // revocation of an app the version lists that this service hasn't taken goes
-            // there first, so no app revoked is current there meanwhile, alarm held or not.
-            // The version removing them follows (Dispatch spec 12.6 step 1). It is asked from
-            // the records alone, so no read and no failed step holds it back, and here only:
-            // `publish` is reached from this loop alone.
-            if self.revoke_before_publication()? {
-                self.revoke_at_dispatch().await?;
             }
             // A restoring install, until the delivery of the version naming it has ended as
             // the gate's rule says ([`gate::owed_version_refusal`]), does nothing more: no hand-over step, closing, backup, publication or clean-up, each
@@ -472,17 +478,24 @@ impl Signer {
             // never sealed with a closing owed; Dispatch spec 12.8; wire 3.12, 3.13), only the
             // closing delivery's own backup write comes before it (Dispatch wire 3.8, 3.13).
             if !self.queue_owed_closing().await? {
-                // A restore's backup is written once its delivery has won, before publication,
-                // so a failed publication doesn't hold it back (Dispatch wire 3.13).
+                // A restore's backup is written once its delivery has won, and one that lacks a
+                // removal the records hold is written again, before publication, so a failed
+                // publication doesn't hold it back (Dispatch wire 3.13).
                 let revoking = self.state.revoking.clone();
                 self.write_owed_backup().await?;
-                // The backup's check may have kept a revocation of an app the version lists:
-                // it goes to the service before publication, as every such revocation does
-                // (Dispatch spec 12.6 step 1).
-                if self.state.revoking != revoking && self.revoke_before_publication()? {
-                    self.revoke_at_dispatch().await?;
+                // The backup's check may have found that the service forgot a revocation of an
+                // app the version lists: it goes there again before publication, as every such
+                // revocation does (Dispatch spec 12.6 step 1).
+                if self.state.revoking != revoking {
+                    self.revoke_first().await?;
                 }
                 self.publish().await?;
+                // An earlier time the checks before the backup or the publication found left
+                // the version carrying it owed: it is signed now, before anything is published
+                // (Dispatch wire 3.13).
+                if gate::owed_version_refusal(&self.state).is_some() {
+                    continue;
+                }
                 self.check_owed_deletions().await?;
                 // A removed app's record goes once its removal is published (Dispatch spec
                 // 12.2 step 4).
@@ -515,8 +528,9 @@ impl Signer {
     /// records as soon as its copy is judged, before the next read, as the restore keeps them
     /// ([`restore::VerifiedCopies`]): the version
     /// signed next may still list such an app, but with its revocation pending and kept in
-    /// the backup written with it; a recovery's version the new service took is published
-    /// only once that revocation went to the service (Dispatch spec 12.6 step 1).
+    /// the backup written with it. After a recovery, a revocation found here goes to the new
+    /// service at once, before the next read and that version, either of which can fail
+    /// ([`Signer::keep_verified`]).
     async fn check_before_own_version(&mut self) -> Result<()> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(());
@@ -547,7 +561,7 @@ impl Signer {
     /// records at once, before anything is signed or a revocation's answer is kept, whether
     /// or not its document is the one the records came from: a backup of the same document
     /// can still hold a revocation or an earlier time the records lack (Dispatch spec 12.8).
-    pub(super) async fn backup_read_before_signing(&mut self, found: BackupView) -> Result<()> {
+    async fn backup_read_before_signing(&mut self, found: BackupView) -> Result<()> {
         if let Some(copies) = self.backup_read_kept(found).await? {
             self.keep_verified(copies).await?;
         }
@@ -555,7 +569,8 @@ impl Signer {
     }
 
     /// [`Signer::backup_read_before_signing`], judging `found` but returning what is to be
-    /// kept rather than committing it, for a step that commits it with what it does next.
+    /// kept rather than committing it, for a step that commits it with what it does next, or
+    /// that sends the revocations itself.
     async fn backup_read_kept(
         &mut self,
         found: BackupView,
@@ -568,14 +583,6 @@ impl Signer {
             return Ok(Some(restore::VerifiedCopies::of(None).and_backup(found)));
         }
         Ok(None)
-    }
-
-    /// Keep in the records every removal `copies` shows, and commit what changed, the flow in
-    /// progress kept, as [`Signer::keep_before_overwrite`] does: a recovery's enrollment in
-    /// progress can't refuse a removal of an app its base doesn't list, which is held apart
-    /// for the declaration that replaces it (Dispatch spec 12.6 step 1, 12.8).
-    async fn keep_verified(&mut self, copies: restore::VerifiedCopies) -> Result<()> {
-        self.keep_before_overwrite(copies).await.map(drop)
     }
 
     /// Run the flow in progress to its end.
@@ -757,9 +764,7 @@ impl Signer {
     pub fn status(&self) -> SignerStatus {
         match &self.flow {
             Some(Flow::FirstAccountPresent { .. }) => return SignerStatus::FirstAccountPresent,
-            Some(Flow::Enroll { .. }) if self.first_enrollment_stop().is_some() => {
-                return SignerStatus::FirstEnrollmentHeld;
-            }
+            Some(_) if self.first_enrollment_held() => return SignerStatus::FirstEnrollmentHeld,
             Some(Flow::Erase {
                 first_404_ms: Some(since_ms),
                 ..
@@ -839,7 +844,9 @@ impl Signer {
     /// Clear `occurrence`, once the user has seen it, and nothing else: an occurrence no
     /// longer held, cleared already or replaced by a later one, is left alone, so an alert
     /// raised again after the user cleared it stays until they have seen it again.
-    /// [`Alert::ReductionNotClosed`] stays until its renewals are closed.
+    /// [`Alert::ReductionNotClosed`] stays until its renewals are closed, and
+    /// [`Alert::FirstEnrollmentHeld`] until the user restored the signer: it is what keeps a
+    /// first creation the signer must send no more, and what lets the restore go on in place.
     ///
     /// A rollback or an equivocation leaves the Dispatch unconfirmed: the signer doesn't know that
     /// it holds the high-water version, so it releases no claim (Dispatch spec 4.3). Clearing such
@@ -884,6 +891,11 @@ impl Signer {
         }
         // A reduction's alert stays until its renewals are closed (Dispatch wire 3.8).
         if matches!(alert, Alert::ReductionNotClosed { .. }) && !self.owed()?.is_empty() {
+            return Ok(());
+        }
+        // A first setup overtaken elsewhere waits for the restore, and so does its alert
+        // (Dispatch account binding 3).
+        if matches!(alert, Alert::FirstEnrollmentHeld) && self.first_enrollment_held() {
             return Ok(());
         }
         let mut state = self.state.clone();
@@ -1161,7 +1173,7 @@ impl Signer {
             || self.state.handover_outcome
                 && found.handover_conflict(&self.state.install, mark.as_ref(), mark_prev)
         {
-            return self.handover_conflict_alarm(doc).await;
+            return self.handover_conflict_alarm(found).await;
         }
         if found.taken_over(&self.state.install, mark.as_ref(), mark_prev) {
             return self.managed_by(doc.body().signer).await;
@@ -1196,7 +1208,7 @@ impl Signer {
             .is_some_and(|mark| mark.hash() == doc.hash()))
     }
 
-    /// Record a signing alarm when the Homeserver signer backup holds `conflicting`, another
+    /// Record a signing alarm when the Homeserver signer backup, `conflicting`, holds another
     /// install's verified document that proves a conflict with this install's take-over or
     /// abort: one built on the same handed-over `prev`, or one the read-back found at or past
     /// the mark (Dispatch spec 12.8; wire 3.12, 3.13). Leave the backup untouched, keep the
@@ -1204,28 +1216,23 @@ impl Signer {
     /// counts as spent, so no later version this install signs, a provider loss's included,
     /// shares a version with it (Dispatch spec 4.3, 12.6 step 1), and the document is kept by
     /// its hash, so the same backup found again raises the same alarm.
-    pub(super) async fn handover_conflict_alarm(
-        &mut self,
-        conflicting: &IdentityDoc,
-    ) -> Result<()> {
-        let version = conflicting.version();
+    pub(super) async fn handover_conflict_alarm(&mut self, conflicting: &BackupView) -> Result<()> {
+        let version = conflicting.identity_doc.version();
         let alert = Alert::Equivocation {
             source: Source::Backup,
             version,
         };
         let mut state = self.state.clone();
         state.signed_through = state.signed_through.max(version);
-        state.handover_conflict = Some(conflicting.hash());
-        state.alert(alert.clone());
-        state.dispatch_unconfirmed = true;
-        self.commit(state, self.erasure_kept()).await?;
-        Err(SignerError::Alarm(alert))
+        state.handover_conflict = Some(conflicting.identity_doc.hash());
+        let shown = restore::VerifiedCopies::of(None).and_backup(conflicting.clone());
+        Err(self.alarm(state, alert, shown).await?)
     }
 
     /// Judge the Homeserver's `identity.json` against `mine`, the mark (Dispatch spec 4.3): a
     /// newer copy, a higher version at no lower generation, is taken as [`Signer::adopt`]
-    /// says; another body at the mark's version is equivocation, kept as it is. Returns
-    /// whether it holds `mine` already.
+    /// says; another body at the mark's version is equivocation, kept as it is, the removals
+    /// it shows kept with the alarm. Returns whether it holds `mine` already.
     async fn judge_homeserver(&mut self, mine: &IdentityDoc) -> Result<bool> {
         Box::pin(self.judge_homeserver_steps(mine)).await
     }
@@ -1251,7 +1258,9 @@ impl Signer {
         // For a hand-over's take-over (`v + 1`) or abort (`v + 2`), another install's
         // verified document on the Homeserver at the same generation at or adjacent to the
         // mark (and not the handed-over predecessor itself) proves a conflicting outcome from
-        // a faulty service (Dispatch spec 12.8; wire 3.12, 3.13).
+        // a faulty service (Dispatch spec 12.8; wire 3.12, 3.13). Its version isn't counted as
+        // spent: a backup of this install's own at that version must still show the records
+        // behind once the alarm is cleared (Dispatch wire 3.13).
         let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
         if self.state.handover_outcome
             && copy.body().signer != self.state.install
@@ -1263,11 +1272,8 @@ impl Signer {
                 source: Source::Homeserver,
                 version: copy.version(),
             };
-            let mut state = self.state.clone();
-            state.alert(alert.clone());
-            state.dispatch_unconfirmed = true;
-            self.commit(state, self.erasure_kept()).await?;
-            return Err(SignerError::Alarm(alert));
+            let shown = restore::VerifiedCopies::of(Some(copy));
+            return Err(self.alarm(self.state.clone(), alert, shown).await?);
         }
         if copy.version() > mine.version() && copy.generation() >= mine.generation() {
             self.adopt(copy, Source::Homeserver).await?;
@@ -1282,16 +1288,14 @@ impl Signer {
             if self.state.republish_over == Some(other) {
                 return Ok(false);
             }
-            let alert = Alert::Equivocation {
-                source: Source::Homeserver,
-                version: mine.version(),
-            };
             let mut state = self.state.clone();
             state.homeserver_other = Some(other);
-            state.alert(alert.clone());
-            state.dispatch_unconfirmed = true;
-            self.commit(state, self.erasure_kept()).await?;
-            return Err(SignerError::Alarm(alert));
+            let alert = Alert::Equivocation {
+                source: Source::Homeserver,
+                version: copy.version(),
+            };
+            let shown = restore::VerifiedCopies::of(Some(copy));
+            return Err(self.alarm(state, alert, shown).await?);
         }
         Ok(copy.signed() == mine.signed())
     }
@@ -1609,9 +1613,7 @@ impl Signer {
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn commit_steps(&mut self, mut state: SignerState, flow: Option<Flow>) -> Result<()> {
         if matches!(self.flow, Some(Flow::Enroll { .. })) && self.flow != flow {
-            state
-                .alerts
-                .retain(|a| !matches!(a, Alert::FirstEnrollmentHeld { .. }));
+            state.alerts.retain(|a| *a != Alert::FirstEnrollmentHeld);
         }
         state.settle_revocation_alerts();
         state.number_alerts(&self.state);
@@ -1817,15 +1819,38 @@ impl Signer {
         })
     }
 
-    fn first_enrollment_stop(&self) -> Option<FirstEnrollmentStop> {
-        self.state.alerts.iter().find_map(|alert| match alert {
-            Alert::FirstEnrollmentHeld { reason } => Some(*reason),
-            _ => None,
-        })
+    /// Whether the first setup found the identity set up elsewhere, and waits for the user to
+    /// restore the signer (Dispatch account binding 3).
+    fn first_enrollment_held(&self) -> bool {
+        matches!(self.flow, Some(Flow::Enroll { .. }))
+            && self.state.alerts.contains(&Alert::FirstEnrollmentHeld)
     }
 
-    /// Keep the first step's exact operands with the reason it needs the host. Only a fresh
-    /// service answer can authorize a confirmed restart or restore (Dispatch account binding 3).
+    /// Whether the flow in progress refuses a restore in place. A first setup that found the
+    /// identity set up elsewhere doesn't: the restore is its way on (Dispatch account
+    /// binding 3).
+    fn flow_blocks_restore(&self) -> bool {
+        !self.first_enrollment_held() && self.flow.as_ref().is_some_and(Flow::blocks_restore)
+    }
+
+    /// Keep the pending first creation, and send it no more until the user restored the
+    /// signer (Dispatch account binding 3).
+    async fn keep_first_enrollment_held(&mut self) -> Result<()> {
+        let mut state = self.state.clone();
+        state.alert(Alert::FirstEnrollmentHeld);
+        self.commit(state, self.flow.clone()).await
+    }
+
+    /// [`Signer::keep_first_enrollment_held`], and refuse the call that found it.
+    async fn hold_first_enrollment(&mut self) -> Result<()> {
+        self.keep_first_enrollment_held().await?;
+        Err(Refusal::FirstEnrollmentHeld.into())
+    }
+
+    /// Take the first setup's saved step again: any failure leaves it to the next call,
+    /// which sends the same signed bytes. A creation the service answers as expired, and
+    /// whose expiry its fresh observation shows too, is replaced, once in a call, so no
+    /// answer keeps this one signing (Dispatch account binding 3).
     async fn finish_first_setup(
         &mut self,
         origin: &str,
@@ -1833,21 +1858,26 @@ impl Signer {
         policy: IdentityPolicy,
         enrollment: Option<SignedDoc>,
     ) -> Result<()> {
-        if self.first_enrollment_stop().is_some() {
+        if self.first_enrollment_held() {
             return Err(Refusal::FirstEnrollmentHeld.into());
         }
-        let result = match enrollment {
-            Some(signed) => self.enroll(origin, &signed, policy).await,
-            None => self.observe_first_account(origin, nonce, policy).await,
+        let Some(signed) = enrollment else {
+            return self.observe_first_account(origin, nonce, policy).await;
         };
-        if let Err(SignerError::Dispatch(error)) = &result
-            && let Some(reason) = FirstEnrollmentStop::from_error(error)
-        {
-            let mut state = self.state.clone();
-            state.alert(Alert::FirstEnrollmentHeld { reason });
-            self.commit(state, self.flow.clone()).await?;
+        let mut sent = Box::pin(self.enroll(origin, &signed, policy)).await;
+        if matches!(&sent, Err(SignerError::Dispatch(error)) if answers_binding(error, "expired")) {
+            match Box::pin(self.replace_expired_creation(origin)).await? {
+                Expired::Replaced(new) => {
+                    sent = Box::pin(self.enroll(origin, new.signed(), policy)).await;
+                }
+                Expired::SetUpElsewhere => return self.hold_first_enrollment().await,
+                Expired::NotShown => return sent,
+            }
         }
-        result
+        if matches!(&sent, Err(SignerError::Dispatch(error)) if answers_binding(error, "changed")) {
+            return self.hold_first_enrollment().await;
+        }
+        sent
     }
 
     /// The signed first creation this install can still continue at the selected service.
@@ -1867,36 +1897,25 @@ impl Signer {
             .ok_or(Refusal::FirstEnrollmentUnavailable.into())
     }
 
-    /// Restart setup at the original `origin` after the user accepts that the earlier
-    /// enrollment may have committed (Dispatch account binding 3). First retries the saved
-    /// enrollment. An exact receipt continues setup at the creation it names. Only an
-    /// authenticated expiry and fresh absence at the same service and store can authorize
-    /// a new creation. Its signed request is kept before sending it.
+    /// Replace the pending first creation, which its service just answered as expired, by a
+    /// new one, kept before anything is sent (Dispatch account binding 3). An identity set up
+    /// elsewhere since is told first, whatever else changed at the service, so the user can
+    /// always restore it. Then only a fresh observation of the same absent account allows
+    /// the new creation: under the same key and store, with no completed erasure, and at a
+    /// service time that shows the old one expired. The service's answer alone doesn't: its
+    /// time can step back, and the old creation, still on its way, be applied after all.
     ///
     /// # Errors
     ///
-    /// [`Refusal::FirstEnrollmentUnavailable`] if the signer is no longer awaiting the
-    /// original creation, the service's binding changed, or the Homeserver has a document
-    /// or signer backup. Otherwise the error of discovery, enrollment or [`Self::resume`].
-    pub async fn restart_first_enrollment(
-        &mut self,
-        origin: &str,
-        _confirmed: UserConfirmed,
-    ) -> Result<()> {
-        self.refresh().await?;
+    /// [`Refusal::FirstEnrollmentUnavailable`] when the store or an erasure differs from what
+    /// this allows; [`Signer::set_up_at_homeserver`]'s for a file there that can't be read;
+    /// otherwise the error of the observation, the Homeserver or the store.
+    async fn replace_expired_creation(&mut self, origin: &str) -> Result<Expired> {
         let original = self.pending_first_creation(origin)?;
-        let policy = original.body().policy;
         let old = original
             .observation()
             .ok_or(Refusal::FirstEnrollmentUnavailable)?
             .body();
-        match Box::pin(self.enroll(origin, original.signed(), policy)).await {
-            Ok(()) => return Box::pin(self.resume()).await,
-            Err(SignerError::Dispatch(error))
-                if FirstEnrollmentStop::from_error(&error)
-                    == Some(FirstEnrollmentStop::Expired) => {}
-            Err(error) => return Err(error),
-        }
         let target = Target {
             origin,
             identity: self.state.identity,
@@ -1907,28 +1926,61 @@ impl Signer {
             .observe_account()
             .await?;
         let now = observation.body();
-        if old.erased_at.is_some()
-            || now.erased_at.is_some()
-            || now.association != AccountAssociation::Absent
-            || now.store_id != old.store_id
-        {
+        if now.association != AccountAssociation::Absent || self.set_up_at_homeserver().await? {
+            return Ok(Expired::SetUpElsewhere);
+        }
+        if old.erased_at.is_some() || now.erased_at.is_some() || now.store_id != old.store_id {
             return Err(Refusal::FirstEnrollmentUnavailable.into());
         }
-        for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
-            if self
-                .env
-                .homeserver
-                .get(path)
-                .await
-                .map_err(SignerError::Homeserver)?
-                .is_some()
-            {
-                return Err(Refusal::FirstEnrollmentUnavailable.into());
-            }
+        if now.observed_at < old.expires_at {
+            return Ok(Expired::NotShown);
         }
+        let policy = original.body().policy;
         self.keep_first_enrollment(origin, random_bytes()?, policy, &observation)
             .await?;
-        Box::pin(self.resume()).await
+        self.pending_first_creation(origin)
+            .map(|new| Expired::Replaced(Box::new(new)))
+    }
+
+    /// Whether the Homeserver shows this identity set up by another install, before this one
+    /// signed a version: a document that verifies, or a signer backup that opens (Dispatch
+    /// account binding 3).
+    ///
+    /// # Errors
+    ///
+    /// With neither, a file that can't be read: [`Refusal::UnreadableBackup`], with its
+    /// alert, or [`Refusal::HomeserverCopyUnreadable`]. It may be another install's, so
+    /// nothing is signed over it, and [`Signer::resume`] goes on once it is gone or readable
+    /// again. Otherwise the Homeserver's error, the vault's or the store's.
+    async fn set_up_at_homeserver(&mut self) -> Result<bool> {
+        let document = self
+            .env
+            .homeserver
+            .get(IDENTITY_PATH)
+            .await
+            .map_err(SignerError::Homeserver)?;
+        if document.as_deref().is_some_and(|bytes| {
+            serde_json::from_slice::<SignedDoc>(bytes)
+                .is_ok_and(|signed| IdentityDoc::verify(&signed, &self.state.identity).is_ok())
+        }) {
+            return Ok(true);
+        }
+        let backup = self
+            .env
+            .homeserver
+            .get(SIGNER_BACKUP_PATH)
+            .await
+            .map_err(SignerError::Homeserver)?;
+        if let Some(bytes) = backup {
+            if self.open_backup(&bytes)?.is_some() {
+                return Ok(true);
+            }
+            self.unreadable_before_mark().await?;
+        }
+        if document.is_some() {
+            return Err(Refusal::HomeserverCopyUnreadable.into());
+        }
+        Ok(false)
     }
 
     /// Retain the original authenticated observation and complete signed creation before
@@ -2081,19 +2133,31 @@ impl Signer {
             };
             self.commit(self.state.clone(), Some(flow)).await?;
         }
-        // The backup written over may hold a removal the records lack, or one a recovery
-        // holds apart: the keep commits the records that hold it with this flow's backup
-        // sealed again from them ([`Signer::keep_before_overwrite`]). The one the flow keeps
-        // is the one written, so the write, and a retry, write a backup that holds it.
         let (raised, kept) = self.check_backup_write().await?;
         let Some(Flow::Deliver {
-            backup: Some(backup),
+            backup: Some(mut backup),
             ..
-        }) = &self.flow
+        }) = self.flow.clone()
         else {
             return Err(RecordsFault::Damaged("pending delivery without its backup").into());
         };
-        let backup = backup.clone();
+        // The records may hold a removal this backup was sealed without: one the check just
+        // kept from the backup written over, or one any commit since then took, such as a
+        // revocation asked for while the write kept failing. It is sealed again from them, and
+        // kept, before the write, so a retry writes the same bytes (Dispatch wire 3.13). This
+        // is the one place a delivery's backup is sealed again.
+        if !self.backs_up_every_removal(&backup)? {
+            backup = self.seal_backup(&self.state, doc, prev, &account)?;
+            let flow = Flow::Deliver {
+                account: account.clone(),
+                doc: doc.clone(),
+                prev,
+                backup: Some(backup.clone()),
+                step: DeliverStep::Signed,
+            };
+            self.commit(self.state.clone(), Some(flow)).await?;
+        }
+        let holds = self.removals_sealed_in(&backup)?;
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
         let mut state = self.state.clone();
         if let Some(alert) = raised {
@@ -2102,9 +2166,9 @@ impl Signer {
         self.put_backup(bytes, kept)
             .await
             .map_err(SignerError::Homeserver)?;
-        // A newer backup replaces one a restore owed, and holds every removal kept.
+        // A newer backup replaces one a restore owed.
         state.backup_owed = false;
-        state.backup_behind = false;
+        state.backed_up = holds;
         state.alerts.retain(|a| *a != Alert::BackupNotWritten);
         let flow = Flow::Deliver {
             account,
@@ -2139,14 +2203,19 @@ impl Signer {
     /// The steps of [`Signer::check_backup_write`], which boxes them.
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn check_backup_write_steps(&mut self) -> Result<(Option<Alert>, restore::Kept)> {
-        self.check_named()?;
-        let (raised, found) = self.judge_backup_write().await?;
-        let mut copies = restore::VerifiedCopies::of(None);
-        if let Some(found) = found {
-            copies = copies.and_backup(found);
+        loop {
+            self.check_named()?;
+            let (raised, found) = self.judge_backup_write().await?;
+            let mut copies = restore::VerifiedCopies::of(None);
+            if let Some(found) = found {
+                copies = copies.and_backup(found);
+            }
+            // Read again once a revocation that backup showed was sent, so nothing but this
+            // read comes before the write. Each turn sends one the records didn't hold.
+            if let Some(kept) = self.keep_verified(copies).await? {
+                return Ok((raised, kept));
+            }
         }
-        let kept = self.keep_before_overwrite(copies).await?;
-        Ok((raised, kept))
     }
 
     /// The judging of [`Signer::check_backup_write`]: the alert the write raises, if any, and
@@ -2402,7 +2471,10 @@ impl Signer {
                 Some(copy) => self.adopt(copy, Source::Dispatch).await,
                 None => Ok(()),
             },
-            Err(alert) => self.alarm(alert).await,
+            Err(alert) => {
+                let shown = restore::VerifiedCopies::of(copy);
+                Err(self.alarm(self.state.clone(), alert, shown).await?)
+            }
         }
     }
 
@@ -2471,6 +2543,26 @@ impl Signer {
         Ok(self.keyring.open_backup(&backup)?)
     }
 
+    /// Whether `backup`, sealed but not yet written, holds every removal the records hold
+    /// ([`BackupView::holds_removals_of`]). Asked right before every backup write: the
+    /// records may have taken one since the backup was sealed (Dispatch wire 3.13).
+    fn backs_up_every_removal(&self, backup: &SignerBackup) -> Result<bool> {
+        Ok(self
+            .keyring
+            .open_backup(backup)?
+            .is_some_and(|sealed| sealed.holds_removals_of(&self.state)))
+    }
+
+    /// The removals `backup`, sealed and about to be written, holds: what the records keep of
+    /// it once it is written ([`SignerState::backed_up`]).
+    fn removals_sealed_in(&self, backup: &SignerBackup) -> Result<BackedUp> {
+        Ok(self
+            .keyring
+            .open_backup(backup)?
+            .map(|sealed| BackedUp::of(&sealed))
+            .unwrap_or_default())
+    }
+
     /// Seal the records `state` holds, with `doc`, to the backup key (Dispatch wire 3.13). It holds
     /// no identity secret (Dispatch spec 12.8).
     fn seal_backup(
@@ -2501,6 +2593,7 @@ impl Signer {
         // The removals a recovery holds apart are revoked in its backups too, which may be
         // their only other copy (Dispatch spec 12.8).
         let revoked: Vec<[u8; 16]> = state.revoked().copied().collect();
+        let picked = state.picked_distrust(&doc);
         Ok(key.seal_backup(
             doc,
             account.created,
@@ -2509,7 +2602,7 @@ impl Signer {
             limits,
             &state.bundle_parts,
             prev,
-            &state.picked_distrust(),
+            &picked,
         )?)
     }
 
@@ -2692,18 +2785,12 @@ impl Signer {
         // settles nothing, even one naming this install, as an in-place restore of its own backup
         // replays.
         //
-        // A replay of its own recovery's version signs nothing more, but what the restore kept
-        // beyond that version must outlive it: the backup is written again, with the
-        // revocations and their times it lists, and that version is published only once it
-        // is, so a failed write leaves the older public copy in place. An earlier time to distrust an app
-        // that version already removes is carried by no backup, only by a version: while the
-        // records hold one, the version naming this install stays owed and is signed next.
+        // A replay of its own recovery's version signs nothing more, as where the service held
+        // it before the restore ([`Signer::own_recovery_in_force`]).
         let replay = state.newest.as_ref().is_some_and(|n| n.doc == doc);
         if delivered.body().signer == state.install && (!replay || recovered) {
             if replay && state.owes_own_version {
-                state.backup_owed = true;
-                state.publish_after_backup = true;
-                state.owes_own_version = !revocation::earlier_picks(&state, &delivered).is_empty();
+                Self::own_recovery_in_force(&mut state, &delivered);
             } else {
                 state.owes_own_version = false;
             }
@@ -2847,7 +2934,10 @@ impl Signer {
             return self.own_recovery_held(copy.clone()).await;
         }
         match self.judge_copy(copy.as_ref())? {
-            Err(alert) => self.alarm(alert).await,
+            Err(alert) => {
+                let shown = restore::VerifiedCopies::of(copy);
+                Err(self.alarm(self.state.clone(), alert, shown).await?)
+            }
             Ok(Verdict::Newer) => match copy {
                 Some(copy) => self.adopt(copy, Source::Dispatch).await,
                 // No copy above no mark: the outcome isn't known, and the owed version stays
@@ -3131,10 +3221,19 @@ impl Signer {
         state.alert(Alert::ManagedByOtherInstall { install });
     }
 
-    /// Keep `alert` and end the flow: the signer doesn't build on what it saw. An erasure in
-    /// progress is kept ([`Signer::erasure_kept`]).
-    async fn alarm(&mut self, alert: Alert) -> Result<()> {
-        let mut state = self.state.clone();
+    /// Commit `state` with `alert`, the rollback or equivocation alarm that `shown`, the
+    /// verified copy found, or none, raises, and return the alarm. The flow ends: the signer
+    /// doesn't build on what it saw. An erasure in progress is kept
+    /// ([`Signer::erasure_kept`]). Every such alarm goes through here, so the removals the
+    /// copy shows are kept in the same commit: it may be gone at the next read (Dispatch spec
+    /// 12.8).
+    async fn alarm(
+        &mut self,
+        mut state: SignerState,
+        alert: Alert,
+        shown: restore::VerifiedCopies,
+    ) -> Result<SignerError> {
+        self.keep_shown(&mut state, shown)?;
         state.alert(alert.clone());
         state.dispatch_unconfirmed = true;
         // The flow ends, a renewal it carried with it: the user is told it didn't happen
@@ -3143,7 +3242,7 @@ impl Signer {
             self.note_refused_renewals(&mut state, doc)?;
         }
         self.commit(state, self.erasure_kept()).await?;
-        Err(SignerError::Alarm(alert))
+        Ok(SignerError::Alarm(alert))
     }
 
     /// The flow an alarm or records behind keep: an erasure in progress, whose request may be
@@ -3178,10 +3277,16 @@ impl Signer {
         if self.judge_homeserver_copy(&mine, copy.clone()).await? {
             return Ok(false);
         }
-        let kept = self
-            .keep_before_overwrite(restore::VerifiedCopies::of(copy))
-            .await?;
-        let Some(kept) = self.backed_up_for_publication(kept).await? else {
+        let Some(kept) = self
+            .keep_verified(restore::VerifiedCopies::of(copy.clone()))
+            .await?
+        else {
+            return Ok(false);
+        };
+        let Some(kept) = self
+            .backed_up_for_publication(kept, copy.as_ref(), &mine)
+            .await?
+        else {
             return Ok(false);
         };
         let bytes = serde_json::to_vec(&newest.doc).map_err(|_| RecordsFault::Encode)?;
@@ -3246,16 +3351,21 @@ impl Signer {
         Ok(self.flow.is_none() && gate::refusal(&self.state).is_none())
     }
 
-    /// The proof a publication takes, `kept`, once the backup holds what was kept: when keeping
-    /// a copy about to be written over changed the records, now or on an earlier run, the
-    /// version being published was signed without those removals and its backup doesn't hold
-    /// them ([`SignerState::backup_behind`]), so that backup is written again first (Dispatch
-    /// spec 12.8). `None` while it is still owed: the publication waits.
+    /// The proof a publication of `mine` takes, `kept`, once the backup holds every removal
+    /// `copy`, the one about to be written over, shows and `mine` doesn't: while it lacks one,
+    /// whenever the records came to hold it, that backup is written again first (Dispatch spec
+    /// 12.8). `None` while it is still owed: the publication waits. A removal that copy doesn't
+    /// show holds nothing back, since writing over it loses none.
     async fn backed_up_for_publication(
         &mut self,
         kept: restore::Kept,
+        copy: Option<&IdentityDoc>,
+        mine: &IdentityDoc,
     ) -> Result<Option<restore::Kept>> {
-        if !self.state.backup_behind {
+        let backed_up = |state: &SignerState| {
+            copy.is_none_or(|copy| state.backed_up.holds_removals_in(copy, mine))
+        };
+        if backed_up(&self.state) {
             return Ok(Some(kept));
         }
         if !self.state.backup_owed {
@@ -3264,7 +3374,7 @@ impl Signer {
             self.commit(state, self.flow.clone()).await?;
         }
         self.write_owed_backup().await?;
-        Ok((!self.state.backup_behind).then_some(kept))
+        Ok(backed_up(&self.state).then_some(kept))
     }
 
     /// Write `bytes` as `identity.json`, over a copy whose removals `kept` says are kept.
@@ -3290,12 +3400,12 @@ impl Signer {
     /// Publish the newest version on the Homeserver once the Dispatch accepted it (Dispatch spec
     /// 4.3: deliver first, publish after). Its one caller, [`Signer::resume`], has sent the
     /// revocations a recovery's version owes its service first
-    /// ([`Signer::revoke_before_publication`]). A restored recovery's version holding back an
-    /// earlier time to distrust an app it removes, which no backup carries, isn't published:
-    /// the older copy, which may be the only one carrying that time, stays until a version
-    /// carrying it is delivered, which the next run signs again after a refusal. Only where
-    /// no such version can ever be signed for its size is the replay published without that
-    /// time, with [`Alert::EarlierRemovalNotPublished`] (Dispatch wire 3.13).
+    /// ([`Signer::revoke_first`]). A restored recovery's version isn't published while the
+    /// records hold an earlier time to distrust an app it removes: the older copy, which may
+    /// be the only public one showing that time, stays until a version carrying it is
+    /// delivered, which the next run signs again after a refusal. Only where no such version
+    /// can ever be signed for its size is the restored one published without that time, with
+    /// [`Alert::EarlierRemovalNotPublished`] (Dispatch wire 3.13).
     async fn publish(&mut self) -> Result<()> {
         Box::pin(self.publish_steps()).await
     }
@@ -3316,27 +3426,12 @@ impl Signer {
         }
         let mine = state::stored_identity(&newest.doc, &self.state.identity)?;
         // A take-over's first version waits for its backup (Dispatch wire 3.12), and so does
-        // a restore's replay of its own recovery's version. That replay also waits while the
-        // records hold an earlier time to distrust an app it already removes: no backup
-        // carries it, and the older copy may be the only one that does, until a version
-        // carrying it is delivered (Dispatch wire 3.13).
-        let mut not_carried = Vec::new();
-        if self.state.publish_after_backup {
-            if self.state.backup_owed {
-                return Ok(());
-            }
-            let held_back = revocation::earlier_picks(&self.state, &mine);
-            if !held_back.is_empty() {
-                // Only where no version carrying that time can ever be signed, the debt ended
-                // for it: the replay is published without it, and the host is told, so the key
-                // holder is never left unable to publish. The records keep the time, and the
-                // next version that fits carries it. The replay's size doesn't change, so
-                // neither does this answer.
-                if self.state.owes_own_version || !gate::owed_version_too_large(&self.state)? {
-                    return Ok(());
-                }
-                not_carried = held_back;
-            }
+        // a restored recovery's version of this install's own.
+        if self.state.publish_after_backup && self.state.backup_owed {
+            return Ok(());
+        }
+        if self.published_without(&mine)?.is_none() {
+            return Ok(());
         }
         // A publication may come after a crash, once another install has signed and published
         // since: it goes out only while this install still signs and the Homeserver holds
@@ -3344,16 +3439,19 @@ impl Signer {
         self.dispatch_at_mark().await?;
         let copy = self.published_identity().await?;
         let already = self.judge_homeserver_copy(&mine, copy.clone()).await?;
+        let mut not_carried = Vec::new();
         // The copy this publication would write over is kept at once, as soon as it is
         // judged, also when an alarm then holds the publication (Dispatch spec 12.8).
         let revoking = self.state.revoking.clone();
         let kept = if already {
             None
         } else {
-            Some(
-                self.keep_before_overwrite(restore::VerifiedCopies::of(copy))
-                    .await?,
-            )
+            let copies = restore::VerifiedCopies::of(copy.clone());
+            // A revocation the copy showed was sent: the publication starts over.
+            let Some(kept) = self.keep_verified(copies).await? else {
+                return self.publish().await;
+            };
+            Some(kept)
         };
         // A recovery's version, the one version delivered while an alarm may be held, waits
         // for the user to clear it, as a publication over another body does (Dispatch spec 12.6
@@ -3364,17 +3462,26 @@ impl Signer {
         if let Some(kept) = kept {
             // While the backup that must hold what the copy removes is still owed, the
             // publication waits.
-            let Some(kept) = self.backed_up_for_publication(kept).await? else {
+            let Some(kept) = self
+                .backed_up_for_publication(kept, copy.as_ref(), &mine)
+                .await?
+            else {
                 return Ok(());
             };
-            // A revocation of an app a recovery's version lists, kept from the copy or the
-            // backup, goes to the service before the version is published (Dispatch spec 12.6
-            // step 1): then the publication starts over, its checks read again.
+            // A revocation of an app a recovery's version lists, kept from the backup or
+            // forgotten by the service, goes there before the version is published (Dispatch
+            // spec 12.6 step 1): then the publication starts over, its checks read again.
             if self.state.revoking != revoking && self.revoke_before_publication()? {
                 drop(kept);
                 self.revoke_at_dispatch().await?;
                 return self.publish().await;
             }
+            // The copy about to be written over, or the backup, may have shown an earlier
+            // time only since the check above.
+            let Some(times) = self.published_without(&mine)? else {
+                return Ok(());
+            };
+            not_carried = times;
             let bytes = serde_json::to_vec(&newest.doc).map_err(|_| RecordsFault::Encode)?;
             self.put_identity(bytes, kept)
                 .await
@@ -3404,6 +3511,42 @@ impl Signer {
         }
         self.commit(state, self.flow.clone()).await
     }
+
+    /// The earlier times to distrust apps from that `mine`, the newest version, removes from
+    /// a later time and is published without; `None` while its publication waits for them. A
+    /// version that waits for its backup waits too while the records hold such a time: the
+    /// older copy may be the only public one that shows it, until a version carrying it is
+    /// delivered (Dispatch wire 3.13). Asked before the publication reads the copies, and
+    /// again right before it writes, since they may show one.
+    ///
+    /// Only where no version carrying that time can ever be signed, the debt ended for it, is
+    /// the version published without it, and the host is told, so the key holder is never left
+    /// unable to publish. The records and the backup keep the time, and the next version that
+    /// fits carries it. The version's size doesn't change, so neither does this answer.
+    fn published_without(
+        &self,
+        mine: &IdentityDoc,
+    ) -> Result<Option<Vec<pubky_dispatch_core::records::RemovedApp>>> {
+        if !self.state.publish_after_backup {
+            return Ok(Some(Vec::new()));
+        }
+        let held_back = revocation::earlier_picks(&self.state, mine);
+        let waits = !held_back.is_empty()
+            && (self.state.owes_own_version || !gate::owed_version_too_large(&self.state)?);
+        Ok((!waits).then_some(held_back))
+    }
+}
+
+/// What becomes of a first creation its service answered as expired
+/// ([`Signer::replace_expired_creation`]).
+enum Expired {
+    /// A new creation took its place, committed and not yet sent.
+    Replaced(Box<Enrollment>),
+    /// The identity was set up elsewhere since: nothing is signed.
+    SetUpElsewhere,
+    /// The fresh observation is from before the expiry: the creation stays, and the next call
+    /// sends it again.
+    NotShown,
 }
 
 /// What a copy of `identity.json` is, next to the high-water mark.
@@ -3733,6 +3876,17 @@ impl DispatchRead {
             && self.answer.identity.as_ref() == Some(accepted.signed()))
         .then_some(self.answer.server_time)
     }
+}
+
+/// Whether the service, under the key the signed creation's observation names, answered that
+/// creation with `409 conflict` and exactly `{ "binding": binding }` (Dispatch account
+/// binding 3).
+fn answers_binding(error: &ClientError, binding: &str) -> bool {
+    matches!(
+        error,
+        ClientError::Dispatch { code: ErrorCode::Conflict, current, .. }
+            if *current == serde_json::json!({ "binding": binding })
+    )
 }
 
 /// Whether a delivery's refusal is for good, so the same bytes would be refused again: a

@@ -108,8 +108,13 @@ impl Relay {
         stream.write_all(&found)
     }
 
-    /// The requests with `method` so far.
+    /// The requests with `method` so far. One the client gave up on may still wait to be
+    /// read: the relay reads them in order, so all of them are in once it answers one more.
     pub fn count(&self, method: &str) -> usize {
+        let address = Url::parse(&self.url).unwrap();
+        let mut stream = TcpStream::connect(&*address.socket_addrs(|| None).unwrap()).unwrap();
+        stream.write_all(b"SYNC /sync HTTP/1.1\r\n\r\n").unwrap();
+        stream.read_to_end(&mut Vec::new()).unwrap();
         let log = self.log.lock().unwrap();
         log.iter().filter(|(m, ..)| m == method).count()
     }

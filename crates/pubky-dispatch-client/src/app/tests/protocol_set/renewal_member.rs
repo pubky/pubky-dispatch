@@ -688,6 +688,50 @@ async fn test_renewal_member_other_device_change_is_told() {
     assert_eq!(changed(b.receive(None).await.unwrap().events), ["chat"]);
 }
 
+#[tokio::test]
+async fn test_renewal_member_other_device_change_waits_for_earlier_message() {
+    let p = Pair::new();
+    let (mut a, _) = join(&p).await;
+    a.set_multi_device(true).await.unwrap();
+    let backup = a.backup().await.unwrap();
+    let mut b = App::restore(
+        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        p.set(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    read(&mut b, 1).await;
+    b.end_reconcile(UserConfirmed::new()).await.unwrap();
+
+    *p.tasks.failing_missed.lock().unwrap() = u32::MAX;
+    let now = p.w.clock.now_ms();
+    let gap = p.w.dispatch.push_missed(1, now, now);
+    read(&mut b, 1).await;
+    assert_eq!(b.owed_protocol_calls().await.unwrap(), 1);
+
+    let me = b.app_id();
+    let first = p.send(me, "tasks.item");
+    p.w.clock.advance_ms(1000);
+    a.set_protocol_member("tasks", None, None).await.unwrap();
+    p.send(me, "chat.item");
+    let report = b.receive(None).await.unwrap();
+    assert!(p.tasks.received.lock().unwrap().is_empty());
+    assert_eq!(kinds(&p.chat), ["chat.item"]);
+    assert!(changed(report.events).is_empty());
+
+    *p.tasks.failing_missed.lock().unwrap() = 0;
+    let report = b.receive(None).await.unwrap();
+    assert_eq!(*p.tasks.taken.lock().unwrap(), [gap, first]);
+    assert_eq!(
+        *p.tasks.received.lock().unwrap(),
+        [(first, "tasks.item".into())]
+    );
+    assert_eq!(changed(report.events), ["tasks"]);
+    assert_eq!(b.record(), a.record());
+}
+
 /// A renewal holding a scope root no registered protocol owns is refused, also when its
 /// record would be too large.
 #[tokio::test]

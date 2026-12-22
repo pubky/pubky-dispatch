@@ -95,9 +95,13 @@ pub struct LossUpload {
     pub app_id: [u8; 16],
     /// The loss the current identity document declares.
     pub recovery_from: u64,
-    /// The generation at which the app ran the step.
+    /// The generation the loss began, under which the app keeps its observations, through
+    /// any key change in place after it.
     pub generation: u64,
-    /// Its pinned service key.
+    /// The generation of the send whose outcome this holds: `generation`, or a later one of
+    /// the same sequence after a key change in place (Dispatch spec 12.5; wire 7.4.14).
+    pub sent_generation: u64,
+    /// The service key the app pinned for `sent_generation`, which verifies the outcome.
     pub service_key: [u8; 32],
     /// Hash of the signed opening identity when available at capture.
     /// Compare the full loss context with the verified opening roster before using the result.
@@ -141,8 +145,11 @@ const CHUNK: usize = 1024 * 1024;
 pub(super) struct Attempt {
     identity: [u8; 32],
     app_id: [u8; 16],
+    /// The loss's own generation, which keys the attempt.
     generation: u64,
     recovery_from: u64,
+    /// The generation of the send whose outcome the attempt holds, and the key pinned for it.
+    sent_generation: u64,
     service_key: [u8; 32],
     opening_hash: Option<[u8; 32]>,
     body: Blob,
@@ -199,6 +206,12 @@ pub(super) fn checked_upload(
 }
 
 impl Attempt {
+    /// Whether the attempt's generations agree: a send is never at a generation before the
+    /// loss's own (Dispatch wire 7.4.14).
+    fn sent_in_order(&self) -> bool {
+        self.sent_generation >= self.generation
+    }
+
     fn key(&self) -> String {
         format!(
             "{UPLOADS_PREFIX}{}/{}/{}",
@@ -209,6 +222,9 @@ impl Attempt {
     }
 
     fn outcome(&self) -> Result<LossUploadOutcome, AppError> {
+        if !self.sent_in_order() {
+            return Err(corrupt());
+        }
         Ok(match &self.outcome {
             StoredOutcome::Pending => LossUploadOutcome::Pending,
             StoredOutcome::NoRequest => LossUploadOutcome::NoRequest,
@@ -220,7 +236,7 @@ impl Attempt {
                 let head = SignedHead::from_value(head)?;
                 head.verify(&self.service_key, &self.identity)?;
                 let proof = TransitionProof::verify(proof, &self.service_key, &self.identity)?;
-                if !matches_proof(self.app_id, self.generation, &head, &proof) {
+                if !matches_proof(self.app_id, self.sent_generation, &head, &proof) {
                     return Err(corrupt());
                 }
                 LossUploadOutcome::Answered {
@@ -369,10 +385,15 @@ impl App {
         let body = Blob::of(bytes);
         let omitted = Blob::of(&detail_bytes);
         let opening = self.reader().get::<SignedDoc>(keys::OPENING).await?;
+        let sent_generation = self.state.meta.generation;
+        if sent_generation < loss.generation {
+            return Err(corrupt());
+        }
         let mut entry = Attempt {
             identity: self.identity(),
             app_id: self.app_id(),
             generation: loss.generation,
+            sent_generation,
             recovery_from: self
                 .state
                 .own_doc
@@ -390,15 +411,32 @@ impl App {
         };
         let key = entry.key();
         if let Some(prior) = self.reader().get::<Attempt>(&key).await? {
+            // The same inputs seen again: at the generation of their last send under the key
+            // pinned for it, or at a later one, after a key change in place.
             if prior.identity != entry.identity
                 || prior.app_id != entry.app_id
                 || prior.recovery_from != entry.recovery_from
-                || prior.service_key != entry.service_key
+                || !prior.sent_in_order()
+                || prior.sent_generation > sent_generation
+                || (prior.sent_generation == sent_generation
+                    && prior.service_key != entry.service_key)
                 || prior.key() != key
             {
                 return Err(corrupt());
             }
+            let (current_key, answered) = (
+                entry.service_key,
+                matches!(prior.outcome, StoredOutcome::Answered { .. }),
+            );
             entry = prior;
+            let mut changed = false;
+            // An answer stays with the generation and key it came under. Any other outcome
+            // moves to the generation followed, where the inputs go again (Dispatch spec 12.5).
+            if !answered && entry.sent_generation < sent_generation {
+                entry.sent_generation = sent_generation;
+                entry.service_key = current_key;
+                changed = true;
+            }
             // A retry can land even when the service refused an earlier send of the same body.
             if send
                 && matches!(
@@ -407,6 +445,9 @@ impl App {
                 )
             {
                 entry.outcome = StoredOutcome::Pending;
+                changed = true;
+            }
+            if changed {
                 let mut tx = self.tx()?;
                 tx.put(&key, &entry)?;
                 self.commit(tx).await?;
@@ -444,7 +485,8 @@ impl App {
                 StoredOutcome::Refused(ErrorCode::QuotaExceeded.as_str().to_owned())
             }
             UploadReply::Answered(answer) => {
-                let Some((head, proof)) = checked_upload(&answer, entry.app_id, entry.generation)
+                let Some((head, proof)) =
+                    checked_upload(&answer, entry.app_id, entry.sent_generation)
                 else {
                     return Ok(());
                 };
@@ -486,6 +528,7 @@ impl App {
                     app_id: entry.app_id,
                     recovery_from: entry.recovery_from,
                     generation,
+                    sent_generation: entry.sent_generation,
                     service_key: entry.service_key,
                     opening_hash: entry.opening_hash,
                     body_hash: entry.body.hash,
@@ -526,6 +569,8 @@ impl App {
             || entry.service_key != upload.service_key
             || entry.recovery_from != upload.recovery_from
             || entry.opening_hash != upload.opening_hash
+            || entry.sent_generation != upload.sent_generation
+            || !entry.sent_in_order()
         {
             return Err(corrupt());
         }
@@ -535,5 +580,42 @@ impl App {
             serde_json::from_slice(&self.loss_bytes(entry.generation, entry.omitted).await?)
                 .map_err(|_| corrupt())?;
         Ok((body, omitted))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attempt(generation: u64, sent_generation: u64, outcome: StoredOutcome) -> Attempt {
+        Attempt {
+            identity: [1; 32],
+            app_id: [2; 16],
+            generation,
+            recovery_from: 1,
+            sent_generation,
+            service_key: [3; 32],
+            opening_hash: None,
+            body: Blob::of(b"body"),
+            omitted: Blob::of(b"omitted"),
+            outcome,
+        }
+    }
+
+    #[test]
+    fn test_loss_attempt_sent_before_its_generation_reads_as_corrupt() {
+        // A send is never at a generation before the loss's own, whatever its outcome
+        // (Dispatch wire 7.4.14).
+        let outcome = |which: u8| match which {
+            0 => StoredOutcome::Pending,
+            1 => StoredOutcome::NoRequest,
+            2 => StoredOutcome::TooLarge,
+            _ => StoredOutcome::Refused("conflict".into()),
+        };
+        for which in 0..4 {
+            assert!(attempt(2, 3, outcome(which)).outcome().is_ok());
+            assert!(attempt(2, 2, outcome(which)).outcome().is_ok());
+            assert!(attempt(3, 2, outcome(which)).outcome().is_err());
+        }
     }
 }

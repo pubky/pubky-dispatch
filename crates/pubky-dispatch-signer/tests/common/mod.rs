@@ -343,7 +343,12 @@ pub struct World {
 
 impl World {
     pub fn new() -> Self {
-        let key = IdentityKey::from_secret(SECRET);
+        Self::of(SECRET)
+    }
+
+    /// The world of the identity whose key is `secret`.
+    pub fn of(secret: [u8; 32]) -> Self {
+        let key = IdentityKey::from_secret(secret);
         let clock = Arc::new(TestClock::new(START_MS));
         let dispatch = ScriptedDispatch::unenrolled(&key, SERVICE_SECRET, Arc::clone(&clock));
         Self {
@@ -351,7 +356,7 @@ impl World {
             dispatch,
             homeserver: Arc::new(TestHomeserver::default()),
             clock,
-            vault: Arc::new(Vault(Mutex::new(Some(SECRET)))),
+            vault: Arc::new(Vault(Mutex::new(Some(secret)))),
             approval_keys: Mutex::new(HashMap::new()),
             key,
         }
