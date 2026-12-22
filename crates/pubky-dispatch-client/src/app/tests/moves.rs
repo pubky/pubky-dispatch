@@ -10790,6 +10790,7 @@ async fn read_into_nothing_here(
     }
     let later = IdentityDoc::sign(&w.alice, body).unwrap();
     next.deliver_identity(&later).unwrap();
+    next.lock().directory_to_removed = true;
     next.fail_next(Fault::Unreachable {
         path: "/directory".into(),
         after: 3,
@@ -10936,6 +10937,7 @@ async fn test_move_reregister_directory_read_takes_newer_identity_doc() {
         }
         let later = IdentityDoc::sign(&w.alice, body).unwrap();
         next.deliver_identity(&later).unwrap();
+        next.lock().directory_to_removed = true;
         let status = app.follow_provider().await;
         assert_eq!(directory_reads_at_next(&router), 1, "{row}");
         assert_eq!(ops_at_next(&router), 0, "{row}");
