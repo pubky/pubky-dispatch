@@ -5,15 +5,17 @@ use pubky_dispatch_core::keys::{ScopeKey, ScopeKeys};
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::sealed::RecordValue;
-use serde::Deserialize;
 
-use super::{Collection, HeldRecord, RECORD_PREFIX, RecordContent, SharedRecord, store_corrupt};
-use crate::app::state::{decode, key};
+use super::{
+    Collection, HeldRecord, RecordContent, SharedRecord, collection_prefix, record_key_of,
+    store_corrupt,
+};
+use crate::app::state::{SCAN_PAGE, decode, key};
 use crate::app::{AppError, uploaded};
 use crate::store::StateStore;
 
-/// Each stored record may be several MiB. Keep one row at a time, and decode
-/// unrelated collections only far enough to read their name and policy.
+/// Each stored record may be several MiB: hold one at a time, of the collection `members`
+/// are the policies of, found by the index the installation keeps (`recc/`).
 pub(in crate::app) fn records<'a>(
     store: &'a dyn StateStore,
     ns: &'a str,
@@ -22,11 +24,16 @@ pub(in crate::app) fn records<'a>(
     owner: &'a str,
     members: Vec<Collection>,
 ) -> impl Iterator<Item = Result<SharedRecord, AppError>> + 'a {
+    let index = members
+        .first()
+        .map(|c| collection_prefix(&c.id(&selected.identity(), naming)));
+    let mut rows = Vec::new().into_iter();
     let mut after = None;
+    let mut last_page = false;
     let mut installed = None;
-    let mut done = members.is_empty();
+    let mut done = false;
     std::iter::from_fn(move || {
-        while !done {
+        while let (false, Some(index)) = (done, &index) {
             let installed = match &installed {
                 Some(cert) => cert,
                 None => match previous_cert(store, ns, selected, owner) {
@@ -41,27 +48,34 @@ pub(in crate::app) fn records<'a>(
                     }
                 },
             };
-            let row = store.scan(ns, RECORD_PREFIX.as_bytes(), after.as_deref(), 1);
-            let next = match row {
-                Ok(mut page) => page.pop(),
-                Err(error) => {
-                    done = true;
-                    return Some(Err(error.into()));
+            let Some((row, value)) = rows.next() else {
+                if last_page {
+                    break;
                 }
+                match store.scan(ns, index.as_bytes(), after.as_deref(), SCAN_PAGE) {
+                    Ok(page) => {
+                        last_page = page.len() < usize::try_from(SCAN_PAGE).unwrap_or(usize::MAX);
+                        after = page.last().map(|(row, _)| row.clone());
+                        rows = page.into_iter();
+                    }
+                    Err(error) => {
+                        done = true;
+                        return Some(Err(error.into()));
+                    }
+                }
+                continue;
             };
-            let Some((key, value)) = next else {
-                done = true;
-                break;
-            };
-            let record = read(
-                store,
-                ns,
-                (&key, &value),
-                (installed, selected),
-                naming,
-                &members,
-            );
-            after = Some(key);
+            let record = record_key(&row, index).and_then(|key| {
+                read(
+                    store,
+                    ns,
+                    &key,
+                    decode(&value)?,
+                    (installed, selected),
+                    naming,
+                    &members,
+                )
+            });
             match record {
                 Ok(None) => continue,
                 Ok(Some(record)) => return Some(Ok(record)),
@@ -99,37 +113,37 @@ fn previous_cert(
     Ok(Some(cert))
 }
 
-#[derive(Deserialize)]
-struct RecordPolicy {
-    collection: String,
-    policy: pubky_dispatch_core::ident::Policy,
+/// The record key an index row under `index` names.
+fn record_key(row: &[u8], index: &str) -> Result<[u8; 32], AppError> {
+    row.strip_prefix(index.as_bytes())
+        .and_then(|rest| std::str::from_utf8(rest).ok())
+        .and_then(|rest| unb64_array(rest).ok())
+        .ok_or_else(store_corrupt)
 }
 
 fn read(
     store: &dyn StateStore,
     ns: &str,
-    (key_bytes, bytes): (&[u8], &[u8]),
+    key: &[u8; 32],
+    live_permanent: bool,
     (installed, selected): (&AppCert, &AppCert),
     naming: &pubky_dispatch_core::ident::NamingKey,
     members: &[Collection],
 ) -> Result<Option<SharedRecord>, AppError> {
-    let header: RecordPolicy = decode(bytes)?;
-    let scope = &header.policy.read_scope;
+    let bytes = store
+        .get(ns, record_key_of(key).as_bytes())?
+        .ok_or_else(store_corrupt)?;
+    let held: HeldRecord = decode(&bytes)?;
+    for member in members {
+        held.check_index(&member.name, live_permanent)?;
+    }
+    let scope = &held.policy.read_scope;
     if !installed.holds_scope(scope) || !selected.holds_scope(scope) {
         return Ok(None);
     }
-    let Some(collection) = members
-        .iter()
-        .find(|c| c.name == header.collection && c.admits(&header.policy))
-    else {
+    let Some(collection) = members.iter().find(|c| c.admits(&held.policy)) else {
         return Ok(None);
     };
-    let suffix = key_bytes
-        .strip_prefix(RECORD_PREFIX.as_bytes())
-        .ok_or_else(store_corrupt)?;
-    let key = unb64_array::<32>(std::str::from_utf8(suffix).map_err(|_| store_corrupt())?)
-        .map_err(|_| store_corrupt())?;
-    let held: HeldRecord = decode(bytes)?;
     if matches!(held.content, RecordContent::Unreadable(_)) {
         return Ok(None);
     }
@@ -138,7 +152,7 @@ fn read(
     let OpKind::RecordPut(put) = &signed.body().kind else {
         return Err(store_corrupt());
     };
-    held.check_put(put, &key, collection, &identity, naming, None)?;
+    held.check_put(put, key, collection, &identity, naming, None)?;
     let epoch = put.value_sealed.data_epoch;
     let mut keys = ScopeKeys::default();
     for name in std::iter::once(scope.as_str()).chain(pubky_dispatch_core::scopes::parent(scope)) {
@@ -156,7 +170,7 @@ fn read(
     }
     let opened = put
         .value_sealed
-        .open_with(&keys, &identity, &key)
+        .open_with(&keys, &identity, key)
         .map_err(|_| store_corrupt())?;
     let matches = match (opened, &held.content) {
         (RecordValue::Json(bytes), RecordContent::Value(cached)) => bytes == *cached,
@@ -167,7 +181,7 @@ fn read(
         return Err(store_corrupt());
     }
     let divergent = store
-        .get(ns, uploaded::divergent_key(&key).as_bytes())?
+        .get(ns, uploaded::divergent_key(key).as_bytes())?
         .is_some();
-    Ok(Some(held.shared(&key, divergent)))
+    Ok(Some(held.shared(key, divergent)))
 }

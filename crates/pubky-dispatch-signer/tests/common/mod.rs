@@ -188,10 +188,12 @@ impl Homeserver for TestHomeserver {
     }
 }
 
-/// A store whose commits fail with `Unavailable`, applying nothing, while `failing` is set.
+/// A store whose commits fail with `Unavailable`, applying nothing, while `failing` is set or
+/// once the commits [`FlakyStore::fail_after`] allows went through.
 pub struct FlakyStore {
     pub inner: Arc<MemoryStore>,
     pub failing: Mutex<bool>,
+    pub commits_left: Mutex<Option<usize>>,
 }
 
 impl FlakyStore {
@@ -199,11 +201,17 @@ impl FlakyStore {
         Arc::new(Self {
             inner,
             failing: Mutex::new(false),
+            commits_left: Mutex::new(None),
         })
     }
 
     pub fn fail(&self, failing: bool) {
         *self.failing.lock().unwrap() = failing;
+    }
+
+    /// Fail every owned commit after `commits` more; `None` fails none.
+    pub fn fail_after(&self, commits: Option<usize>) {
+        *self.commits_left.lock().unwrap() = commits;
     }
 }
 
@@ -247,6 +255,9 @@ impl StateStore for FlakyStore {
     {
         if *self.failing.lock().unwrap() {
             return Err(StoreError::Unavailable);
+        }
+        if let Some(left) = self.commits_left.lock().unwrap().as_mut() {
+            *left = left.checked_sub(1).ok_or(StoreError::Unavailable)?;
         }
         self.inner.commit_if(ns, owner, batch)
     }
@@ -332,7 +343,12 @@ pub struct World {
 
 impl World {
     pub fn new() -> Self {
-        let key = IdentityKey::from_secret(SECRET);
+        Self::of(SECRET)
+    }
+
+    /// The world of the identity whose key is `secret`.
+    pub fn of(secret: [u8; 32]) -> Self {
+        let key = IdentityKey::from_secret(secret);
         let clock = Arc::new(TestClock::new(START_MS));
         let dispatch = ScriptedDispatch::unenrolled(&key, SERVICE_SECRET, Arc::clone(&clock));
         Self {
@@ -340,7 +356,7 @@ impl World {
             dispatch,
             homeserver: Arc::new(TestHomeserver::default()),
             clock,
-            vault: Arc::new(Vault(Mutex::new(Some(SECRET)))),
+            vault: Arc::new(Vault(Mutex::new(Some(secret)))),
             approval_keys: Mutex::new(HashMap::new()),
             key,
         }

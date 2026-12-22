@@ -100,10 +100,15 @@ impl App {
         ProviderHealth::Ok
     }
 
-    pub(super) fn may_write_own(&self) -> Result<(), Refusal> {
+    pub(super) fn refuse_on_observed_rollback(&self) -> Result<(), Refusal> {
         if self.client.own_reads.as_ref().is_some_and(|r| r.rollback()) {
             return Err(Refusal::Stopped);
         }
+        Ok(())
+    }
+
+    pub(super) fn may_write_own(&self) -> Result<(), Refusal> {
+        self.refuse_on_observed_rollback()?;
         if let Some(notice) = self.recovery_required() {
             return Err(Refusal::RecoveryRequired {
                 generation: notice.generation,
@@ -184,7 +189,13 @@ impl App {
                         self.keep_health().await?;
                     }
                     crate::client::own::Decision::Rollback => {
-                        return Err(self.recovery_rollback().await);
+                        if self.state.alarm.is_none() || self.alarm_dirty {
+                            let error = self.recovery_rollback().await;
+                            if !self.alarm_dirty {
+                                reads.committed();
+                            }
+                            return Err(error);
+                        }
                     }
                 }
             }

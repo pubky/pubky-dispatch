@@ -1895,6 +1895,25 @@ async fn test_protocol_set_provider_loss_asks_each_protocol_once_and_merges_repl
 }
 
 #[tokio::test]
+async fn test_protocol_set_provider_loss_restarts_reconcile_for_both_protocols() {
+    let (lost, _, store) = lost_beside(0).await;
+    let (mut app, _) = super::moves::follow_loss(&lost, store).await.unwrap();
+    assert!(!app.end_reconcile_for("sample").await.unwrap());
+    assert!(app.reconcile_mode());
+
+    // Each loss requires every protocol to reconcile again (Dispatch spec 12.6 step 5).
+    let _third = super::moves::third_recovering(&lost.w, &lost.router, 3, 2);
+    app.refresh_identity().await.unwrap();
+    app.follow_provider().await.unwrap();
+    assert_eq!(app.cursor().generation, 3);
+    assert!(app.reconcile_mode());
+    assert!(!app.end_reconcile_for("chat").await.unwrap());
+    assert!(app.reconcile_mode());
+    assert!(app.end_reconcile_for("sample").await.unwrap());
+    assert!(!app.reconcile_mode());
+}
+
+#[tokio::test]
 async fn test_protocol_set_provider_loss_call_one_protocol_fails_is_made_again_for_it_alone() {
     let (lost, chat, store) = lost_beside(1).await;
     // `chat` fails its call: the recovery stops at the step, with the protocol's error, and

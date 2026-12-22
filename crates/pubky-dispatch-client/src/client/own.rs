@@ -167,8 +167,13 @@ impl OwnReads {
                 if let Some((held_order, old)) = s.notice
                     && (old.permanent || !permanent)
                 {
-                    // A repeated temporary notice still requires a success from a later request.
-                    if !old.permanent {
+                    // A repeated permanent notice lowers the rollback bound; a repeated
+                    // temporary notice still requires a success from a later request.
+                    if old.permanent {
+                        if permanent {
+                            s.notice = Some((held_order.min(order), old));
+                        }
+                    } else {
                         s.notice = Some((held_order.max(order), old));
                     }
                     return;
@@ -211,5 +216,96 @@ pub(super) struct RequestOrder<'a> {
 impl Drop for RequestOrder<'_> {
     fn drop(&mut self) {
         self.reads.state().active -= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pubky_dispatch_core::http::RecoveryNotice as WireNotice;
+
+    fn notice(permanent: bool) -> OwnAnswer {
+        OwnAnswer::Notice {
+            notice: Some(WireNotice {
+                generation: 1,
+                reason: NoticeReason::Behind,
+                permanent,
+            }),
+            time_ms: 1_000,
+        }
+    }
+
+    fn decisions(reads: &OwnReads) -> Vec<Decision> {
+        let mut out = Vec::new();
+        while let Some(decision) = reads.first() {
+            out.push(decision);
+            reads.committed();
+        }
+        out
+    }
+
+    /// Ignored, permanent or not: it answers a request sent before the one that cleared the
+    /// last notice (Dispatch spec 12.6).
+    #[test]
+    fn test_own_reads_late_notice_after_a_cleared_one_is_ignored() {
+        for permanent in [false, true] {
+            let reads = OwnReads::new(1, None);
+            reads.observe(2, notice(false), 1_000);
+            reads.observe(3, OwnAnswer::Success(Some(1)), 1_001);
+            assert_eq!(decisions(&reads).len(), 2);
+            reads.observe(1, notice(permanent), 1_002);
+            assert!(!reads.rollback());
+            assert!(reads.notice().is_none());
+            assert!(decisions(&reads).is_empty());
+        }
+    }
+
+    #[test]
+    fn test_own_reads_earlier_permanent_notice_lowers_rollback_bound() {
+        let reads = OwnReads::new(1, None);
+        reads.observe(3, notice(true), 1_000);
+        reads.observe(1, notice(true), 1_001);
+        assert_eq!(decisions(&reads).len(), 1);
+
+        reads.observe(2, OwnAnswer::Success(Some(1)), 1_002);
+        assert!(reads.rollback());
+        assert_eq!(decisions(&reads), vec![Decision::Rollback]);
+    }
+
+    #[test]
+    fn test_own_reads_temporary_notice_does_not_lower_permanent_bound_or_clear_early() {
+        let reads = OwnReads::new(1, None);
+        reads.observe(3, notice(true), 1_000);
+        reads.observe(1, notice(false), 1_001);
+        assert_eq!(decisions(&reads).len(), 1);
+
+        reads.observe(2, OwnAnswer::Success(Some(1)), 1_002);
+        assert!(!reads.rollback());
+        assert!(reads.notice().is_some_and(|n| n.permanent));
+        assert!(decisions(&reads).is_empty());
+
+        reads.observe(4, OwnAnswer::Success(Some(1)), 1_003);
+        assert!(reads.rollback());
+        assert_eq!(decisions(&reads), vec![Decision::Rollback]);
+
+        let reads = OwnReads::new(1, None);
+        reads.observe(1, notice(false), 1_000);
+        reads.observe(3, notice(false), 1_001);
+        assert_eq!(decisions(&reads).len(), 1);
+
+        reads.observe(2, OwnAnswer::Success(Some(1)), 1_002);
+        assert!(!reads.rollback());
+        assert!(reads.notice().is_some_and(|n| !n.permanent));
+        assert!(decisions(&reads).is_empty());
+
+        reads.observe(4, OwnAnswer::Success(Some(1)), 1_003);
+        assert!(!reads.rollback());
+        assert!(reads.notice().is_none());
+        assert_eq!(decisions(&reads), vec![Decision::Notice(None)]);
+
+        reads.observe(1, notice(false), 1_004);
+        assert!(!reads.rollback());
+        assert!(reads.notice().is_none());
+        assert!(decisions(&reads).is_empty());
     }
 }

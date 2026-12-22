@@ -476,11 +476,11 @@ impl App {
     ) -> Result<(Submitted, Vec<ClaimView>), AppError> {
         let fresh = self.time_fresh_at.take();
         self.ready_local().await?;
-        self.may_write_own()?;
         if again {
             self.time_fresh_at = fresh;
         }
         self.refuse_when_stopped()?;
+        self.may_write_own()?;
         refuse_lifecycle_ops(batch.ops.iter().map(|(_, kind)| kind))?;
         self.outbox_items(&batch.queued).await?;
         self.refuse_before_upload().await?;

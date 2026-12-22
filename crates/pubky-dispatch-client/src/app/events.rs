@@ -774,11 +774,11 @@ pub enum AppEvent {
         current: u64,
     },
     /// The next service's admission lists differ from the app's copy (Dispatch spec 12.5 step
-    /// 4): entries added back, kept peers the app never saw added, invite codes withdrawn.
+    /// 4). The host logs the counts and asks the user nothing.
     ListsDiffer {
         /// Kept peers and deny entries added back.
         added: u64,
-        /// Kept peers at the service whose addition the app never observed.
+        /// Kept peers at the service whose addition the app never observed. They stay in place.
         unverified_kept_peers: u64,
         /// Invite codes withdrawn.
         withdrawn_codes: u64,
@@ -798,9 +798,9 @@ pub enum AppEvent {
     /// what the backup left out: an app without `lists.read` then holds no copy of what was
     /// left out, and contributes none of it at a later loss. Raised again, with `contributed`,
     /// at a provider loss whose upload contributes such kept peers, and when a list upload a
-    /// restore resumed finishes, with how many it carried (Dispatch spec 12.6): one the user
-    /// removed after the backup is kept again at the new service until the user removes it,
-    /// so the host may ask the user to look over the kept peers.
+    /// restore resumed finishes, with how many it carried (Dispatch spec 12.6). A peer the
+    /// user removed after the backup is kept again at the new service until the user removes
+    /// it. The host logs the counts and asks the user nothing.
     ListsUnverified {
         /// The durable host event.
         id: EventId,

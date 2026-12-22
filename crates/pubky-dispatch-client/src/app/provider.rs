@@ -1857,7 +1857,7 @@ impl App {
 
     /// Compare the next service's admission lists with the app's copy (Dispatch spec 12.5
     /// step 4): with `lists.manage`, add back the kept peers and deny list entries it lacks,
-    /// and count the kept peers the app never saw added, which are shown, not removed; with
+    /// and report the count of kept peers the app never saw added. Leave them in place. With
     /// `reply.add`, withdraw the invite codes it holds in this app's name that the
     /// app never registered, and those of apps that aren't current. The comparison reads the
     /// next service's lists, which needs `lists.read` (Dispatch wire 7.4.6): for an app without

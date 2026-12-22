@@ -197,10 +197,10 @@ impl SignerRecords {
         })
     }
 
-    /// The records with `picked`: for each revocation the signer asked for and no version
-    /// carried out yet, an App ID of `revoked_apps` that `identity_doc` still lists, the
-    /// earlier `distrust_from` the user picked (Dispatch wire 3.12, spec 12.2). Entries for
-    /// any other App ID are left out, and each App ID is kept once, ascending by text.
+    /// The records with `picked`: for each App ID of `revoked_apps` that `identity_doc` still
+    /// lists, or removes from a later time, the earlier `distrust_from` picked, which no
+    /// version carries yet (Dispatch wire 3.12, spec 12.2). Every other entry is left out, and
+    /// each App ID is kept once, ascending by text.
     #[must_use]
     pub fn with_pending_distrust(mut self, picked: &[RemovedApp]) -> Self {
         self.pending_distrust = pending_distrust(&self.identity_doc, &self.revoked_apps, picked);
@@ -376,8 +376,9 @@ impl SignerRecords {
         self.prev
     }
 
-    /// For each revocation asked for and not carried out yet, the earlier `distrust_from`
-    /// the user picked, ascending by App ID text; empty in records written without it.
+    /// For each app revoked that `identity_doc` still lists, or removes from a later time, the
+    /// earlier `distrust_from` picked, ascending by App ID text; empty in records written
+    /// without it.
     pub fn pending_distrust(&self) -> &[RemovedApp] {
         &self.pending_distrust
     }
@@ -401,8 +402,8 @@ fn read_plaintext(json: &[u8], kind: &str, identity: &[u8; 32]) -> Result<Record
     Ok(wire)
 }
 
-/// The entries of `picked` for App IDs of `revoked` that `doc` still lists, each once,
-/// ascending by App ID text (Dispatch wire 3.12).
+/// The entries of `picked` for App IDs of `revoked` that `doc` still lists, or removes from a
+/// later time, each once, ascending by App ID text (Dispatch wire 3.12).
 fn pending_distrust(
     doc: &IdentityDoc,
     revoked: &[[u8; 16]],
@@ -410,7 +411,7 @@ fn pending_distrust(
 ) -> Vec<RemovedApp> {
     let mut kept: Vec<RemovedApp> = Vec::new();
     for entry in picked {
-        let pending = revoked.contains(&entry.app_id) && doc.listed_cert(&entry.app_id).is_some();
+        let pending = revoked.contains(&entry.app_id) && doc.trusts_past(entry);
         if pending && !kept.iter().any(|k| k.app_id == entry.app_id) {
             kept.push(*entry);
         }
@@ -1295,9 +1296,39 @@ mod tests {
     }
 
     #[test]
+    fn test_handover_records_carry_an_earlier_time_for_a_removed_app() {
+        // For an app the document removes, an entry is kept only when its time is earlier
+        // than the `removed` entry's, and only for a revoked App ID (Dispatch wire 3.12).
+        let (mine, _) = certs();
+        let entry = |byte: u8, distrust_from: u64| RemovedApp {
+            app_id: [byte; 16],
+            distrust_from,
+        };
+        let mut body = doc(3, &[&mine]).body().clone();
+        body.removed = vec![entry(1, 7), entry(2, 7), entry(3, 7)];
+        let d = IdentityDoc::sign(&identity(), body).unwrap();
+        let r = SignerRecords::new(
+            identity(),
+            d,
+            1_767_225_600_123,
+            &[[1; 16], [2; 16]],
+            std::slice::from_ref(&mine),
+            Limits::default(),
+            &[],
+            None,
+        )
+        .unwrap()
+        .with_pending_distrust(&[entry(1, 6), entry(2, 7), entry(3, 6)]);
+        assert_eq!(r.pending_distrust(), &[entry(1, 6)]);
+        let json = r.to_json().unwrap();
+        let back = SignerRecords::parse(&json, &identity().public()).unwrap();
+        assert_eq!(back.pending_distrust(), &[entry(1, 6)]);
+    }
+
+    #[test]
     fn test_handover_records_carry_the_pending_distrust_of_listed_revocations() {
-        // Kept only for a revoked App ID the document still lists, written only when there is
-        // one, and records without the member read as before (Dispatch wire 3.12).
+        // Kept for a revoked App ID the document still lists, written only when there is one,
+        // and records without the member read as before (Dispatch wire 3.12).
         let (mine, other) = certs();
         let d = doc(3, &[&mine, &other]);
         let picked = |app_id: [u8; 16]| RemovedApp {
