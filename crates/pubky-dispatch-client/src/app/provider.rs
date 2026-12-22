@@ -414,7 +414,8 @@ impl App {
     /// # Errors
     ///
     /// [`super::Refusal::Stopped`] while an alarm stops the app and its `identity.json` names
-    /// no later generation; [`super::Refusal::Left`]; an alarm a step raised; a
+    /// no later generation, and always after an [`super::Alarm::Compromise`];
+    /// [`super::Refusal::Left`]; an alarm a step raised; a
     /// failed call or commit, after which the next call resumes at the step it stopped in.
     pub async fn follow_provider(&mut self) -> Result<ProviderStatus, AppError> {
         // A read stopped part-way may have left the list step deferred: the host's call
@@ -1825,6 +1826,10 @@ impl App {
                 let record = super::renewal::delivered_record(&batch)?;
                 let mut tx = self.tx()?;
                 self.note_accepted(&record, &mut tx)?;
+                // The first registration this app has an answer to: its feed starts here.
+                if self.state.chain.is_none() {
+                    self.start_feed(&submitted, &mut tx)?;
+                }
                 self.commit(tx).await?;
                 self.took_accepted(record);
                 submitted.proofs

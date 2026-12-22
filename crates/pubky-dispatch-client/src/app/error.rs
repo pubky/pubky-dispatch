@@ -50,7 +50,8 @@ pub enum Alarm {
     },
     /// A registration of this app that neither it nor one of its devices made: a copy of
     /// its signing key is in someone else's hands (Dispatch spec 3.6). The app leaves at once
-    /// and asks the signer to revoke it from `distrust_from`.
+    /// and asks the signer to revoke it from `distrust_from`. It replaces any other alarm the
+    /// app holds, and never ends.
     Compromise {
         /// The registration's `n`.
         n: u64,

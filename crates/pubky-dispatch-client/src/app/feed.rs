@@ -532,11 +532,6 @@ impl App {
         // Retained obligations constrain every callback and shared view used below.
         // Refuse a corrupt owner set before any upkeep can change those views.
         self.owed_calls().await?;
-        // A stopped app asks nothing more of the service it stopped at (Dispatch spec 10.1):
-        // it only looks, below, for the later generation that ends its alarm.
-        if self.state.alarm.is_none() {
-            self.finish_join().await?;
-        }
         // A provider loss's list step waits for this read's feed: a removal the feed shows is
         // left out of the upload before it goes (Dispatch spec 12.6 step 3).
         self.defer_list_step = true;
@@ -545,6 +540,10 @@ impl App {
         if let Some(report) = followed? {
             return Ok(report);
         }
+        // Only now, at the generation followed: a later one ends the registration kept at
+        // join, which its own service may never answer (Dispatch spec 12.5 step 4), and a
+        // stopped app sends its service nothing (Dispatch spec 10.1).
+        self.finish_join().await?;
         if let Some(stop) = self.not_current_here() {
             self.push_once(stop);
             return Ok(ReceiveReport {

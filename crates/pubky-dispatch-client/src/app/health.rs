@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::App;
 use super::error::{Alarm, AppError, Refusal};
 use super::events::Duty;
-use super::state::{Reader, Tx};
+use super::state::{JoinStep, Reader, Tx};
 use crate::client::OwnAnswer;
 
 pub use crate::client::own::RecoveryNotice;
@@ -271,7 +271,9 @@ impl App {
 
     /// Commit the step in which the app follows a later generation. It ends what held the
     /// app at the generation left: a recovery notice (Dispatch spec 12.6) and an alarm
-    /// (Dispatch spec 10.1), each told in the same commit.
+    /// (Dispatch spec 10.1), each told in the same commit, and a first registration never
+    /// answered there, which the registration at the generation followed replaces (Dispatch
+    /// spec 12.5 step 4, 12.6 step 1).
     pub(super) async fn commit_followed_generation(&mut self, mut tx: Tx) -> Result<(), AppError> {
         if let Some(alarm) = self.state.alarm.clone() {
             tx.delete(super::key::ALARM)?;
@@ -282,6 +284,9 @@ impl App {
                     generation: self.state.meta.generation,
                 },
             )?;
+        }
+        if self.state.join != JoinStep::Done {
+            tx.put(super::key::JOIN, &JoinStep::Done)?;
         }
         if let Some(old) = self.state.health.notice {
             self.keep_duty(
@@ -297,6 +302,7 @@ impl App {
         }
         self.commit(tx).await?;
         self.state.alarm = None;
+        self.state.join = JoinStep::Done;
         self.state.health = ServiceHealth::default();
         self.state.display_read = None;
         self.pending_health = None;

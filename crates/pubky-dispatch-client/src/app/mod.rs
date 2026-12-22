@@ -1441,53 +1441,70 @@ impl App {
         };
         let batch = Batch::from_body(body.clone())?;
         let submitted = self.submit(&batch).await?;
-        let [app_proof, key_proof] = submitted.proofs.as_slice() else {
+        let [_, key_proof] = submitted.proofs.as_slice() else {
             return Err(AppError::InvalidData(
                 "Dispatch wire 6.5: the registration's answer carries no proof per operation"
                     .into(),
             ));
         };
-        let app_env = app_proof.envelope();
-        let anchor = app_env.seq.checked_sub(1).ok_or_else(|| {
-            AppError::InvalidData("Dispatch wire 6.6: a registration at seq 0".into())
-        })?;
-        let mut view = ChainView::anchored(app_env.generation, anchor, app_env.prev_chain_hash);
-        let head = submitted.head;
-        view.observe_head(head)?;
-        if let Some(time) = self.client.last_server_time() {
-            view.note_held(head.seq, time);
-        }
-        let key_seq = key_proof.envelope().seq;
         if let Some(held) = self.state.receive_keys.get_mut(&0) {
-            held.reg_seq = Some(key_seq);
+            held.reg_seq = Some(key_proof.envelope().seq);
             held.reg_time_ms = Some(key_proof.envelope().server_time);
             held.pending.clear();
         }
-        self.state.cursor = Cursor {
-            generation: app_env.generation,
-            seq: anchor,
-            at_service: anchor,
-            deferred_since_ms: None,
-            time_ms: 0,
-            sent: 0,
-        };
         self.state.join = JoinStep::Done;
         let mut tx = self.tx()?;
-        view.write_all(&mut tx)?;
+        self.start_feed(&submitted, &mut tx)?;
         if let Some(held) = self.state.receive_keys.get(&0) {
             tx.put(&key::receive_key(0), held)?;
         }
-        tx.put(key::CURSOR, &self.state.cursor)?;
         tx.put(key::JOIN, &self.state.join)?;
         // The Dispatch holds the record now: an app that publishes owes it to the Homeserver
         // (Dispatch spec 12.1 step 2).
         let record = renewal::delivered_record(&batch)?;
         self.note_accepted(&record, &mut tx)?;
-        self.state.chain = Some(view);
         self.commit(tx).await?;
         self.took_accepted(record);
         self.publish_owed(false, true).await?;
         Ok(())
+    }
+
+    /// Start the chain view and the cursor from the answer to the app's first registration,
+    /// at the generation followed: just before the batch, which its first proof names
+    /// (Dispatch spec 8.3). A service that holds both records already answers no proof, only
+    /// its head: the service before it took a registration whose answer never came
+    /// (Dispatch spec 12.5 step 4). The view then starts at that head, and the cursor at the
+    /// start of the sequence, so no entry accepted since that registration is passed over.
+    fn start_feed(&mut self, submitted: &Submitted, tx: &mut Tx) -> Result<(), AppError> {
+        let head = submitted.head;
+        let (mut view, seq) = match submitted.proofs.first().map(TransitionProof::envelope) {
+            Some(first) => {
+                let before = first.seq.checked_sub(1).ok_or_else(|| {
+                    AppError::InvalidData("Dispatch wire 6.6: a registration at seq 0".into())
+                })?;
+                let view = ChainView::anchored(first.generation, before, first.prev_chain_hash);
+                (view, before)
+            }
+            None => (
+                ChainView::anchored(head.generation, head.seq, head.chain_hash),
+                0,
+            ),
+        };
+        view.observe_head(head)?;
+        if let Some(time) = self.client.last_server_time() {
+            view.note_held(head.seq, time);
+        }
+        view.write_all(tx)?;
+        self.state.chain = Some(view);
+        self.state.cursor = Cursor {
+            generation: self.state.meta.generation,
+            seq,
+            at_service: seq,
+            deferred_since_ms: None,
+            time_ms: 0,
+            sent: 0,
+        };
+        tx.put(key::CURSOR, &self.state.cursor)
     }
 
     /// Load an app from the store alone: nothing is sent. Work left by a crash (a
@@ -5558,9 +5575,16 @@ impl App {
         .await
     }
 
-    /// Raise an alarm: keep it, stop, and return it as the error.
+    /// Raise an alarm: keep it, stop, and return it as the error. The first one is kept, but
+    /// a compromise replaces any other: no later generation ends it, and the app leaves
+    /// (Dispatch spec 3.6, 10.1).
     pub(crate) async fn raise(&mut self, alarm: Alarm) -> AppError {
-        if self.state.alarm.is_none() {
+        let kept = match &self.state.alarm {
+            None => false,
+            Some(Alarm::Compromise { .. }) => true,
+            Some(_) => !matches!(alarm, Alarm::Compromise { .. }),
+        };
+        if !kept {
             self.state.alarm = Some(alarm.clone());
             self.alarm_dirty = true;
             self.events.push(AppEvent::Alarm(alarm.clone()));

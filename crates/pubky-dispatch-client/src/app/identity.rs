@@ -104,7 +104,8 @@ impl App {
     /// copy and a failed read leave the current version without a new confirmation.
     ///
     /// An app stopped on an alarm reads it too: a later generation ends the alarm (Dispatch
-    /// spec 10.1), at the next [`App::receive`] or [`App::follow_provider`].
+    /// spec 10.1), at the next [`App::receive`], [`App::follow_provider`] or
+    /// [`App::check_for_move`].
     ///
     /// # Errors
     ///
