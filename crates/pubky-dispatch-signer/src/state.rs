@@ -6,9 +6,11 @@
 //! nothing is signed twice (Dispatch wire 2.1). Nothing in the Dispatch spec fixes this layout;
 //! it is the crate's own, versioned by [`SCHEMA_VERSION`].
 //!
-//! The records hold no secret: the identity key stays in the host's vault. A take-over's flow
-//! holds the hand-over as the Dispatch served it, sealed to the new signer's bundle key, until
-//! the secret it carries is in the vault (Dispatch wire 3.12).
+//! The records hold no secret of the identity: its key stays in the host's vault. A take-over's
+//! flow holds the hand-over as the Dispatch served it, sealed to the new signer's bundle key,
+//! until the secret it carries is in the vault (Dispatch wire 3.12). A saved approval holds the
+//! app's sign-in link, whose secret protects only that sign-in, until its grant is attempted
+//! (Dispatch wire 3.10.1).
 
 use pubky_dispatch_client::client::Batch;
 use pubky_dispatch_client::store::{OwnedStoreHandle, WriteBatch};
@@ -25,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alert::Alert;
 use crate::error::{RecordsFault, Result, SignerError, SignerRecord};
+use crate::signer::ApprovalConsent;
 
 /// The version of the records' layout.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -344,6 +347,9 @@ pub(crate) struct SignerState {
     /// The companion claims of approvals, signed once, until the host has delivered them
     /// (Dispatch wire 3.10).
     pub(crate) claims: Vec<PendingClaim>,
+    /// The approvals the user confirmed by a sign-in link, one per request, each until the hour
+    /// its consent stands is over (Dispatch wire 3.10.1).
+    pub(crate) approvals: Vec<SavedApproval>,
     /// The Dispatch showed a rollback or an equivocation, and no delivery has succeeded since:
     /// the signer doesn't know that the Dispatch holds its high-water version, so it releases
     /// no claim.
@@ -604,6 +610,53 @@ pub(crate) struct PendingClaim {
     pub(crate) plaintext: Vec<u8>,
 }
 
+/// An approval by a sign-in link, from the user's yes on (Dispatch wire 3.10.1). What it signed
+/// is the request's [`PendingClaim`], in the same records.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedApproval {
+    /// The document hash of the app request.
+    pub(crate) request: [u8; 32],
+    /// The app that asks.
+    pub(crate) app_id: [u8; 16],
+    /// When the user said yes, by the device clock.
+    pub(crate) approved_at: u64,
+    /// How far it is.
+    pub(crate) step: ApprovalStep,
+}
+
+/// How far a [`SavedApproval`] is, with what its next step needs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ApprovalStep {
+    /// The user said yes. No claim was sealed.
+    Confirmed {
+        /// The sign-in link, with its secret.
+        link: String,
+        /// The terms and declines the user confirmed.
+        consent: Box<ApprovalConsent>,
+    },
+    /// The claim is sealed: a POST of it may have started.
+    Sealed {
+        /// The sign-in link, with its secret.
+        link: String,
+        /// The sealed claim, posted again as these bytes.
+        sealed: Bytes,
+        /// The device time before which the relay asked for no other POST.
+        not_before: u64,
+    },
+    /// The grant may have gone out: it is never asked for again.
+    Attempted,
+    /// The host confirmed the grant.
+    Granted,
+}
+
+impl std::fmt::Debug for SavedApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedApproval")
+            .field("app_id", &zbase32_encode(&self.app_id))
+            .finish_non_exhaustive()
+    }
+}
+
 impl SignerState {
     /// Whether the records cut `app_id` off: revoked for good, a removal a recovery holds
     /// apart included ([`SignerState::revoked`]), or a revocation asked for.
@@ -630,8 +683,23 @@ impl SignerState {
             .find(|claim| &claim.request == request && self.holds(claim))
     }
 
-    /// Drop every claim these records no longer hold ([`SignerState::holds`]).
+    /// End the saved approvals that are `over`, each with the claim signed for it: without
+    /// the user's yes, nothing releases it (Dispatch wire 3.10.1).
+    pub(crate) fn end_approvals(&mut self, over: impl Fn(&SavedApproval) -> bool) {
+        let (ended, kept): (Vec<_>, _) = std::mem::take(&mut self.approvals)
+            .into_iter()
+            .partition(over);
+        self.approvals = kept;
+        self.claims
+            .retain(|claim| ended.iter().all(|saved| saved.request != claim.request));
+    }
+
+    /// Drop every claim these records no longer hold ([`SignerState::holds`]), and with the
+    /// signer's role or the account every saved approval: nothing here finishes one again.
     fn drop_unheld_claims(&mut self) {
+        if self.managed_by.is_some() || self.records_behind.is_some() || self.erased {
+            self.end_approvals(|_| true);
+        }
         let claims = std::mem::take(&mut self.claims);
         self.claims = claims
             .into_iter()
@@ -729,6 +797,7 @@ impl SignerState {
             cert_lifetime_ms: DEFAULT_CERT_LIFETIME_MS,
             untaken_renewals: Vec::new(),
             claims: Vec::new(),
+            approvals: Vec::new(),
             dispatch_unconfirmed: false,
             epoch_through: 0,
             time_asked: None,
@@ -1653,6 +1722,30 @@ mod tests {
         assert!(state.cut_off(&held_apart));
         save(&mut owned, &mut state, None).await.unwrap();
         assert_eq!(state.claims, [claim(kept)]);
+    }
+
+    #[test]
+    fn test_state_ends_an_approval_with_its_own_claim_only() {
+        let claim = |request: [u8; 32]| PendingClaim {
+            request,
+            app_id: [3; 16],
+            cert: [7; 32],
+            caps: String::new(),
+            plaintext: Vec::new(),
+        };
+        let approval = |request: [u8; 32]| SavedApproval {
+            request,
+            app_id: [3; 16],
+            approved_at: 5,
+            step: ApprovalStep::Attempted,
+        };
+        let mut state = SignerState::new([1; 32], [2; 16]);
+        state.approvals = vec![approval([4; 32]), approval([5; 32])];
+        // The third was signed for a host that delivers its claims itself.
+        state.claims = vec![claim([4; 32]), claim([5; 32]), claim([6; 32])];
+        state.end_approvals(|saved| saved.request == [4; 32]);
+        assert_eq!(state.approvals, [approval([5; 32])]);
+        assert_eq!(state.claims, [claim([5; 32]), claim([6; 32])]);
     }
 
     #[test]

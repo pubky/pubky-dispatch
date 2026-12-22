@@ -885,10 +885,11 @@ signer (`spk`), the binding to the signed request (3.9), the origin and the prot
 It delivers and publishes the updated identity document before releasing the signed claim.
 It keeps the claim until the host reports it delivered, and drops it once its records cut the
 app off, by a revocation, a departure or a removal a verified copy shows, so a cut-off app's
-claim is never released. A host that finds no claim held for a request approves it again
-only with the user's consent for it still standing, for an app that isn't cut off, and with
-neither a delivery nor a grant attempt recorded for it (below); otherwise it starts from a
-new request or stops.
+claim is never released. A signer that saves the approval itself also drops the claim when
+the approval ends without a grant (below). A host that finds no claim held for a request
+approves it again only with the user's consent for it still standing, for an app that isn't
+cut off, and with neither a delivery nor a grant attempt recorded for it (below); otherwise
+it starts from a new request or stops.
 The claim already includes the identity signature. Do not sign it again.
 
 **Messages.** Let `S` be the decoded auth secret. Channel names below are the base64url
@@ -936,6 +937,13 @@ released value that changed included, discard the saved box and follow the aband
 rules below. When the check passes, post
 the saved bytes, including the original nonce, refreshing every piece on its original
 channel within a new window. Never derive a nonce from the secret.
+
+The user's consent stands for at most one hour from the moment they gave it, across a
+restart too. After that, abandon a request that is still pending: neither post nor grant it.
+A user who approves the same request again while it is pending continues that one delivery,
+with the saved box. The hour then starts again, and the paths declined are the later ones.
+A request whose grant was attempted is not delivered or granted again within that hour,
+even when the user approves it again.
 
 Only after successful companion delivery, issue exactly the approved capabilities in
 request order, omitting declined paths. If signer state can change during upload, check

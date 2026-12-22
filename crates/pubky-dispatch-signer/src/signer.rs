@@ -59,6 +59,8 @@ mod erasure;
 pub(crate) mod gate;
 mod handover;
 mod key_recovery;
+#[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
+mod link_approval;
 mod recovery;
 mod renewal;
 mod restore;
@@ -77,6 +79,10 @@ pub use handover::AbortOutcome;
 pub use key_recovery::{
     AppFate, BackupFound, FirstEnrollmentRestore, KeyRecoveryConfirmed, KeyRecoveryKind,
     KeyRecoverySurvey, RestoreConfirmed,
+};
+#[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
+pub use link_approval::{
+    ApprovalHost, ApprovalOutcome, GrantOutcome, ResumedApproval, ResumedApprovals,
 };
 pub use renewal::{CertChange, RunDue};
 pub use restore::RecordsDiscarded;
