@@ -3476,11 +3476,10 @@ async fn test_certificate_adoption_unknown_save_reloads_exact_record() {
     assert!(app.state.pending_record.is_none());
 }
 
-/// A restore whose key was cut off by a scope-removing renewal, stopped by a store failure
-/// right after the service accepted its fresh key `n = 4`: the store holds that key with its
-/// registration not answered yet, the registrations `n = 1..3` since the backup still to
-/// meet in the feed (Dispatch spec 3.6, 12.4; Dispatch wire 6.2).
-async fn cut_off_mid_restore(w: &World) -> (App, Arc<MemoryStore>, [u8; 16]) {
+/// The wallet and its backup, which holds receive key `n = 0` and the certificate of a
+/// scope-removing renewal that cut off the keys `n = 1..3` it registered since (Dispatch spec
+/// 3.6; Dispatch wire 6.2).
+async fn cut_off_backup(w: &World) -> (AppBackup, [u8; 16]) {
     let request = w.approve(&app_keys("wallet"), &["sample-a", "sample-b"]);
     let mut wallet = App::join(w.env(), w.protocol.clone(), World::config(), request)
         .await
@@ -3532,7 +3531,15 @@ async fn cut_off_mid_restore(w: &World) -> (App, Arc<MemoryStore>, [u8; 16]) {
     reduced_backup.cert = adopted_backup.cert;
     reduced_backup.record = adopted_backup.record;
     reduced_backup.own_doc = adopted_backup.own_doc;
+    (reduced_backup, me)
+}
 
+/// A restore of [`cut_off_backup`], stopped by a store failure right after the service
+/// accepted its fresh key `n = 4`: the store holds that key with its registration not
+/// answered yet, the registrations `n = 1..3` since the backup still to meet in the feed
+/// (Dispatch spec 3.6, 12.4; Dispatch wire 6.2).
+async fn cut_off_mid_restore(w: &World) -> (App, Arc<MemoryStore>, [u8; 16]) {
+    let (reduced_backup, me) = cut_off_backup(w).await;
     // Restore onto a `FaultStore` and fail the `key_registered(4)` commit (`key::CURSOR` is
     // written only in `key_registered`, after the service has already accepted `n = 4`).
     let inner = Arc::new(MemoryStore::new());
@@ -3554,7 +3561,7 @@ async fn cut_off_mid_restore(w: &World) -> (App, Arc<MemoryStore>, [u8; 16]) {
     // The service already accepted `n = 4`, while the store holds it as not answered.
     assert_eq!(
         w.dispatch.app(&me).receive_key.as_ref().map(|r| {
-            pubky_dispatch_core::records::ReceiveKeyRecord::verify(r, &renewed)
+            pubky_dispatch_core::records::ReceiveKeyRecord::verify(r, restored.cert())
                 .unwrap()
                 .n()
         }),
@@ -3590,6 +3597,37 @@ async fn test_restore_cutoff_registration_store_failure_registers_one_key() {
     assert!(done.key_checked && !done.key_open && !done.key_current);
     assert_eq!(restored.receive_key_numbers().last(), Some(&4));
     assert_eq!(w.dispatch.app(&me).receive_n, Some(4));
+    assert_eq!(taken(&restored), vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn test_restore_cutoff_registration_unanswered_is_sent_before_the_feed() {
+    // Senders seal to the fresh key only once it is registered: while its registration
+    // doesn't reach the service, no read passes an entry (Dispatch spec 12.4).
+    let w = World::new();
+    let (backup, me) = cut_off_backup(&w).await;
+    let mut restored = App::restore(
+        w.env_on(Arc::new(MemoryStore::new())),
+        w.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    let start = restored.cursor();
+    // The first key goes unanswered. Sent again, it is answered with `highest_n = 3`, and
+    // the key above that goes unanswered twice.
+    for after in [0, 1, 0] {
+        w.dispatch.fail_next(Fault::Unreachable {
+            path: "ops".into(),
+            after,
+        });
+        assert!(restored.receive(None).await.is_err());
+        assert_eq!(restored.cursor(), start);
+    }
+    restored.receive(None).await.unwrap();
+    assert_eq!(w.dispatch.app(&me).receive_n, Some(4));
+    assert!(!restored.restore_key_open());
     assert_eq!(taken(&restored), vec![1, 2, 3]);
 }
 

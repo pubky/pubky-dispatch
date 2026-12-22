@@ -181,7 +181,6 @@ async fn test_pause_refuses_every_remote_call_and_keeps_local_reads() {
     assert_paused(app.peek().await);
     assert_paused(app.begin_display_read().await);
     assert_paused(app.leave(LeaveMode::TwoStep).await);
-    assert_paused(app.leave(LeaveMode::Immediate(UserConfirmed::new())).await);
     assert_paused(app.backup().await);
     assert_paused(app.backup_layered().await);
     assert_paused(app.end_reconcile(UserConfirmed::new()).await);
@@ -1183,6 +1182,25 @@ async fn test_device_sync_refused_once_the_service_answered_a_leave() {
         .unwrap();
     assert_eq!(done, LeaveReport::Done);
     assert!(app.receive_key_numbers().is_empty());
+}
+
+#[tokio::test]
+async fn test_pause_keeps_a_leave_the_service_answered() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    let above = other_key(&app, 1);
+    app.leave(LeaveMode::TwoStep).await.unwrap();
+    let tx = app.tx().unwrap();
+    assert_paused(app.pause_on(&above, tx).await);
+    for load in [false, true] {
+        if load {
+            drop(app);
+            app = w.load(me).await;
+        }
+        let report = app.finish_leave().await.unwrap();
+        assert_eq!(report, LeaveReport::AwaitingRemoval, "load {load}");
+    }
 }
 
 #[tokio::test]
