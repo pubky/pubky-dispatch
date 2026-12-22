@@ -39,7 +39,7 @@ use pubky_dispatch_core::http::{ErrorCode, IdentityDelivery};
 use pubky_dispatch_core::records::{
     AccountAssociation, AccountObservation, AppCert, ConnectRequests, Enrollment, EnrollmentAnswer,
     EnrollmentBody, EnrollmentIntent, IDENTITY_PATH, IdentityBody, IdentityDoc, IdentityPolicy,
-    Inbox, SIGNER_BACKUP_PATH, SignerBackup,
+    Inbox, SIGNER_BACKUP_PATH, SignerBackup, VersionOrder,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -2021,8 +2021,9 @@ impl Signer {
     ///
     /// # Errors
     ///
-    /// A failed read, which shows nothing about the account, and those of
-    /// [`Signer::set_up_at_homeserver`] and [`Signer::sign_first_version`].
+    /// A failed read, or one the service's keys didn't sign, which shows nothing about the
+    /// account, and those of [`Signer::set_up_at_homeserver`] and
+    /// [`Signer::sign_first_version`].
     async fn take_on_unfinished_setup(
         &mut self,
         origin: &str,
@@ -2043,10 +2044,13 @@ impl Signer {
         let client = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?;
         // What the Homeserver shows decides without the account's answer, whatever that was.
         let waits = waits_for_a_first_version(&client).await;
-        if matches!(waits, Ok(Some(false))) || self.set_up_at_homeserver().await? {
+        if matches!(waits, Ok(false)) || self.set_up_at_homeserver().await? {
             return Ok(false);
         }
-        let waits = waits?;
+        let unsigned = waits.as_ref().is_err_and(is_unsigned);
+        if !unsigned {
+            waits?;
+        }
         let intent = EnrollmentIntent::Existing { created };
         let enrollment = self.sign_first_enrollment(origin, random_bytes()?, policy, intent)?;
         let answer = Box::pin(client.enroll(&enrollment)).await?;
@@ -2054,9 +2058,20 @@ impl Signer {
         // After a service key change an account is answered under the key its document names,
         // and one that has none under the earlier key until this enrollment, which moves it to
         // the key discovery showed (Dispatch wire 3.7, 7.3 Table 3). Read again, only that one
-        // answers under it.
-        if waits.is_none() && waits_for_a_first_version(&client).await? != Some(true) {
-            return Ok(false);
+        // answers under it. An answer it still didn't sign shows nothing by itself: the account
+        // is finished where the service holds a document of it.
+        if unsigned {
+            match waits_for_a_first_version(&client).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(error) if is_unsigned(&error) => {
+                    return match client.public_identity_unpinned().await {
+                        Ok(_) => Ok(false),
+                        Err(_) => Err(error),
+                    };
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.sign_first_version(&enrollment, answer).await?;
         Ok(true)
@@ -2760,19 +2775,22 @@ impl Signer {
                 }
                 Err(error.into())
             }
-            // Another install can have finished the first setup under a key the service changed
-            // to, which this version doesn't name: it publishes what the service took
-            // (Dispatch account binding 3). Any other document leaves an answer nobody signed
-            // to be asked for again.
-            Err(error @ ClientError::BadServiceSignature { .. })
-                if prev.is_none() && !self.state.recovering =>
-            {
-                let ours = (account.origin.as_str(), account.service_key);
-                match self.published_identity().await? {
-                    Some(copy) if (copy.inbox().url.as_str(), copy.inbox().service_key) != ours => {
-                        self.adopt(copy, Source::Homeserver).await
-                    }
-                    _ => Err(error.into()),
+            // An answer nobody signed shows nothing of the delivery: it is asked for again. But
+            // an install that finished the first setup under a key the service changed to, or
+            // went on to another service since, leaves this one no answer it can check, ever.
+            // What that install published, signed by the identity key, shows it (Dispatch
+            // account binding 3).
+            Err(error @ ClientError::BadServiceSignature { .. }) => {
+                let published = match self.undelivered_first_version(&doc)? {
+                    Some(first) => self
+                        .published_identity()
+                        .await?
+                        .filter(|copy| finished_out_of_reach(&first, copy)),
+                    None => None,
+                };
+                match published {
+                    Some(copy) => self.adopt(copy, Source::Homeserver).await,
+                    None => Err(error.into()),
                 }
             }
             Err(error) if delivery_refused_for_good(&error) => {
@@ -3027,14 +3045,13 @@ impl Signer {
             return self.own_recovery_held(copy.clone()).await;
         }
         // The first version a restore took from its backup is this install's newest, though no
-        // service took it: the account's first version is the other install's, and two bodies
-        // at that version are no equivocation of the service's (Dispatch wire 3.13). One sent
-        // again after an alarm was taken before.
-        let restored = prev.is_none()
-            && !self.state.recovering
-            && !self.state.dispatch_unconfirmed
-            && self.state.newest.as_ref().is_some_and(|n| n.doc == doc);
-        if let Some(copy) = copy.as_ref().filter(|_| restored) {
+        // service took it. The account's first version is then another install's, and two
+        // bodies at that version are no equivocation of the service's (Dispatch wire 3.13).
+        if let Some(first) = self.undelivered_first_version(&doc)?
+            && let Some(copy) = &copy
+            && copy.inbox() == first.inbox()
+            && copy.body().signer != first.body().signer
+        {
             return self.adopt(copy.clone(), Source::Dispatch).await;
         }
         match self.judge_copy(copy.as_ref())? {
@@ -3155,6 +3172,16 @@ impl Signer {
         }
         self.delivered(self.service()?, copy.signed().clone(), None, None)
             .await
+    }
+
+    /// `doc`, the version being delivered, when it is the identity's first, at generation 1 and
+    /// version 1, and no answer showed that a service took it: another install's first version
+    /// can then have won the account (Dispatch account binding 3). One sent again after an
+    /// alarm was taken before.
+    fn undelivered_first_version(&self, doc: &SignedDoc) -> Result<Option<IdentityDoc>> {
+        let doc = state::stored_identity(doc, &self.state.identity)?;
+        let first = (doc.generation(), doc.version()) == (1, 1);
+        Ok((first && !self.state.dispatch_unconfirmed).then_some(doc))
     }
 
     /// Judge a copy of `identity.json` from the Dispatch against the high-water mark (Dispatch
@@ -3971,22 +3998,46 @@ impl DispatchRead {
 }
 
 /// Whether the account `client` is bound to still waits for its first version, as its service
-/// signs: one that lost a generation or moved had one. `None` where the key the client pinned
-/// didn't sign the answer.
-async fn waits_for_a_first_version(client: &RequestClient) -> Result<Option<bool>> {
+/// signs: one that lost a generation or moved had one.
+async fn waits_for_a_first_version(client: &RequestClient) -> Result<bool> {
     match client.apps().await {
         Err(ClientError::Dispatch {
             code: ErrorCode::Staged,
             ..
-        }) => Ok(Some(true)),
+        }) => Ok(true),
         Ok(_)
         | Err(ClientError::Dispatch {
             code: ErrorCode::RecoveryRequired | ErrorCode::Moved,
             ..
-        }) => Ok(Some(false)),
-        Err(ClientError::BadServiceSignature { .. }) => Ok(None),
+        }) => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Whether `copy`, the published document, shows a first setup finished where the service
+/// `first` names answers its install with nothing it can check: the first version of another
+/// install, at that service under another key, or any later version there or at another
+/// service. The publication of `first` would be stopped by that later version too (Dispatch
+/// spec 4.3).
+fn finished_out_of_reach(first: &IdentityDoc, copy: &IdentityDoc) -> bool {
+    let (ours, theirs) = (first.inbox(), copy.inbox());
+    match first.compare(copy) {
+        VersionOrder::Newer => theirs != ours,
+        VersionOrder::Equivocation => {
+            theirs.url == ours.url
+                && theirs.service_key != ours.service_key
+                && copy.body().signer != first.body().signer
+        }
+        VersionOrder::Same | VersionOrder::SameBody | VersionOrder::Older => false,
+    }
+}
+
+/// Whether `error` is an answer the key the client pinned didn't sign.
+fn is_unsigned(error: &SignerError) -> bool {
+    matches!(
+        error,
+        SignerError::Dispatch(ClientError::BadServiceSignature { .. })
+    )
 }
 
 /// Check that the answer to an enrollment names `discovered`, the key the account discovery it

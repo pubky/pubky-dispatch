@@ -20,7 +20,8 @@ use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
 use pubky_dispatch_client::{ClientError, StoreError};
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{
-    IdentityDoc, Limits, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords,
+    IdentityBody, IdentityDoc, IdentityPolicy, Inbox, Limits, SIGNER_BACKUP_PATH, SignerBackup,
+    SignerRecords,
 };
 use pubky_dispatch_signer::{
     Alert, Refusal, Signer, SignerError, SignerStatus, Source, UserConfirmed,
@@ -497,33 +498,221 @@ async fn test_first_setup_signs_nothing_for_an_answer_about_another_account() {
     }
 }
 
+/// `world`'s env, whose service's answers to a `GET` ending with one of `paths` an intermediary
+/// replaces with `status` and no signature, until the list is emptied.
+fn env_behind_an_intermediary(
+    world: &World,
+    store: Arc<dyn StateStore>,
+    status: u16,
+    paths: &Arc<std::sync::Mutex<Vec<&'static str>>>,
+) -> pubky_dispatch_signer::SignerEnv {
+    use pubky_dispatch_client::transport::{MockTransport, Response};
+    let (dispatch, paths) = (Arc::clone(&world.dispatch), Arc::clone(paths));
+    let mut env = world.env(store);
+    env.transport = Arc::new(MockTransport::with_handler(move |request| {
+        let replaced = request.method == "GET"
+            && paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| request.path_and_query.ends_with(path));
+        if replaced {
+            return Ok(Response {
+                status,
+                headers: Vec::new(),
+                body: b"<html></html>".to_vec(),
+            });
+        }
+        dispatch.handle(request)
+    }));
+    env
+}
+
 #[tokio::test]
-async fn test_first_setup_goes_on_after_an_unsigned_answer_beside_an_earlier_document() {
-    use pubky_dispatch_client::testing::Fault as DispatchFault;
+async fn test_first_setup_goes_on_after_unsigned_answers_about_its_account() {
+    // Whether the setup starts at the account another install left, or an expired creation
+    // leads it there.
+    for (status, expired) in [(502, false), (403, false), (502, true)] {
+        let world = World::new();
+        let store = Arc::new(MemoryStore::new());
+        let first = if expired {
+            expired_first_enrollment(&world, store.clone()).await
+        } else {
+            Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
+                .await
+                .unwrap()
+        };
+        drop(first);
+        world.create_staged_account().await;
+        let paths = Arc::new(std::sync::Mutex::new(vec!["/apps"]));
+        let env = env_behind_an_intermediary(&world, store, status, &paths);
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                signer.resume().await,
+                Err(SignerError::Dispatch(ClientError::BadServiceSignature {
+                    status
+                }))
+            );
+            assert_eq!(signer.status(), SignerStatus::Enrolling);
+            assert!(signer.alerts().is_empty());
+        }
+        assert!(world.sent_docs().is_empty());
+        paths.lock().unwrap().clear();
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Signing);
+        assert_eq!(world.published().unwrap().version(), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_first_setup_finds_a_finished_account_by_the_document_its_service_holds() {
     use pubky_dispatch_core::records::IDENTITY_PATH;
-    // A document that names the same service key explains no answer under another one.
     let world = World::new();
-    let earlier = first_version_backup(&world, [7; 16], 1);
-    world.homeserver.files.lock().unwrap().clear();
-    let published = serde_json::to_vec(earlier.signed()).unwrap();
-    world.homeserver.set(IDENTITY_PATH, published);
+    drop(world.enrolled().await);
+    for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+        world.homeserver.files.lock().unwrap().remove(path);
+    }
+    let sent = world.sent_docs().len();
+    // With the document out of reach too, nothing shows what the account is.
+    let paths = Arc::new(std::sync::Mutex::new(vec!["/apps", "/identity"]));
+    let store = Arc::new(MemoryStore::new());
+    let env = env_behind_an_intermediary(&world, store, 502, &paths);
+    let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    assert_eq!(
+        signer.resume().await,
+        Err(SignerError::Dispatch(ClientError::BadServiceSignature {
+            status: 502
+        }))
+    );
+    assert_eq!(signer.status(), SignerStatus::Enrolling);
+    *paths.lock().unwrap() = vec!["/apps"];
+    assert_eq!(
+        signer.resume().await,
+        Err(Refusal::FirstAccountPresent.into())
+    );
+    assert_eq!(signer.status(), SignerStatus::FirstAccountPresent);
+    assert_eq!(world.sent_docs().len(), sent);
+}
+
+/// The first version of another install, `signer`, naming the service at `origin` whose key
+/// `secret` makes.
+fn other_first_version(
+    world: &World,
+    signer: [u8; 16],
+    origin: &str,
+    secret: [u8; 32],
+) -> IdentityDoc {
+    let body = IdentityBody::first(
+        world.key.public(),
+        signer,
+        Inbox::new(origin, IdentityKey::from_secret(secret).public()),
+        IdentityPolicy::default(),
+    );
+    IdentityDoc::sign(&world.key, body).unwrap()
+}
+
+/// The next answer to a delivery is signed with a key the signer doesn't know.
+fn next_delivery_unsigned(world: &World) {
+    world
+        .dispatch
+        .fail_next(pubky_dispatch_client::testing::Fault::ErrorSignedWith {
+            path: "/identity".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+            secret: [23; 32],
+        });
+}
+
+#[tokio::test]
+async fn test_first_setup_after_an_unsigned_answer_takes_only_a_set_up_out_of_its_reach() {
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    const ELSEWHERE: &str = "https://elsewhere.example";
+    const OTHER_SECRET: [u8; 32] = [23; 32];
+    let world = World::new();
+    let first = |origin, secret| other_first_version(&world, [7; 16], origin, secret);
+    let second = |doc: IdentityDoc| world.other_install_version(&doc, [7; 16]);
+    // At this service under the key it changed to, or a later version at another service.
+    // Another body of this install's own first version is no other install's.
+    for (published, own, stops) in [
+        (first(DISPATCH_ORIGIN, OTHER_SECRET), false, true),
+        (second(first(DISPATCH_ORIGIN, OTHER_SECRET)), false, true),
+        (second(first(ELSEWHERE, OTHER_SECRET)), false, true),
+        (first(DISPATCH_ORIGIN, OTHER_SECRET), true, false),
+        (first(DISPATCH_ORIGIN, SERVICE_SECRET), false, false),
+        (second(first(DISPATCH_ORIGIN, SERVICE_SECRET)), false, false),
+        (first(ELSEWHERE, OTHER_SECRET), false, false),
+    ] {
+        let world = World::new();
+        let store = Arc::new(MemoryStore::new());
+        let mut signer = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
+            .await
+            .unwrap();
+        let mut body = published.body().clone();
+        if own {
+            body.signer = signer.install_id();
+        }
+        let case = (body.version, body.inbox.clone(), own);
+        let published = IdentityDoc::sign(&world.key, body).unwrap();
+        let bytes = serde_json::to_vec(published.signed()).unwrap();
+        world.homeserver.set(IDENTITY_PATH, bytes);
+        next_delivery_unsigned(&world);
+        let result = signer.resume().await;
+        if stops {
+            let install = [7; 16];
+            assert_eq!(result, Err(SignerError::NotNamed { install }), "{case:?}");
+            continue;
+        }
+        assert!(
+            matches!(
+                result,
+                Err(SignerError::Dispatch(
+                    ClientError::BadServiceSignature { .. }
+                ))
+            ),
+            "{case:?}: {result:?}"
+        );
+        assert_eq!(signer.status(), SignerStatus::Enrolling, "{case:?}");
+        assert!(signer.alerts().is_empty(), "{case:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_first_version_sent_again_after_an_alarm_is_kept_after_an_unsigned_answer() {
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    // The service took this install's first version. Another install's, naming another key of
+    // that service, is on the Homeserver before it is published.
+    let world = World::new();
     let store = Arc::new(MemoryStore::new());
     let mut signer = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
         .await
         .unwrap();
-    world.dispatch.fail_next(DispatchFault::ErrorSignedWith {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::Unavailable,
-        secret: [23; 32],
-    });
+    *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.into());
+    signer.resume().await.unwrap_err();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let mine = signer.identity_doc().unwrap().unwrap();
+    let other = other_first_version(&world, [7; 16], DISPATCH_ORIGIN, [23; 32]);
+    let bytes = serde_json::to_vec(other.signed()).unwrap();
+    world.homeserver.set(IDENTITY_PATH, bytes);
+    signer.resume().await.unwrap_err();
+    let alarm = Alert::Equivocation {
+        source: Source::Homeserver,
+        version: 1,
+    };
+    assert_eq!(signer.alerts(), std::slice::from_ref(&alarm));
+    next_delivery_unsigned(&world);
     assert!(matches!(
-        signer.resume().await,
+        signer.clear_alert(&occurrence(&signer, &alarm)).await,
         Err(SignerError::Dispatch(
             ClientError::BadServiceSignature { .. }
         ))
     ));
-    assert_eq!(signer.status(), SignerStatus::Enrolling);
+    assert_eq!(signer.identity_doc().unwrap().unwrap().hash(), mine.hash());
     assert!(signer.alerts().is_empty());
+    signer.resume().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert_eq!(world.published().unwrap().hash(), mine.hash());
 }
 
 #[tokio::test]
@@ -981,14 +1170,7 @@ async fn test_signer_another_installs_backup_stops_signing_before_the_delivery()
 /// The first version `install` signed at the account created at `created`, with its backup on
 /// the Homeserver.
 fn first_version_backup(world: &World, install: [u8; 16], created: u64) -> IdentityDoc {
-    use pubky_dispatch_core::records::{IdentityBody, IdentityPolicy, Inbox};
-    let body = IdentityBody::first(
-        world.key.public(),
-        install,
-        Inbox::new(DISPATCH_ORIGIN, world.dispatch.service_key()),
-        IdentityPolicy::default(),
-    );
-    let doc = IdentityDoc::sign(&world.key, body).unwrap();
+    let doc = other_first_version(world, install, DISPATCH_ORIGIN, SERVICE_SECRET);
     let records = SignerRecords::new(
         IdentityKey::from_secret(SECRET),
         doc.clone(),
@@ -1069,6 +1251,60 @@ async fn test_restore_delivers_a_first_version_its_install_never_did() {
     );
     assert_eq!(world.published().unwrap().hash(), restored.hash());
     assert_eq!(world.backup().identity_doc().hash(), restored.hash());
+}
+
+#[tokio::test]
+async fn test_restored_first_version_loses_only_to_another_installs_at_its_account() {
+    use pubky_dispatch_core::http::ErrorCode;
+    const LOST: [u8; 16] = [7; 16];
+    const OTHER: [u8; 16] = [8; 16];
+    // The service answers the restored first version with another body at version 1.
+    for (install, origin, secret, loses) in [
+        (OTHER, DISPATCH_ORIGIN, SERVICE_SECRET, true),
+        (LOST, DISPATCH_ORIGIN, SERVICE_SECRET, false),
+        (OTHER, DISPATCH_ORIGIN, [23; 32], false),
+        (OTHER, "https://elsewhere.example", SERVICE_SECRET, false),
+    ] {
+        let world = World::new();
+        let created = world.create_staged_account().await;
+        first_version_backup(&world, LOST, created);
+        let mut body = other_first_version(&world, install, origin, secret)
+            .body()
+            .clone();
+        body.record_max_age = Some(77);
+        let held = IdentityDoc::sign(&world.key, body).unwrap();
+        world
+            .dispatch
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/identity".into(),
+                code: ErrorCode::StaleIdentity,
+                current: serde_json::json!({ "identity": held.signed() }),
+            });
+        let store = Arc::new(MemoryStore::new());
+        let restored = Signer::restore_new(
+            world.env(store.clone()),
+            world.keyring(),
+            UserConfirmed::shown_and_confirmed(),
+        )
+        .await;
+        let alarm = Alert::Equivocation {
+            source: Source::Dispatch,
+            version: 1,
+        };
+        let (error, alert) = if loses {
+            (
+                SignerError::NotNamed { install },
+                Alert::ManagedByOtherInstall { install },
+            )
+        } else {
+            (SignerError::Alarm(alarm.clone()), alarm)
+        };
+        assert_eq!(restored.unwrap_err(), error, "{install:?} at {origin}");
+        let signer = Signer::open(world.env(store), world.keyring())
+            .await
+            .unwrap();
+        assert_eq!(signer.alerts(), [alert], "{install:?} at {origin}");
+    }
 }
 
 #[tokio::test]
