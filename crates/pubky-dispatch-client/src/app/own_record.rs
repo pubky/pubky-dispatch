@@ -1135,11 +1135,19 @@ impl App {
         AppRecord::verify(record.signed(), &self.state.meta.identity).map_err(refused)
     }
 
-    /// The next writable timestamp, at least one millisecond after the held record.
+    /// The next writable timestamp, at least one millisecond after the held record. A service
+    /// that holds no record of the app yet stamps it no time: before the registration there
+    /// the device clock dates the record, as it dates the first one at join.
     pub(super) async fn next_record_time(&mut self, held: u64) -> Result<u64, AppError> {
         let next = after_record_time(held)?;
         // Keep the signed feed read off the stack when receive dates a renewed record.
-        Box::pin(self.fresh_service_time()).await?;
+        match Box::pin(self.fresh_service_time()).await {
+            Ok(()) => {}
+            Err(error) if self.holds_no_record(&error) => {
+                return Ok(next.max(self.now()));
+            }
+            Err(error) => return Err(error),
+        }
         let verified = self.time_fresh_at.as_ref().ok_or_else(|| {
             AppError::InvalidData("the service time read returned no stamped time".into())
         })?;

@@ -1698,17 +1698,25 @@ impl App {
                 // refusal with a verified head comes from a service that holds a record of the
                 // app and refuses the certificate presented: propagate it so the caller handles
                 // it rather than settling the base as empty.
-                Err(error)
-                    if error.code() == Some(ErrorCode::NotCurrent)
-                        && self.client.latest_server_time().is_none() =>
-                {
+                Err(error) if self.holds_no_record(&error) => {
                     Box::pin(self.settle_base(None, None)).await?;
+                    self.base_read = true;
                 }
                 Err(error) => return Err(error),
             }
         }
         if self.not_current_here().is_some() {
             return Ok(Registering::NotHere);
+        }
+        // A kept renewal the document followed lists: a record under the earlier certificate
+        // is refused there (Dispatch wire 6.2). The registration delivers the one built for
+        // it, since nothing goes before it (Dispatch spec 12.6 step 3).
+        if Box::pin(self.take_renewal_to_register()).await?
+            && self.state.pending_record.take().is_some()
+        {
+            let mut tx = self.tx()?;
+            tx.delete(key::PENDING_RECORD)?;
+            self.commit(tx).await?;
         }
         // Signed again whenever its `app.put` isn't the record held: after a read took
         // another, or after a restart that came before the batch signed for it was kept.
@@ -1735,6 +1743,12 @@ impl App {
             .collect();
         *batch = self.sign_ops(ops, None)?.body().to_vec();
         Ok(Registering::SignedAgain)
+    }
+
+    /// Whether `error`, the last answer, is the `403 not_current` without a verified head of
+    /// a service that holds no record of the app yet (Dispatch wire 7.2).
+    pub(super) fn holds_no_record(&self, error: &AppError) -> bool {
+        error.code() == Some(ErrorCode::NotCurrent) && self.client.latest_server_time().is_none()
     }
 
     /// The app record and the newest receive key record, signed for the generation followed.
@@ -1776,15 +1790,10 @@ impl App {
             .values()
             .next_back()
             .map(|held| (held.key.n, held.key.kid));
-        let shown = match self.own_directory_key().await {
-            Ok(super::rotation::DirectoryKey::Key(shown)) => shown,
+        let (shown, head) = match self.own_directory_key().await {
+            Ok(super::rotation::DirectoryKey::Key(shown, head)) => (shown, Some(*head)),
             Ok(super::rotation::DirectoryKey::NotCurrentHere) => return Ok(false),
-            Err(error)
-                if error.code() == Some(ErrorCode::NotCurrent)
-                    && self.client.latest_server_time().is_none() =>
-            {
-                None
-            }
+            Err(error) if self.holds_no_record(&error) => (None, None),
             Err(error) => return Err(error),
         };
         if let (Some(shown), Some((n, kid))) = (shown, current)
@@ -1815,6 +1824,16 @@ impl App {
                 });
             }
         }
+        // The service holds a record of the app, which has no answer to a registration yet:
+        // one before it took the first. Whatever this service answers to the batch below,
+        // the app reads the sequence from its start.
+        if let Some(head) = head
+            && self.state.chain.is_none()
+        {
+            let mut tx = self.tx()?;
+            self.start_feed(None, head, &mut tx)?;
+            self.commit(tx).await?;
+        }
         if mv.batch.is_empty() {
             return Ok(true);
         }
@@ -1826,20 +1845,21 @@ impl App {
                 let record = super::renewal::delivered_record(&batch)?;
                 let mut tx = self.tx()?;
                 self.note_accepted(&record, &mut tx)?;
-                // The first registration this app has an answer to: its feed starts here.
+                // The app's first registration at any service: its feed starts here.
                 if self.state.chain.is_none() {
-                    self.start_feed(&submitted, &mut tx)?;
+                    self.start_feed(submitted.proofs.first(), submitted.head, &mut tx)?;
                 }
                 self.commit(tx).await?;
                 self.took_accepted(record);
                 submitted.proofs
             }
             // A registration the service refuses as it stands, an older own key current
-            // there included, is reported; the app reads on with what the service holds.
+            // there included, is reported; the app reads on with what the service holds. An
+            // app with no feed yet asks the directory again first, at the next call.
             Err(AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::Conflict,
                 ..
-            })) => Vec::new(),
+            })) if self.state.chain.is_some() => Vec::new(),
             Err(error) => return Err(error),
         };
         if let (Some(proof), Some((n, _))) = (proofs.get(1), current) {

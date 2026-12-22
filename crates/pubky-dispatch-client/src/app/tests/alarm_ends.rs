@@ -3,10 +3,11 @@
 
 use std::sync::Arc;
 
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
-    IDENTITY_PATH, ReceiveKeyBody, ReceiveKeyRecord, RemovedApp, RenewedCert,
+    AppRecord, IDENTITY_PATH, ReceiveKeyBody, ReceiveKeyRecord, RemovedApp, RenewedCert,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -22,7 +23,7 @@ use crate::app::{
     Alarm, AppError, AppEvent, IdentityRefresh, ProviderStatus, Refusal, UserConfirmed,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
-use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault};
+use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault, Item};
 
 const STOPPED: AppError = AppError::Refused(Refusal::Stopped);
 
@@ -555,6 +556,94 @@ async fn test_alarm_stopped_app_takes_a_renewal_where_it_goes_on() {
     assert_eq!(asked(&router, ORIGIN), before, "{:?}", router.log());
 }
 
+/// The signer renews the certificate of `app`, which keeps the renewal it reads and stops
+/// before a document lists it. That document closes the earlier certificate's window.
+async fn stop_before_a_renewal(w: &World, app: &mut App) -> AppCert {
+    let me = app.app_id();
+    let old = app.cert().hash();
+    w.clock.advance_ms(1000);
+    let renewed = cert_for(
+        &w.alice,
+        &app_keys("wallet"),
+        w.clock.now_ms(),
+        &["sample-a"],
+    );
+    w.dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: me,
+            cert: renewed.signed().clone(),
+        })
+        .unwrap();
+    let report = app.receive(None).await.unwrap();
+    assert!(has(&report.events, |e| matches!(e, AppEvent::RenewalSeen)));
+    stop(app).await;
+    let until = w.clock.now_ms();
+    w.next_doc(|body| {
+        body.apps.retain(|listed| listed.app_id != me);
+        body.apps.push(ListedApp {
+            app_id: me,
+            cert: renewed.hash(),
+        });
+        body.renewed.push(RenewedCert {
+            app_id: me,
+            cert: old,
+            until: Some(until),
+        });
+    });
+    w.clock.advance_ms(600_000);
+    renewed
+}
+
+/// A renewal the app couldn't take while stopped goes in its registration at the service it
+/// goes on at, which takes no record under the earlier certificate once its window closed.
+/// It is sent once, and nothing goes before it.
+#[tokio::test]
+async fn test_alarm_renewal_goes_with_the_next_registration() {
+    for next in [Next::Loss, Next::Move, Next::NewKey] {
+        for (reloaded, devices) in [(false, false), (true, false), (false, true)] {
+            let case = format!("{next:?}, reloaded {reloaded}, several devices {devices}");
+            let w = World::new();
+            let router = Router::of(&w);
+            let mut app = join(&w, &router).await;
+            app.set_multi_device(devices).await.unwrap();
+            let me = app.app_id();
+            let renewed = stop_before_a_renewal(&w, &mut app).await;
+            assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+            if reloaded {
+                app = reload(&w, &router).await;
+            }
+            let puts = |service: &ScriptedDispatch| {
+                service
+                    .applied()
+                    .iter()
+                    .filter(|op| matches!(op.body().kind, OpKind::AppPut { .. }))
+                    .count()
+            };
+            let service = next.follow(&w, &router);
+            let before = puts(&service);
+            app.receive(None).await.expect(&case);
+            assert_eq!(app.alarm(), None, "{case}");
+            assert_eq!(app.cert().hash(), renewed.hash(), "{case}");
+            let held = service.app(&me).record.unwrap();
+            let held = AppRecord::verify(&held, &w.alice.public()).unwrap();
+            assert_eq!(held.cert().hash(), renewed.hash(), "{case}");
+            assert_eq!(puts(&service), before + 1, "{case}");
+            assert!(app.state.pending_record.is_none(), "{case}");
+            app = reload(&w, &router).await;
+            assert!(app.state.pending_record.is_none(), "{case}");
+            let seq = note_at(&w, &service, me, "after");
+            let report = app.receive(None).await.expect(&case);
+            assert!(
+                has(&report.events, |e| matches!(
+                    e,
+                    AppEvent::MessageReceived { seq: at, .. } if *at == seq
+                )),
+                "{case}"
+            );
+        }
+    }
+}
+
 /// An app whose first registration alice's service didn't answer, applied there or not,
 /// loaded again as after a restart.
 async fn join_unanswered(w: &World, router: &Router, applied: bool) -> App {
@@ -612,6 +701,41 @@ enum Next {
     NewKey,
 }
 
+impl Next {
+    /// The service of generation 2, named in the published `identity.json`.
+    fn follow(self, w: &World, router: &Router) -> Arc<ScriptedDispatch> {
+        match self {
+            Next::Loss => {
+                let service = ScriptedDispatch::recovering(
+                    &w.alice,
+                    next_key().to_bytes(),
+                    Arc::clone(&w.clock),
+                    2,
+                    1,
+                )
+                .unwrap();
+                router.remove(ORIGIN);
+                router.add(NEXT, &service);
+                let inbox = Inbox::new(NEXT, service.service_key());
+                publish_at(w, &service, inbox, 2, Some(1));
+                service
+            }
+            Next::Move => {
+                let service = move_on(w, router);
+                router.remove(ORIGIN);
+                service
+            }
+            Next::NewKey => {
+                let service = w.dispatch.change_key_into(next_key().to_bytes());
+                router.add(ORIGIN, &service);
+                let inbox = Inbox::new(ORIGIN, service.service_key());
+                publish_at(w, &service, inbox, 2, None);
+                service
+            }
+        }
+    }
+}
+
 /// A first registration never answered ends with its generation: the app registers at the
 /// later one instead and reads on there, stopped on an alarm before or not, and whether or
 /// not the earlier service applied it. What was accepted for it since is received.
@@ -629,35 +753,7 @@ async fn test_unanswered_registration_ends_with_its_generation() {
                 false => None,
             };
             let waiting = applied.then(|| w.note(me, "before").0);
-            let service = match next {
-                Next::Loss => {
-                    let service = ScriptedDispatch::recovering(
-                        &w.alice,
-                        next_key().to_bytes(),
-                        Arc::clone(&w.clock),
-                        2,
-                        1,
-                    )
-                    .unwrap();
-                    router.remove(ORIGIN);
-                    router.add(NEXT, &service);
-                    let inbox = Inbox::new(NEXT, service.service_key());
-                    publish_at(&w, &service, inbox, 2, Some(1));
-                    service
-                }
-                Next::Move => {
-                    let service = move_on(&w, &router);
-                    router.remove(ORIGIN);
-                    service
-                }
-                Next::NewKey => {
-                    let service = w.dispatch.change_key_into(next_key().to_bytes());
-                    router.add(ORIGIN, &service);
-                    let inbox = Inbox::new(ORIGIN, service.service_key());
-                    publish_at(&w, &service, inbox, 2, None);
-                    service
-                }
-            };
+            let service = next.follow(&w, &router);
             // As the Homeserver's event stream has the host do.
             app.refresh_identity().await.unwrap();
             let mut events = app.receive(None).await.expect(&case).events;
@@ -679,14 +775,7 @@ async fn test_unanswered_registration_ends_with_its_generation() {
                 Next::Loss => vec![after],
                 Next::Move | Next::NewKey => waiting.into_iter().chain([after]).collect(),
             };
-            let received: Vec<u64> = events
-                .iter()
-                .filter_map(|event| match event {
-                    AppEvent::MessageReceived { seq, .. } => Some(*seq),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(received, expected, "{case}");
+            assert_eq!(received(&events), expected, "{case}");
             assert_eq!(app.alarm(), None, "{case}");
             assert!(!app.chain_gap(), "{case}");
 
@@ -777,4 +866,201 @@ async fn test_alarm_of_a_compromise_replaces_another() {
         app.raise_rollback("sample", "later").await.unwrap_err(),
         AppError::Refused(Refusal::Left)
     );
+}
+
+/// Every `seq` a message was received at in `events`.
+fn received(events: &[AppEvent]) -> Vec<u64> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::MessageReceived { seq, .. } => Some(*seq),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where an earlier service took the first registration, the app checks the whole sequence
+/// it is shown up to the head: a service that leaves an item out of it has rolled back.
+#[tokio::test]
+async fn test_unanswered_registration_checks_the_sequence_from_its_start() {
+    for next in [Next::Move, Next::NewKey] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join_unanswered(&w, &router, true).await;
+        w.next_doc(|_| {});
+        let service = next.follow(&w, &router);
+        let left_out = service.tip_seq() - 1;
+        service
+            .lock()
+            .items
+            .retain(|item| !matches!(item, Item::Chain { seq, .. } if *seq == left_out));
+        app.refresh_identity().await.unwrap();
+        let error = app.receive(None).await.unwrap_err();
+        assert!(
+            matches!(error, AppError::Alarm(Alarm::Rollback { .. })),
+            "{next:?}: {error:?}"
+        );
+    }
+}
+
+/// The head the next service shows before it takes the registration counts from then on: one
+/// that shows less afterwards has rolled back.
+#[tokio::test]
+async fn test_unanswered_registration_holds_the_next_service_to_its_head() {
+    for next in [Next::Move, Next::NewKey] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join_unanswered(&w, &router, true).await;
+        let service = next.follow(&w, &router);
+        w.clock.advance_ms(1000);
+        let now = w.clock.now_ms();
+        let cert = cert_for(&w.alice, &app_keys("wallet"), now, &["sample-a"]);
+        service
+            .signer_op(OpKind::CertPut {
+                target_app_id: app.app_id(),
+                cert: cert.signed().clone(),
+            })
+            .unwrap();
+        let head = service.tip_seq();
+        service.fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+        app.refresh_identity().await.unwrap();
+        let error = app.receive(None).await.unwrap_err();
+        assert!(
+            matches!(error, AppError::Transport(_)),
+            "{next:?}: {error:?}"
+        );
+        service.roll_back_to(head - 1);
+        let error = app.receive(None).await.unwrap_err();
+        assert!(
+            matches!(error, AppError::Alarm(Alarm::Rollback { .. })),
+            "{next:?}: {error:?}"
+        );
+    }
+}
+
+/// Where the sequence starts at a checkpoint, what lies before it can't be checked: the app
+/// says so, raises no alarm, and receives what it is shown. A checkpoint at the very head
+/// the service just answered is no different: the items before it went by the service's rule.
+#[tokio::test]
+async fn test_unanswered_registration_tells_a_checkpoint_it_goes_on_from() {
+    for at_head in [false, true] {
+        let w = World::new();
+        let retention = crate::testing::Retention {
+            checkpoint_behind: 3,
+            at_head,
+            ..crate::testing::Retention::default()
+        };
+        if !at_head {
+            w.dispatch.set_retention(Some(retention));
+        }
+        for _ in 0..6 {
+            w.next_doc(|_| {});
+        }
+        let router = Router::of(&w);
+        let mut app = join_unanswered(&w, &router, true).await;
+        let service = Next::NewKey.follow(&w, &router);
+        if at_head {
+            w.clock.advance_ms(31 * 86_400_000);
+            service.set_retention(Some(retention));
+        }
+        let seq = note_at(&w, &service, app.app_id(), "after");
+        let head = service.tip_seq();
+        let report = app.receive(None).await.unwrap();
+        let (checkpoint, dropped) = service.retained();
+        assert!(dropped > 0, "nothing dropped, at the head {at_head}");
+        assert_eq!(checkpoint.unwrap().seq == head, at_head, "the checkpoint");
+        assert_eq!(app.alarm(), None);
+        assert!(app.chain_gap());
+        assert!(has(&report.events, |e| matches!(
+            e,
+            AppEvent::ContinuityUnverified {
+                verified_seq: 0,
+                ..
+            }
+        )));
+        assert_eq!(received(&report.events), [seq], "at the head {at_head}");
+    }
+}
+
+/// A registration the next service refuses as it stands leaves the app reading on there,
+/// whether that service held a record of the app before or not.
+#[tokio::test]
+async fn test_unanswered_registration_refused_at_the_next_service_reads_on() {
+    for applied in [false, true] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join_unanswered(&w, &router, applied).await;
+        let me = app.app_id();
+        let mut expected: Vec<u64> = applied
+            .then(|| w.note(me, "before").0)
+            .into_iter()
+            .collect();
+        let service = Next::Move.follow(&w, &router);
+        service.fail_next(Fault::Error {
+            path: "/ops".into(),
+            code: ErrorCode::Conflict,
+            current: Value::Null,
+        });
+        app.refresh_identity().await.unwrap();
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            // Without a record there, the registration still has to go.
+            match app.receive(None).await {
+                Ok(report) => events.extend(report.events),
+                Err(error) => {
+                    assert!(!applied, "{error:?}");
+                    assert_eq!(error.code(), Some(ErrorCode::Conflict));
+                }
+            }
+        }
+        expected.push(note_at(&w, &service, me, "after"));
+        events.extend(app.receive(None).await.unwrap().events);
+        assert_eq!(received(&events), expected, "applied {applied}");
+    }
+}
+
+/// The record can change before the registration goes again, so the next service applies a
+/// batch whose key it holds already: what was accepted for that key is still received.
+#[tokio::test]
+async fn test_unanswered_registration_with_a_later_record_skips_nothing() {
+    for next in [Next::Move, Next::NewKey] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join_unanswered(&w, &router, true).await;
+        let me = app.app_id();
+        let before = w.note(me, "before").0;
+        w.dispatch.fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+        let member = json!({ "a": 1 }).as_object().cloned();
+        app.set_protocol_member("sample", member, None)
+            .await
+            .unwrap_err();
+        let service = next.follow(&w, &router);
+        app.refresh_identity().await.unwrap();
+        let mut events = app.receive(None).await.unwrap().events;
+        let after = note_at(&w, &service, me, "after");
+        events.extend(app.receive(None).await.unwrap().events);
+        assert_eq!(received(&events), [before, after], "{next:?}");
+        assert!(!app.chain_gap(), "{next:?}");
+    }
+}
+
+/// A notification's reads ask the service nothing either while the app is stopped.
+#[tokio::test]
+async fn test_alarm_stopped_app_reads_nothing_for_a_notification() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    w.note(app.app_id(), "waiting");
+    stop(&mut app).await;
+    let before = asked(&router, ORIGIN);
+    assert_eq!(app.peek().await.unwrap_err(), STOPPED);
+    assert_eq!(app.begin_display_read().await.unwrap_err(), STOPPED);
+    assert!(app.pending_display_read().is_none());
+    assert_eq!(asked(&router, ORIGIN), before, "{:?}", router.log());
 }

@@ -20,6 +20,7 @@
 //!   thief's: the user is asked ([`App::restore_question`]), and no attempt is made until
 //!   the answer. One after its own new key is a compromise at once.
 
+use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
@@ -38,8 +39,9 @@ use crate::error::ClientError;
 
 /// What [`App::own_directory_key`] read from the own directory.
 pub(crate) enum DirectoryKey {
-    /// The app's current receive key record, if the directory shows one.
-    Key(Option<ReceiveKeyRecord>),
+    /// The app's current receive key record, if the directory shows one, and the answer's
+    /// head.
+    Key(Option<ReceiveKeyRecord>, Box<SignedHead>),
     /// The directory's `identity.json` stopped the app here (removed, unlisted, or another
     /// generation): nothing more to do at this service (Dispatch wire 7.4.10).
     NotCurrentHere,
@@ -273,7 +275,7 @@ impl App {
         let record = match named {
             Some(record) => Some(record),
             None => match self.own_directory_key().await? {
-                DirectoryKey::Key(record) => record,
+                DirectoryKey::Key(record, _) => record,
                 DirectoryKey::NotCurrentHere => {
                     return Err(
                         Refusal::NotNow("the app is not current at this service".into()).into(),
@@ -440,6 +442,7 @@ impl App {
                 .into_iter()
                 .find(|app| app.app_id == me)
                 .and_then(|app| app.receive_key),
+            Box::new(head),
         ))
     }
 

@@ -160,7 +160,7 @@ pub use send::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use pubky_dispatch_core::chain::TransitionProof;
+use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
 use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::keys::{AppKeys, ReceiveKey, ScopeKey, ScopeKeys};
@@ -1454,7 +1454,7 @@ impl App {
         }
         self.state.join = JoinStep::Done;
         let mut tx = self.tx()?;
-        self.start_feed(&submitted, &mut tx)?;
+        self.start_feed(submitted.proofs.first(), submitted.head, &mut tx)?;
         if let Some(held) = self.state.receive_keys.get(&0) {
             tx.put(&key::receive_key(0), held)?;
         }
@@ -1469,15 +1469,20 @@ impl App {
         Ok(())
     }
 
-    /// Start the chain view and the cursor from the answer to the app's first registration,
-    /// at the generation followed: just before the batch, which its first proof names
-    /// (Dispatch spec 8.3). A service that holds both records already answers no proof, only
-    /// its head: the service before it took a registration whose answer never came
-    /// (Dispatch spec 12.5 step 4). The view then starts at that head, and the cursor at the
-    /// start of the sequence, so no entry accepted since that registration is passed over.
-    fn start_feed(&mut self, submitted: &Submitted, tx: &mut Tx) -> Result<(), AppError> {
-        let head = submitted.head;
-        let (mut view, seq) = match submitted.proofs.first().map(TransitionProof::envelope) {
+    /// Start the chain view and the cursor of an app that has neither, at the generation
+    /// followed, with `head`, the newest its service showed it. `first` is the first proof
+    /// of the registration that put the app's first key there: nothing before that batch is
+    /// the app's, so both start just before it (Dispatch spec 8.3). Without one, a service
+    /// before took a registration whose answer never came: both start with the sequence, so
+    /// everything up to `head` is read and checked (Dispatch spec 12.5 step 4).
+    fn start_feed(
+        &mut self,
+        first: Option<&TransitionProof>,
+        head: SignedHead,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        let generation = self.state.meta.generation;
+        let (mut view, seq) = match first.map(TransitionProof::envelope) {
             Some(first) => {
                 let before = first.seq.checked_sub(1).ok_or_else(|| {
                     AppError::InvalidData("Dispatch wire 6.6: a registration at seq 0".into())
@@ -1485,10 +1490,14 @@ impl App {
                 let view = ChainView::anchored(first.generation, before, first.prev_chain_hash);
                 (view, before)
             }
-            None => (
-                ChainView::anchored(head.generation, head.seq, head.chain_hash),
-                0,
-            ),
+            None => {
+                let from = self.state.own_doc.body().recovery_from;
+                let mut view = ChainView::sequence_start(generation, from);
+                // No cursor of the app kept the stubs before its registration: until a page
+                // is read, as after a restore, a checkpoint without them is no rollback.
+                view.restore = Some(RestorePending::Read);
+                (view, 0)
+            }
         };
         view.observe_head(head)?;
         if let Some(time) = self.client.last_server_time() {
@@ -1497,7 +1506,7 @@ impl App {
         view.write_all(tx)?;
         self.state.chain = Some(view);
         self.state.cursor = Cursor {
-            generation: self.state.meta.generation,
+            generation,
             seq,
             at_service: seq,
             deferred_since_ms: None,
