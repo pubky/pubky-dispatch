@@ -10,7 +10,7 @@ mod forget;
 mod held_cursor;
 mod held_reads;
 mod kept_status;
-mod moves;
+pub(crate) mod moves;
 mod not_registered;
 mod order_model;
 mod own_record;

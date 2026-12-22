@@ -48,7 +48,7 @@ pub use key::{
 pub use protocol::{GrantPath, Protocol, ProtocolError, Protocols, ScopeDef, ScopeTerms};
 pub use signer::{
     AbortOutcome, AppFate, AppReview, AppStanding, AppSummary, ApprovalConsent, ApprovedRequest,
-    BackupFound, CertChange, FirstEnrollmentRestore, HighWater, KeyRecoveryConfirmed,
+    AskedPath, BackupFound, CertChange, FirstEnrollmentRestore, HighWater, KeyRecoveryConfirmed,
     KeyRecoveryKind, KeyRecoverySurvey, ReceivingApp, RecordsDiscarded, RestoreConfirmed,
     RestoredSigner, RunDue, Signer, SignerEnv, SignerStatus, UserAction, UserConfirmed,
 };

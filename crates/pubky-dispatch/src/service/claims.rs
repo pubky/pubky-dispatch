@@ -52,7 +52,7 @@ impl Service {
         held: Option<&IdentityDoc>,
         writer: Option<&AppCert>,
         claim_key: &str,
-        due: Option<u64>,
+        base_ms: u64,
         time_ms: u64,
     ) -> Result<AccountOutcome, ApiError> {
         if !writer.is_some_and(|cert| cert.has_permission(Permission::ClaimsRead)) {
@@ -74,7 +74,7 @@ impl Service {
             return Err(not_found());
         };
         // A claim that is due is gone, whatever step 4's batch reached (Dispatch wire 7.3).
-        if due.is_some_and(|base| claim.deletable(Some(base), self.limits.max_claim_age_ms)) {
+        if claim.deletable(base_ms, self.limits.max_claim_age_ms) {
             txn.delete_claim(&claim_key)
                 .await
                 .map_err(|e| store_error(&e))?;
@@ -148,7 +148,6 @@ impl Service {
     /// 12.2 step 1): the app is kept as revoked for good, its invite codes are withdrawn and
     /// it leaves the directory, and a `revoke` transition is chained. An app revoked already
     /// gets `{ "proofs": [], "head" }`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn revoke(
         &self,
         txn: &mut AccountTxn,
@@ -156,7 +155,6 @@ impl Service {
         held: Option<&IdentityDoc>,
         app_id: &str,
         body: &[u8],
-        trusted: bool,
         time_ms: u64,
     ) -> Result<Answer, ApiError> {
         if !body.is_empty() {
@@ -185,7 +183,7 @@ impl Service {
             app_id: app,
             at: time_ms,
         };
-        self.remove_app(txn, signer, held, transition, trusted, time_ms)
+        self.remove_app(txn, signer, held, transition, time_ms)
             .await
     }
 
@@ -208,7 +206,6 @@ impl Service {
         caller: &AppCert,
         app_id: &str,
         body: &[u8],
-        trusted: bool,
         time_ms: u64,
     ) -> Result<Answer, ApiError> {
         let app = caller.app_id();
@@ -225,7 +222,7 @@ impl Service {
             app_id: app,
             at: time_ms,
         };
-        self.remove_app(txn, signer, held, transition, trusted, time_ms)
+        self.remove_app(txn, signer, held, transition, time_ms)
             .await
     }
 
@@ -238,7 +235,6 @@ impl Service {
         signer: &ServiceSigner,
         held: Option<&IdentityDoc>,
         transition: ServiceTransition,
-        trusted: bool,
         time_ms: u64,
     ) -> Result<Answer, ApiError> {
         let (ServiceTransition::Revoke { app_id: app, .. }
@@ -251,7 +247,7 @@ impl Service {
         // It leaves the directory, a reachable app no longer counts among the reachable
         // ones (Dispatch wire 7.4.10), and entries no longer wait for it (9.1): settled from
         // the state before the removal, then the removal written.
-        let release = self.release(trusted);
+        let release = self.release();
         let current = batch::settle_change(txn, held, None, &[app], time_ms, release)
             .await
             .map_err(|e| store_error(&e))?;

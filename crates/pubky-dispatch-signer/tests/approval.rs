@@ -13,7 +13,9 @@ use common::*;
 use pubky_dispatch_client::testing::Fault as DispatchFault;
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::AppRequestStep;
-use pubky_dispatch_core::records::{AppRequest, Approval, ApprovalClaim, app_record_path};
+use pubky_dispatch_core::records::{
+    AppRequest, Approval, ApprovalClaim, app_backup_path, app_record_path,
+};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{Protocols, Refusal, Signer, SignerError, UserConfirmed};
 
@@ -473,7 +475,7 @@ async fn test_approval_review_fields_edited_for_display_change_nothing() {
     let mut review = signer.review(&app.request, &app.auth).unwrap();
     let before = review.consent();
     review.scopes.reverse();
-    review.grant_paths[0].purpose = "la liste publique".into();
+    review.grant_paths[0].purpose = Some("la liste publique".into());
     review.renews = !review.renews;
     review.decline(&[TAGS_PATH]).unwrap();
     let consent = review.consent();
@@ -932,31 +934,46 @@ async fn test_review_refuses_a_request_that_doesnt_verify() {
 }
 
 #[tokio::test]
-async fn test_review_refuses_capabilities_that_arent_the_apps_own() {
+async fn test_review_refuses_capabilities_an_app_cant_have() {
+    // From an app that signed them without the check of its own side (Dispatch wire 3.9 step
+    // 3). Whether or not a protocol the signer knows adds the path makes no difference.
     let world = World::new();
     let (signer, _) = world.enrolled().await;
-    let record = format!(
-        "{}:rw",
-        app_record_path(&AppKeys::from_secrets([3; 32], [4; 32]).app_id_bytes())
-    );
+    let id = AppKeys::from_secrets([3; 32], [4; 32]).app_id_bytes();
+    let other = AppKeys::from_secrets([5; 32], [6; 32]).app_id_bytes();
+    let record = format!("{}:rw", app_record_path(&id));
     for caps in [
-        // A path the app's protocols don't add for its scopes.
-        format!("{record},{TAGS_PATH}:rw"),
-        // No record path.
         format!("{TAGS_PATH}:rw"),
+        format!("{}:r", app_record_path(&id)),
+        format!("{record},{TAGS_PATH}:w"),
+        format!("{record},{TAGS_PATH}:rw,{TAGS_PATH}:r"),
+        format!("{record},{TAGS_PATH}:rw,/pub/:r"),
+        format!("{record},/pub/pubky-dispatch/v1/identity.json:rw"),
+        format!("{record},/pub/pubky-dispatch/v1/identity.json:r"),
+        format!("{record},/priv/pubky-dispatch/v1/signer-backup.json:r"),
+        format!("{record},{}:rw", app_record_path(&other)),
+        format!("{record},{}:r", app_backup_path(&other)),
+        format!("{record},/pub/pubky-dispatch/v1/apps/:r"),
+        format!("{record},/priv/pubky-dispatch/:r"),
+        format!("{record},/priv/pubky-dispatch:rw"),
+        format!("{record},/priv/:r"),
+        format!("{record},/:r"),
+        format!("{record},/pub/sample/../pubky-dispatch/v1/identity.json:rw"),
     ] {
-        let app = App::new(&["notes"], Some(caps.clone()), [9; 32]);
-        let error = signer.review(&app.request, &app.auth).unwrap_err();
-        assert!(
-            matches!(
-                refusal(error),
-                Refusal::AppRequest {
-                    step: AppRequestStep::Capabilities,
-                    ..
-                }
-            ),
-            "{caps}"
-        );
+        for scopes in [&["notes"][..], &["notes", "notes_tags"]] {
+            let app = App::unchecked(scopes, caps.clone(), [9; 32]);
+            let error = signer.review(&app.request, &app.auth).unwrap_err();
+            assert!(
+                matches!(
+                    refusal(error),
+                    Refusal::AppRequest {
+                        step: AppRequestStep::Capabilities,
+                        ..
+                    }
+                ),
+                "{caps}"
+            );
+        }
     }
 }
 
@@ -1114,7 +1131,7 @@ async fn test_review_refuses_a_grant_that_covers_identity_json() {
         "/priv/",
         "/priv/pubky-dispatch/v1/signer-backup.json",
     ] {
-        let app = App::new(&["notes"], Some(format!("{record},{covering}:rw")), [9; 32]);
+        let app = App::unchecked(&["notes"], format!("{record},{covering}:rw"), [9; 32]);
         let error = signer.review(&app.request, &app.auth).unwrap_err();
         assert!(
             matches!(refusal(error), Refusal::AppRequest { step: AppRequestStep::Capabilities, reason: ref why } if why.contains("covers")),

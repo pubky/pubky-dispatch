@@ -61,8 +61,9 @@ impl SignerEnvironment {
     /// restoring the app, signing in to the identity, or starting the take-over the host
     /// offers when `identity.json` names another install than the app's own. This takes the
     /// role from whichever install signs, also from one that took over after the host last
-    /// read that document, so the app never starts it by itself (Dispatch spec 12.8). Once
-    /// this returns, the host saves the signer's `install_id` in the app's own backup.
+    /// read that document: an app that restores by itself calls
+    /// [`SignerEnvironment::restore_own`] (Dispatch spec 12.8). Once this returns, the host
+    /// saves the signer's `install_id` in the app's own backup.
     ///
     /// Shut down an open signer for this identity on the store first: while one holds its
     /// records, this is refused with `StoreErrorKind::InUse`. A store that holds usable

@@ -1,5 +1,5 @@
 //! The sweeps a request runs at step 4 (Dispatch wire 7.3, 9.1; Dispatch spec 10.3), beside the
-//! deletion of due claims: with trusted time only, for a caller that has verified, under
+//! deletion of due claims: for a caller that has verified, under
 //! the account's lock and in the request's transaction, so an erasure or a recovery in
 //! place never runs beside one. Each is bounded per run and decides by the service's time
 //! base, never a client's; a run cut short leaves only rows a later one takes, and a

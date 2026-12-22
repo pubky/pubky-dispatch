@@ -572,7 +572,7 @@ async fn insert_invite(replay: &Replay, account: &str, code: &str, expires_at_ms
 const CODE: &str = "IRrC78oNIjZ4hcet2fYnJQ";
 
 #[tokio::test]
-async fn test_peers_invite_code_expiry_and_trusted_time() {
+async fn test_peers_expired_invite_code() {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     let at = item_time(chain_item(&vectors("chain.json"), 9));
@@ -596,49 +596,27 @@ async fn test_peers_invite_code_expiry_and_trusted_time() {
     assert!(header_text(&answer, "dispatch-head").is_none());
     replay.db.drop_database().await.expect("drop");
 
-    // Without trusted time, a delivery that only a code admits waits for it (Dispatch wire
-    // 7.3): at bob's Dispatch, which takes connect requests, the code comes first.
-    let Some(bob_dispatch) = replay_at(BOB_ORIGIN, "service/bob", Limits::default(), true).await
+    // At bob's Dispatch, which takes connect requests, the expired code drops out, and the
+    // account's connect-request policy lets a stranger deliver its document.
+    let Some(bob_dispatch) = replay_at(BOB_ORIGIN, "service/bob", Limits::default(), false).await
     else {
         return;
     };
     let bob = serve_bob(&bob_dispatch).await;
     let at = "2026-01-01T00:09:00.000Z";
-    set_time(&bob_dispatch.clock, at);
-    insert_invite(&bob_dispatch, &bob, CODE, ms(at) + 3_600_000).await;
-    let deliver = |now| {
-        other_request(
-            "wallet",
-            BOB_ORIGIN,
-            "PUT",
-            &format!("/v1/{bob}/peers"),
-            delivery(&doc("alice identity.json")),
-            Some(CODE),
-            now,
-        )
-    };
     let expiry = ms(at) + 3_600_000;
-    for now in [ms(at), expiry] {
-        bob_dispatch.clock.set_wall_ms(now);
-        assert_eq!(
-            status_and_code(&bob_dispatch.service.handle(deliver(now)).await),
-            (503, json!("unavailable"))
-        );
-    }
-    assert_eq!(bob_dispatch.service.time_refusals(), 2);
-    // Once time is verified the expired code drops out. This account allows a
-    // stranger to deliver its document through its connect-request policy.
-    bob_dispatch.time.note(
-        pubky_dispatch::time::TimeSample {
-            utc_ms: expiry,
-            uncertainty_ms: 0,
-        },
-        0,
+    insert_invite(&bob_dispatch, &bob, CODE, expiry).await;
+    bob_dispatch.clock.set_wall_ms(expiry);
+    let deliver = other_request(
+        "wallet",
+        BOB_ORIGIN,
+        "PUT",
+        &format!("/v1/{bob}/peers"),
+        delivery(&doc("alice identity.json")),
+        Some(CODE),
+        expiry,
     );
-    assert_eq!(
-        bob_dispatch.service.handle(deliver(expiry)).await.status,
-        200
-    );
+    assert_eq!(bob_dispatch.service.handle(deliver).await.status, 200);
     bob_dispatch.db.drop_database().await.expect("drop");
 }
 
