@@ -49,11 +49,14 @@ impl From<RunDue> for RunDueView {
 }
 
 /// The host's word that it showed the user what a step does and the user confirmed it: a
-/// revocation cuts an app off for good (Dispatch spec 12.2).
+/// revocation cuts an app off for good (Dispatch spec 12.2). For a restore, the user's own
+/// action that starts it stands for that, with no separate question
+/// (`SignerEnvironment::restore_signer`, Dispatch spec 12.8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum UserConfirmation {
     /// The host showed the consequence (including any open attempt count and distrust time)
-    /// and the user confirmed it (Dispatch spec 12.2).
+    /// and the user confirmed it (Dispatch spec 12.2), or the user started the restore
+    /// themselves (Dispatch spec 12.8).
     ShownAndConfirmed,
 }
 

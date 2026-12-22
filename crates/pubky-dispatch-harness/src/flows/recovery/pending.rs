@@ -8,7 +8,8 @@ use crate::parties::Asking;
 use pubky_dispatch_client::testing::TestIdentity;
 use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{
-    Alert, KeyRecoveryConfirmed, KeyRecoveryStop, Refusal, SignerEnv, SignerError,
+    Alert, IdentityKeyring, KeyRecoveryConfirmed, KeyRecoveryStop, Refusal, SignerEnv, SignerError,
+    UserAction,
 };
 
 type Failure = Box<dyn std::error::Error>;
@@ -262,10 +263,11 @@ enum At {
 enum Way {
     Resume,
     Restore,
+    TakeOver,
     Stop,
 }
 
-const WAYS: [Way; 3] = [Way::Resume, Way::Restore, Way::Stop];
+const WAYS: [Way; 4] = [Way::Resume, Way::Restore, Way::TakeOver, Way::Stop];
 
 /// A recovery with the key alone left pending `at`, the answer to its enrollment lost, and
 /// the environment it is pending in. `owner`, alice's signer in `owned`, is dropped where its
@@ -309,6 +311,26 @@ async fn pending(
     Ok((owner, env, shown))
 }
 
+/// What the holder does, `way`, about the recovery pending in `signer`, on `env`.
+async fn go(
+    mut signer: Signer,
+    env: &SignerEnv,
+    keyring: IdentityKeyring,
+    shown: KeyRecoveryConfirmed,
+    way: Way,
+) -> Result<(), SignerError> {
+    match way {
+        Way::Resume => Box::pin(signer.resume()).await,
+        Way::Restore => Box::pin(signer.restore(shown)).await.map(drop),
+        Way::TakeOver => {
+            drop(signer);
+            let taken = Signer::take_over_signing(env.clone(), keyring, UserAction::started());
+            Box::pin(taken).await.map(drop)
+        }
+        Way::Stop => Box::pin(signer.cancel_key_recovery(confirmed())).await,
+    }
+}
+
 /// The pending recovery in `env` ends `way`, refused with `stop` unless the holder stops it,
 /// and leaves what a stop leaves: nothing on a store of its own, and in place the records it
 /// started from.
@@ -321,22 +343,23 @@ async fn ends(
     way: Way,
     stop: KeyRecoveryStop,
 ) -> FlowResult {
-    let mut signer = Signer::open(env.clone(), world.keyring(alice)?).await?;
+    let signer = Signer::open(env.clone(), world.keyring(alice)?).await?;
     assert_eq!(signer.pending_key_recovery(), Some(ORIGIN));
-    match way {
-        Way::Resume => assert_eq!(Box::pin(signer.resume()).await, Err(stopped(stop))),
-        Way::Restore => assert_eq!(
-            Box::pin(signer.restore(shown)).await.err(),
-            Some(stopped(stop))
-        ),
-        Way::Stop => Box::pin(signer.cancel_key_recovery(confirmed())).await?,
-    }
-    assert_eq!(signer.pending_key_recovery(), None);
-    drop(signer);
+    let ended = Box::pin(go(signer, env, world.keyring(alice)?, shown, way)).await;
+    let refused = if way == Way::Stop {
+        Ok(())
+    } else {
+        Err(stopped(stop))
+    };
+    assert_eq!(ended, refused);
     let left = Signer::open(env.clone(), world.keyring(alice)?).await;
     match at {
         At::NewStore => assert_eq!(left.err(), Some(Refusal::NotSetUp.into())),
-        At::OwnRecords => assert_eq!(left?.status(), SignerStatus::Signing),
+        At::OwnRecords => {
+            let left = left?;
+            assert_eq!(left.pending_key_recovery(), None);
+            assert_eq!(left.status(), SignerStatus::Signing);
+        }
         At::FirstSetup => assert_eq!(left?.status(), SignerStatus::FirstAccountPresent),
     }
     Ok(())
