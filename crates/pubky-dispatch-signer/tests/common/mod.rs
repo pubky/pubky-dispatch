@@ -196,7 +196,8 @@ impl Homeserver for TestHomeserver {
 pub struct FlakyStore {
     pub inner: Arc<MemoryStore>,
     pub failing: Mutex<bool>,
-    pub failing_reads: Mutex<bool>,
+    /// How many reads from now the one that fails is; none fails at 0.
+    pub failing_read: Mutex<usize>,
 }
 
 impl FlakyStore {
@@ -204,7 +205,7 @@ impl FlakyStore {
         Arc::new(Self {
             inner,
             failing: Mutex::new(false),
-            failing_reads: Mutex::new(false),
+            failing_read: Mutex::new(0),
         })
     }
 
@@ -212,16 +213,22 @@ impl FlakyStore {
         *self.failing.lock().unwrap() = failing;
     }
 
-    pub fn fail_reads(&self, failing: bool) {
-        *self.failing_reads.lock().unwrap() = failing;
+    /// Fail read number `nth` from now, counted from 1, and no other.
+    pub fn fail_read(&self, nth: usize) {
+        *self.failing_read.lock().unwrap() = nth;
     }
 }
 
 impl StateStore for FlakyStore {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        if *self.failing_reads.lock().unwrap() {
-            return Err(StoreError::Unavailable);
+        let mut left = self.failing_read.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            if *left == 0 {
+                return Err(StoreError::Unavailable);
+            }
         }
+        drop(left);
         self.inner.get(ns, key)
     }
     fn scan(

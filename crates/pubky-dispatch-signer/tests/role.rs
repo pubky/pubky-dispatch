@@ -430,7 +430,6 @@ async fn test_role_failure_never_leads_to_the_key_alone() {
         "apps",
         "refused",
         "store",
-        "store read",
     ] {
         for (own, damaged) in [(true, false), (true, true), (false, false), (false, true)] {
             let case = Enrolled::new().await;
@@ -459,8 +458,7 @@ async fn test_role_failure_never_leads_to_the_key_alone() {
                     code: ErrorCode::Unavailable,
                     current: serde_json::Value::Null,
                 }),
-                "store" => store.fail(true),
-                _ => store.fail_reads(true),
+                _ => store.fail(true),
             }
             let sent = world.transport.requests().len();
             let failed = call.with(world, world.env(store.clone())).await;
@@ -483,7 +481,6 @@ async fn test_role_failure_never_leads_to_the_key_alone() {
 
             *world.homeserver.failing_read_path.lock().unwrap() = None;
             store.fail(false);
-            store.fail_reads(false);
             let mut restored = call.with(world, world.env(store)).await.unwrap();
             assert_eq!(restored.cut_off, [case.lost_id()], "{fault}, {call:?}");
             assert_eq!(restored.records_replaced, damaged);
@@ -798,6 +795,55 @@ async fn test_role_repair_goes_on_with_this_installs_own_records() {
         .unwrap();
     assert_eq!(signer.install_id(), install);
     assert_eq!(signer.status(), SignerStatus::Alarm);
+}
+
+#[tokio::test]
+async fn test_role_one_failed_read_never_counts_as_damage() {
+    // Each read of the store up to the call's first write fails once, while every later read
+    // answers: the failure is the error, no record is replaced, and the same call goes through.
+    for what in ["signing", "taken over", "empty", "damaged"] {
+        let mut nth = 0;
+        loop {
+            nth += 1;
+            let case = Enrolled::new().await;
+            let world = &case.world;
+            let call = case.call(what != "taken over");
+            if what == "taken over" {
+                call.on(world, &empty()).await.unwrap();
+            }
+            let kept = matches!(what, "signing" | "taken over");
+            let store = FlakyStore::new(if kept {
+                copy_of(world, &case.store)
+            } else {
+                case.store(what == "damaged")
+            });
+            let records = snapshot(world, &store.inner);
+            store.fail_read(nth);
+            let failed = call.with(world, world.env(store.clone())).await;
+            if *store.failing_read.lock().unwrap() > 0 {
+                break;
+            }
+            let label = format!("{what}, read {nth}");
+            assert_eq!(
+                failed.expect_err(&label),
+                SignerError::Store(StoreError::Unavailable),
+                "{label}"
+            );
+            let written = snapshot(world, &store.inner) != records;
+            let restored = call.with(world, world.env(store)).await.expect(&label);
+            assert_eq!(restored.records_replaced, what == "damaged", "{label}");
+            assert!(restored.cut_off.is_empty(), "{label}");
+            assert_eq!(
+                restored.signer.install_id() == case.install,
+                kept,
+                "{label}"
+            );
+            if written {
+                break;
+            }
+        }
+        assert!(nth > 2, "{what}: {nth} reads");
+    }
 }
 
 #[tokio::test]
