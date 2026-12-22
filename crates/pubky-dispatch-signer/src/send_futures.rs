@@ -68,7 +68,6 @@ fn signer_futures_are_send(
     is_send(Signer::resume_take_over(env, [0; 32], keys, vault));
     // Calls on a signer, one at a time, as `&mut self` allows.
     is_send(signer.resume());
-    is_send(signer.restart_first_enrollment(origin, confirmed()));
     is_send(signer.survey_first_enrollment_restore(origin));
     is_send(signer.restore_first_enrollment(first, &[], confirmed()));
     is_send(signer.clear_alert(alert));
