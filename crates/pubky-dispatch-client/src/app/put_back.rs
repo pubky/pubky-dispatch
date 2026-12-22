@@ -961,6 +961,14 @@ impl App {
         {
             return Ok(());
         }
+        // Before the try keeps anything, a copy left behind learns of its pause (Dispatch
+        // spec 3.6). A failed look leaves the hold to a later read.
+        match self.check_own_key().await {
+            Err(error) if waits(&error) => return Ok(()),
+            looked => {
+                looked?;
+            }
+        }
         let write = match self.current_put_back_write(&hold.observation).await {
             Ok(Some(write)) => write,
             Ok(None) => {

@@ -799,7 +799,7 @@ async fn mismatched_index(p: &Pair, protocol: &Arc<ApiProtocol>) -> (App, String
 async fn test_hold_message_backup_rejects_mismatched_outbox_index() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, _) = mismatched_index(&p, &protocol).await;
+    let (mut wallet, _) = mismatched_index(&p, &protocol).await;
     assert!(
         matches!(
             wallet.backup().await,

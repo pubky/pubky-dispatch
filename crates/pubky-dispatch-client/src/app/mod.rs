@@ -51,6 +51,7 @@ mod next_body;
 mod order;
 mod own_record;
 mod parked;
+mod pause;
 mod peek;
 mod protocol;
 mod protocols;
@@ -96,6 +97,7 @@ pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};
 pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordExpiry};
 pub use parked::{ParkedMessage, ParkedSummary};
+pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
@@ -397,6 +399,8 @@ pub enum LeaveReport {
 /// device sync (Dispatch spec 3.1, 3.6). Sensitive: its `Debug` shows no key.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceKeys {
+    /// The generation the sharing device follows, whose service `registered` speaks of.
+    generation: u64,
     receive_keys: Vec<HeldKeyOut>,
     known: Vec<(String, u64)>,
     rotation_ms: u64,
@@ -406,6 +410,8 @@ pub struct DeviceKeys {
 struct HeldKeyOut {
     key: ReceiveKey,
     record: SignedDoc,
+    /// Whether the service the sharing device follows registered it, as far as it knows.
+    registered: bool,
 }
 
 impl std::fmt::Debug for DeviceKeys {
@@ -834,6 +840,8 @@ pub(crate) struct AppState {
     /// publication writes.
     pub(crate) accepted: Option<SignedDoc>,
     pub(crate) alarm: Option<Alarm>,
+    /// The pause of a copy left behind (`pause` module, Dispatch spec 3.6).
+    pub(crate) pause: Option<Pause>,
     pub(crate) restore: Option<RestoreState>,
     /// After a restore, why a read didn't take the record the Dispatch holds as the base
     /// (`rbase`, [`RecordBaseCause`]); `None` once one did, or after no restore. Kept apart
@@ -853,8 +861,8 @@ pub(crate) struct AppState {
     /// The last restore's check of the cursor the service holds (`hcur`).
     pub(crate) restore_cursor: Option<held_cursor::RestoreCursor>,
     /// After a restore, no read reached the end of the feed yet once its key check closed
-    /// the registrations it asks about (`rpage`): one of them, or a continuity gap from the
-    /// backup's position, may still be ahead (Dispatch spec 8.3, 12.4 step 2.4).
+    /// the registrations it takes as its own (`rpage`): one of them, or a continuity gap
+    /// from the backup's position, may still be ahead (Dispatch spec 8.3, 12.4 step 2.4).
     pub(crate) restore_page_owed: bool,
     pub(crate) leave: Option<LeaveState>,
     pub(crate) service_time: Option<ServiceTime>,
@@ -901,6 +909,10 @@ pub struct App {
     /// a load until a directory answer is taken, cause or not ([`App::read_base_after_load`]).
     /// A join holds the newest record, and a restore has its own first read.
     base_read: bool,
+    /// Whether the app looked at its own directory entry since it was loaded, as it does
+    /// before its first write or backup ([`App::check_own_key`]). A join and a restore
+    /// register a key of their own, and need no look.
+    own_key_checked: bool,
     /// A failed or interrupted save may have left memory and the store out of sync.
     save_needs_reload: bool,
     /// The service time record changed and goes with the next commit.
@@ -1276,6 +1288,7 @@ impl App {
                 record: key_record.signed().clone(),
                 reg_seq: None,
                 reg_time_ms: None,
+                registered: false,
                 pending: Vec::new(),
             };
             let state = AppState {
@@ -1323,6 +1336,7 @@ impl App {
                 pending_publish: None,
                 accepted: None,
                 alarm: None,
+                pause: None,
                 restore: None,
                 base_unread: None,
                 cert_refused: None,
@@ -1349,6 +1363,7 @@ impl App {
                 client,
                 reload: false,
                 base_read: true,
+                own_key_checked: true,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -1461,6 +1476,7 @@ impl App {
         if let Some(held) = self.state.receive_keys.get_mut(&0) {
             held.reg_seq = Some(key_seq);
             held.reg_time_ms = Some(key_proof.envelope().server_time);
+            held.registered = true;
             held.pending.clear();
         }
         self.state.cursor = Cursor {
@@ -1534,6 +1550,7 @@ impl App {
                 client,
                 reload: false,
                 base_read: false,
+                own_key_checked: false,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -1709,6 +1726,7 @@ impl App {
             pending_publish: reader.get(key::PENDING_PUBLISH).await?,
             accepted: reader.get(key::ACCEPTED_RECORD).await?,
             alarm: reader.get(key::ALARM).await?,
+            pause: reader.get(key::PAUSE).await?,
             restore: reader.get(key::RESTORE).await?,
             base_unread,
             cert_refused: match reader.get_raw(key::CERT_REFUSED.as_bytes()).await? {
@@ -1760,29 +1778,29 @@ impl App {
     /// writes weren't written, until its next call reads the store again: until then this
     /// refuses, since a backup of that memory would restore past an entry never processed.
     ///
+    /// After a load it first reads the app's own directory entry, once, as the first write
+    /// does: a copy of the app left behind must not replace the backup of the copy that took
+    /// over (Dispatch spec 3.6).
+    ///
     /// # Errors
     ///
-    /// [`Refusal::Stopped`] or [`Refusal::Left`] when there is nothing to back up;
-    /// [`Refusal::NotNow`] after a failed commit, until the app's next call reads its store
-    /// again; a store failure reading the outbox; [`Refusal::DutiesTooLarge`] when the duty
-    /// events not acknowledged don't fit the restore's one commit on a new device, and the
-    /// store's size refusal ([`AppError::Store`]) when the rest of it doesn't.
-    pub async fn backup(&self) -> Result<AppBackup, AppError> {
+    /// [`Refusal::Left`] when there is nothing to back up; [`Refusal::Paused`] for a
+    /// paused app; that read's failure; [`Refusal::NotNow`] after a failed commit, until
+    /// the app's next call reads its store again; a store failure reading the outbox;
+    /// [`Refusal::DutiesTooLarge`] when the duty events not acknowledged don't fit the
+    /// restore's one commit on a new device, and the store's size refusal
+    /// ([`AppError::Store`]) when the rest of it doesn't.
+    pub async fn backup(&mut self) -> Result<AppBackup, AppError> {
+        self.require_loaded()?;
+        // An interrupted feed page may have advanced the cursor in memory before its save.
+        self.reload_if_needed().await?;
         if self.state.leave.is_some() {
             return Err(Refusal::Left.into());
         }
-        self.require_loaded()?;
-        let reader = self.reader();
-        // An interrupted feed page may have advanced the cursor in memory before its save.
-        let stored;
-        let state = if self.reload {
-            stored = Self::read_state(&reader).await?;
-            &stored
-        } else {
-            &self.state
-        };
-        let mut backup = self.backup_of(state, self.highest_service_time())?;
-        self.carry_outbox(&reader, state, &mut backup).await?;
+        self.check_own_key().await?;
+        let mut backup = self.backup_of(&self.state, self.highest_service_time())?;
+        self.carry_outbox(&self.reader(), &self.state, &mut backup)
+            .await?;
         // The restore is built, not committed, as for a layered backup: one that can never
         // be installed is refused now.
         // A protocol may refuse to restore without its layer, its host restoring from a
@@ -2256,7 +2274,10 @@ impl App {
     /// notices. It needs a writable store, and drops remain committed if the backup is
     /// then refused; local bookkeeping never clears the alarm.
     ///
-    /// It makes no network call. A kept effect isn't settled first, and a restore never
+    /// After a load it first reads the app's own directory entry, once, as the first write
+    /// does (Dispatch spec 3.6). It makes no other network call.
+    ///
+    /// A kept effect isn't settled first, and a restore never
     /// carries one: the backup holds the effect's entry as what it is once the effect is
     /// gone, one whose effect's fate is unknown, stored as [`ParkReason::Uncertain`] (its
     /// flags, such as a release, kept) with the processed pair of its message, an entry read
@@ -2279,7 +2300,8 @@ impl App {
     ///
     /// # Errors
     ///
-    /// [`Refusal::Left`] or [`Refusal::NotNow`] when there is nothing to back up; a store failure; as
+    /// [`Refusal::Left`] or [`Refusal::NotNow`] when there is nothing to back up;
+    /// [`Refusal::Paused`] for a paused app; that read's failure; a store failure; as
     /// [`App::restore`] for a backup it would refuse, such as a layer the protocol refuses
     /// ([`AppError::InvalidData`]) or one over the store's sizes ([`AppError::Store`], with
     /// [`AppEvent::BackupRefused`]); [`Refusal::DutiesTooLarge`], with that event, when the
@@ -2289,6 +2311,7 @@ impl App {
             // Local waiting bounds precede backup, including while an alarm stops intake
             // (Dispatch spec 8.2). The common commit preserves the alarm.
             self.ready_local().await?;
+            self.check_own_key().await?;
             self.bound_unverified().await?;
             // The local ID the copy of a kept effect's feed entry takes is reserved in the
             // live store first, for a halted app too (its commit also keeps a service
@@ -2438,8 +2461,9 @@ impl App {
     /// The app enters reconcile mode. At its next call it takes the certificate its current
     /// `identity.json` lists, read with its own record from the directory, if the backup
     /// predates a renewal, another device's included, checks its receive key
-    /// record, registers a fresh key if it rotated after the backup, and asks the user
-    /// about registrations it can't account for ([`App::restore_question`]).
+    /// record, and registers a fresh key if it rotated after the backup. It takes the
+    /// registrations made since the backup as its own, and tells the host of them once
+    /// ([`AppEvent::RegisteredElsewhere`]).
     ///
     /// The host calls [`App::refresh_identity`] after the restore and before the first
     /// [`App::receive`]: only a page read once the newest `identity.json` is confirmed
@@ -3291,10 +3315,12 @@ impl App {
                 // only with the next change the protocol makes (`own_record.rs`).
                 accepted: backup.accepted.clone(),
                 alarm: None,
+                pause: None,
                 restore: Some(RestoreState {
                     n_floor,
                     key_checked: false,
                     own_key_n: None,
+                    key_open: true,
                     reconcile: true,
                     key_current: None,
                 }),
@@ -3437,6 +3463,7 @@ impl App {
                 client,
                 reload: false,
                 base_read: true,
+                own_key_checked: true,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -4072,16 +4099,6 @@ impl App {
         self.state.alarm.as_ref()
     }
 
-    /// After an unexpected registration: the `distrust_from` the app asks the signer to
-    /// revoke it from, the service time at which that registration was accepted (Dispatch
-    /// spec 3.6).
-    pub fn compromise_distrust_from(&self) -> Option<u64> {
-        match &self.state.alarm {
-            Some(Alarm::Compromise { distrust_from, .. }) => *distrust_from,
-            _ => None,
-        }
-    }
-
     /// Whether the app is in reconcile mode: after a restore or a provider loss, or with
     /// continuity unverified (Dispatch spec 8.3, 12.4, 12.6). The protocol makes no new
     /// attempts until its reconciliation ends it: each protocol ends it with
@@ -4097,7 +4114,7 @@ impl App {
     }
 
     /// Whether the app may make an attempt now (Dispatch spec 3.6, 10.1, 12.4): no alarm, not
-    /// left, no restore question open, not in reconcile mode, and, for an automatic attempt,
+    /// left, not paused, not in reconcile mode, and, for an automatic attempt,
     /// the device clock within the clock tolerance of the service's.
     ///
     /// # Errors
@@ -4110,10 +4127,8 @@ impl App {
         if self.state.leave.is_some() {
             return Err(Refusal::Left);
         }
+        self.refuse_paused()?;
         self.may_write_own()?;
-        if !self.restore_question().is_empty() {
-            return Err(Refusal::RestoreQuestionOpen);
-        }
         if self.reconcile_mode() {
             return Err(Refusal::NotNow("reconcile mode".into()));
         }
@@ -4151,9 +4166,9 @@ impl App {
     /// spec 8.3).
     ///
     /// After a restore it waits for the restore's own checks: the receive key check has
-    /// closed the registrations the restore asks about, and after it a read has reached the
-    /// end of the feed, a page with nothing more to follow processed to its end. By then
-    /// every registration the restore asks about was judged, as they all lie before that
+    /// closed the registrations the restore takes as its own, and after it a read has reached
+    /// the end of the feed, a page with nothing more to follow processed to its end. By then
+    /// every one of those registrations was met, as they all lie before that
     /// end, and the chain decided the continuity from the backup's position, which it defers
     /// only while more follows, so a gap from there shows. Each runs at a [`App::receive`];
     /// a call before them is refused for now, nothing kept, and the protocol calls again
@@ -4171,11 +4186,9 @@ impl App {
         Box::pin(async move {
             self.check_registered(protocol)?;
             self.ready_local().await?;
+            self.refuse_paused()?;
             if !self.reconcile_mode() {
                 return Ok(true);
-            }
-            if !self.restore_question().is_empty() {
-                return Err(Refusal::RestoreQuestionOpen.into());
             }
             self.refuse_before_upload().await?;
             if !self.restore_checked() {
@@ -4216,47 +4229,36 @@ impl App {
     ///
     /// # Errors
     ///
-    /// [`Refusal::RestoreQuestionOpen`] while the restore question is open;
-    /// [`Refusal::NotNow`] while a provider loss is followed and the app's evidence isn't
-    /// uploaded yet (Dispatch spec 12.6 step 3); a store failure.
+    /// [`Refusal::Paused`] for a paused app; [`Refusal::NotNow`] while a provider loss is
+    /// followed and the app's evidence isn't uploaded yet (Dispatch spec 12.6 step 3); a
+    /// store failure.
     pub async fn end_reconcile(&mut self, _confirmed: UserConfirmed) -> Result<(), AppError> {
         self.close_reconcile().await
     }
 
     /// Whether the last restore's own checks are done, so its reconcile mode may end without
-    /// the user (Dispatch spec 8.3, 12.4): its receive key check closed the registrations it
-    /// asks about, and a read since reached the end of the feed (`rpage` gone), so every
-    /// registration it asks about was judged and the continuity from the backup's position
+    /// the user (Dispatch spec 8.3, 12.4): it takes no more registrations as its own
+    /// ([`App::restore_key_open`]), and a read since reached the end of the feed (`rpage`
+    /// gone), so every one of them was met and the continuity from the backup's position
     /// decided. True without a restore, as after a provider loss alone, whose own steps hold
     /// the mode until its upload.
     fn restore_checked(&self) -> bool {
-        self.restore_key_closed() && !self.state.restore_page_owed
-    }
-
-    /// Whether the last restore's receive key check closed the registrations it asks about
-    /// (`own_key_n`, set once the key it registers is noted); true without a restore.
-    fn restore_key_closed(&self) -> bool {
-        self.state
-            .restore
-            .as_ref()
-            .is_none_or(|r| r.key_checked && r.own_key_n.is_some())
+        !self.restore_key_open() && !self.state.restore_page_owed
     }
 
     /// Ends reconcile mode for every protocol at once, and the unverified continuity with
-    /// it, unless the restore question is open or the evidence upload is owed.
+    /// it, unless the app is paused or the evidence upload is owed.
     async fn close_reconcile(&mut self) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            if !self.restore_question().is_empty() {
-                return Err(Refusal::RestoreQuestionOpen.into());
-            }
+            self.refuse_paused()?;
             self.refuse_before_upload().await?;
             let mut tx = self.tx()?;
-            // With its checks done and nothing left to ask, the restore is over: its record
-            // goes, and no registration is judged by the restore rule again. Before that the
-            // record stays, out of reconcile mode, so the checks still to run judge by it. Once
-            // they are done it judges nothing new, every registration it asks about having
-            // been met, and goes with the next end of reconcile mode or the next restore.
+            // With its checks done, the restore is over: its record goes, and no
+            // registration is judged by the restore rule again. Before that the record
+            // stays, out of reconcile mode, so the checks still to run judge by it. Once
+            // they are done it judges nothing new, every registration it takes having been
+            // met, and goes with the next end of reconcile mode or the next restore.
             let over = self.state.restore.is_some() && self.restore_checked();
             let mut kept = None;
             if over {
@@ -4834,8 +4836,15 @@ impl App {
                         carried.stored_past = carried.stored_past.max(id.saturating_add(1));
                     }
                     // The restore tells every record edit it holds aside itself, the store's
-                    // too: what the store told of them before isn't kept beside that.
-                    if matches!(kept.duty, events::Duty::RecordEditsHeld { .. }) {
+                    // too: what the store told of them before isn't kept beside that. Nor is
+                    // the notice of another copy's registration: one from after the backup the
+                    // restored app meets again and tells, and one from before it the backup
+                    // carries.
+                    if matches!(
+                        kept.duty,
+                        events::Duty::RecordEditsHeld { .. }
+                            | events::Duty::RegisteredElsewhere { .. }
+                    ) {
                         continue;
                     }
                     // An event goes on only for the protocols registered here; one for none
@@ -5134,14 +5143,30 @@ impl App {
     /// nothing from the commit that starts the leave on, across a restart too (Dispatch spec
     /// 12.3).
     ///
+    /// A paused app ([`App::pause`]) doesn't leave the identity, since the copy that took over
+    /// goes on under its App ID: [`LeaveMode::Immediate`] deletes the keys on this device, and
+    /// tells neither the service nor the Homeserver.
+    ///
     /// # Errors
     ///
     /// A failed call; the leave is tried again by the next call to `leave`.
+    /// [`Refusal::Paused`] when this call finds that another copy took over, and for
+    /// [`LeaveMode::TwoStep`] on a paused app.
     pub async fn leave(&mut self, mode: LeaveMode) -> Result<LeaveReport, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let two_step = matches!(mode, LeaveMode::TwoStep);
-            self.leave_at_service(two_step, false).await?;
+            if self.state.pause.is_some() && matches!(mode, LeaveMode::Immediate(_)) {
+                self.release_put_backs_on_leave().await?;
+                self.destroy_keys().await?;
+                return Ok(LeaveReport::Done);
+            }
+            // The App ID is the other copy's too: one left behind doesn't leave with it
+            // (Dispatch spec 3.6). Nothing takes a leave back, so it looks each time, however
+            // recently the app did.
+            self.own_key_checked = false;
+            self.check_own_key().await?;
+            self.leave_at_service(matches!(mode, LeaveMode::TwoStep))
+                .await?;
             match mode {
                 LeaveMode::Immediate(_) => {
                     self.destroy_keys().await?;
@@ -5166,11 +5191,11 @@ impl App {
             let Some(leave) = self.state.leave else {
                 return Err(Refusal::NotNow("the app hasn't left".into()).into());
             };
-            if leave.left_at_ms.is_none() {
-                return Err(Refusal::NotNow("the leave hasn't reached the service".into()).into());
-            }
             if leave.keys_deleted_ms.is_some() {
                 return Ok(LeaveReport::Done);
+            }
+            if leave.left_at_ms.is_none() {
+                return Err(Refusal::NotNow("the leave hasn't reached the service".into()).into());
             }
             let now = self.now();
             let seen = match leave.removed_seen_ms {
@@ -5207,33 +5232,29 @@ impl App {
 
     /// `leave` at the service, once: the intent is committed first, so a crash calls it
     /// again; an app the service already counts as departed is answered `403 not_current`,
-    /// which is the leave done.
-    async fn leave_at_service(&mut self, two_step: bool, compromise: bool) -> Result<(), AppError> {
+    /// which is the leave done. So is `403 cert_expired`: the service serves an app whose
+    /// certificate has expired nothing more, and takes no leave from it, which must not keep
+    /// the user from leaving on this device (Dispatch spec 12.3).
+    async fn leave_at_service(&mut self, two_step: bool) -> Result<(), AppError> {
         if self.state.leave.is_some_and(|l| l.left_at_ms.is_some()) {
             return Ok(());
         }
         if self.state.leave.is_none() {
             let mut tx = self.tx()?;
-            let leave = LeaveState {
-                compromise,
-                ..LeaveState::default()
-            };
+            let leave = LeaveState::default();
             tx.put(key::LEAVE, &leave)?;
             self.state.leave = Some(leave);
             self.commit(tx).await?;
         }
         // A publishing app deletes its Homeserver record first (Dispatch spec 12.3); the leave
         // committed above stops every publication from here on. Only a two-step leave waits
-        // for the delete: an immediate leave, and a compromise's, which leaves at once
-        // (Dispatch spec 3.6), go on without it, the failure reported, and the signer's
-        // clean-up deletes the record (Dispatch spec 12.2 step 4). This call's mode decides,
-        // so an immediate leave asked for after a two-step one whose delete failed goes on
-        // too; and once a compromise started the leave, every later call is a leave after
-        // a compromise.
-        let waits = two_step && !self.state.leave.is_some_and(|leave| leave.compromise);
+        // for the delete: an immediate leave goes on without it, the failure reported, and
+        // the signer's clean-up deletes the record (Dispatch spec 12.2 step 4). This call's
+        // mode decides, so an immediate leave asked for after a two-step one whose delete
+        // failed goes on too.
         match self.unpublish_to_leave().await {
             Ok(()) => {}
-            Err(AppError::Transport(error)) if !waits => {
+            Err(AppError::Transport(error)) if !two_step => {
                 self.events.push(AppEvent::RecordPublishFailed {
                     error: error.to_string(),
                 });
@@ -5249,7 +5270,13 @@ impl App {
                 true
             }
             Err(error)
-                if error.code() == Some(pubky_dispatch_core::http::ErrorCode::NotCurrent) =>
+                if matches!(
+                    error.code(),
+                    Some(
+                        pubky_dispatch_core::http::ErrorCode::NotCurrent
+                            | pubky_dispatch_core::http::ErrorCode::CertExpired
+                    )
+                ) =>
             {
                 true
             }
@@ -5298,20 +5325,6 @@ impl App {
         self.state.deletion_receipts.clear();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
-    }
-
-    /// After a compromise: stop, and leave at once (Dispatch spec 3.6). The keys stay for the
-    /// user; the leave is irreversible, so the copy holding the same signing key is refused
-    /// from now on. A failed call is tried again at the next call.
-    async fn leave_on_compromise(&mut self) {
-        if self.state.leave.is_some_and(|l| l.left_at_ms.is_some()) {
-            return;
-        }
-        // A failure leaves the leave owed: the next call reads the store again and tries it
-        // again.
-        if self.leave_at_service(false, true).await.is_err() {
-            self.reload = true;
-        }
     }
 
     // ---------------------------------------------------------------------------------
@@ -5702,11 +5715,13 @@ impl App {
     /// that generation's key (Dispatch wire 6.4 step 6).
     pub(crate) async fn submit(&mut self, batch: &Batch) -> Result<Submitted, AppError> {
         let bounded = self.bound_service_cursor(batch, None)?;
+        self.check_own_key().await?;
         self.submit_body(bounded.as_ref().unwrap_or(batch), None)
             .await
     }
 
-    /// Submit these exact bytes, including the selected service cursor.
+    /// Submit these exact bytes, including the selected service cursor. The caller looked at
+    /// the app's own entry first ([`App::check_own_key`]), before it noted anything as sent.
     async fn submit_body(
         &mut self,
         batch: &Batch,

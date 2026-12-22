@@ -39,7 +39,7 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 
-use super::error::{Alarm, AppError};
+use super::error::AppError;
 use super::events::{AppEvent, Duty};
 use super::feed::ReceiveReport;
 use super::identity;
@@ -726,7 +726,7 @@ impl App {
         }
     }
 
-    fn stopped_report(&self) -> ReceiveReport {
+    pub(super) fn stopped_report(&self) -> ReceiveReport {
         ReceiveReport {
             stopped: true,
             cursor: self.cursor(),
@@ -742,7 +742,7 @@ impl App {
     /// Whether a stopped read has something to follow now, without waiting on anyone.
     async fn provider_change_due(&self) -> Result<bool, AppError> {
         let me = self.state.meta.app_id;
-        if self.state.alarm.is_some() {
+        if self.state.alarm.is_some() || self.state.pause.is_some() {
             return Ok(false);
         }
         if Self::own_unlisted_in(&self.state.own_doc, &me) {
@@ -1120,7 +1120,13 @@ impl App {
             }
             MoveStep::Read => {
                 if let Some(freeze) = freeze {
-                    self.upload_to_next(freeze).await?;
+                    // A copy left behind uploads nothing (Dispatch spec 3.6). An old service
+                    // that doesn't answer the look any more holds no upload up: it carries
+                    // only what that service signed, whichever copy sends it.
+                    match self.check_own_key().await {
+                        Err(error) if super::send::is_local(&error) => return Err(error),
+                        _ => self.upload_to_next(freeze).await?,
+                    }
                 }
                 mv.step = MoveStep::Uploaded;
                 self.save_move(mv).await?;
@@ -1734,9 +1740,8 @@ impl App {
     /// here). A `403 not_current` without a verified head means the next service holds no
     /// record of the app yet (Dispatch wire 7.2), so the kept registration batch proceeds as
     /// the app's first call there. An older key of the app shown as current is a rollback of
-    /// its registrations: reported, and the current key registered again. A key no device of
-    /// the app made is a compromise, or, while a restore asks about it, unaccounted, the user
-    /// asked ([`App::restore_asks_about`], Dispatch spec 12.4).
+    /// its registrations: reported, and the current key registered again. A key another copy
+    /// of the app registered pauses it ([`App::judge_directory_key`]).
     async fn reregister(&mut self, mv: &MoveRecord) -> Result<bool, AppError> {
         let current = self
             .state
@@ -1758,24 +1763,7 @@ impl App {
         if let (Some(shown), Some((n, kid))) = (shown, current)
             && shown.kid() != kid
         {
-            if !self.state.known_kids.contains_key(&shown.kid())
-                && !self.state.device.multi_device
-                && self.restore_asks_about(shown.n())
-            {
-                let mut tx = self.tx()?;
-                self.ask_about_registration(shown.n(), shown.kid(), None, &mut tx)?;
-                self.commit(tx).await?;
-                self.push_restore_question();
-            } else if !self.state.known_kids.contains_key(&shown.kid()) {
-                let error = self
-                    .raise(Alarm::Compromise {
-                        n: shown.n(),
-                        distrust_from: self.distrust_bound(),
-                    })
-                    .await;
-                self.leave_on_compromise().await;
-                return Err(error);
-            }
+            self.judge_directory_key(&shown).await?;
             if shown.n() < n {
                 self.events.push(AppEvent::ReceiveKeyRolledBack {
                     shown: shown.n(),
@@ -1787,6 +1775,13 @@ impl App {
             return Ok(true);
         }
         let batch = Batch::from_body(mv.batch.clone())?;
+        // The key it registers, which a rotation since may have followed.
+        let carried = self.state.receive_keys.values().find(|held| {
+            batch.ops().iter().any(|op| {
+                matches!(&op.body().kind, OpKind::ReceiveKeyPut { record } if *record == held.record)
+            })
+        });
+        let carried = carried.cloned();
         let proofs = match self.submit(&batch).await {
             Ok(submitted) => {
                 // The next service accepted the record the re-registration carries: it is
@@ -1799,21 +1794,41 @@ impl App {
                 submitted.proofs
             }
             // A registration the service refuses as it stands, an older own key current
-            // there included, is reported; the app reads on with what the service holds.
+            // there included, is reported; the app reads on with what the service holds. A
+            // key no service registered yet lost its place to the one the answer names, as
+            // at a rotation (Dispatch spec 3.6).
             Err(AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::Conflict,
+                current: answer,
                 ..
-            })) => Vec::new(),
+            })) => {
+                match carried {
+                    Some(held)
+                        if !held.registered
+                            && answer.get("receive_key").is_some_and(|key| !key.is_null()) =>
+                    {
+                        self.registration_conflict(held.key.n, &held, &answer)
+                            .await?;
+                    }
+                    // A key registered before stays: the one named only shows whether
+                    // another copy went above it.
+                    Some(_) => {
+                        if let Some(named) = self.named_receive_key(&answer) {
+                            self.judge_directory_key(&named).await?;
+                        }
+                    }
+                    None => {}
+                }
+                return Ok(true);
+            }
             Err(error) => return Err(error),
         };
-        if let (Some(proof), Some((n, _))) = (proofs.get(1), current) {
-            let seq = proof.envelope().seq;
+        if let Some(held) = carried {
+            let at = proofs
+                .get(1)
+                .map(|proof| (proof.envelope().seq, proof.envelope().server_time));
             let mut tx = self.tx()?;
-            if let Some(held) = self.state.receive_keys.get_mut(&n) {
-                held.reg_seq = Some(seq);
-                held.reg_time_ms = Some(proof.envelope().server_time);
-                tx.put(&key::receive_key(n), held)?;
-            }
+            self.note_registered(held.key.n, at, &mut tx)?;
             self.commit(tx).await?;
         }
         Ok(true)
@@ -1843,6 +1858,7 @@ impl App {
                     proofs,
                     ..RecoveryUpload::default()
                 };
+                self.check_own_key().await?;
                 let result = self.client.recovery_upload(&upload, false).await;
                 let answer = self.take(result).await;
                 match answer {
