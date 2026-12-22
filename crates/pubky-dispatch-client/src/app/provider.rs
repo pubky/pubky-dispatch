@@ -1120,7 +1120,13 @@ impl App {
             }
             MoveStep::Read => {
                 if let Some(freeze) = freeze {
-                    self.upload_to_next(freeze).await?;
+                    // A copy left behind uploads nothing (Dispatch spec 3.6). An old service
+                    // that doesn't answer the look any more holds no upload up: it carries
+                    // only what that service signed, whichever copy sends it.
+                    match self.check_own_key().await {
+                        Err(error) if super::send::is_local(&error) => return Err(error),
+                        _ => self.upload_to_next(freeze).await?,
+                    }
                 }
                 mv.step = MoveStep::Uploaded;
                 self.save_move(mv).await?;
