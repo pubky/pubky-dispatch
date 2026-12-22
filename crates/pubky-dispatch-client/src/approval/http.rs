@@ -21,8 +21,9 @@ pub trait InboxHttp: Sync {
     ///
     /// # Errors
     ///
-    /// Return [`Error::Timeout`] on timeout or [`Error::Unavailable`] if the
-    /// client cannot prepare the request.
+    /// Return [`Error::Timeout`] on timeout, [`Error::InvalidInbox`] for a relay
+    /// the client never contacts, which ends its delivery, or
+    /// [`Error::Unavailable`] if the client cannot prepare the request now.
     fn request(
         &self,
         method: Method,
