@@ -5999,6 +5999,41 @@ async fn test_provider_loss_declared_again_under_a_homeserver_alarm_revokes_at_i
 }
 
 #[tokio::test]
+async fn test_provider_loss_revokes_what_a_copy_raising_the_alarm_removes_first() {
+    // The new service took the recovery's version, and its publication failed. The Homeserver
+    // then shows another body at that version, which removes the app and raises the alarm. The
+    // next run revokes the app at the new service before anything else, with the Homeserver
+    // down (Dispatch spec 12.6 step 1).
+    let world = World::new();
+    let (mut signer, service, _router) = lost_with_an_app(&world, notes()).await;
+    let id = notes_app_id();
+    *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.to_owned());
+    let _ = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let taken = service.identity_doc().unwrap();
+    assert!(taken.listed_cert(&id).is_some());
+    let mut body = taken.body().clone();
+    body.apps.retain(|app| app.app_id != id);
+    body.removed.push(pubky_dispatch_core::records::RemovedApp {
+        app_id: id,
+        distrust_from: START_MS - 3_600_000,
+    });
+    let other = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(other.signed()).unwrap());
+    let raised = signer.resume().await;
+    assert!(
+        matches!(raised, Err(SignerError::Alarm(Alert::Equivocation { .. }))),
+        "{raised:?}"
+    );
+    assert!(service.app(&id).revoked_at.is_none());
+    *world.homeserver.down.lock().unwrap() = true;
+    let _ = signer.resume().await;
+    assert!(service.app(&id).revoked_at.is_some());
+}
+
+#[tokio::test]
 async fn test_provider_loss_declared_again_revokes_before_its_backup_check_fails() {
     // The restored install declares the loss again, at a third service, whose answer is
     // lost; the signer backup is gone meanwhile. Resumed, the version is delivered, and the
