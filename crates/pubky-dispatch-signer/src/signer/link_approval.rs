@@ -536,12 +536,14 @@ fn set_step(approvals: &mut [SavedApproval], request: &[u8; 32], step: ApprovalS
     }
 }
 
-/// Whether the relay would refuse the same bytes again (Dispatch wire 3.10.1).
+/// Whether the relay would refuse the same bytes again, or is one the host never contacts
+/// (Dispatch wire 3.10.1).
 fn refused_for_good(error: &RelayError) -> bool {
     matches!(
         error,
         RelayError::Capacity
             | RelayError::InvalidClaim
+            | RelayError::InvalidInbox
             | RelayError::Oversized { .. }
             | RelayError::Server { status: 413, .. }
     )

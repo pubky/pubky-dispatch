@@ -6,6 +6,7 @@
 //! encryption key in device-bound, non-backed-up storage (separate from the identity key's
 //! [`HostVault`]).
 
+use crate::environment::HostEnv;
 use crate::signer::{
     Opener, Opening, SHUTDOWN_WAIT, StopAsked, StoreCall, StoreSlot, close_slot_entries, closed,
     validate_origin,
@@ -20,7 +21,7 @@ use pubky_dispatch_client::store::{
     StoreOwner, WriteBatch,
 };
 use pubky_dispatch_core::keys::IdentityKey;
-use pubky_dispatch_signer::{Refusal, SignerEnv, SignerError};
+use pubky_dispatch_signer::{Refusal, SignerError};
 use pubky_dispatch_store_sqlite::{SqliteStore, SqliteStoreConfig, SqliteStoreError, StoreKey};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -346,7 +347,7 @@ fn checkpoint_tracked(
 /// in-flight table's lock, unless a shutdown of the directory began first, so a cancelled
 /// open is always reached by [`shutdown_sqlite_signers`].
 pub(crate) async fn bind_signer_sqlite<C: StoreCall>(
-    environment: impl FnOnce(StoreHandle) -> SignerEnv + Send + 'static,
+    environment: impl FnOnce(StoreHandle) -> HostEnv + Send + 'static,
     store_dir: String,
     store_key_vault: Box<dyn HostVault>,
     vault: Box<dyn HostVault>,
@@ -409,7 +410,7 @@ pub(crate) async fn bind_signer_sqlite<C: StoreCall>(
 }
 
 async fn open_native_sqlite<C: StoreCall>(
-    environment: impl FnOnce(StoreHandle) -> SignerEnv + Send + 'static,
+    environment: impl FnOnce(StoreHandle) -> HostEnv + Send + 'static,
     slot_dir: PathBuf,
     store_key_vault: Box<dyn HostVault>,
     vault: Box<dyn HostVault>,
@@ -473,7 +474,9 @@ async fn open_native_sqlite<C: StoreCall>(
                 }
             };
             let env = environment(store_handle(store, &slot_dir, notice)?);
-            let native = stop.unless_asked(call.run_with(env, key)).await?;
+            let native = stop
+                .unless_asked(call.run_with(env.of(key.public_key()), key))
+                .await?;
             owned_in_place::<C>(native, &slot_dir).await
         },
         async move { waiter.asked().await },
@@ -965,7 +968,7 @@ mod tests {
     #[derive(Default)]
     struct TestHomeserver {
         files: Mutex<BTreeMap<String, Vec<u8>>>,
-        /// A path whose next read waits until it is dropped.
+        /// A path whose next read never answers.
         hold: Mutex<Option<String>>,
         /// Told once a held read has begun.
         entered: Notify,

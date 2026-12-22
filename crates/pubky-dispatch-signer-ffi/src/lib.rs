@@ -21,7 +21,7 @@
 //!   host-language array), and what the hash and curve code keep on their own stack while
 //!   they work. A host limits these by keeping the secret in its vault and handing it over
 //!   only at the call;
-//! - the one exception is the auth request's 32-byte secret, which crosses into
+//! - the one exception is an auth request's 32-byte secret, which crosses into
 //!   [`Signer::review`] as a bytes argument. It isn't a key of the identity: the host holds
 //!   it already, in the `pubkyauth` URL it parsed, and uses it itself to encrypt the
 //!   approval's claim to the relay. A [`HostSecret`] could reach `review` only as an
@@ -31,6 +31,11 @@
 //!   holds it until the review is used by `approve` or the handle is dropped, also after its
 //!   signer is shut down, and it is wiped then. A refused review keeps none. Not wiped: the
 //!   transfer copies, as above, and the host's own array, which the host clears;
+//! - an app's sign-in link holds that same secret, and crosses in both directions as a
+//!   string: into [`Signer::review_link`], whose argument the bindings wipe after use, and to
+//!   [`HostGrants::approve_grant`], which makes the grant with it. A [`ReviewedApp`] keeps it
+//!   as it keeps the secret, and the signer's store holds it from the user's yes until the
+//!   grant is attempted;
 //! - a handle is used only through its own methods, never passed as an argument to a free
 //!   function or to another object's method: only a method call goes through the bindings'
 //!   guard against a handle the host closed, so a closed handle is refused, not used.
@@ -44,12 +49,12 @@
 //! `status`, `identity` and `install_id`, an alert's `facts` and `names_app`, a reviewed app's
 //! `summary`, `request_hash`, `declined`, `decline`, `consent` and `apply_consent`, and a
 //! keyring's public key and Pubky ID. Synchronous host callbacks, such as the
-//! vault's, run on the runtime's pool of ten blocking threads, never on the two workers
+//! vault's, run on the runtime's pool of twelve blocking threads, never on the two workers
 //! that serve the network and the timers. A signer's call has one of those threads to
 //! itself while it runs, on which its vault callbacks run too, and takes one more for each
 //! store call it makes. At most four signer calls run at once, over all signers, so each
 //! always finds a thread for its store call, with two left for the store's releases and a
-//! keyring's calls. A signer's close runs on a thread of its own, outside that pool, for
+//! keyring's calls, and two for looking up a relay's address. A signer's close runs on a thread of its own, outside that pool, for
 //! as long as it lasts, and so holds none of the threads its release needs. A host with
 //! more than four signers working at the same moment sees the calls beyond four start
 //! later, in turn; one that gets no place within 30 seconds fails with
@@ -103,7 +108,11 @@ mod fixtures;
 mod hand_over;
 mod identity;
 mod key_recovery;
+mod link_approval;
 mod protocol;
+mod relay;
+#[cfg(feature = "test-fixtures")]
+mod relay_fixtures;
 mod renewal;
 mod restore;
 mod runtime;
@@ -138,7 +147,10 @@ pub use fixtures::{
 pub use hand_over::*;
 pub use identity::{HostSecret, MAX_SECRET_BYTES, PublicIdentity};
 pub use key_recovery::*;
+pub use link_approval::*;
 pub use protocol::*;
+#[cfg(feature = "test-fixtures")]
+pub use relay_fixtures::*;
 pub use renewal::*;
 pub use restore::*;
 pub use signer::*;

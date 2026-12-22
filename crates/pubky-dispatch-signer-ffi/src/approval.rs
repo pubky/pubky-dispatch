@@ -197,8 +197,26 @@ impl From<ApprovedRequest> for ApprovedRequestView {
 /// handle's review is consumed and cannot be read or approved again.
 #[derive(uniffi::Object)]
 pub struct ReviewedApp {
-    review: Arc<Mutex<Option<AppReview>>>,
-    signer: SignerRef,
+    pub(crate) review: Arc<Mutex<Option<AppReview>>>,
+    pub(crate) signer: SignerRef,
+}
+
+impl ReviewedApp {
+    /// A handle on `review`, which `signer` made.
+    pub(crate) fn new(review: AppReview, signer: &Signer) -> Arc<Self> {
+        Arc::new(Self {
+            review: Arc::new(Mutex::new(Some(review))),
+            signer: signer.weak(),
+        })
+    }
+}
+
+/// The review `held`, consumed by the approval that starts.
+pub(crate) fn take_review(held: &Mutex<Option<AppReview>>) -> Result<AppReview, SignerFfiError> {
+    held.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .ok_or_else(used_already)
 }
 
 impl fmt::Debug for ReviewedApp {
@@ -267,10 +285,7 @@ impl Signer {
         let review = self
             .call(move |signer| Box::pin(async move { Ok(signer.review(&doc, &native_auth)?) }))
             .await?;
-        Ok(Arc::new(ReviewedApp {
-            review: Arc::new(Mutex::new(Some(review))),
-            signer: self.weak(),
-        }))
+        Ok(ReviewedApp::new(review, self))
     }
 
     /// The claim of an approval whose version the Dispatch has taken and the Homeserver
@@ -432,11 +447,7 @@ impl ReviewedApp {
         self.signer
             .call(move |signer| {
                 Box::pin(async move {
-                    let review = held
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take()
-                        .ok_or_else(used_already)?;
+                    let review = take_review(&held)?;
                     Ok(signer.approve(review).await?.into())
                 })
             })
