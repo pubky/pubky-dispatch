@@ -312,7 +312,9 @@ async fn resolve_first_alarm(
         ),
         (false, false)
     );
-    assert_eq!(doc.body().signer, install);
+    // The version it builds on is another install's, so it signs as a new one.
+    assert_eq!(doc.body().signer, recovered.install_id());
+    assert_ne!(recovered.install_id(), install);
     assert_eq!(doc.inbox().url, REPLACEMENT);
     assert_eq!(doc.body().recovery_from, Some(serving.generation()));
     assert_eq!(doc.generation(), serving.generation() + 1);

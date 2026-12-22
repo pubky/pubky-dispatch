@@ -294,9 +294,9 @@ impl Signer {
     ///   user updates the app, and the updated one opens them;
     /// - otherwise the error [`Signer::open`] gives: [`Signer::restore_own`] and
     ///   [`Signer::take_over_signing`] restore from the version that shows. Where they answer
-    ///   [`Refusal::FlowInProgress`] or [`KeyRecoveryStop::NoCopy`], as over records of another
-    ///   identity ([`RecordsFault::OtherIdentity`]) or ones that hold an alarm or a removal,
-    ///   those calls, then this one, go on on a separate, empty store.
+    ///   [`Refusal::FlowInProgress`] or [`crate::KeyRecoveryStop::NoCopy`], as over records of
+    ///   another identity ([`RecordsFault::OtherIdentity`]) or ones that hold an alarm or a
+    ///   removal, those calls, then this one, go on on a separate, empty store.
     pub async fn create(env: SignerEnv, keyring: IdentityKeyring, origin: &str) -> Result<Self> {
         if !pubky_dispatch_core::records::is_origin(origin) {
             return Err(
