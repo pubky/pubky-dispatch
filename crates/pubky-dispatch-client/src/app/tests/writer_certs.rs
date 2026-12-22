@@ -1295,6 +1295,63 @@ async fn test_claim_evidence_rescued_omission_keeps_the_shared_proof() {
 }
 
 #[tokio::test]
+async fn test_claim_evidence_rescued_settled_claim_uploads_its_proof_once() {
+    // The wallet settles the phone's attempt by evidence and keeps the SETTLED proof both for
+    // the claim as last shown and as SETTLED evidence. Without a certificate of the phone in
+    // the shared scan, the phone's entry is rescued by the host's copy, and the SETTLED
+    // proof goes once.
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let done = ClaimOp::done(
+        CLAIM,
+        1,
+        ATTEMPT,
+        pubky_dispatch_core::claims::Basis::Evidence,
+        Some([8; 32]),
+    )
+    .unwrap();
+    app.write_claim(done, vec![], crate::app::ObligationDeadline::NoDeadline)
+        .await
+        .unwrap();
+    let kept = app.kept_claim(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(kept.settled_count(), 1, "{kept:?}");
+    let held = app.shared_evidence().await.unwrap();
+    assert_eq!(held.ops.len(), 2);
+    assert_eq!(held.proofs.len(), 1);
+    let settled = held.proofs[0].clone();
+    let prefix = format!(
+        "ocert/{}/",
+        pubky_dispatch_core::enc::zbase32_encode(&phone())
+    );
+    let mut tx = app.tx().unwrap();
+    tx.delete_prefix(&prefix).unwrap();
+    app.commit(tx).await.unwrap();
+    let rescued = held
+        .ops
+        .into_iter()
+        .map(|op| Evidence::Op {
+            op: op.op,
+            cert: op.cert,
+            proof: None,
+        })
+        .collect();
+    app.keep_evidence(rescued).await.unwrap();
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 2);
+    assert!(input.claims.iter().all(|claim| claim.proof.is_some()));
+    assert_eq!(input.proofs.iter().filter(|p| **p == settled).count(), 1);
+}
+
+#[tokio::test]
 async fn test_claim_evidence_unhashable_omitted_entry_doesnt_stop_recovery() {
     // A kept claim entry whose signature doesn't decode is left out and counted; the upload
     // of the rest still goes, with and without an inventory kept.

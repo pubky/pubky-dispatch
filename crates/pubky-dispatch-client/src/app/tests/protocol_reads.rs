@@ -40,6 +40,14 @@ enum Mode {
     NeedAgain,
     /// Ask for more claims than one entry gets.
     NeedTooMany,
+    /// Put a fresh `attempt` on the obligation's claim in the effect's own operations,
+    /// not through the context.
+    RawAttempt,
+    /// Open a fresh `attempt` on the obligation's claim through the context.
+    Attempt,
+    /// Read the obligation's claim from the Dispatch, then open a fresh `attempt` on it at
+    /// the step read, through the context.
+    NeedThenAttempt,
 }
 
 /// What one call of the receive step saw.
@@ -55,6 +63,9 @@ struct ReadsProtocol {
     items: ItemsProtocol,
     mode: Mutex<Mode>,
     seen: Mutex<Vec<Seen>>,
+    /// For each [`Mode::Attempt`] call, whether the context refused the attempt for the
+    /// SETTLED evidence the app keeps.
+    settled_refusals: Mutex<Vec<bool>>,
 }
 
 impl ReadsProtocol {
@@ -63,6 +74,7 @@ impl ReadsProtocol {
             items: ItemsProtocol::default(),
             mode: Mutex::new(mode),
             seen: Mutex::new(Vec::new()),
+            settled_refusals: Mutex::new(Vec::new()),
         })
     }
 
@@ -154,6 +166,32 @@ impl Protocol for ReadsProtocol {
                 let count = u8::try_from(MAX_CLAIM_READS + 1).unwrap();
                 Outcome::Need((0..count).map(|i| Need::Claim([i; 32])).collect())
             }
+            Mode::Attempt | Mode::NeedThenAttempt => {
+                let step = match (mode, &fetched) {
+                    (Mode::Attempt, _) => 4,
+                    (_, Some(ClaimFetch::Read(read))) => read.view.step,
+                    _ => return Outcome::Need(vec![Need::Claim(claim_key)]),
+                };
+                let attempt = ClaimOp::attempt(claim_key, step, [9; 16], 3600, None);
+                let result = cx.claim(attempt, Vec::new(), ObligationDeadline::NoDeadline);
+                self.settled_refusals.lock().unwrap().push(matches!(
+                    result,
+                    Err(AppError::Refused(Refusal::ClaimAlreadySettled { .. }))
+                ));
+                match result {
+                    Ok(()) => Outcome::Apply(Effect::default()),
+                    Err(error) => Outcome::Drop {
+                        reason: error.to_string(),
+                    },
+                }
+            }
+            Mode::RawAttempt => Outcome::Apply(Effect {
+                ops: vec![(
+                    Vec::new(),
+                    ClaimOp::attempt(claim_key, 0, [9; 16], 3600, None).kind(),
+                )],
+                local: Vec::new(),
+            }),
         }
     }
 
@@ -303,6 +341,239 @@ async fn test_receive_need_reads_the_claim_and_settles_it_with_the_cursor() {
     let read = wallet.read_claim(&claim_key).await.unwrap().unwrap();
     assert!(read.view.tombstone);
     assert!(read.entries.is_empty());
+}
+
+#[tokio::test]
+async fn test_receive_claim_entry_in_the_effect_itself_is_refused() {
+    use pubky_dispatch_core::claims::RECONCILIATION_MS;
+    use pubky_dispatch_core::records::DAY_MS;
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::RawAttempt);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    // The wallet settles the obligation, and keeps the evidence past the service's deletion
+    // time, to its own later deadline plus the window.
+    let claim_key = wallet.blind(OBLIGATION);
+    let pinned = START + DAY_MS;
+    let own = ObligationDeadline::At(pinned + 60 * DAY_MS);
+    wallet
+        .write_claim(
+            ClaimOp::attempt(claim_key, 0, ATTEMPT, 3600, Some(pinned)),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+    wallet
+        .write_claim(
+            ClaimOp::done(claim_key, 1, ATTEMPT, Basis::Owner, None).unwrap(),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+    // The service deletes the tombstone on time: the claim is free at the service, and only
+    // the evidence the wallet keeps shows the obligation done.
+    w.clock.set_ms(pinned + RECONCILIATION_MS + MINUTE);
+    assert!(matches!(
+        wallet.read_claim_with_evidence(&claim_key).await.unwrap(),
+        crate::app::ClaimLookup::DeletedAfterFinish(_)
+    ));
+    let applied = claim_gets(&w);
+    // A receive step that puts a fresh attempt in its effect directly, past the checks of
+    // `ReceiveContext::claim`: the effect isn't sent, its entry is stored and passed, and
+    // the protocol told.
+    let (seq, _) = w.note(wallet.app_id(), "receipt");
+    let report = wallet.receive(None).await.unwrap();
+    assert_eq!(
+        claim_gets(&w),
+        applied,
+        "no claim entry reached the Dispatch"
+    );
+    assert!(w.dispatch.claim(&claim_key).is_none());
+    assert_eq!(
+        wallet.stored_at(seq).map(|p| p.reason),
+        Some(ParkReason::LifecycleOperation)
+    );
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::EffectRefused { seq: s, code: None, .. } if *s == seq)),
+        "{:?}",
+        report.events
+    );
+    assert!(wallet.cursor().seq >= seq);
+    // The kept evidence still shows the obligation done.
+    let evidence = wallet.claim_evidence(&claim_key).await.unwrap().unwrap();
+    assert_eq!(evidence.view.status, ClaimStatus::Settled);
+}
+
+#[tokio::test]
+async fn test_receive_attempt_on_a_claim_settled_earlier_in_the_read_is_refused() {
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::Attempt);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    wallet.receive(None).await.unwrap();
+    // The phone settles the obligation by evidence while a second attempt is open, so the
+    // claim isn't compacted, and a note follows: the wallet takes the SETTLED entry in the
+    // same read as the note, not yet committed when the note is received.
+    let claim_key = phone.blind(OBLIGATION);
+    let second = [7; 16];
+    for op in [
+        ClaimOp::attempt(claim_key, 0, ATTEMPT, 3600, None),
+        ClaimOp::failed(claim_key, 1, ATTEMPT),
+        ClaimOp::attempt(claim_key, 2, second, 3600, None),
+        ClaimOp::done(claim_key, 3, ATTEMPT, Basis::Evidence, Some([8; 32])).unwrap(),
+    ] {
+        phone
+            .write_claim(op, vec![], ObligationDeadline::NoDeadline)
+            .await
+            .unwrap();
+    }
+    w.note(wallet.app_id(), "receipt");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(*protocol.settled_refusals.lock().unwrap(), vec![true]);
+}
+
+#[tokio::test]
+async fn test_receive_need_read_settled_after_an_entry_staged_earlier_in_the_read_is_refused() {
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::NeedThenAttempt);
+    let mut wallet = join(&w, protocol.clone(), "wallet").await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    wallet.receive(None).await.unwrap();
+    // The wallet's read holds the claim ATTEMPTING from an earlier item when the note asks
+    // for it; the Dispatch shows it SETTLED by then, by an entry later in the feed. A
+    // second attempt is open, so the claim isn't compacted.
+    let claim_key = phone.blind(OBLIGATION);
+    let second = [7; 16];
+    for op in [
+        ClaimOp::attempt(claim_key, 0, ATTEMPT, 3600, None),
+        ClaimOp::failed(claim_key, 1, ATTEMPT),
+        ClaimOp::attempt(claim_key, 2, second, 3600, None),
+    ] {
+        phone
+            .write_claim(op, vec![], ObligationDeadline::NoDeadline)
+            .await
+            .unwrap();
+    }
+    w.note(wallet.app_id(), "receipt");
+    phone
+        .write_claim(
+            ClaimOp::done(claim_key, 3, ATTEMPT, Basis::Evidence, Some([8; 32])).unwrap(),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(*protocol.settled_refusals.lock().unwrap(), vec![true]);
+    let kept = wallet.claim_evidence(&claim_key).await.unwrap().unwrap();
+    assert_eq!(kept.view.status, ClaimStatus::Settled);
+}
+
+/// A store that records, for each commit, the keys it puts and its size.
+struct PutRecording {
+    inner: Arc<MemoryStore>,
+    commits: Mutex<Vec<(Vec<Vec<u8>>, u64)>>,
+}
+
+impl PutRecording {
+    fn record(&self, batch: &crate::store::WriteBatch) {
+        let puts = batch
+            .writes()
+            .iter()
+            .filter_map(|write| match write {
+                crate::store::Write::Put { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        self.commits.lock().unwrap().push((puts, batch.size()));
+    }
+}
+
+impl StateStore for PutRecording {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, crate::store::StoreError> {
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<crate::store::KeyValue>, crate::store::StoreError> {
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: crate::store::WriteBatch) -> Result<(), crate::store::StoreError> {
+        self.record(&batch);
+        self.inner.commit(batch)
+    }
+
+    fn acquire(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+    ) -> Result<crate::store::AcquireOutcome, crate::store::StoreError> {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+        batch: crate::store::WriteBatch,
+    ) -> Result<crate::store::CommitOutcome, crate::store::StoreError> {
+        self.record(&batch);
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+#[tokio::test]
+async fn test_receive_need_read_commits_apart_from_the_page_within_the_batch_bound() {
+    // What the page staged, the claim's entry among it, is committed with the cursor before
+    // the claim is read; the read commits in a batch of its own, which holds no write of
+    // the page, so the page's room in one batch never has to take a claim read.
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::NeedThenAttempt);
+    let store = Arc::new(PutRecording {
+        inner: Arc::new(MemoryStore::new()),
+        commits: Mutex::new(Vec::new()),
+    });
+    let mut wallet = join_on(&w, protocol.clone(), "wallet", store.clone()).await;
+    let mut phone = join(&w, protocol.clone(), "phone").await;
+    wallet.receive(None).await.unwrap();
+    let claim_key = phone.blind(OBLIGATION);
+    phone
+        .write_claim(
+            ClaimOp::attempt(claim_key, 0, ATTEMPT, 3600, None),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+    w.note(wallet.app_id(), "receipt");
+    store.commits.lock().unwrap().clear();
+    wallet.receive(None).await.unwrap();
+    let commits = store.commits.lock().unwrap().clone();
+    let claim = crate::app::claims::claim_key_of(&claim_key).into_bytes();
+    let cursor = crate::app::state::key::CURSOR.as_bytes();
+    let read_at = commits
+        .iter()
+        .position(|(puts, _)| puts.contains(&claim) && !puts.iter().any(|k| k == cursor))
+        .expect("the claim read commits on its own");
+    let flushed = commits[..read_at]
+        .iter()
+        .any(|(puts, _)| puts.contains(&claim) && puts.iter().any(|k| k == cursor));
+    assert!(flushed, "the page's entry of the claim goes first");
+    assert!(
+        commits
+            .iter()
+            .all(|(_, size)| *size <= crate::store::MAX_BATCH_BYTES)
+    );
 }
 
 #[tokio::test]

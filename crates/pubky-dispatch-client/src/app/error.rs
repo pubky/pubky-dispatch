@@ -193,6 +193,12 @@ pub enum Refusal {
         /// How many of the app's new deny entries don't fit.
         over: u64,
     },
+    /// An `attempt` on a claim this app still holds SETTLED evidence for within its retention
+    /// bound (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+    ClaimAlreadySettled {
+        /// The claim key.
+        claim_key: [u8; 32],
+    },
 }
 
 /// Why [`super::App::queue_stored`] queued nothing ([`Refusal::WontDeliver`]).
@@ -293,6 +299,9 @@ impl std::fmt::Display for Refusal {
                 f,
                 "the new service's deny list has no room for {over} of the app's deny entries"
             ),
+            Refusal::ClaimAlreadySettled { .. } => {
+                f.write_str("the app already holds settled evidence for this claim")
+            }
             Refusal::DutiesTooLarge { duty_events } => write!(
                 f,
                 "the backup would carry {duty_events} duty events not acknowledged, more than \

@@ -88,6 +88,15 @@ pub enum ClaimFetch {
     /// The Dispatch returned `404` after the claim's deletion time while this app still
     /// keeps evidence of the finished claim (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
     DeletedAfterFinish(Box<super::ClaimEvidence>),
+    /// The Dispatch returned a non-SETTLED claim (recreated after deletion) while this app
+    /// still keeps SETTLED evidence of it within its retention bound (Dispatch spec 6.3,
+    /// 10.2; Dispatch wire 6.8).
+    RecreatedAfterSettled {
+        /// The fresh claim view and entries returned by the service.
+        read: ClaimRead,
+        /// The kept SETTLED evidence retained until its own retention bound.
+        evidence: Box<super::ClaimEvidence>,
+    },
     /// The Dispatch holds nothing for the key (`404`) and this app keeps no evidence of it.
     Absent,
     /// The Dispatch refused the read for good, such as `403 permission_missing` for an app
@@ -107,6 +116,8 @@ pub struct ReceiveContext<'a> {
     store: &'a dyn StateStore,
     ns: &'a str,
     may_attempt: bool,
+    /// The time the app judges its claim evidence at ([`super::App::evidence_reference`]).
+    evidence_reference: Option<u64>,
     fetched: &'a [([u8; 32], ClaimFetch)],
     /// The local writes of the entries processed before this one in the same read, not yet
     /// committed, qualified ([`super::protocols::qualify`]): every protocol's.
@@ -151,7 +162,7 @@ fn pending_get(pending: &[LocalWrite], key: &[u8]) -> Option<Option<Vec<u8>>> {
 
 /// An app key's value after `pending`, the read's writes not yet committed: as
 /// [`pending_get`], for the app's own keys in `ns`.
-fn pending_app_get(pending: &[Write], ns: &str, key: &[u8]) -> Option<Option<Vec<u8>>> {
+pub(super) fn pending_app_get(pending: &[Write], ns: &str, key: &[u8]) -> Option<Option<Vec<u8>>> {
     pending.iter().rev().find_map(|write| match write {
         Write::Put {
             ns: n,
@@ -450,11 +461,18 @@ impl<'a> ReceiveContext<'a> {
             store,
             ns,
             may_attempt,
+            evidence_reference: None,
             fetched,
             pending,
             pending_app,
             writes: ContextWrites::default(),
         }
+    }
+
+    /// The time the app judges its claim evidence at; without it, evidence is kept.
+    pub(crate) fn with_evidence_reference(mut self, reference: Option<u64>) -> Self {
+        self.evidence_reference = reference;
+        self
     }
 
     pub(crate) fn into_writes(self) -> ContextWrites {
@@ -531,17 +549,6 @@ impl<'a> ReceiveContext<'a> {
 
     // ---------------------------------------------------------------------------------
     // Reads
-
-    fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, AppError> {
-        match self
-            .store
-            .get(self.ns, key.as_bytes())
-            .map_err(store_error)?
-        {
-            None => Ok(None),
-            Some(bytes) => decode(&bytes).map(Some),
-        }
-    }
 
     /// The opaque collection ID for a canonical collection name under the app's naming key
     /// (Dispatch wire 1.5).
@@ -658,9 +665,12 @@ impl<'a> ReceiveContext<'a> {
     ///
     /// A store failure, or a kept view that doesn't read.
     pub fn claim_view(&self, claim_key: &[u8; 32]) -> Result<Option<ClaimView>, AppError> {
-        self.get::<KeptClaim>(&claim_key_of(claim_key))?
-            .map(|kept| kept.view())
-            .transpose()
+        // As the read left it, with what earlier items of the page staged.
+        Ok(self
+            .app_get(&claim_key_of(claim_key))?
+            .map(|bytes| decode::<KeptClaim>(&bytes))
+            .transpose()?
+            .and_then(|kept| kept.view()))
     }
 
     /// A `claim_step` condition on the step of the claim view the app keeps, 0 when it keeps
@@ -923,7 +933,8 @@ impl<'a> ReceiveContext<'a> {
     /// # Errors
     ///
     /// [`Refusal::Usage`] when the batch is full; [`Refusal::NotNow`] for an `attempt`
-    /// while the app may not attempt.
+    /// while the app may not attempt; [`Refusal::ClaimAlreadySettled`] for an `attempt`
+    /// while this app keeps SETTLED evidence for that claim key within its retention bound.
     pub fn claim(
         &mut self,
         op: ClaimOp,
@@ -931,10 +942,22 @@ impl<'a> ReceiveContext<'a> {
         deadline: ObligationDeadline,
     ) -> Result<(), AppError> {
         self.room()?;
-        if matches!(op.entry().kind, EntryKind::Attempt { .. }) && !self.may_attempt {
-            return Err(
-                Refusal::NotNow("Dispatch spec 12.4: the app makes no attempt now".into()).into(),
-            );
+        if matches!(op.entry().kind, EntryKind::Attempt { .. }) {
+            if !self.may_attempt {
+                return Err(Refusal::NotNow(
+                    "Dispatch spec 12.4: the app makes no attempt now".into(),
+                )
+                .into());
+            }
+            // Judged with the claim views this read took before this entry, not yet committed.
+            let claim_key = op.entry().claim_key;
+            if let Some(bytes) = self.app_get(&claim_key_of(&claim_key))?
+                && decode::<KeptClaim>(&bytes)?
+                    .settled_evidence(Some(deadline), self.evidence_reference)
+                    .is_some()
+            {
+                return Err(Refusal::ClaimAlreadySettled { claim_key }.into());
+            }
         }
         let claim_key = op.entry().claim_key;
         self.writes.ops.push((conditions, op.kind()));

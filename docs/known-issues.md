@@ -76,6 +76,8 @@ A survey or a recovery with the identity key alone reports a service's `503 unav
 
 Before closing the database, await `Service::shutdown` or, if the service has yet to be constructed, `ServiceStore::shutdown`. A service dropped without it keeps the lock until the work it accepted has ended. The lock stops a second process from starting to commit; a commit already sent when a process stops may still land after another takes the lock (`docs/configuration.md`, "Embedding the service").
 
+A protocol's receive step adds claim entries only through `ReceiveContext::claim`. An `Effect` whose `ops` carry an `OpKind::Claim` is stored and passed as `ParkReason::LifecycleOperation`, with `AppEvent::EffectRefused`. Add such an entry with `ReceiveContext::claim`, which refuses an `attempt` while the app may not attempt or while it keeps SETTLED evidence of the claim (Dispatch spec 10.2).
+
 ### Caller changes already on main
 
 #### App and transport integration

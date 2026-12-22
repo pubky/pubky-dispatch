@@ -1996,7 +1996,8 @@ impl App {
                     &fetched,
                     read.tx.pending_local(),
                     read.tx.pending_writes(),
-                );
+                )
+                .with_evidence_reference(self.evidence_reference());
                 let outcome = protocol.receive(&message, &mut cx);
                 (outcome, cx.into_writes())
             };
@@ -2010,14 +2011,22 @@ impl App {
                     self.note_processed(entry, &received, &[], read)?;
                     return Ok(self.dropped(entry.seq, 10, reason));
                 }
-                Outcome::Need(needs) => match self.read_needs(&needs, &mut fetched).await? {
-                    Needs::Read => continue,
-                    Needs::Wait => return Ok(Step::Hold),
-                    Needs::TooMany => {
-                        self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
-                        return Ok(Step::Pass);
+                Outcome::Need(needs) => {
+                    // What the page staged goes first, as for a key fetch, so each claim
+                    // read commits on its own, in a bounded batch, and nothing staged hides
+                    // it or overwrites it at the page's commit.
+                    if entry.stored.is_none() {
+                        self.commit_read(read).await?;
                     }
-                },
+                    match self.read_needs(&needs, &mut fetched).await? {
+                        Needs::Read => continue,
+                        Needs::Wait => return Ok(Step::Hold),
+                        Needs::TooMany => {
+                            self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
+                            return Ok(Step::Pass);
+                        }
+                    }
+                }
                 Outcome::Retry(failure) => {
                     return self.retry_later(entry, &received.plaintext, parked, failure, read);
                 }
@@ -2075,6 +2084,15 @@ impl App {
                 forget,
             } = writes;
             let forget: Vec<String> = forget.into_iter().collect();
+            // A claim entry goes only through `ReceiveContext::claim`, the one path that checks
+            // it before it is signed (the app may attempt, it keeps no SETTLED evidence of the
+            // claim) and keeps its deadline: one the protocol put in its effect directly is
+            // refused below with the lifecycle operations (Dispatch spec 10.2, Dispatch wire
+            // 6.8).
+            let raw_claim = effect
+                .ops
+                .iter()
+                .any(|(_, kind)| matches!(kind, OpKind::Claim(_)));
             if !consume {
                 effect.ops = ops.into_iter().chain(effect.ops).collect();
             }
@@ -2096,11 +2114,12 @@ impl App {
             // carrying one is never sent. Its entry is stored and passed, so the feed goes on,
             // and the protocol told, as for an effect refused for good (Dispatch spec 8.2).
             // Nor is a record of another registered protocol, which the context refuses
-            // already (Dispatch spec 3.3).
+            // already (Dispatch spec 3.3), nor a claim entry not built through the context.
             let foreign = effect.ops.iter().any(|(_, kind)| {
                 matches!(kind, OpKind::RecordPut(put) if self.foreign_put(&owner.name, put).is_some())
             });
             if foreign
+                || raw_claim
                 || super::batch::refuse_lifecycle_ops(effect.ops.iter().map(|(_, kind)| kind))
                     .is_err()
             {
