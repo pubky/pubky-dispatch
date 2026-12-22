@@ -1560,8 +1560,8 @@ impl App {
         if read.restore_paged {
             self.state.restore_page_owed = false;
         }
-        if read.pause.is_some() {
-            self.state.pause = read.pause;
+        if let Some(pause) = read.pause {
+            self.take_pause(pause);
         }
         Ok(())
     }

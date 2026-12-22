@@ -1517,8 +1517,8 @@ async fn test_own_record_only_a_two_step_leave_waits_for_the_delete() {
 }
 
 /// The wallet left behind: a copy restored elsewhere took the renewed certificate, registered
-/// a key and published its record under it. The left one's store, its App ID, when its
-/// certificate expires and what the other copy published.
+/// a key and published its record under it. The left one's App ID, when its certificate
+/// expires, and what the other copy published.
 async fn left_behind_a_renewal(w: &World) -> ([u8; 16], u64, Vec<u8>) {
     let mut old = w.join_publishing("wallet").await;
     let me = old.app_id();
@@ -1539,50 +1539,70 @@ async fn left_behind_a_renewal(w: &World) -> ([u8; 16], u64, Vec<u8>) {
     (me, expires, published)
 }
 
-/// Dispatch spec 3.6, 12.3: a copy left behind whose certificate has expired leaves on its
-/// device, with either mode, and touches neither the other copy's app nor its record.
+/// Dispatch spec 3.6, 12.3: a copy left behind learns of its pause from the leave itself, and
+/// the next immediate leave ends on its device: neither the other copy's app nor its record
+/// is touched.
 #[tokio::test]
-async fn test_own_record_leave_with_an_expired_certificate_keeps_the_other_copys_record() {
-    for mode in [
-        LeaveMode::Immediate(UserConfirmed::new()),
-        LeaveMode::TwoStep,
-    ] {
-        let w = World::new();
-        let (me, expires, published) = left_behind_a_renewal(&w).await;
-        w.clock.set_ms(expires + 1);
-        let mut app = w.load_publishing_on(w.store.clone(), me).await;
-        let report = app.leave(mode).await.unwrap();
-        if mode == LeaveMode::TwoStep {
-            assert_eq!(report, LeaveReport::AwaitingRemoval);
-            // The service wasn't told, so the user may end the wait.
-            app.leave(LeaveMode::Immediate(UserConfirmed::new()))
-                .await
-                .unwrap();
-        }
-        assert!(app.receive_key_numbers().is_empty(), "{mode:?}");
-        assert!(!w.dispatch.app(&me).departed);
-        assert_eq!(w.published(me), Some(published));
-    }
-}
-
-/// The same for one the service doesn't count as current.
-#[tokio::test]
-async fn test_own_record_leave_when_not_current_keeps_the_other_copys_record() {
+async fn test_own_record_leave_of_a_paused_app_ends_on_its_device() {
     let w = World::new();
-    let (me, _, published) = left_behind_a_renewal(&w).await;
-    let mut app = w.load_publishing_on(w.store.clone(), me).await;
-    for path in ["directory", "leave"] {
-        w.dispatch.fail_next(Fault::Error {
-            path: path.into(),
-            code: ErrorCode::NotCurrent,
-            current: json!(null),
-        });
-    }
-    app.leave(LeaveMode::Immediate(UserConfirmed::new()))
+    let (me, expires, published) = left_behind_a_renewal(&w).await;
+    // The service judges the renewed certificate it holds, not the one this copy still has.
+    w.clock.set_ms(expires + 1);
+    let transport = w.dispatch.transport();
+    let env = w
+        .signer
+        .env_with(w.store.clone() as Arc<dyn StateStore>, transport.clone());
+    let mut app = App::load(env, w.protocol.clone(), publishing(), me)
         .await
         .unwrap();
+    let now = LeaveMode::Immediate(UserConfirmed::new());
+    for mode in [now, LeaveMode::TwoStep] {
+        let refused = app.leave(mode).await;
+        assert_eq!(refused, Err(AppError::Refused(Refusal::Paused)));
+    }
+    let requests = transport.requests().len();
+    assert_eq!(app.leave(now).await.unwrap(), LeaveReport::Done);
+    assert_eq!(transport.requests().len(), requests);
     assert!(app.receive_key_numbers().is_empty());
+    assert_eq!(app.finish_leave().await.unwrap(), LeaveReport::Done);
+    drop(app);
+    let loaded = App::load(w.env(), w.protocol.clone(), publishing(), me).await;
+    assert!(matches!(
+        loaded.map(|_| ()),
+        Err(AppError::Refused(Refusal::Left))
+    ));
+    assert!(!w.dispatch.app(&me).departed);
     assert_eq!(w.published(me), Some(published));
+}
+
+/// Dispatch spec 12.3: a service that shows the app no entry and refuses its leave, for an
+/// expired certificate or because it isn't current, doesn't keep it from leaving, with
+/// either mode. A record under a certificate that isn't its own stays.
+#[tokio::test]
+async fn test_own_record_leave_the_service_refuses_keeps_another_copys_record() {
+    let now = LeaveMode::Immediate(UserConfirmed::new());
+    for code in [ErrorCode::CertExpired, ErrorCode::NotCurrent] {
+        for mode in [now, LeaveMode::TwoStep] {
+            let w = World::new();
+            let (me, _, published) = left_behind_a_renewal(&w).await;
+            let mut app = w.load_publishing_on(w.store.clone(), me).await;
+            for path in ["directory", "leave"] {
+                w.dispatch.fail_next(Fault::Error {
+                    path: path.into(),
+                    code,
+                    current: json!(null),
+                });
+            }
+            let report = app.leave(mode).await.unwrap();
+            if mode == LeaveMode::TwoStep {
+                assert_eq!(report, LeaveReport::AwaitingRemoval);
+                // The removal may never come: an immediate leave ends the wait.
+                assert_eq!(app.leave(now).await.unwrap(), LeaveReport::Done);
+            }
+            assert!(app.receive_key_numbers().is_empty(), "{code:?} {mode:?}");
+            assert_eq!(w.published(me), Some(published));
+        }
+    }
 }
 
 /// An app that is the only copy deletes its record and its keys, also with an expired

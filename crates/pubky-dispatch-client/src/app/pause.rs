@@ -26,7 +26,7 @@ use pubky_dispatch_core::records::ReceiveKeyRecord;
 use serde::{Deserialize, Serialize};
 
 use super::events::Duty;
-use super::state::{JoinStep, RegStatus, Tx, key};
+use super::state::{JoinStep, LeaveState, RegStatus, Tx, key};
 use super::{App, AppError, Refusal};
 use crate::client::answers::OwnDirectory;
 
@@ -39,8 +39,9 @@ use super::AppEvent;
 /// Kept until a restore on this device ([`App::restore`]), whose commit deletes it; no other
 /// call ends it. While it stands the app writes nothing to a Dispatch or the Homeserver and
 /// reads no further in its feed: such calls are refused with [`Refusal::Paused`], as are
-/// [`App::may_attempt`], [`App::backup`], [`App::backup_layered`], [`App::leave`] and the end
-/// of reconcile mode. What the app holds stays readable.
+/// [`App::may_attempt`], [`App::backup`], [`App::backup_layered`], a two-step [`App::leave`]
+/// and the end of reconcile mode. An immediate leave only deletes the keys on this device.
+/// What the app holds stays readable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Pause {
@@ -86,8 +87,9 @@ impl App {
 
     /// Put the pause for the registration `n` of the key `kid` in `tx`, with the duty event
     /// that tells it; `at_ms` is the service time it was accepted at, when known. A leave the
-    /// service hasn't answered goes with it: the App ID is the other copy's too. The caller
-    /// commits, and then keeps the pause returned in memory.
+    /// service hasn't answered goes with it: the App ID is the other copy's too. An answered
+    /// one stays, to be finished. The caller commits, and then keeps the pause returned in
+    /// memory ([`App::take_pause`]).
     ///
     /// # Errors
     ///
@@ -112,9 +114,22 @@ impl App {
             seen_at_ms: self.now(),
         };
         tx.put(key::PAUSE, &pause)?;
-        tx.delete(key::LEAVE)?;
+        if self.answered_leave().is_none() {
+            tx.delete(key::LEAVE)?;
+        }
         self.keep_duty(tx, Duty::RegisteredElsewhere { n, at_ms })?;
         Ok(pause)
+    }
+
+    /// Keep in memory what the commit of [`App::put_pause`] put in the store.
+    pub(crate) fn take_pause(&mut self, pause: Pause) {
+        self.state.pause = Some(pause);
+        self.state.leave = self.answered_leave();
+    }
+
+    /// The app's leave, once the service answered it.
+    pub(crate) fn answered_leave(&self) -> Option<LeaveState> {
+        self.state.leave.filter(|leave| leave.left_at_ms.is_some())
     }
 
     /// Pause on `record`, the key another copy registered, committing `tx` with it.
@@ -127,8 +142,7 @@ impl App {
             .put_pause(record.n(), &record.kid(), None, &mut tx)
             .await?;
         self.commit(tx).await?;
-        self.state.pause = Some(pause);
-        self.state.leave = None;
+        self.take_pause(pause);
         Err(Refusal::Paused.into())
     }
 

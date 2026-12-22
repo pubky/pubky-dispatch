@@ -190,17 +190,18 @@ impl App {
                         let mut tx = self.tx()?;
                         tx.delete(&key::receive_key(n))?;
                         self.state.receive_keys.remove(&n);
-                        // The restore's own key is the one registered now: owed until then.
+                        // The restore's own key is the one registered now: owed until then,
+                        // and sent again before the feed is read.
                         if let Some(restore) = self.state.restore.as_mut()
                             && restore.key_open
                         {
-                            restore.own_key_n = None;
+                            restore.own_key_n = Some(next_n);
                             tx.put(key::RESTORE, restore)?;
                             self.state.rotation.due_now = true;
                             tx.put(key::ROTATION, &self.state.rotation)?;
                         }
+                        self.put_new_key(next_n, &mut tx)?;
                         self.commit(tx).await?;
-                        self.new_key(next_n).await?;
                         n = next_n;
                         retried_floor = true;
                         continue;
@@ -648,14 +649,15 @@ impl App {
             };
             // Persist the deferred post-cutoff restore state and `due_now` before calling
             // `register(n)` so `key_registered` finishes the restore atomically in the
-            // registration's own transaction, and a store or network failure during
-            // `register(n)` retries via `maybe_rotate` without ever re-entering the generic
-            // restore branch with `key_current = Some(true)` (Dispatch spec 3.6, 12.4;
-            // Dispatch wire 6.2).
+            // registration's own transaction. After a store or network failure during
+            // `register(n)`, the next read sends the key again before the feed
+            // ([`App::register_restore_key`]), without ever re-entering the generic restore
+            // branch with `key_current = Some(true)` (Dispatch spec 3.6, 12.4; Dispatch wire
+            // 6.2). A key the backup still had to register isn't the restore's own.
             let mut tx = self.tx()?;
             if let Some(state) = self.state.restore.as_mut() {
                 state.key_checked = true;
-                state.own_key_n = None;
+                state.own_key_n = Some(n).filter(|n| *n > state.n_floor);
                 state.key_current = Some(false);
                 tx.put(key::RESTORE, state)?;
             }
@@ -842,7 +844,7 @@ impl App {
             if self.state.alarm.is_some() {
                 return Err(Refusal::Stopped.into());
             }
-            if self.state.leave.is_some_and(|l| l.left_at_ms.is_some()) {
+            if self.answered_leave().is_some() {
                 return Err(Refusal::Left.into());
             }
             // Everything is read and checked into locals first, and memory takes it only
@@ -964,9 +966,8 @@ impl App {
                 None => None,
             };
             self.commit(tx).await?;
-            if pause.is_some() {
-                self.state.pause = pause;
-                self.state.leave = None;
+            if let Some(pause) = pause {
+                self.take_pause(pause);
             }
             self.state.device = device;
             self.state.known_kids.extend(kids);
