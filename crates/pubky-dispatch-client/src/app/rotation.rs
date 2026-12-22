@@ -759,7 +759,7 @@ impl App {
             if self.state.alarm.is_some() {
                 return Err(Refusal::Stopped.into());
             }
-            if self.state.leave.is_some_and(|l| l.left_at_ms.is_some()) {
+            if self.answered_leave().is_some() {
                 return Err(Refusal::Left.into());
             }
             // Everything is read and checked into locals first, and memory takes it only
@@ -881,9 +881,8 @@ impl App {
                 None => None,
             };
             self.commit(tx).await?;
-            if pause.is_some() {
-                self.state.pause = pause;
-                self.state.leave = None;
+            if let Some(pause) = pause {
+                self.take_pause(pause);
             }
             self.state.device = device;
             self.state.known_kids.extend(kids);

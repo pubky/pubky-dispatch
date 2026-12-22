@@ -29,8 +29,8 @@ private func invalid(_ call: () async throws -> Void) async -> Bool {
     }
 }
 
-/// Check the recovery with the key alone, on a new store and in place, and its refusals
-/// (Dispatch spec 12.8).
+/// Check the recovery with the key alone, on a new store and in place, its refusals, and the
+/// provider loss with the key (Dispatch spec 12.6, 12.8).
 func checkKeyRecovery() async {
     var completed = 0
     func verify(_ condition: Bool, _ what: String) {
@@ -41,13 +41,13 @@ func checkKeyRecovery() async {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     do {
         try registerSampleProtocol()
-        let dirs = ["first", "second", "empty"].map { root.appendingPathComponent($0) }
+        let dirs = ["first", "second", "empty", "lost"].map { root.appendingPathComponent($0) }
         for dir in dirs {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
         }
         defer { try? FileManager.default.removeItem(at: root) }
-        let (first, second, empty) = (dirs[0], dirs[1], dirs[2])
+        let (first, second, empty, lost) = (dirs[0], dirs[1], dirs[2], dirs[3])
         let vault = MemoryVault()
         vault.importSeed()
         try await step("key recovery: on a new store, in place, and refused") {
@@ -99,7 +99,29 @@ func checkKeyRecovery() async {
             }
             verify(notSetUp == .notSetUp, "a recovery over the records of an empty store is refused")
         }
-        check(completed == 11, "every key recovery check ran")
+        try await step("key recovery: a provider loss with the key") {
+            let home = MemoryHomeserver()
+            let fixture = try FixtureService(seed: seed(), homeserver: home)
+            let old = try await fixture.createSigner(vault: vault, store: FileStore(lost), origin: service)
+            try await old.resume()
+            let before = try await old.identityDoc()
+            try await signerEnd(old)
+            fixture.loseIdentity()
+
+            let loss = try await fixture.surveyProviderLossWithKey(vault: vault, store: FileStore(lost),
+                                                                   origin: service)
+            let shown = try loss.survey()
+            verify(shown.origin == service && shown.kind == .providerLoss(lost: before?.generation) &&
+                shown.version == before?.version, "the survey shows the generation declared lost")
+            let recovered = try await loss.declare(dropped: [], confirmation: .shownAndConfirmed)
+            let after = try await recovered.identityDoc()
+            verify(try recovered.status() == .signing, "the declared loss ends with a signing install")
+            verify((after?.generation ?? 0) > shown.generation, "at a later generation")
+            let used = await invalid { _ = try loss.survey() }
+            verify(used, "its survey is used once")
+            try await signerEnd(recovered)
+        }
+        check(completed == 15, "every key recovery check ran")
     } catch {
         check(false, "unexpected signer key recovery failure")
     }

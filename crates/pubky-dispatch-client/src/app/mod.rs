@@ -5045,12 +5045,23 @@ impl App {
     /// nothing from the commit that starts the leave on, across a restart too (Dispatch spec
     /// 12.3).
     ///
+    /// A paused app ([`App::pause`]) doesn't leave the identity, since the copy that took over
+    /// goes on under its App ID: [`LeaveMode::Immediate`] deletes the keys on this device, and
+    /// tells neither the service nor the Homeserver.
+    ///
     /// # Errors
     ///
     /// A failed call; the leave is tried again by the next call to `leave`.
+    /// [`Refusal::Paused`] when this call finds that another copy took over, and for
+    /// [`LeaveMode::TwoStep`] on a paused app.
     pub async fn leave(&mut self, mode: LeaveMode) -> Result<LeaveReport, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
+            if self.state.pause.is_some() && matches!(mode, LeaveMode::Immediate(_)) {
+                self.release_put_backs_on_leave().await?;
+                self.destroy_keys().await?;
+                return Ok(LeaveReport::Done);
+            }
             // The App ID is the other copy's too: one left behind doesn't leave with it
             // (Dispatch spec 3.6). Nothing takes a leave back, so it looks each time, however
             // recently the app did.
@@ -5082,11 +5093,11 @@ impl App {
             let Some(leave) = self.state.leave else {
                 return Err(Refusal::NotNow("the app hasn't left".into()).into());
             };
-            if leave.left_at_ms.is_none() {
-                return Err(Refusal::NotNow("the leave hasn't reached the service".into()).into());
-            }
             if leave.keys_deleted_ms.is_some() {
                 return Ok(LeaveReport::Done);
+            }
+            if leave.left_at_ms.is_none() {
+                return Err(Refusal::NotNow("the leave hasn't reached the service".into()).into());
             }
             let now = self.now();
             let seen = match leave.removed_seen_ms {

@@ -7,7 +7,10 @@ import pubky.dispatch.signer.*
 private const val SIGNER_BACKUP = "/priv/pubky-dispatch/v1/signer-backup.json"
 private const val SERVICE = "https://dispatch.example"
 
-/** Check the recovery with the key alone, on a new store and in place, and its refusals (Dispatch spec 12.8). */
+/**
+ * Check the recovery with the key alone, on a new store and in place, its refusals, and the provider
+ * loss with the key (Dispatch spec 12.6, 12.8).
+ */
 suspend fun checkKeyRecovery() {
     var completed = 0
     fun verify(condition: Boolean, what: String) {
@@ -76,7 +79,29 @@ suspend fun checkKeyRecovery() {
                 } == RefusalKind.NOT_SET_UP, "a recovery over the records of an empty store is refused")
             }
         }
-        require(completed == 11, "every key recovery check ran")
+        step("key recovery: a provider loss with the key") {
+            val home = MemoryHomeserver()
+            val lost = Files.createDirectory(root.resolve("lost"))
+            FixtureService(seed(), home).use { service ->
+                val old = service.createSigner(vault, FileStore(lost), SERVICE)
+                old.resume()
+                val before = old.identityDoc()!!
+                signerEnd(old)
+                service.loseIdentity()
+
+                val loss = service.surveyProviderLossWithKey(vault, FileStore(lost), SERVICE)
+                val shown = loss.survey()
+                verify(shown.origin == SERVICE && shown.version == before.version &&
+                    shown.kind == KeyRecoveryKindView.ProviderLoss(before.generation),
+                    "the survey shows the generation declared lost")
+                val recovered = loss.declare(emptyList(), confirmed)
+                verify(recovered.status() == SignerStatus.Signing, "the declared loss ends with a signing install")
+                verify(recovered.identityDoc()!!.generation > shown.generation, "at a later generation")
+                verify(invalid { loss.survey() }, "its survey is used once")
+                signerEnd(recovered)
+            }
+        }
+        require(completed == 15, "every key recovery check ran")
     } finally {
         root.toFile().deleteRecursively()
     }
