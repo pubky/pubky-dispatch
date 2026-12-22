@@ -1029,8 +1029,11 @@ impl Signer {
             Ok((state, flow)) => self.commit(state, Some(flow)).await,
             Err(error @ (SignerError::Refused(_) | SignerError::Alarm(_))) => {
                 let settled = match self.enrollment_settled(&observed, &answer).await {
-                    // A discovery that fails for now hides no alarm.
-                    Err(_) if matches!(error, SignerError::Alarm(_)) => false,
+                    // A discovery the service fails hides no alarm. A failure of the store or
+                    // the key is this install's own, and is told.
+                    Err(SignerError::Dispatch(_)) if matches!(error, SignerError::Alarm(_)) => {
+                        false
+                    }
                     settled => settled?,
                 };
                 Err(if settled {

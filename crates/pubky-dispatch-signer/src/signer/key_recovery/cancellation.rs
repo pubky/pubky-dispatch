@@ -160,7 +160,9 @@ impl Signer {
                 code: ErrorCode::RecoveryRequired,
                 ..
             } => Some(selected.service_key),
-            ClientError::BadServiceSignature { status: 404 | 409 } => None,
+            ClientError::BadServiceSignature {
+                status: 404 | 409 | 503,
+            } => None,
             _ => return Ok(false),
         };
         let now = self.discovery(&selected.origin, pinned).await??;

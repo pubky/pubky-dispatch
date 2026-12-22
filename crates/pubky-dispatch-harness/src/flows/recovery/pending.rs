@@ -555,8 +555,10 @@ async fn test_pending_key_recovery_ends_once_its_account_is_gone_under_a_new_key
 
 /// The service lost the account the pending recovery selected, a provider loss in place took
 /// its mark over, and the service lost that later account too: only its mark is left, so
-/// nothing can answer for the selected one. The holder then declares the provider lost.
-async fn only_a_later_mark(world: &World, at: At, way: Way) -> FlowResult {
+/// nothing can answer for the selected one. With `key_changes`, the service changed its key
+/// before that provider loss, so the selected key signs nothing for the later account. The
+/// holder then declares the provider lost.
+async fn only_a_later_mark(world: &World, at: At, way: Way, key_changes: bool) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let (owner, owned) = Box::pin(set_up(world, &alice)).await?;
@@ -564,6 +566,9 @@ async fn only_a_later_mark(world: &World, at: At, way: Way) -> FlowResult {
     let (owner, env, shown) = Box::pin(pending(world, &alice, owner, owned, at, left)).await?;
     let mut owner = owner.ok_or("the owner is gone")?;
     world.lose_account(ORIGIN, &alice).await?;
+    if key_changes {
+        world.change_service_key(ORIGIN).await?;
+    }
     Box::pin(owner.declare_provider_loss(ORIGIN, confirmed())).await?;
     drop(owner);
     world.lose_account(ORIGIN, &alice).await?;
@@ -579,11 +584,11 @@ async fn only_a_later_mark(world: &World, at: At, way: Way) -> FlowResult {
     Box::pin(signs_at(world, &alice, &mut signer, ORIGIN)).await
 }
 
-async fn check_later_mark(backend: Backend) {
+async fn check_later_mark(backend: Backend, key_changes: bool) {
     for at in [At::NewStore, At::FirstSetup] {
         for way in WAYS {
             let result = Box::pin(crate::run_here(backend, async |world: &World| {
-                Box::pin(only_a_later_mark(world, at, way)).await
+                Box::pin(only_a_later_mark(world, at, way, key_changes)).await
             }))
             .await;
             assert!(
@@ -597,12 +602,17 @@ async fn check_later_mark(backend: Backend) {
 
 #[tokio::test]
 async fn test_pending_key_recovery_ends_where_only_a_later_mark_is_left_scripted() {
-    check_later_mark(Backend::Scripted).await;
+    check_later_mark(Backend::Scripted, false).await;
 }
 
 #[tokio::test]
 async fn test_pending_key_recovery_ends_where_only_a_later_mark_is_left_service() {
-    check_later_mark(Backend::Service).await;
+    check_later_mark(Backend::Service, false).await;
+}
+
+#[tokio::test]
+async fn test_pending_key_recovery_ends_where_only_a_later_mark_is_left_under_a_new_key() {
+    check_later_mark(Backend::Service, true).await;
 }
 
 /// The account the pending recovery selected was erased, and an intermediary answers its
@@ -636,7 +646,7 @@ async fn refused_by_another(world: &World, at: At, way: Way, status: u16) -> Flo
 async fn test_pending_key_recovery_stays_on_a_refusal_its_service_didnt_sign() {
     for at in [At::NewStore, At::FirstSetup] {
         for way in WAYS {
-            for status in [404, 409] {
+            for status in [404, 409, 503] {
                 let result = Box::pin(crate::run_here(Backend::Scripted, async |world: &World| {
                     Box::pin(refused_by_another(world, at, way, status)).await
                 }))
