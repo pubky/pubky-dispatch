@@ -421,6 +421,8 @@ async fn open_native_sqlite<C: StoreCall>(
     // While it waits for its place among the calls, a shutdown of the directory stops it
     // having started nothing, so that shutdown never waits for calls of other stores.
     let waiter = stop.clone();
+    #[cfg(test)]
+    let gate = tests::place_gate(&slot_dir);
     let opened = runtime::run_call_unless(
         async move {
             // Everything before the store opens: the vault reads and the checks. A failure
@@ -481,6 +483,8 @@ async fn open_native_sqlite<C: StoreCall>(
         },
         async move { waiter.asked().await },
     );
+    #[cfg(test)]
+    let opened = runtime::PLACE_GATE.scope(gate, opened);
     opened.await?.ok_or_else(closed)?
 }
 
@@ -841,6 +845,23 @@ mod tests {
             entered.notify_one();
             let _ = release.recv_timeout(Duration::from_secs(30));
         }
+    }
+
+    /// A directory whose next open the tests hold once it has its place among the calls.
+    static PLACE_GATE: Mutex<Option<(PathBuf, runtime::PlaceGate)>> = Mutex::new(None);
+
+    pub(super) fn place_gate(slot: &Path) -> Option<runtime::PlaceGate> {
+        let mut gate = PLACE_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        match gate.as_ref() {
+            Some((dir, _)) if dir == slot => gate.take().map(|(_, gate)| gate),
+            _ => None,
+        }
+    }
+
+    fn gate_place(slot: PathBuf) -> runtime::PlaceGate {
+        let gate = runtime::PlaceGate::default();
+        *PLACE_GATE.lock().unwrap() = Some((slot, gate.clone()));
+        gate
     }
 
     #[cfg(feature = "test-fixtures")]
@@ -2061,43 +2082,10 @@ mod tests {
         let key_vault = Arc::new(TestVault::default());
         let tmp = tempfile::tempdir().unwrap();
 
-        // Another directory with a store, for checkpoints that hold threads in key reads.
-        let busy_dir = tmp.path().join("busy").to_string_lossy().into_owned();
-        let busy_key = Arc::new(TestVault::default());
-        env.create_signer_sqlite(
-            id_vault.boxed(),
-            busy_dir.clone(),
-            busy_key.boxed(),
-            ORIGIN.into(),
-        )
-        .await
-        .unwrap()
-        .shutdown()
-        .await
-        .unwrap();
-        let key = busy_key.held_bytes().unwrap();
-
-        // Four calls of other stores hold every place, and so four threads.
-        let (free_places, held) = tokio::sync::watch::channel(false);
-        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-        let mut holders = Vec::new();
-        for _ in 0..4 {
-            let (mut held, started) = (held.clone(), started.clone());
-            holders.push(tokio::spawn(runtime::run_call(async move {
-                started.send(()).unwrap();
-                let _ = held.wait_for(|released| *released).await;
-            })));
-        }
-        for _ in 0..4 {
-            tokio::time::timeout(Duration::from_secs(60), starts.recv())
-                .await
-                .unwrap();
-        }
-
-        // A create on this directory waits for a place.
+        // A create on this directory, held once it has its place among the calls.
         let dir = tmp.path().join("queued");
         let store_dir = dir.to_string_lossy().into_owned();
-        let slot = StoreSlot::Sqlite(canonicalize_for_slot(&store_dir).unwrap());
+        let (placed, go) = gate_place(canonicalize_for_slot(&store_dir).unwrap());
         let creating = tokio::spawn({
             let env = Arc::clone(&env);
             let (id_vault, key_vault) = (id_vault.boxed(), key_vault.boxed());
@@ -2107,42 +2095,30 @@ mod tests {
                     .await
             }
         });
-        until("the create is registered", || {
-            crate::signer::open_stages(&slot) == 1
-        })
-        .await;
+        tokio::time::timeout(Duration::from_secs(60), placed.notified())
+            .await
+            .expect("the create never got its place");
 
-        // Ten checkpoints of the other directory: six take the free threads in their key
-        // reads, four queue for the threads the four calls hold.
-        let mut releases = Vec::new();
-        let mut entries = Vec::new();
-        let mut checkpoints = Vec::new();
-        for _ in 0..10 {
-            let vault = TestVault::with_bytes(key.clone());
-            let (entered, release) = vault.gate_next_load();
-            releases.push(release);
-            entries.push(entered);
-            checkpoints.push(tokio::spawn(checkpoint_sqlite_store(
-                busy_dir.clone(),
-                vault.boxed(),
-            )));
-        }
-        for entered in &entries[..6] {
-            tokio::time::timeout(Duration::from_secs(60), entered.notified())
-                .await
-                .unwrap();
-        }
-        // The calls end: the create gets a place, and the queued checkpoints take every
-        // thread, so the create waits for one.
-        free_places.send(true).unwrap();
-        for holder in holders {
-            holder.await.unwrap().unwrap();
-        }
-        for entered in &entries[6..] {
-            tokio::time::timeout(Duration::from_secs(60), entered.notified())
-                .await
-                .unwrap();
-        }
+        // Jobs of other work, one for each of the bindings' blocking threads, take a thread
+        // or queue for one. The pool takes jobs in the order they came, so the create's,
+        // which comes later, gets no thread while these are held.
+        let (releases, held): (Vec<_>, Vec<_>) = (0..runtime::BLOCKING_THREADS)
+            .map(|_| std::sync::mpsc::channel::<()>())
+            .unzip();
+        let jobs = runtime::run(move || async move {
+            Ok(held
+                .into_iter()
+                .map(|held| {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = held.recv_timeout(Duration::from_secs(30));
+                    })
+                })
+                .collect::<Vec<_>>())
+        })
+        .await
+        .unwrap();
+        // The create goes on: its work queues for a thread.
+        go.notify_one();
 
         // The shutdown answers at once, and the create stops having made nothing.
         let shut = tokio::time::timeout(
@@ -2159,14 +2135,13 @@ mod tests {
         assert!(key_vault.held_bytes().is_none());
         assert!(!dir.exists());
 
-        for release in releases {
-            release.send(()).unwrap();
-        }
-        for checkpoint in checkpoints {
-            checkpoint.await.unwrap().unwrap();
+        drop(releases);
+        for job in jobs {
+            job.await.unwrap();
         }
         // The create's place was freed: four calls run at once again.
         let (free_places, held) = tokio::sync::watch::channel(false);
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
         let mut holders = Vec::new();
         for _ in 0..4 {
             let (mut held, started) = (held.clone(), started.clone());
@@ -3018,6 +2993,38 @@ mod tests {
         assert!(key_vault.held_bytes().is_none());
         assert_eq!(key_vault.loads.load(SeqCst), 0);
         assert!(!dir.exists());
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_provider_loss_with_key_declares_on_a_new_directory() {
+        let (service, _home, id_vault) = restore_fixture();
+        let key_vault = Arc::new(TestVault::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("new").to_string_lossy().into_owned();
+        let loss = crate::KeyProviderLoss::on_sqlite(
+            [
+                Box::new(service.signer_env_factory()),
+                Box::new(service.signer_env_factory()),
+            ],
+            id_vault.boxed(),
+            dir.clone(),
+            key_vault.boxed(),
+            "https://dispatch.example".into(),
+        )
+        .await
+        .unwrap();
+        let shown = loss.survey().unwrap();
+        assert_eq!(
+            shown.kind,
+            crate::KeyRecoveryKindView::ProviderLoss { lost: None }
+        );
+        let recovered = loss
+            .declare(Vec::new(), crate::UserConfirmation::ShownAndConfirmed)
+            .await
+            .unwrap();
+        assert_eq!(recovered.status().unwrap(), SignerStatus::Signing);
+        shutdown_sqlite_signers(dir).await.unwrap();
     }
 
     /// The host's Homeserver object over `home`, which tells where its last reference went:

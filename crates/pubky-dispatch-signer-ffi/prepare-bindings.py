@@ -27,7 +27,7 @@ PUBLIC = {
 # own methods. A name a build doesn't export is fine here: an object only a fixture build
 # exports is listed too.
 OPAQUE = {
-    "HostSecret", "KeyRecovery", "Keyring", "NewKeyRecovery", "ReviewedApp", "SeenAlert", "Signer",
+    "HostSecret", "KeyProviderLoss", "KeyRecovery", "Keyring", "NewKeyRecovery", "ReviewedApp", "SeenAlert", "Signer",
     "SignerEnvironment",
 }
 # Objects only a fixture build exports.
