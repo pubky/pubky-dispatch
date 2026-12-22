@@ -193,6 +193,55 @@ private func signerClosedCalls(_ root: URL) async throws {
     try await signerFailure(closed, "second shutdown") { try await signer.shutdown() }
 }
 
+// Holds its first write until it is let go, and tells whether that write was left to run.
+private actor HeldHomeserver: HostHomeserver {
+    private let home = MemoryHomeserver()
+    private var released = false
+    private(set) var entered = false
+    private(set) var leftToRun: Bool?
+
+    func release() { released = true }
+
+    func get(path: String, limit: UInt64) async throws -> Data? {
+        try await home.get(path: path, limit: limit)
+    }
+
+    func put(path: String, bytes: Data) async throws {
+        if !entered {
+            entered = true
+            while !released && !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000) }
+            leftToRun = !Task.isCancelled
+        }
+        try await home.put(path: path, bytes: bytes)
+    }
+
+    func delete(path: String) async throws { try await home.delete(path: path) }
+}
+
+// A shutdown stops the signer's call and never cancels the host's: the write goes on to its
+// end, and the next signer resumes over it.
+private func signerLateWrite(_ root: URL) async throws {
+    let vault = signerVault()
+    let home = HeldHomeserver()
+    let service = try FixtureService(seed: seed(), homeserver: home)
+    let signer = try await service.createSigner(vault: vault, store: FileStore(root), origin: signerOrigin)
+    let stopped = Task {
+        try await signerFailure(signerClosedError, "a shutdown stops a call that waits for the Homeserver") {
+            try await signer.resume()
+        }
+    }
+    while await !home.entered { try await Task.sleep(nanoseconds: 5_000_000) }
+    try await signerEnd(signer)
+    try await stopped.value
+    await home.release()
+    while await home.leftToRun == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+    check(await home.leftToRun == true, "a late write is never cancelled")
+    let reopened = try await service.openSigner(vault: vault, store: FileStore(root))
+    try await reopened.resume()
+    check(try reopened.status() == .signing, "resumed after a late write")
+    try await signerEnd(reopened)
+}
+
 // The last handle goes without a shutdown (here, Swift's release of the last reference): the
 // signer is dropped as it is, its hold on the store's records goes with it, and the next open
 // takes them.
@@ -246,9 +295,10 @@ func checkSigner() async {
         try await run("killed", signerKilledOwner)
         try await run("production", signerProduction)
         try await run("closed", signerClosedCalls)
+        try await run("late", signerLateWrite)
         try await run("dropped", signerDropped)
         try await run("lost", signerLostHandle)
-        check(completed == 7, "every signer check ran")
+        check(completed == 8, "every signer check ran")
     } catch {
         check(false, "unexpected signer failure")
     }

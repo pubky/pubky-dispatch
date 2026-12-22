@@ -1,5 +1,6 @@
 //! The signer of one identity, on one install (Dispatch spec 4.3).
 
+use crate::environment::HostEnv;
 use crate::store::{self, HostStore, StoreFailure, blocking_store, store_id};
 use crate::vault::native_keyring;
 use crate::{HostVault, SignerEnvironment, SignerFfiError, runtime};
@@ -619,7 +620,6 @@ pub(crate) enum CallKey {
 
 impl CallKey {
     /// The identity's public key.
-    #[cfg(feature = "sqlite-store")]
     pub(crate) fn public_key(&self) -> [u8; 32] {
         match self {
             Self::Keyring(keyring) => keyring.public_key(),
@@ -752,7 +752,7 @@ impl Opener {
 /// the entry is put in [`OPEN`]: a shutdown through the store from then on finds it. A
 /// failure after the store's records were taken answers once their release has.
 pub(crate) async fn bind_signer<C: StoreCall>(
-    environment: impl FnOnce(StoreHandle) -> SignerEnv,
+    environment: impl FnOnce(StoreHandle) -> HostEnv,
     store: Box<dyn HostStore>,
     vault: Box<dyn HostVault>,
     call: C,
@@ -762,7 +762,7 @@ pub(crate) async fn bind_signer<C: StoreCall>(
 
 /// [`bind_signer`] on a host store already shared.
 pub(crate) async fn bind_on_host<C: StoreCall>(
-    environment: impl FnOnce(StoreHandle) -> SignerEnv,
+    environment: impl FnOnce(StoreHandle) -> HostEnv,
     host: Arc<dyn HostStore>,
     vault: Box<dyn HostVault>,
     call: C,
@@ -788,7 +788,7 @@ pub(crate) async fn bind_on_host<C: StoreCall>(
 /// shutdown drops it at the next wait, and the close wins over an answer ready at the same
 /// time ([`StopAsked::unless_asked`]).
 async fn open_native<C: StoreCall>(
-    env: SignerEnv,
+    env: HostEnv,
     vault: Box<dyn HostVault>,
     mut call: C,
     stop: StopAsked,
@@ -800,7 +800,8 @@ async fn open_native<C: StoreCall>(
                 .call_key(vault)
                 .map_err(|failure| stop.or_closed(failure))?;
             stop.check()?;
-            stop.unless_asked(call.run_with(env, key)).await
+            stop.unless_asked(call.run_with(env.of(key.public_key()), key))
+                .await
         },
         async move { waiter.asked().await },
     );
@@ -879,40 +880,32 @@ pub(crate) fn close_asked_on(slot: &StoreSlot) -> bool {
 #[cfg(all(test, feature = "test-fixtures"))]
 pub(crate) type Closing = StdMutex<Option<std::thread::JoinHandle<Result<(), SignerFfiError>>>>;
 
-/// For a host callback in the tests: an answer that is ready on the same wake as a close of
-/// the signers of `slot`, as a host's answer that arrives with the close would be. At its
-/// first poll this asks for the close through `shutdown`, on a thread of its own, and waits:
-/// the close's wake polls the call again. Polled then, it answers, the close asked already.
-/// The shutdown's thread goes into `closing` as it starts, as the call can be dropped at its
-/// wait.
+/// For a host callback in the tests: an answer that comes with a close of the signers of
+/// `slot`. This asks for the close through `shutdown`, on a thread of its own that goes into
+/// `closing` as it starts, and answers as soon as the close is asked, which is what stops the
+/// signer's call that waits for the answer.
 #[cfg(all(test, feature = "test-fixtures"))]
 pub(crate) async fn answer_with_the_close(
     slot: StoreSlot,
     shutdown: std::pin::Pin<Box<dyn Future<Output = Result<(), SignerFfiError>> + Send>>,
     closing: &Closing,
 ) {
-    let mut shutdown = Some(shutdown);
-    std::future::poll_fn(|_| {
-        if let Some(shutdown) = shutdown.take() {
-            *closing.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some(std::thread::spawn(move || {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|_| SignerFfiError::RuntimeUnavailable)?
-                        .block_on(shutdown)
-                }));
-            return std::task::Poll::Pending;
-        }
-        // Polled before the close is asked, as by a spurious wake, it waits on: the close's
-        // own wake polls it again.
-        if close_asked_on(&slot) {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
-    })
-    .await;
+    let opening = open_signers()
+        .get(&slot)
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.with(|state| matches!(state, State::Opening { .. })))
+        .cloned();
+    *closing.lock().unwrap_or_else(PoisonError::into_inner) = Some(std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| SignerFfiError::RuntimeUnavailable)?
+            .block_on(shutdown)
+    }));
+    if let Some(opening) = opening {
+        StopAsked(opening).asked().await;
+    }
 }
 
 /// Whether a shutdown asked an opening's signer to close (see [`Opening::stop_asked`]).
@@ -1210,7 +1203,8 @@ impl Signer {
     /// From the moment it is called, every call answers as on a closed signer: the call the
     /// signer is running is stopped, and the calls waiting their turn don't run. The step a
     /// stopped call was in may or may not have reached the service: the next open and
-    /// `resume` read the records again and go on from them.
+    /// `resume` read the records again and go on from them. A call to the host's Homeserver or
+    /// for a grant is never cancelled: it goes on to its end, and its answer is dropped.
     ///
     /// It answers the close's failure, else the release's, and the signer is closed either
     /// way; [`SignerFfiError::Closing`] alone means the close is still going on.
@@ -2433,12 +2427,17 @@ mod tests {
             // stopped call was held at, and no other.
             assert_closed(answer(waiting).await);
             assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
-            // That write is still held, and was never let go: the call's own thread dropped
-            // its future where it waited, and the signer was closed and released without it.
+            // That write is still held: the call's own thread stopped waiting for it, and the
+            // signer was closed and released without it.
             assert_eq!(written.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert!(!host.held());
-            // The next signer reads the records again and finishes the step.
+            // The host's write goes on to its end. The next signer reads the records again and
+            // finishes the step, its own write of that file after the late one.
+            gate.release.notify_one();
             enrolls_once(&service, &host).await;
+            let puts = puts.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(puts > 1);
+            assert_eq!(written.load(std::sync::atomic::Ordering::SeqCst), puts);
         }
 
         #[tokio::test]

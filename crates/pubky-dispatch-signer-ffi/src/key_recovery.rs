@@ -7,6 +7,7 @@
 //! handle surveyed, built from it inside the bindings, and the signer refuses it when what it
 //! reads differs (`KeyRecoveryStop::SurveyChanged`).
 
+use crate::environment::HostEnv;
 use crate::signer::{
     Opener, Opening, SignerRef, SignerWork, StoreCall, Surveyed, bind_on_host, settle_after,
 };
@@ -458,7 +459,7 @@ impl HostVault for SharedVault {
 }
 
 /// A signer environment, built around the store once a call has opened it.
-pub(crate) type Environment = Box<dyn FnOnce(StoreHandle) -> SignerEnv + Send + 'static>;
+pub(crate) type Environment = Box<dyn FnOnce(StoreHandle) -> HostEnv + Send + 'static>;
 
 /// The store a survey read, which its recovery takes.
 enum SurveyedStore {

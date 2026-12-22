@@ -547,6 +547,9 @@ fn exports() -> Vec<&'static str> {
             "receive_hand_over",
             "resume_take_over",
             "review",
+            "review_link",
+            "approve_link",
+            "resume_approvals",
             "restore_signer_from_backup",
             "restore_signer_over_unusable",
             "take_over_signing_from_backup",
@@ -568,7 +571,8 @@ fn exports() -> Vec<&'static str> {
 /// An export that needs a signing install backed up through the scripted service first, on a
 /// thread of `stack` bytes; the set-up and the clean-up run out of the measure. Each ends
 /// well: a restore, from the signer backup or over records it proves unusable, a recovery
-/// with the identity key alone, and a review of an app's request.
+/// with the identity key alone, a review of an app's request, and the calls that approve by a
+/// sign-in link.
 #[cfg(feature = "test-fixtures")]
 fn fixture_probe(name: &str, stack: usize) -> Option<()> {
     use crate::restore::tests::{CONFIRMED, DISCARDED, Home, Vault as Seeded, damage, enrolled};
@@ -580,6 +584,10 @@ fn fixture_probe(name: &str, stack: usize) -> Option<()> {
         assert_eq!(signer.status().unwrap(), SignerStatus::Signing);
         block_on(signer.shutdown()).unwrap();
     };
+    if matches!(name, "review_link" | "approve_link" | "resume_approvals") {
+        link_approval_probe(name, stack);
+        return Some(());
+    }
     let home = Home::default();
     let enrolling = home.clone();
     let (service, old, host) = on_thread("set-up", SET_UP_STACK, move || {
@@ -665,6 +673,59 @@ fn fixture_probe(name: &str, stack: usize) -> Option<()> {
         _ => return None,
     }
     Some(())
+}
+
+/// The call `name` of an approval by a sign-in link, which reaches a relay on loopback.
+#[cfg(feature = "test-fixtures")]
+fn link_approval_probe(name: &str, stack: usize) {
+    use crate::restore::tests::{Home, signing};
+    use crate::{FixtureRelay, GrantAnswer, GrantFailure, HostGrants, LinkApprovalOutcome};
+
+    struct Granting;
+    #[async_trait::async_trait]
+    impl HostGrants for Granting {
+        async fn approve_grant(&self, _: String, _: String) -> Result<GrantAnswer, GrantFailure> {
+            Ok(GrantAnswer::Done)
+        }
+    }
+
+    let (relay, signer) = on_thread("set-up", SET_UP_STACK, || {
+        let (_, signer, _) = block_on(signing(&Home::default()));
+        (FixtureRelay::new().unwrap(), signer)
+    });
+    let link = relay.sign_in_link(true).unwrap();
+    let reviewing = signer.clone();
+    let review_stack = if name == "review_link" {
+        stack
+    } else {
+        SET_UP_STACK
+    };
+    let review = on_thread("review_link", review_stack, move || {
+        block_on(reviewing.review_link(link)).unwrap()
+    });
+    if name != "review_link" {
+        // What is left for a resume: the relay refused the claim.
+        let resuming = name == "resume_approvals";
+        relay.refuse_posts(resuming);
+        let approve_stack = if resuming { SET_UP_STACK } else { stack };
+        let outcome = on_thread("approve_link", approve_stack, move || {
+            block_on(review.approve_link(Box::new(Granting))).unwrap()
+        });
+        if resuming {
+            assert_eq!(outcome, LinkApprovalOutcome::Pending);
+            relay.refuse_posts(false);
+            let resuming = signer.clone();
+            let resumed = on_thread(name, stack, move || {
+                block_on(resuming.resume_approvals(Box::new(Granting))).unwrap()
+            });
+            assert_eq!(resumed.approvals[0].outcome, LinkApprovalOutcome::Completed);
+        } else {
+            assert_eq!(outcome, LinkApprovalOutcome::Completed);
+        }
+    }
+    on_thread("set-up", SET_UP_STACK, move || {
+        block_on(signer.shutdown()).unwrap();
+    });
 }
 
 #[cfg(not(feature = "test-fixtures"))]
