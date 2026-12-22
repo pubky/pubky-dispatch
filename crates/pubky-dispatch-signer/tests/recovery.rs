@@ -777,6 +777,62 @@ async fn test_provider_loss_waits_for_a_homeserver_alarm_to_publish() {
 }
 
 #[tokio::test]
+async fn test_provider_loss_sent_again_after_an_alarm_is_kept_after_an_unsigned_answer() {
+    // The new service took the recovery's version, whose publication failed, and then answered
+    // with the lost generation's: the alarm. The Homeserver still holds a version of that
+    // generation, by another install. The recovery's version, sent again once the user
+    // cleared the alarm, gets an answer nobody signed, which shows nothing: it stays the
+    // newest (Dispatch spec 4.3, 12.6 step 1).
+    let world = World::new();
+    let (mut signer, service, _router) = lost_with_an_app(&world, notes()).await;
+    let lost = signer.identity_doc().unwrap().unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.to_owned());
+    let _ = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let recovered = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(service.identity_doc().unwrap().hash(), recovered.hash());
+    let mut body = lost.body().clone();
+    (body.version, body.signer) = (recovered.version() + 1, [7; 16]);
+    let other = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(other.signed()).unwrap());
+    service.fail_next(Fault::Replace {
+        path: "/apps".into(),
+        member: "identity".into(),
+        value: serde_json::json!(lost.signed()),
+    });
+    signer.resume().await.unwrap_err();
+    let alarm = Alert::Rollback {
+        source: pubky_dispatch_signer::Source::Dispatch,
+        version: Some(lost.version()),
+        generation: Some(lost.generation()),
+        high_water_version: recovered.version(),
+    };
+    assert!(signer.alerts().contains(&alarm), "{:?}", signer.alerts());
+    service.fail_next(Fault::ErrorSignedWith {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+        secret: [23; 32],
+    });
+    let cleared = signer.clear_alert(&occurrence(&signer, &alarm)).await;
+    assert!(
+        matches!(
+            cleared,
+            Err(SignerError::Dispatch(
+                pubky_dispatch_client::ClientError::BadServiceSignature { .. }
+            ))
+        ),
+        "{cleared:?}"
+    );
+    let newest = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(newest.hash(), recovered.hash());
+    signer.resume().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert_eq!(world.published().unwrap().hash(), recovered.hash());
+}
+
+#[tokio::test]
 async fn test_provider_loss_writes_a_missing_backup_when_the_homeserver_agrees() {
     // The backup is gone and the lost service can't be asked who signs: the Homeserver's
     // copy names this install at its mark, so the backup is written over, with the alert

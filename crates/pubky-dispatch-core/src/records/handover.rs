@@ -1042,33 +1042,48 @@ pub fn check_restore_copies(
 /// `own_prev`. Then the signer writes nothing and refuses this and every later signing call.
 /// With no such version yet, any other install's backup shows it.
 ///
+/// `own_created` is the creation of the account `own_newest` was accepted at. Within that one
+/// account neither the generation nor the version goes back (Dispatch wire 3.3). Of two accounts
+/// at one service the one created later is the later one, whatever their versions: a service
+/// creates an account of an identity only after the one before is gone (Dispatch wire 7.3,
+/// Table 3), and its versions can start again at 1. Between two services, or without
+/// `own_created`, the generation comes first, as in Dispatch spec 12.8: a provider loss declared
+/// elsewhere can start below the newest version of the generation lost.
+///
 /// The exception is a losing delivery's backup: one that builds on `own_prev` too and isn't
 /// `own_newest` itself, whatever its version. The service accepted this signer's version on
 /// that `prev`, so it accepted no other document there; this signer's write replaces it. A
 /// take-over builds on the version the service held, or a later one, never on `own_prev`.
+/// Two first versions build on none: they name the same account when its origin and its
+/// creation, `own_created` for `own_newest`, are the same.
 pub fn taken_over(
     found: &SignerRecords,
     own_signer: &[u8; 16],
     own_newest: Option<&IdentityDoc>,
     own_prev: Option<[u8; 32]>,
+    own_created: Option<u64>,
 ) -> bool {
     backup_taken_over(
         &found.identity_doc,
         found.prev,
+        found.account_created,
         own_signer,
         own_newest,
         own_prev,
+        own_created,
     )
 }
 
-/// [`taken_over`] for a backup's document `doc` and the `prev` it built on, as a signer keeps
-/// them once it has dropped the records' key.
+/// [`taken_over`] for a backup's document `doc`, the `prev` it built on and its account's
+/// creation `created`, as a signer keeps them once it has dropped the records' key.
 pub fn backup_taken_over(
     doc: &IdentityDoc,
     prev: Option<[u8; 32]>,
+    created: u64,
     own_signer: &[u8; 16],
     own_newest: Option<&IdentityDoc>,
     own_prev: Option<[u8; 32]>,
+    own_created: Option<u64>,
 ) -> bool {
     if &doc.body().signer == own_signer {
         return false;
@@ -1076,8 +1091,22 @@ pub fn backup_taken_over(
     let Some(mark) = own_newest else {
         return true;
     };
-    let losing = prev.is_some() && prev == own_prev && doc.signed() != mark.signed();
-    !losing && doc.version() >= mark.version()
+    // Of the documents that build on none, only version 1 is a first version: a provider
+    // loss's starts a later generation, which the account can still take.
+    let first = |doc: &IdentityDoc| (doc.generation(), doc.version()) == (1, 1);
+    let same_service = doc.inbox().url == mark.inbox().url;
+    let same_base = prev == own_prev
+        && (prev.is_some()
+            || first(doc) && first(mark) && same_service && own_created == Some(created));
+    let losing = same_base && doc.signed() != mark.signed();
+    let past = match own_created.filter(|_| same_service) {
+        Some(own) if own == created => {
+            doc.generation() >= mark.generation() && doc.version() >= mark.version()
+        }
+        Some(own) => created > own,
+        None => (doc.generation(), doc.version()) >= (mark.generation(), mark.version()),
+    };
+    !losing && past
 }
 
 /// Whether a verified backup's document `doc` built on `prev` proves a conflicting hand-over
@@ -1725,32 +1754,62 @@ mod tests {
 
         // At or past this signer's newest version, built on something else: taken over.
         let other = Some([7; 32]);
-        assert!(taken_over(&opened, &[8; 16], Some(&doc(2, &[])), other));
-        assert!(taken_over(&opened, &[8; 16], Some(&held), Some(first_hash)));
+        assert!(taken_over(
+            &opened,
+            &[8; 16],
+            Some(&doc(2, &[])),
+            other,
+            None
+        ));
+        assert!(taken_over(
+            &opened,
+            &[8; 16],
+            Some(&held),
+            Some(first_hash),
+            None
+        ));
         let other_at_mark = doc(3, &[]);
         assert_eq!(other_at_mark.version(), held.version());
         assert_ne!(other_at_mark.signed(), held.signed());
-        assert!(taken_over(&opened, &[8; 16], Some(&other_at_mark), other));
-        assert!(taken_over(&opened, &[8; 16], None, None));
+        assert!(taken_over(
+            &opened,
+            &[8; 16],
+            Some(&other_at_mark),
+            other,
+            None
+        ));
+        assert!(taken_over(&opened, &[8; 16], None, None, None));
         // Built on what this signer's newest version built on, and not that version: a
         // losing delivery's, at its version or past it.
         assert!(!taken_over(
             &opened,
             &[8; 16],
             Some(&other_at_mark),
-            Some(first_hash)
+            Some(first_hash),
+            None
         ));
         assert!(!taken_over(
             &opened,
             &[8; 16],
             Some(&doc(2, &[])),
-            Some(first_hash)
+            Some(first_hash),
+            None
         ));
-        // A backup of a first version builds on nothing: no losing delivery's.
-        assert!(taken_over(&first, &[8; 16], Some(&other_at_mark), None));
         // Behind it, or this signer's own.
-        assert!(!taken_over(&opened, &[8; 16], Some(&doc(4, &[])), other));
-        assert!(!taken_over(&opened, &[1; 16], Some(&doc(2, &[])), other));
+        assert!(!taken_over(
+            &opened,
+            &[8; 16],
+            Some(&doc(4, &[])),
+            other,
+            None
+        ));
+        assert!(!taken_over(
+            &opened,
+            &[1; 16],
+            Some(&doc(2, &[])),
+            other,
+            None
+        ));
         assert!(DeliveryKind::NewVersion.backup_before());
         for kind in [
             DeliveryKind::TakeOver,
@@ -1759,6 +1818,159 @@ mod tests {
         ] {
             assert!(!kind.backup_before());
         }
+    }
+
+    #[test]
+    fn test_backup_of_a_losing_first_version_is_no_take_over() {
+        const CREATED: u64 = 1_700_000_000_000;
+        let first = |signer: [u8; 16], origin: &str| {
+            IdentityBody::first(
+                identity().public(),
+                signer,
+                Inbox::new(origin, [5; 32]),
+                IdentityPolicy::default(),
+            )
+        };
+        let sign = |body| IdentityDoc::sign(&identity(), body).unwrap();
+        let mine = sign(first([1; 16], "https://inbox.example"));
+        let taken = |doc: &IdentityDoc, prev, created| {
+            backup_taken_over(
+                doc,
+                prev,
+                created,
+                &[1; 16],
+                Some(&mine),
+                None,
+                Some(CREATED),
+            )
+        };
+        // The account took this signer's first version, so it took no other one.
+        let theirs = sign(first([8; 16], "https://inbox.example"));
+        assert!(!taken(&theirs, None, CREATED));
+        // Another account's: a later creation at the same service, or another service.
+        assert!(taken(&theirs, None, CREATED + 1));
+        let elsewhere = sign(first([8; 16], "https://elsewhere.example"));
+        assert!(taken(&elsewhere, None, CREATED));
+        // Built on this signer's first version, or after it without a `prev`, as the records
+        // of a recovery in place and a provider loss at the same account keep it.
+        let mut next = first([8; 16], "https://inbox.example");
+        next.version = 2;
+        assert!(taken(&sign(next.clone()), Some(mine.hash()), CREATED));
+        assert!(taken(&sign(next.clone()), None, CREATED));
+        next.generation = 2;
+        next.recovery_from = Some(1);
+        assert!(taken(&sign(next), None, CREATED));
+        // The mark itself, restored from the backup of the install that still signs.
+        assert!(backup_taken_over(
+            &theirs,
+            None,
+            CREATED,
+            &[1; 16],
+            Some(&theirs),
+            None,
+            Some(CREATED)
+        ));
+        // Before this signer has a version, any other install's backup shows it.
+        assert!(backup_taken_over(
+            &theirs, None, CREATED, &[1; 16], None, None, None
+        ));
+    }
+
+    #[test]
+    fn test_backup_from_another_service_is_ordered_by_its_generation_first() {
+        let doc = |signer: u8, origin: &str, generation, version| {
+            let mut body = IdentityBody::first(
+                identity().public(),
+                [signer; 16],
+                Inbox::new(origin, [5; 32]),
+                IdentityPolicy::default(),
+            );
+            (body.generation, body.version) = (generation, version);
+            body.recovery_from = (generation > 1).then(|| generation - 1);
+            IdentityDoc::sign(&identity(), body).unwrap()
+        };
+        let taken = |doc: &IdentityDoc, mark: &IdentityDoc| {
+            backup_taken_over(
+                doc,
+                None,
+                1,
+                &mark.body().signer,
+                Some(mark),
+                Some([7; 32]),
+                Some(1),
+            )
+        };
+        let (lost, next) = ("https://inbox.example", "https://next.example");
+        // A provider loss declared elsewhere, on a copy behind the newest version here: that
+        // install signs on, and this one stops.
+        let (left, started) = (doc(1, lost, 1, 4), doc(8, next, 2, 3));
+        assert!(taken(&started, &left));
+        assert!(!taken(&left, &started));
+        // One service took this version last, whatever generation a losing one names.
+        let refused = doc(8, lost, 2, 3);
+        assert!(!taken(&refused, &left));
+        assert!(taken(&doc(8, lost, 2, 5), &left));
+    }
+
+    #[test]
+    fn test_backup_from_one_service_is_ordered_by_its_account_first() {
+        const HERE: &str = "https://inbox.example";
+        const NEXT: &str = "https://next.example";
+        /// A backup's document, the version it built on and its account's creation.
+        type Backup = (IdentityDoc, Option<[u8; 32]>, u64);
+        let at = |signer: u8, origin: &str, generation, version, prev, created| -> Backup {
+            let mut body = IdentityBody::first(
+                identity().public(),
+                [signer; 16],
+                Inbox::new(origin, [5; 32]),
+                IdentityPolicy::default(),
+            );
+            (body.generation, body.version) = (generation, version);
+            body.recovery_from = (generation > 1).then(|| generation - 1);
+            (IdentityDoc::sign(&identity(), body).unwrap(), prev, created)
+        };
+        let taken = |found: &Backup, mark: &Backup, created| {
+            let ((doc, prev, account), (own, own_prev, _)) = (found, mark);
+            let me = &own.body().signer;
+            backup_taken_over(doc, *prev, *account, me, Some(own), *own_prev, created)
+        };
+        let (base, other) = (Some([6; 32]), Some([7; 32]));
+        // The first is left behind by the second, which signs.
+        let left = |earlier: &Backup, later: &Backup| {
+            assert!(taken(later, earlier, Some(earlier.2)));
+            assert!(!taken(earlier, later, Some(later.2)));
+        };
+        // Erased and set up again: the new account's versions start at 1, those of an
+        // identity that lost a generation before at its first one.
+        left(
+            &at(1, HERE, 1, 10, base, 100),
+            &at(8, HERE, 1, 1, None, 200),
+        );
+        left(
+            &at(1, HERE, 2, 10, base, 100),
+            &at(8, HERE, 1, 3, other, 200),
+        );
+        // The service's store rebuilt: a provider loss declared on a copy behind.
+        left(
+            &at(1, HERE, 1, 10, base, 100),
+            &at(8, HERE, 2, 4, None, 200),
+        );
+        // To another service and back, where the first account is gone: each step from a copy
+        // behind the newest version of the one before.
+        let (first, next) = (at(1, HERE, 1, 10, base, 100), at(8, NEXT, 2, 4, None, 50));
+        let back = at(9, HERE, 3, 3, None, 200);
+        left(&first, &next);
+        left(&next, &back);
+        left(&first, &back);
+        // A recovery in place won against a version of the generation lost that was backed up
+        // and never delivered. Neither of the two is past the other at one account.
+        let (undelivered, recovered) = (at(1, HERE, 1, 4, base, 100), at(8, HERE, 2, 3, None, 100));
+        assert!(!taken(&undelivered, &recovered, Some(100)));
+        assert!(!taken(&recovered, &undelivered, Some(100)));
+        left(&at(1, HERE, 1, 2, other, 100), &recovered);
+        // Without the creation of its own account, the generation comes first.
+        assert!(taken(&recovered, &undelivered, None));
+        assert!(!taken(&undelivered, &recovered, None));
     }
 
     #[test]

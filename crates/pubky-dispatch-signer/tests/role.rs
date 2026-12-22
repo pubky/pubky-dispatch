@@ -1460,6 +1460,141 @@ async fn test_role_with_nothing_published_shows_no_signer() {
     }
 }
 
+/// The install that created the account and was lost before its first version was delivered.
+const LOST: [u8; 16] = [7; 16];
+
+#[tokio::test]
+async fn test_role_delivers_a_first_version_its_install_never_did() {
+    for call in [Call::Own(LOST), Call::TakeOver, Call::Own(OTHER)] {
+        let world = World::new();
+        let created = world.create_staged_account().await;
+        let first = first_version_backup(&world, LOST, created);
+        let store = empty();
+        let restored = call.on(&world, &store).await;
+        if let Call::Own(OTHER) = call {
+            assert_eq!(restored.unwrap_err(), not_named(LOST));
+            assert!(world.sent_docs().is_empty());
+            assert_eq!(snapshot(&world, &store), []);
+            continue;
+        }
+        let mut signer = restored.unwrap().signer;
+        let next = signer.identity_doc().unwrap().unwrap();
+        let sent: Vec<_> = world.sent_docs().iter().map(IdentityDoc::hash).collect();
+        assert_eq!(sent, [first.hash(), next.hash()], "{call:?}");
+        assert_eq!((next.version(), next.generation()), (2, 1), "{call:?}");
+        assert_eq!(signer.alerts(), [], "{call:?}");
+        signs_on(&world, &mut signer).await;
+    }
+}
+
+/// The enrollments sent over `world`'s own transport. Going on with the key alone sends one.
+fn enrollments(world: &World) -> usize {
+    let requests = world.transport.requests();
+    let enroll = |path: &str| path.ends_with("/enroll");
+    requests
+        .iter()
+        .filter(|request| enroll(&request.path_and_query))
+        .count()
+}
+
+#[tokio::test]
+async fn test_role_first_version_loses_to_another_installs() {
+    for call in [Call::Own(LOST), Call::TakeOver] {
+        let world = World::new();
+        let created = world.create_staged_account().await;
+        let theirs = first_version_backup(&world, OTHER, created);
+        let their_backup = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+        first_version_backup(&world, LOST, created);
+        // The other install finishes its first setup before this call's delivery arrives.
+        let (dispatch, homeserver) = (world.dispatch.clone(), world.homeserver.clone());
+        let (delivered, backup) = (theirs.clone(), their_backup.clone());
+        let store = empty();
+        let env = env_with_event(&world, store.clone(), ("PUT", "/identity", 1), move || {
+            dispatch.deliver_identity(&delivered).unwrap();
+            let published = serde_json::to_vec(delivered.signed()).unwrap();
+            homeserver.set(IDENTITY_PATH, published);
+            homeserver.set(SIGNER_BACKUP_PATH, backup);
+        });
+        let refused = call.with(&world, env).await.unwrap_err();
+        assert_eq!(refused, not_named(OTHER), "{call:?}");
+        let signer = Signer::open(world.env(store.clone()), world.keyring())
+            .await
+            .unwrap();
+        let managed = Alert::ManagedByOtherInstall { install: OTHER };
+        assert_eq!(signer.alerts(), [managed], "{call:?}");
+        drop(signer);
+        // The app's own call leaves the role there on every try; the user's takes it from the
+        // winner's backup.
+        let refused = Call::Own(LOST).on(&world, &store).await.unwrap_err();
+        assert_eq!(refused, not_named(OTHER), "{call:?}");
+        assert_eq!(world.published().unwrap().hash(), theirs.hash());
+        assert_eq!(
+            world.homeserver.file(SIGNER_BACKUP_PATH),
+            Some(their_backup)
+        );
+        let enrolled = enrollments(&world);
+        let mut signer = Call::TakeOver.on(&world, &store).await.unwrap().signer;
+        assert_eq!(enrollments(&world), enrolled, "from the backup");
+        let next = signer.identity_doc().unwrap().unwrap();
+        assert_eq!((next.version(), next.generation()), (2, 1), "{call:?}");
+        assert_eq!(signer.alerts(), [], "{call:?}");
+        signs_on(&world, &mut signer).await;
+    }
+}
+
+#[tokio::test]
+async fn test_role_unfinished_setup_with_nothing_left_goes_on_with_create() {
+    let refused_with = |stop: KeyRecoveryStop| SignerError::Refused(Refusal::KeyRecovery(stop));
+    for call in [Call::Own(LOST), Call::TakeOver] {
+        for account_found in [true, false] {
+            let world = World::new();
+            let created = world.create_staged_account().await;
+            let store = empty();
+            // Only an install that found the account knows its service.
+            let stop = if account_found {
+                first_version_backup(&world, LOST, created);
+                let env = world.env(store.clone());
+                let mut found = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    found.resume().await,
+                    Err(Refusal::FirstAccountPresent.into())
+                );
+                remove(&world, SIGNER_BACKUP_PATH);
+                KeyRecoveryStop::NotServing
+            } else {
+                KeyRecoveryStop::NoCopy
+            };
+            let records = snapshot(&world, &store);
+            for _ in 0..2 {
+                let refused = call.on(&world, &store).await.unwrap_err();
+                assert_eq!(refused, refused_with(stop), "{call:?}");
+                assert_eq!(snapshot(&world, &store), records, "{call:?}");
+            }
+            let surveyed = Signer::survey_key_recovery_new_at(
+                world.env(empty()),
+                world.keyring(),
+                DISPATCH_ORIGIN,
+            )
+            .await;
+            assert_eq!(
+                surveyed.unwrap_err(),
+                refused_with(KeyRecoveryStop::NotServing)
+            );
+            let env = world.env(empty());
+            let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+                .await
+                .unwrap();
+            signer.resume().await.unwrap();
+            let first = signer.identity_doc().unwrap().unwrap();
+            assert_eq!(first.version(), 1, "{call:?}");
+            assert_eq!(signer.alerts(), [], "{call:?}");
+            signs_on(&world, &mut signer).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_role_running_signer_behind_its_records_is_closed_first() {
     // A signer that runs and finds its records behind stops, and no call restores under it.
