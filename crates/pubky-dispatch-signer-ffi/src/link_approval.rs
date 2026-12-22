@@ -73,7 +73,8 @@ pub enum LinkApprovalOutcome {
     /// checks in the app, and signs in from it again if it isn't connected.
     Unconfirmed,
     /// The approval ended without a grant: its hour is over, the app was cut off, the terms
-    /// changed or the relay can't take the claim. The user signs in from the app again.
+    /// changed, an alarm holds back a claim that may be on the relay, or the relay can't take
+    /// the claim. The user signs in from the app again.
     Dropped,
 }
 
@@ -116,7 +117,7 @@ impl From<ResumedApproval> for ResumedApprovalView {
 #[derive(uniffi::Record)]
 pub struct ResumedApprovalsView {
     /// The approvals it found unfinished. One without a known grant outcome is reported by
-    /// each call until its hour is over.
+    /// each call until its hour is over or the app is revoked.
     pub approvals: Vec<ResumedApprovalView>,
     /// What the periodic work left, as [`Signer::run_due`] answers it. `None` when it failed.
     pub due: Option<RunDueView>,
@@ -200,7 +201,7 @@ impl Signer {
     ///
     /// It asks the user nothing, and never restores this install or takes the signer's role
     /// over: on an install that isn't the signer it answers [`SignerFfiError::NotNamed`], and
-    /// nothing is sent. `grants` makes the grants still to be made, and is let go when the call
+    /// no approval is sent or kept. `grants` makes the grants still to be made, and is let go when the call
     /// and the last grant it asked for have ended. A signer call, which waits its turn behind the
     /// call the signer is running: never awaited from inside a host callback of this signer,
     /// `grants` included
@@ -226,9 +227,12 @@ impl ReviewedApp {
     /// `grants` make the grant (Dispatch spec 12.1, Dispatch wire 3.10.1). The review must come
     /// from [`Signer::review_link`]: one of [`Signer::review`] has no link and is refused.
     ///
-    /// The approval is saved before its first effect. A refused one isn't kept. After any other
-    /// error, or a call that was cut off, [`Signer::resume_approvals`] continues what was
-    /// saved. The same link approved again continues its one approval.
+    /// The approval is saved before its first effect. One that is refused, or made on an
+    /// install that isn't the signer, isn't kept. Any other failure on the way answers
+    /// [`LinkApprovalOutcome::Pending`], but for the store's own: after that, or a call that
+    /// was cut off, [`Signer::resume_approvals`] continues what was saved. After
+    /// [`SignerFfiError::HandedOver`] nothing is left to continue. The same link approved again
+    /// continues its one approval, and once its grant was attempted answers how it ended.
     ///
     /// Consumes this handle's review once the call enters its signer's turn, as
     /// [`Self::approve`] does. A call of its signer, which waits its turn behind the call the
