@@ -98,7 +98,9 @@ impl Signer {
     ///
     /// The original enrollment error unless its pinned service authenticates a changed or
     /// expired binding. [`KeyRecoveryStop::SurveyChanged`] when the confirmed authority changed.
-    /// A refusal before committing the restore keeps the original creation.
+    /// A refusal before committing the restore keeps the original creation, which waits for
+    /// the restore ([`crate::Alert::FirstEnrollmentHeld`]) once the identity is known to be
+    /// set up elsewhere.
     pub async fn restore_first_enrollment(
         &mut self,
         shown: &FirstEnrollmentRestore,
@@ -116,11 +118,17 @@ impl Signer {
         }
         match Box::pin(self.enroll(origin, original.signed(), original.body().policy)).await {
             Ok(()) => return Box::pin(self.resume()).await,
-            Err(SignerError::Dispatch(error))
-                if answers_binding(&error, "changed") || answers_binding(&error, "expired") => {}
+            Err(SignerError::Dispatch(error)) if answers_binding(&error, "changed") => {
+                self.keep_first_enrollment_held().await?;
+            }
+            Err(SignerError::Dispatch(error)) if answers_binding(&error, "expired") => {}
             Err(error) => return Err(error),
         }
         let (current, plan, backup) = Box::pin(self.serving_first_account(&original)).await?;
+        // After `expired`, this account is what shows the identity set up elsewhere.
+        if !self.first_enrollment_held() {
+            self.keep_first_enrollment_held().await?;
+        }
         if current != *shown {
             return Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into());
         }

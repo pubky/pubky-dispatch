@@ -1829,12 +1829,17 @@ impl Signer {
         !self.first_enrollment_held() && self.flow.as_ref().is_some_and(Flow::blocks_restore)
     }
 
-    /// Keep the pending first creation, and wait for the user to restore the signer
-    /// (Dispatch account binding 3).
-    async fn hold_first_enrollment(&mut self) -> Result<()> {
+    /// Keep the pending first creation, and send it no more until the user restored the
+    /// signer (Dispatch account binding 3).
+    async fn keep_first_enrollment_held(&mut self) -> Result<()> {
         let mut state = self.state.clone();
         state.alert(Alert::FirstEnrollmentHeld);
-        self.commit(state, self.flow.clone()).await?;
+        self.commit(state, self.flow.clone()).await
+    }
+
+    /// [`Signer::keep_first_enrollment_held`], and refuse the call that found it.
+    async fn hold_first_enrollment(&mut self) -> Result<()> {
+        self.keep_first_enrollment_held().await?;
         Err(Refusal::FirstEnrollmentHeld.into())
     }
 

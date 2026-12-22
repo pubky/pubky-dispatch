@@ -388,7 +388,18 @@ async fn restore_changed_creation(world: &World, backup: bool, expired: bool) ->
         Box::pin(first.restore_first_enrollment(&old, &[], confirm())).await,
         Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into())
     );
-    assert_eq!(store.scan(&ns, b"", None, 64)?, pending);
+    // The creation is kept, and nothing but the user's restore sends it again.
+    assert_eq!(first.first_enrollment_origin()?, Some(ORIGIN));
+    drop(first);
+    let mut first = Signer::open(env.clone(), world.keyring(&alice)?).await?;
+    assert_eq!(first.status(), SignerStatus::FirstEnrollmentHeld);
+    let sent = world.enrollments_sent();
+    assert_eq!(
+        Box::pin(first.resume()).await,
+        Err(Refusal::FirstEnrollmentHeld.into())
+    );
+    assert_eq!(world.enrollments_sent(), sent);
+    let pending = store.scan(&ns, b"", None, 64)?;
     let shown = first.survey_first_enrollment_restore(ORIGIN).await?;
     assert!(first.identity_doc()?.is_none());
     assert_eq!(shown.identity_doc.signed(), predecessor.signed());
