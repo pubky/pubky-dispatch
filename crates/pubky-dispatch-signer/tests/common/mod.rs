@@ -15,14 +15,14 @@ use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, MockTransport};
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::records::{
-    AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH,
-    SignerBackup, SignerRecords, app_record_path,
+    AppCert, AppRecord, AppRecordBody, AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH,
+    IdentityDoc, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords, app_record_path,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
     AddOutcome, Alert, AlertOccurrence, GrantPath, Homeserver, IdentityKeyring, IdentitySecret,
-    Protocol, Protocols, ScopeDef, SecretVault, Signer, SignerEnv, VaultError,
+    Protocol, Protocols, ScopeDef, SecretVault, Signer, SignerEnv, SignerStatus, VaultError,
 };
 
 pub const SECRET: [u8; 32] = [11; 32];
@@ -655,4 +655,93 @@ pub fn occurrence(signer: &Signer, alert: &Alert) -> AlertOccurrence {
             number: u64::MAX,
             alert: alert.clone(),
         })
+}
+
+/// `app` publishes its record, carrying `cert`, on the Homeserver (Dispatch spec 4.2).
+pub fn publish_record(world: &World, app: &App, cert: &AppCert) {
+    let record =
+        AppRecord::sign(&app.keys, AppRecordBody::new(cert, Vec::new(), START_MS)).unwrap();
+    world.homeserver.set(
+        &app_record_path(&app.keys.app_id_bytes()),
+        serde_json::to_vec(record.signed()).unwrap(),
+    );
+}
+
+/// An app holding `notes`, approved and joined, its record published, with its certificate.
+pub async fn joined(world: &World, signer: &mut Signer, seed: u8) -> (App, AppCert) {
+    let app = App::with_keys(
+        AppKeys::from_secrets([seed; 32], [seed.wrapping_add(1); 32]),
+        &["notes", "notes_sync"],
+        None,
+        [seed; 32],
+    );
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let approved = signer.approve(review).await.unwrap();
+    signer.claim_delivered(&approved.request).await.unwrap();
+    let cert = world.join(&app, &approved);
+    publish_record(world, &app, &cert);
+    (app, cert)
+}
+
+/// The version `signer` delivered last names it, at the Dispatch and on the Homeserver, and
+/// it signs on: a later ordinary version is delivered and published.
+pub async fn signs_on(world: &World, signer: &mut Signer) {
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(doc.body().signer, signer.install_id());
+    assert_eq!(
+        world.dispatch.identity_doc().unwrap().signed(),
+        doc.signed()
+    );
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let later = signer.set_record_max_age(Some(3_600)).await.unwrap();
+    assert_eq!(later.version(), doc.version() + 1);
+    assert_eq!(world.published().unwrap().signed(), later.signed());
+    assert_eq!(world.backup().identity_doc().signed(), later.signed());
+}
+
+/// The env of `store` at a service that changed its key: the new current key answers successful
+/// enrollments, while this account remains served under the previous key (Dispatch spec 12.5,
+/// Dispatch wire 3.7).
+pub fn env_answering_enrollments_with_a_new_key(
+    world: &World,
+    store: Arc<dyn StateStore>,
+) -> SignerEnv {
+    use pubky_dispatch_client::client::SentRequest;
+    use pubky_dispatch_client::transport::{Header, Response};
+    use pubky_dispatch_core::enc::b64;
+    use pubky_dispatch_core::http::{ResponseParts, header, sign_response};
+    use pubky_dispatch_core::records::EnrollmentAnswer;
+
+    let dispatch = world.dispatch.clone();
+    let current = IdentityKey::from_secret([82; 32]);
+    let mut env = world.env(store);
+    env.transport = Arc::new(MockTransport::with_handler(move |request| {
+        let response = dispatch.handle(request)?;
+        if request.path_and_query != "/v1/enroll" || response.status != 200 {
+            return Ok(response);
+        }
+        let mut answer = EnrollmentAnswer::from_json(&response.body).unwrap();
+        answer.service_key = current.public();
+        let body = answer.to_json().unwrap();
+        let time = response.header(header::SERVER_TIME).unwrap();
+        let signature = sign_response(
+            &current,
+            &ResponseParts {
+                status: 200,
+                request: SentRequest::of(request).received(true),
+                server_time: time,
+                head: None,
+                body: &body,
+            },
+        );
+        Ok(Response {
+            status: 200,
+            headers: vec![
+                Header::new(header::SERVER_TIME, time),
+                Header::new(header::SERVICE_SIGNATURE, &b64(&signature)),
+            ],
+            body,
+        })
+    }));
+    env
 }

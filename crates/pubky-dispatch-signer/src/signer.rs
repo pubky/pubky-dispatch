@@ -63,6 +63,7 @@ mod recovery;
 mod renewal;
 mod restore;
 mod revocation;
+mod role;
 mod takeover;
 #[cfg(test)]
 mod vector_cases;
@@ -81,6 +82,7 @@ pub use key_recovery::{
 pub use renewal::{CertChange, RunDue};
 pub use restore::RecordsDiscarded;
 pub use revocation::UserConfirmed;
+pub use role::RestoredSigner;
 pub use takeover::ReceivingApp;
 
 /// What the signer works with, from the host.

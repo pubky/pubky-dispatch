@@ -254,6 +254,12 @@ impl KeyRecoveryConfirmed {
     /// user's action that started a restore confirms it ([`KeyRecoveryConfirmed`]).
     #[must_use]
     pub fn shown_and_confirmed(survey: &KeyRecoverySurvey, dropped: &[[u8; 16]]) -> Self {
+        Self::of(survey, dropped)
+    }
+
+    /// The confirmation bound to `survey`, also where the user's own action gives it with no
+    /// survey shown ([`UserConfirmed::by_own_action`]).
+    pub(super) fn of(survey: &KeyRecoverySurvey, dropped: &[[u8; 16]]) -> Self {
         Self {
             digest: survey.digest,
             shown: survey.carried.clone(),
@@ -736,7 +742,8 @@ impl Signer {
         // backup and the Homeserver's copy.
         let answer = plan.answer.clone();
         let read = Some(plan.published.clone());
-        let restored = Box::pin(self.restore_from_copy(view, answer, local, None, read)).await?;
+        let restored =
+            Box::pin(self.restore_from_copy(view, answer, local, None, read, None)).await?;
         if self.state.revoking.is_empty() {
             return Ok(Some(restored));
         }

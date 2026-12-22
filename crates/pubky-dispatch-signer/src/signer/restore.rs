@@ -748,7 +748,7 @@ impl Signer {
             };
         }
         let mut signer = Self::restore_target(env, keyring, store)?;
-        match (signer.restore_records(None, key.is_some()).await, key) {
+        match (signer.restore_records(None, key.is_some(), None).await, key) {
             (Err(error), Some(key)) if backup_refused(&error) => {
                 Box::pin(signer.recover_with_key(Found::Fresh(None), key)).await?;
             }
@@ -831,7 +831,7 @@ impl Signer {
             }) {
             Box::pin(signer.repair_alarmed_account(state)).await
         } else {
-            Box::pin(signer.restore_records(Some(local), confirmed.0.is_some()))
+            Box::pin(signer.restore_records(Some(local), confirmed.0.is_some(), None))
                 .await
                 .map(drop)
         };
@@ -1083,7 +1083,10 @@ impl Signer {
             self.flow.as_ref().is_some_and(Flow::blocks_restore),
         )?;
         let local = RestoreLocal::intact(self.state.clone())?;
-        match (self.restore_records(Some(local), key.is_some()).await, key) {
+        match (
+            self.restore_records(Some(local), key.is_some(), None).await,
+            key,
+        ) {
             (Err(error), Some(key)) if backup_refused(&error) => {
                 Box::pin(self.recover_with_key(Found::InPlace, key)).await
             }
@@ -1098,10 +1101,14 @@ impl Signer {
     /// service or key than the newest copy the install reads, as a backup from before a move
     /// does. The service that copy names failing for now fails the recovery too: that error
     /// is returned, and the restore tried again.
-    async fn restore_records(
+    ///
+    /// With `own`, the version restored must name that install or this one
+    /// ([`Signer::check_own`]).
+    pub(super) async fn restore_records(
         &mut self,
         local: Option<RestoreLocal>,
         key_confirmed: bool,
+        own: Option<[u8; 16]>,
     ) -> Result<IdentityDoc> {
         let identity = self.state.identity;
         let bytes = self
@@ -1174,7 +1181,7 @@ impl Signer {
                 return Err(error.into());
             }
         };
-        Box::pin(self.restore_from_copy(view, answer, local, serving, read)).await
+        Box::pin(self.restore_from_copy(view, answer, local, serving, read, own)).await
     }
 
     /// Restore the opened backup against the answer authenticated for its original account.
@@ -1185,6 +1192,7 @@ impl Signer {
         mut local: Option<RestoreLocal>,
         serving: Option<[u8; 32]>,
         read: Option<Option<IdentityDoc>>,
+        own: Option<[u8; 16]>,
     ) -> Result<IdentityDoc> {
         let identity = self.state.identity;
         let doc = view.identity_doc.clone();
@@ -1201,6 +1209,9 @@ impl Signer {
         let (first, verified) = self
             .check_restore(&view, answer.identity.as_ref(), local.as_ref(), read)
             .await?;
+        // Only now, as the backup of a delivery that lost can name any install: this is the
+        // version the next one builds on, which the Dispatch takes only while it holds it.
+        self.check_own(own, doc.body().signer)?;
         let restored = (view.revoked_apps.clone(), view.pending_distrust.clone());
         let (view, kept_earlier) =
             self.keeping_verified_removals(view, local.as_ref(), verified.and(served));

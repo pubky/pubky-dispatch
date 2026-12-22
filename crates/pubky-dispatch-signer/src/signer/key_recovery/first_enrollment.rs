@@ -129,7 +129,8 @@ impl Signer {
             let local = RestoreLocal::intact(self.state.clone())?;
             // The Homeserver's copy as this call read and verified it, not read again.
             let read = Some(published);
-            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None, read)).await?;
+            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None, read, None))
+                .await?;
         } else {
             let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&current.recovery, dropped);
             let marks = marks_of(&self.state)?;

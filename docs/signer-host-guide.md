@@ -304,6 +304,13 @@ Whoever holds the identity key can always take over: never hide that action.
 - the survey is still read and still bound to what is signed: at `KeyRecoveryStop::SurveyChanged` the host surveys again;
 - unusable records, a provider loss, a hand-over, an erasure and a revocation keep their own confirmations, and dropping a listed app stays the user's choice.
 
+**One call for each.** In Rust, two calls do all of this, on an empty store and on this install's own records, with any open signer for the identity closed first (`Signer::close`):
+
+- `Signer::restore_own(env, keyring, signer_id, UserConfirmed::by_own_action())`, with the remembered ID, is the one the app makes by itself. It checks the ID against the version it builds on, and answers `SignerError::NotNamed` when another install signs, one that took over during the call included. Then offer the take-over.
+- `Signer::take_over_signing(env, keyring, UserConfirmed::by_own_action())` is the one the user starts. It takes over from whichever install signs.
+
+Both return a `RestoredSigner`: the open `signer`, whose `install_id()` the host saves at once, and `cut_off`, the apps to show as needing approval again. Both go on with the key alone within the limits above, and finish what a stopped call left. After a failure, make the same call again, with the ID remembered before. Show the apps cut off as soon as a call returns them: once they are removed, no later call names them, also when the call that removed them stopped before it returned. The Kotlin and Swift bindings don't have these two calls: a host there takes the steps above itself.
+
 | The case | How the host learns of it | What the user needs to know | What to do | What not to do |
 |---|---|---|---|---|
 | A new device of the same identity | `Signer::restore_new(env, keyring, confirmed)` with the key from the user's backup | nothing when the newest `identity.json` names the remembered signer ID; otherwise that another app or device manages the identity and stops signing if this one takes over | with the remembered ID named, call it as part of the user's own restore or sign-in, with no separate question; otherwise call it only when the user starts the take-over. Save `install_id()` once it returns | do not restore by itself when another ID is named or none is remembered; do not hide the take-over |
@@ -490,6 +497,7 @@ For a declaration with the identity key alone, follow [the survey and confirmati
 
 ### 3.10 Restore
 
+- [ ] In Rust, makes the calls 2.13 gives under "One call for each": `Signer::restore_own` by itself, with the remembered signer ID, and `Signer::take_over_signing` only when the user starts it; then saves `install_id()` and shows the apps in `cut_off`. The items below on the ID and the key alone are for a host that takes the steps itself.
 - [ ] Compares the signer ID in the app's own backup with the `signer` of the newest `identity.json` (2.13).
 - [ ] With the same ID, restores as part of the user's own restore of the app or sign-in, with no separate question.
 - [ ] With another ID, or none remembered or readable: restores nothing by itself; says that another app or device manages the identity, and offers the take-over, which it never hides. Confirmed by the user: starting it.

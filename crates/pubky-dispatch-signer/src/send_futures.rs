@@ -39,6 +39,17 @@ fn signer_futures_are_send(
     is_send(Signer::create(env.clone(), keyring(), origin));
     is_send(Signer::open(env.clone(), keyring()));
     is_send(Signer::restore_new(env.clone(), keyring(), confirmed()));
+    is_send(Signer::restore_own(
+        env.clone(),
+        keyring(),
+        [0; 16],
+        UserConfirmed::by_own_action(),
+    ));
+    is_send(Signer::take_over_signing(
+        env.clone(),
+        keyring(),
+        UserConfirmed::by_own_action(),
+    ));
     is_send(Signer::restore_over_unusable(
         env.clone(),
         keyring(),

@@ -58,6 +58,15 @@ impl UserConfirmed {
     pub fn shown_and_confirmed() -> Self {
         Self(())
     }
+
+    /// Made by the host for [`Signer::restore_own`] once the user restored the app or signed
+    /// in to the identity in it, and for [`Signer::take_over_signing`] once the user started
+    /// it. That action confirms what the call does, a recovery with the key alone included,
+    /// with no separate question (Dispatch spec 12.8).
+    #[must_use]
+    pub fn by_own_action() -> Self {
+        Self(())
+    }
 }
 
 impl Signer {
@@ -249,6 +258,22 @@ impl Signer {
         Ok((true, failures))
     }
 
+    /// The apps the newest version lists with a certificate this install doesn't hold: those a
+    /// recovery with the key alone found no copy of, until the version after it removes them.
+    pub(super) fn unheld_apps(&self) -> Result<Vec<[u8; 16]>> {
+        let Some(newest) = self.state.newest_doc()? else {
+            return Ok(Vec::new());
+        };
+        let held = self.held_certs()?;
+        Ok(newest
+            .body()
+            .apps
+            .iter()
+            .filter(|listed| !held.iter().any(|cert| cert.hash() == listed.cert))
+            .map(|listed| listed.app_id)
+            .collect())
+    }
+
     /// The version after a recovery with the key alone that drops every certificate this
     /// install doesn't hold (Dispatch spec 12.8): the apps listed with one are revoked at the
     /// Dispatch, as the recovery asked, and removed with the rotation every removal makes, with
@@ -260,14 +285,7 @@ impl Signer {
     pub(super) async fn remove_unheld(&mut self) -> Result<()> {
         let failures = self.revoke_at_dispatch().await?;
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
-        let held = self.held_certs()?;
-        let unheld: Vec<[u8; 16]> = newest
-            .body()
-            .apps
-            .iter()
-            .filter(|listed| !held.iter().any(|cert| cert.hash() == listed.cert))
-            .map(|listed| listed.app_id)
-            .collect();
+        let unheld = self.unheld_apps()?;
         if let Some((_, error)) = failures.into_iter().find(|(app, _)| unheld.contains(app)) {
             return Err(error);
         }
