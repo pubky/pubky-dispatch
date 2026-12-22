@@ -3869,7 +3869,7 @@ impl App {
         // The message is in the outbox: the own Dispatch not answering the look keeps it
         // there, whatever it said, as nothing of the message was tried yet.
         match self.check_own_key().await {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(error) if is_local(&error) => return Err(error),
             Err(error) => return Ok(Delivered::Tried(Tried::Queued(diagnostic(&error)))),
         }

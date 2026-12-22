@@ -39,7 +39,7 @@
 //! of a protocol's format is an input of one of the Dispatch's, now or later.
 
 use pubky_dispatch_core::labels::is_dispatch_label;
-use pubky_dispatch_core::records::{AppRecord, app_record_path};
+use pubky_dispatch_core::records::{AppRecord, app_record_path, is_renewal};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::time::MAX_TIME_MS;
 use serde::{Deserialize, Serialize};
@@ -135,7 +135,9 @@ pub enum Publication {
     /// then. Also what a publication answers inside the app before the first read after a
     /// restore, or while a read left the record the Dispatch holds unread
     /// ([`super::RecordBaseCause`]): nothing is written then, and [`App::publish_record`]
-    /// itself is refused.
+    /// itself is refused. And while, after a load or a provider loss, the Dispatch doesn't
+    /// show the app its own directory entry, as with an expired certificate: another copy of
+    /// the app may have taken over (Dispatch spec 3.6).
     AwaitingRead,
 }
 
@@ -1174,7 +1176,8 @@ impl App {
     /// copy differs from it (Dispatch spec 4.2, wire 3.2 "Deliver, then publish"). The copy
     /// is read first: one that is the record already settles what is owed, and one with a
     /// later `updated_at`, as after a restore from an older backup, is never written over
-    /// ([`Publication::Superseded`]). A newer unresolved local choice defers the older
+    /// ([`Publication::Superseded`]), nor is one under another certificate than the app's own
+    /// ([`App::shows_other_cert`]). A newer unresolved local choice defers the older
     /// accepted copy ([`Publication::AwaitingRecord`]), without failing the read that can
     /// settle that choice. With nothing owed the copy is read at most once per
     /// [`PUBLISHED_CHECK_MS`], unless `check`. Nothing is published once the app has begun
@@ -1246,14 +1249,19 @@ impl App {
             }
             _ if awaiting_record => return Ok(Publication::AwaitingRecord),
             Some(held) if held == bytes => Publication::Published,
+            Some(held) if self.shows_other_cert(&held) => Publication::Superseded,
             None if self.state.device.multi_device && !current => {
                 self.owe_publication(&record).await?;
                 return Ok(Publication::AwaitingRead);
             }
             _ => {
-                // A copy left behind doesn't write over the record of the one that took over
-                // (Dispatch spec 3.6).
-                self.check_own_key().await?;
+                // A copy left behind doesn't write over the record of the one that took over,
+                // nor back what that one deleted (Dispatch spec 3.6): while the service
+                // doesn't show the app current, nothing tells whether it is one.
+                if !self.check_own_key().await? {
+                    self.owe_publication(&record).await?;
+                    return Ok(Publication::AwaitingRead);
+                }
                 if let Err(error) = writer.put(identity, path, bytes).await {
                     // A repair that failed stays owed, so the next read tries it again
                     // without waiting out the check's interval.
@@ -1340,17 +1348,43 @@ impl App {
             && held.updated_at() > record.updated_at()
     }
 
+    /// Whether the Homeserver copy `held` is a record of this app under a certificate that is
+    /// neither the app's own nor an earlier one of its own: another copy of the app took a
+    /// renewal this one doesn't hold, and the record is that copy's (Dispatch spec 3.6).
+    fn shows_other_cert(&self, held: &[u8]) -> bool {
+        let own = &self.state.cert;
+        serde_json::from_slice::<SignedDoc>(held)
+            .ok()
+            .and_then(|held| AppRecord::verify(&held, &self.state.meta.identity).ok())
+            .is_some_and(|held| {
+                held.cert().app_id() == self.state.meta.app_id
+                    && held.cert().hash() != own.hash()
+                    && !is_renewal(held.cert(), own)
+            })
+    }
+
     /// The first step of a publishing app's leave (Dispatch spec 12.3): delete its Homeserver
     /// record. The leave's state is committed before, so nothing republishes it after,
-    /// across a restart too.
+    /// across a restart too. A record under another certificate than the app's own
+    /// ([`App::shows_other_cert`]) stays, and the leave goes on.
     pub(crate) async fn unpublish_to_leave(&mut self) -> Result<(), AppError> {
         if !self.config.publishes_record {
             return Ok(());
         }
         let writer = self.publisher()?;
+        let identity = self.state.meta.identity;
         let path = app_record_path(&self.state.meta.app_id);
+        let copy = self
+            .env
+            .homeserver
+            .get(identity, path.clone())
+            .await
+            .map_err(AppError::Transport)?;
+        if copy.is_none_or(|held| self.shows_other_cert(&held)) {
+            return Ok(());
+        }
         writer
-            .delete(self.state.meta.identity, path)
+            .delete(identity, path)
             .await
             .map_err(AppError::Transport)
     }

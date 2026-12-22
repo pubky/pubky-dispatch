@@ -688,6 +688,8 @@ pub(crate) struct PendingRecord {
 /// `restore`: an app restored from a backup (Dispatch spec 12.4).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RestoreState {
+    /// The highest `n` of the backup's receive keys, which tells them from later ones.
+    pub(crate) n_floor: u64,
     /// Whether a read took the app's own directory entry since the restore: until then the
     /// base its next record builds on isn't known (Dispatch spec 4.2).
     pub(crate) key_checked: bool,

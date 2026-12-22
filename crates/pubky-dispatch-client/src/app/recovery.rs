@@ -646,6 +646,7 @@ impl App {
         tx.delete(key::PENDING_PUBLISH)?;
         // Reconcile mode until the protocol's reconciliation ends it (Dispatch spec 12.6 step 5).
         let restore = self.state.restore.get_or_insert(RestoreState {
+            n_floor: n,
             key_checked: true,
             key_open: false,
             reconcile: true,
