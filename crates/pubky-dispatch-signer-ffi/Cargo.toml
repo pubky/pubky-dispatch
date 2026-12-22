@@ -27,14 +27,20 @@ required-features = ["bindgen"]
 
 [dependencies]
 async-trait = "0.1"
-pubky-dispatch-client = { workspace = true, features = ["tokio"] }
+# The client of a sign-in link's relay. The bindings give it its TLS set-up (`relay.rs`), so a
+# host app installs none.
+inbox-http = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+pubky-dispatch-client = { workspace = true, features = ["approval-inbox", "tokio"] }
 pubky-dispatch-core.workspace = true
-pubky-dispatch-signer.workspace = true
+pubky-dispatch-signer = { workspace = true, features = ["approval-inbox"] }
 pubky-dispatch-store-sqlite = { workspace = true, optional = true }
+rustls.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time"] }
 uniffi = "=0.29.5"
+url.workspace = true
+webpki-roots = "1"
 zeroize.workspace = true
 
 [dev-dependencies]

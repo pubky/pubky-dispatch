@@ -653,6 +653,15 @@ async fn test_link_approval_follows_the_relay() {
     assert_eq!(rig.resume(&mut signer).await, []);
     assert_eq!(rig.host.granted(), 0);
 
+    // A relay the host never contacts: it ends too, and isn't tried for the rest of the hour.
+    let (rig, mut signer) = Rig::new().await;
+    *rig.host.forbids_relay.lock().unwrap() = true;
+    assert_eq!(
+        rig.approve(&mut signer).await.unwrap().unwrap(),
+        ApprovalOutcome::Dropped
+    );
+    assert!(rig.saved().0.is_empty());
+
     // Busy: no other POST before the time it gave, not even after a restart.
     let (rig, mut signer) = Rig::new().await;
     rig.relay_answers(Answer::Refused(429, Some(120)));

@@ -882,7 +882,9 @@ origin). Append these to the original grant link once. Refuse repeated parameter
 or malformed 32-byte secret, and a relay other than an absolute HTTP(S) URL with a host and
 a path ending in `/inbox` or `/inbox/`. The relay stores messages on POST, retains them
 across GETs and supports DELETE and acknowledgment status. A synchronous link endpoint
-does not suffice. A host can resolve the relay name and port before sending. Keep the
+does not suffice. A host may take only some relays, such as HTTPS on port 443 at public
+addresses, and then refuses a link naming another before the user reviews the request.
+A host can resolve the relay name and port before sending. Keep the
 method, scheme and channel path unchanged. Send no query or fragment. Disable redirects
 and check the response against the prepared destination.
 
