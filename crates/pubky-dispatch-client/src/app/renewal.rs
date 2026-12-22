@@ -1188,6 +1188,8 @@ impl App {
         if later.is_some_and(|generation| own.directory.identity.generation() != generation) {
             return Err(Self::later_generation_answer());
         }
+        // Whichever step reads it first after a load, the key it shows is judged.
+        self.check_shown_key(&own).await?;
         Ok(own)
     }
 

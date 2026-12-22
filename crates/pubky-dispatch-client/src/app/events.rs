@@ -526,11 +526,21 @@ pub enum AppEvent {
         /// The registration's `n`.
         n: u64,
     },
-    /// After a restore, a registration the app can't account for: the user is asked
-    /// whether the app ran on this device after the backup (Dispatch spec 12.4).
-    RestoreQuestion {
-        /// The registrations' numbers.
-        n: Vec<u64>,
+    /// Another copy of the app registered a receive key (Dispatch spec 3.6). The app
+    /// can't tell the user's other device from someone else holding a copy of its state, so
+    /// the host tells the user that another device uses this app, and that they can remove
+    /// the app in their signer if that wasn't them. It asks nothing.
+    ///
+    /// Told once when it pauses this copy ([`super::App::pause`]), and once after a restore
+    /// that found registrations made after its backup, which goes on.
+    RegisteredElsewhere {
+        /// The event's ID, acknowledged with [`super::App::ack_events`].
+        id: EventId,
+        /// The key's `n`: after a restore, that of the first one.
+        n: u64,
+        /// The service time the registration was accepted at, from which the user can have
+        /// the signer distrust the app; `None` when the app didn't read its feed item.
+        at_ms: Option<u64>,
     },
     /// Entries stored locally wait for scope keys the app doesn't hold yet
     /// ([`ParkReason::AwaitingKey`], Dispatch spec 3.5, 8.2): the data epochs they wait for,
@@ -676,9 +686,9 @@ pub enum AppEvent {
     },
     /// The Dispatch holds the app's record and its Homeserver write failed: it stays owed,
     /// and goes again at the next read or with the next change (Dispatch spec 4.2). Or the
-    /// delete of an immediate leave, or of a leave after a compromise, failed: the app left
-    /// all the same, and the record stays on the Homeserver until the signer's clean-up
-    /// deletes it (Dispatch spec 12.2 step 4, 12.3).
+    /// delete of an immediate leave failed: the app left all the same, and the record stays
+    /// on the Homeserver until the signer's clean-up deletes it (Dispatch spec 12.2 step 4,
+    /// 12.3).
     RecordPublishFailed {
         /// Why the write failed.
         error: String,
@@ -1296,6 +1306,7 @@ impl AppEvent {
             | Self::MessageUndelivered { id, .. }
             | Self::DeliveryUnknown { id, .. }
             | Self::MessagesHeldAtRestore { id, .. }
+            | Self::RegisteredElsewhere { id, .. }
             | Self::RecordJobDropped { id, .. }
             | Self::PutBackWaits { id, .. }
             | Self::PutBackRefused { id, .. }
@@ -1582,6 +1593,11 @@ pub(crate) enum Duty {
     DeliveryUnknown {
         msg_id: String,
     },
+    RegisteredElsewhere {
+        n: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<u64>,
+    },
     MessagesHeldAtRestore {
         /// The protocol told, so no two protocols' events read alike.
         protocol: String,
@@ -1835,6 +1851,9 @@ impl Duty {
                 AppEvent::MessageUndelivered { id, msg_id, resend }
             }
             Self::DeliveryUnknown { msg_id } => AppEvent::DeliveryUnknown { id, msg_id },
+            Self::RegisteredElsewhere { n, at_ms } => {
+                AppEvent::RegisteredElsewhere { id, n, at_ms }
+            }
             Self::MessagesHeldAtRestore { msg_ids, .. } => {
                 AppEvent::MessagesHeldAtRestore { id, msg_ids }
             }

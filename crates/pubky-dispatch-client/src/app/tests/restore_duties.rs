@@ -142,6 +142,10 @@ fn carried_duties() -> Vec<Duty> {
             alarm: Alarm::Equivocation { version: 2 },
             generation: 2,
         },
+        Duty::RegisteredElsewhere {
+            n: 1,
+            at_ms: Some(2),
+        },
     ]
 }
 
@@ -178,6 +182,7 @@ fn kind(duty: &Duty) -> u8 {
         Duty::MessagesHeldAtRestore { .. } => 25,
         Duty::RecordBaseUnread { .. } => 26,
         Duty::AlarmEnded { .. } => 27,
+        Duty::RegisteredElsewhere { .. } => 28,
     }
 }
 
@@ -188,7 +193,7 @@ fn test_restore_duties_lists_place_every_kind() {
         .chain(own_duties().iter())
         .map(kind)
         .collect();
-    let every: std::collections::BTreeSet<u8> = (0..=27).filter(|n| *n != 6).collect();
+    let every: std::collections::BTreeSet<u8> = (0..=28).filter(|n| *n != 6).collect();
     assert_eq!(placed, every);
 }
 
@@ -337,7 +342,7 @@ async fn test_restore_duties_refuse_a_backup_carrying_an_own_standing_duty() {
 #[tokio::test]
 async fn test_restore_duties_refuse_a_backup_without_its_duties() {
     let w = World::new();
-    let app = w.join("wallet").await;
+    let mut app = w.join("wallet").await;
     let backup = app.backup().await.unwrap();
     for member in ["duties", "duties_left_behind"] {
         let bytes = edited(&backup, |value| {
@@ -622,7 +627,7 @@ async fn test_restore_duties_refuse_a_give_up_also_left_out() {
 #[tokio::test]
 async fn test_restore_duties_refuse_a_malformed_refused_certificate() {
     let w = World::new();
-    let app = w.join("wallet").await;
+    let mut app = w.join("wallet").await;
     let mut backup = app.backup().await.unwrap();
     backup.cert_refused = Some("not a hash".into());
     let refused = App::restore(fresh(&w), w.protocol.clone(), World::config(), &backup).await;

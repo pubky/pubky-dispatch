@@ -404,37 +404,6 @@ async fn test_alarm_of_an_equivocation_ends_at_a_later_generation() {
     assert_eq!(app.alarm(), None);
 }
 
-/// A compromise never ends: the app left, and needs a new approval.
-#[tokio::test]
-async fn test_alarm_of_a_compromise_outlasts_a_later_generation() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
-    let thief = ReceiveKey::from_secret(1, [42; 32]);
-    let record = ReceiveKeyRecord::sign(
-        &app_keys("wallet"),
-        app.cert(),
-        ReceiveKeyBody::new(app.cert(), &thief),
-    )
-    .unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::ReceiveKeyPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
-    app.receive(None).await.unwrap_err();
-    assert!(matches!(app.alarm(), Some(Alarm::Compromise { .. })));
-    lose_in_place(&w, &router);
-    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
-    assert_eq!(app.follow_provider().await.unwrap_err(), STOPPED);
-    assert_eq!(app.refresh_identity().await.unwrap_err(), STOPPED);
-    assert!(matches!(app.alarm(), Some(Alarm::Compromise { .. })));
-    assert!(ends(&app.unacknowledged_events().await.unwrap()).is_empty());
-}
-
 /// The alarm ends with the commit that follows the later generation: one that failed
 /// leaves the app stopped, and one whose answer was lost ends it once.
 #[tokio::test]
@@ -671,6 +640,7 @@ impl OtherDevice {
             receive_keys: Vec::new(),
             known,
             rotation_ms: 0,
+            generation: app.cursor().generation,
         })
         .await
         .unwrap();
@@ -712,9 +682,11 @@ impl OtherDevice {
             receive_keys: vec![HeldKeyOut {
                 key: self.key.clone(),
                 record,
+                registered: true,
             }],
             known: Vec::new(),
             rotation_ms: 0,
+            generation: app.cursor().generation,
         })
         .await
         .unwrap();
@@ -1036,55 +1008,43 @@ async fn test_unanswered_registration_waits_for_a_move() {
     )));
 }
 
-/// A compromise found while another alarm stops the app replaces it, in the store too: the
-/// app leaves, and no later generation starts it again. A protocol's evidence keeps the
-/// alarm held.
+/// A stopped app that another copy took over from pauses where it goes on, before it
+/// attempts anything there. Its alarm ends all the same, and a protocol's further evidence
+/// doesn't replace the alarm held until then.
 #[tokio::test]
-async fn test_alarm_of_a_compromise_replaces_another() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
-    app.set_multi_device(true).await.unwrap();
-    let foreign = ReceiveKey::from_secret(1, [44; 32]);
-    let record = ReceiveKeyRecord::sign(
-        &app_keys("wallet"),
-        app.cert(),
-        ReceiveKeyBody::new(app.cert(), &foreign),
-    )
-    .unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::ReceiveKeyPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
-    assert!(app.receive(None).await.unwrap().stopped);
-    let first = stop(&mut app).await;
-    assert_eq!(app.raise_rollback("sample", "again").await.unwrap(), first);
-    // Another device's keys show that no device of the app made that key.
-    let other = World::new();
-    let mut lone = other.join("wallet").await;
-    lone.set_multi_device(true).await.unwrap();
-    let error = app.take_device_keys(lone.device_keys()).await.unwrap_err();
-    let AppError::Alarm(compromise) = error else {
-        panic!("{error:?}");
-    };
-    assert!(matches!(compromise, Alarm::Compromise { n: 1, .. }));
-    assert_eq!(app.alarm(), Some(&compromise));
-    assert!(has(&app.take_events(), |e| *e
-        == AppEvent::Alarm(compromise.clone())));
-    let mut app = reload(&w, &router).await;
-    assert_eq!(app.alarm(), Some(&compromise));
-    assert!(app.compromise_distrust_from().is_some());
-    lose_in_place(&w, &router);
-    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
-    assert_eq!(app.alarm(), Some(&compromise));
-    assert_eq!(
-        app.raise_rollback("sample", "later").await.unwrap_err(),
-        AppError::Refused(Refusal::Left)
-    );
+async fn test_alarm_ends_into_the_pause_of_a_copy_left_behind() {
+    for lost in [false, true] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join(&w, &router).await;
+        let cert = app.cert().clone();
+        let alarm = stop(&mut app).await;
+        assert_eq!(app.raise_rollback("sample", "again").await.unwrap(), alarm);
+        let next = if lost {
+            let next = lose_in_place(&w, &router);
+            next.app_op(
+                &app_keys("wallet"),
+                OpKind::AppPut {
+                    record: app.record().clone(),
+                },
+            )
+            .unwrap();
+            other_copy_registers(&next, &cert, 1);
+            next
+        } else {
+            other_copy_registers(&w.dispatch, &cert, 1);
+            move_on(&w, &router)
+        };
+        let applied = next.applied().len();
+        let report = app.receive(None).await.unwrap();
+        assert!(report.stopped, "lost {lost}");
+        assert_eq!(ends(&report.events), [(alarm, 2)]);
+        assert_eq!(elsewhere(&report.events).len(), 1);
+        assert_eq!(app.alarm(), None);
+        assert_eq!(app.pause().map(|pause| pause.n), Some(1), "lost {lost}");
+        assert_eq!(app.may_attempt(false), Err(Refusal::Paused));
+        assert_eq!(next.applied().len(), applied, "lost {lost}");
+    }
 }
 
 /// Every `seq` a message was received at in `events`.

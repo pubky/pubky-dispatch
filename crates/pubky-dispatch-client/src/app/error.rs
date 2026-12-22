@@ -8,16 +8,15 @@ use pubky_dispatch_core::http::{ErrorCode, Retry};
 
 use crate::error::{BatchError, ClientError, StoreError, TransportError};
 
-/// Evidence of misbehaviour, or of a compromise, that stops the app (Dispatch spec 3.6, 4.3,
-/// 10.1). The app keeps it in its store and shows it to the user, and asks nothing more of
-/// the service it stopped at.
+/// Evidence of misbehaviour that stops the app (Dispatch spec 4.3, 10.1). The app keeps it
+/// in its store and shows it to the user, and asks nothing more of the service it stopped at.
 ///
 /// It reads its own `identity.json` further, at each [`super::App::receive`]. The alarm ends
 /// ([`super::AppEvent::AlarmEnded`]) in the commit in which the app follows a later
 /// generation: the signer declared a provider loss, at the same service or another one, or
 /// moved the identity or changed the service key (Dispatch spec 12.5, 12.6). Later answers
-/// of the same service never end it, and nothing ends an [`Alarm::Compromise`]. A backup
-/// carries no alarm: a restored app starts without one.
+/// of the same service never end it. A backup carries no alarm: a restored app starts
+/// without one.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum Alarm {
@@ -48,20 +47,6 @@ pub enum Alarm {
         /// The rule the document broke.
         reason: String,
     },
-    /// A registration of this app that neither it nor one of its devices made: a copy of
-    /// its signing key is in someone else's hands (Dispatch spec 3.6). The app leaves at once
-    /// and asks the signer to revoke it from `distrust_from`. It replaces any other alarm the
-    /// app holds, and never ends.
-    Compromise {
-        /// The registration's `n`.
-        n: u64,
-        /// The `distrust_from` the app asks the signer for: the service time at which the
-        /// registration was accepted, from its chain item. Learned of without that item, from
-        /// a `409 conflict` or a directory, the later of the service times of the newest
-        /// chain item the app verified and of its own last registration (Dispatch spec 3.6).
-        /// `None` only when the app holds neither.
-        distrust_from: Option<u64>,
-    },
     /// A time signed by the service key that is earlier than one the app verified before
     /// (Dispatch spec 10.1).
     ServiceTimeBackwards {
@@ -86,12 +71,6 @@ impl std::fmt::Display for Alarm {
                 )
             }
             Alarm::IdentityRollback { reason } => write!(f, "identity.json rollback: {reason}"),
-            Alarm::Compromise { n, .. } => {
-                write!(
-                    f,
-                    "compromise: receive key n={n} registered by no device of this app"
-                )
-            }
             Alarm::ServiceTimeBackwards { highest, signed } => {
                 write!(f, "the service signed time {signed} after {highest}")
             }
@@ -106,6 +85,9 @@ pub enum Refusal {
     /// The app stopped on an alarm ([`super::App::alarm`]): it reads only its own
     /// `identity.json`, until a later generation ends the alarm ([`Alarm`]).
     Stopped,
+    /// Another copy of the app took over: this one is paused ([`super::Pause`], Dispatch spec
+    /// 3.6) until a restore on this device.
+    Paused,
     /// The app left its identity (Dispatch spec 12.3) or was removed from it.
     Left,
     /// The app isn't current any more, or its account is gone (Dispatch spec 12.2, 12.7): it
@@ -121,9 +103,6 @@ pub enum Refusal {
     Approval(String),
     /// The store holds no app with this App ID.
     NotJoined,
-    /// After a restore the user hasn't yet answered whether the app ran on this device after
-    /// the backup (Dispatch spec 12.4).
-    RestoreQuestionOpen,
     /// The backup's naming key could not be authenticated (Dispatch spec 12.4).
     BackupNamingKey,
     /// The call doesn't apply now: the text says why.
@@ -252,6 +231,9 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refusal::Stopped => f.write_str("the app stopped on an alarm"),
+            Refusal::Paused => f.write_str(
+                "another copy of the app took over: this one is paused until a restore on this device",
+            ),
             Refusal::Left => f.write_str("the app left its identity or was removed"),
             Refusal::RecoveryRequired { generation } => write!(
                 f,
@@ -263,9 +245,6 @@ impl std::fmt::Display for Refusal {
             Refusal::BackupNamingKey => f.write_str(
                 "Cannot authenticate the backup's naming key. Use a backup carrying a signed part, ask the signer to issue the app's key bundle again, or recover with the identity key and approve the app again.",
             ),
-            Refusal::RestoreQuestionOpen => {
-                f.write_str("the user hasn't answered the restore question yet")
-            }
             Refusal::NotNow(why) => write!(f, "not now: {why}"),
             Refusal::Usage(why) => write!(f, "usage: {why}"),
             Refusal::Certificate { protocol, reason } => {
@@ -861,14 +840,11 @@ mod tests {
 
     #[test]
     fn test_alarm_text_names_the_rule_only() {
-        let alarm = Alarm::Compromise {
-            n: 3,
-            distrust_from: Some(5),
+        let alarm = Alarm::ServiceTimeBackwards {
+            highest: 5,
+            signed: 3,
         };
-        assert_eq!(
-            alarm.to_string(),
-            "compromise: receive key n=3 registered by no device of this app"
-        );
+        assert_eq!(alarm.to_string(), "the service signed time 3 after 5");
         assert!(
             AppError::Alarm(Alarm::Equivocation { version: 2 })
                 .to_string()

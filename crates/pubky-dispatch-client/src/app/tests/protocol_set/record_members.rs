@@ -1145,7 +1145,7 @@ async fn test_record_members_restore_in_place_counts_the_edits_it_leaves_behind(
         p.w.signer
             .approve(&app_keys("notes"), &AppSpec::new(&["tasks"]))
             .unwrap();
-    let app = App::join(p.env(), only_tasks(), World::config(), request)
+    let mut app = App::join(p.env(), only_tasks(), World::config(), request)
         .await
         .unwrap();
     let backup = app.backup().await.unwrap();
