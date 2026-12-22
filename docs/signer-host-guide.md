@@ -156,7 +156,7 @@ Through the Kotlin and Swift bindings (`pubky-dispatch-signer-ffi`), every error
 
 With the `approval-inbox` feature, the signer takes the app's sign-in link itself, delivers the claim over the link's relay and keeps the approval until it ends ([Dispatch wire 3.10.1](../spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox)). The host makes two calls and stores nothing of its own:
 
-- `Signer::review_link(link)` returns the `AppReview` to show, as `Signer::review` does. After the user's yes, `Signer::approve_link(review, host)` finishes the approval or saves how far it came.
+- `Signer::review_link(link)` returns the `AppReview` to show, as `Signer::review` does. It checks the app's request and what the link says of the claim, the relay and the signer. Validate the grant link with the Pubky SDK too, before the user approves. After the user's yes, `Signer::approve_link(review, host)` finishes the approval or saves how far it came.
 - `Signer::resume_approvals(host)`, at start and on return to the foreground, in place of `Signer::run_due`: it continues what is saved, ends what is over, then runs the periodic work, whose answer is `ResumedApprovals::due`. It asks the user nothing. On an install that isn't the signer it returns `SignerError::NotNamed` and sends nothing. It never restores this install.
 
 The host implements `ApprovalHost`: a reqwest 0.13 client for the relay that follows no redirects and connects to public addresses over HTTPS only, and `ApprovalHost::approve_grant(link, caps)`, which approves the Homeserver grant for exactly `caps` with `approve_auth_with_capabilities` and says what it knows of it. The link holds the sign-in's secret and is kept in the signer's store until the grant is attempted: never log it.
@@ -168,11 +168,11 @@ The host implements `ApprovalHost`: a reqwest 0.13 client for the relay that fol
 | The grant may have been made | `approve_grant` answers `GrantOutcome::Unknown`, or takes longer than the minute the delivery has | nothing yet | the signer never asks for this grant again | do not repeat it from the host |
 | The approval is finished | `ApprovalOutcome::Completed` | "approved" | nothing | |
 | The approval isn't finished | `ApprovalOutcome::Pending` | "approval pending" | call `Signer::resume_approvals` when the network or the app is back. The yes stands for an hour | do not ask the user again within it |
-| The grant's outcome isn't known | `ApprovalOutcome::Unconfirmed`, from each call until the hour is over | "check in the app whether it is connected; if it isn't, sign in from it again" | offer to revoke the app (2.7) if the user doesn't go on | do not show it as connected or as failed |
-| The approval ended without a grant | `ApprovalOutcome::Dropped`: its hour is over, the app was removed, the terms changed, or the relay can't take the claim | "sign in from the app again" | if the app is in the list and never joins, offer to revoke it (2.7) | do not approve the old link by itself |
+| The grant's outcome isn't known | `ApprovalOutcome::Unconfirmed`, from each call until the hour is over or the app is revoked | "check in the app whether it is connected; if it isn't, sign in from it again" | offer to revoke the app (2.7) if the user doesn't go on | do not show it as connected or as failed |
+| The approval ended without a grant | `ApprovalOutcome::Dropped`: its hour is over, the app was removed, the terms changed, an alarm (2.15) holds back a claim that may be on the relay, or the relay can't take the claim | "sign in from the app again" | if the app is in the list and never joins, offer to revoke it (2.7) | do not approve the old link by itself |
 | The approval is refused before anything is signed | `Signer::approve_link` returns the refusal, as `Signer::approve` does | as in the rows above | as in the rows above. Nothing is saved | |
 
-The same link accepted again while its approval is pending continues it, for an hour from the new yes and with the paths declined now. After the grant was attempted, it answers how the approval ended and repeats nothing.
+The same link accepted again while its approval is pending continues it, for an hour from the new yes and with the paths declined now, over the relay its claim was sealed for. After the grant was attempted, it answers how the approval ended and repeats nothing. An approval that ended takes its signed claim with it: an app that was listed for it and never joined can't be approved again (`Refusal::NotJoined`) and has to be revoked (2.7).
 
 ### 2.6 Renewal and reductions
 

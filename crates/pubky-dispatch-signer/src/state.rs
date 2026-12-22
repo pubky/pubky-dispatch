@@ -683,11 +683,22 @@ impl SignerState {
             .find(|claim| &claim.request == request && self.holds(claim))
     }
 
+    /// End the saved approvals that are `over`, each with the claim signed for it: without
+    /// the user's yes, nothing releases it (Dispatch wire 3.10.1).
+    pub(crate) fn end_approvals(&mut self, over: impl Fn(&SavedApproval) -> bool) {
+        let (ended, kept): (Vec<_>, _) = std::mem::take(&mut self.approvals)
+            .into_iter()
+            .partition(over);
+        self.approvals = kept;
+        self.claims
+            .retain(|claim| ended.iter().all(|saved| saved.request != claim.request));
+    }
+
     /// Drop every claim these records no longer hold ([`SignerState::holds`]), and with the
-    /// signer's role every saved approval: nothing here finishes one again.
+    /// signer's role or the account every saved approval: nothing here finishes one again.
     fn drop_unheld_claims(&mut self) {
-        if self.managed_by.is_some() || self.records_behind.is_some() {
-            self.approvals.clear();
+        if self.managed_by.is_some() || self.records_behind.is_some() || self.erased {
+            self.end_approvals(|_| true);
         }
         let claims = std::mem::take(&mut self.claims);
         self.claims = claims
@@ -1711,6 +1722,30 @@ mod tests {
         assert!(state.cut_off(&held_apart));
         save(&mut owned, &mut state, None).await.unwrap();
         assert_eq!(state.claims, [claim(kept)]);
+    }
+
+    #[test]
+    fn test_state_ends_an_approval_with_its_own_claim_only() {
+        let claim = |request: [u8; 32]| PendingClaim {
+            request,
+            app_id: [3; 16],
+            cert: [7; 32],
+            caps: String::new(),
+            plaintext: Vec::new(),
+        };
+        let approval = |request: [u8; 32]| SavedApproval {
+            request,
+            app_id: [3; 16],
+            approved_at: 5,
+            step: ApprovalStep::Attempted,
+        };
+        let mut state = SignerState::new([1; 32], [2; 16]);
+        state.approvals = vec![approval([4; 32]), approval([5; 32])];
+        // The third was signed for a host that delivers its claims itself.
+        state.claims = vec![claim([4; 32]), claim([5; 32]), claim([6; 32])];
+        state.end_approvals(|saved| saved.request == [4; 32]);
+        assert_eq!(state.approvals, [approval([5; 32])]);
+        assert_eq!(state.claims, [claim([5; 32]), claim([6; 32])]);
     }
 
     #[test]

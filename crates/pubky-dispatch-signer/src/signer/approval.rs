@@ -158,7 +158,7 @@ pub struct AppReview {
 /// the host shows a fresh review.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ApprovalConsent {
-    identity: [u8; 32],
+    pub(super) identity: [u8; 32],
     request: [u8; 32],
     app_id: [u8; 16],
     scopes: Vec<String>,
@@ -582,7 +582,8 @@ impl Signer {
     /// approval's commit until the host reports it delivered ([`Signer::claim_delivered`]),
     /// the records cut the app off, another install is the signer, the records are behind a
     /// newer version of this install's own, or they no longer hold the certificate it names,
-    /// as after a later renewal, a delivery that wasn't taken or a restore. The records hold
+    /// as after a later renewal, a delivery that wasn't taken or a restore. An approval by a
+    /// sign-in link that the signer saves takes its claim with it when it ends. The records hold
     /// a claim only while they can still release it, so this is never true of one that will
     /// never be released (Dispatch wire 3.10.1).
     ///

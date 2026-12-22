@@ -885,10 +885,11 @@ signer (`spk`), the binding to the signed request (3.9), the origin and the prot
 It delivers and publishes the updated identity document before releasing the signed claim.
 It keeps the claim until the host reports it delivered, and drops it once its records cut the
 app off, by a revocation, a departure or a removal a verified copy shows, so a cut-off app's
-claim is never released. A host that finds no claim held for a request approves it again
-only with the user's consent for it still standing, for an app that isn't cut off, and with
-neither a delivery nor a grant attempt recorded for it (below); otherwise it starts from a
-new request or stops.
+claim is never released. A signer that saves the approval itself also drops the claim when
+the approval ends without a grant (below). A host that finds no claim held for a request
+approves it again only with the user's consent for it still standing, for an app that isn't
+cut off, and with neither a delivery nor a grant attempt recorded for it (below); otherwise
+it starts from a new request or stops.
 The claim already includes the identity signature. Do not sign it again.
 
 **Messages.** Let `S` be the decoded auth secret. Channel names below are the base64url

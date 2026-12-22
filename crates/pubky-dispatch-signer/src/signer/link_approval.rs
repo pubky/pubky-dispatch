@@ -21,7 +21,7 @@ use std::time::Duration;
 use pubky_dispatch_client::approval::{Abandoned, ApprovalLink, Error as RelayError, InboxHttp};
 use pubky_dispatch_core::records::AppRequestStep;
 
-use super::{AppReview, ApprovalConsent, ApprovedRequest, RunDue, Signer};
+use super::{AppReview, ApprovedRequest, RunDue, Signer};
 use crate::error::{RecordsFault, Refusal, Result, SignerError};
 use crate::state::{ApprovalStep, Bytes, SavedApproval};
 
@@ -67,7 +67,8 @@ pub enum ApprovalOutcome {
     /// checks in the app, and signs in from it again if it isn't connected.
     Unconfirmed,
     /// The approval ended without a grant: its hour is over, the app was cut off, the terms
-    /// changed or the relay can't take the claim. The user signs in from the app again.
+    /// changed, an alarm holds back a claim that may be on the relay, or the relay can't take
+    /// the claim. The user signs in from the app again.
     Dropped,
 }
 
@@ -98,6 +99,15 @@ impl SavedApproval {
     fn lapsed(&self, now: u64) -> bool {
         now.abs_diff(self.approved_at) >= CONSENT_MS
     }
+
+    /// How it ended, once its grant was attempted.
+    fn settled(&self) -> Option<ApprovalOutcome> {
+        match self.step {
+            ApprovalStep::Granted => Some(ApprovalOutcome::Completed),
+            ApprovalStep::Attempted => Some(ApprovalOutcome::Unconfirmed),
+            ApprovalStep::Confirmed { .. } | ApprovalStep::Sealed { .. } => None,
+        }
+    }
 }
 
 impl Signer {
@@ -126,11 +136,13 @@ impl Signer {
     ///
     /// # Errors
     ///
-    /// The approval isn't kept: a refusal of [`Signer::approve`] before anything was signed, or
-    /// [`SignerError::NotNamed`] and [`Refusal::RecordsBehind`] when this install isn't the
-    /// signer. Any other failure on the way is [`ApprovalOutcome::Pending`], but for the store's
-    /// own ([`SignerError::Store`]), after which [`Signer::resume_approvals`] continues what
-    /// was saved.
+    /// The approval isn't kept: [`Refusal::AppRequest`] for a review of another identity's or
+    /// without a link, a refusal of [`Signer::approve`] before anything was signed, the
+    /// Dispatch refusing the version for good, or [`SignerError::NotNamed`] and
+    /// [`Refusal::RecordsBehind`] when this install isn't the signer. Any other failure on the
+    /// way is [`ApprovalOutcome::Pending`], but for two: the store's own
+    /// ([`SignerError::Store`]), after which [`Signer::resume_approvals`] continues what was
+    /// saved, and [`SignerError::HandedOver`], after which nothing is left to continue.
     pub async fn approve_link(
         &mut self,
         review: AppReview,
@@ -143,24 +155,24 @@ impl Signer {
             .as_ref()
             .ok_or_else(|| refused("the review has no sign-in link"))?
             .to_string();
+        self.parse_link(&link)?;
+        let consent = Box::new(review.consent());
+        if consent.identity != self.state.identity {
+            return Err(refused("the review is another identity's"));
+        }
         let request = review.request_hash();
-        let now = self.env.clock.now_ms();
-        let earlier = self.saved(&request).filter(|saved| !saved.lapsed(now));
-        let step = match earlier.map(|saved| saved.step.clone()) {
-            Some(ApprovalStep::Granted) => return Ok(ApprovalOutcome::Completed),
-            Some(ApprovalStep::Attempted) => return Ok(ApprovalOutcome::Unconfirmed),
-            Some(ApprovalStep::Sealed {
-                sealed, not_before, ..
-            }) => ApprovalStep::Sealed {
-                link,
-                sealed,
-                not_before,
-            },
-            Some(ApprovalStep::Confirmed { .. }) | None => ApprovalStep::Confirmed {
-                link,
-                consent: Box::new(review.consent()),
-            },
-        };
+        let mut leftovers = Leftovers::new();
+        let mut step = ApprovalStep::Confirmed { link, consent };
+        if let Some(saved) = self.saved(&request).cloned() {
+            if self.over(&saved) {
+                self.end(&saved, &mut leftovers).await?;
+            } else if let Some(outcome) = saved.settled() {
+                return Ok(outcome);
+            } else if matches!(saved.step, ApprovalStep::Sealed { .. }) {
+                // The one delivery goes on, with its box and to its relay.
+                step = saved.step;
+            }
+        }
         let mut state = self.state.clone();
         // A claim signed for the request already is granted with what the user declines now.
         for claim in state.claims.iter_mut().filter(|c| c.request == request) {
@@ -169,18 +181,18 @@ impl Signer {
         state.approvals.retain(|saved| saved.request != request);
         state.approvals.push(SavedApproval {
             request,
-            app_id: review.app_id,
-            approved_at: now,
+            app_id: review.request.body().app_id,
+            approved_at: self.env.clock.now_ms(),
             step,
         });
         self.commit(state, self.flow.clone()).await?;
 
-        let mut leftovers = Leftovers::new();
         let finished = self.finish(&request, host, &mut leftovers).await;
         discard(leftovers, host).await;
         match finished {
-            Err(SignerError::Store(error)) => Err(error.into()),
-            Err(_) if self.saved(&request).is_some() => Ok(ApprovalOutcome::Pending),
+            Err(error) if !ends_the_call(&error) && self.saved(&request).is_some() => {
+                Ok(ApprovalOutcome::Pending)
+            }
             finished => finished,
         }
     }
@@ -194,78 +206,49 @@ impl Signer {
     /// # Errors
     ///
     /// [`SignerError::NotNamed`], [`Refusal::RecordsBehind`] or [`Refusal::Erased`] when this
-    /// install isn't the signer: no approval is sent or kept. The store's error when the ended
-    /// approvals couldn't be removed. A failure of one approval leaves it
+    /// install isn't the signer: no approval is sent or kept. [`SignerError::HandedOver`] once a
+    /// hand-over took effect, and the store's error ([`SignerError::Store`]), after which the
+    /// next call continues what was saved. Any other failure of one approval leaves it
     /// [`ApprovalOutcome::Pending`], and one of the periodic work is in
     /// [`ResumedApprovals::due`].
     pub async fn resume_approvals(&mut self, host: &impl ApprovalHost) -> Result<ResumedApprovals> {
         self.refresh().await?;
         self.check_named()?;
-        let mut approvals = Vec::new();
         let mut leftovers = Leftovers::new();
-        self.end_approvals(&mut approvals, &mut leftovers).await?;
-        let open: Vec<_> = self
-            .state
-            .approvals
-            .iter()
-            .filter(|saved| saved.step != ApprovalStep::Granted)
-            .map(|saved| (saved.request, saved.app_id))
-            .collect();
-        for (request, app_id) in open {
-            let outcome = match self.finish(&request, host, &mut leftovers).await {
+        let approvals = self.finish_saved(host, &mut leftovers).await;
+        discard(leftovers, host).await;
+        let approvals = approvals?;
+        let due = self.run_due().await;
+        Ok(ResumedApprovals { approvals, due })
+    }
+
+    /// Take every saved approval as far as it goes, and say how far that is.
+    async fn finish_saved(
+        &mut self,
+        host: &impl ApprovalHost,
+        leftovers: &mut Leftovers,
+    ) -> Result<Vec<ResumedApproval>> {
+        let mut approvals = Vec::new();
+        for saved in self.state.approvals.clone() {
+            let outcome = match self.finish(&saved.request, host, leftovers).await {
                 Ok(outcome) => outcome,
+                Err(error) if ends_the_call(&error) => return Err(error),
                 Err(_) => {
                     self.check_named()?;
-                    match self.saved(&request) {
+                    match self.saved(&saved.request) {
                         Some(_) => ApprovalOutcome::Pending,
                         None => ApprovalOutcome::Dropped,
                     }
                 }
             };
-            approvals.push(ResumedApproval { app_id, outcome });
+            if saved.step != ApprovalStep::Granted {
+                approvals.push(ResumedApproval {
+                    app_id: saved.app_id,
+                    outcome,
+                });
+            }
         }
-        let due = self.run_due().await;
-        discard(leftovers, host).await;
-        Ok(ResumedApprovals { approvals, due })
-    }
-
-    /// Remove the approvals whose hour is over or whose app the records cut off, without any
-    /// request: a claim signed for one stays with the records, which release it to nobody.
-    async fn end_approvals(
-        &mut self,
-        ended: &mut Vec<ResumedApproval>,
-        leftovers: &mut Leftovers,
-    ) -> Result<()> {
-        let now = self.env.clock.now_ms();
-        let mut state = self.state.clone();
-        let (over, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.approvals)
-            .into_iter()
-            .partition(|saved| saved.lapsed(now) || self.state.cut_off(&saved.app_id));
-        if over.is_empty() {
-            return Ok(());
-        }
-        state.approvals = kept;
-        self.commit(state, self.flow.clone()).await?;
-        for saved in over {
-            let outcome = match saved.step {
-                ApprovalStep::Granted => continue,
-                ApprovalStep::Attempted if !self.state.cut_off(&saved.app_id) => {
-                    ApprovalOutcome::Unconfirmed
-                }
-                ApprovalStep::Sealed { link, sealed, .. } => {
-                    leftovers.extend(self.parse_link(&link).ok().map(|link| (link, sealed)));
-                    ApprovalOutcome::Dropped
-                }
-                ApprovalStep::Attempted | ApprovalStep::Confirmed { .. } => {
-                    ApprovalOutcome::Dropped
-                }
-            };
-            ended.push(ResumedApproval {
-                app_id: saved.app_id,
-                outcome,
-            });
-        }
-        Ok(())
+        Ok(approvals)
     }
 
     /// Take the saved approval of `request` as far as it goes.
@@ -275,30 +258,76 @@ impl Signer {
         host: &impl ApprovalHost,
         leftovers: &mut Leftovers,
     ) -> Result<ApprovalOutcome> {
-        // Before any retry, the signer's own work: a version in flight is delivered and
-        // published first (Dispatch wire 3.10.1). A claim signed earlier is sent only once the
-        // copies show that this install is still the signer; signing one checks that itself.
-        self.resume().await?;
-        if self.holds_claim(request)? {
-            self.ready().await?;
-        }
-        Box::pin(self.seal_confirmed(request)).await?;
         let Some(saved) = self.saved(request).cloned() else {
             return Ok(ApprovalOutcome::Dropped);
         };
-        let (link, sealed) = match &saved.step {
-            ApprovalStep::Granted => return Ok(ApprovalOutcome::Completed),
-            ApprovalStep::Attempted => return Ok(ApprovalOutcome::Unconfirmed),
-            // Its claim is signed and still withheld.
-            ApprovalStep::Confirmed { .. } => return Ok(ApprovalOutcome::Pending),
-            ApprovalStep::Sealed { link, sealed, .. } => (self.parse_link(link)?, sealed),
-        };
-        if let Some(outcome) = Box::pin(self.send_sealed(&saved, &link, host)).await? {
+        // One that is over or settled needs no request.
+        if self.over(&saved) {
+            return self.end(&saved, leftovers).await;
+        }
+        if let Some(outcome) = saved.settled() {
             return Ok(outcome);
         }
-        self.end(request).await?;
-        leftovers.push((link, sealed.clone()));
-        Ok(ApprovalOutcome::Dropped)
+        // Checked again after the signer's own work, and before anything new is signed.
+        match self.reconcile(&saved).await {
+            Ok(true) if !self.over(&saved) => {}
+            Ok(_) => return self.end(&saved, leftovers).await,
+            Err(SignerError::Alarm(_)) if self.over(&saved) => {
+                return self.end(&saved, leftovers).await;
+            }
+            Err(error) => return Err(error),
+        }
+        if let Err(error) = Box::pin(self.seal_confirmed(request)).await {
+            // A refusal, or the Dispatch refusing the version for good, isn't tried again
+            // without the user.
+            let refused = match &error {
+                SignerError::Refused(_) => true,
+                SignerError::Dispatch(error) => super::delivery_refused_for_good(error),
+                _ => false,
+            };
+            if refused && matches!(self.holds_claim(request), Ok(false)) {
+                self.end(&saved, leftovers).await?;
+            }
+            return Err(error);
+        }
+        let Some(saved) = self.saved(request).cloned() else {
+            return Ok(ApprovalOutcome::Dropped);
+        };
+        let ApprovalStep::Sealed { link, .. } = &saved.step else {
+            // Its claim is signed and still withheld.
+            return Ok(ApprovalOutcome::Pending);
+        };
+        let link = self.parse_link(link)?;
+        match Box::pin(self.send_sealed(&saved, &link, host)).await? {
+            Some(outcome) => Ok(outcome),
+            None => self.end(&saved, leftovers).await,
+        }
+    }
+
+    /// Whether the approval `saved` is over: its hour, or the app, which the records cut off,
+    /// or its delivery, when a POST of the claim may have started and the claim is withheld
+    /// after an alarm (Dispatch wire 3.10.1).
+    fn over(&self, saved: &SavedApproval) -> bool {
+        let posted = matches!(saved.step, ApprovalStep::Sealed { .. });
+        saved.lapsed(self.env.clock.now_ms())
+            || self.state.cut_off(&saved.app_id)
+            || (posted && self.state.dispatch_unconfirmed)
+    }
+
+    /// The signer's own work, which comes before any retry: a version in flight is delivered
+    /// and published (Dispatch wire 3.10.1). A claim signed earlier is sent only once the
+    /// copies show that this install is still the signer, and the Dispatch that it still has
+    /// the app: `false` when the app left or was revoked there, which the records learn from
+    /// [`Signer::run_due`]. Signing a claim checks both itself.
+    async fn reconcile(&mut self, saved: &SavedApproval) -> Result<bool> {
+        self.resume().await?;
+        if !self.holds_claim(&saved.request)? {
+            return Ok(true);
+        }
+        let read = self.ready_at_dispatch().await?;
+        Ok(!read.answer.apps.iter().any(|app| {
+            app.app_id == saved.app_id && (app.revoked_at.is_some() || app.departed_at.is_some())
+        }))
     }
 
     /// Have the claim of a confirmed approval signed and released, then seal it and save the
@@ -313,7 +342,10 @@ impl Signer {
         let issued = match self.approved(request)? {
             Some(issued) => issued,
             None if self.holds_claim(request)? => return Ok(()),
-            None => self.approve_confirmed(request, &parsed, &consent).await?,
+            None => {
+                let review = self.review(parsed.request().signed(), parsed.auth())?;
+                self.approve(consent.apply_to(review)?).await?
+            }
         };
         let sealed = parsed
             .inbox()
@@ -328,33 +360,6 @@ impl Signer {
             },
         )
         .await
-    }
-
-    /// Approve `request`, for which no claim is held, with the consent saved for it. A refusal
-    /// ends the approval, as does the Dispatch refusing its version for good: neither is tried
-    /// again without the user.
-    async fn approve_confirmed(
-        &mut self,
-        request: &[u8; 32],
-        link: &ApprovalLink,
-        consent: &ApprovalConsent,
-    ) -> Result<ApprovedRequest> {
-        let signed_through = self.state.signed_through;
-        let review = self
-            .review(link.request().signed(), link.auth())
-            .and_then(|current| consent.apply_to(current));
-        let approved = match review {
-            Ok(review) => self.approve(review).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = &approved
-            && (matches!(error, SignerError::Refused(_))
-                || self.state.signed_through != signed_through)
-            && matches!(self.holds_claim(request), Ok(false))
-        {
-            self.end(request).await?;
-        }
-        approved
     }
 
     /// Post the sealed claim of `saved` to the relay of `link`, then have `host` make the grant,
@@ -466,18 +471,29 @@ impl Signer {
         self.commit(state, self.flow.clone()).await
     }
 
-    /// Remove the approval of `request`.
-    async fn end(&mut self, request: &[u8; 32]) -> Result<()> {
+    /// End the approval `saved`, and say how. What a POST may have left on its relay goes to
+    /// `leftovers`.
+    async fn end(
+        &mut self,
+        saved: &SavedApproval,
+        leftovers: &mut Leftovers,
+    ) -> Result<ApprovalOutcome> {
         let mut state = self.state.clone();
-        state.approvals.retain(|saved| &saved.request != request);
-        self.commit(state, self.flow.clone()).await
+        state.end_approvals(|approval| approval.request == saved.request);
+        self.commit(state, self.flow.clone()).await?;
+        if let ApprovalStep::Sealed { link, sealed, .. } = &saved.step {
+            let link = self.parse_link(link).ok();
+            leftovers.extend(link.map(|link| (link, sealed.clone())));
+        }
+        Ok(saved.settled().unwrap_or(ApprovalOutcome::Dropped))
     }
 
     /// Read `link`, for this identity. A proposed Dispatch may use the port of the signer's own,
     /// which the operator allowed it (Dispatch wire 7.1). An enrolled identity keeps its Dispatch,
     /// so the proposal is only checked.
     fn parse_link(&self, link: &str) -> Result<ApprovalLink> {
-        let port = port_of(&self.service()?.origin);
+        let service = self.state.service.as_ref();
+        let port = service.and_then(|service| port_of(&service.origin));
         let parsed = ApprovalLink::parse_with_ports(link, port.as_slice())
             .map_err(|error| refused(&error.to_string()))?;
         if parsed
@@ -502,6 +518,15 @@ fn refused(reason: &str) -> SignerError {
         reason: reason.to_owned(),
     }
     .into()
+}
+
+/// Whether `error` leaves nothing to say of an approval: the store failed, or a hand-over
+/// took the records.
+fn ends_the_call(error: &SignerError) -> bool {
+    matches!(
+        error,
+        SignerError::Store(_) | SignerError::HandedOver { .. }
+    )
 }
 
 /// Set the step of the approval of `request` among `approvals`.
