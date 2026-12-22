@@ -17,6 +17,7 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Map, json};
 
+use super::own_store::{entries, put_back};
 use super::*;
 use crate::app::{
     Alarm, AppError, AppEvent, ClaimOp, Collection, Delivery, IdentityRefresh, KeptReason,
@@ -16841,6 +16842,7 @@ async fn test_records_second_device_write_is_the_apps_own() {
     b.end_reconcile(crate::app::UserConfirmed::new())
         .await
         .unwrap();
+    a.take_device_keys(b.device_keys()).await.unwrap();
     assert_eq!(a.app_id(), b.app_id());
     b.put_record(&target, &value(&["a"]), vec![]).await.unwrap();
     let report = a.receive(None).await.unwrap();
@@ -17016,6 +17018,7 @@ async fn second_device(s: &Setup) -> (App, App, RecordTarget, [u8; 32]) {
     b.end_reconcile(crate::app::UserConfirmed::new())
         .await
         .unwrap();
+    a.take_device_keys(b.device_keys()).await.unwrap();
     (a, b, target, key)
 }
 
@@ -17136,6 +17139,7 @@ async fn test_records_second_device_write_waiting_for_its_key_keeps_the_mark() {
     b.end_reconcile(crate::app::UserConfirmed::new())
         .await
         .unwrap();
+    a.take_device_keys(b.device_keys()).await.unwrap();
     rotate_data_epoch(&s, &[&a, &phone]);
     // B keeps everything, at the new epoch.
     b.put_record(&target, &value(&["a", "x", "y"]), vec![])
@@ -17413,6 +17417,7 @@ async fn second_device_write_unopened(s: &Setup) -> (App, App, RecordTarget, [u8
     b.end_reconcile(crate::app::UserConfirmed::new())
         .await
         .unwrap();
+    a.take_device_keys(b.device_keys()).await.unwrap();
     rotate_data_epoch(s, &[&a, &phone]);
     b.put_record(&target, &value(&["a", "x", "y"]), vec![])
         .await
@@ -19973,12 +19978,14 @@ async fn newer_backup_in_place(
         ack_all(&mut reader).await;
     }
     let older = reader.backup().await.unwrap();
-    let other = Arc::new(MemoryStore::new());
-    let mut copy = App::restore(
+    // The older store is this state of the reader's own, which registers no key.
+    let me = reader.app_id();
+    let other = put_back(&entries(&s.w.store, &me), &me);
+    let mut copy = App::load(
         s.env_on(Arc::clone(&other) as Arc<dyn StateStore>),
         s.protocol.clone(),
         World::config(),
-        &older,
+        me,
     )
     .await
     .unwrap();
@@ -20714,16 +20721,12 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
     .unwrap();
     assert!(replacement_at(&restored, &key).is_none());
     assert!(restored.state.deletion_receipts.contains_key(&id));
-    let requests = s.router.log().len();
+    let sent = s.w.dispatch.record_writes_sent();
     restored.refresh_identity().await.unwrap();
     read_put_back_events(&mut restored, 4).await;
     let duties = restored.unacknowledged_events_for("sample").await.unwrap();
     assert_eq!(waits_count(&duties, &key), 0, "{duties:?}");
-    assert!(
-        !s.router.log()[requests..]
-            .iter()
-            .any(|line| line.starts_with("POST ") && line.ends_with("/ops"))
-    );
+    assert_eq!(s.w.dispatch.record_writes_sent(), sent);
 }
 
 async fn assert_released_put_back_survives_a_fresh_layered_restore(explicit_release: bool) {
@@ -20770,7 +20773,7 @@ async fn assert_released_put_back_survives_a_fresh_layered_restore(explicit_rele
     .unwrap();
     s.protocol.hold_deletes_without_value.store(true, SeqCst);
     s.protocol.observe_deletes.store(false, SeqCst);
-    let requests = s.router.log().len();
+    let sent = s.w.dispatch.record_writes_sent();
     restored.refresh_identity().await.unwrap();
     for _ in 0..4 {
         restored.receive(None).await.unwrap();
@@ -20786,11 +20789,7 @@ async fn assert_released_put_back_survives_a_fresh_layered_restore(explicit_rele
     );
     assert!(restored.state.deletion_receipts.contains_key(&id));
     assert!(restored.cursor().seq >= delete.version.version);
-    assert!(
-        !s.router.log()[requests..]
-            .iter()
-            .any(|line| line.starts_with("POST ") && line.ends_with("/ops"))
-    );
+    assert_eq!(s.w.dispatch.record_writes_sent(), sent);
 }
 
 #[tokio::test]
@@ -20997,13 +20996,10 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
         .unwrap();
     s.protocol.observe_deletes.store(false, SeqCst);
     s.protocol.publish_records.store(true, SeqCst);
-    let requests = s.router.log().len();
+    let sent = s.w.dispatch.record_writes_sent();
     restored.refresh_identity().await.unwrap();
     let events = read_put_back_events(&mut restored, 4).await;
-    let posts = s.router.log()[requests..]
-        .iter()
-        .filter(|line| line.starts_with("POST ") && line.ends_with("/ops"))
-        .count();
+    let posts = s.w.dispatch.record_writes_sent() - sent;
     let duties = restored.unacknowledged_events_for("sample").await.unwrap();
     assert_eq!(
         (hold_recreated, waits_count(&duties, &key), posts),
@@ -21102,14 +21098,11 @@ async fn test_record_put_back_in_place_restore_keeps_exact_local_receipt_positio
     let receipt_after_write = restored.state.deletion_receipts.contains_key(&id);
     s.protocol.observe_deletes.store(false, SeqCst);
     s.protocol.publish_records.store(true, SeqCst);
-    let requests = s.router.log().len();
+    let sent = s.w.dispatch.record_writes_sent();
     restored.refresh_identity().await.unwrap();
     let events = read_put_back_events(&mut restored, 4).await;
     let duties = restored.unacknowledged_events_for("sample").await.unwrap();
-    let posts = s.router.log()[requests..]
-        .iter()
-        .filter(|line| line.starts_with("POST ") && line.ends_with("/ops"))
-        .count();
+    let posts = s.w.dispatch.record_writes_sent() - sent;
     assert_eq!(
         (
             position_preserved,
@@ -21165,14 +21158,11 @@ async fn test_record_put_back_hold_free_in_place_restore_preserves_the_tombstone
     let hold_recreated = replacement_at(&restored, &key).is_some();
     s.protocol.observe_deletes.store(false, SeqCst);
     s.protocol.publish_records.store(true, SeqCst);
-    let requests = s.router.log().len();
+    let sent = s.w.dispatch.record_writes_sent();
     restored.refresh_identity().await.unwrap();
     let events = read_put_back_events(&mut restored, 4).await;
     let duties = restored.unacknowledged_events_for("sample").await.unwrap();
-    let posts = s.router.log()[requests..]
-        .iter()
-        .filter(|line| line.starts_with("POST ") && line.ends_with("/ops"))
-        .count();
+    let posts = s.w.dispatch.record_writes_sent() - sent;
     assert_eq!(
         (
             survived_hold_free,
@@ -22272,7 +22262,8 @@ async fn test_record_publication_restores_an_original_result_after_a_complete_su
                 } => assert!(!applied),
                 other => panic!("unexpected original outcome {other:?}"),
             }
-            assert_eq!(s.w.dispatch.applied().len(), count);
+            // Only the restore's own key was applied since.
+            assert_eq!(s.w.dispatch.applied().len(), count + 1);
         })
         .await;
     }
@@ -23696,8 +23687,8 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_th
     // An app registers n = 0..3, a scope-removing renewal cuts off n = 3 (leaving no current
     // receive key in the directory), and the app is restored from an older backup holding only
     // n = 0 (Dispatch spec 3.6, 12.4; Dispatch wire 6.2). The restored app must discover the
-    // cutoff floor (`current.highest_n = 3`), register n = 4 above it, set `own_key_n = 4` so
-    // its earlier registrations n = 1..3 are taken as its own, and go on.
+    // cutoff floor (`current.highest_n = 3`), register n = 4 above it, take its earlier
+    // registrations n = 1..3 as its own, and go on.
     let s = Setup::new();
     let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
     // Take a backup while the app only holds receive key n = 0.
@@ -23737,8 +23728,9 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_th
     .await
     .unwrap();
 
-    // First receive reads the feed (meeting n = 1..3 and cert.put), delivers app.put with the
-    // reduced cert, learns `highest_n = 3` from 409 conflict, and registers n = 4.
+    // The first read finds the reduced certificate ahead in the feed, delivers app.put with
+    // it, learns `highest_n = 3` from the 409 conflict, and registers n = 4; then it reads
+    // the feed from the restored cursor.
     let report = restored.receive(None).await.unwrap();
     assert!(restored.alarm().is_none(), "alarm: {:?}", restored.alarm());
     assert_eq!(restored.cert().hash(), renewed.hash());
@@ -23756,8 +23748,7 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_th
         report.events
     );
 
-    // The second receive walks the feed and meets the app's earlier registrations n = 1..3:
-    // because `own_key_n` was set to 4, they are the app's own, told once.
+    // The feed's registrations n = 1..3 from before key 4 are the app's own, told once.
     let second = restored.receive(None).await.unwrap();
     assert_eq!(restored.pause(), None);
     assert_eq!(taken(&restored), vec![1, 2, 3]);
@@ -23769,9 +23760,9 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_th
 #[tokio::test]
 async fn test_restore_not_ended_by_a_key_of_its_backup_in_the_feed() {
     // The backup holds key 1 with its registration unanswered; the app registered key 2
-    // after it, and a scope-removing renewal cut that off. The restored app waits for its
-    // certificate in the feed before it registers a key of its own, and meets both keys on
-    // the way: key 1 isn't the restore's own, so key 2 is still taken as the app's own.
+    // after it, and a scope-removing renewal cut that off. The restored app takes its
+    // certificate from the feed ahead, registers a key of its own, and then meets both keys
+    // in the feed: key 1 isn't the restore's own, and key 2 is taken as the app's.
     let s = Setup::new();
     let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
     s.w.dispatch
@@ -23806,6 +23797,126 @@ async fn test_restore_not_ended_by_a_key_of_its_backup_in_the_feed() {
     assert_eq!(restored.receive_key_numbers().last(), Some(&3));
     assert_eq!(taken(&restored), vec![2]);
     assert!(!restored.restore_key_open());
+}
+
+/// A wallet's backup, three notes sent to it since, and then a renewal that took a scope
+/// from it, which cuts off its receive key: the earlier certificate no longer counts.
+async fn backed_up_before_a_reduction(s: &Setup) -> (crate::app::AppBackup, Vec<u64>, AppCert) {
+    let mut wallet = join_scoped(s, "wallet", &["sample-a", "sample-c"]).await;
+    let backup = wallet.backup().await.unwrap();
+    let me = wallet.app_id();
+    let notes = (0..3).map(|_| s.w.note(me, "queued").0).collect();
+    s.w.clock.advance_ms(1_000);
+    let earlier = wallet.cert().clone();
+    let renewed = renewed_cert(s, "wallet", &["sample-a"]);
+    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+    assert!(s.w.dispatch.app(&me).receive_key.is_none());
+    (backup, notes, renewed)
+}
+
+/// `backup` restored on a store of its own, reading one item a page.
+async fn restored_by_items(s: &Setup, backup: &crate::app::AppBackup) -> App {
+    let config = AppConfig {
+        page_size: 1,
+        ..World::config()
+    };
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    App::restore(s.env_on(store), s.protocol.clone(), config, backup)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_restore_after_a_scope_removal_hands_nothing_over_before_its_key() {
+    // The service takes the restore's key only under the renewed certificate, which lies
+    // ahead in the feed, behind notes of several pages: the app looks for it there, and
+    // hands nothing over until its key is registered (Dispatch spec 12.4 "Receive keys").
+    let s = Setup::new();
+    let (backup, notes, renewed) = backed_up_before_a_reduction(&s).await;
+    let mut restored = restored_by_items(&s, &backup).await;
+    let start = restored.cursor();
+    // The key is refused, the record goes, and the key's second registration is lost.
+    s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
+        path: "ops".into(),
+        after: 2,
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert_eq!(restored.cert().hash(), renewed.hash());
+    assert_eq!(restored.cursor(), start);
+    assert!(restored.restore_key_open());
+    assert!(restored.end_reconcile_for("sample").await.is_err());
+
+    let mut events = Vec::new();
+    loop {
+        let report = restored.receive(None).await.unwrap();
+        assert!(!restored.restore_key_open());
+        events.extend(report.events);
+        if !report.more {
+            break;
+        }
+    }
+    for seq in notes {
+        // Its sender's document doesn't list the certificate here, so the check that names it
+        // is what says that the note was handled.
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AppEvent::MessageDropped { seq: at, .. } if *at == seq)),
+            "{seq}: {events:?}"
+        );
+    }
+    assert_eq!(restored.receive_key_numbers().last(), Some(&1));
+    assert_eq!(restored.pause(), None);
+}
+
+#[tokio::test]
+async fn test_restore_look_ahead_for_its_certificate_goes_on_at_the_next_read() {
+    // Each call has time for one page: the look for the certificate goes on where the last
+    // one stopped, so it comes to an end however long the feed is.
+    let s = Setup::new();
+    let (backup, notes, renewed) = backed_up_before_a_reduction(&s).await;
+    let mut restored = restored_by_items(&s, &backup).await;
+    restored.config.call_budget_ms = 0;
+    let start = restored.cursor();
+    let mut looks = 0;
+    while restored.cert().hash() != renewed.hash() {
+        assert_eq!(restored.cursor(), start);
+        let _ = restored.receive(None).await;
+        looks += 1;
+        assert!(looks < 20, "the look never ends");
+    }
+    assert!(looks > notes.len());
+    assert!(!restored.restore_key_open());
+    assert_eq!(restored.receive_key_numbers().last(), Some(&1));
+}
+
+#[tokio::test]
+async fn test_restore_after_a_scope_removal_delivers_the_record_its_backup_owed() {
+    // The app had taken the renewed certificate, and its record under it hadn't reached the
+    // service when the backup was taken: the restore delivers it before its key.
+    let s = Setup::new();
+    let (backup, _, renewed) = backed_up_before_a_reduction(&s).await;
+    let mut wallet = restored_by_items(&s, &backup).await;
+    s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
+        path: "ops".into(),
+        after: 1,
+    });
+    assert!(wallet.receive(None).await.is_err());
+    let backup = wallet.backup().await.unwrap();
+    assert_eq!(backup.cert, *renewed.signed());
+    let held = s.w.dispatch.app(&wallet.app_id()).record.unwrap();
+    assert_ne!(held, backup.record);
+    drop(wallet);
+
+    let mut restored = restored_by_items(&s, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert!(!restored.restore_key_open());
+    assert_eq!(
+        s.w.dispatch.app(&restored.app_id()).record.as_ref(),
+        Some(restored.record())
+    );
+    assert_eq!(s.w.dispatch.app(&restored.app_id()).receive_n, Some(1));
 }
 
 #[tokio::test]
@@ -23843,8 +23954,7 @@ async fn test_rotate_before_first_read_after_restore_does_not_mark_key_checked()
         !state.key_checked,
         "rotate() before first read must not set key_checked"
     );
-    assert_eq!(state.own_key_n, None);
-    assert_eq!(state.key_current, None);
+    assert!(!state.key_open && !state.key_current);
 
     let mut second_member = serde_json::Map::new();
     second_member.insert("v".into(), serde_json::json!(2));
@@ -23856,12 +23966,12 @@ async fn test_rotate_before_first_read_after_restore_does_not_mark_key_checked()
         AppError::Refused(Refusal::NotNow(_))
     ));
 
-    // After the first read, the directory is checked, key_checked becomes true with
-    // key_current == Some(true), and the newer published app record was read.
+    // After the first read, the directory is checked and the newer published app record was
+    // read; the restore's own key was registered already, so no other one is.
     restored.receive(None).await.unwrap();
     let state = restored.state.restore.as_ref().expect("restore state");
     assert!(state.key_checked);
-    assert_eq!(state.key_current, Some(true));
+    assert_eq!(restored.receive_key_numbers().last(), Some(&1));
     let listed_record =
         pubky_dispatch_core::records::AppRecord::verify(restored.record(), &s.w.alice.public())
             .unwrap();

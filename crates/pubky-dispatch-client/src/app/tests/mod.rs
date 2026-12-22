@@ -13,6 +13,7 @@ mod moves;
 mod not_registered;
 mod order_model;
 mod own_record;
+mod own_store;
 mod parked;
 mod passed;
 mod pause;

@@ -510,18 +510,7 @@ impl App {
             .filter(|time| time.key == old_key)
             .and_then(|time| time.offset_ms);
         // Dispatch spec 3.6, 12.6 step 1: `n` higher than every `n` the app registered.
-        let highest = self
-            .state
-            .receive_keys
-            .keys()
-            .chain(self.state.registrations.keys())
-            .chain(self.state.known_kids.values())
-            .copied()
-            .max()
-            .unwrap_or(0);
-        let n = highest
-            .checked_add(1)
-            .ok_or_else(|| AppError::InvalidData("receive key numbers ran out".into()))?;
+        let n = self.unused_key_n()?;
         let fresh = ReceiveKey::generate(n)?;
         let record = ReceiveKeyRecord::sign(
             &self.state.keys,
@@ -657,12 +646,10 @@ impl App {
         tx.delete(key::PENDING_PUBLISH)?;
         // Reconcile mode until the protocol's reconciliation ends it (Dispatch spec 12.6 step 5).
         let restore = self.state.restore.get_or_insert(RestoreState {
-            n_floor: n,
             key_checked: true,
-            own_key_n: Some(n),
             key_open: false,
             reconcile: true,
-            key_current: None,
+            key_current: false,
         });
         restore.reconcile = true;
         tx.put(key::RESTORE, restore)?;

@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::ops::{Condition, OpKind};
+use pubky_dispatch_core::ops::{Condition, OpKind, Position, SignedOp};
 use pubky_dispatch_core::records::{
     AppCert, AppRecord, AppRecordBody, IdentityDoc, RecordOrder, is_renewal,
 };
@@ -28,9 +28,9 @@ use super::next_body::{CertBody, NextBody};
 use super::own_record::{RecordExpiries, RecordExpiry};
 use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMembers};
 use super::state::{PendingRecord, Tx, key};
-use super::{App, AppError, GoAhead, Publication};
+use super::{App, AppError, GoAhead, Publication, Refusal};
 use crate::client::Batch;
-use crate::client::answers::{EntryDigest, OwnDirectory};
+use crate::client::answers::{EntryDigest, FeedItem, FeedQuery, OwnDirectory};
 use crate::error::ClientError;
 
 /// The signed renewal and the feed position at which its widening belongs. Its
@@ -1071,6 +1071,73 @@ impl App {
         self.renewal_looked_ms =
             (listed_now.is_some_and(|l| l != self.state.cert.hash())).then_some(now);
         Ok(Some(found))
+    }
+
+    /// Deliver a record under the certificate the own `identity.json` lists, before the
+    /// app's feed is read: after a restore whose key the service takes only then (Dispatch
+    /// spec 3.2, 12.4; Dispatch wire 6.2). The app may present that certificate already, its
+    /// record not delivered when the backup was taken. Otherwise its `cert.put` lies ahead in
+    /// the feed, which is looked through for it: nothing is passed, kept or handed over, and
+    /// the certificate proves itself, signed by the identity and listed by its hash. A look
+    /// the call's time doesn't allow to finish goes on at the next read.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NotNow`] when it isn't found or can't be taken, tried again at the next
+    /// read; a failed call or commit.
+    pub(super) async fn take_listed_cert_ahead(&mut self) -> Result<(), AppError> {
+        let listed = self.state.own_doc.listed_cert(&self.state.meta.app_id);
+        let budget = self.begin_budget();
+        let mut after = Position {
+            generation: self.state.cursor.generation,
+            seq: self
+                .state
+                .cursor
+                .seq
+                .max(std::mem::take(&mut self.cert_looked_seq)),
+        };
+        let held = (listed == Some(self.state.cert.hash())).then(|| self.state.cert.clone());
+        let mut found = held.map(|cert| (cert, after.seq));
+        while found.is_none() {
+            let query = FeedQuery {
+                after: Some(after),
+                limit: Some(self.config.page()),
+                wait: None,
+            };
+            let result = self.client.feed(query).await;
+            let page = self.take(result).await?;
+            found = page.items.iter().find_map(|item| {
+                let FeedItem::Chain(item) = item else {
+                    return None;
+                };
+                let op = SignedOp::peek(&item.item).ok()?;
+                let OpKind::CertPut { cert, .. } = &op.body().kind else {
+                    return None;
+                };
+                self.renewal_from_feed(cert)
+                    .filter(|cert| listed == Some(cert.hash()))
+                    .map(|cert| (cert, item.seq))
+            });
+            if !page.more || page.scanned_through <= after.seq {
+                break;
+            }
+            after.seq = page.scanned_through;
+            if self.spent(&budget) {
+                self.cert_looked_seq = after.seq;
+                break;
+            }
+        }
+        if let Some((cert, seq)) = found
+            && self
+                .take_listed_renewal(cert, (after.generation, seq))
+                .await?
+        {
+            return Ok(());
+        }
+        Err(Refusal::NotNow(
+            "the certificate the own identity.json lists for the app can't be taken yet".into(),
+        )
+        .into())
     }
 
     /// What the Dispatch's directory shows it holds for this app, beside the record `batch`

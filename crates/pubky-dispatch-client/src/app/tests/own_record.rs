@@ -1822,7 +1822,8 @@ async fn test_own_record_other_device_never_writes_back_a_record_deleted_to_leav
     let backup = a.backup().await.unwrap();
     let mut b = restored_publishing(&w, &backup).await;
     b.receive(None).await.unwrap();
-    b.end_reconcile(UserConfirmed::new()).await.ok();
+    b.end_reconcile(UserConfirmed::new()).await.unwrap();
+    a.take_device_keys(b.device_keys()).await.unwrap();
     // A missing copy waits for a read, and the read writes it back after its feed.
     w.homeserver.remove(w.alice.public(), &path);
     assert_eq!(a.publish_record().await.unwrap(), Publication::AwaitingRead);
@@ -3460,6 +3461,7 @@ async fn test_renewal_member_default_carries_members_and_asks() {
             let backup = app.backup().await.unwrap();
             let mut other = restored_publishing(&w, &backup).await;
             other.receive(None).await.unwrap();
+            app.take_device_keys(other.device_keys()).await.unwrap();
             other
                 .set_protocol_member(PROTO, expected.clone(), None)
                 .await

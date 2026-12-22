@@ -230,7 +230,7 @@ impl App {
                         .state
                         .restore
                         .as_ref()
-                        .is_some_and(|restore| restore.key_current == Some(true));
+                        .is_some_and(|restore| restore.key_current);
                     let current = self.current_sequence(check.generation);
                     check.verdict = Some(match judge(reported, check.seq, current) {
                         HeldCursor::Clean if !key_current => HeldCursor::Unknown,

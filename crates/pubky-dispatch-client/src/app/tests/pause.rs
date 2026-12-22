@@ -16,8 +16,6 @@ use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
 use crate::transport::{MockTransport, TransportError};
 
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-
 fn assert_paused<T: std::fmt::Debug>(result: Result<T, AppError>) {
     match result {
         Err(error) => assert_eq!(
@@ -589,7 +587,7 @@ async fn test_pause_whose_save_fails_is_set_at_the_next_read() {
 }
 
 /// The ordinary restore on a second device: the old copy backs up and reads on, the new one
-/// restores that backup on its own store, reads, and rotates once it is due.
+/// restores that backup on its own store and reads.
 async fn two_copies(w: &World) -> (App, App) {
     let mut old = w.join("wallet").await;
     let me = old.app_id();
@@ -604,10 +602,7 @@ async fn two_copies(w: &World) -> (App, App) {
     new.refresh_identity().await.unwrap();
     new.receive(None).await.unwrap();
     assert_eq!(new.pause(), None);
-    let keys = new.receive_key_numbers().len();
-    w.clock.advance_ms(DAY_MS + 1);
-    new.receive(None).await.unwrap();
-    assert!(new.receive_key_numbers().len() > keys, "it rotated");
+    assert_eq!(new.receive_key_numbers().last(), Some(&1));
     (old, new)
 }
 
@@ -814,10 +809,10 @@ async fn test_pause_not_set_by_a_registration_a_device_went_above() {
 }
 
 #[tokio::test]
-async fn test_pause_not_set_by_a_restore_cut_off_at_its_key_check() {
-    // The key check and the key it registers are one commit: after a stop there, the
-    // restored app still registers a key of its own, above one the copy left behind made
-    // meanwhile.
+async fn test_pause_not_set_by_a_restore_cut_off_before_its_key_is_kept() {
+    // The store fails as the restore keeps the key it is about to register: after a stop
+    // there, the restored app still registers a key of its own, above one the copy left
+    // behind made meanwhile.
     let w = World::new();
     let mut old = w.join("wallet").await;
     let backup = old.backup().await.unwrap();
@@ -849,8 +844,9 @@ async fn test_pause_not_set_by_a_restore_cut_off_at_its_key_check() {
 
 #[tokio::test]
 async fn test_restore_key_shown_as_current_counts_as_registered() {
-    // The backup holds a rotation whose answer was lost, and the key check finds its key
-    // current: the app made it and the service holds it.
+    // The backup holds a rotation whose answer was lost, and the directory shows its key
+    // current: the app made it and the service holds it, and the restore registers its own
+    // above it.
     let w = World::new();
     let mut app = w.join("wallet").await;
     w.dispatch
@@ -865,7 +861,9 @@ async fn test_restore_key_shown_as_current_counts_as_registered() {
     });
     assert!(restored.receive(None).await.is_err());
     assert!(restored.state.receive_keys[&1].registered);
+    assert!(restored.state.restore.as_ref().unwrap().key_current);
     assert!(!restored.restore_key_open());
+    assert_eq!(w.dispatch.app(&restored.app_id()).receive_n, Some(2));
 }
 
 #[tokio::test]
@@ -1130,16 +1128,17 @@ async fn test_pause_not_hidden_by_a_shared_key_no_service_registered() {
     .await
     .unwrap();
     device.receive(None).await.unwrap();
+    app.take_device_keys(device.device_keys()).await.unwrap();
     w.clock.advance_ms(1_000);
     w.dispatch.fail_next(Fault::Unreachable {
         path: "ops".into(),
         after: 0,
     });
     assert!(app.rotate().await.is_err());
-    assert_eq!(app.receive_key_numbers().last(), Some(&1));
-    other_copy_registers(&w.dispatch, &app.cert().clone(), 1);
+    assert_eq!(app.receive_key_numbers().last(), Some(&2));
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 2);
     assert!(device.receive(None).await.unwrap().stopped);
     assert_eq!(device.pause(), None);
     assert_paused(device.take_device_keys(app.device_keys()).await);
-    assert_eq!(device.pause().map(|pause| pause.n), Some(1));
+    assert_eq!(device.pause().map(|pause| pause.n), Some(2));
 }

@@ -141,6 +141,9 @@ pub struct DispatchApp {
     pub renewed: Option<AppCert>,
     /// The current receive key record (signed).
     pub receive_key: Option<SignedDoc>,
+    /// What `GET /directory` shows in place of that record, for a test of an entry that
+    /// doesn't verify.
+    pub shown_key: Option<SignedDoc>,
     /// The current receive key's number `n`.
     pub receive_n: Option<u64>,
     /// The highest receive-key `n` retired by a scope-removing reduction (Dispatch wire 3.8,
@@ -353,6 +356,8 @@ pub(crate) struct Inner {
     next_erasure_outcome: Option<ErasureOutcome>,
     /// Every operation applied, in order, for counting effects.
     pub(crate) applied: Vec<SignedOp>,
+    /// How many record writes the batches sent here held, applied or not.
+    record_writes_sent: usize,
     /// The signed freeze while the account is frozen (Dispatch spec 12.5).
     pub(crate) frozen: Option<SignedDoc>,
     /// A staged account: everything but uploads answers `503 staged`.
@@ -522,6 +527,7 @@ impl Inner {
             skip_shape_once: false,
             next_erasure_outcome: None,
             applied: Vec::new(),
+            record_writes_sent: 0,
             frozen: None,
             staged: false,
             activation: AccountActivation::Ordinary,
@@ -2205,6 +2211,12 @@ impl ScriptedDispatch {
         self.lock().applied.clone()
     }
 
+    /// How many record writes the batches sent to this Dispatch held, applied or not.
+    #[cfg(test)]
+    pub(crate) fn record_writes_sent(&self) -> usize {
+        self.lock().record_writes_sent
+    }
+
     /// What the Dispatch holds for `app`; empty for an app it never saw.
     pub fn app(&self, app: &[u8; 16]) -> DispatchApp {
         self.lock().apps.get(app).cloned().unwrap_or_default()
@@ -2863,6 +2875,11 @@ impl Inner {
             Err(refusal) => return Ok(batch::refused(&refusal)),
         };
         let signed: Vec<SignedDoc> = request.signed().cloned().collect();
+        self.record_writes_sent += signed
+            .iter()
+            .filter_map(|doc| SignedOp::peek(doc).ok())
+            .filter(|op| matches!(op.body().kind, OpKind::RecordPut(_)))
+            .count();
         self.submit(caller, &signed, request.cursor())
     }
 
@@ -3423,7 +3440,7 @@ impl Inner {
                 let app = self.apps.get(&entry.app_id)?;
                 Some(json!({ "app_id": zbase32_encode(&entry.app_id),
                              "record": app.record.as_ref()?,
-                             "receive_key": app.receive_key }))
+                             "receive_key": app.shown_key.as_ref().or(app.receive_key.as_ref()) }))
             })
             .collect();
         (

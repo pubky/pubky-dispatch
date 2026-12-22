@@ -14,9 +14,9 @@ use serde_json::{Map, json};
 
 use super::*;
 use crate::app::{
-    Alarm, AppBackup, AppError, AppEvent, EventId, IdentityRefresh, LOCAL_WRITE_OVERHEAD_BYTES,
-    LeaveMode, LeaveReport, MAX_STEP_LOCAL_BYTES, ParkReason, REVALIDATION_MS, Refusal,
-    RefusedCall, UserConfirmed,
+    Alarm, AppBackup, AppError, AppEvent, EventId, HeldCursor, IdentityRefresh,
+    LOCAL_WRITE_OVERHEAD_BYTES, LeaveMode, LeaveReport, MAX_STEP_LOCAL_BYTES, ParkReason,
+    REVALIDATION_MS, Refusal, RefusedCall, UserConfirmed,
 };
 use crate::error::ClientError;
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -803,7 +803,9 @@ async fn test_app_two_devices_rotating_at_once_one_discards_its_key() {
     )
     .await
     .unwrap();
-    b.end_reconcile(UserConfirmed::new()).await.ok();
+    b.receive(None).await.unwrap();
+    b.end_reconcile(UserConfirmed::new()).await.unwrap();
+    a.take_device_keys(b.device_keys()).await.unwrap();
     // Device A rotates; B doesn't know A's key yet: it waits for device sync.
     assert!(a.rotate().await.unwrap());
     let error_free = b.rotate().await.unwrap();
@@ -811,7 +813,7 @@ async fn test_app_two_devices_rotating_at_once_one_discards_its_key() {
     assert_eq!(b.alarm(), None);
     // Device sync brings A's key and kids: B reads on.
     b.take_device_keys(a.device_keys()).await.unwrap();
-    assert!(b.receive_key_numbers().contains(&1));
+    assert!(b.receive_key_numbers().contains(&2));
     let (seq, _) = w.note(me, "to both");
     let report = b.receive(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
@@ -3751,8 +3753,8 @@ async fn test_app_restore_ends_for_a_protocol_only_after_a_feed_page() {
 }
 
 /// A backup at key 0, six notes queued after it and three rotations since, restored to read
-/// one item a page: the key check takes key 3 at the first read, and the registrations of
-/// keys 1 and 2 come pages later.
+/// one item a page: the first read takes key 3 from the directory and registers key 4, and
+/// the registrations of keys 1 and 2 come pages later.
 async fn restored_three_rotations_on(w: &World) -> App {
     let mut app = w.join("wallet").await;
     let backup = app.backup().await.unwrap();
@@ -3861,10 +3863,10 @@ async fn test_app_restore_notice_is_told_again_after_a_load_until_acknowledged()
 }
 
 #[tokio::test]
-async fn test_app_restore_key_check_registration_lost_on_the_network_is_sent_again() {
-    // The key check set the end of what the restore takes at the key it registers, but
-    // that registration failed on the network: the next read sends it again, so the key is
-    // registered before the restore's checks finish (Dispatch spec 3.6, 12.4).
+async fn test_app_restore_registration_lost_on_the_network_is_sent_again() {
+    // The registration of the restore's own key failed on the network: the next read sends
+    // it again before the feed, so the key is registered before the restore's checks finish
+    // (Dispatch spec 3.6, 12.4).
     let w = World::new();
     let mut app = w.join("wallet").await;
     let backup = backup_then_rotate(&w, &mut app).await;
@@ -3875,7 +3877,7 @@ async fn test_app_restore_key_check_registration_lost_on_the_network_is_sent_aga
         after: 0,
     });
     assert!(restored.receive(None).await.is_err());
-    assert_eq!(restored.state.restore.as_ref().unwrap().own_key_n, Some(2));
+    assert!(restored.restore_key_open());
     assert!(!restored.state.receive_keys[&2].pending.is_empty());
     // It fails again: the read stops before the feed, and the restore's checks wait.
     w.dispatch.fail_next(Fault::Unreachable {
@@ -3896,11 +3898,10 @@ async fn test_app_restore_key_check_registration_lost_on_the_network_is_sent_aga
 }
 
 #[tokio::test]
-async fn test_app_restore_number_taken_after_the_key_check_is_registered_above() {
-    // The key check saw key 1 current and made key 2; that registration failed, and the
-    // copy the backup came from took number 2 since. The restore's own key isn't registered
-    // yet, so it takes that one too, and the next read registers above it (Dispatch spec
-    // 3.6, 12.4).
+async fn test_app_restore_number_taken_meanwhile_is_registered_above() {
+    // The restore saw key 1 current and made key 2; that registration failed, and the copy
+    // the backup came from took number 2 since. The restore's own key isn't registered yet,
+    // so the next read takes that one too and registers above it (Dispatch spec 3.6, 12.4).
     let w = World::new();
     let mut app = w.join("wallet").await;
     let backup = backup_then_rotate(&w, &mut app).await;
@@ -3912,12 +3913,6 @@ async fn test_app_restore_number_taken_after_the_key_check_is_registered_above()
     });
     assert!(restored.receive(None).await.is_err());
     other_copy_registers(&w.dispatch, &restored.cert().clone(), 2);
-    let taking = restored.receive(None).await;
-    assert!(
-        matches!(taking, Err(AppError::Refused(Refusal::NotNow(_)))),
-        "{taking:?}"
-    );
-    assert_eq!(restored.pause(), None);
     let mut told = elsewhere(&restored.receive(None).await.unwrap().events);
     told.extend(read_to_the_end(&mut restored).await);
     assert!(matches!(told[..], [(1, Some(_))]), "{told:?}");
@@ -3943,8 +3938,8 @@ async fn test_app_restore_registration_after_its_own_key_pauses() {
     assert_eq!(restored.pause().map(|pause| pause.n), Some(3));
 }
 
-/// A restore whose key was current at its check takes nothing after it: a later
-/// registration no device made, read in the feed, pauses it.
+/// The backup's key was still the current one: the restore registers a key of its own all
+/// the same, and a later registration no device made, read in the feed, pauses it.
 #[tokio::test]
 async fn test_app_restore_with_its_key_current_pauses_on_a_later_unknown_key() {
     let w = World::new();
@@ -3953,9 +3948,9 @@ async fn test_app_restore_with_its_key_current_pauses_on_a_later_unknown_key() {
     let (mut restored, _) = restored(&w, &backup).await;
     restored.receive(None).await.unwrap();
     w.clock.advance_ms(30 * 24 * HOUR);
-    other_copy_registers(&w.dispatch, &restored.cert().clone(), 1);
+    other_copy_registers(&w.dispatch, &restored.cert().clone(), 2);
     assert!(restored.receive(None).await.unwrap().stopped);
-    assert_eq!(restored.pause().map(|pause| pause.n), Some(1));
+    assert_eq!(restored.pause().map(|pause| pause.n), Some(2));
     assert!(taken(&restored).is_empty());
 }
 
@@ -3969,10 +3964,10 @@ async fn test_app_restore_with_its_key_current_pauses_on_a_later_conflict() {
     let (mut restored, _) = restored(&w, &backup).await;
     restored.receive(None).await.unwrap();
     w.clock.advance_ms(30 * 24 * HOUR);
-    other_copy_registers(&w.dispatch, &restored.cert().clone(), 1);
+    other_copy_registers(&w.dispatch, &restored.cert().clone(), 2);
     let error = restored.rotate().await.unwrap_err();
     assert_eq!(error, AppError::Refused(Refusal::Paused));
-    assert_eq!(restored.pause().map(|pause| pause.n), Some(1));
+    assert_eq!(restored.pause().map(|pause| pause.n), Some(2));
 }
 
 /// Once reconciliation ends with its checks done, the restore is over: its record goes.
@@ -3990,14 +3985,43 @@ async fn test_app_restore_record_goes_when_reconciliation_ends() {
 }
 
 #[tokio::test]
-async fn test_app_restore_with_its_current_key_registers_nothing() {
-    let w = World::new();
-    let mut app = w.join("wallet").await;
-    let backup = app.backup().await.unwrap();
-    let (mut restored, _) = restored(&w, &backup).await;
-    restored.receive(None).await.unwrap();
-    assert!(elsewhere(&restored.take_events()).is_empty());
-    assert_eq!(restored.receive_key_numbers(), vec![0]);
+async fn test_app_restore_with_its_key_current_registers_its_own_before_the_feed() {
+    // The copy the backup came from still runs, on a quiet feed: the restore's registration
+    // is what it learns from, and it is there before the restored app reads anything. The
+    // restored app's cursor move follows once its check of the held cursor is settled, which
+    // a read before the identity document was confirmed leaves open.
+    for confirmed in [true, false] {
+        let w = World::new();
+        let mut app = w.join("wallet").await;
+        app.receive(None).await.unwrap();
+        let backup = app.backup().await.unwrap();
+        let (mut restored, _) = restored(&w, &backup).await;
+        if confirmed {
+            restored.refresh_identity().await.unwrap();
+        }
+        w.dispatch.fail_next(Fault::Unreachable {
+            path: "/feed".into(),
+            after: 0,
+        });
+        assert!(restored.receive(None).await.is_err());
+        assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(1));
+        let report = restored.receive(None).await.unwrap();
+        assert!(elsewhere(&report.events).is_empty());
+        assert_eq!(restored.receive_key_numbers(), vec![1]);
+        if !confirmed {
+            assert_eq!(w.dispatch.app(&app.app_id()).cursor, 0);
+            restored.refresh_identity().await.unwrap();
+            restored.receive(None).await.unwrap();
+        }
+        assert_eq!(restored.restore_held_cursor(), Some(HeldCursor::Clean));
+        let held = w.dispatch.app(&app.app_id()).cursor;
+        assert_eq!(held, restored.cursor().seq, "{confirmed}");
+        // The copy left behind pauses at its next read, and the restored one goes on.
+        assert!(app.receive(None).await.unwrap().stopped);
+        assert_eq!(app.pause().map(|pause| pause.n), Some(1));
+        restored.receive(None).await.unwrap();
+        assert_eq!(restored.pause(), None);
+    }
 }
 
 #[tokio::test]
@@ -5018,6 +5042,7 @@ async fn test_duty_event_ids_after_a_restore_on_a_fresh_store_are_new() {
     .await
     .unwrap();
     assert!(restored.take_events().is_empty());
+    restored.receive(None).await.unwrap();
     let after = refuse_next(&w, &mut restored).await;
     assert_eq!(after.len(), before.len(), "{after:?}");
     // The same counters, under a new epoch: no ID equals one from before.
@@ -5062,6 +5087,7 @@ async fn test_duty_events_and_owed_calls_carried_across_a_restore_in_place() {
         .unwrap();
     assert_eq!(restored.take_events(), duties);
     assert_eq!(restored.unacknowledged_events().await.unwrap(), duties);
+    restored.receive(None).await.unwrap();
     // Its next duty events continue the store's epoch and counter.
     let last = last_id(&duties);
     let next = refuse_next(&w, &mut restored).await;
@@ -9138,9 +9164,9 @@ async fn test_deny_list_unchecked_change_behind_the_cursor_at_a_key_change_is_ch
 
 #[tokio::test]
 async fn test_deny_list_unverifiable_change_after_a_restores_gap_is_not_lost() {
-    // The restore tells its gap at the backup's cursor s; a change at s + 1 accepted after
-    // that gap's list was read, by a writer revoked since, notes its gap at s too: it is
-    // told again, so the protocol and the copy end as the service has it.
+    // The restore tells its gap at the backup's cursor; a change accepted after that gap's
+    // list was read, by a writer revoked since, notes a gap of its own: it is told too, so
+    // the protocol and the copy end as the service has it.
     let w = World::new();
     let mut manager = manager_of(&w).await;
     let mut reader = join_holding(&w, "reader", &[Permission::ListsRead]).await;
@@ -9165,7 +9191,8 @@ async fn test_deny_list_unverifiable_change_after_a_restores_gap_is_not_lost() {
             .collect::<Vec<_>>(),
         [(backup.cursor.generation, backup.cursor.seq)]
     );
-    assert_eq!(restored.cursor().seq, backup.cursor.seq);
+    // It read its own registration.
+    assert_eq!(restored.cursor().seq, backup.cursor.seq + 1);
     let x = [7; 32];
     manager.deny(&x).await.unwrap();
     w.dispatch.revoke(manager.app_id()).unwrap();

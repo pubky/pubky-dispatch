@@ -11075,7 +11075,7 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
     {
         let mut dispatch = w.dispatch.lock();
         let entry = dispatch.apps.get_mut(&me).unwrap();
-        entry.receive_key = entry.record.clone();
+        entry.shown_key = entry.record.clone();
     }
     let mut restored = App::restore(
         router.env(&w, Arc::new(MemoryStore::new())),

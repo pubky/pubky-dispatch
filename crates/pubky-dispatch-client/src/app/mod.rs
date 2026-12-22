@@ -860,9 +860,9 @@ pub(crate) struct AppState {
     pub(crate) go_ahead: GoAhead,
     /// The last restore's check of the cursor the service holds (`hcur`).
     pub(crate) restore_cursor: Option<held_cursor::RestoreCursor>,
-    /// After a restore, no read reached the end of the feed yet once its key check closed
-    /// the registrations it takes as its own (`rpage`): one of them, or a continuity gap
-    /// from the backup's position, may still be ahead (Dispatch spec 8.3, 12.4 step 2.4).
+    /// After a restore, no read reached the end of the feed yet with the restore's own key
+    /// registered (`rpage`): a registration it takes as the app's, or a continuity gap from
+    /// the backup's position, may still be ahead (Dispatch spec 8.3, 12.4 step 2.4).
     pub(crate) restore_page_owed: bool,
     pub(crate) leave: Option<LeaveState>,
     pub(crate) service_time: Option<ServiceTime>,
@@ -1041,6 +1041,10 @@ pub struct App {
     /// and the app holds no `cert.put` for, without finding it, device clock
     /// ([`App::take_renewal_listed_elsewhere`]). In memory only.
     renewal_looked_ms: Option<u64>,
+    /// How far ahead in the feed a restore looked for its certificate when the call's time
+    /// was up ([`App::take_listed_cert_ahead`]): the next read looks on from there. In memory
+    /// only.
+    cert_looked_seq: u64,
     /// Where a wait for the feed starts, as the last read left it ([`App::feed_wait`]). In
     /// memory only: a restart waits from the cursor.
     next_wait: wait::NextWait,
@@ -1393,6 +1397,7 @@ impl App {
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
+                cert_looked_seq: 0,
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
@@ -1580,6 +1585,7 @@ impl App {
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
+                cert_looked_seq: 0,
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
@@ -2312,6 +2318,15 @@ impl App {
             // (Dispatch spec 8.2). The common commit preserves the alarm.
             self.ready_local().await?;
             self.check_own_key().await?;
+            self.layered_backup_of_store().await
+        })
+        .await
+    }
+
+    /// [`App::backup_layered`] of what the store holds, whatever another copy of the app did
+    /// since.
+    async fn layered_backup_of_store(&mut self) -> Result<AppBackup, AppError> {
+        Box::pin(async move {
             self.bound_unverified().await?;
             // The local ID the copy of a kept effect's feed entry takes is reserved in the
             // live store first, for a halted app too (its commit also keeps a service
@@ -2630,6 +2645,44 @@ impl App {
         .await
     }
 
+    /// Restore the app in place from what its own store holds (Dispatch spec 12.4), called
+    /// instead of [`App::load`] by a host that knows the store itself went back to an earlier
+    /// state, such as a server's older database or a device image put back, and that no other
+    /// copy of the app still runs. What the app did after that state looks to it like
+    /// another copy's work, so a load would pause it; this ends a pause too.
+    ///
+    /// It takes [`App::backup_layered`] of the store, every protocol's layer included, and
+    /// restores it as [`App::restore`] does, in one commit. A crash before that commit loses
+    /// nothing: call it again. After it the app does what it does after any restore: it
+    /// registers a key of its own at its next read and is in reconcile mode.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::load`], [`App::backup_layered`] and [`App::restore`]; the store then keeps
+    /// what it held.
+    pub async fn restore_from_store(
+        env: AppEnv,
+        protocols: impl Into<ProtocolSet>,
+        config: AppConfig,
+        app_id: [u8; 16],
+    ) -> Result<App, AppError> {
+        let protocols: ProtocolSet = protocols.into();
+        Box::pin(async move {
+            let mut app =
+                Self::load(env.clone(), protocols.clone(), config.clone(), app_id).await?;
+            let mut backup = app.layered_backup_of_store().await?;
+            // The restored app meets the registration the store paused on again, and tells it.
+            if let Some(pause) = app.pause() {
+                backup.duties.retain(|kept| {
+                    !matches!(kept.duty, events::Duty::RegisteredElsewhere { n, .. } if n == pause.n)
+                });
+            }
+            drop(app);
+            Self::restore(env, protocols, config, &backup).await
+        })
+        .await
+    }
+
     /// The app a backup restores and the one commit that installs it, checked and built
     /// within the store's sizes; nothing is written.
     async fn restore_commit(
@@ -2854,37 +2907,13 @@ impl App {
             }
             // A held record that doesn't verify, such as one over its size cap (Dispatch wire
             // 3.4 Size), is signed again from the key the backup holds, with its `n` and kid, so
-            // the restored app can always register a key it holds (Dispatch spec 12.4). Any
-            // pending batch a receive key carries must decode and hold exactly one
-            // `receive_key.put` operation whose record matches `held.record` (Dispatch spec 3.6,
-            // 12.4; Dispatch wire 6.2).
+            // the restored app can always register a key it holds (Dispatch spec 12.4). A
+            // registration the backup still had to send goes with its batch: the restored app
+            // registers a key of its own, and the only batch a key holds is that one's.
             let mut receive_keys: BTreeMap<u64, HeldKey> = BTreeMap::new();
             for held in &backup.receive_keys {
                 let mut held = held.clone();
-                if !held.pending.is_empty() {
-                    let batch = Batch::from_body(held.pending.clone())
-                        .map_err(|_| invalid("a receive key's pending batch does not decode"))?;
-                    match batch.ops() {
-                        [op] => match &op.body().kind {
-                            OpKind::ReceiveKeyPut { record } if record == &held.record => {}
-                            OpKind::ReceiveKeyPut { .. } => {
-                                return Err(invalid(
-                                    "a receive key's pending batch does not match its held record",
-                                ));
-                            }
-                            _ => {
-                                return Err(invalid(
-                                    "a receive key's pending batch holds an operation other than receive_key.put",
-                                ));
-                            }
-                        },
-                        _ => {
-                            return Err(invalid(
-                                "a receive key's pending batch must hold exactly one receive_key.put",
-                            ));
-                        }
-                    }
-                }
+                held.pending.clear();
                 if ReceiveKeyRecord::verify(&held.record, &cert).is_err() {
                     let record = ReceiveKeyRecord::sign(
                         &backup.keys,
@@ -2893,11 +2922,9 @@ impl App {
                     )
                     .map_err(|_| invalid("a receive key it holds can't be signed"))?;
                     held.record = record.signed().clone();
-                    held.pending = Vec::new();
                 }
                 receive_keys.insert(held.key.n, held);
             }
-            let n_floor = receive_keys.keys().next_back().copied().unwrap_or(0);
             let mut cursor = backup.cursor;
             // The service may hold a later cursor: the first move after the restore is sent.
             cursor.at_service = 0;
@@ -3317,12 +3344,10 @@ impl App {
                 alarm: None,
                 pause: None,
                 restore: Some(RestoreState {
-                    n_floor,
                     key_checked: false,
-                    own_key_n: None,
                     key_open: true,
                     reconcile: true,
-                    key_current: None,
+                    key_current: false,
                 }),
                 base_unread: None,
                 cert_refused: cert_refused.clone(),
@@ -3493,6 +3518,7 @@ impl App {
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
+                cert_looked_seq: 0,
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
@@ -4165,17 +4191,17 @@ impl App {
     /// continuity: that is the user's recovery decision, [`App::end_reconcile`] (Dispatch
     /// spec 8.3).
     ///
-    /// After a restore it waits for the restore's own checks: the receive key check has
-    /// closed the registrations the restore takes as its own, and after it a read has reached
-    /// the end of the feed, a page with nothing more to follow processed to its end. By then
+    /// After a restore it waits for the restore's own checks: the restore's receive key is
+    /// registered, which closes the registrations it takes as its own, and after it a read
+    /// has reached the end of the feed, a page with nothing more to follow processed to its
+    /// end. By then
     /// every one of those registrations was met, as they all lie before that
     /// end, and the chain decided the continuity from the backup's position, which it defers
     /// only while more follows, so a gap from there shows. Each runs at a [`App::receive`];
     /// a call before them is refused for now, nothing kept, and the protocol calls again
-    /// after a later read. A read that can't finish them, as while the own directory entry
-    /// doesn't verify, holds the call each time; [`App::end_reconcile`] ends the mode then,
-    /// as the user's decision, and the restore's rule still judges the registrations met
-    /// until they finish.
+    /// after a later read. [`App::end_reconcile`] ends the mode before they finish, as the
+    /// user's decision, and the restore's rule still judges the registrations met until they
+    /// do.
     ///
     /// # Errors
     ///
@@ -4237,22 +4263,13 @@ impl App {
     }
 
     /// Whether the last restore's own checks are done, so its reconcile mode may end without
-    /// the user (Dispatch spec 8.3, 12.4): its receive key check closed the registrations it
-    /// takes as its own, and a read since reached the end of the feed (`rpage` gone), so every
-    /// one of them was met and the continuity from the backup's position
-    /// decided. True without a restore, as after a provider loss alone, whose own steps hold
-    /// the mode until its upload.
+    /// the user (Dispatch spec 8.3, 12.4): it registered a receive key of its own, and a read
+    /// since reached the end of the feed (`rpage` gone), so every registration since the
+    /// backup was met and the continuity from the backup's position decided. True without a
+    /// restore, as after a provider loss alone, whose own steps hold the mode until its
+    /// upload.
     fn restore_checked(&self) -> bool {
-        self.restore_key_closed() && !self.state.restore_page_owed
-    }
-
-    /// Whether the last restore's receive key check closed the registrations it takes
-    /// (`own_key_n`, set once the key it registers is noted); true without a restore.
-    fn restore_key_closed(&self) -> bool {
-        self.state
-            .restore
-            .as_ref()
-            .is_none_or(|r| r.key_checked && r.own_key_n.is_some())
+        !self.restore_key_open() && !self.state.restore_page_owed
     }
 
     /// Ends reconcile mode for every protocol at once, and the unverified continuity with
