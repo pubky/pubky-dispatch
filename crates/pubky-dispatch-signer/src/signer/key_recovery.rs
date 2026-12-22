@@ -734,10 +734,8 @@ impl Signer {
             // the refusal mapped as `key_recover` maps it, and an enrollment never sent leaves
             // it free to stop.
             refused if unsent => {
-                let first = held == Held::InPlace && self.state.before_first_version();
                 let error = match refused {
-                    Ok(_) => stop(KeyRecoveryStop::SurveyChanged),
-                    Err(SignerError::Refused(Refusal::FirstEnrollmentUnavailable)) if !first => {
+                    Ok(_) | Err(SignerError::Refused(Refusal::FirstEnrollmentUnavailable)) => {
                         stop(KeyRecoveryStop::SurveyChanged)
                     }
                     Err(error) => error,
@@ -1017,13 +1015,12 @@ impl Signer {
                     .await
             }
         };
-        let first = held == Held::InPlace && self.state.before_first_version();
         let built = match planned {
             Ok(plan) if plan.survey.digest == digest => {
                 self.recovered_records(origin, plan, &answer, dropped)
             }
             Ok(_) => Err(stop(KeyRecoveryStop::SurveyChanged)),
-            Err(SignerError::Refused(Refusal::FirstEnrollmentUnavailable)) if !first => {
+            Err(SignerError::Refused(Refusal::FirstEnrollmentUnavailable)) => {
                 Err(stop(KeyRecoveryStop::SurveyChanged))
             }
             Err(error) => Err(error),
@@ -1031,10 +1028,8 @@ impl Signer {
         match built {
             Ok((state, flow)) => self.commit(state, Some(flow)).await,
             Err(error @ (SignerError::Refused(_) | SignerError::Alarm(_))) => {
-                Err(if answer.service_key == observed.body().service_key {
+                Err(if self.enrollment_settled(&observed, &answer).await? {
                     self.end_key_recovery(held, error).await
-                } else if self.selected_key_changed(&observed, &answer).await? {
-                    self.release_key_recovery(held, error).await
                 } else {
                     // The enrollment's answer alone doesn't show a changed key. Until the
                     // survey succeeds or the discovery shows it, this retry is kept.
@@ -1119,19 +1114,6 @@ impl Signer {
             step: DeliverStep::BackupWritten,
         };
         Ok((state, flow))
-    }
-
-    /// End a recovery with the key alone refused before its version was signed, with
-    /// `refused`: records made for it on a store that held none are deleted, and this signer
-    /// reads as not set up from then on. In place the records stay as they were. Until this
-    /// install has its first version, it retains the selected enrollment for another survey.
-    /// Over unusable records, nothing was written.
-    async fn end_key_recovery(&mut self, held: Held, refused: SignerError) -> SignerError {
-        // Until the first version, retain the original selection for another survey.
-        if held == Held::InPlace && self.state.before_first_version() {
-            return refused;
-        }
-        self.release_key_recovery(held, refused).await
     }
 
     /// Read the survey of a recovery with the key alone (the module's doc), with `kept` the

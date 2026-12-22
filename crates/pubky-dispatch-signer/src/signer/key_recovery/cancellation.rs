@@ -48,8 +48,7 @@ impl Signer {
         if matches!(step, KeyEnrollmentStep::Sending) {
             match self.key_enrollment_answer(&observed, &signed, held).await {
                 Ok(answer) => {
-                    let selected = answer.service_key == observed.body().service_key;
-                    if !selected && !self.selected_key_changed(&observed, &answer).await? {
+                    if !self.enrollment_settled(&observed, &answer).await? {
                         return Err(stop(KeyRecoveryStop::NotServing));
                     }
                 }
@@ -112,26 +111,26 @@ impl Signer {
     ) -> SignerError {
         let not_serving = stop(KeyRecoveryStop::NotServing);
         match self.selected_account_gone(observed, &error).await {
-            Ok(true) => self.release_key_recovery(held, not_serving).await,
+            Ok(true) => self.end_key_recovery(held, not_serving).await,
             Ok(false) if error.is_not_hosted() => not_serving,
             Ok(false) => error.into(),
             Err(unread) => unread,
         }
     }
 
-    /// Whether the service changed its key since the recovery selected the account in
-    /// `observed` (Dispatch spec 12.5): it answered the exact enrollment, at the same account
-    /// creation, with a success under another key, and its account discovery names that key.
-    /// The recovery's survey is bound to the selected key, so it can't succeed there again
-    /// (Dispatch spec 12.8).
-    pub(super) async fn selected_key_changed(
+    /// Whether `answer`, the success of the exact enrollment at the account creation in
+    /// `observed`, lets the recovery end (Dispatch spec 12.8): it is under the service key the
+    /// recovery selected, or the service changed that key since (Dispatch spec 12.5), which
+    /// its account discovery then shows by naming the answer's key. The recovery's survey is
+    /// bound to the selected key, so it can't succeed there again.
+    pub(super) async fn enrollment_settled(
         &self,
         observed: &AccountObservation,
         answer: &EnrollmentAnswer,
     ) -> Result<bool> {
         let selected = observed.body();
         if answer.service_key == selected.service_key {
-            return Ok(false);
+            return Ok(true);
         }
         let now = self.discovery(&selected.origin, None).await??;
         Ok(now.body().service_key == answer.service_key)
@@ -140,9 +139,10 @@ impl Signer {
     /// Whether the service that refused the enrollment with `error` shows that the account
     /// selected in `observed` is gone: its erasure completed since, or a later account is
     /// served. The selected key's own refusal is checked with that key. One that key didn't
-    /// sign may be the service's under a key it changed to (Dispatch spec 12.5), which its
-    /// discovery then names. A zero mark can also answer not hosted: the refusal alone never
-    /// shows this (Dispatch account binding 2-3).
+    /// sign proves nothing: only a discovery that verifies under another key shows that the
+    /// service changed its key (Dispatch spec 12.5) and may have signed the refusal with it. A
+    /// zero mark can also answer not hosted: the refusal alone never shows this (Dispatch
+    /// account binding 2-3).
     async fn selected_account_gone(
         &self,
         observed: &AccountObservation,
@@ -158,6 +158,9 @@ impl Signer {
         };
         let now = self.discovery(&selected.origin, pinned).await??;
         let now = now.body();
+        if pinned.is_none() && now.service_key == selected.service_key {
+            return Ok(false);
+        }
         let erased = now.store_id == selected.store_id
             && now.erased_at > selected.erased_at
             && now.erased_at >= selected.created;
@@ -226,16 +229,19 @@ impl Signer {
         self.commit(self.state.clone(), flow).await
     }
 
-    /// End the pending recovery as a stop ends it, before the first version too, refused with
-    /// `refused`: the service can't serve what it selected any more, so keeping that selection
-    /// would refuse every survey after this one.
-    pub(super) async fn release_key_recovery(
+    /// End a recovery with the key alone refused before its version was signed, with
+    /// `refused`, as a stop ends it: records made for it on a store that held none are
+    /// deleted, and this signer reads as not set up from then on. In place the records stay as
+    /// they were, also before the install's first version: a recovery kept there would refuse
+    /// every survey after this one once its service can't serve what it selected. Over unusable
+    /// records, nothing was written.
+    pub(super) async fn end_key_recovery(
         &mut self,
         held: Held,
         refused: SignerError,
     ) -> SignerError {
-        let released = self.clear_key_recovery(held).await;
-        released.err().unwrap_or(refused)
+        let ended = self.clear_key_recovery(held).await;
+        ended.err().unwrap_or(refused)
     }
 
     /// Remove the pending recovery. Before the first version, a fresh survey still needs the

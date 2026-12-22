@@ -5,6 +5,8 @@
 use super::*;
 use crate::Backend;
 use crate::parties::Asking;
+use pubky_dispatch_client::ClientError;
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
 use pubky_dispatch_client::testing::TestIdentity;
 use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{
@@ -258,6 +260,27 @@ enum At {
     FirstSetup,
 }
 
+/// Where the recovery stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left {
+    /// Before its enrollment was sent: the store failed.
+    Unsent,
+    /// With the answer to its enrollment lost.
+    Unanswered,
+    /// With that answer kept, and the survey read after it failed.
+    Answered,
+}
+
+/// Every place a recovery `at` is left pending in. Its step makes a difference only before the
+/// install's first version, where the recovery's own selection is what a survey goes by.
+fn steps_at(at: At) -> &'static [Left] {
+    if at == At::FirstSetup {
+        &[Left::Unsent, Left::Unanswered, Left::Answered]
+    } else {
+        &[Left::Unanswered]
+    }
+}
+
 /// What the holder does about a pending recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Way {
@@ -269,15 +292,16 @@ enum Way {
 
 const WAYS: [Way; 4] = [Way::Resume, Way::Restore, Way::TakeOver, Way::Stop];
 
-/// A recovery with the key alone left pending `at`, the answer to its enrollment lost, and
-/// the environment it is pending in. `owner`, alice's signer in `owned`, is dropped where its
-/// own records recover.
+/// A recovery with the key alone left pending `at`, stopped as `left` says, and the
+/// environment it is pending in. `owner`, alice's signer in `owned`, is dropped where its own
+/// records recover.
 async fn pending(
     world: &World,
     alice: &TestIdentity,
     owner: Signer,
     owned: SignerEnv,
     at: At,
+    left: Left,
 ) -> Result<(Option<Signer>, SignerEnv, KeyRecoveryConfirmed), Failure> {
     world.files().remove(alice.public(), SIGNER_BACKUP_PATH);
     let keyring = || world.keyring(alice);
@@ -290,10 +314,11 @@ async fn pending(
         assert!(Box::pin(lost).await.is_err());
         return Ok((Some(owner), env, shown));
     }
+    let store = Arc::new(MemoryStore::new());
     let (owner, mut recovering, env) = if at == At::OwnRecords {
         (None, owner, owned)
     } else {
-        let env = world.signer_env(alice, Arc::new(MemoryStore::new()))?;
+        let env = world.signer_env(alice, store.clone())?;
         let mut new = Signer::create(env.clone(), keyring()?, ORIGIN).await?;
         assert_eq!(
             Box::pin(new.resume()).await,
@@ -303,11 +328,25 @@ async fn pending(
     };
     let shown = Box::pin(recovering.survey_key_recovery()).await?;
     let shown = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
-    world.lose_answer("POST", "/enroll");
+    match left {
+        // Its first write keeps the recovery, and the next one would record the send.
+        Left::Unsent => {
+            drop(recovering);
+            let stops = Arc::new(FaultStore::new(store, StoreFault::StopAfter(1)));
+            recovering = Signer::open(world.signer_env(alice, stops)?, keyring()?).await?;
+        }
+        Left::Unanswered => world.lose_answer("POST", "/enroll"),
+        // The survey read before the enrollment is the first to ask for the apps.
+        Left::Answered => world.unreachable_after("GET", "/apps", 1),
+    }
+    let sent = world.enrollments_sent();
     assert!(
         Box::pin(recovering.restore(shown.clone())).await.is_err(),
-        "the answer was lost"
+        "the recovery was stopped"
     );
+    assert_eq!(world.faults_left(), 0);
+    let sent = world.enrollments_sent() - sent;
+    assert_eq!(sent, usize::from(left != Left::Unsent));
     Ok((owner, env, shown))
 }
 
@@ -368,11 +407,11 @@ async fn ends(
 /// The service changes its key while the recovery is pending. The account still answers
 /// under the earlier key, which no recovery there can follow, so the holder declares the
 /// provider lost at the same service with the key alone, and signs there under the new key.
-async fn key_changed(world: &World, at: At, way: Way) -> FlowResult {
+async fn key_changed(world: &World, at: At, left: Left, way: Way) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let (owner, owned) = Box::pin(set_up(world, &alice)).await?;
-    let (_, env, shown) = Box::pin(pending(world, &alice, owner, owned, at)).await?;
+    let (_, env, shown) = Box::pin(pending(world, &alice, owner, owned, at, left)).await?;
     let key = world.change_service_key(ORIGIN).await?;
     let stop = KeyRecoveryStop::DispatchCopy;
     Box::pin(ends(world, &alice, &env, shown, at, way, stop)).await?;
@@ -391,16 +430,18 @@ async fn key_changed(world: &World, at: At, way: Way) -> FlowResult {
 #[tokio::test]
 async fn test_pending_key_recovery_ends_after_a_service_key_change() {
     for at in [At::OwnRecords, At::NewStore, At::FirstSetup] {
-        for way in WAYS {
-            let result = Box::pin(crate::run_here(Backend::Service, async |world: &World| {
-                Box::pin(key_changed(world, at, way)).await
-            }))
-            .await;
-            assert!(
-                matches!(result, Ok(Some(_))),
-                "{at:?} {way:?}: {:?}",
-                result.err()
-            );
+        for &left in steps_at(at) {
+            for way in WAYS {
+                let result = Box::pin(crate::run_here(Backend::Service, async |world: &World| {
+                    Box::pin(key_changed(world, at, left, way)).await
+                }))
+                .await;
+                assert!(
+                    matches!(result, Ok(Some(_))),
+                    "{at:?} {left:?} {way:?}: {:?}",
+                    result.err()
+                );
+            }
         }
     }
 }
@@ -421,6 +462,7 @@ enum Gone {
 async fn account_gone(
     world: &World,
     at: At,
+    left: Left,
     way: Way,
     gone: Gone,
     key_changes: bool,
@@ -428,7 +470,7 @@ async fn account_gone(
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let (owner, owned) = Box::pin(set_up(world, &alice)).await?;
-    let (owner, env, shown) = Box::pin(pending(world, &alice, owner, owned, at)).await?;
+    let (owner, env, shown) = Box::pin(pending(world, &alice, owner, owned, at, left)).await?;
     let mut owner = owner.ok_or("the owner is gone")?;
     if gone == Gone::TakenOver {
         world.lose_account(ORIGIN, &alice).await?;
@@ -444,7 +486,21 @@ async fn account_gone(
     if key_changes {
         world.change_service_key(ORIGIN).await?;
     }
-    let stop = KeyRecoveryStop::NotServing;
+    // With the enrollment answered, and for a new confirmation before it is sent, the recovery
+    // reads its survey under the key it selected. Otherwise the enrollment is refused.
+    let surveys = left == Left::Answered || (left == Left::Unsent && way == Way::Restore);
+    let stop = match (surveys, key_changes, gone) {
+        (true, true, _) => KeyRecoveryStop::DispatchCopy,
+        (true, false, Gone::SetUpAgain | Gone::TakenOver) => KeyRecoveryStop::SurveyChanged,
+        _ => KeyRecoveryStop::NotServing,
+    };
+    if way == Way::TakeOver && stop == KeyRecoveryStop::SurveyChanged {
+        // The same call then takes the later account over.
+        let signer = Signer::open(env.clone(), world.keyring(&alice)?).await?;
+        Box::pin(go(signer, &env, world.keyring(&alice)?, shown, way)).await?;
+        let mut signer = Signer::open(env, world.keyring(&alice)?).await?;
+        return Box::pin(signs_at(world, &alice, &mut signer, ORIGIN)).await;
+    }
     Box::pin(ends(world, &alice, &env, shown, at, way, stop)).await?;
     let keyring = world.keyring(&alice)?;
     let mut signer = match (gone, at) {
@@ -462,16 +518,19 @@ async fn account_gone(
 }
 
 async fn check_gone(backend: Backend, key_changes: bool) {
-    for at in [At::NewStore, At::FirstSetup] {
+    let cases = [At::NewStore, At::FirstSetup]
+        .into_iter()
+        .flat_map(|at| steps_at(at).iter().map(move |&left| (at, left)));
+    for (at, left) in cases {
         for way in WAYS {
             for gone in [Gone::Erased, Gone::SetUpAgain, Gone::TakenOver] {
                 let result = Box::pin(crate::run_here(backend, async |world: &World| {
-                    Box::pin(account_gone(world, at, way, gone, key_changes)).await
+                    Box::pin(account_gone(world, at, left, way, gone, key_changes)).await
                 }))
                 .await;
                 assert!(
                     matches!(result, Ok(Some(_))),
-                    "{at:?} {way:?} {gone:?}: {:?}",
+                    "{at:?} {left:?} {way:?} {gone:?}: {:?}",
                     result.err()
                 );
             }
@@ -492,4 +551,50 @@ async fn test_pending_key_recovery_ends_once_its_account_is_gone_service() {
 #[tokio::test]
 async fn test_pending_key_recovery_ends_once_its_account_is_gone_under_a_new_key() {
     check_gone(Backend::Service, true).await;
+}
+
+/// The account the pending recovery selected was erased, and an intermediary answers its
+/// enrollment with `status` in the service's place. That answer proves nothing, and the
+/// service's discovery shows no other key: the recovery stays as it was, until the service
+/// itself refuses the enrollment.
+async fn refused_by_another(world: &World, at: At, way: Way, status: u16) -> FlowResult {
+    let alice = world.identity("alice")?;
+    world.add_dispatch(ORIGIN, &[&alice]).await?;
+    let (owner, owned) = Box::pin(set_up(world, &alice)).await?;
+    let left = Left::Unanswered;
+    let (owner, env, shown) = Box::pin(pending(world, &alice, owner, owned, at, left)).await?;
+    let mut owner = owner.ok_or("the owner is gone")?;
+    Box::pin(owner.close_account(confirmed())).await?;
+    drop(owner);
+    world.advance_ms(STEP_MS);
+    world.refuse("POST", "/enroll", status, "not_found");
+    let signer = Signer::open(env.clone(), world.keyring(&alice)?).await?;
+    let keyring = world.keyring(&alice)?;
+    let refused = Box::pin(go(signer, &env, keyring, shown.clone(), way)).await;
+    assert_eq!(
+        refused,
+        Err(ClientError::BadServiceSignature { status }.into())
+    );
+    assert_eq!(world.faults_left(), 0);
+    let stop = KeyRecoveryStop::NotServing;
+    Box::pin(ends(world, &alice, &env, shown, at, way, stop)).await
+}
+
+#[tokio::test]
+async fn test_pending_key_recovery_stays_on_a_refusal_its_service_didnt_sign() {
+    for at in [At::NewStore, At::FirstSetup] {
+        for way in WAYS {
+            for status in [404, 409] {
+                let result = Box::pin(crate::run_here(Backend::Scripted, async |world: &World| {
+                    Box::pin(refused_by_another(world, at, way, status)).await
+                }))
+                .await;
+                assert!(
+                    matches!(result, Ok(Some(_))),
+                    "{at:?} {way:?} {status}: {:?}",
+                    result.err()
+                );
+            }
+        }
+    }
 }
