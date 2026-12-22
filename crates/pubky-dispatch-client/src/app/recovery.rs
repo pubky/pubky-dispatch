@@ -63,11 +63,18 @@ use crate::client::Batch;
 use crate::client::answers::{FeedItem, FeedQuery, RecoveryUpload, UploadedOp};
 use crate::error::{ClientError, StoreError};
 
-/// How long after a declared loss an attempt could still have been authorized at the old
-/// service, before the offset between the two services' clocks: the 60 seconds an app trusts
-/// its own `identity.json` before an attempt, plus the clock tolerance (Dispatch spec 12.6,
-/// "Residual risk").
-pub const RESIDUAL_WINDOW_MS: u64 = REVALIDATION_MS + CLOCK_TOLERANCE_MS;
+/// How long after a declared loss an attempt at the old service may be dated, by that
+/// service's own time: 35 minutes from the declaration (Dispatch spec 12.6, "Residual
+/// risk"). It is the whole window, with both services' clocks in it: add no tolerance to it.
+pub const LOSS_WINDOW_MS: u64 = 35 * 60 * 1000;
+
+// What the window has to cover: the 60 seconds an app trusts its own `identity.json` before
+// an attempt; the app's clock up to a tolerance ahead of the old service's time, and the
+// request taken until a tolerance after its timestamp; the old service's time up to two
+// tolerances ahead of true time, and the new service's up to two behind it; and the minute
+// the old service may reserve, once in the time the app compared its clock with and once in
+// the time it stamps.
+const _: () = assert!(LOSS_WINDOW_MS >= REVALIDATION_MS + 6 * CLOCK_TOLERANCE_MS + 2 * 60_000);
 
 /// The keys of this file's records (`STATE.md`, "Moves, recovery and push").
 pub(crate) mod keys {
@@ -135,13 +142,15 @@ pub struct ProviderLoss {
     /// The generation recovered at.
     pub generation: u64,
     /// When the loss was declared: the recovery record's service time, in Unix
-    /// milliseconds.
+    /// milliseconds. Without that record it is the new service's time at this app's
+    /// registration there, which is never earlier. 0 until the app has registered; a
+    /// protocol is only ever asked with it set.
     pub declared_at_ms: u64,
     /// The acceptance time to ask re-sends from: the time of the cursor at the old service
     /// (Dispatch spec 12.6 step 4).
     pub accepted_from_ms: u64,
-    /// Until when an attempt could have been authorized at the old service: the declaration
-    /// plus the residual window and the offset between the services' clocks. Which
+    /// The latest time, by the old service, that an attempt made there may carry: the
+    /// declaration plus [`LOSS_WINDOW_MS`], and 0 while `declared_at_ms` is. Which
     /// obligations that makes uncertain is the protocol's (Dispatch spec 12.6 step 5).
     pub uncertain_until_ms: u64,
     /// Items counted as unverified in the signed evidence upload result (Dispatch wire 7.4.14).
@@ -209,9 +218,6 @@ pub(crate) struct LossRecord {
     /// The acceptance time of the last entry the cursor passed at the old service.
     pub(crate) cursor_time_ms: u64,
     pub(crate) declared_at_ms: Option<u64>,
-    /// The old service's clock against the device's, at its last verified answer.
-    pub(crate) old_offset_ms: Option<i64>,
-    pub(crate) clock_offset_ms: u64,
     /// The new receive key's `n`.
     pub(crate) key_n: u64,
     /// The batch of the current step, signed once and kept until answered.
@@ -257,16 +263,15 @@ impl LossRecord {
     }
 
     fn view(&self) -> ProviderLoss {
-        let declared = self.declared_at_ms.unwrap_or(0);
         ProviderLoss {
             lost_generation: self.lost_generation,
             generation: self.generation,
-            declared_at_ms: declared,
+            declared_at_ms: self.declared_at_ms.unwrap_or(0),
             unverified: self.unverified,
             accepted_from_ms: self.cursor_time_ms,
-            uncertain_until_ms: declared
-                .saturating_add(RESIDUAL_WINDOW_MS)
-                .saturating_add(self.clock_offset_ms),
+            uncertain_until_ms: self
+                .declared_at_ms
+                .map_or(0, |at| at.saturating_add(LOSS_WINDOW_MS)),
         }
     }
 }
@@ -504,11 +509,6 @@ impl App {
             .filter(|chain| chain.gap.is_none())
             .and_then(|chain| chain.newest)
             .map(|head| head.to_value());
-        let old_offset_ms = self
-            .state
-            .service_time
-            .filter(|time| time.key == old_key)
-            .and_then(|time| time.offset_ms);
         // Dispatch spec 3.6, 12.6 step 1: `n` higher than every `n` the app registered.
         let n = self.unused_key_n()?;
         let fresh = ReceiveKey::generate(n)?;
@@ -671,8 +671,6 @@ impl App {
             newest_head,
             cursor_time_ms: time_ms,
             declared_at_ms: None,
-            old_offset_ms,
-            clock_offset_ms: 2 * CLOCK_TOLERANCE_MS,
             key_n: n,
             batch: batch.body().to_vec(),
             reply_peers: Vec::new(),
@@ -954,18 +952,6 @@ impl App {
                 .map(|proof| (proof.envelope().seq, proof.envelope().server_time));
             self.note_registered(loss.key_n, at, &mut tx)?;
         }
-        // Dispatch spec 12.6 "Residual risk": the offset between the two services' clocks,
-        // from the last time each signed; twice the clock tolerance without one from the old.
-        let new_key = self.state.meta.service_key;
-        if let (Some(old), Some(new)) = (
-            loss.old_offset_ms,
-            self.state
-                .service_time
-                .filter(|time| time.key == new_key)
-                .and_then(|time| time.offset_ms),
-        ) {
-            loss.clock_offset_ms = old.abs_diff(new);
-        }
         loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
         loss.batch.clear();
         self.commit(tx).await?;
@@ -976,13 +962,26 @@ impl App {
     }
 
     /// The recovery record's time: the first item of the new sequence, checked against the
-    /// chain view (Dispatch spec 12.6 step 1). Without one, the time of the latest answer.
+    /// chain view (Dispatch spec 12.6 step 1). Without one, the service time stamped on the
+    /// registration's answer, which is never before the declaration. A time of 0 is none.
+    ///
+    /// # Errors
+    ///
+    /// With neither, the step isn't done and runs again: a loss is never dated by a guess.
     async fn recovery_time(
         &mut self,
         loss: &LossRecord,
         tx: &mut super::state::Tx,
     ) -> Result<u64, AppError> {
-        let fallback = self.client.last_server_time().unwrap_or(0);
+        let registered = self.client.last_server_time().filter(|at| *at > 0);
+        let fallback = || {
+            registered.ok_or_else(|| {
+                AppError::from(ClientError::InvalidResponse(
+                    "Dispatch wire 7.1: no service time to date the loss by".into(),
+                ))
+            })
+        };
+        let dated = |at: u64| if at > 0 { Ok(at) } else { fallback() };
         let generation = self.state.meta.generation;
         let query = FeedQuery {
             after: Some(Position { generation, seq: 0 }),
@@ -1009,7 +1008,7 @@ impl App {
             None => None,
         };
         let Some(chain) = self.state.chain.as_mut() else {
-            return Ok(fallback);
+            return fallback();
         };
         let checked = match chain.feed_page(&page, now, multi) {
             Ok(checked) => checked,
@@ -1017,17 +1016,17 @@ impl App {
             Err(error) => return Err(error),
         };
         let Some(first @ FeedItem::Chain(item)) = page.items.first() else {
-            return Ok(fallback);
+            return fallback();
         };
         let Some(envelope) = checked.envelopes.get(&item.seq) else {
-            return Ok(fallback);
+            return fallback();
         };
         let bytes = item.item.doc_bytes()?;
         if item.item_type != ItemType::Service
             || Verifier::check_item(envelope, item.item_type, &bytes).is_err()
             || Some(envelope.generation) != start
         {
-            return Ok(fallback);
+            return fallback();
         }
         if item.seq == 1 && page.more {
             // The roster's historical read does not advance the ordinary feed position.
@@ -1041,7 +1040,7 @@ impl App {
                         match roster::opening(first, second, &self.state.own_doc, loss, pinned) {
                             Ok(Some((doc, at))) => {
                                 self.keep_recovery_opening(&doc, tx).await?;
-                                return Ok(at);
+                                return dated(at);
                             }
                             Ok(None) => {}
                             Err(alarm) => return Err(self.raise(alarm).await),
@@ -1059,9 +1058,9 @@ impl App {
         let Some(Ok(ServiceTransition::Recovery { at, .. })) = pinned
             .map(|service_key| ServiceTransition::verify(&item.item, &service_key, &identity))
         else {
-            return Ok(fallback);
+            return fallback();
         };
-        Ok(at)
+        dated(at)
     }
 
     /// Step 3: upload what the app holds, before its first record write at the new service
@@ -1537,8 +1536,6 @@ mod tests {
             newest_head: None,
             cursor_time_ms: 5,
             declared_at_ms: Some(6),
-            old_offset_ms: None,
-            clock_offset_ms: 0,
             key_n: 1,
             batch: Vec::new(),
             reply_peers: Vec::new(),
@@ -1548,6 +1545,84 @@ mod tests {
             callback_owners: Vec::new(),
             answered: 0,
         }
+    }
+
+    #[test]
+    fn test_loss_window_covers_both_services_clocks_at_their_limits() {
+        // The new service's time is two tolerances behind when it dates the declaration. An
+        // app that read its `identity.json` just before attempts a minute later. The old
+        // service's time base is two tolerances ahead, its stamped time a reserved minute
+        // more, and the app's clock a tolerance past that, which `App::may_attempt` allows.
+        // The service takes the request until its time base is a tolerance past the
+        // timestamp, and stamps it with a reserved minute again (Dispatch spec 12.6,
+        // "Residual risk").
+        let declared = 1_700_000_000_000;
+        let view = LossRecord {
+            declared_at_ms: Some(declared - 2 * CLOCK_TOLERANCE_MS),
+            ..loss()
+        }
+        .view();
+        let stamped = declared + REVALIDATION_MS + 2 * CLOCK_TOLERANCE_MS + 60_000;
+        let timestamp = stamped + CLOCK_TOLERANCE_MS;
+        let dated = timestamp + CLOCK_TOLERANCE_MS + 60_000;
+        assert!(dated <= view.uncertain_until_ms, "{view:?}");
+        assert_eq!(
+            view.uncertain_until_ms - view.declared_at_ms,
+            LOSS_WINDOW_MS
+        );
+    }
+
+    #[tokio::test]
+    async fn test_loss_with_no_service_time_at_all_is_not_dated() {
+        // The registration's answer was lost, so an app opened again has no stamped time yet,
+        // and the feed shows no recovery record: the step fails rather than date the loss by
+        // a guess, and the next read dates it by the record (Dispatch spec 12.6 step 1).
+        use crate::app::tests::moves::{empty_first_page, load_loss, loss_registration_unanswered};
+        let (lost, store, declared) = loss_registration_unanswered(60_000).await;
+        let mut app = load_loss(&lost, store).await.unwrap();
+        let loss = app.loss_record().await.unwrap().unwrap();
+        empty_first_page(&lost);
+        let mut tx = app.tx().unwrap();
+        let error = app.recovery_time(&loss, &mut tx).await.unwrap_err();
+        assert!(
+            matches!(error, AppError::Dispatch(ClientError::InvalidResponse(_))),
+            "{error:?}"
+        );
+        assert_eq!(app.loss_record().await.unwrap(), Some(loss));
+        app.receive(None).await.unwrap();
+        let info = app.recovery_info().await.unwrap().unwrap();
+        assert_eq!(info.loss.declared_at_ms, declared);
+    }
+
+    #[tokio::test]
+    async fn test_loss_service_time_of_zero_is_no_time() {
+        // The last time the service stamped before this step is 0, and the feed shows no
+        // recovery record: a loss dated by it would have closed its window long ago, so the
+        // step fails as with no time at all (Dispatch spec 12.6 step 1).
+        use crate::app::tests::moves::{empty_first_page, load_loss, loss_registration_unanswered};
+        let (lost, store, _) = loss_registration_unanswered(60_000).await;
+        let mut app = load_loss(&lost, store).await.unwrap();
+        let loss = app.loss_record().await.unwrap().unwrap();
+        let now = crate::clock::Clock::now_ms(lost.w.clock.as_ref());
+        lost.w.clock.set_ms(0);
+        let first = FeedQuery {
+            after: Some(Position {
+                generation: app.state.meta.generation,
+                seq: 0,
+            }),
+            limit: Some(1),
+            wait: None,
+        };
+        app.client.feed(first).await.unwrap();
+        assert_eq!(app.client.last_server_time(), Some(0));
+        lost.w.clock.set_ms(now);
+        empty_first_page(&lost);
+        let mut tx = app.tx().unwrap();
+        let error = app.recovery_time(&loss, &mut tx).await.unwrap_err();
+        assert!(
+            matches!(error, AppError::Dispatch(ClientError::InvalidResponse(_))),
+            "{error:?}"
+        );
     }
 
     #[test]

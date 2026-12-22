@@ -1769,15 +1769,15 @@ async fn test_push_delivery_past_its_time_to_send_sends_nothing() {
 
 #[tokio::test]
 async fn test_push_delivery_without_trusted_time_waits_then_goes_or_expires() {
-    // Without trusted time a `notify` entry still queues its webhook, and nothing is sent; once
-    // trusted time is back inside the entry's minute, it goes. A row past its minute is
-    // dropped by a service without trusted time too, so the queue stays bounded.
+    // Without trusted time no queued webhook is sent; once trusted time is back inside the
+    // entry's minute, it goes. A row past its minute is dropped by a service without trusted
+    // time too, so the queue stays bounded.
     let Some((setup, key)) = registered(&[H1]).await else {
         return;
     };
     let replay = &setup.replay;
     let untrusted = setup.connected(replay.without_trusted_time());
-    append_to(replay, &untrusted, 1, true).await;
+    append_to(replay, &replay.service, 1, true).await;
     assert_eq!(queued(replay).await.len(), 1);
     assert_eq!(untrusted.deliver_pushes().await, PushRound::default());
     assert!(setup.relay.seen().is_empty());
@@ -1789,7 +1789,7 @@ async fn test_push_delivery_without_trusted_time_waits_then_goes_or_expires() {
         &[H1],
         replay.time.read().base_ms,
     );
-    append_to(replay, &untrusted, 2, true).await;
+    append_to(replay, &replay.service, 2, true).await;
     elapse(replay, 60_000).await;
     assert_eq!(
         untrusted.deliver_pushes().await,

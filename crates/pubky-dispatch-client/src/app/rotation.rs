@@ -779,9 +779,11 @@ impl App {
                 {
                     continue;
                 }
-                if ReceiveKeyRecord::verify(&shared.record, &self.state.cert).is_err() {
+                if !ReceiveKeyRecord::verify(&shared.record, &self.state.cert)
+                    .is_ok_and(|record| record.n() == n && record.kid() == shared.key.kid)
+                {
                     return Err(AppError::InvalidData(
-                        "device sync: a receive key record doesn't verify".into(),
+                        "device sync: a receive key record doesn't verify for its key".into(),
                     ));
                 }
                 let registration = self.registration_of(n, &shared.key.kid);
@@ -858,7 +860,10 @@ impl App {
                 None => None,
             };
             self.commit(tx).await?;
-            self.state.pause = pause;
+            if pause.is_some() {
+                self.state.pause = pause;
+                self.state.leave = None;
+            }
             self.state.device = device;
             self.state.known_kids.extend(kids);
             for (n, held) in held_keys {

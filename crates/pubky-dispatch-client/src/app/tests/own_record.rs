@@ -3187,6 +3187,7 @@ async fn test_take_listed_renewal_removal_with_an_epoch_rise_stops_the_read() {
         });
         body.data_epoch += 1;
     });
+    w.dispatch.lock().directory_to_removed = true;
     // The key fetch the epoch rise makes fails, after the look took the document.
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/keys".into(),

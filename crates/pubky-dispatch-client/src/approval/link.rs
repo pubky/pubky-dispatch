@@ -289,10 +289,20 @@ mod tests {
         client_id: &str,
         scopes: Vec<String>,
     ) -> (String, AuthRequest, Vec<u8>) {
+        grant_asking(keys, client_id, scopes, "")
+    }
+
+    /// The grant of [`grant_for`], whose capabilities end with `further`.
+    fn grant_asking(
+        keys: &AppKeys,
+        client_id: &str,
+        scopes: Vec<String>,
+        further: &str,
+    ) -> (String, AuthRequest, Vec<u8>) {
         let auth = AuthRequest {
             client_id: client_id.into(),
             client_key: IdentityKey::generate().unwrap().public(),
-            caps: format!("{}:rw", app_record_path(&keys.app_id_bytes())),
+            caps: format!("{}:rw{further}", app_record_path(&keys.app_id_bytes())),
             secret: enc::random_bytes().unwrap(),
         };
         let body = AppRequestBody::new(keys, scopes, &auth);
@@ -431,6 +441,7 @@ mod tests {
             grant.replace("tasks.example", "other.example"),
             grant.replace(&enc::pubky_id(&auth.client_key), &other.id()),
             grant.replace("%3Arw", "%3Ar"),
+            grant.replace("%3Arw", "%3Arw%2C%2Fpub%2Fother%2F%3Arw"),
             grant.replace(
                 &enc::b64(&auth.secret),
                 &enc::b64(&enc::random_bytes::<32>().unwrap()),
@@ -524,6 +535,26 @@ mod tests {
                 assert_eq!(request_value(&link).len(), MAX_REQUEST);
             }
         }
+    }
+
+    #[test]
+    fn test_approval_link_carries_further_paths_in_the_grant_alone() {
+        let keys = AppKeys::generate().unwrap();
+        let further = ",/pub/social/files/:rw,/priv/social/moved.json:r";
+        let asking = |further| {
+            let (grant, auth, signed) =
+                grant_asking(&keys, "tasks.example", vec!["tasks".into()], further);
+            let link = ApprovalLink::attach(&grant, &signed, None).unwrap();
+            (link, auth)
+        };
+        let (link, auth) = asking(further);
+        let parsed = ApprovalLink::parse(&link).unwrap();
+        assert!(auth.caps.ends_with(further));
+        assert_eq!(parsed.auth().caps, auth.caps);
+        assert_eq!(parsed.request().body().caps, auth.caps);
+        // The app's request is as long as without them.
+        let (plain, _) = asking("");
+        assert_eq!(request_value(&link).len(), request_value(&plain).len());
     }
 
     #[test]

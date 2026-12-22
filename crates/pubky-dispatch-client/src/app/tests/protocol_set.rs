@@ -2029,6 +2029,15 @@ async fn restored_loss_answers(add_protocol: bool) {
     )
     .await;
     assert!(matches!(partial, Err(AppError::InvalidData(_))));
+    // A loss is never dated 0 (Dispatch spec 12.6 step 1).
+    let undated = App::restore(
+        env.clone(),
+        protocols.clone(),
+        World::config(),
+        &super::moves::with_undated_loss(&backup, "/loss_answers/loss"),
+    )
+    .await;
+    assert!(matches!(undated, Err(AppError::InvalidData(_))));
     let mut app = App::restore(env.clone(), protocols.clone(), World::config(), &backup)
         .await
         .unwrap();

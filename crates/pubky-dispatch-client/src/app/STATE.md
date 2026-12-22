@@ -707,7 +707,7 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 |---|---|---|
 | `mv` | a move in progress: the signed freeze (none for a key change), the generation left, the step, the re-registration batch signed once | |
 | `gens/<generation>` | a generation the app left: its origin and service key, and the last own `identity.json` taken there | |
-| `loss` | a provider loss followed: the step, the old newest head, the cursor's time there, the declaration time, the clocks' offset, the new key's `n`, the batch of the current step, the reply grants still to add back, every protocol's merged (at most `MAX_LOSS_REPLY_PEERS`, the first in key order) and how many past it were left out, shown in `RecoveryInfo::reply_peers_left_out`; and the original recipients in registration order and the number of their answers committed. Each answer advances that position with its writes. The last answer ends the step and clears the roster. A protocol added on restore receives no callback for this earlier loss | |
+| `loss` | a provider loss followed: the step, the old newest head, the cursor's time there, the declaration time, the new key's `n`, the batch of the current step, the reply grants still to add back, every protocol's merged (at most `MAX_LOSS_REPLY_PEERS`, the first in key order) and how many past it were left out, shown in `RecoveryInfo::reply_peers_left_out`; and the original recipients in registration order and the number of their answers committed. Each answer advances that position with its writes. The last answer ends the step and clears the roster. A protocol added on restore receives no callback for this earlier loss | |
 | `loss/list-input`, `loss/lists-pending` | The lost generation, destination, and descriptor of the immutable kept peers and denies. The pending value records the two acknowledged offsets and whether kept peers are owed. Each checked upload advances it in the same commit as the recovery step. A replacement list supplies current admission independently. | |
 | `loss/list-remaining`, `loss/list-removed/lc/{kept,deny}/<pubky>` | Membership still recoverable from the original contribution and its individually observed removals. A complete signed list read after the last upload retires this fallback. | |
 | `loss/list-observed`, `loss-list-parts/<bank>/<descriptor>/<list>/<page>` | Membership observed at the replacement and carried through restore is retired by its next complete read. The descriptors address bounded raw ID pages. The source, target and content hashes at `loss/list-staging` identify a resumable inactive bank. It becomes visible with the loss commit. | |
@@ -934,7 +934,9 @@ the same commit that replaces the namespace.
   unacknowledged duties (`duty/<id>`) with their existing IDs to their remaining
   registered owners. A duty the backup carries too is kept once, owed to the union of the
   store's and the backup's owners: an owner that acknowledged it after the backup is owed
-  it again, as its layer went back to the backup's. The next counter (`dutyn`) is at least the stored counter and one
+  it again, as its layer went back to the backup's. `RegisteredElsewhere` of the store isn't
+  kept: the restored app meets a registration after the backup again and tells it, and the
+  backup carries the notice of an earlier one. The next counter (`dutyn`) is at least the stored counter and one
   past the highest carried duty counter. A wipe or a restore to another empty store
   starts a fresh random epoch at the first counter. `App::ack_events` rejects an ID
   from another epoch without acknowledging any duties.
