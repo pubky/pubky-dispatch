@@ -1,6 +1,6 @@
 //! Chain stub retention at a request's step 4 (Dispatch wire 7.4.4 "Checkpoints", 9.1;
-//! Dispatch spec 8.3), after the sweeps of `sweeps.rs`: with trusted time only, for a caller
-//! that has verified, under the account's lock and in the request's transaction. It reads at
+//! Dispatch spec 8.3), after the sweeps of `sweeps.rs`: for a caller that has verified,
+//! under the account's lock and in the request's transaction. It reads at
 //! most `retention_per_request` kept stubs, the oldest first, and in that window:
 //!
 //! 1. **The cut**: the stubs that may go run from the oldest kept one up to the first that

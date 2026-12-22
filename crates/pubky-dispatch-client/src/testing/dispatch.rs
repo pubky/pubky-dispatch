@@ -353,6 +353,9 @@ pub(crate) struct Inner {
     pub(crate) faults: VecDeque<Fault>,
     /// The next batch skips the operations' shape check, as a faulty Dispatch would.
     pub(crate) skip_shape_once: bool,
+    /// It shows its directory to an app that isn't current too, against Dispatch wire 7.2: the
+    /// app then meets the document that removes it there.
+    pub(crate) directory_to_removed: bool,
     next_erasure_outcome: Option<ErasureOutcome>,
     /// Every operation applied, in order, for counting effects.
     pub(crate) applied: Vec<SignedOp>,
@@ -525,6 +528,7 @@ impl Inner {
             retention: Some(Retention::default()),
             faults: VecDeque::new(),
             skip_shape_once: false,
+            directory_to_removed: false,
             next_erasure_outcome: None,
             applied: Vec::new(),
             record_writes_sent: 0,
@@ -2802,7 +2806,11 @@ impl Inner {
             ("POST", "ops") => self.ops(caller, &request.body)?,
             ("POST", "inbox") => self.append(request, None, query)?,
             ("GET", "feed") => self.feed(caller, query),
-            ("GET", "directory") => self.directory(),
+            // For a current app only, as any call of an own app (Dispatch wire 7.2).
+            ("GET", "directory") => match self.own_call(&app) {
+                Err(refusal) if !self.directory_to_removed => batch::refused(&refusal),
+                _ => self.directory(),
+            },
             ("GET", "identity") => self.identity_answer(),
             ("POST", "recovery/upload") => self.upload(request, caller)?,
             ("GET", "allow") => self.allow_answer(),

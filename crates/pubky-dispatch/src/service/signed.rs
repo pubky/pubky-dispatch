@@ -247,13 +247,18 @@ fn check_time_base(asked: Asked<'_>, answer: &Answer, at: AnswerTime) {
     );
     match at {
         AnswerTime::Account(_) => {}
-        // Every answer to the enrollment, the erasure and the public read counts in no
-        // comparison, of whatever class the answer itself is.
+        // Every answer to the enrollment, account discovery, the erasure and the public read
+        // counts in no comparison, of whatever class the answer itself is.
         AnswerTime::TimeBase(_, named) => assert!(
             class == Some(named)
                 || matches!(
                     class,
-                    Some(Uncompared::Enrollment | Uncompared::Erasure | Uncompared::PublicRead)
+                    Some(
+                        Uncompared::Enrollment
+                            | Uncompared::AccountDiscovery
+                            | Uncompared::Erasure
+                            | Uncompared::PublicRead
+                    )
                 ),
             "{} {} answered {} {body} at the time base",
             request.method,

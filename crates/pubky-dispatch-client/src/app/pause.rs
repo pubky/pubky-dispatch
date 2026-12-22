@@ -210,10 +210,17 @@ impl App {
             }
             match self.read_own_directory().await {
                 Ok(_) => Ok(()),
-                // The service holds no record of the app yet, as after a provider change
-                // (Dispatch wire 7.2): there is nothing to compare, the write goes, and the
-                // next one reads again.
-                Err(error) if error.code() == Some(ErrorCode::NotCurrent) => Ok(()),
+                // The service holds no record of the app yet, as after a provider change, or
+                // the app's certificate has expired (Dispatch wire 7.2): there is nothing to
+                // compare, the write goes, and the next one reads again.
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        Some(ErrorCode::NotCurrent | ErrorCode::CertExpired)
+                    ) =>
+                {
+                    Ok(())
+                }
                 Err(error) => Err(error),
             }
         })

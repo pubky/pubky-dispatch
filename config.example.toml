@@ -81,14 +81,15 @@ flag_after = 3
 
 # Trusted time (Dispatch wire 7.3).
 [trusted_time]
-# Without trusted time, refuse what depends on time. Turn off only for development.
+# Without trusted time, refuse every request. Turn off only for development: the service then
+# trusts the machine's clock.
 required = true
 drift_ppm = 100
 max_sample_age_ms = 86400000           # 24 hours
-max_uncertainty_ms = 300000            # 5 minutes
-max_disagreement_ms = 300000           # 5 minutes
+max_uncertainty_ms = 300000            # 5 minutes, the most allowed
+max_disagreement_ms = 300000           # 5 minutes, the most allowed
 sample_interval_ms = 900000            # 15 minutes; at most one hour
-retry_interval_ms = 60000
+retry_interval_ms = 10000              # 10 seconds
 
 # Roughtime (RFC 10049): the servers trusted time is sampled from. Each answer's
 # signatures are checked against the server's public key; a sample needs `min_agreeing`

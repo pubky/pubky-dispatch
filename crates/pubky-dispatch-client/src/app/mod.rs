@@ -121,7 +121,7 @@ pub use recovery::inventory::{
 };
 pub use recovery::lists::RecoveryDenyEntry;
 pub use recovery::{
-    Evidence, LossActions, ProviderLoss, RESIDUAL_WINDOW_MS, RecoveryInfo, RecoveryStep,
+    Evidence, LOSS_WINDOW_MS, LossActions, ProviderLoss, RecoveryInfo, RecoveryStep,
 };
 pub use state::{PROTOCOL_PREFIX, SCHEMA_VERSION};
 pub use unverified::{

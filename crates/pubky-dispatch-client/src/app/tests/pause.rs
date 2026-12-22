@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
 
 use super::held_cursor::declare_loss;
@@ -517,6 +518,24 @@ async fn test_pause_check_leaves_the_backup_of_a_removed_app() {
     loaded.backup().await.unwrap();
     loaded.backup_layered().await.unwrap();
     assert_eq!(requests(&transport, "GET", "directory"), 0);
+    assert_eq!(loaded.pause(), None);
+}
+
+#[tokio::test]
+async fn test_pause_check_lets_a_backup_go_with_an_expired_certificate() {
+    // The service shows an app whose certificate has expired no directory: there is nothing
+    // to compare, so its backup isn't held up, and a write gets the service's own answer.
+    let w = World::new();
+    let app = join_through(&w, w.dispatch.transport()).await;
+    let me = app.app_id();
+    let expires = app.cert().expires_at();
+    drop(app);
+    w.clock.set_ms(expires + 1);
+    let mut loaded = load_through(&w, me, w.dispatch.transport()).await;
+    loaded.backup().await.unwrap();
+    loaded.backup_layered().await.unwrap();
+    let refused = loaded.rotate().await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::CertExpired), "{refused:?}");
     assert_eq!(loaded.pause(), None);
 }
 
@@ -1143,7 +1162,7 @@ async fn test_pause_check_is_not_made_after_a_kept_batch_is_marked_as_sent() {
     for _ in 0..2 {
         w.dispatch.fail_next(Fault::Error {
             path: "directory".into(),
-            code: pubky_dispatch_core::http::ErrorCode::NotCurrent,
+            code: ErrorCode::NotCurrent,
             current: json!(null),
         });
     }
@@ -1244,7 +1263,7 @@ async fn test_pause_not_set_by_a_conflict_that_names_an_earlier_key() {
     }
     let conflict = |app: &App, n: u64| Fault::Error {
         path: "ops".into(),
-        code: pubky_dispatch_core::http::ErrorCode::Conflict,
+        code: ErrorCode::Conflict,
         current: json!({ "receive_key": other_key(app, n).signed() }),
     };
     w.dispatch.fail_next(conflict(&app, 1));
@@ -1274,7 +1293,7 @@ async fn test_pause_at_a_move_on_a_conflict_over_a_registered_key() {
     moves::publish_at(&w, &next, inbox, 2, None);
     next.fail_next(Fault::Error {
         path: "ops".into(),
-        code: pubky_dispatch_core::http::ErrorCode::Conflict,
+        code: ErrorCode::Conflict,
         current: json!({ "receive_key": other_key(&app, 1).signed() }),
     });
     assert!(app.receive(None).await.unwrap().stopped);

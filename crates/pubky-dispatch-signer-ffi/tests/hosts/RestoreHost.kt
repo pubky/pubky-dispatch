@@ -66,6 +66,7 @@ suspend fun checkRestore() {
                 verify(refusal { restored.restore(confirmed) } == RefusalKind.NO_BACKUP,
                     "an in-place restore without a backup is refused")
                 verify(restored.status() is SignerStatus.ManagedBy, "and changes nothing")
+                val installId = old.installId()
                 signerEnd(restored)
                 signerEnd(old)
 
@@ -79,9 +80,30 @@ suspend fun checkRestore() {
                     verify(reopened.status() == SignerStatus.Signing, "the refused store still opens and signs")
                     signerEnd(reopened)
                 }
+
+                // With the backup gone, the key alone goes on, and the app no copy of whose
+                // certificate is found is cut off.
+                val byOwnAction = RestoreConfirmation.BY_OWN_ACTION
+                val own = service.restoreOwn(vault, FileStore(empty), installId, byOwnAction)
+                val ownInstall = own.signer.installId()
+                verify(own.signer.status() == SignerStatus.Signing && !ownInstall.contentEquals(installId),
+                    "the app goes on by itself while its own install is named")
+                verify(own.cutOff.singleOrNull()?.contentEquals(appId) == true && !own.recordsReplaced,
+                    "and learns which app must connect again")
+                signerEnd(own.signer)
+                val named = try {
+                    service.restoreOwn(vault, FileStore(first), installId, byOwnAction)
+                    null
+                } catch (failure: SignerFfiException.NotNamed) {
+                    failure.install
+                }
+                verify(named?.contentEquals(ownInstall) == true, "another install keeps the role")
+                val takenOver = service.takeOverSigning(vault, FileStore(first), byOwnAction)
+                verify(takenOver.signer.status() == SignerStatus.Signing, "until the user takes over")
+                signerEnd(takenOver.signer)
             }
         }
-        require(completed == 11, "every restore check ran")
+        require(completed == 15, "every restore check ran")
     } finally {
         root.toFile().deleteRecursively()
     }

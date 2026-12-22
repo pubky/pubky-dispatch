@@ -51,13 +51,12 @@ impl Service {
     }
 
     /// Look up a code with remaining uses. Only an unexpired code admits the caller
-    /// (Dispatch wire 7.2, 7.3).
+    /// (Dispatch wire 7.2).
     pub(super) async fn live_invite(
         &self,
         txn: &mut AccountTxn,
         header: Option<&str>,
-        now: Option<u64>,
-        call: &'static str,
+        now: u64,
     ) -> Result<Option<[u8; 32]>, ApiError> {
         let Some(hash) = header.and_then(|code| invite_code_hash(code).ok()) else {
             return Ok(None);
@@ -69,18 +68,11 @@ impl Service {
         else {
             return Ok(None);
         };
-        let now = now.ok_or_else(|| {
-            self.refused_without_trusted_time(
-                call,
-                "7.3: an invite code's expiry needs trusted time",
-            )
-        })?;
         Ok((now < expires_at).then_some(hash))
     }
 
     /// `PUT /v1/{id}/peers` (Dispatch wire 7.4.5), from an own app or an app of another
-    /// identity, of `delivered`, verified before the lock ([`verify_delivery`]); `trusted`
-    /// says whether the service has trusted time, which an invite code's expiry needs (7.3).
+    /// identity, of `delivered`, verified before the lock ([`verify_delivery`]).
     ///
     /// Until admission decides, nothing here depends on whether a copy of the sender's
     /// identity is held, so a refusal's work is the same either way (Dispatch wire 7.2): the
@@ -94,7 +86,6 @@ impl Service {
         deliverer: Deliverer<'_>,
         delivered: &Delivered,
         invite_code: Option<&str>,
-        trusted: bool,
         time_ms: u64,
     ) -> Result<Answer, ApiError> {
         let identity = delivered.doc.identity();
@@ -143,8 +134,7 @@ impl Service {
         let invite = if standing.denied || standing.listed(removed) {
             None
         } else {
-            self.live_invite(txn, invite_code, trusted.then_some(time_ms), "put_peers")
-                .await?
+            self.live_invite(txn, invite_code, time_ms).await?
         };
         // While admission is staged after a provider loss, a sender it can't otherwise admit,
         // a denied one included, gets `503 staged` and retries (Dispatch spec 12.6 step 2; wire
