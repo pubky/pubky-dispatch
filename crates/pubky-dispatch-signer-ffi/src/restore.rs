@@ -233,8 +233,10 @@ pub(crate) mod tests {
         pub(crate) files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
         /// What the next read or write of a path does before it answers.
         hold: Arc<Mutex<Option<(Call, String, Hold)>>>,
-        /// Told once a held read has begun.
+        /// Told once a held call has begun.
         entered: Arc<tokio::sync::Notify>,
+        /// Lets a call held by [`Hold::Wait`] go on.
+        release: Arc<tokio::sync::Notify>,
         /// The paths of the writes begun, in order.
         begun: Arc<Mutex<Vec<String>>>,
         /// The paths of the writes that succeeded, in order.
@@ -250,9 +252,8 @@ pub(crate) mod tests {
         Put,
     }
 
-    /// What a held call does: wait until it is dropped, shut down the store's signers from
-    /// inside the callback first, or answer on the same wake as a close of the store's
-    /// signers.
+    /// What a held call does: wait until the test lets it go, shut down the store's signers
+    /// from inside the callback first, or answer with a close of the store's signers.
     pub(crate) enum Hold {
         Wait,
         Shutdown(MemoryHost),
@@ -280,7 +281,7 @@ pub(crate) mod tests {
             match held {
                 Some(Hold::Wait) => {
                     self.entered.notify_one();
-                    std::future::pending::<()>().await;
+                    self.release.notified().await;
                 }
                 Some(Hold::Shutdown(host)) => {
                     self.entered.notify_one();
@@ -641,6 +642,12 @@ pub(crate) mod tests {
                     restoring.await.unwrap(),
                     Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
                 ));
+                // The host's own call wasn't stopped: a write still lands, late.
+                assert!(!home.written.lock().unwrap().iter().any(|p| p == path));
+                home.release.notify_one();
+                while call == Call::Put && !home.written.lock().unwrap().iter().any(|p| p == path) {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
                 if call == Call::Get {
                     // Stopped before it committed: nothing was written or delivered, and
                     // the old install signs on.
@@ -718,6 +725,7 @@ pub(crate) mod tests {
                 restoring.await.unwrap(),
                 Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
             ));
+            home.release.notify_one();
             // The damaged records and the Homeserver are as they were, and the same restore
             // runs to its end.
             assert_eq!(records(&host), damaged);

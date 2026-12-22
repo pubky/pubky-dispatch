@@ -97,6 +97,24 @@ where
         .map_err(stopped)?
 }
 
+/// Make `call`, a call of the host's asynchronous code, as a task of its own, and wait for its
+/// answer. Once started, the call runs to its end. A wait that ends first, as at a deadline or
+/// when a shutdown stops the signer's call, only stops waiting: the answer that comes later is
+/// let go, with the bytes it carries.
+///
+/// Dropping the call instead would cancel the host's work, on the thread that drops it. Where
+/// that work is inside another native library, the cancellation enters that library from this
+/// one's thread, and a Java virtual machine can end the process over it. So every asynchronous
+/// callback that a wait can leave is called through here.
+///
+/// `None` when the call ended with no answer, as by a panic. The task runs on a worker: `call`
+/// holds the host's object through an [`OffWorkers`], since it can be the last to let it go.
+pub(crate) async fn host_call<T: Send + 'static>(
+    call: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    tokio::spawn(call).await.ok()
+}
+
 /// Let `value` go at once, but not here: on a thread of its own, since what it holds may be
 /// a host object, whose teardown must never hold one of the workers. One such thread is
 /// started for each start that was given up, and it ends when the drop returns; a host

@@ -244,9 +244,10 @@ mod hosts {
         runtime::run(move || async move {
             check_file_size(bytes.len()).map_err(Homeserver)?;
             let home = session(
-                Arc::from(homeserver),
+                homeserver,
                 &pubky_dispatch_client::transport::HttpConfig::default(),
-            );
+            )
+            .of([0; 32]);
             let absent_before = home.get(&path).await.map_err(Homeserver)?.is_none();
             if !absent_before {
                 return Err(SignerFfiError::InvalidInput {

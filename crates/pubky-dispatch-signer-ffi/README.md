@@ -73,6 +73,11 @@ reported, isn't covered.
 
 ## Cancelling a call
 
+Rust never cancels a call of the host's. A Homeserver call or a grant the signer no longer waits
+for, past its time limit or after a shutdown, goes on to its end, and its answer is dropped.
+Later writes of the same path wait for it, so every request needs a limit of its own
+([signer host guide, 2.4](../../docs/signer-host-guide.md#24-the-homeserver-and-the-store)).
+
 A call a host cancels still runs to its end in Rust. In Kotlin, a call cancelled while its result
 is being handed over can leave that result allocated until the process ends: the generated code
 (UniFFI 0.29.5) frees the call without taking the result it had ready. For `createKeyring` and

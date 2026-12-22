@@ -10,6 +10,7 @@
 
 use crate::approval::take_review;
 use crate::relay::RelayClient;
+use crate::runtime::{OffWorkers, host_call};
 use crate::{ReviewedApp, RunDueView, Signer, SignerFfiError};
 use inbox_http::{Method, RequestBuilder};
 use pubky_dispatch_client::ClientError;
@@ -53,7 +54,10 @@ pub trait HostGrants: Send + Sync {
     /// Approve the grant of the sign-in `link` for exactly `caps`, with the Pubky SDK's
     /// `approve_auth_with_capabilities`. The claim is on the relay already: deliver none here.
     /// The link holds the sign-in's secret: never log it. Any exception counts as
-    /// [`GrantFailure::Unknown`], and so does an answer after the minute the delivery has.
+    /// [`GrantFailure::Unknown`], and so does an answer after the minute the delivery has. The
+    /// call is never cancelled: past that minute, or once the signer was shut down, it goes on
+    /// to its end. So return only when the request is really over, and give that request a
+    /// limit of its own.
     async fn approve_grant(&self, link: String, caps: String) -> Result<GrantAnswer, GrantFailure>;
 }
 
@@ -143,12 +147,13 @@ impl From<ResumedApprovals> for ResumedApprovalsView {
 /// The relay's client and the host's grants.
 struct LinkHost {
     relay: RelayClient,
-    grants: Box<dyn HostGrants>,
+    grants: Arc<OffWorkers<Box<dyn HostGrants>>>,
 }
 
 impl LinkHost {
     fn new(grants: Box<dyn HostGrants>) -> Result<Self, SignerFfiError> {
         let relay = RelayClient::new().map_err(ClientError::from)?;
+        let grants = Arc::new(OffWorkers::new(grants));
         Ok(Self { relay, grants })
     }
 }
@@ -161,10 +166,12 @@ impl InboxHttp for LinkHost {
 
 impl ApprovalHost for LinkHost {
     async fn approve_grant(&self, link: &str, caps: &str) -> GrantOutcome {
-        match self.grants.approve_grant(link.into(), caps.into()).await {
-            Ok(GrantAnswer::Done) => GrantOutcome::Done,
-            Ok(GrantAnswer::NotSent) => GrantOutcome::NotSent,
-            Err(GrantFailure::Unknown) => GrantOutcome::Unknown,
+        let (grants, link, caps) = (self.grants.clone(), link.to_owned(), caps.to_owned());
+        match host_call(async move { grants.approve_grant(link, caps).await }).await {
+            Some(Ok(GrantAnswer::Done)) => GrantOutcome::Done,
+            Some(Ok(GrantAnswer::NotSent)) => GrantOutcome::NotSent,
+            // A call that ended with no answer may have made the grant.
+            Some(Err(GrantFailure::Unknown)) | None => GrantOutcome::Unknown,
         }
     }
 }
@@ -194,8 +201,9 @@ impl Signer {
     /// It asks the user nothing, and never restores this install or takes the signer's role
     /// over: on an install that isn't the signer it answers [`SignerFfiError::NotNamed`], and
     /// nothing is sent. `grants` makes the grants still to be made, and is let go when the call
-    /// ends. A signer call, which waits its turn behind the call the signer is running: never
-    /// awaited from inside a host callback of this signer, `grants` included
+    /// and the last grant it asked for have ended. A signer call, which waits its turn behind the
+    /// call the signer is running: never awaited from inside a host callback of this signer,
+    /// `grants` included
     /// ([signer host guide, 2.4](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#24-the-homeserver-and-the-store)).
     pub async fn resume_approvals(
         &self,
@@ -302,6 +310,15 @@ mod tests {
         struct Grants {
             answers: Arc<Mutex<Vec<Result<GrantAnswer, GrantFailure>>>>,
             asked: Arc<Mutex<Vec<(String, String)>>>,
+            /// Holds the next grant, if set: told as it begins, let go by the test.
+            held: Arc<Mutex<Option<Arc<HeldGrant>>>>,
+        }
+
+        #[derive(Default)]
+        struct HeldGrant {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            ended: tokio::sync::Notify,
         }
 
         impl Grants {
@@ -327,7 +344,14 @@ mod tests {
                 caps: String,
             ) -> Result<GrantAnswer, GrantFailure> {
                 self.asked.lock().unwrap().push((link, caps));
-                self.answers.lock().unwrap().remove(0)
+                let answer = self.answers.lock().unwrap().remove(0);
+                let held = self.held.lock().unwrap().take();
+                if let Some(held) = held {
+                    held.entered.notify_one();
+                    held.release.notified().await;
+                    held.ended.notify_one();
+                }
+                answer
             }
         }
 
@@ -402,6 +426,39 @@ mod tests {
                 let again = signer.review_link(link).await.unwrap();
                 let approved = again.approve_link(grants.boxed()).await.unwrap();
                 assert_eq!(approved, LinkApprovalOutcome::Unconfirmed);
+                assert_eq!(grants.asked().len(), 1);
+                signer.shutdown().await.unwrap();
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn test_link_approval_grant_outlives_its_call_and_its_late_answer_counts_for_nothing()
+        {
+            bounded(async {
+                let (service, signer, host) = signing(&Home::default()).await;
+                let relay = FixtureRelay::new().unwrap();
+                let link = relay.sign_in_link(true).unwrap();
+                let grants = Grants::default();
+                let held = Arc::new(HeldGrant::default());
+                *grants.held.lock().unwrap() = Some(held.clone());
+                let review = signer.review_link(link).await.unwrap();
+                let done = grants.answering(Ok(GrantAnswer::Done));
+                let approving = tokio::spawn(async move { review.approve_link(done).await });
+                held.entered.notified().await;
+                signer.shutdown().await.unwrap();
+                assert!(matches!(
+                    approving.await.unwrap(),
+                    Err(SignerFfiError::InvalidInput { .. })
+                ));
+
+                // The host's grant goes on to its end, and the signer never heard of it.
+                held.release.notify_one();
+                held.ended.notified().await;
+                let reopened = service.open_signer(Box::new(Vault), host.boxed()).await;
+                let signer = reopened.unwrap();
+                let resumed = signer.resume_approvals(grants.boxed()).await.unwrap();
+                assert_eq!(outcomes(&resumed), [LinkApprovalOutcome::Unconfirmed]);
                 assert_eq!(grants.asked().len(), 1);
                 signer.shutdown().await.unwrap();
             })
