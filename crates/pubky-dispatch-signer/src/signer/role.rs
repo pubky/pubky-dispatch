@@ -111,13 +111,14 @@ impl Signer {
             match Box::pin(signer.go_on()).await {
                 Ok(cut_off) => return Ok(signer.restored(cut_off)),
                 // What a restore settles: another install is named, the records are behind, a
-                // first setup found the account, or what a pending recovery was confirmed on
-                // changed.
+                // first setup found the identity set up elsewhere, or what a pending recovery
+                // was confirmed on changed.
                 Err(
                     SignerError::NotNamed { .. }
                     | SignerError::Refused(
                         Refusal::RecordsBehind { .. }
                         | Refusal::FirstAccountPresent
+                        | Refusal::FirstEnrollmentHeld
                         | Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged),
                     ),
                 ) => {}
@@ -192,8 +193,7 @@ impl Signer {
             let local = if fresh {
                 None
             } else {
-                let flow = self.flow.as_ref().is_some_and(Flow::blocks_restore);
-                check_local_restore(&self.state, flow)?;
+                check_local_restore(&self.state, self.flow_blocks_restore())?;
                 Some(RestoreLocal::intact(self.state.clone())?)
             };
             let restored = Box::pin(self.restore_records(local, true, own)).await;

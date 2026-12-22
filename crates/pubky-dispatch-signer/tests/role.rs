@@ -643,7 +643,8 @@ async fn test_role_pending_recovery_goes_on_at_a_service_that_changed_its_key() 
     let call = Call::Own(case.install);
     call.on(&case.world, &store).await.unwrap_err();
     publish_record(&case.world, &case.lost, &case.lost_cert);
-    let env = env_answering_enrollments_with_a_new_key(&case.world, store);
+    let mut env = case.world.env(store);
+    env.transport = other_enrollment_key(&case.world, true);
     let restored = call.with(&case.world, env).await.unwrap();
     assert_eq!(restored.cut_off, Vec::<[u8; 16]>::new());
     assert_eq!(restored.signer.status(), SignerStatus::Signing);

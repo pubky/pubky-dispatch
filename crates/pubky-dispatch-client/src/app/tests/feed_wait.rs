@@ -28,7 +28,7 @@ use crate::app::{
 };
 use crate::error::TransportError;
 use crate::testing::DISPATCH_ORIGIN as ORIGIN;
-use crate::testing::{PeerDispatch, Router};
+use crate::testing::{Fault, PeerDispatch, Router};
 use crate::transport::{BoxFuture, Request, Response, Transport};
 
 /// What the gate does with the feed reads it passes.
@@ -288,26 +288,28 @@ async fn test_feed_wait_is_ready_quiet_or_read_now() {
     assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
 }
 
+fn feed_recovery_notice(permanent: bool) -> Fault {
+    use pubky_dispatch_core::http::{ErrorCode, NoticeReason, RecoveryNotice};
+    Fault::Error {
+        path: "/feed".into(),
+        code: ErrorCode::RecoveryRequired,
+        current: RecoveryNotice {
+            generation: 1,
+            reason: NoticeReason::Behind,
+            permanent,
+        }
+        .to_current(),
+    }
+}
+
 #[tokio::test]
 async fn test_service_recovery_notice_orders_concurrent_waits_by_the_original_request() {
-    use crate::testing::Fault;
-    use pubky_dispatch_core::http::{ErrorCode, NoticeReason, RecoveryNotice};
     for older_notice in [true, false] {
         let s = Setup::new(false);
         let mut app = s.join("wallet").await;
-        let notice = |permanent| Fault::Error {
-            path: "/feed".into(),
-            code: ErrorCode::RecoveryRequired,
-            current: RecoveryNotice {
-                generation: 1,
-                reason: NoticeReason::Behind,
-                permanent,
-            }
-            .to_current(),
-        };
         s.gate.set(|mode| mode.hold_wait_answer = true);
         if older_notice {
-            s.w.dispatch.fail_next(notice(false));
+            s.w.dispatch.fail_next(feed_recovery_notice(false));
         }
         let waiting = tokio::spawn(app.feed_wait(1).wait());
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -321,7 +323,7 @@ async fn test_service_recovery_notice_orders_concurrent_waits_by_the_original_re
         })
         .await
         .unwrap();
-        s.w.dispatch.fail_next(notice(!older_notice));
+        s.w.dispatch.fail_next(feed_recovery_notice(!older_notice));
         assert!(app.receive(None).await.unwrap().stopped);
         if older_notice {
             assert!(!app.recovery_required().unwrap().permanent);
@@ -346,6 +348,52 @@ async fn test_service_recovery_notice_orders_concurrent_waits_by_the_original_re
             ));
         }
     }
+}
+
+#[tokio::test]
+async fn test_feed_wait_rollback_stops_signing_before_and_after_receive() {
+    use crate::app::{Alarm, Refusal};
+
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    // Take the handle before the notice, while the app can still start a wait.
+    let later = app.feed_wait(1);
+    s.w.dispatch.fail_next(feed_recovery_notice(true));
+    assert_eq!(app.feed_wait(1).wait().await, Woken::ReadNow);
+    assert!(app.recovery_required().unwrap().permanent);
+    app.sign_protocol("sample/v1/grant", &[b"x"]).unwrap();
+    app.sign_message(note_to_bob(&s, "hello")).unwrap();
+
+    assert_eq!(later.wait().await, Woken::Quiet);
+    assert_eq!(app.may_attempt(false), Err(Refusal::Stopped));
+    assert_eq!(app.alarm(), None);
+    let assert_stopped = |app: &App| {
+        assert_eq!(
+            app.sign_protocol("sample/v1/grant", &[b"y"]),
+            Err(AppError::Refused(Refusal::Stopped))
+        );
+        assert_eq!(
+            app.sign_message(note_to_bob(&s, "later")),
+            Err(AppError::Refused(Refusal::Stopped))
+        );
+    };
+    assert_stopped(&app);
+    assert!(matches!(
+        app.receive(None).await,
+        Err(AppError::Alarm(Alarm::Rollback { .. }))
+    ));
+    assert!(matches!(app.alarm(), Some(Alarm::Rollback { .. })));
+    assert_stopped(&app);
+
+    // A fresh client has the stored alarm but no pending read decisions.
+    let env = app.env.clone();
+    let id = app.app_id();
+    drop(app);
+    let loaded = App::load(env, s.protocol.clone(), World::config(), id)
+        .await
+        .unwrap();
+    assert!(matches!(loaded.alarm(), Some(Alarm::Rollback { .. })));
+    assert_stopped(&loaded);
 }
 
 #[tokio::test]

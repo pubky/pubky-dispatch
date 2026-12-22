@@ -455,13 +455,10 @@ impl Signer {
     /// [`SignerError::Alarm`] while an alarm is held; the Dispatch's or the Homeserver's error.
     pub async fn survey_key_recovery(&mut self) -> Result<KeyRecoverySurvey> {
         self.refresh().await?;
-        let pending = self
-            .flow
-            .as_ref()
-            .filter(|flow| !matches!(flow, Flow::KeyRecover { .. }));
-        check_local_restore(&self.state, pending.is_some_and(Flow::blocks_restore))?;
+        let recovering = matches!(self.flow, Some(Flow::KeyRecover { .. }));
+        check_local_restore(&self.state, !recovering && self.flow_blocks_restore())?;
         let marks = marks_of(&self.state)?;
-        let first = self.flow.as_ref().and_then(Flow::first_account_origin);
+        let first = self.first_enrollment_origin()?;
         let selected = self.first_key_selection()?;
         let origin = selected
             .as_ref()

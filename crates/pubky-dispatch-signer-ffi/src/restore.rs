@@ -174,8 +174,9 @@ impl SignerEnvironment {
 impl Signer {
     /// Restore this install's records from the signer backup on the Homeserver, in place:
     /// when they are behind a newer version of its own (`SignerStatus::RecordsBehind`), or
-    /// when another install signs and the user has this one take over
-    /// (`SignerStatus::ManagedBy`) (Dispatch spec 12.8, Dispatch wire 3.13). Returns the
+    /// when another install signs (`SignerStatus::ManagedBy`), or set the identity up before
+    /// this one's first version (`SignerStatus::FirstAccountPresent`, `FirstEnrollmentHeld`),
+    /// and the user has this one take over (Dispatch spec 12.8, Dispatch wire 3.13). Returns the
     /// version this install delivers as the signer. As on a new store, the restore runs
     /// `resume` itself, and a backup taken while a recovery was in progress leaves the signer
     /// `Signing` when the service took the recovery's saved version, and otherwise
