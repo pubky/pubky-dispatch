@@ -10,8 +10,10 @@
 //! `max_disagreement_ms`, and trusted time otherwise, which raises an alert. Request
 //! timestamps are checked against the time base, and each account stamps it, never going
 //! back. Without trusted time (no sample within `max_sample_age_ms`, or an uncertainty
-//! above `max_uncertainty_ms`) the service refuses what depends on its time with
-//! `503 unavailable`.
+//! above `max_uncertainty_ms`) the service refuses every request with `503 unavailable`, so
+//! it stamps and reserves no time from the wall clock alone. With both limits at most the
+//! clock tolerance, the time base is never more than twice that from true time, which is
+//! what apps size the loss window by (Dispatch spec 12.6, "Residual risk").
 
 pub mod roughtime;
 
@@ -26,6 +28,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 use serde::{Deserialize, Serialize};
 
 /// A source of wall time and of monotonic elapsed time.
@@ -107,17 +110,17 @@ impl Clock for ManualClock {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrustedTimeConfig {
-    /// Require trusted time: without it, refuse what depends on time. On by default; turn
-    /// it off only for development, where the wall clock is then taken as trusted.
+    /// Require trusted time: without it, refuse every request. On by default; turn it off
+    /// only for development, where the wall clock is then taken as trusted.
     pub required: bool,
     /// The most the monotonic clock may drift from true time, in parts per million.
     pub drift_ppm: u64,
     /// The oldest sample, by the monotonic clock, that still gives trusted time.
     pub max_sample_age_ms: u64,
-    /// The largest uncertainty trusted time may have.
+    /// The largest uncertainty trusted time may have. At most 5 minutes.
     pub max_uncertainty_ms: u64,
     /// The most the wall clock may differ from trusted time before the service uses trusted
-    /// time instead, and alerts.
+    /// time instead, and alerts. At most 5 minutes.
     pub max_disagreement_ms: u64,
     /// How often the service asks its time source for a sample. At most an hour (Dispatch
     /// spec 10.1).
@@ -137,10 +140,10 @@ impl Default for TrustedTimeConfig {
             required: true,
             drift_ppm: 100,
             max_sample_age_ms: 24 * HOUR_MS,
-            max_uncertainty_ms: 5 * 60 * 1000,
-            max_disagreement_ms: 5 * 60 * 1000,
+            max_uncertainty_ms: CLOCK_TOLERANCE_MS,
+            max_disagreement_ms: CLOCK_TOLERANCE_MS,
             sample_interval_ms: 15 * 60 * 1000,
-            retry_interval_ms: 60 * 1000,
+            retry_interval_ms: 10 * 1000,
             roughtime: roughtime::RoughtimeConfig::default(),
         }
     }
@@ -175,11 +178,14 @@ impl TrustedTimeConfig {
                 "must be at least sample_interval_ms, or trusted time lapses between samples",
             );
         }
-        if self.max_uncertainty_ms == 0 {
-            return fail("max_uncertainty_ms", "must be at least 1 ms");
+        // Together they bound how far an account's time runs from true time, and apps count
+        // on that bound after a provider loss (Dispatch spec 10.1, 12.6).
+        let bounded = 1..=CLOCK_TOLERANCE_MS;
+        if !bounded.contains(&self.max_uncertainty_ms) {
+            return fail("max_uncertainty_ms", "must be between 1 ms and 5 minutes");
         }
-        if self.max_disagreement_ms == 0 {
-            return fail("max_disagreement_ms", "must be at least 1 ms");
+        if !bounded.contains(&self.max_disagreement_ms) {
+            return fail("max_disagreement_ms", "must be between 1 ms and 5 minutes");
         }
         self.roughtime
             .validate()
@@ -348,8 +354,7 @@ impl TrustedTime {
         let trusted = elapsed <= self.config.max_sample_age_ms
             && uncertainty <= self.config.max_uncertainty_ms;
         // A stale sample still corrects a wall clock that jumped: the monotonic clock stays
-        // the better reference, but without trusted time nothing that depends on time is
-        // decided.
+        // the better reference for the time a refusal carries.
         let disagrees = wall.abs_diff(estimate) > self.config.max_disagreement_ms;
         let reading = TimeReading {
             base_ms: if disagrees { estimate } else { wall },
@@ -388,8 +393,9 @@ impl TrustedTime {
         }
     }
 
-    /// Publish whether the service has trusted time, and its uncertainty.
-    pub fn record_gauges(&self) {
+    /// Publish whether the service has trusted time, and its uncertainty. Returns the reading
+    /// published.
+    pub fn record_gauges(&self) -> TimeReading {
         let reading = self.peek();
         metrics::gauge!("pubky_dispatch_trusted_time_available").set(if reading.trusted {
             1.0
@@ -401,6 +407,7 @@ impl TrustedTime {
             #[allow(clippy::cast_precision_loss)]
             metrics::gauge!("pubky_dispatch_trusted_time_uncertainty_ms").set(uncertainty as f64);
         }
+        reading
     }
 
     /// Sample `source` every `sample_interval_ms`, and after a failure every
@@ -565,6 +572,98 @@ mod tests {
         assert!(!time.peek().trusted);
     }
 
+    /// Answers after `taking` of tokio's time, failing its first `failing` samples.
+    struct SlowSource {
+        taking: Duration,
+        failing: Mutex<u32>,
+    }
+
+    impl TimeSource for SlowSource {
+        fn name(&self) -> &str {
+            "slow"
+        }
+
+        fn sample(&self) -> SampleFuture<'_> {
+            Box::pin(async move {
+                tokio::time::sleep(self.taking).await;
+                let mut failing = self.failing.lock();
+                if *failing > 0 {
+                    *failing -= 1;
+                    return Err(TimeSourceError {
+                        source_name: "slow".into(),
+                        reason: "no answer".into(),
+                    });
+                }
+                Ok(TimeSample {
+                    utc_ms: START_MS,
+                    uncertainty_ms: 0,
+                })
+            })
+        }
+    }
+
+    /// How long after its start a sampler gives trusted time, when each sample takes
+    /// `taking` and the first `failing` fail.
+    async fn trusted_after(taking: Duration, failing: u32) -> Duration {
+        let (_clock, time) = trusted(TrustedTimeConfig::default());
+        let time = Arc::new(time);
+        let source = Arc::new(SlowSource {
+            taking,
+            failing: Mutex::new(failing),
+        });
+        let started = tokio::time::Instant::now();
+        let sampler = tokio::spawn(time.clone().run_sampler(source, std::future::pending()));
+        while !time.peek().trusted {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        sampler.abort();
+        started.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_trusted_time_sampler_starts_at_once_and_retries_after_ten_seconds() {
+        // At a start with working time servers, trusted time is there when the first sample
+        // is: nothing waits before it or after it.
+        let taking = Duration::from_secs(4);
+        let slack = Duration::from_millis(5);
+        let first = trusted_after(taking, 0).await;
+        assert!(first >= taking && first <= taking + slack, "{first:?}");
+        // A failed sample is taken again 10 seconds later.
+        let second = trusted_after(taking, 1).await;
+        let expected = taking * 2 + Duration::from_secs(10);
+        assert!(
+            second >= expected && second <= expected + slack,
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn test_trusted_time_base_within_twice_the_tolerance() {
+        // At the widest settings allowed, the time base is at most two tolerances from true
+        // time, either way: the sample off by its uncertainty, the wall clock by the
+        // disagreement allowed.
+        for ahead in [true, false] {
+            let off = |by: u64| {
+                if ahead { START_MS + by } else { START_MS - by }
+            };
+            let (clock, time) = trusted(TrustedTimeConfig {
+                drift_ppm: 0,
+                ..TrustedTimeConfig::default()
+            });
+            let sample = TimeSample {
+                utc_ms: off(CLOCK_TOLERANCE_MS),
+                uncertainty_ms: CLOCK_TOLERANCE_MS,
+            };
+            time.note(sample, 0);
+            clock.set_wall_ms(off(2 * CLOCK_TOLERANCE_MS));
+            let reading = time.read();
+            assert!(reading.trusted);
+            assert_eq!(reading.base_ms, off(2 * CLOCK_TOLERANCE_MS));
+            clock.set_wall_ms(off(2 * CLOCK_TOLERANCE_MS + 1));
+            assert_eq!(time.read().base_ms, off(CLOCK_TOLERANCE_MS));
+        }
+    }
+
     #[test]
     fn test_trusted_time_config_validation() {
         assert_eq!(TrustedTimeConfig::default().validate(), Ok(()));
@@ -596,6 +695,27 @@ mod tests {
                     ..TrustedTimeConfig::default()
                 },
                 "max_uncertainty_ms",
+            ),
+            (
+                TrustedTimeConfig {
+                    max_uncertainty_ms: CLOCK_TOLERANCE_MS + 1,
+                    ..TrustedTimeConfig::default()
+                },
+                "max_uncertainty_ms",
+            ),
+            (
+                TrustedTimeConfig {
+                    max_disagreement_ms: 0,
+                    ..TrustedTimeConfig::default()
+                },
+                "max_disagreement_ms",
+            ),
+            (
+                TrustedTimeConfig {
+                    max_disagreement_ms: CLOCK_TOLERANCE_MS + 1,
+                    ..TrustedTimeConfig::default()
+                },
+                "max_disagreement_ms",
             ),
         ];
         for (config, name) in cases {

@@ -762,7 +762,6 @@ struct ListResume {
     key_n: u64,
     declared_at_ms: u64,
     cursor_time_ms: u64,
-    clock_offset_ms: u64,
     claim_entries_left_out: u64,
     unverified: u64,
 }
@@ -782,7 +781,6 @@ impl ListResume {
             key_n: loss.key_n,
             declared_at_ms: loss.declared_at_ms.ok_or_else(corrupt)?,
             cursor_time_ms: loss.cursor_time_ms,
-            clock_offset_ms: loss.clock_offset_ms,
             claim_entries_left_out: loss.claim_entries_left_out,
             unverified: loss.unverified,
         })
@@ -796,8 +794,6 @@ impl ListResume {
             newest_head: None,
             cursor_time_ms: self.cursor_time_ms,
             declared_at_ms: Some(self.declared_at_ms),
-            old_offset_ms: None,
-            clock_offset_ms: self.clock_offset_ms,
             key_n: self.key_n,
             batch: Vec::new(),
             reply_peers: Vec::new(),
@@ -910,7 +906,8 @@ impl SavedLists {
         }
         if let Some(loss) = &self.waiting {
             let max_time = pubky_dispatch_core::time::MAX_TIME_MS;
-            if loss.declared_at_ms > max_time
+            if loss.declared_at_ms == 0
+                || loss.declared_at_ms > max_time
                 || loss.cursor_time_ms > max_time
                 || !loss.cursor.valid(&self.input)
             {

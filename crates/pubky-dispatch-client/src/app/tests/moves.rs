@@ -8,9 +8,7 @@ use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::chain::ItemType;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::records::{
-    CLOCK_TOLERANCE_MS, DAY_MS, Freeze, FreezeBody, IDENTITY_PATH, RemovedApp,
-};
+use pubky_dispatch_core::records::{DAY_MS, Freeze, FreezeBody, IDENTITY_PATH, RemovedApp};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -1574,7 +1572,11 @@ async fn test_loss_local_writes_over_the_bound_are_refused_with_the_loss_as_call
     let loss = losses[0];
     assert_eq!(loss.accepted_from_ms, lost.note_at_ms);
     assert!(loss.lost_generation > 0 && loss.generation > loss.lost_generation);
-    assert!(loss.declared_at_ms > 0 && loss.uncertain_until_ms > loss.declared_at_ms);
+    assert!(loss.declared_at_ms > 0);
+    assert_eq!(
+        loss.uncertain_until_ms,
+        loss.declared_at_ms + crate::app::LOSS_WINDOW_MS
+    );
     // Its writes, over the bound with their overhead, weren't committed; the protocol is
     // told, durably, of the very loss it was called with; and the recovery went on.
     assert_eq!(app.protocol_get("sample", b"lost/1").await.unwrap(), None);
@@ -2004,7 +2006,10 @@ async fn test_loss_recovers_at_the_new_generation() {
     assert_eq!(losses.len(), 1);
     assert_eq!(losses[0].lost_generation, 1);
     assert_eq!(losses[0].accepted_from_ms, lost.note_at_ms);
-    assert!(losses[0].uncertain_until_ms > losses[0].declared_at_ms);
+    assert_eq!(
+        losses[0].uncertain_until_ms,
+        losses[0].declared_at_ms + crate::app::LOSS_WINDOW_MS
+    );
     assert_eq!(
         app.protocol_get("sample", b"lost/1").await.unwrap(),
         Some(b"1".to_vec())
@@ -4688,6 +4693,15 @@ async fn restore_owed_lists(layered: bool) {
     let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     drop(app);
     let fresh = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    // A loss is never dated 0 (Dispatch spec 12.6 step 1).
+    let undated = App::restore(
+        lost.router.env(&lost.w, fresh.clone()),
+        loss_set(&lost.protocol, &lost.others),
+        World::config(),
+        &with_undated_loss(&backup, "/loss_lists/waiting"),
+    )
+    .await;
+    assert!(matches!(undated, Err(AppError::InvalidData(_))));
     let mut restored = App::restore(
         lost.router.env(&lost.w, fresh.clone()),
         loss_set(&lost.protocol, &lost.others),
@@ -6107,11 +6121,6 @@ async fn test_erased_account_back_drops_its_unacknowledged_account_gone() {
         "{events:?}"
     );
     assert_ne!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
-}
-
-#[test]
-fn test_residual_window_is_a_minute_and_the_tolerance() {
-    assert_eq!(crate::app::RESIDUAL_WINDOW_MS, 60_000 + CLOCK_TOLERANCE_MS);
 }
 
 #[tokio::test]
@@ -11214,6 +11223,119 @@ async fn test_loss_followed_after_a_key_change_starts_at_the_recovery_record() {
     // Offline since generation 1; the loss at 2 and a key change at 3 keeping
     // `recovery_from: 1`: the sequence starts at generation 2, not at the one followed.
     assert_loss_followed_across_key_changes(1).await;
+}
+
+/// The loss is followed as far as its registration, `offline_ms` after its declaration, and
+/// that call's answer is lost: the world, and the store the app opens again on.
+pub(crate) async fn loss_registration_unanswered(
+    offline_ms: u64,
+) -> (Lost, Arc<dyn StateStore>, u64) {
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let lost = lost_world(Arc::clone(&store)).await;
+    let declared = lost.next.lock().recovery_declared_at.unwrap();
+    lost.w.clock.advance_ms(offline_ms);
+    lost.next
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    let mut app = load_loss(&lost, Arc::clone(&store)).await.unwrap();
+    app.refresh_identity().await.unwrap();
+    app.receive(None).await.unwrap_err();
+    // Not dated yet, and told so.
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.step, crate::app::RecoveryStep::Register);
+    assert_eq!(info.loss.declared_at_ms, 0);
+    assert_eq!(info.loss.uncertain_until_ms, 0);
+    (lost, store, declared)
+}
+
+/// The recovering service's first feed page comes back with no item.
+pub(crate) fn empty_first_page(lost: &Lost) {
+    lost.next.fail_next(Fault::Replace {
+        path: "feed".into(),
+        member: "items".into(),
+        value: json!([]),
+    });
+}
+
+#[tokio::test]
+async fn test_loss_without_its_recovery_record_is_dated_by_the_registration() {
+    // The feed shows no recovery record: the loss is dated by the service time stamped on
+    // the registration's answer, an hour after the declaration here, never by 0 and never
+    // before the declaration (Dispatch spec 12.6 step 1).
+    let hour = 3_600_000;
+    let (lost, store, declared) = loss_registration_unanswered(hour).await;
+    empty_first_page(&lost);
+    let (app, _) = follow_loss(&lost, store).await.unwrap();
+    let loss = app.recovery_info().await.unwrap().unwrap().loss;
+    assert!(
+        (declared + hour..=lost.w.clock.now_ms()).contains(&loss.declared_at_ms),
+        "{loss:?}, declared at {declared}"
+    );
+    assert_eq!(
+        loss.uncertain_until_ms,
+        loss.declared_at_ms + crate::app::LOSS_WINDOW_MS
+    );
+}
+
+#[tokio::test]
+async fn test_loss_with_a_recovery_record_of_time_zero_is_dated_by_the_registration() {
+    // A faulty service dates its recovery record 0, which would close the loss's window at
+    // once: that is no time, and the loss is dated as without the record (Dispatch spec
+    // 12.6 step 1).
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut lost = lost_world(Arc::clone(&store)).await;
+    let key = next_key();
+    let zero = Arc::new(TestClock::new(0));
+    lost.next = ScriptedDispatch::recovering(&lost.w.alice, key.to_bytes(), zero, 2, 1).unwrap();
+    assert_eq!(lost.next.lock().recovery_declared_at, Some(0));
+    lost.next.lock().clock = Arc::clone(&lost.w.clock);
+    lost.router.add(NEXT, &lost.next);
+    let inbox = Inbox::new(NEXT, key.verifying_key().to_bytes());
+    publish_at(&lost.w, &lost.next, inbox, 2, Some(1));
+    let followed_at = lost.w.clock.now_ms();
+    let (app, _) = follow_loss(&lost, store).await.unwrap();
+    let loss = app.recovery_info().await.unwrap().unwrap().loss;
+    assert!(
+        (followed_at..=lost.w.clock.now_ms()).contains(&loss.declared_at_ms),
+        "{loss:?}, followed at {followed_at}"
+    );
+}
+
+#[tokio::test]
+async fn test_loss_followed_through_a_service_unavailable() {
+    // The new service answers `503 unavailable` to the first calls of the recovery: each
+    // read ends with that error, the loss stays at its step, and the recovery then finishes,
+    // dated by the recovery record (Dispatch wire 7.3).
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let lost = lost_world(Arc::clone(&store)).await;
+    let declared = lost.next.lock().recovery_declared_at.unwrap();
+    let mut app = load_loss(&lost, store).await.unwrap();
+    app.refresh_identity().await.unwrap();
+    for path in ["ops", "feed"] {
+        lost.next.fail_next(Fault::Error {
+            path: path.into(),
+            code: ErrorCode::Unavailable,
+            current: Value::Null,
+        });
+        let error = app.receive(None).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Unavailable), "{error:?}");
+        let info = app.recovery_info().await.unwrap().unwrap();
+        assert_eq!(info.step, crate::app::RecoveryStep::Register);
+        assert_eq!((info.loss.lost_generation, info.loss.generation), (1, 2));
+    }
+    app.receive(None).await.unwrap();
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert!(info.steps_done);
+    assert_eq!(info.loss.declared_at_ms, declared);
+    assert!(app.alarm().is_none());
+}
+
+/// `backup` with the provider loss it carries at `at` dated 0.
+pub(crate) fn with_undated_loss(backup: &AppBackup, at: &str) -> AppBackup {
+    let mut value: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    let loss = value.pointer_mut(at).unwrap();
+    assert!(loss["declared_at_ms"].as_u64().unwrap() > 0);
+    loss["declared_at_ms"] = json!(0);
+    AppBackup::from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap()
 }
 
 #[tokio::test]

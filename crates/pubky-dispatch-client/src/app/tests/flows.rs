@@ -593,6 +593,83 @@ async fn test_app_join_registers_and_receives_a_note() {
     assert_eq!(loaded.receive_key_numbers(), vec![0]);
 }
 
+/// The service answers its next request to `path` with `503 unavailable`, as it answers every
+/// request while it has no trusted time (Dispatch wire 7.3).
+fn unavailable_at(w: &World, path: &str) {
+    w.dispatch.fail_next(Fault::Error {
+        path: path.into(),
+        code: ErrorCode::Unavailable,
+        current: serde_json::Value::Null,
+    });
+}
+
+/// `app`'s next `reads` reads of the feed are refused with `503 unavailable`: each is that
+/// error, and none makes the app stop, raise an alarm, or take its service for lost.
+async fn reads_refused_for_now(w: &World, app: &mut App, path: &str, reads: usize) {
+    use crate::app::ProviderHealth;
+    for _ in 0..reads {
+        unavailable_at(w, path);
+        let error = app.receive(None).await.unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Unavailable), "{error:?}");
+        w.clock.advance_ms(60_000);
+    }
+    assert!(app.alarm().is_none());
+    assert!(app.recovery_info().await.unwrap().is_none());
+    assert_eq!(app.provider_health(), ProviderHealth::Ok);
+    let kept = app.unacknowledged_events().await.unwrap();
+    assert!(
+        !has(&kept, |e| matches!(
+            e,
+            AppEvent::AccountGone { .. } | AppEvent::ProviderLost { .. }
+        )),
+        "{kept:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_app_join_waits_for_a_service_unavailable() {
+    // At a first set-up the service answers `503 unavailable`: the registration is kept as it
+    // was signed and goes once the service answers (Dispatch spec 12.1, wire 7.3).
+    let w = World::new();
+    let request = w.approve(&app_keys("wallet"), &["sample-a"]);
+    unavailable_at(&w, "/ops");
+    let error = App::join(w.env(), w.protocol.clone(), World::config(), request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unavailable), "{error:?}");
+    let mut app = w.load(app_keys("wallet").app_id_bytes()).await;
+    reads_refused_for_now(&w, &mut app, "/ops", 3).await;
+    let me = app.app_id();
+    assert!(w.dispatch.app(&me).receive_key.is_none());
+    app.receive(None).await.unwrap();
+    assert!(w.dispatch.app(&me).receive_key.is_some());
+    let (seq, _) = w.note(me, "hello");
+    let report = app.receive(None).await.unwrap();
+    assert!(received(&report.events, seq), "{:?}", report.events);
+}
+
+#[tokio::test]
+async fn test_app_restore_waits_for_a_service_unavailable() {
+    // A restore whose first calls the service answers with `503 unavailable` asks again, and
+    // finishes its checks once the service answers (Dispatch spec 12.4, wire 7.3).
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = backup_then_rotate(&w, &mut app).await;
+    drop(app);
+    let (mut restored, _) = restored(&w, &backup).await;
+    reads_refused_for_now(&w, &mut restored, "/", 3).await;
+    assert!(!restored.restore_checked());
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.restore_question(), vec![1]);
+    restored
+        .confirm_restored_registrations(UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(!restored.receive(None).await.unwrap().more);
+    assert!(restored.restore_checked());
+    assert!(!w.dispatch.app(&restored.app_id()).departed);
+}
+
 #[tokio::test]
 async fn test_app_join_refuses_an_approval_for_other_keys() {
     let w = World::new();

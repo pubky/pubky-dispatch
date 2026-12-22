@@ -2649,25 +2649,30 @@ mod tests {
         shutdown_sqlite_signers(dir).await.unwrap();
     }
 
+    /// Put a state that doesn't read in place of the one `signer` keeps in `dir`, whose store
+    /// it shuts down first.
+    #[cfg(feature = "test-fixtures")]
+    async fn sqlite_damage(signer: &Signer, dir: &str, key_vault: &TestVault) {
+        use pubky_dispatch_client::store::{StateStore, WriteBatch};
+
+        let identity: [u8; 32] = signer.identity().unwrap().try_into().unwrap();
+        shutdown_sqlite_signers(dir.into()).await.unwrap();
+        let store_key = take_store_key(&mut key_vault.held_bytes().unwrap()).unwrap();
+        let store = SqliteStore::open_existing(dir, store_key).unwrap();
+        let mut batch = WriteBatch::new();
+        let ns = pubky_dispatch_signer::state::signer_namespace(&identity);
+        batch.put(&ns, b"state".to_vec(), b"{".to_vec()).unwrap();
+        store.commit(batch).unwrap();
+    }
+
     #[cfg(feature = "test-fixtures")]
     #[tokio::test(flavor = "current_thread")]
     async fn test_sqlite_restore_over_unusable_replaces_damaged_records() {
-        use pubky_dispatch_client::store::{StateStore, WriteBatch};
-
         let (service, _, id_vault) = restore_fixture();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("damaged").to_string_lossy().into_owned();
         let (signer, key_vault) = sqlite_enrolled(&service, &id_vault, &dir).await;
-        let identity: [u8; 32] = signer.identity().unwrap().try_into().unwrap();
-        shutdown_sqlite_signers(dir.clone()).await.unwrap();
-        {
-            let store_key = take_store_key(&mut key_vault.held_bytes().unwrap()).unwrap();
-            let store = SqliteStore::open_existing(&dir, store_key).unwrap();
-            let mut batch = WriteBatch::new();
-            let ns = pubky_dispatch_signer::state::signer_namespace(&identity);
-            batch.put(&ns, b"state".to_vec(), b"{".to_vec()).unwrap();
-            store.commit(batch).unwrap();
-        }
+        sqlite_damage(&signer, &dir, &key_vault).await;
         assert!(
             sqlite_restore(&service, &id_vault, &dir, &key_vault, Opener::Open)
                 .await
@@ -2684,6 +2689,89 @@ mod tests {
         .unwrap();
         assert_eq!(restored.status().unwrap(), SignerStatus::Signing);
         shutdown_sqlite_signers(dir).await.unwrap();
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_role_calls_on_an_empty_directory_and_over_damaged_records() {
+        use crate::RestoreConfirmation::ByOwnAction;
+        use crate::role::SignHere;
+
+        for own in [true, false] {
+            let (service, _, id_vault) = restore_fixture();
+            let tmp = tempfile::tempdir().unwrap();
+            let old_dir = tmp.path().join("old").to_string_lossy().into_owned();
+            let new_dir = tmp.path().join("new").to_string_lossy().into_owned();
+            let (old, _) = sqlite_enrolled(&service, &id_vault, &old_dir).await;
+            let key_vault = Arc::new(TestVault::default());
+            let call = async |signer_id: Vec<u8>| {
+                let call = if own {
+                    SignHere::own(&signer_id, ByOwnAction).unwrap()
+                } else {
+                    SignHere::take_over(ByOwnAction)
+                };
+                bind_signer_sqlite(
+                    service.signer_env_factory(),
+                    new_dir.clone(),
+                    key_vault.boxed(),
+                    id_vault.boxed(),
+                    call,
+                )
+                .await
+                .unwrap()
+            };
+
+            // An empty directory: the store and its key are made.
+            let old_install = old.install_id().unwrap();
+            let restored = call(old_install.clone()).await;
+            assert_eq!(restored.signer.status().unwrap(), SignerStatus::Signing);
+            assert!(restored.cut_off.is_empty() && !restored.records_replaced);
+            let install = restored.signer.install_id().unwrap();
+            assert_ne!(install, old_install);
+            let store_key = key_vault.held_bytes();
+            assert_eq!(store_key.as_ref().map(Vec::len), Some(32));
+
+            // Its records no longer read: they are replaced, in the same store.
+            sqlite_damage(&restored.signer, &new_dir, &key_vault).await;
+            let repaired = call(install).await;
+            assert_eq!(repaired.signer.status().unwrap(), SignerStatus::Signing);
+            assert!(repaired.cut_off.is_empty() && repaired.records_replaced);
+            assert_eq!(key_vault.held_bytes(), store_key);
+            shutdown_sqlite_signers(new_dir.clone()).await.unwrap();
+            shutdown_sqlite_signers(old_dir).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_restore_own_refuses_a_malformed_signer_id_before_the_store() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let env = test_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("new");
+        let id_vault = new_identity_vault().await;
+        let key_vault = Arc::new(TestVault::default());
+        let (id_loads, held) = (id_vault.loads.load(SeqCst), id_vault.held_bytes());
+        for signer_id in [vec![], vec![7; 15], vec![7; 17]] {
+            let refused = env
+                .restore_own_sqlite(
+                    id_vault.boxed(),
+                    dir.to_string_lossy().into_owned(),
+                    key_vault.boxed(),
+                    signer_id,
+                    crate::RestoreConfirmation::ByOwnAction,
+                )
+                .await;
+            assert!(matches!(
+                refused,
+                Err(SignerFfiError::InvalidInput { reason }) if reason.contains("16 bytes")
+            ));
+        }
+        assert!(key_vault.held_bytes().is_none());
+        assert_eq!(key_vault.loads.load(SeqCst), 0);
+        assert_eq!(id_vault.loads.load(SeqCst), id_loads);
+        assert_eq!(id_vault.held_bytes(), held);
+        assert!(!dir.exists());
     }
 
     #[cfg(feature = "test-fixtures")]

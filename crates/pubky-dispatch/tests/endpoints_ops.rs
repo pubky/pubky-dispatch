@@ -1,6 +1,6 @@
 //! `POST /v1/{id}/ops` on the service (Dispatch wire 6.4), against PostgreSQL: the callers and
 //! their authentication, retries, the generation, no-ops and unchanged batches with a cursor,
-//! the operation and control rates, the per-kind limits, trusted time, and a refused batch
+//! the operation and control rates, the per-kind limits, and a refused batch
 //! leaving nothing behind.
 //!
 //! Each test starts from alice's account as `chain.json` builds it: `identity.json` version 3
@@ -459,50 +459,6 @@ async fn test_ops_refused_batch_leaves_nothing() {
     assert_eq!(txn.head().last_seq, 4);
     assert!(txn.batch_record(&[12; 16]).await.expect("batch").is_none());
     drop(txn);
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_ops_without_trusted_time() {
-    let Some(replay) = registered(Limits::default(), true).await else {
-        return;
-    };
-    // An attempt depends on the service's time.
-    let attempt = OpKind::Claim(ClaimFields {
-        claim_key: vec![7; 32],
-        kind: ClaimType::Attempt,
-        expected_step: 0,
-        attempt_id: vec![8; 16],
-        orphan_after: Some(60),
-        deadline: None,
-        basis: None,
-        evidence_ref: None,
-    });
-    let (status, body) = post_app(
-        &replay,
-        "wallet",
-        &wallet_batch(13, 1, vec![(Vec::new(), attempt)]),
-        None,
-        AT,
-    )
-    .await;
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (503, Some("unavailable")),
-        "{body}"
-    );
-    assert_eq!(replay.service.time_refusals(), 1);
-    // A list change doesn't.
-    let (status, body) = post_app(
-        &replay,
-        "wallet",
-        &wallet_batch(14, 1, vec![keep_peer(bob())]),
-        None,
-        AT,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["proofs"][0]["sig"].as_str().map(str::len), Some(86));
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -1120,12 +1076,32 @@ async fn test_claims_deletion_waits_for_trusted_time() {
     replay.clock.advance_ms(31 * 86_400_000);
     let later = pubky_dispatch_core::time::rfc3339(ms(AT) + 31 * 86_400_000);
     let (status, body) = read_claim(&replay, &later).await;
-    assert_eq!(status, 200, "kept without trusted time: {body}");
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (503, Some("unavailable")),
+        "{body}"
+    );
+    assert_eq!(claims_held(&replay).await, 1, "kept without trusted time");
     // With a fresh sample, it goes.
     sample(&replay);
     let (status, body) = read_claim(&replay, &later).await;
     assert_eq!((status, body["code"].as_str()), (404, Some("not_found")));
+    assert_eq!(claims_held(&replay).await, 0);
     replay.db.drop_database().await.expect("drop");
+}
+
+/// How many claims alice's account holds.
+async fn claims_held(replay: &Replay) -> i64 {
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    let held = sqlx::query_scalar("SELECT count(*) FROM claims WHERE account_id = $1")
+        .bind(alice_id())
+        .fetch_one(&mut conn)
+        .await
+        .expect("claims");
+    conn.close().await.expect("close");
+    held
 }
 
 #[tokio::test]
@@ -1602,24 +1578,6 @@ async fn test_claims_expired_owner_is_not_current_for_the_claim_rules() {
     assert_eq!(status, 409, "{body}");
     assert_eq!(
         body["current"]["claim"]["attempts"][0]["orphaned"], true,
-        "{body}"
-    );
-    // Without trusted time that outcome waits for it: only the owner's expiry allows it, and
-    // expiry can't be judged without trusted time (Dispatch wire 7.3). The owner is current
-    // for that test, its expiry apart.
-    let keys = vectors("keys.json");
-    let untrusted = replay.without_trusted_time();
-    let request = app_request(
-        app(&keys, "phone"),
-        "POST",
-        &ops_path(),
-        OpsRequest::new(&failed(45), None).to_json(),
-        ms(later),
-    );
-    let (status, body, _) = answer_of(untrusted.handle(request).await);
-    assert_eq!(
-        (status, body["code"].as_str()),
-        (503, Some("unavailable")),
         "{body}"
     );
     let (status, body) = post_app(&replay, "phone", &failed(43), None, later).await;
@@ -2112,21 +2070,6 @@ async fn test_sweeps_drop_expired_and_used_up_invite_codes() {
     conn.close().await.expect("close");
     wallet_request_at(&replay, &after(DAY_MS)).await;
     assert_eq!(invites_held(&replay, &[1, 2, 3]).await, vec![[3; 32]]);
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_sweeps_wait_for_trusted_time() {
-    // Without trusted time no sweep runs, whatever the wall clock says (wire 7.3 step 4).
-    let Some(replay) = registered(Limits::default(), true).await else {
-        return;
-    };
-    let ops = wallet_batch(54, 1, vec![keep_peer(bob()), invite(1, ms(AT) + DAY_MS, 1)]);
-    let (status, body) = post_app(&replay, "wallet", &ops, None, AT).await;
-    assert_eq!(status, 200, "{body}");
-    wallet_request_at(&replay, &after(31 * DAY_MS)).await;
-    assert_eq!(proofs_kept(&replay, 54).await, Some(true));
-    assert_eq!(invites_held(&replay, &[1]).await, vec![[1; 32]]);
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -2923,7 +2866,7 @@ async fn count_and_mark(replay: &Replay) -> (u64, u64) {
 async fn test_claims_swept_tombstone_restored_is_behind_the_mark() {
     // Step 4 deletes a due tombstone, and the read answers `404`: the deletion counts, and
     // the mark covers it before the answer goes out. A restore to before it brings the
-    // tombstone back, which a read without trusted time would answer `200`: the account is
+    // tombstone back, which a read would answer `200`: the account is
     // behind its mark, and answers the notice instead (Dispatch wire 7.3, "The state").
     let Some(replay) = registered(Limits::default(), true).await else {
         return;

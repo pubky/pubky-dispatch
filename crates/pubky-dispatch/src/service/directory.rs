@@ -30,8 +30,7 @@ fn temporary() -> ApiError {
 
 impl Service {
     /// `GET /v1/{id}/directory` (Dispatch wire 7.4.10) under the lock, for `reader`, with the
-    /// account's newest `identity.json` `held`; `trusted` says whether the service has
-    /// trusted time, which an invite code's expiry needs (7.3).
+    /// account's newest `identity.json` `held`.
     ///
     /// An app of another identity is admitted as at the inbox: a kept peer or one with a
     /// reply grant that isn't denied, or a live invite code, which isn't used. A code-admitted
@@ -39,7 +38,6 @@ impl Service {
     /// the directory, connect requests or not. An app that the held copy of its identity
     /// lists in `removed` counts only a code (7.2); that is read from its own column, so a
     /// refusal costs the same whether a copy is held or not.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn directory(
         &self,
         txn: &mut AccountTxn,
@@ -47,7 +45,6 @@ impl Service {
         held: Option<&IdentityDoc>,
         reader: Reader<'_>,
         invite_code: Option<&str>,
-        trusted: bool,
         time_ms: u64,
     ) -> Result<Answer, ApiError> {
         let account = txn.head().clone();
@@ -62,8 +59,7 @@ impl Service {
             let invite = if standing.denied || standing.listed(removed) {
                 None
             } else {
-                self.live_invite(txn, invite_code, trusted.then_some(time_ms), "directory")
-                    .await?
+                self.live_invite(txn, invite_code, time_ms).await?
             };
             // While admission is staged after a provider loss, a reader it can't otherwise
             // admit, a denied one included, gets `503 staged` and retries, as at the inbox and
