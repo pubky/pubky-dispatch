@@ -23967,10 +23967,11 @@ async fn test_rotate_before_first_read_after_restore_does_not_mark_key_checked()
     ));
 
     // After the first read, the directory is checked and the newer published app record was
-    // read; the restore's own key was registered already, so no other one is.
+    // read; the restore's own key was registered already, so no other one is. The entry shows
+    // that key, which says nothing of the backup's.
     restored.receive(None).await.unwrap();
     let state = restored.state.restore.as_ref().expect("restore state");
-    assert!(state.key_checked);
+    assert!(state.key_checked && !state.key_current);
     assert_eq!(restored.receive_key_numbers().last(), Some(&1));
     let listed_record =
         pubky_dispatch_core::records::AppRecord::verify(restored.record(), &s.w.alice.public())

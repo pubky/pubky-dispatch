@@ -4862,8 +4862,15 @@ impl App {
                         carried.stored_past = carried.stored_past.max(id.saturating_add(1));
                     }
                     // The restore tells every record edit it holds aside itself, the store's
-                    // too: what the store told of them before isn't kept beside that.
-                    if matches!(kept.duty, events::Duty::RecordEditsHeld { .. }) {
+                    // too: what the store told of them before isn't kept beside that. Nor is
+                    // the notice of another copy's registration: one from after the backup the
+                    // restored app meets again and tells, and one from before it the backup
+                    // carries.
+                    if matches!(
+                        kept.duty,
+                        events::Duty::RecordEditsHeld { .. }
+                            | events::Duty::RegisteredElsewhere { .. }
+                    ) {
                         continue;
                     }
                     // An event goes on only for the protocols registered here; one for none
@@ -5169,7 +5176,9 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             // The App ID is the other copy's too: one left behind doesn't leave with it
-            // (Dispatch spec 3.6).
+            // (Dispatch spec 3.6). Nothing takes a leave back, so it looks each time, however
+            // recently the app did.
+            self.own_key_checked = false;
             self.check_own_key().await?;
             self.leave_at_service(matches!(mode, LeaveMode::TwoStep))
                 .await?;
@@ -5713,17 +5722,18 @@ impl App {
     /// that generation's key (Dispatch wire 6.4 step 6).
     pub(crate) async fn submit(&mut self, batch: &Batch) -> Result<Submitted, AppError> {
         let bounded = self.bound_service_cursor(batch, None)?;
+        self.check_own_key().await?;
         self.submit_body(bounded.as_ref().unwrap_or(batch), None)
             .await
     }
 
-    /// Submit these exact bytes, including the selected service cursor.
+    /// Submit these exact bytes, including the selected service cursor. The caller looked at
+    /// the app's own entry first ([`App::check_own_key`]), before it noted anything as sent.
     async fn submit_body(
         &mut self,
         batch: &Batch,
         first: Option<&crate::transport::FirstSend>,
     ) -> Result<Submitted, AppError> {
-        self.check_own_key().await?;
         self.refuse_before_upload_of(Some(batch)).await?;
         if batch
             .ops()

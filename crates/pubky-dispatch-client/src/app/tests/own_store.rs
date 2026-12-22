@@ -113,6 +113,8 @@ async fn test_restore_from_store_ends_a_pause_the_store_holds() {
     drop(paused);
     assert!(load_on(&w, store.clone(), me).await.pause().is_some());
     let mut app = restore_on(&w, store, me).await.unwrap();
+    // The pause's own notice went with it: the restored app tells what it took itself.
+    assert!(elsewhere(&app.take_events()).is_empty());
     goes_on(&w, &mut app).await;
 }
 

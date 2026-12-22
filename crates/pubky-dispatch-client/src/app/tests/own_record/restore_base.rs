@@ -2103,6 +2103,27 @@ async fn test_restore_takes_the_number_of_a_named_record_that_does_not_verify() 
 }
 
 #[tokio::test]
+async fn test_restore_does_not_take_its_own_key_for_the_backups() {
+    // The entry didn't verify when the restore registered its key, and the answer was lost.
+    // The entry then shows that key: whether the backup's was still current isn't known.
+    let w = World::new();
+    let (app, backup) = backed_up(&w).await;
+    let id = app.app_id();
+    drop(app);
+    unverifiable_entry(&w, id);
+    let mut restored = restored_publishing(&w, &backup).await;
+    w.dispatch
+        .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
+    assert!(restored.receive(None).await.is_err());
+    assert!(restored.restore_key_open());
+    verifiable_entry(&w, id);
+    restored.receive(None).await.unwrap();
+    let restore = restored.state.restore.clone().unwrap();
+    assert!(restore.key_checked && !restore.key_open && !restore.key_current);
+    assert_eq!(w.dispatch.app(&id).receive_n, Some(1));
+}
+
+#[tokio::test]
 async fn test_restore_keeps_a_registered_key_when_an_earlier_one_is_named() {
     // The refusal names an earlier key, as a service that went back does. The number above it
     // is that of a key the backup holds registered: it stays, and the next read goes on.

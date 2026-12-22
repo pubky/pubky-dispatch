@@ -972,7 +972,9 @@ the same commit that replaces the namespace.
   unacknowledged duties (`duty/<id>`) with their existing IDs to their remaining
   registered owners. A duty the backup carries too is kept once, owed to the union of the
   store's and the backup's owners: an owner that acknowledged it after the backup is owed
-  it again, as its layer went back to the backup's. The next counter (`dutyn`) is at least the stored counter and one
+  it again, as its layer went back to the backup's. `RegisteredElsewhere` of the store isn't
+  kept: the restored app meets a registration after the backup again and tells it, and the
+  backup carries the notice of an earlier one. The next counter (`dutyn`) is at least the stored counter and one
   past the highest carried duty counter. A wipe or a restore to another empty store
   starts a fresh random epoch at the first counter. `App::ack_events` rejects an ID
   from another epoch without acknowledging any duties.

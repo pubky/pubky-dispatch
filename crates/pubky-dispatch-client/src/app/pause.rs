@@ -85,7 +85,8 @@ impl App {
     }
 
     /// Put the pause for the registration `n` of the key `kid` in `tx`, with the duty event
-    /// that tells it; `at_ms` is the service time it was accepted at, when known. The caller
+    /// that tells it; `at_ms` is the service time it was accepted at, when known. A leave the
+    /// service hasn't answered goes with it: the App ID is the other copy's too. The caller
     /// commits, and then keeps the pause returned in memory.
     ///
     /// # Errors
@@ -111,12 +112,12 @@ impl App {
             seen_at_ms: self.now(),
         };
         tx.put(key::PAUSE, &pause)?;
+        tx.delete(key::LEAVE)?;
         self.keep_duty(tx, Duty::RegisteredElsewhere { n, at_ms })?;
         Ok(pause)
     }
 
-    /// Pause on `record`, the key another copy registered, committing `tx` with it. A leave
-    /// the service hasn't answered goes with it: the App ID is the other copy's too.
+    /// Pause on `record`, the key another copy registered, committing `tx` with it.
     pub(crate) async fn pause_on(
         &mut self,
         record: &ReceiveKeyRecord,
@@ -125,7 +126,6 @@ impl App {
         let pause = self
             .put_pause(record.n(), &record.kid(), None, &mut tx)
             .await?;
-        tx.delete(key::LEAVE)?;
         self.commit(tx).await?;
         self.state.pause = Some(pause);
         self.state.leave = None;
