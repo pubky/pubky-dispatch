@@ -2,8 +2,6 @@
 //!
 //! Each alert carries the facts to show; the wording is the host's.
 
-use pubky_dispatch_client::{ClientError, TransportError};
-use pubky_dispatch_core::http::{ErrorCode, Retry};
 use serde::{Deserialize, Serialize};
 
 /// Where the signer saw a copy of `identity.json`.
@@ -46,88 +44,6 @@ pub enum RenewalSkip {
     },
 }
 
-/// Why the original first enrollment is waiting for the host (Dispatch account binding 3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum FirstEnrollmentStop {
-    /// The original service authenticated the expiry of the signed creation's observation.
-    Expired,
-    /// The original service authenticated a change to the signed creation's account binding.
-    Changed,
-    /// The service refused this request with a code requiring action before retry.
-    Refused(#[serde(with = "refusal_code")] ErrorCode),
-    /// No usable answer establishes what happened to the original setup.
-    Unconfirmed,
-}
-
-impl FirstEnrollmentStop {
-    pub(crate) fn from_error(error: &ClientError) -> Option<Self> {
-        match error {
-            ClientError::Dispatch {
-                code: ErrorCode::Conflict,
-                current,
-                ..
-            } if *current == serde_json::json!({ "binding": "expired" }) => Some(Self::Expired),
-            ClientError::Dispatch {
-                code: ErrorCode::Conflict,
-                current,
-                ..
-            } if *current == serde_json::json!({ "binding": "changed" }) => Some(Self::Changed),
-            ClientError::Dispatch { code, .. } if Self::needs_action(*code) => {
-                Some(Self::Refused(*code))
-            }
-            ClientError::BodyUnread {
-                code: ErrorCode::RateLimited,
-                ..
-            } => None,
-            ClientError::BadServiceSignature { .. }
-            | ClientError::InvalidResponse(_)
-            | ClientError::BodyUnread { .. }
-            | ClientError::Core(_)
-            | ClientError::Chain(_)
-            | ClientError::BodyOverCap { .. }
-            | ClientError::Unpinned
-            | ClientError::Usage(_)
-            | ClientError::StaleAnswer { .. }
-            | ClientError::Transport(
-                TransportError::Refused(_)
-                | TransportError::TooLarge(_)
-                | TransportError::InvalidRequest(_)
-                | TransportError::UnreadableSignedHeader { .. },
-            ) => Some(Self::Unconfirmed),
-            _ => None,
-        }
-    }
-
-    fn needs_action(code: ErrorCode) -> bool {
-        !matches!(
-            code.retry(),
-            Retry::WithNewTimestamp | Retry::AfterRetryAfter | Retry::WhenLimitFrees | Retry::Yes
-        )
-    }
-}
-
-/// Keep only a defined refusal code from spec 6.4 in the signer's alert.
-mod refusal_code {
-    use super::{ErrorCode, FirstEnrollmentStop};
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
-
-    pub(super) fn serialize<S: Serializer>(
-        code: &ErrorCode,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(code.as_str())
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<ErrorCode, D::Error> {
-        ErrorCode::parse(&String::deserialize(deserializer)?)
-            .filter(|code| FirstEnrollmentStop::needs_action(*code))
-            .ok_or_else(|| D::Error::custom("invalid first enrollment refusal code"))
-    }
-}
-
 /// One occurrence of an alert the signer holds, as [`crate::Signer::alert_occurrences`] lists
 /// it: what the user is shown, and what [`crate::Signer::clear_alert`] clears. An alert
 /// raised again while it is held unchanged is the same occurrence; one raised again after it
@@ -147,12 +63,11 @@ pub struct AlertOccurrence {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Alert {
-    /// First setup is paused at its original step. Clear after the user chooses to retry
-    /// that step, or use the applicable confirmed recovery (Dispatch account binding 3).
-    FirstEnrollmentHeld {
-        /// The result the host should explain.
-        reason: FirstEnrollmentStop,
-    },
+    /// The identity was set up elsewhere while this install's signed first creation was
+    /// pending: the original service holds another account or its mark, or the Homeserver a
+    /// document or signer backup. The user can restore the signer, and the alert stays until
+    /// they did (Dispatch account binding 3, Dispatch spec 12.8).
+    FirstEnrollmentHeld,
     /// A copy of `identity.json` older than the newest one a service accepted from this signer:
     /// a rollback, which the signer doesn't build on (Dispatch spec 4.3, Dispatch wire 3.3 "Never
     /// back").
@@ -191,9 +106,10 @@ pub enum Alert {
     AdmissionNotEnded,
     /// Before this install's first version was delivered, the Homeserver held a signer backup
     /// it can't open: another install may sign for the identity, or the file is damaged. The
-    /// signer writes nothing and delivers nothing until the user deals with it (Dispatch wire
-    /// 3.13): by restoring from it on the install that wrote it, or, sure that no other
-    /// install signs, by removing it from the Homeserver, after which `resume` goes on.
+    /// signer writes nothing, delivers nothing and replaces no expired first creation until
+    /// the user deals with it (Dispatch wire 3.13, Dispatch account binding 3): by restoring
+    /// from it on the install that wrote it, or, sure that no other install signs, by removing
+    /// it from the Homeserver, after which `resume` goes on.
     UnreadableBackupBeforeEnrollment,
     /// The Homeserver held no signer backup, though this signer had written one. The Dispatch
     /// still held the newest version this signer delivered, so the signer wrote its backup
@@ -526,7 +442,7 @@ impl Alert {
             Self::Rollback { .. }
             | Self::Equivocation { .. }
             | Self::ManagedByOtherInstall { .. }
-            | Self::FirstEnrollmentHeld { .. }
+            | Self::FirstEnrollmentHeld
             | Self::BackupUnreadable
             | Self::AdmissionNotEnded
             | Self::UnreadableBackupBeforeEnrollment

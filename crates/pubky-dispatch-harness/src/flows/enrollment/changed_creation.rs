@@ -100,10 +100,10 @@ async fn repair_first_origin(world: &World, retained_alarm: bool) -> FlowResult 
         .files()
         .file(id, SIGNER_BACKUP_PATH)
         .ok_or("missing current backup")?;
-    assert!(matches!(
+    assert_eq!(
         Box::pin(signer.resume()).await,
-        Err(SignerError::Dispatch(_))
-    ));
+        Err(Refusal::FirstEnrollmentHeld.into())
+    );
     assert_eq!(signer.status(), SignerStatus::FirstEnrollmentHeld);
     let mut alerts = signer.alerts().to_vec();
     drop(signer);
@@ -230,9 +230,7 @@ async fn resolve_first_alarm(
     let before = world.enrollments_sent();
     let mut signer = Box::pin(Signer::open(env.clone(), key()?)).await?;
     let install = signer.install_id();
-    let first_hold = Alert::FirstEnrollmentHeld {
-        reason: pubky_dispatch_signer::FirstEnrollmentStop::Changed,
-    };
+    let first_hold = Alert::FirstEnrollmentHeld;
     assert!(signer.alerts().contains(&first_hold));
     let acknowledged = Box::pin(signer.clear_alert(&occurrence(&signer, alarm))).await;
     drop(signer);
@@ -331,13 +329,20 @@ async fn resolve_first_alarm(
     Ok(())
 }
 
+/// At the account the other install set up, the service answers the first creation `changed`
+/// also once it expired, since it judges the account before the expiry. Only the scripted
+/// Dispatch, which judges the expiry first, answers `expired` there, so the restore over an
+/// `expired` answer is covered on the scripted Dispatch only.
 async fn check_changed_creation(backend: Backend) {
-    for backup in [true, false] {
+    for (backup, expired) in [(true, false), (false, false), (true, true)] {
         let result = Box::pin(crate::run_here(backend, async |world: &World| {
-            Box::pin(restore_changed_creation(world, backup)).await
+            Box::pin(restore_changed_creation(world, backup, expired)).await
         }))
         .await;
-        assert!(matches!(result, Ok(Some(_))), "backup {backup}: {result:?}");
+        assert!(
+            matches!(result, Ok(Some(_))),
+            "backup {backup}, expired {expired}: {result:?}"
+        );
     }
     let result = Box::pin(crate::run_here(backend, restore_original_receipt)).await;
     assert!(
@@ -346,7 +351,7 @@ async fn check_changed_creation(backend: Backend) {
     );
 }
 
-async fn restore_changed_creation(world: &World, backup: bool) -> FlowResult {
+async fn restore_changed_creation(world: &World, backup: bool, expired: bool) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let store = Arc::new(MemoryStore::new());
@@ -368,6 +373,9 @@ async fn restore_changed_creation(world: &World, backup: bool) -> FlowResult {
     drop(first);
 
     let mut other = enroll(world, &alice, ORIGIN).await?;
+    if expired {
+        world.advance_ms(301_000);
+    }
     let mut first = Signer::open(env.clone(), world.keyring(&alice)?).await?;
     let old = first.survey_first_enrollment_restore(ORIGIN).await?;
     let mut predecessor = other.set_record_max_age(Some(3600)).await?;
@@ -380,7 +388,18 @@ async fn restore_changed_creation(world: &World, backup: bool) -> FlowResult {
         Box::pin(first.restore_first_enrollment(&old, &[], confirm())).await,
         Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into())
     );
-    assert_eq!(store.scan(&ns, b"", None, 64)?, pending);
+    // The creation is kept, and nothing but the user's restore sends it again.
+    assert_eq!(first.first_enrollment_origin()?, Some(ORIGIN));
+    drop(first);
+    let mut first = Signer::open(env.clone(), world.keyring(&alice)?).await?;
+    assert_eq!(first.status(), SignerStatus::FirstEnrollmentHeld);
+    let sent = world.enrollments_sent();
+    assert_eq!(
+        Box::pin(first.resume()).await,
+        Err(Refusal::FirstEnrollmentHeld.into())
+    );
+    assert_eq!(world.enrollments_sent(), sent);
+    let pending = store.scan(&ns, b"", None, 64)?;
     let shown = first.survey_first_enrollment_restore(ORIGIN).await?;
     assert!(first.identity_doc()?.is_none());
     assert_eq!(shown.identity_doc.signed(), predecessor.signed());

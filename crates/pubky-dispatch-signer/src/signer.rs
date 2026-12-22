@@ -45,7 +45,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use serde_json::Value;
 
-use crate::alert::{Alert, AlertOccurrence, FirstEnrollmentStop, Source};
+use crate::alert::{Alert, AlertOccurrence, Source};
 use crate::error::{RecordsFault, Refusal, Result, SignerError, SizedBody};
 use crate::homeserver::Homeserver;
 use crate::key::{BackupView, IdentityKeyring, SigningKey};
@@ -139,8 +139,9 @@ pub enum SignerStatus {
     /// Set up, but no Dispatch has accepted a first `identity.json` yet: [`Signer::resume`]
     /// finishes the enrollment.
     Enrolling,
-    /// Setup waits at the original step. Show [`Alert::FirstEnrollmentHeld`] before
-    /// offering a retry or the applicable same-service recovery (Dispatch account binding 3).
+    /// The identity was set up elsewhere while this install's signed first creation was
+    /// pending ([`Alert::FirstEnrollmentHeld`]). Offer a confirmed [`Signer::restore`]
+    /// (Dispatch account binding 3, Dispatch spec 12.8).
     FirstEnrollmentHeld,
     /// The selected service already held an account or its mark before this install signed
     /// a creation. Offer a confirmed [`Signer::restore`] (Dispatch spec 12.8).
@@ -751,9 +752,7 @@ impl Signer {
     pub fn status(&self) -> SignerStatus {
         match &self.flow {
             Some(Flow::FirstAccountPresent { .. }) => return SignerStatus::FirstAccountPresent,
-            Some(Flow::Enroll { .. }) if self.first_enrollment_stop().is_some() => {
-                return SignerStatus::FirstEnrollmentHeld;
-            }
+            Some(_) if self.first_enrollment_held() => return SignerStatus::FirstEnrollmentHeld,
             Some(Flow::Erase {
                 first_404_ms: Some(since_ms),
                 ..
@@ -833,7 +832,9 @@ impl Signer {
     /// Clear `occurrence`, once the user has seen it, and nothing else: an occurrence no
     /// longer held, cleared already or replaced by a later one, is left alone, so an alert
     /// raised again after the user cleared it stays until they have seen it again.
-    /// [`Alert::ReductionNotClosed`] stays until its renewals are closed.
+    /// [`Alert::ReductionNotClosed`] stays until its renewals are closed, and
+    /// [`Alert::FirstEnrollmentHeld`] until the user restored the signer: it is what keeps a
+    /// first creation the signer must send no more, and what lets the restore go on in place.
     ///
     /// A rollback or an equivocation leaves the Dispatch unconfirmed: the signer doesn't know that
     /// it holds the high-water version, so it releases no claim (Dispatch spec 4.3). Clearing such
@@ -878,6 +879,11 @@ impl Signer {
         }
         // A reduction's alert stays until its renewals are closed (Dispatch wire 3.8).
         if matches!(alert, Alert::ReductionNotClosed { .. }) && !self.owed()?.is_empty() {
+            return Ok(());
+        }
+        // A first setup overtaken elsewhere waits for the restore, and so does its alert
+        // (Dispatch account binding 3).
+        if matches!(alert, Alert::FirstEnrollmentHeld) && self.first_enrollment_held() {
             return Ok(());
         }
         let mut state = self.state.clone();
@@ -1603,9 +1609,7 @@ impl Signer {
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn commit_steps(&mut self, mut state: SignerState, flow: Option<Flow>) -> Result<()> {
         if matches!(self.flow, Some(Flow::Enroll { .. })) && self.flow != flow {
-            state
-                .alerts
-                .retain(|a| !matches!(a, Alert::FirstEnrollmentHeld { .. }));
+            state.alerts.retain(|a| *a != Alert::FirstEnrollmentHeld);
         }
         state.settle_revocation_alerts();
         state.number_alerts(&self.state);
@@ -1811,15 +1815,38 @@ impl Signer {
         })
     }
 
-    fn first_enrollment_stop(&self) -> Option<FirstEnrollmentStop> {
-        self.state.alerts.iter().find_map(|alert| match alert {
-            Alert::FirstEnrollmentHeld { reason } => Some(*reason),
-            _ => None,
-        })
+    /// Whether the first setup found the identity set up elsewhere, and waits for the user to
+    /// restore the signer (Dispatch account binding 3).
+    fn first_enrollment_held(&self) -> bool {
+        matches!(self.flow, Some(Flow::Enroll { .. }))
+            && self.state.alerts.contains(&Alert::FirstEnrollmentHeld)
     }
 
-    /// Keep the first step's exact operands with the reason it needs the host. Only a fresh
-    /// service answer can authorize a confirmed restart or restore (Dispatch account binding 3).
+    /// Whether the flow in progress refuses a restore in place. A first setup that found the
+    /// identity set up elsewhere doesn't: the restore is its way on (Dispatch account
+    /// binding 3).
+    fn flow_blocks_restore(&self) -> bool {
+        !self.first_enrollment_held() && self.flow.as_ref().is_some_and(Flow::blocks_restore)
+    }
+
+    /// Keep the pending first creation, and send it no more until the user restored the
+    /// signer (Dispatch account binding 3).
+    async fn keep_first_enrollment_held(&mut self) -> Result<()> {
+        let mut state = self.state.clone();
+        state.alert(Alert::FirstEnrollmentHeld);
+        self.commit(state, self.flow.clone()).await
+    }
+
+    /// [`Signer::keep_first_enrollment_held`], and refuse the call that found it.
+    async fn hold_first_enrollment(&mut self) -> Result<()> {
+        self.keep_first_enrollment_held().await?;
+        Err(Refusal::FirstEnrollmentHeld.into())
+    }
+
+    /// Take the first setup's saved step again: any failure leaves it to the next call,
+    /// which sends the same signed bytes. A creation the service answers as expired, and
+    /// whose expiry its fresh observation shows too, is replaced, once in a call, so no
+    /// answer keeps this one signing (Dispatch account binding 3).
     async fn finish_first_setup(
         &mut self,
         origin: &str,
@@ -1827,21 +1854,26 @@ impl Signer {
         policy: IdentityPolicy,
         enrollment: Option<SignedDoc>,
     ) -> Result<()> {
-        if self.first_enrollment_stop().is_some() {
+        if self.first_enrollment_held() {
             return Err(Refusal::FirstEnrollmentHeld.into());
         }
-        let result = match enrollment {
-            Some(signed) => self.enroll(origin, &signed, policy).await,
-            None => self.observe_first_account(origin, nonce, policy).await,
+        let Some(signed) = enrollment else {
+            return self.observe_first_account(origin, nonce, policy).await;
         };
-        if let Err(SignerError::Dispatch(error)) = &result
-            && let Some(reason) = FirstEnrollmentStop::from_error(error)
-        {
-            let mut state = self.state.clone();
-            state.alert(Alert::FirstEnrollmentHeld { reason });
-            self.commit(state, self.flow.clone()).await?;
+        let mut sent = Box::pin(self.enroll(origin, &signed, policy)).await;
+        if matches!(&sent, Err(SignerError::Dispatch(error)) if answers_binding(error, "expired")) {
+            match Box::pin(self.replace_expired_creation(origin)).await? {
+                Expired::Replaced(new) => {
+                    sent = Box::pin(self.enroll(origin, new.signed(), policy)).await;
+                }
+                Expired::SetUpElsewhere => return self.hold_first_enrollment().await,
+                Expired::NotShown => return sent,
+            }
         }
-        result
+        if matches!(&sent, Err(SignerError::Dispatch(error)) if answers_binding(error, "changed")) {
+            return self.hold_first_enrollment().await;
+        }
+        sent
     }
 
     /// The signed first creation this install can still continue at the selected service.
@@ -1861,36 +1893,25 @@ impl Signer {
             .ok_or(Refusal::FirstEnrollmentUnavailable.into())
     }
 
-    /// Restart setup at the original `origin` after the user accepts that the earlier
-    /// enrollment may have committed (Dispatch account binding 3). First retries the saved
-    /// enrollment. An exact receipt continues setup at the creation it names. Only an
-    /// authenticated expiry and fresh absence at the same service and store can authorize
-    /// a new creation. Its signed request is kept before sending it.
+    /// Replace the pending first creation, which its service just answered as expired, by a
+    /// new one, kept before anything is sent (Dispatch account binding 3). An identity set up
+    /// elsewhere since is told first, whatever else changed at the service, so the user can
+    /// always restore it. Then only a fresh observation of the same absent account allows
+    /// the new creation: under the same key and store, with no completed erasure, and at a
+    /// service time that shows the old one expired. The service's answer alone doesn't: its
+    /// time can step back, and the old creation, still on its way, be applied after all.
     ///
     /// # Errors
     ///
-    /// [`Refusal::FirstEnrollmentUnavailable`] if the signer is no longer awaiting the
-    /// original creation, the service's binding changed, or the Homeserver has a document
-    /// or signer backup. Otherwise the error of discovery, enrollment or [`Self::resume`].
-    pub async fn restart_first_enrollment(
-        &mut self,
-        origin: &str,
-        _confirmed: UserConfirmed,
-    ) -> Result<()> {
-        self.refresh().await?;
+    /// [`Refusal::FirstEnrollmentUnavailable`] when the store or an erasure differs from what
+    /// this allows; [`Signer::set_up_at_homeserver`]'s for a file there that can't be read;
+    /// otherwise the error of the observation, the Homeserver or the store.
+    async fn replace_expired_creation(&mut self, origin: &str) -> Result<Expired> {
         let original = self.pending_first_creation(origin)?;
-        let policy = original.body().policy;
         let old = original
             .observation()
             .ok_or(Refusal::FirstEnrollmentUnavailable)?
             .body();
-        match Box::pin(self.enroll(origin, original.signed(), policy)).await {
-            Ok(()) => return Box::pin(self.resume()).await,
-            Err(SignerError::Dispatch(error))
-                if FirstEnrollmentStop::from_error(&error)
-                    == Some(FirstEnrollmentStop::Expired) => {}
-            Err(error) => return Err(error),
-        }
         let target = Target {
             origin,
             identity: self.state.identity,
@@ -1901,28 +1922,61 @@ impl Signer {
             .observe_account()
             .await?;
         let now = observation.body();
-        if old.erased_at.is_some()
-            || now.erased_at.is_some()
-            || now.association != AccountAssociation::Absent
-            || now.store_id != old.store_id
-        {
+        if now.association != AccountAssociation::Absent || self.set_up_at_homeserver().await? {
+            return Ok(Expired::SetUpElsewhere);
+        }
+        if old.erased_at.is_some() || now.erased_at.is_some() || now.store_id != old.store_id {
             return Err(Refusal::FirstEnrollmentUnavailable.into());
         }
-        for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
-            if self
-                .env
-                .homeserver
-                .get(path)
-                .await
-                .map_err(SignerError::Homeserver)?
-                .is_some()
-            {
-                return Err(Refusal::FirstEnrollmentUnavailable.into());
-            }
+        if now.observed_at < old.expires_at {
+            return Ok(Expired::NotShown);
         }
+        let policy = original.body().policy;
         self.keep_first_enrollment(origin, random_bytes()?, policy, &observation)
             .await?;
-        Box::pin(self.resume()).await
+        self.pending_first_creation(origin)
+            .map(|new| Expired::Replaced(Box::new(new)))
+    }
+
+    /// Whether the Homeserver shows this identity set up by another install, before this one
+    /// signed a version: a document that verifies, or a signer backup that opens (Dispatch
+    /// account binding 3).
+    ///
+    /// # Errors
+    ///
+    /// With neither, a file that can't be read: [`Refusal::UnreadableBackup`], with its
+    /// alert, or [`Refusal::HomeserverCopyUnreadable`]. It may be another install's, so
+    /// nothing is signed over it, and [`Signer::resume`] goes on once it is gone or readable
+    /// again. Otherwise the Homeserver's error, the vault's or the store's.
+    async fn set_up_at_homeserver(&mut self) -> Result<bool> {
+        let document = self
+            .env
+            .homeserver
+            .get(IDENTITY_PATH)
+            .await
+            .map_err(SignerError::Homeserver)?;
+        if document.as_deref().is_some_and(|bytes| {
+            serde_json::from_slice::<SignedDoc>(bytes)
+                .is_ok_and(|signed| IdentityDoc::verify(&signed, &self.state.identity).is_ok())
+        }) {
+            return Ok(true);
+        }
+        let backup = self
+            .env
+            .homeserver
+            .get(SIGNER_BACKUP_PATH)
+            .await
+            .map_err(SignerError::Homeserver)?;
+        if let Some(bytes) = backup {
+            if self.open_backup(&bytes)?.is_some() {
+                return Ok(true);
+            }
+            self.unreadable_before_mark().await?;
+        }
+        if document.is_some() {
+            return Err(Refusal::HomeserverCopyUnreadable.into());
+        }
+        Ok(false)
     }
 
     /// Retain the original authenticated observation and complete signed creation before
@@ -3400,6 +3454,18 @@ impl Signer {
     }
 }
 
+/// What becomes of a first creation its service answered as expired
+/// ([`Signer::replace_expired_creation`]).
+enum Expired {
+    /// A new creation took its place, committed and not yet sent.
+    Replaced(Box<Enrollment>),
+    /// The identity was set up elsewhere since: nothing is signed.
+    SetUpElsewhere,
+    /// The fresh observation is from before the expiry: the creation stays, and the next call
+    /// sends it again.
+    NotShown,
+}
+
 /// What a copy of `identity.json` is, next to the high-water mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
@@ -3727,6 +3793,17 @@ impl DispatchRead {
             && self.answer.identity.as_ref() == Some(accepted.signed()))
         .then_some(self.answer.server_time)
     }
+}
+
+/// Whether the service, under the key the signed creation's observation names, answered that
+/// creation with `409 conflict` and exactly `{ "binding": binding }` (Dispatch account
+/// binding 3).
+fn answers_binding(error: &ClientError, binding: &str) -> bool {
+    matches!(
+        error,
+        ClientError::Dispatch { code: ErrorCode::Conflict, current, .. }
+            if *current == serde_json::json!({ "binding": binding })
+    )
 }
 
 /// Whether a delivery's refusal is for good, so the same bytes would be refused again: a
