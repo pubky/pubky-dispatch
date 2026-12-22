@@ -477,6 +477,14 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the database holds an account, staged ones included.
+    pub(crate) async fn holds_accounts(&self) -> Result<bool, StoreError> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM accounts)")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(StoreError::from_db)
+    }
+
     /// Check that the database has this build's schema: each of its migrations applied in
     /// full, as this build has it, and none applied that it doesn't have. A service runs it at
     /// every start, whether it migrated or not, so a database an earlier build made, whose

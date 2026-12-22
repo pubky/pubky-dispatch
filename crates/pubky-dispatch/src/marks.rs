@@ -398,6 +398,25 @@ impl From<KeyStoreError> for MarkStoreError {
     }
 }
 
+/// The readiness check of the mark store: its identity record and directories read, as
+/// every request at an account needs them to.
+#[derive(Clone, Debug)]
+pub struct MarkStoreReadiness(pub MarkStore);
+
+impl crate::admin::ReadinessCheck for MarkStoreReadiness {
+    fn name(&self) -> &str {
+        "marks"
+    }
+
+    fn check(&self) -> crate::admin::CheckFuture<'_> {
+        Box::pin(async move {
+            let read = self.0.identity().await;
+            read.map(drop)
+                .map_err(|_| "the mark store in accounts/ can't be read".to_string())
+        })
+    }
+}
+
 /// The per-account mark store, in `accounts/` under the key store's directory.
 ///
 /// One process at a time may use the directory: the key store's lock
@@ -532,6 +551,23 @@ impl MarkStore {
             Some(freshness) if !freshness.is_fresh() => Err(MarkStoreError::LockStale),
             _ => Ok(()),
         }
+    }
+
+    /// Make the store inside an `accounts/` that holds nothing, as a volume newly mounted
+    /// there does: no entry but a file system's `lost+found` and what a call that stopped
+    /// part way left (empty store directories, a temporary file). `false` where anything
+    /// else is there, and nothing is changed then. For a start while the database holds no
+    /// account (Dispatch wire 7.3, "The store").
+    pub(crate) async fn set_up_empty(&self) -> Result<bool, MarkStoreError> {
+        let inner = self.inner.clone();
+        self.write(move |gate| {
+            let _writes = inner.writes.lock();
+            if gate.is_some_and(|gate| !gate.is_fresh()) {
+                return Err(MarkStoreError::LockStale);
+            }
+            inner.set_up_empty()
+        })
+        .await
     }
 
     /// The current readable mark-store identity, confirmed under its store lock.
@@ -1361,6 +1397,38 @@ impl Inner {
         }
         result?;
         self.sync_dir(&self.root)
+    }
+
+    /// [`MarkStore::set_up_empty`]. The directory is the operator's mount, so it keeps its
+    /// permissions, and the identity record is written last: until then the store can't
+    /// be read.
+    fn set_up_empty(&self) -> Result<bool, MarkStoreError> {
+        let accounts = self.accounts();
+        for entry in fs::read_dir(&accounts)? {
+            let entry = entry?;
+            let holds_nothing = match entry.file_name().to_str() {
+                Some("lost+found") => true,
+                Some(name) if STORE_DIRS.contains(&name) => {
+                    fs::read_dir(entry.path())?.next().is_none()
+                }
+                Some(name) => is_temp_file(name),
+                None => false,
+            };
+            if !holds_nothing {
+                return Ok(false);
+            }
+        }
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).map_err(|_| MarkStoreError::Random)?;
+        for dir in STORE_DIRS {
+            create_private_dir(&accounts.join(dir))?;
+            self.sync_dir(&accounts.join(dir))?;
+        }
+        let id = hex::encode(raw);
+        rename_into_place(&accounts, &accounts.join("store-id"), id.as_bytes(), true)?;
+        self.sync_dir(&accounts)?;
+        self.sync_dir(&self.root)?;
+        Ok(true)
     }
 
     /// Cached records belong only to this readable store. Loss of its identity or any

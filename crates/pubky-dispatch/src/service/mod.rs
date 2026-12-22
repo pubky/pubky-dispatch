@@ -399,6 +399,35 @@ impl Service {
         crate::store::StoreReadiness(self.store.clone())
     }
 
+    /// Where the mark store can't be read because `accounts/` holds nothing, as on a newly
+    /// mounted volume, and the database holds no account, so no mark is missed, make the
+    /// store there (Dispatch wire 7.3, "The store"). Otherwise leave it and say why.
+    async fn set_up_marks(&self) {
+        if self.marks.identity().await.is_ok() {
+            return;
+        }
+        match self.store.holds_accounts().await {
+            Ok(false) => match self.marks.set_up_empty().await {
+                Ok(true) => tracing::info!("made the mark store in the empty accounts/"),
+                Ok(false) => tracing::error!(
+                    "the mark store can't be read, and none is made: accounts/ holds something"
+                ),
+                Err(error) => {
+                    tracing::error!(failure = %error, "making the mark store in accounts/");
+                }
+            },
+            Ok(true) => tracing::error!(
+                "the mark store can't be read, and none is made: the database holds accounts, \
+                 so mount the volume that holds their marks at accounts/"
+            ),
+            Err(error) => tracing::error!(
+                failure = %error,
+                "the mark store can't be read, and none is made: the database didn't say \
+                 whether it holds accounts"
+            ),
+        }
+    }
+
     /// The passes a service runs once, before it takes requests, after its settings: the
     /// push keys left owed go (Dispatch wire 8.1), then the accounts a restored database
     /// brought back after their erasure, and the erasures' leftover marks (Dispatch wire 7.3,
@@ -408,6 +437,7 @@ impl Service {
         let Some(_work) = self.store.begin_work() else {
             return self;
         };
+        self.set_up_marks().await;
         let _ = self.sweep_erased_keys().await;
         self.reconcile_erasure_outcomes().await;
         let _ = self.erase_restored_accounts().await;

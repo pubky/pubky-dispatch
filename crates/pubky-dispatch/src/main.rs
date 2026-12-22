@@ -19,6 +19,7 @@ use pubky_dispatch::{
     http,
     keys::{FileKeyStore, KeyStoreReadiness},
     limits::fixed,
+    marks::MarkStoreReadiness,
     retire::{self, RetireOptions},
     service::Service,
     store::{DatabaseConfig, Store},
@@ -469,6 +470,7 @@ async fn serve(
     let _key_dir_lock = FileKeyStore::lock_dir(&key_dir)?;
     let keys = FileKeyStore::open(&key_dir)?;
     let marks = pubky_dispatch::marks::MarkStore::open(&key_dir)?;
+    let marks_readiness = MarkStoreReadiness(marks.clone());
     let store = Store::connect(&config.database).await?;
     let instance = store.lock_for_service().await?;
     if config.database.migrate_on_start {
@@ -560,7 +562,8 @@ async fn serve(
 
     let admin_state = AdminState::new(time, Some(metrics))
         .with_check(Arc::new(readiness))
-        .with_check(Arc::new(KeyStoreReadiness(keys.clone())));
+        .with_check(Arc::new(KeyStoreReadiness(keys.clone())))
+        .with_check(Arc::new(marks_readiness));
     let admin = admin::router(admin_state);
     // A stop that came while the API listener bound leaves the admin listener unbound; the
     // API listener stops on it by itself.

@@ -1,4 +1,5 @@
-//! The executable's stop on `SIGTERM`: it drains and exits 0, and a request whose body never
+//! The executable as it runs: its readiness follows the mark store (docs/configuration.md,
+//! "Starting the mark store"), and on `SIGTERM` it drains and exits 0, and a request whose body never
 //! comes, a startup that waits, or a stalled runtime doesn't hold it past the shutdown
 //! deadline, after which it exits 1 (docs/configuration.md, "Running"). Each test runs the built binary on a test database;
 //! set `PUBKY_DISPATCH_TEST_DATABASE_URL` to run them; see `store::testing`.
@@ -465,6 +466,51 @@ impl Drop for Running {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The whole answer to `GET path` on the operator listener.
+fn admin_get(port: u16, path: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the admin listener");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("request");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("answer");
+    answer
+}
+
+#[tokio::test]
+async fn test_readiness_fails_while_the_mark_store_is_away() {
+    let Some(db) = database().await else {
+        return;
+    };
+    let running = Running::start(&db);
+    let ready = || admin_get(running.admin_port, "/health/ready");
+    let keys = running.dir.path().join("keys");
+    let answer = ready();
+    assert!(
+        answer.starts_with("HTTP/1.1 200"),
+        "a new service: {answer}"
+    );
+    assert!(answer.contains("\"marks\":\"ok\""), "{answer}");
+
+    std::fs::rename(keys.join("accounts"), keys.join("away")).expect("unmount");
+    std::fs::create_dir(keys.join("accounts")).expect("an empty mount point");
+    let answer = ready();
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    assert!(answer.contains("\"database\":\"ok\""), "{answer}");
+    assert!(answer.contains("accounts/ can't be read"), "{answer}");
+    let live = admin_get(running.admin_port, "/health/live");
+    assert!(live.starts_with("HTTP/1.1 200"), "{live}");
+
+    std::fs::remove_dir(keys.join("accounts")).expect("remove");
+    std::fs::rename(keys.join("away"), keys.join("accounts")).expect("mount");
+    let answer = ready();
+    assert!(
+        answer.starts_with("HTTP/1.1 200"),
+        "the store is back: {answer}"
+    );
+    drop(running);
+    db.drop_database().await.expect("drop");
 }
 
 #[tokio::test]
