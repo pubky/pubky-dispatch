@@ -3035,44 +3035,60 @@ async fn test_key_recovery_takes_a_copy_in_another_writers_encoding() {
 }
 
 #[tokio::test]
-async fn test_key_recovery_past_a_backup_naming_a_service_gone() {
-    // The backup was rolled back to a version that named a former service, now gone, while
-    // the account is served elsewhere: under the key confirmation that backup counts as
-    // stale, and the recovery goes ahead at the service the newest copy names.
-    let world = World::new();
-    let (mut first, _) = world.enrolled().await;
-    let doc = first.identity_doc().unwrap().unwrap();
-    first.set_record_max_age(Some(60)).await.unwrap();
-    drop(first);
-    let mut body = doc.body().clone();
-    body.inbox =
-        pubky_dispatch_core::records::Inbox::new("https://gone.example", doc.inbox().service_key);
-    let former = IdentityDoc::sign(&world.key, body).unwrap();
-    world
-        .homeserver
-        .set(SIGNER_BACKUP_PATH, backup_holding(&world, &former, &[]));
-    let router = Arc::new(Router::new());
-    router.add_dispatch(
-        pubky_dispatch_client::testing::DISPATCH_ORIGIN,
-        &world.dispatch,
-    );
-    let store = Arc::new(MemoryStore::new());
-    let mut env = world.env(store.clone());
-    env.transport = router.clone();
-    let shown = Signer::survey_key_recovery_new(env, world.keyring())
+async fn test_key_recovery_past_a_backup_naming_a_service_gone_or_limiting_its_rate() {
+    // The backup was rolled back to a version that named a former service, now gone or
+    // answering with a `429`, while the account is served elsewhere: under the key
+    // confirmation that backup counts as stale, and the recovery goes ahead at the service
+    // the newest copy names.
+    for limited in [false, true] {
+        let world = World::new();
+        let (mut first, _) = world.enrolled().await;
+        let doc = first.identity_doc().unwrap().unwrap();
+        first.set_record_max_age(Some(60)).await.unwrap();
+        drop(first);
+        let service = ScriptedDispatch::unenrolled_at(
+            &world.key,
+            [0x6e; 32],
+            Arc::clone(&world.clock),
+            FORMER,
+        );
+        let mut body = doc.body().clone();
+        body.inbox = pubky_dispatch_core::records::Inbox::new(FORMER, service.service_key());
+        let former = IdentityDoc::sign(&world.key, body).unwrap();
+        world
+            .homeserver
+            .set(SIGNER_BACKUP_PATH, backup_holding(&world, &former, &[]));
+        let router = Arc::new(Router::new());
+        router.add_dispatch(
+            pubky_dispatch_client::testing::DISPATCH_ORIGIN,
+            &world.dispatch,
+        );
+        let store = Arc::new(MemoryStore::new());
+        let mut env = world.env(store.clone());
+        env.transport = router.clone();
+        let shown = Signer::survey_key_recovery_new(env, world.keyring())
+            .await
+            .unwrap();
+        assert_eq!(shown.backup, BackupFound::Stale { version: 1 });
+        if limited {
+            router.add_dispatch(FORMER, &service);
+            service.fail_next(DispatchFault::Error {
+                path: "/apps".into(),
+                code: ErrorCode::RateLimited,
+                current: serde_json::Value::Null,
+            });
+        }
+        let mut env = world.env(store);
+        env.transport = router;
+        let mut signer = Signer::restore_new(
+            env,
+            world.keyring(),
+            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+        )
         .await
         .unwrap();
-    assert_eq!(shown.backup, BackupFound::Stale { version: 1 });
-    let mut env = world.env(store);
-    env.transport = router;
-    let mut signer = Signer::restore_new(
-        env,
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
-    signs_on(&world, &mut signer).await;
+        signs_on(&world, &mut signer).await;
+    }
 }
 
 #[tokio::test]
