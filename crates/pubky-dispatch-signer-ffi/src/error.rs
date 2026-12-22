@@ -531,7 +531,8 @@ failure_kinds! {
         /// pending (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstEnrollmentHeld,
         /// First discovery found an account an install set up, or left with its backup written,
-        /// or its mark, before this install signed a creation (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1
+        /// or its mark, before this install signed a creation (Dispatch account binding 3,
+        /// Dispatch spec 12.8). What to do: [signer host guide, 2.1
         /// First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstAccountPresent,
         /// The store holds no signer records for this identity. What to do: [signer host

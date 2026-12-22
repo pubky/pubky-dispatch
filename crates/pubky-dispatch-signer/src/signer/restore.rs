@@ -1111,18 +1111,28 @@ impl Signer {
         };
         let mut serving = None;
         let mut read = None;
+        let mut undelivered = is_recovery(&view);
+        if !undelivered && view.prev.is_none() && view.identity_doc.check_first().is_ok() {
+            // A first version the Homeserver shows was published once delivered. A service
+            // that waits for one has lost it, and isn't given it again (Dispatch spec 6.5).
+            let published = self.published_identity().await?;
+            undelivered = published
+                .as_ref()
+                .is_none_or(|copy| copy.signed() != view.identity_doc.signed());
+            read = Some(published);
+        }
         let answer = match RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
             .apps()
             .await
         {
             Ok(answer) => answer,
-            // A staged account holds no document, so a backup whose version builds on none is
-            // delivered first: an identity's first version its install never delivered, or a
-            // recovery's (Dispatch spec 12.6 step 1, wire 3.13, 7.3).
+            // A staged account holds no document, so a version that builds on none is delivered
+            // first: an identity's first version its install never delivered, or a recovery's
+            // (Dispatch spec 12.6 step 1, wire 3.13, 7.3).
             Err(ClientError::Dispatch {
                 code: ErrorCode::Staged,
                 ..
-            }) if view.prev.is_none() => no_copy(),
+            }) if undelivered => no_copy(),
             // A recovery's version is in progress again also where the service the recovery
             // went to can't be reached (Dispatch spec 12.6 step 1, wire 3.13).
             Err(ClientError::Transport(_)) if is_recovery(&view) => no_copy(),

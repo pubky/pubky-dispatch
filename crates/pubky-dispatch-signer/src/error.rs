@@ -383,7 +383,8 @@ pub enum Refusal {
     #[error("refused: this identity was set up elsewhere during first enrollment")]
     FirstEnrollmentHeld,
     /// First discovery found an account an install set up, or left with its backup written, or
-    /// its mark, before this install signed a creation. The user can restore the signer (Dispatch account binding 3 and spec 12.8).
+    /// its mark, before this install signed a creation. The user can restore the signer
+    /// (Dispatch account binding 3 and spec 12.8).
     #[error("refused: the service already has this identity's account or its mark")]
     FirstAccountPresent,
     /// The store holds no signer records for this identity.
@@ -417,9 +418,10 @@ pub enum Refusal {
     HomeserverCopyMissing,
     /// The Homeserver's `identity.json` doesn't verify, which the signer's own steps never
     /// leave. At a provider loss it is refused as [`Refusal::HomeserverCopyMissing`] is, with
-    /// the same way past it. Found before a new first creation takes an expired one's place,
-    /// nothing is signed: [`crate::Signer::resume`] goes on once the user removed the file or
-    /// it verifies again (Dispatch account binding 3).
+    /// the same way past it. Found before a first creation is replaced, or before an account
+    /// another install left unfinished is taken on, nothing is signed:
+    /// [`crate::Signer::resume`] goes on once the user removed the file or it verifies again
+    /// (Dispatch account binding 3).
     #[error("refused: the Homeserver's identity.json doesn't verify")]
     HomeserverCopyUnreadable,
     /// The Dispatch holds a newer `identity.json` that this install didn't sign, which it

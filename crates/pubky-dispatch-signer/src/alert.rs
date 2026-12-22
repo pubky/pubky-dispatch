@@ -106,10 +106,10 @@ pub enum Alert {
     AdmissionNotEnded,
     /// Before this install's first version was delivered, the Homeserver held a signer backup
     /// it can't open: another install may sign for the identity, or the file is damaged. The
-    /// signer writes nothing, delivers nothing, and neither replaces a first creation nor takes an account on until
-    /// the user deals with it (Dispatch wire 3.13, Dispatch account binding 3): by restoring
-    /// from it on the install that wrote it, or, sure that no other install signs, by removing
-    /// it from the Homeserver, after which `resume` goes on.
+    /// signer writes nothing, delivers nothing, and neither replaces a first creation nor
+    /// takes an account on until the user deals with it (Dispatch wire 3.13, Dispatch account
+    /// binding 3): by restoring from it on the install that wrote it, or, sure that no other
+    /// install signs, by removing it from the Homeserver, after which `resume` goes on.
     UnreadableBackupBeforeEnrollment,
     /// The Homeserver held no signer backup, though this signer had written one. The Dispatch
     /// still held the newest version this signer delivered, so the signer wrote its backup

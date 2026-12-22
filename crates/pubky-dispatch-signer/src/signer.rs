@@ -37,9 +37,9 @@ use pubky_dispatch_core::enc::{pubky_id, random_bytes};
 use pubky_dispatch_core::http::{ErrorCode, IdentityDelivery};
 
 use pubky_dispatch_core::records::{
-    AccountAssociation, AccountObservation, AppCert, ConnectRequests, Enrollment, EnrollmentBody,
-    EnrollmentIntent, IDENTITY_PATH, IdentityBody, IdentityDoc, IdentityPolicy, Inbox,
-    SIGNER_BACKUP_PATH, SignerBackup,
+    AccountAssociation, AccountObservation, AppCert, ConnectRequests, Enrollment, EnrollmentAnswer,
+    EnrollmentBody, EnrollmentIntent, IDENTITY_PATH, IdentityBody, IdentityDoc, IdentityPolicy,
+    Inbox, SIGNER_BACKUP_PATH, SignerBackup,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -150,7 +150,8 @@ pub enum SignerStatus {
     /// (Dispatch account binding 3, Dispatch spec 12.8).
     FirstEnrollmentHeld,
     /// The selected service already held an account an install set up, or left with its backup
-    /// written, or its mark, before this install signed a creation. Offer a confirmed [`Signer::restore`] (Dispatch spec 12.8).
+    /// written, or its mark, before this install signed a creation. Offer a confirmed
+    /// [`Signer::restore`] (Dispatch spec 12.8).
     FirstAccountPresent,
     /// This install signs for the identity.
     Signing,
@@ -2014,13 +2015,14 @@ impl Signer {
     /// takes one of them, and the other install ends as managed by the winner (Dispatch
     /// account binding 3, wire 3.3).
     ///
-    /// The enrollment creates nothing and changes nothing at such an account, so it isn't
-    /// kept before it is sent: until its answer is, the next call starts here again.
+    /// The enrollment creates nothing and changes nothing at such an account but the key it is
+    /// answered with after a service key change, so it isn't kept before it is sent: until
+    /// its answer is, the next call starts here again.
     ///
     /// # Errors
     ///
     /// A failed read, which shows nothing about the account, and those of
-    /// [`Signer::set_up_at_homeserver`] and [`Signer::enroll`].
+    /// [`Signer::set_up_at_homeserver`] and [`Signer::sign_first_version`].
     async fn take_on_unfinished_setup(
         &mut self,
         origin: &str,
@@ -2038,27 +2040,25 @@ impl Signer {
             created: Some(created),
             identity: self.state.identity,
         };
-        match RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-            .apps()
-            .await
-        {
-            Err(ClientError::Dispatch {
-                code: ErrorCode::Staged,
-                ..
-            }) => {}
-            Ok(_)
-            | Err(ClientError::Dispatch {
-                code: ErrorCode::RecoveryRequired,
-                ..
-            }) => return Ok(false),
-            Err(error) => return Err(error.into()),
-        }
-        if self.set_up_at_homeserver().await? {
+        let client = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?;
+        // What the Homeserver shows decides without the account's answer, whatever that was.
+        let waits = waits_for_a_first_version(&client).await;
+        if matches!(waits, Ok(Some(false))) || self.set_up_at_homeserver().await? {
             return Ok(false);
         }
+        let waits = waits?;
         let intent = EnrollmentIntent::Existing { created };
         let enrollment = self.sign_first_enrollment(origin, random_bytes()?, policy, intent)?;
-        Box::pin(self.enroll(&enrollment, account.service_key)).await?;
+        let answer = Box::pin(client.enroll(&enrollment)).await?;
+        check_discovered_key(&answer, account.service_key)?;
+        // After a service key change an account is answered under the key its document names,
+        // and one that has none under the earlier key until this enrollment, which moves it to
+        // the key discovery showed (Dispatch wire 3.7, 7.3 Table 3). Read again, only that one
+        // answers under it.
+        if waits.is_none() && waits_for_a_first_version(&client).await? != Some(true) {
+            return Ok(false);
+        }
+        self.sign_first_version(&enrollment, answer).await?;
         Ok(true)
     }
 
@@ -2104,30 +2104,38 @@ impl Signer {
         )?)
     }
 
-    /// Enroll at the Dispatch, which answers under `service_key`, then sign the first
-    /// `identity.json` naming it (Dispatch spec 4.3 steps 1 to 3, Dispatch wire 3.7). At an
-    /// account another install created, that version's delivery races the other install's, so
-    /// its backup is owed until it has won (Dispatch wire 3.13 "When it is written").
-    async fn enroll(&mut self, enrollment: &Enrollment, service_key: [u8; 32]) -> Result<()> {
-        let identity = self.state.identity;
+    /// Send the signed first creation to the Dispatch, whose observed key is `service_key`,
+    /// then sign the first version (Dispatch spec 4.3 steps 1 and 2, Dispatch wire 3.7).
+    async fn enroll(&mut self, creation: &Enrollment, service_key: [u8; 32]) -> Result<()> {
+        let target = Target {
+            origin: &creation.body().origin,
+            pinned: Some(service_key),
+            created: None,
+            identity: self.state.identity,
+        };
+        let answer = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
+            .enroll(creation)
+            .await?;
+        self.sign_first_version(creation, answer).await
+    }
+
+    /// Sign the first `identity.json`, naming the account `answer` gives (Dispatch spec 4.3
+    /// step 3). At an account another install created, its delivery races the other install's,
+    /// so its backup is owed until it has won (Dispatch wire 3.13 "When it is written").
+    async fn sign_first_version(
+        &mut self,
+        enrollment: &Enrollment,
+        answer: EnrollmentAnswer,
+    ) -> Result<()> {
         let EnrollmentBody {
             origin,
             policy,
             intent,
             ..
         } = enrollment.body();
-        let target = Target {
-            origin,
-            pinned: Some(service_key),
-            created: intent.created(),
-            identity,
-        };
-        let answer = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-            .enroll(enrollment)
-            .await?;
         let key = self.signing_key()?;
         let body = IdentityBody::first(
-            identity,
+            self.state.identity,
             self.state.install,
             Inbox::new(origin, answer.service_key),
             *policy,
@@ -2752,6 +2760,19 @@ impl Signer {
                 }
                 Err(error.into())
             }
+            // Another install can have finished the first setup under a key the service changed
+            // to, which this version doesn't name: it publishes what the service took
+            // (Dispatch account binding 3).
+            Err(error @ ClientError::BadServiceSignature { .. })
+                if prev.is_none() && !self.state.recovering =>
+            {
+                match self.published_identity().await? {
+                    Some(copy) if copy.signed() != &doc => {
+                        self.adopt(copy, Source::Homeserver).await
+                    }
+                    _ => Err(error.into()),
+                }
+            }
             Err(error) if delivery_refused_for_good(&error) => {
                 // A definite refusal: the same bytes would be refused again. The version stays
                 // spent (`signed_through`). A renewal it carried didn't happen, and the user is
@@ -3002,6 +3023,17 @@ impl Signer {
         }
         if let Some(copy) = copy.as_ref().filter(|copy| self.own_recovery_version(copy)) {
             return self.own_recovery_held(copy.clone()).await;
+        }
+        // The first version a restore took from its backup is this install's newest, though no
+        // service took it: the account's first version is the other install's, and two bodies
+        // at that version are no equivocation of the service's (Dispatch wire 3.13). One sent
+        // again after an alarm was taken before.
+        let restored = prev.is_none()
+            && !self.state.recovering
+            && !self.state.dispatch_unconfirmed
+            && self.state.newest.as_ref().is_some_and(|n| n.doc == doc);
+        if let Some(copy) = copy.as_ref().filter(|_| restored) {
+            return self.adopt(copy.clone(), Source::Dispatch).await;
         }
         match self.judge_copy(copy.as_ref())? {
             Err(alert) => {
@@ -3934,6 +3966,37 @@ impl DispatchRead {
             && self.answer.identity.as_ref() == Some(accepted.signed()))
         .then_some(self.answer.server_time)
     }
+}
+
+/// Whether the account `client` is bound to still waits for its first version, as its service
+/// signs: one that lost a generation or moved had one. `None` where the key the client pinned
+/// didn't sign the answer.
+async fn waits_for_a_first_version(client: &RequestClient) -> Result<Option<bool>> {
+    match client.apps().await {
+        Err(ClientError::Dispatch {
+            code: ErrorCode::Staged,
+            ..
+        }) => Ok(Some(true)),
+        Ok(_)
+        | Err(ClientError::Dispatch {
+            code: ErrorCode::RecoveryRequired | ErrorCode::Moved,
+            ..
+        }) => Ok(Some(false)),
+        Err(ClientError::BadServiceSignature { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Check that the answer to an enrollment names `discovered`, the key the account discovery it
+/// was signed for showed: a service refuses one signed for another key (Dispatch wire 7.4.1).
+fn check_discovered_key(answer: &EnrollmentAnswer, discovered: [u8; 32]) -> Result<()> {
+    if answer.service_key == discovered {
+        return Ok(());
+    }
+    Err(SignerError::InvalidData(pubky_dispatch_core::Error::Invalid(
+        "Dispatch wire 7.4.1: the enrollment's answer names another key than the account discovery"
+            .into(),
+    )))
 }
 
 /// The service key the signed creation's observation names.

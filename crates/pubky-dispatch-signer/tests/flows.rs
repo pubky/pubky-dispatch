@@ -389,6 +389,115 @@ async fn test_first_setup_takes_on_no_account_it_cant_read() {
 }
 
 #[tokio::test]
+async fn test_first_setup_finds_a_finished_account_whatever_it_answers() {
+    use pubky_dispatch_client::testing::Fault as DispatchFault;
+    use pubky_dispatch_core::http::ErrorCode;
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    // The Homeserver shows it while the account can't be read, and the account's own answer
+    // does once nothing is left on the Homeserver.
+    for (code, files_left) in [(ErrorCode::Unavailable, true), (ErrorCode::Moved, false)] {
+        let world = World::new();
+        drop(world.enrolled().await);
+        if !files_left {
+            let mut files = world.homeserver.files.lock().unwrap();
+            files.remove(IDENTITY_PATH);
+            files.remove(SIGNER_BACKUP_PATH);
+        }
+        let sent = world.sent_docs().len();
+        let mut signer = Signer::create(
+            world.env(Arc::new(MemoryStore::new())),
+            world.keyring(),
+            DISPATCH_ORIGIN,
+        )
+        .await
+        .unwrap();
+        world.dispatch.fail_next(DispatchFault::Error {
+            path: "/apps".into(),
+            code,
+            current: serde_json::Value::Null,
+        });
+        assert_eq!(
+            signer.resume().await,
+            Err(Refusal::FirstAccountPresent.into()),
+            "{code:?}"
+        );
+        assert_eq!(signer.status(), SignerStatus::FirstAccountPresent);
+        assert_eq!(world.sent_docs().len(), sent);
+    }
+}
+
+#[tokio::test]
+async fn test_first_setup_signs_nothing_for_an_answer_about_another_account() {
+    use pubky_dispatch_client::client::SentRequest;
+    use pubky_dispatch_client::transport::MockTransport;
+    use pubky_dispatch_core::enc::b64;
+    use pubky_dispatch_core::http::{ResponseParts, header, sign_response};
+    const OTHER_SECRET: [u8; 32] = [23; 32];
+    // Each answer verifies with the key it names: another creation's, or another key's.
+    let other_key = b64(&IdentityKey::from_secret(OTHER_SECRET).public());
+    for (member, value, secret) in [
+        (
+            "created",
+            serde_json::json!("2020-01-01T00:00:00.000Z"),
+            SERVICE_SECRET,
+        ),
+        ("service_key", serde_json::json!(other_key), OTHER_SECRET),
+    ] {
+        let world = World::new();
+        world.create_staged_account().await;
+        let store = Arc::new(MemoryStore::new());
+        let dispatch = Arc::clone(&world.dispatch);
+        let mut env = world.env(store.clone());
+        env.transport = Arc::new(MockTransport::with_handler(move |request| {
+            let sent = SentRequest::of(request);
+            let enrolling = request.path_and_query == "/v1/enroll";
+            let mut response = dispatch.handle(request)?;
+            if enrolling && response.status == 200 {
+                let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                body[member] = value.clone();
+                response.body = serde_json::to_vec(&body).unwrap();
+                let signature = sign_response(
+                    &ed25519_dalek::SigningKey::from_bytes(&secret),
+                    &ResponseParts {
+                        status: 200,
+                        request: sent.received(true),
+                        server_time: response.header(header::SERVER_TIME).unwrap(),
+                        head: None,
+                        body: &response.body,
+                    },
+                );
+                for sent in &mut response.headers {
+                    if sent.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE) {
+                        sent.value = b64(&signature);
+                    }
+                }
+            }
+            Ok(response)
+        }));
+        let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+            .await
+            .unwrap();
+        let refused = signer.resume().await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                SignerError::InvalidData(_) | SignerError::Dispatch(ClientError::Core(_))
+            ),
+            "{member}: {refused:?}"
+        );
+        assert_eq!(signer.status(), SignerStatus::Enrolling);
+        assert!(world.sent_docs().is_empty());
+        // The next call starts at the account again.
+        drop(signer);
+        let mut signer = Signer::open(world.env(store), world.keyring())
+            .await
+            .unwrap();
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Signing, "{member}");
+    }
+}
+
+#[tokio::test]
 async fn test_first_setup_leaves_an_account_with_a_file_to_the_restore() {
     use pubky_dispatch_core::records::IDENTITY_PATH;
     let earlier = World::new();
@@ -445,10 +554,20 @@ async fn test_first_enrollment_set_up_elsewhere_holds_at_a_changed_service() {
         ServiceChange::Key,
         ServiceChange::Erasure,
     ] {
-        for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+        for (path, expired) in [
+            (IDENTITY_PATH, false),
+            (IDENTITY_PATH, true),
+            (SIGNER_BACKUP_PATH, false),
+            (SIGNER_BACKUP_PATH, true),
+        ] {
             let mut world = World::new();
             let store = Arc::new(MemoryStore::new());
-            drop(expired_first_enrollment(&world, store.clone()).await);
+            // Answered `changed` before that creation expires, `expired` once it did.
+            drop(if expired {
+                expired_first_enrollment(&world, store.clone()).await
+            } else {
+                pending_first_enrollment(&world, store.clone()).await
+            });
             change_service(&mut world, change).await;
             let kept = earlier.homeserver.file(path).unwrap();
             world.homeserver.set(path, kept);
@@ -458,7 +577,7 @@ async fn test_first_enrollment_set_up_elsewhere_holds_at_a_changed_service() {
             assert_eq!(
                 signer.resume().await,
                 Err(Refusal::FirstEnrollmentHeld.into()),
-                "{change:?} {path}"
+                "{change:?} {path}, expired {expired}"
             );
             assert_eq!(signer.status(), SignerStatus::FirstEnrollmentHeld);
         }
@@ -921,6 +1040,36 @@ async fn test_restore_delivers_a_first_version_its_install_never_did() {
     );
     assert_eq!(world.published().unwrap().hash(), restored.hash());
     assert_eq!(world.backup().identity_doc().hash(), restored.hash());
+}
+
+#[tokio::test]
+async fn test_restore_delivers_no_first_version_already_published() {
+    use pubky_dispatch_core::http::ErrorCode;
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    // The service took this first version and lost it since: it isn't delivered again.
+    let world = World::new();
+    let created = world.create_staged_account().await;
+    let lost = first_version_backup(&world, [7; 16], created);
+    let published = serde_json::to_vec(lost.signed()).unwrap();
+    world.homeserver.set(IDENTITY_PATH, published);
+    let error = Signer::restore_new(
+        world.env(Arc::new(MemoryStore::new())),
+        world.keyring(),
+        UserConfirmed::shown_and_confirmed(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SignerError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::Staged,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert!(world.sent_docs().is_empty());
 }
 
 #[tokio::test]
