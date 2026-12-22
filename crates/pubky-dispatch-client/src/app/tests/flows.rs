@@ -658,13 +658,10 @@ async fn test_app_restore_waits_for_a_service_unavailable() {
     let (mut restored, _) = restored(&w, &backup).await;
     reads_refused_for_now(&w, &mut restored, "/", 3).await;
     assert!(!restored.restore_checked());
-    restored.receive(None).await.unwrap();
-    assert_eq!(restored.restore_question(), vec![1]);
-    restored
-        .confirm_restored_registrations(UserConfirmed::new())
-        .await
-        .unwrap();
     assert!(!restored.receive(None).await.unwrap().more);
+    // The registration since the backup is the app's own, and its new key goes above it.
+    assert_eq!(taken(&restored), vec![1]);
+    assert_eq!(restored.receive_key_numbers().last(), Some(&2));
     assert!(restored.restore_checked());
     assert!(!w.dispatch.app(&restored.app_id()).departed);
 }

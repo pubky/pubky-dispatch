@@ -592,6 +592,17 @@ impl App {
         )
     }
 
+    /// An app of the same keys that signed its request without checking `caps` first.
+    pub fn unchecked(scopes: &[&str], caps: String, secret: [u8; 32]) -> Self {
+        let mut app = Self::new(scopes, None, secret);
+        app.auth.caps = caps;
+        let scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
+        let body = AppRequestBody::new(&app.keys, scopes, &app.auth);
+        let label = pubky_dispatch_core::labels::sig::APP_REQUEST;
+        app.request = app.keys.sign_doc(label, &[], body.to_json().unwrap());
+        app
+    }
+
     /// An app with `keys` asking for `scopes`.
     pub fn with_keys(
         keys: AppKeys,
