@@ -1,6 +1,7 @@
-//! Grant paths the user declines at an approval (Dispatch spec 3.4, 12.1 step 1; Dispatch wire
-//! 3.9, 3.10): the capabilities to grant leave them out, in the asked order, whichever way
-//! the approval goes, and the certificate is the one asked for.
+//! Grant paths at an approval (Dispatch spec 3.4, 12.1 step 1; Dispatch wire 3.9, 3.10): those
+//! a protocol adds and those the app asks for itself. The capabilities to grant are the ones
+//! asked for less those the user declines, in the asked order, whichever way the approval
+//! goes, and the certificate is the one asked for.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -11,10 +12,11 @@ use std::sync::Arc;
 use common::*;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
-use pubky_dispatch_core::records::{app_backup_path, app_record_path};
+use pubky_dispatch_core::records::{PathAccess, app_backup_path, app_record_path};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
-    GrantPath, Protocol, ProtocolError, Protocols, Refusal, ScopeDef, Signer, SignerError,
+    ApprovalConsent, AskedPath, GrantPath, Protocol, ProtocolError, Protocols, Refusal, ScopeDef,
+    Signer, SignerError,
 };
 
 const PROFILE: &str = "/pub/media/profile.json";
@@ -174,6 +176,31 @@ fn caps(app: &[u8; 16], paths: &[&str]) -> String {
 fn app(scopes: &[&str], paths: &[&str], secret: [u8; 32]) -> App {
     let id = App::new(&["media"], None, secret).keys.app_id_bytes();
     App::new(scopes, Some(caps(&id, paths)), secret)
+}
+
+/// What an app asks for itself, beside every path of a protocol.
+const CHOSEN: [(&str, PathAccess); 3] = [
+    ("/pub/social/profile.json", PathAccess::ReadWrite),
+    ("/pub/social/files/", PathAccess::ReadWrite),
+    ("/priv/social/moved.json", PathAccess::Read),
+];
+
+/// `path:rw` or `path:r`.
+fn cap((path, access): (&str, PathAccess)) -> String {
+    match access {
+        PathAccess::Read => format!("{path}:r"),
+        PathAccess::ReadWrite => format!("{path}:rw"),
+    }
+}
+
+/// The app of [`app`] holding `scopes`, with the capabilities of its record, then `further`.
+fn app_choosing(scopes: &[&str], further: &[(&str, PathAccess)], secret: [u8; 32]) -> App {
+    let id = App::new(&["media"], None, secret).keys.app_id_bytes();
+    let record = (app_record_path(&id), PathAccess::ReadWrite);
+    let caps: Vec<String> = std::iter::once(cap((&record.0, record.1)))
+        .chain(further.iter().copied().map(cap))
+        .collect();
+    App::new(scopes, Some(caps.join(",")), secret)
 }
 
 fn refusal(error: SignerError) -> Refusal {
@@ -471,10 +498,10 @@ async fn test_grant_paths_decline_takes_only_the_exact_path() {
 #[tokio::test]
 async fn test_grant_paths_one_covering_another_is_refused() {
     // Another protocol's folder covers the feed: declining the feed couldn't take it off the
-    // grant, so the protocols' paths are refused for that app.
+    // grant, so the protocols' paths are refused for that app, whichever of them it asks for.
     let world = World::new();
     let (signer, _) = enrolled(&world).await;
-    let app = app(&["media", "wide"], &[WIDE, FEED], [9; 32]);
+    let app = app(&["media", "wide"], &[FEED], [9; 32]);
     let error = signer.review(&app.request, &app.auth).unwrap_err();
     assert!(
         matches!(
@@ -587,4 +614,159 @@ async fn test_grant_paths_a_kept_review_approved_again_asks_again_and_keeps_its_
     fresh.decline(&[FEED]).unwrap();
     let approved = signer.approve(fresh).await.unwrap();
     assert_eq!(approved.caps, caps(&id, &[PROFILE, FILES]));
+}
+
+#[tokio::test]
+async fn test_grant_paths_an_app_asks_for_itself_are_shown_and_granted() {
+    let world = World::new();
+    let (mut signer, _) = enrolled(&world).await;
+    // Between two of the protocol's own, to show that each keeps its place.
+    let rw = PathAccess::ReadWrite;
+    let asked = [(PROFILE, rw), CHOSEN[0], CHOSEN[1], CHOSEN[2], (FILES, rw)];
+    let app = app_choosing(&["media"], &asked, [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let shown: Vec<AskedPath> = asked
+        .iter()
+        .map(|(path, access)| AskedPath {
+            path: (*path).into(),
+            access: *access,
+            purpose: path
+                .starts_with("/pub/media/")
+                .then(|| "a media file".into()),
+        })
+        .collect();
+    assert_eq!(review.grant_paths, shown);
+    assert!(review.declined().is_empty());
+    let approved = signer.approve(review).await.unwrap();
+    assert_eq!(approved.caps, app.auth.caps);
+    let cert = world.join(&app, &approved);
+    assert_eq!(cert.scopes(), ["media"]);
+}
+
+#[tokio::test]
+async fn test_grant_paths_an_app_asks_for_itself_are_declined_one_by_one() {
+    let world = World::new();
+    let (mut signer, _) = enrolled(&world).await;
+    let rw = PathAccess::ReadWrite;
+    let mut asked = CHOSEN.to_vec();
+    asked.extend([(PROFILE, rw), (FILES, rw)]);
+    let app = app_choosing(&["media"], &asked, [9; 32]);
+    let mut review = signer.review(&app.request, &app.auth).unwrap();
+    // No protocol's rule is asked about them, and the protocol's paths keep theirs.
+    for (path, _) in CHOSEN {
+        review.decline(&[path]).unwrap();
+        assert_eq!(review.declined(), [path]);
+    }
+    assert!(matches!(
+        refusal(review.decline(&[CHOSEN[0].0, PROFILE]).unwrap_err()),
+        Refusal::ProtocolRule { .. }
+    ));
+    review.decline(&[CHOSEN[0].0, CHOSEN[2].0]).unwrap();
+    let approved = signer.approve(review).await.unwrap();
+    let id = app.keys.app_id_bytes();
+    assert_eq!(approved.caps, caps(&id, &[CHOSEN[1].0, PROFILE, FILES]));
+}
+
+#[tokio::test]
+async fn test_grant_paths_a_protocols_path_for_reading_is_the_apps_own_choice() {
+    // The protocol adds its paths for reading and writing, with a purpose that says so, and its
+    // rule judges only those: for reading alone, the profile has no purpose and doesn't stand
+    // for the one that goes with the files.
+    let world = World::new();
+    let (signer, _) = enrolled(&world).await;
+    let reading = (PROFILE, PathAccess::Read);
+    let app = app_choosing(&["media"], &[reading], [9; 32]);
+    let mut review = signer.review(&app.request, &app.auth).unwrap();
+    assert_eq!(
+        review.grant_paths,
+        [AskedPath {
+            path: PROFILE.into(),
+            access: PathAccess::Read,
+            purpose: None,
+        }]
+    );
+    review.decline(&[PROFILE]).unwrap();
+    let with_files = [reading, (FILES, PathAccess::ReadWrite)];
+    let app = app_choosing(&["media"], &with_files, [10; 32]);
+    let error = signer.review(&app.request, &app.auth).unwrap_err();
+    assert!(matches!(refusal(error), Refusal::ProtocolRule { .. }));
+}
+
+#[tokio::test]
+async fn test_grant_paths_the_user_approved_are_what_a_resumed_approval_grants() {
+    // The approval was committed but its version wasn't published, from a consent the host
+    // saved: the reopened signer gives the claim with the capabilities approved, each with its
+    // access.
+    let world = World::new();
+    let (mut signer, store) = enrolled(&world).await;
+    let app = app_choosing(&["media"], &CHOSEN, [9; 32]);
+    let mut review = signer.review(&app.request, &app.auth).unwrap();
+    review.decline(&[CHOSEN[1].0]).unwrap();
+    let request = review.request_hash();
+    let saved = serde_json::to_vec(&review.consent()).unwrap();
+    let consent: ApprovalConsent = serde_json::from_slice(&saved).unwrap();
+    let fresh = signer.review(&app.request, &app.auth).unwrap();
+    let review = consent.apply_to(fresh).unwrap();
+    assert_eq!(review.declined(), [CHOSEN[1].0]);
+    *world.homeserver.failing_puts.lock().unwrap() = true;
+    signer.approve(review).await.unwrap_err();
+    drop(signer);
+    *world.homeserver.failing_puts.lock().unwrap() = false;
+    let env = world.env_with(store, protocols());
+    let mut reopened = Signer::open(env, world.keyring()).await.unwrap();
+    reopened.resume().await.unwrap();
+    let approved = reopened.approved(&request).unwrap().unwrap();
+    let id = app.keys.app_id_bytes();
+    let record = format!("{}:rw", app_record_path(&id));
+    let kept = [record, cap(CHOSEN[0]), cap(CHOSEN[2])].join(",");
+    assert_eq!(approved.caps, kept);
+    world.join(&app, &approved);
+}
+
+#[tokio::test]
+async fn test_grant_paths_a_purpose_a_protocol_starts_to_give_asks_again() {
+    // The user approved a path that no protocol explained. A protocol that adds it since says
+    // what it is for, which the user hasn't seen (Dispatch spec 12.1 step 1).
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let env = world.env_with(store.clone(), Protocols::new(vec![Arc::new(Zine)]).unwrap());
+    let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    signer.resume().await.unwrap();
+    let app = app_choosing(&["zine"], &[(WIDE, PathAccess::ReadWrite)], [9; 32]);
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    assert_eq!(review.grant_paths[0].purpose, None);
+    drop(signer);
+
+    /// [`Zine`], which adds the folder now.
+    struct Zines;
+    impl Protocol for Zines {
+        fn name(&self) -> &str {
+            Zine.name()
+        }
+        fn scopes(&self) -> Vec<ScopeDef> {
+            Zine.scopes()
+        }
+        fn check_scopes(&self, scopes: &[&str]) -> Result<(), String> {
+            Zine.check_scopes(scopes)
+        }
+        fn permissions(&self, scopes: &[&str]) -> Vec<Permission> {
+            Zine.permissions(scopes)
+        }
+        fn grant_paths(&self, app_id: &[u8; 16], scopes: &[&str]) -> Vec<GrantPath> {
+            Wide.grant_paths(app_id, scopes)
+        }
+    }
+    let env = world.env_with(store, Protocols::new(vec![Arc::new(Zines)]).unwrap());
+    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+    assert_eq!(
+        refusal(signer.approve(review).await.unwrap_err()),
+        Refusal::ApprovalChanged
+    );
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    assert_eq!(
+        review.grant_paths[0].purpose.as_deref(),
+        Some("every media file")
+    );
 }
