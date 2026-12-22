@@ -1250,6 +1250,26 @@ async fn test_own_record_sign_protocol_refuses_a_dispatch_label() {
 }
 
 #[tokio::test]
+async fn test_own_record_sign_protocol_refuses_until_reload_after_unknown_commit() {
+    let w = World::new();
+    let (mut app, _) = on_faulty_store(&w, StoreFault::FailAfter(1)).await;
+    assert!(matches!(
+        app.set_multi_device(true).await,
+        Err(AppError::Store(crate::error::StoreError::Unknown))
+    ));
+    let fields: [&[u8]; 2] = [b"grantee", &[7; 32]];
+    let error = app.sign_protocol("sample/v1/grant", &fields).unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::NotNow(_))),
+        "{error}"
+    );
+    app.receive(None).await.unwrap();
+    let sig = app.sign_protocol("sample/v1/grant", &fields).unwrap();
+    let key = app.cert().signing_key();
+    pubky_dispatch_core::sig::verify(&key, "sample/v1/grant", &fields, &sig).unwrap();
+}
+
+#[tokio::test]
 async fn test_own_record_renewed_certificate_is_republished() {
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
