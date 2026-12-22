@@ -82,8 +82,8 @@ impl Signer {
     /// A revocation asked for during a recovery, once the recovery's backup was written, is
     /// kept only in this install's records until the recovery completes: a new install
     /// restored from that backup doesn't have it, while a restore in place keeps it, and so
-    /// does the backup of a later declaration. The backup isn't written again for it, since
-    /// the recovery's delivery sends again, byte for byte, the backup it sealed.
+    /// does the backup of a later declaration. The backup isn't written again for it. One asked
+    /// for before that write is in the backup written.
     ///
     /// Before the revocation goes, a backup or a Dispatch's copy that is read and shows a
     /// take-over or records behind stops it. A backup that can't be read, is missing or
@@ -1140,29 +1140,8 @@ pub(super) fn owe_again_where_served(
 /// [`Signer::apply_earlier_distrust`] reads the same two: it only ever trusts the app less
 /// (Dispatch spec 12.2, 12.8). Every check of whether such a time is still owed asks this.
 pub(super) fn earlier_picks(state: &SignerState, newest: &IdentityDoc) -> Vec<RemovedApp> {
-    let kept = state
-        .revoking
-        .iter()
-        .filter_map(|r| {
-            r.distrust_from.map(|distrust_from| RemovedApp {
-                app_id: r.app_id,
-                distrust_from,
-            })
-        })
-        .chain(state.earlier_distrust.iter().copied());
-    let mut owed: Vec<RemovedApp> = Vec::new();
-    for time in kept {
-        let below = newest.body().removed.iter().any(|removed| {
-            removed.app_id == time.app_id && time.distrust_from < removed.distrust_from
-        });
-        if !below {
-            continue;
-        }
-        match owed.iter_mut().find(|o| o.app_id == time.app_id) {
-            Some(o) => o.distrust_from = o.distrust_from.min(time.distrust_from),
-            None => owed.push(time),
-        }
-    }
+    let mut owed = state.picked_distrust(newest);
+    owed.retain(|time| newest.lists_removed(&time.app_id));
     owed
 }
 

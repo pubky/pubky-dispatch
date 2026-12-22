@@ -288,10 +288,10 @@ pub(crate) struct SignerState {
     /// A restore's backup write is owed: it raced another signer, so it is written once its
     /// delivery has won (Dispatch wire 3.13).
     pub(crate) backup_owed: bool,
-    /// Keeping the removals of a copy about to be written over changed the records after
-    /// the newest version's backup was sealed: that backup lacks them. The backup is sealed
-    /// again from the records and written before any copy is written over (Dispatch spec
-    /// 12.8). Set in the commit that keeps them, so no stop between the two loses it.
+    /// Keeping the removals a verified copy shows changed the records after the newest
+    /// version's backup was sealed: that backup lacks them. The backup is sealed again from the
+    /// records and written before any copy is written over (Dispatch spec 12.8). Set in the
+    /// commit that keeps them, so no stop between the two loses it.
     pub(crate) backup_behind: bool,
     /// The hand-over this install is making, until it takes effect or is aborted (Dispatch wire
     /// 3.12): it signs nothing for the identity but the abort meanwhile.
@@ -301,6 +301,9 @@ pub(crate) struct SignerState {
     pub(crate) taking_over: bool,
     /// A take-over's or abort's version won, and its publication waits for its backup (Dispatch
     /// wire 3.12, 3.13): the old signer's deletion and split-brain check rely on that order.
+    /// So does the publication of a recovery's version of this install's own that settled a
+    /// restore, which also waits for an earlier time only the next version carries
+    /// (`Signer::own_recovery_in_force`).
     pub(crate) publish_after_backup: bool,
     /// The newest version is a hand-over take-over or abort (Dispatch spec 12.8; Dispatch wire
     /// 3.12, 3.13): another install's verified backup on the same `prev` at any version proves
@@ -678,19 +681,33 @@ impl SignerState {
         Ok(())
     }
 
-    /// The `distrust_from` the user picked for each revocation asked for, which the records
-    /// carry for those no version carried out yet (Dispatch wire 3.12, 3.13).
-    pub(crate) fn picked_distrust(&self) -> Vec<pubky_dispatch_core::records::RemovedApp> {
-        self.revoking
-            .iter()
-            .filter_map(|r| {
-                r.distrust_from
-                    .map(|distrust_from| pubky_dispatch_core::records::RemovedApp {
-                        app_id: r.app_id,
-                        distrust_from,
-                    })
-            })
-            .collect()
+    /// The earlier times to distrust apps from that `doc` doesn't show, the earliest for each
+    /// app: those picked in a revocation, and those a restore, a repair or a recovery found
+    /// ([`SignerState::earlier_distrust`]), for each app revoked for good that `doc` still
+    /// lists or removes from a later time. A backup of `doc` carries every one (Dispatch wire
+    /// 3.12, 3.13).
+    pub(crate) fn picked_distrust(
+        &self,
+        doc: &IdentityDoc,
+    ) -> Vec<pubky_dispatch_core::records::RemovedApp> {
+        let asked = self.revoking.iter().filter_map(|r| {
+            r.distrust_from
+                .map(|distrust_from| pubky_dispatch_core::records::RemovedApp {
+                    app_id: r.app_id,
+                    distrust_from,
+                })
+        });
+        let mut picked: Vec<pubky_dispatch_core::records::RemovedApp> = Vec::new();
+        for time in asked.chain(self.earlier_distrust.iter().copied()) {
+            if !doc.trusts_past(&time) || !self.revoked().any(|app| *app == time.app_id) {
+                continue;
+            }
+            match picked.iter_mut().find(|p| p.app_id == time.app_id) {
+                Some(p) => p.distrust_from = p.distrust_from.min(time.distrust_from),
+                None => picked.push(time),
+            }
+        }
+        picked
     }
 
     /// The records of a new identity, for this install.

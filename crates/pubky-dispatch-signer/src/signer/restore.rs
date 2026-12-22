@@ -65,19 +65,20 @@ impl BackupView {
         self.identity_doc.signed() == doc && self.prev == prev && self.service() == *account
     }
 
-    /// Whether this backup holds every removal `written` holds: each revoked App ID, and each
-    /// pending `distrust_from` at that time or an earlier one. A backup of the same version
-    /// written before may lack one the records kept since (Dispatch spec 12.8).
-    pub(super) fn holds_removals_of(&self, written: &BackupView) -> bool {
-        written
-            .revoked_apps
-            .iter()
-            .all(|app| self.revoked_apps.contains(app))
-            && written.pending_distrust.iter().all(|picked| {
-                self.pending_distrust.iter().any(|held| {
-                    held.app_id == picked.app_id && held.distrust_from <= picked.distrust_from
+    /// Whether this backup holds every removal the records `state` hold: each App ID revoked
+    /// for good, and each time a backup of its version carries, or an earlier one
+    /// ([`SignerState::picked_distrust`]). One sealed before may lack a removal the records
+    /// took since (Dispatch spec 12.8).
+    pub(super) fn holds_removals_of(&self, state: &SignerState) -> bool {
+        state.revoked().all(|app| self.revoked_apps.contains(app))
+            && state
+                .picked_distrust(&self.identity_doc)
+                .iter()
+                .all(|picked| {
+                    self.pending_distrust.iter().any(|held| {
+                        held.app_id == picked.app_id && held.distrust_from <= picked.distrust_from
+                    })
                 })
-            })
     }
 
     fn service(&self) -> Service {
@@ -506,8 +507,9 @@ fn confirm_rotation(
             // It sends no keys, so the epoch kept must be the one the keys sent show: at
             // its epoch, or one above after a given-up rotation, with no key held past it
             // (Dispatch spec 3.2, 3.5). The revocations the backup holds for apps still
-            // listed are kept, each from a time no later: the next backup is sealed from
-            // these records (Dispatch wire 3.12).
+            // listed are kept, and every time it holds, none later: the next backup is sealed
+            // from these records (Dispatch wire 3.12).
+            let kept_times = state.picked_distrust(predecessor);
             let through = state.epoch_through;
             let past = |last: u64| last > through;
             if !batches.is_empty()
@@ -527,9 +529,8 @@ fn confirm_rotation(
                         && !state.revoking.iter().any(|r| &r.app_id == id)
                 })
                 || backup.pending_distrust.iter().any(|pending| {
-                    !state.revoking.iter().any(|r| {
-                        r.app_id == pending.app_id
-                            && r.distrust_from.is_some_and(|t| t <= pending.distrust_from)
+                    !kept_times.iter().any(|kept| {
+                        kept.app_id == pending.app_id && kept.distrust_from <= pending.distrust_from
                     })
                 })
             {
@@ -1194,8 +1195,7 @@ impl Signer {
             .check_restore(&view, answer.identity.as_ref(), local.as_ref(), read)
             .await?;
         let restored = (view.revoked_apps.clone(), view.pending_distrust.clone());
-        let (view, kept_earlier) =
-            self.keeping_verified_removals(view, local.as_ref(), verified.and(served));
+        let view = self.keeping_verified_removals(view, local.as_ref(), verified.and(served));
         // A removal another source shows that the backup restored from lacks: that backup,
         // the one on the Homeserver, is behind the records until one sealed from them is
         // confirmed written, and nothing is written over a copy meanwhile (Dispatch spec 12.8).
@@ -1214,7 +1214,6 @@ impl Signer {
             held.as_ref(),
             true,
         )?;
-        keep_found_removals(&mut state, &doc, &[], &kept_earlier);
         state.backup_behind = behind;
         // The backup's version goes first, built on the Dispatch's copy: each app it removes
         // that this copy lists is revoked there before that version is delivered, whatever
@@ -1284,11 +1283,16 @@ impl Signer {
             published: false,
             delivered_at: None,
         });
-        // Unless the Dispatch's copy is the version restored, so that version is in force, and
-        // it names this install while the next can't be signed: then nothing more is owed from
-        // the first commit on. A version the backup holds ahead of the Dispatch is in force
-        // only once the Dispatch takes it ([`Signer::sign_own_version`] reads its copy then).
+        // The Dispatch's copy is the version restored, so that version is in force. A
+        // recovery's version naming this install settles the restore from the first commit on,
+        // as its replay does once a service takes it. So does any version naming this install
+        // while the next can't be signed. A version the backup holds ahead of the Dispatch is in
+        // force only once the Dispatch takes it ([`Signer::sign_own_version`] reads its copy
+        // then).
         if first.is_none() {
+            if is_recovery(&view) && doc.body().signer == state.install {
+                Self::own_recovery_in_force(&mut state, &doc);
+            }
             gate::end_debt_that_cant_be_paid(&mut state)?;
         }
         // The version the backup holds goes first when the Dispatch is at the one before.
@@ -1311,13 +1315,14 @@ impl Signer {
             Err(_) if recovering => return Ok(doc),
             Err(error) => return Err(error),
         }
-        // A replay that settled the restore, as a recovery's version of this install's own
-        // does once a service takes it, leaves no version owed: nothing more is signed, and
-        // the version taken is the one this install delivers (Dispatch wire 3.13).
+        // A recovery's version of this install's own that a service holds settled the restore,
+        // and leaves no version owed: nothing more is signed, and that version is the one this
+        // install delivers (Dispatch wire 3.13).
         if !self.state.owes_own_version {
             Box::pin(self.resume()).await?;
             return Ok(doc);
         }
+        self.revoke_first().await?;
         let next = self.sign_own_version().await?;
         Box::pin(self.resume()).await?;
         Ok(next)
@@ -1746,8 +1751,8 @@ impl Signer {
     /// takes its removals from, by the same rule ([`verified_removals`]). An app the backup's
     /// version lists that one of them removed or revoked is revoked again, from the earliest
     /// time any of them picked; one it neither lists nor removes stays revoked for good. For
-    /// an app that version removes, an earlier time picked than its `removed` entry's is
-    /// returned, for the version signed next.
+    /// an app that version removes, an earlier time picked than its `removed` entry's is kept
+    /// for the version signed next.
     ///
     /// Only documents the identity key signed and the store's own records count: nothing the
     /// Homeserver or the service serves unsigned removes an app. An older signed removal is
@@ -1758,7 +1763,7 @@ impl Signer {
         mut view: BackupView,
         local: Option<&RestoreLocal>,
         verified: VerifiedCopies,
-    ) -> (BackupView, Vec<RemovedApp>) {
+    ) -> BackupView {
         let doc = view.identity_doc.clone();
         let fresh;
         let kept = match local.and_then(|local| local.state.as_ref()) {
@@ -1786,27 +1791,17 @@ impl Signer {
                 view.revoked_apps.push(app);
             }
         }
-        let mut earlier = Vec::new();
-        for time in picked {
-            if doc.listed_cert(&time.app_id).is_some() {
-                match view
-                    .pending_distrust
-                    .iter_mut()
-                    .find(|p| p.app_id == time.app_id)
-                {
-                    Some(p) => p.distrust_from = p.distrust_from.min(time.distrust_from),
-                    None => view.pending_distrust.push(time),
-                }
-            } else if doc
-                .body()
-                .removed
-                .iter()
-                .any(|r| r.app_id == time.app_id && time.distrust_from < r.distrust_from)
+        for time in picked.into_iter().filter(|time| doc.trusts_past(time)) {
+            match view
+                .pending_distrust
+                .iter_mut()
+                .find(|p| p.app_id == time.app_id)
             {
-                earlier.push(time);
+                Some(p) => p.distrust_from = p.distrust_from.min(time.distrust_from),
+                None => view.pending_distrust.push(time),
             }
         }
-        (view, earlier)
+        view
     }
 
     /// Write the backup a restore owes, holding the newest version, once its delivery has won
@@ -1872,7 +1867,6 @@ impl Signer {
             // spec 12.8; wire 3.12, 3.13). Only a read back holding every removal the backup
             // written holds confirms it: an earlier backup of the same document may lack one
             // kept since, and publishing over the copy that shows it would lose it.
-            let written = self.keyring.open_backup(&backup)?;
             match self.env.homeserver.get(SIGNER_BACKUP_PATH).await {
                 Ok(Some(read_back)) => match self.open_backup(&read_back)? {
                     Some(found) => {
@@ -1882,9 +1876,7 @@ impl Signer {
                             .as_ref()
                             .is_some_and(|m| m.hash() == found.identity_doc.hash())
                         {
-                            written
-                                .as_ref()
-                                .is_some_and(|written| found.holds_removals_of(written))
+                            found.holds_removals_of(&self.state)
                         } else if found.handover_conflict(
                             &self.state.install,
                             mark.as_ref(),
@@ -1894,7 +1886,7 @@ impl Signer {
                             mark.as_ref(),
                             mark_prev,
                         ) {
-                            return self.handover_conflict_alarm(&found.identity_doc).await;
+                            return self.handover_conflict_alarm(&found).await;
                         } else {
                             false
                         }
@@ -1915,8 +1907,8 @@ impl Signer {
             // sealed from the records that keep every removal kept so far.
             state.backup_behind = false;
             state.backup_owed = false;
-            // A replay holding an earlier time no backup carries keeps its publication
-            // waiting for the version that carries it ([`Signer::publish`]).
+            // A restored recovery's version that removes an app from a later time than the
+            // records hold keeps waiting for the version that carries it ([`Signer::publish`]).
             let mark = state.newest_doc()?;
             if mark.is_none_or(|mark| super::revocation::earlier_picks(&state, &mark).is_empty()) {
                 state.publish_after_backup = false;
@@ -2095,13 +2087,23 @@ impl Kept {
 impl Signer {
     /// Keep in the records every removal `copies` shows, the copies a write is about to
     /// replace, and commit what changed with the flow in progress: the proof that write takes
-    /// ([`Kept`]). A delivery's backup not yet written is sealed again from the records that
-    /// keep them, in the same commit, so the backup the delivery writes, and a retry, is never
-    /// sealed from records older than its flow's: this is the one place a delivery's backup is
-    /// sealed again.
+    /// ([`Kept`]).
     pub(super) async fn keep_before_overwrite(&mut self, copies: VerifiedCopies) -> Result<Kept> {
         let mut state = self.state.clone();
-        copies.keep_in(&mut state)?;
+        self.keep_shown(&mut state, copies)?;
+        let changed = state != self.state;
+        if changed {
+            self.commit(state, self.flow.clone()).await?;
+        }
+        Ok(Kept { changed })
+    }
+
+    /// Keep in `state`, the records with what the caller commits, every removal `copies`
+    /// shows. The one rule for every verified copy read: a copy a write replaces
+    /// ([`Signer::keep_before_overwrite`]), and one that raises an alarm.
+    pub(super) fn keep_shown(&self, state: &mut SignerState, copies: VerifiedCopies) -> Result<()> {
+        let before = state.clone();
+        copies.keep_in(state)?;
         // A recovery's enrollment in progress refuses a fixed set of App IDs, which the
         // records' tombstones of apps its base doesn't list must match: one more such removal
         // is never saved against it as a tombstone. It is held apart, in `withheld_removals`,
@@ -2131,46 +2133,22 @@ impl Signer {
             state.withheld_removals.sort_unstable();
             state.withheld_removals.dedup();
         }
-        let changed = state != self.state;
-        if changed {
-            // The backup on the Homeserver lacks what was kept until one sealed from these
-            // records is confirmed written (Dispatch spec 12.8).
-            state.backup_behind = true;
-            let flow = match self.flow.clone() {
-                Some(Flow::Deliver {
-                    account,
-                    doc,
-                    prev,
-                    backup: Some(_),
-                    step: DeliverStep::Signed,
-                }) => Some(Flow::Deliver {
-                    backup: Some(self.seal_backup(&state, &doc, prev, &account)?),
-                    account,
-                    doc,
-                    prev,
-                    step: DeliverStep::Signed,
-                }),
-                other => {
-                    // A removal held apart is revoked in no backup written so far, and the
-                    // one that showed it may not stay: with no delivery's backup to seal
-                    // again, a backup revoking it is owed (Dispatch spec 12.8; wire 3.13).
-                    if state.withheld_removals != self.state.withheld_removals {
-                        state.backup_owed = true;
-                    }
-                    other
-                }
-            };
-            self.commit(state, flow).await?;
-        }
-        Ok(Kept { changed })
+        // The backup on the Homeserver lacks what was kept until one sealed from these
+        // records is confirmed written (Dispatch spec 12.8).
+        state.backup_behind |= *state != before;
+        // A removal held apart is revoked in no backup written so far, and the one that showed
+        // it may not stay: a backup revoking it is owed, which a delivery's own, still to be
+        // written, settles (Dispatch spec 12.8; wire 3.13).
+        state.backup_owed |= state.withheld_removals != before.withheld_removals;
+        Ok(())
     }
 }
 
 /// Keep in `state` the removals verified sources show, by one rule wherever they are found:
-/// a restore taking a backup ([`Signer::taken_records`], [`Signer::restore_from_copy`]) and
-/// records a repair or a resumed restore keeps ([`VerifiedCopies::keep_in`]). `newest` is the
-/// version the records build on, `found` the App IDs those sources remove or revoke, and
-/// `picked` the earliest time picked to distrust each from (Dispatch spec 12.2, 12.8).
+/// a restore taking a backup ([`Signer::taken_records`]) and records that keep what a copy
+/// read later shows ([`VerifiedCopies::keep_in`]). `newest` is the version the records build
+/// on, `found` the App IDs those sources remove or revoke, and `picked` the earliest time
+/// picked to distrust each from (Dispatch spec 12.2, 12.8).
 ///
 /// - Each App ID found is kept for good: a tombstone, which only says the App ID is never
 ///   listed again, not that its removal is done; one the records hold apart stays apart.

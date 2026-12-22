@@ -16,7 +16,7 @@ use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::records::{
     IDENTITY_PATH, IdentityDoc, Limits, RemovedApp, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords,
 };
-use pubky_dispatch_signer::{Alert, Signer, UserConfirmed};
+use pubky_dispatch_signer::{Alert, Refusal, Signer, SignerError, Source, UserConfirmed};
 
 fn confirmed() -> UserConfirmed {
     UserConfirmed::shown_and_confirmed()
@@ -663,4 +663,161 @@ async fn test_overwrite_backup_retried_after_keeping_writes_the_same_bytes() {
     *world.homeserver.losing_path.lock().unwrap() = None;
     signer.resume().await.unwrap();
     assert!(world.backup().revoked_apps().contains(&id));
+}
+
+#[tokio::test]
+async fn test_overwrite_alarm_keeps_the_removal_the_copy_raising_it_shows() {
+    // Another body at the newest version, signed by the identity key, shows on the Homeserver
+    // and removes `a` from T1. It raises an alarm, on a restored install that still owes its
+    // own version and on one that signs. The Homeserver then serves the first body again.
+    // Once the user has cleared the alert, `a` is removed from T1 all the same (Dispatch spec
+    // 12.8).
+    for restored in [true, false] {
+        let world = World::new();
+        let (mut signer, mut memory) = world.enrolled().await;
+        let (a, b) = two_joined(&world, &mut signer).await;
+        let doc = signer.identity_doc().unwrap().unwrap();
+        drop(signer);
+        if restored {
+            memory = Arc::new(MemoryStore::new());
+            let faulty: Arc<dyn StateStore> =
+                Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(1)));
+            Signer::restore_new(world.env(faulty), world.keyring(), confirmed())
+                .await
+                .unwrap_err();
+        }
+        let removal = RemovedApp {
+            app_id: a.keys.app_id_bytes(),
+            distrust_from: START_MS - 3_600_000,
+        };
+        let mut body = doc.body().clone();
+        body.apps.retain(|app| app.app_id != removal.app_id);
+        body.removed.push(removal);
+        let other = IdentityDoc::sign(&world.key, body).unwrap();
+        let first = world.homeserver.file(IDENTITY_PATH).unwrap();
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(other.signed()).unwrap());
+        let mut signer = Signer::open(world.env(memory), world.keyring())
+            .await
+            .unwrap();
+        let _ = signer.resume().await;
+        let _ = signer.run_due().await;
+        let alarm = Alert::Equivocation {
+            source: Source::Homeserver,
+            version: doc.version(),
+        };
+        assert!(signer.alerts().contains(&alarm), "restored {restored}");
+        world.homeserver.set(IDENTITY_PATH, first);
+        signer
+            .clear_alert(&occurrence(&signer, &alarm))
+            .await
+            .unwrap();
+        signer.resume().await.unwrap();
+        signer.complete_removals().await.unwrap();
+        let held = world.dispatch.identity_doc().unwrap();
+        assert!(
+            held.body().removed.contains(&removal),
+            "restored {restored}: {:?}",
+            held.body().removed
+        );
+        assert!(held.listed_cert(&b.keys.app_id_bytes()).is_some());
+    }
+}
+
+#[tokio::test]
+async fn test_overwrite_earlier_time_of_a_removed_app_is_backed_up() {
+    // The version removing `a` from T2 is delivered, its publication failed. An older signed
+    // copy on the Homeserver removes `a` from T1, before T2. The publication that writes over
+    // that copy comes after a backup holding T1, so an install restored from the backup signs
+    // T1 into its next version (Dispatch spec 12.8; wire 3.12, 3.13).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let listing = signer.identity_doc().unwrap().unwrap();
+    let id = a.keys.app_id_bytes();
+    let removal = RemovedApp {
+        app_id: id,
+        distrust_from: START_MS - 3_600_000,
+    };
+    *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.into());
+    let _ = signer.revoke(id, None, confirmed()).await;
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let newest = signer.identity_doc().unwrap().unwrap();
+    let from = |doc: &IdentityDoc| {
+        doc.body()
+            .removed
+            .iter()
+            .find(|r| r.app_id == id)
+            .map(|r| r.distrust_from)
+    };
+    assert!(from(&newest).unwrap() > removal.distrust_from);
+    let older = older_removal_of(&world, &listing, id, removal.distrust_from);
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    signer.resume().await.unwrap();
+    assert_eq!(world.published().unwrap().hash(), newest.hash());
+    let backup = world.backup();
+    assert_eq!(backup.identity_doc().hash(), newest.hash());
+    assert_eq!(backup.pending_distrust(), [removal]);
+    drop(signer);
+    Signer::restore_new(
+        world.env(Arc::new(MemoryStore::new())),
+        world.keyring(),
+        confirmed(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        from(&world.dispatch.identity_doc().unwrap()),
+        Some(removal.distrust_from)
+    );
+}
+
+#[tokio::test]
+async fn test_overwrite_delivery_backs_up_a_revocation_asked_for_before_its_write() {
+    // A version is signed and its backup sealed, but the backup's write fails. The user then
+    // revokes `a`, from a time they pick. The backup the delivery writes holds the revocation
+    // and its time, though the version after it, which removes `a`, isn't signed yet: an
+    // install restored from that backup removes `a` (Dispatch spec 12.8; wire 3.13).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let removal = RemovedApp {
+        app_id: a.keys.app_id_bytes(),
+        distrust_from: START_MS - 3_600_000,
+    };
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+    signer.set_record_max_age(Some(60)).await.unwrap_err();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let pending = signer
+        .revoke(removal.app_id, Some(removal.distrust_from), confirmed())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(pending, SignerError::Refused(Refusal::FlowInProgress)),
+        "{pending:?}"
+    );
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.resume().await.unwrap_err();
+    let backup = world.backup();
+    assert_eq!(backup.identity_doc().body().record_max_age, Some(60));
+    assert!(backup.identity_doc().listed_cert(&removal.app_id).is_some());
+    assert!(backup.revoked_apps().contains(&removal.app_id));
+    assert_eq!(backup.pending_distrust(), [removal]);
+    drop(signer);
+    let mut restored = Signer::restore_new(
+        world.env(Arc::new(MemoryStore::new())),
+        world.keyring(),
+        confirmed(),
+    )
+    .await
+    .unwrap();
+    restored.complete_removals().await.unwrap();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert!(held.body().removed.contains(&removal));
 }

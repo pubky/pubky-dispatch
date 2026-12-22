@@ -430,9 +430,10 @@ pub enum Alert {
     },
     /// A restored recovery's version is published, removing this app from a later time than
     /// one the records hold: no version carrying the earlier time fits the cap, so the public
-    /// `identity.json` shows the later one. The records keep the earlier time, and the next
-    /// version that fits, such as one after a purge, carries it (Dispatch wire 3.13). The
-    /// host tells the user which app's earlier messages the public copy still lets stand.
+    /// `identity.json` shows the later one. The records and the backup keep the earlier time,
+    /// and the next version that fits, such as one after a purge, carries it (Dispatch wire
+    /// 3.13). The host tells the user which app's earlier messages the public copy still lets
+    /// stand.
     EarlierRemovalNotPublished {
         /// The app.
         app_id: [u8; 16],
