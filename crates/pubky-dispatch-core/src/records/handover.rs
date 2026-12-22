@@ -75,15 +75,13 @@ impl std::fmt::Debug for SignerRecords {
     }
 }
 
-/// The plaintext as it is read. A hand-over carries `identity_secret`, a backup doesn't. It is
-/// written back only to tell a member it lacks ([`read_plaintext`]), never the secret.
+/// The plaintext as it is read, but for a hand-over's `identity_secret` ([`SecretIn`]). It is
+/// written back only to tell a member it lacks ([`read_plaintext`]).
 #[derive(Serialize, Deserialize)]
 struct RecordsIn {
     v: u64,
     kind: String,
     identity: String,
-    #[serde(default, deserialize_with = "secret_text", skip_serializing)]
-    identity_secret: Option<Zeroizing<String>>,
     identity_doc: SignedDoc,
     account_created: String,
     revoked_apps: Vec<String>,
@@ -94,6 +92,14 @@ struct RecordsIn {
     prev: Option<String>,
     #[serde(default)]
     pending_distrust: Vec<RemovedApp>,
+}
+
+/// The one member only a hand-over's plaintext has. It is read apart from the others: in a
+/// backup it is a member this version doesn't read, whatever its value (Dispatch wire 3.13).
+#[derive(Deserialize)]
+struct SecretIn {
+    #[serde(default, deserialize_with = "secret_text")]
+    identity_secret: Option<Zeroizing<String>>,
 }
 
 /// The secret's text, wiped when dropped, also where a later member fails to read.
@@ -223,7 +229,8 @@ impl SignerRecords {
     /// check that failed; the text never quotes the plaintext.
     pub fn parse(json: &[u8], identity: &[u8; 32]) -> Result<Self> {
         let wire = read_plaintext(json, HANDOVER_KIND, identity)?;
-        let Some(text) = &wire.identity_secret else {
+        let secret: SecretIn = serde_json::from_slice(json).map_err(|e| at_check(1, e.into()))?;
+        let Some(text) = &secret.identity_secret else {
             return invalid("Dispatch wire 3.12 check 1: no identity_secret");
         };
         let secret =
@@ -412,7 +419,7 @@ fn read_plaintext(json: &[u8], kind: &str, identity: &[u8; 32]) -> Result<Record
     if crate::enc::pubky_key(&wire.identity).ok().as_ref() != Some(identity) {
         return invalid("Dispatch wire 3.12 check 1: another identity");
     }
-    // Only a hand-over's is read (Dispatch wire 3.13), and it is never written back here.
+    // Only a hand-over's is read (Dispatch wire 3.13), by its caller.
     if kind == HANDOVER_KIND {
         members.remove("identity_secret");
     }
@@ -1352,10 +1359,22 @@ mod tests {
                 );
             }
         }
-        // A backup holds no identity secret (Dispatch wire 3.13).
-        for secret in [Value::Null, b64(&identity().secret_bytes()).into()] {
-            let read = read_edited(true, &|v| v["identity_secret"] = secret.clone());
-            assert!(matches!(read, Err(Error::LaterVersion(_))));
+        // A backup holds no identity secret (Dispatch wire 3.13), so any value is a member this
+        // version doesn't read. A hand-over's is read: a value of another type is damage.
+        for secret in [
+            Value::Null,
+            1.into(),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            b64(&identity().secret_bytes()).into(),
+        ] {
+            let edit = |v: &mut Value| v["identity_secret"] = secret.clone();
+            let read = read_edited(true, &edit);
+            assert!(matches!(read, Err(Error::LaterVersion(_))), "{read:?}");
+            if !secret.is_string() {
+                let read = read_edited(false, &edit);
+                assert!(matches!(read, Err(Error::Invalid(_))), "{read:?}");
+            }
         }
     }
 
