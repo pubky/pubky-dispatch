@@ -633,10 +633,12 @@ async fn finished_under_an_earlier_key(world: &World, files_left: bool) -> FlowR
     let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
     let mut new = Signer::create(env, world.keyring(&alice)?, ORIGIN).await?;
     for _ in 0..2 {
+        let enrollments = world.enrollments_sent();
         assert_eq!(
             Box::pin(new.resume()).await,
             Err(Refusal::FirstAccountPresent.into())
         );
+        assert_eq!(world.enrollments_sent(), enrollments);
         assert_eq!(new.status(), SignerStatus::FirstAccountPresent);
         assert_eq!(new.identity_doc()?, None);
         let held = Box::pin(pending.resume()).await;
@@ -648,6 +650,16 @@ async fn finished_under_an_earlier_key(world: &World, files_left: bool) -> FlowR
     let next = other.identity_doc()?.ok_or("missing second version")?;
     assert_eq!(next.version(), served.version() + 1);
     assert_eq!(next.inbox().service_key, served.inbox().service_key);
+    // The restore bound to the pending creation can't check the service any more.
+    let survey = Box::pin(pending.survey_first_enrollment_restore(ORIGIN)).await;
+    let stop = Refusal::KeyRecovery(KeyRecoveryStop::NotServing);
+    assert_eq!(survey.err(), Some(stop.into()));
+    if files_left {
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        let restored = Box::pin(pending.restore(confirmed)).await?;
+        assert_eq!(restored.body().signer, pending.install_id());
+        assert_eq!(pending.status(), SignerStatus::Signing);
+    }
     Ok(())
 }
 

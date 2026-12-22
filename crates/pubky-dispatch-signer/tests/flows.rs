@@ -588,12 +588,129 @@ async fn test_first_setup_finds_a_finished_account_by_the_document_its_service_h
     );
     assert_eq!(signer.status(), SignerStatus::Enrolling);
     *paths.lock().unwrap() = vec!["/apps"];
+    // An enrollment sent to the finished account would fail.
+    world
+        .dispatch
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/enroll".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
     assert_eq!(
         signer.resume().await,
         Err(Refusal::FirstAccountPresent.into())
     );
     assert_eq!(signer.status(), SignerStatus::FirstAccountPresent);
     assert_eq!(world.sent_docs().len(), sent);
+}
+
+#[tokio::test]
+async fn test_first_setup_goes_on_after_a_document_read_before_its_account_was_created() {
+    use pubky_dispatch_client::transport::{MockTransport, Response};
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    // An intermediary kept the answer to a public read of the account erased since.
+    let world = World::new();
+    drop(world.enrolled().await);
+    let client = world.signer_client(None);
+    client.public_identity_unpinned().await.unwrap();
+    let read = world.transport.requests().pop().unwrap();
+    let kept = world.dispatch.handle(&read).unwrap();
+    world.create_after_erasure().await;
+    for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+        world.homeserver.files.lock().unwrap().remove(path);
+    }
+    let in_the_way = Arc::new(std::sync::Mutex::new(true));
+    let mut env = world.env(Arc::new(MemoryStore::new()));
+    let (dispatch, replaces) = (Arc::clone(&world.dispatch), Arc::clone(&in_the_way));
+    env.transport = Arc::new(MockTransport::with_handler(move |request| {
+        let asked = |path| request.method == "GET" && request.path_and_query.ends_with(path);
+        let replaces = *replaces.lock().unwrap();
+        if replaces && asked("/identity") {
+            return Ok(kept.clone());
+        }
+        if replaces && asked("/apps") {
+            return Ok(Response {
+                status: 502,
+                headers: Vec::new(),
+                body: Vec::new(),
+            });
+        }
+        dispatch.handle(request)
+    }));
+    let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            signer.resume().await,
+            Err(SignerError::Dispatch(ClientError::BadServiceSignature {
+                status: 502
+            }))
+        );
+        assert_eq!(signer.status(), SignerStatus::Enrolling);
+        assert!(signer.alerts().is_empty());
+        assert!(world.dispatch.identity_doc().is_none());
+    }
+    *in_the_way.lock().unwrap() = false;
+    signer.resume().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert_eq!(world.published().unwrap().version(), 1);
+}
+
+#[tokio::test]
+async fn test_backup_of_an_account_created_later_stops_the_install_of_the_erased_one() {
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    // The install of the erased account still has a version to deliver, above every version of
+    // the account created since.
+    let world = World::new();
+    let (mut old, _) = world.enrolled().await;
+    old.set_record_max_age(Some(3600)).await.unwrap();
+    let erased = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+    old.set_record_max_age(Some(7200)).await.unwrap_err();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    world.create_after_erasure().await;
+    for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+        world.homeserver.files.lock().unwrap().remove(path);
+    }
+    let store = Arc::new(MemoryStore::new());
+    let mut new = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    new.resume().await.unwrap();
+    let install = new.install_id();
+    let written = world.homeserver.file(SIGNER_BACKUP_PATH);
+    assert_eq!(world.backup().identity_doc().version(), 1);
+    assert_eq!(old.resume().await, Err(SignerError::NotNamed { install }));
+    assert_eq!(old.status(), SignerStatus::ManagedBy { install });
+    assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH), written);
+    // The erased account's backup, there again, doesn't stop the install that signs.
+    world.homeserver.set(SIGNER_BACKUP_PATH, erased);
+    new.set_record_max_age(Some(3600)).await.unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    assert!(new.alerts().is_empty());
+    let mine = new.identity_doc().unwrap().unwrap();
+    assert_eq!(world.backup().identity_doc().hash(), mine.hash());
+}
+
+#[tokio::test]
+async fn test_first_version_backup_written_only_with_the_second_was_never_missing() {
+    // Its first version won at an account another install created, so its backup is written
+    // after it. Until then none was there.
+    let world = World::new();
+    world.create_staged_account().await;
+    let store = Arc::new(MemoryStore::new());
+    let mut signer = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+    signer.resume().await.unwrap();
+    assert_eq!(signer.alerts(), [Alert::BackupNotWritten]);
+    signer.set_record_max_age(Some(3600)).await.unwrap_err();
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    signer.resume().await.unwrap();
+    assert!(signer.alerts().is_empty(), "{:?}", signer.alerts());
+    assert_eq!(world.backup().identity_doc().version(), 2);
 }
 
 /// The next answer to a delivery is signed with a key the signer doesn't know.

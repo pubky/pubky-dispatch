@@ -2051,31 +2051,29 @@ impl Signer {
         if matches!(waits, Ok(false)) || self.set_up_at_homeserver().await? {
             return Ok(false);
         }
+        // After a service key change an account is answered under the key its document names,
+        // and one that has none under the earlier key until an enrollment moves it to the key
+        // discovery showed (Dispatch wire 3.7, 7.3 Table 3). So an answer that key didn't sign
+        // shows nothing by itself: the account is finished where the service holds a document
+        // of it. The public read may come from a cache, and one made before this account was
+        // created is about an earlier account of the identity (Dispatch wire 7.1).
         let unsigned = waits.as_ref().is_err_and(is_unsigned);
         if !unsigned {
             waits?;
+        } else if client
+            .public_identity_unpinned()
+            .await
+            .is_ok_and(|public| public.server_time_ms() >= created)
+        {
+            return Ok(false);
         }
         let intent = EnrollmentIntent::Existing { created };
         let enrollment = self.sign_first_enrollment(origin, random_bytes()?, policy, intent)?;
         let answer = Box::pin(client.enroll(&enrollment)).await?;
         check_discovered_key(&answer, account.service_key)?;
-        // After a service key change an account is answered under the key its document names,
-        // and one that has none under the earlier key until this enrollment, which moves it to
-        // the key discovery showed (Dispatch wire 3.7, 7.3 Table 3). Read again, only that one
-        // answers under it. An answer it still didn't sign shows nothing by itself: the account
-        // is finished where the service holds a document of it.
-        if unsigned {
-            match waits_for_a_first_version(&client).await {
-                Ok(true) => {}
-                Ok(false) => return Ok(false),
-                Err(error) if is_unsigned(&error) => {
-                    return match client.public_identity_unpinned().await {
-                        Ok(_) => Ok(false),
-                        Err(_) => Err(error),
-                    };
-                }
-                Err(error) => return Err(error),
-            }
+        // Read again, an account that waits for its first version now answers under that key.
+        if unsigned && !waits_for_a_first_version(&client).await? {
+            return Ok(false);
         }
         self.sign_first_version(&enrollment, answer).await?;
         Ok(true)
@@ -2351,7 +2349,10 @@ impl Signer {
                 self.dispatch_at_mark().await?;
                 // The backup of a first version that raced another install's is written only
                 // now: none was there to go missing.
-                let first = self.state.backup_owed && self.state.signed_through == 1;
+                let first = self.state.backup_owed
+                    && self.state.newest_doc()?.is_some_and(|mark| {
+                        mark.version() == 1 && mark.body().signer == self.state.install
+                    });
                 Ok(((!first).then_some(Alert::BackupMissing), None))
             }
             None => Ok((None, None)),
