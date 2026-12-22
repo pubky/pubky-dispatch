@@ -522,12 +522,12 @@ failure_kinds! {
         /// There is no ordinary recovery that the holder can stop before its version is signed
         /// (Dispatch spec 12.8). What to do: [signer host guide, 2.13 Backup and restore](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
         NoPendingKeyRecovery,
-        /// The original first creation cannot be restarted under the same absent account
+        /// The original first creation expired and can't be replaced under the same account
         /// binding (Dispatch account binding 3). What to do: [signer host guide, 2.1 First set-up
         /// and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstEnrollmentUnavailable,
-        /// Setup waits at the saved first step until the user addresses its alert (Dispatch
-        /// account binding 3). What to do: [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
+        /// The identity was set up elsewhere while this install's signed first creation was
+        /// pending (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstEnrollmentHeld,
         /// First discovery found an account or its mark before this install signed a creation
         /// (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1
@@ -624,8 +624,9 @@ failure_kinds! {
     /// The signer alert behind an alarm or a held claim. Its details are in signer status
     /// (Dispatch spec 4.3).
     pub enum AlertKind for Alert {
-        /// First setup is paused at its original step (Dispatch account binding 3).
-        FirstEnrollmentHeld { .. },
+        /// The identity was set up elsewhere while this install's signed first creation was
+        /// pending (Dispatch account binding 3).
+        FirstEnrollmentHeld,
         /// A copy of `identity.json` older than the newest one a service accepted from this
         /// signer: a rollback (Dispatch spec 4.3, Dispatch wire 3.3).
         Rollback { .. },
@@ -2422,15 +2423,10 @@ mod tests {
     #[test]
     fn test_error_alarm() {
         use AlertKind as K;
-        use pubky_dispatch_signer::{FirstEnrollmentStop, RenewalSkip};
+        use pubky_dispatch_signer::RenewalSkip;
         let app_id = ID;
         for (alert, expected) in [
-            (
-                Alert::FirstEnrollmentHeld {
-                    reason: FirstEnrollmentStop::Expired,
-                },
-                K::FirstEnrollmentHeld,
-            ),
+            (Alert::FirstEnrollmentHeld, K::FirstEnrollmentHeld),
             (rollback(), K::Rollback),
             (equivocation(), K::Equivocation),
             (

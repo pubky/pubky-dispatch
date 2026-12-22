@@ -7,7 +7,7 @@
 
 use crate::signer::SignerRef;
 use crate::{Signer, SignerFfiError};
-use pubky_dispatch_signer::{Alert, AlertOccurrence, FirstEnrollmentStop, RenewalSkip, Source};
+use pubky_dispatch_signer::{Alert, AlertOccurrence, RenewalSkip, Source};
 use std::{fmt, sync::Arc};
 
 /// Where the signer saw a copy of `identity.json` (Dispatch spec 4.3).
@@ -85,55 +85,12 @@ impl From<&RenewalSkip> for RenewalSkipFacts {
     }
 }
 
-/// Why the original first enrollment is waiting for the host (Dispatch account binding 3).
-#[derive(PartialEq, Eq, uniffi::Enum)]
-pub enum FirstEnrollmentStopFacts {
-    /// The original service authenticated the expiry of the signed creation's observation
-    /// (Dispatch account binding 3).
-    Expired,
-    /// The original service authenticated a change to the signed creation's account binding
-    /// (Dispatch account binding 3).
-    Changed,
-    /// The service refused this request with a code requiring action before retry
-    /// (Dispatch account binding 3).
-    Refused {
-        /// The refusal code's wire spelling (Dispatch spec 6.4).
-        code: String,
-    },
-    /// No usable answer establishes what happened to the original setup (Dispatch account binding 3).
-    Unconfirmed,
-    /// The reason is unknown to these bindings (Dispatch account binding 3).
-    Unknown,
-}
-
-impl fmt::Debug for FirstEnrollmentStopFacts {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("FirstEnrollmentStopFacts(..)")
-    }
-}
-
-impl From<FirstEnrollmentStop> for FirstEnrollmentStopFacts {
-    fn from(reason: FirstEnrollmentStop) -> Self {
-        match reason {
-            FirstEnrollmentStop::Expired => Self::Expired,
-            FirstEnrollmentStop::Changed => Self::Changed,
-            FirstEnrollmentStop::Refused(code) => Self::Refused {
-                code: code.as_str().to_owned(),
-            },
-            FirstEnrollmentStop::Unconfirmed => Self::Unconfirmed,
-            _ => Self::Unknown,
-        }
-    }
-}
-
 /// The facts an alert carries (Dispatch spec 4.3).
 #[derive(PartialEq, Eq, uniffi::Enum)]
 pub enum AlertFacts {
-    /// First setup is paused at its original step (Dispatch account binding 3).
-    FirstEnrollmentHeld {
-        /// Why the original first enrollment is waiting (Dispatch account binding 3).
-        reason: FirstEnrollmentStopFacts,
-    },
+    /// The identity was set up elsewhere while this install's signed first creation was
+    /// pending (Dispatch account binding 3).
+    FirstEnrollmentHeld,
     /// A copy of `identity.json` is older than the newest one a service accepted from this signer
     /// (Dispatch spec 4.3, Dispatch wire 3.3).
     Rollback {
@@ -366,9 +323,7 @@ impl fmt::Debug for AlertFacts {
 impl From<&Alert> for AlertFacts {
     fn from(alert: &Alert) -> Self {
         match alert {
-            Alert::FirstEnrollmentHeld { reason } => Self::FirstEnrollmentHeld {
-                reason: (*reason).into(),
-            },
+            Alert::FirstEnrollmentHeld => Self::FirstEnrollmentHeld,
             Alert::Rollback {
                 source,
                 version,
@@ -603,7 +558,6 @@ impl SeenAlert {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pubky_dispatch_core::http::ErrorCode;
 
     #[test]
     fn test_alerts_facts() {
@@ -615,14 +569,7 @@ mod tests {
         let answered = [0x78; 32];
         let origin = "https://service.example";
         for (native, expected) in [
-            (
-                A::FirstEnrollmentHeld {
-                    reason: FirstEnrollmentStop::Changed,
-                },
-                F::FirstEnrollmentHeld {
-                    reason: FirstEnrollmentStopFacts::Changed,
-                },
-            ),
+            (A::FirstEnrollmentHeld, F::FirstEnrollmentHeld),
             (
                 A::Rollback {
                     source: Source::Homeserver,
@@ -935,25 +882,6 @@ mod tests {
             ),
         ] {
             assert_eq!(RenewalSkipFacts::from(&native), expected);
-        }
-    }
-
-    #[test]
-    fn test_alerts_first_enrollment_stop() {
-        use FirstEnrollmentStop as R;
-        use FirstEnrollmentStopFacts as F;
-        for (native, expected) in [
-            (R::Expired, F::Expired),
-            (R::Changed, F::Changed),
-            (
-                R::Refused(ErrorCode::PermissionMissing),
-                F::Refused {
-                    code: "permission_missing".into(),
-                },
-            ),
-            (R::Unconfirmed, F::Unconfirmed),
-        ] {
-            assert_eq!(FirstEnrollmentStopFacts::from(native), expected);
         }
     }
 

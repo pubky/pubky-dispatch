@@ -161,19 +161,19 @@ mod tests {
     use pubky_dispatch_core::keys::IdentityKey;
 
     #[tokio::test]
-    async fn test_expired_first_enrollment_restart_scripted() {
-        check_first_enrollment_restart(Backend::Scripted).await;
+    async fn test_expired_first_enrollment_scripted() {
+        check_expired_first_enrollment(Backend::Scripted).await;
     }
 
     #[tokio::test]
-    async fn test_expired_first_enrollment_restart_service() {
-        check_first_enrollment_restart(Backend::Service).await;
+    async fn test_expired_first_enrollment_service() {
+        check_expired_first_enrollment(Backend::Service).await;
     }
 
-    async fn check_first_enrollment_restart(backend: Backend) {
+    async fn check_expired_first_enrollment(backend: Backend) {
         for applied in [false, true] {
             let result = Box::pin(crate::run_here(backend, async |world: &World| {
-                Box::pin(first_enrollment_restart(world, applied)).await
+                Box::pin(expired_first_enrollment(world, applied)).await
             }))
             .await;
             assert!(
@@ -183,10 +183,9 @@ mod tests {
         }
     }
 
-    async fn first_enrollment_restart(world: &World, applied: bool) -> FlowResult {
+    async fn expired_first_enrollment(world: &World, applied: bool) -> FlowResult {
         use pubky_dispatch_client::ClientError;
-        use pubky_dispatch_core::http::ErrorCode;
-        use pubky_dispatch_signer::{SignerError, SignerStatus, UserConfirmed};
+        use pubky_dispatch_signer::{SignerError, SignerStatus};
 
         let alice = world.identity("alice")?;
         world.add_dispatch(ORIGIN, &[&alice]).await?;
@@ -203,37 +202,20 @@ mod tests {
         drop(signer);
         world.advance_ms(301_000);
         let mut signer = Signer::open(env.clone(), world.keyring(&alice)?).await?;
+        assert_eq!(signer.first_enrollment_origin()?, Some(ORIGIN));
         if !applied {
-            assert!(
-                matches!(signer.resume().await, Err(SignerError::Dispatch(ClientError::Dispatch {
-                code: ErrorCode::Conflict, current, ..
-            })) if current == json!({ "binding": "expired" }))
-            );
-            assert_eq!(world.enrollments_sent(), 1);
-            // Let the exact retry reach the service, then interrupt the newly authorized
-            // creation before its first send completes (Dispatch account binding 3).
+            // The expired creation reaches the service, then the new one doesn't: the next
+            // call sends that one again (Dispatch account binding 3).
             world.unreachable_after("POST", "/v1/enroll", 1);
-        }
-        let origin = signer
-            .first_enrollment_origin()?
-            .ok_or("the original service is missing after restart")?
-            .to_owned();
-        assert_eq!(origin, ORIGIN);
-        let restarted = signer
-            .restart_first_enrollment(&origin, UserConfirmed::shown_and_confirmed())
-            .await;
-        if applied {
-            restarted?;
-        } else {
             assert!(matches!(
-                restarted,
+                signer.resume().await,
                 Err(SignerError::Dispatch(ClientError::Transport(_)))
             ));
             assert_eq!(world.enrollments_sent(), 2);
             drop(signer);
             signer = Signer::open(env, world.keyring(&alice)?).await?;
-            signer.resume().await?;
         }
+        signer.resume().await?;
         let doc = signer
             .identity_doc()?
             .ok_or("the first document is missing")?;
@@ -308,8 +290,7 @@ mod tests {
 
     async fn signed_first_creation_changed(world: &World) -> FlowResult {
         use pubky_dispatch_client::ClientError;
-        use pubky_dispatch_core::http::ErrorCode;
-        use pubky_dispatch_signer::{Refusal, SignerError, SignerStatus, UserConfirmed};
+        use pubky_dispatch_signer::{Refusal, SignerError, SignerStatus};
 
         let alice = world.identity("alice")?;
         world.add_dispatch(ORIGIN, &[&alice]).await?;
@@ -325,26 +306,8 @@ mod tests {
         let other = enroll(world, &alice, ORIGIN).await?;
         let original = other.identity_doc()?.ok_or("missing current document")?;
         let mut first = Signer::open(env.clone(), world.keyring(&alice)?).await?;
-        assert!(
-            matches!(first.resume().await, Err(SignerError::Dispatch(ClientError::Dispatch {
-            code: ErrorCode::Conflict, current, ..
-        })) if current == json!({ "binding": "changed" }))
-        );
+        assert!(first.resume().await.is_err());
         assert_eq!(first.status(), SignerStatus::FirstEnrollmentHeld);
-        assert!(
-            first
-                .alerts()
-                .contains(&pubky_dispatch_signer::Alert::FirstEnrollmentHeld {
-                    reason: pubky_dispatch_signer::FirstEnrollmentStop::Changed
-                })
-        );
-        assert_eq!(
-            first
-                .restore(UserConfirmed::shown_and_confirmed())
-                .await
-                .unwrap_err(),
-            Refusal::FlowInProgress.into()
-        );
         drop(first);
         damage_first_state(&store, &alice)?;
         assert!(matches!(
@@ -429,12 +392,6 @@ mod tests {
         assert_eq!(
             signer.resume().await,
             Err(Refusal::FirstAccountPresent.into())
-        );
-        assert_eq!(
-            signer
-                .restart_first_enrollment(ORIGIN, UserConfirmed::shown_and_confirmed())
-                .await,
-            Err(Refusal::FirstEnrollmentUnavailable.into())
         );
         assert_eq!(world.requests_sent(), requests);
 

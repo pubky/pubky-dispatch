@@ -100,10 +100,10 @@ async fn repair_first_origin(world: &World, retained_alarm: bool) -> FlowResult 
         .files()
         .file(id, SIGNER_BACKUP_PATH)
         .ok_or("missing current backup")?;
-    assert!(matches!(
+    assert_eq!(
         Box::pin(signer.resume()).await,
-        Err(SignerError::Dispatch(_))
-    ));
+        Err(Refusal::FirstEnrollmentHeld.into())
+    );
     assert_eq!(signer.status(), SignerStatus::FirstEnrollmentHeld);
     let mut alerts = signer.alerts().to_vec();
     drop(signer);
@@ -230,9 +230,7 @@ async fn resolve_first_alarm(
     let before = world.enrollments_sent();
     let mut signer = Box::pin(Signer::open(env.clone(), key()?)).await?;
     let install = signer.install_id();
-    let first_hold = Alert::FirstEnrollmentHeld {
-        reason: pubky_dispatch_signer::FirstEnrollmentStop::Changed,
-    };
+    let first_hold = Alert::FirstEnrollmentHeld;
     assert!(signer.alerts().contains(&first_hold));
     let acknowledged = Box::pin(signer.clear_alert(&occurrence(&signer, alarm))).await;
     drop(signer);
@@ -332,12 +330,15 @@ async fn resolve_first_alarm(
 }
 
 async fn check_changed_creation(backend: Backend) {
-    for backup in [true, false] {
+    for (backup, expired) in [(true, false), (false, false), (true, true)] {
         let result = Box::pin(crate::run_here(backend, async |world: &World| {
-            Box::pin(restore_changed_creation(world, backup)).await
+            Box::pin(restore_changed_creation(world, backup, expired)).await
         }))
         .await;
-        assert!(matches!(result, Ok(Some(_))), "backup {backup}: {result:?}");
+        assert!(
+            matches!(result, Ok(Some(_))),
+            "backup {backup}, expired {expired}: {result:?}"
+        );
     }
     let result = Box::pin(crate::run_here(backend, restore_original_receipt)).await;
     assert!(
@@ -346,7 +347,7 @@ async fn check_changed_creation(backend: Backend) {
     );
 }
 
-async fn restore_changed_creation(world: &World, backup: bool) -> FlowResult {
+async fn restore_changed_creation(world: &World, backup: bool, expired: bool) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let store = Arc::new(MemoryStore::new());
@@ -368,6 +369,9 @@ async fn restore_changed_creation(world: &World, backup: bool) -> FlowResult {
     drop(first);
 
     let mut other = enroll(world, &alice, ORIGIN).await?;
+    if expired {
+        world.advance_ms(301_000);
+    }
     let mut first = Signer::open(env.clone(), world.keyring(&alice)?).await?;
     let old = first.survey_first_enrollment_restore(ORIGIN).await?;
     let mut predecessor = other.set_record_max_age(Some(3600)).await?;
