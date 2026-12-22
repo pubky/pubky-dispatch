@@ -312,6 +312,9 @@ struct Read {
     /// This page reached the end of the feed with the restore's checks to finish (`rpage`),
     /// taken once the page's commit is done.
     restore_paged: bool,
+    /// The pause a registration of this page sets, in the page's commit, taken once it is
+    /// done (Dispatch spec 3.6).
+    pause: Option<super::Pause>,
 }
 
 /// How a page of the feed ended, when the read didn't stop on it.
@@ -341,6 +344,7 @@ impl Read {
             restore_cursor: None,
             kept_keys: BTreeMap::new(),
             restore_paged: false,
+            pause: None,
         }
     }
 
@@ -429,8 +433,9 @@ impl App {
     ///
     /// # Errors
     ///
-    /// [`Refusal::Stopped`] or [`Refusal::Left`] for a stopped or departed app; an alarm the
-    /// read raised; [`AppError::NotAnsweringAsAccount`] while the account may be erased
+    /// [`Refusal::Stopped`], [`Refusal::Left`] or [`Refusal::Paused`] for a stopped, departed
+    /// or paused app (the read that pauses it returns a report, stopped); an alarm the read
+    /// raised; [`AppError::NotAnsweringAsAccount`] while the account may be erased
     /// (Dispatch spec 12.7); a kept batch whose record doesn't read
     /// ([`crate::error::StoreError::Corrupt`]), at every read until the store is repaired or
     /// restored; a failed call or commit, after which nothing past the last commit counts
@@ -439,6 +444,7 @@ impl App {
         Box::pin(async move {
             self.last_collection_read = None;
             self.ready_local().await?;
+            let paused = self.state.pause.is_some();
             // Local age selection runs even when an alarm forbids intake or callbacks.
             self.bound_unverified().await?;
             self.reopen_failures = 0;
@@ -461,7 +467,17 @@ impl App {
             if result.is_err() {
                 self.reload = true;
             }
-            let mut report = result?;
+            let mut report = match result {
+                // A write of this read found the app left behind: the read stopped there,
+                // and the report and the memory show what the store holds.
+                Err(error)
+                    if !paused && matches!(error.unkept(), AppError::Refused(Refusal::Paused)) =>
+                {
+                    self.ready_local().await?;
+                    self.paused_report()
+                }
+                result => result?,
+            };
             if let Some(notice) = self.awaiting_keys_notice() {
                 self.events.push(notice);
             }
@@ -475,6 +491,14 @@ impl App {
             Ok(report)
         })
         .await
+    }
+
+    /// The report of the read that paused the app.
+    fn paused_report(&mut self) -> ReceiveReport {
+        ReceiveReport {
+            held_cursor: self.held_cursor_read.take(),
+            ..self.stopped_report()
+        }
     }
 
     /// A failed read discards wait observations made on that pass. The next read asks
@@ -525,9 +549,6 @@ impl App {
         // Where a wait for the feed starts once this read is done ([`App::feed_wait`]): set
         // again by a read that gets that far.
         self.next_wait = super::wait::NextWait::Cursor;
-        if matches!(self.state.alarm, Some(Alarm::Compromise { .. })) {
-            self.leave_on_compromise().await;
-        }
         self.refuse_when_halted()?;
         // Retained obligations constrain every callback and shared view used below.
         // Refuse a corrupt owner set before any upkeep can change those views.
@@ -933,6 +954,10 @@ impl App {
         // The walk is over: what isn't in feed order reaches only a protocol told through
         // everything the reads covered (`order` module).
         self.walk = None;
+        // A registration of the feed paused the app: the read ends there (Dispatch spec 3.6).
+        if self.state.pause.is_some() {
+            return Ok(self.paused_report());
+        }
         // A member change the read after a load took whose item the walk didn't meet, once
         // the feed's end is reached.
         if !report.more && !report.stopped {
@@ -1460,8 +1485,8 @@ impl App {
             self.step_told(through, &none, &none);
         }
         // A page processed to its end that reaches the end of the feed, read once the
-        // restore's key check closed the registrations it asks about: every registration it
-        // asks about lies before the end and is judged, and the chain decided the continuity
+        // restore's key check closed the registrations it takes as its own: every one of them
+        // lies before the end and was met, and the chain decided the continuity
         // from the backup's position, which only a page with more to follow defers (Dispatch
         // spec 8.3, 12.4 step 2.4).
         if self.state.restore_page_owed
@@ -1469,14 +1494,25 @@ impl App {
             && list_through.is_none()
             && budget_through.is_none()
             && !page.more
-            && self.restore_key_closed()
+            && !self.restore_key_open()
         {
             read.tx.delete(key::RESTORE_PAGE)?;
             read.restore_paged = true;
+            // What it took as the app's own is told once, now that its feed item gave the
+            // time (Dispatch spec 3.6).
+            if let Some((n, at_ms)) = self.first_taken() {
+                self.keep_duty(
+                    &mut read.tx,
+                    super::events::Duty::RegisteredElsewhere { n, at_ms },
+                )?;
+            }
         }
         let epoch_rose = read.epoch_rose;
         *blocked = read.blocked;
         self.end_page(read).await?;
+        if self.state.pause.is_some() {
+            return Ok(None);
+        }
         if epoch_rose && self.state.alarm.is_none() {
             self.fetch_key_parts().await?;
         }
@@ -1523,6 +1559,9 @@ impl App {
         }
         if read.restore_paged {
             self.state.restore_page_owed = false;
+        }
+        if let Some(pause) = read.pause {
+            self.take_pause(pause);
         }
         Ok(())
     }
@@ -2394,6 +2433,9 @@ impl App {
         // brought one; a retry of an entry stored locally may come before it, and reads
         // one, so an effect is never kept while the service can't be reached.
         self.fresh_service_time().await?;
+        // Before the effect is kept, which says it may have been sent.
+        self.commit_before_look(read).await?;
+        self.check_own_key().await?;
         let batch = self.sign_ops(effect.ops, cursor_to)?;
         let pending = PendingEffect {
             body: batch.body().to_vec(),
@@ -3268,6 +3310,16 @@ impl App {
         self.put_told(&mut read.tx)?;
         let tx = std::mem::replace(&mut read.tx, self.tx()?);
         self.commit(tx).await
+    }
+
+    /// Before a write made while the read's writes are open, when it is the one that looks at
+    /// the app's own entry ([`App::check_own_key`]): commit them first. A look that pauses
+    /// the app ends the read there, and what the read reported before it is kept.
+    async fn commit_before_look(&mut self, read: &mut Read) -> Result<(), AppError> {
+        if self.own_key_unchecked() {
+            self.commit_read(read).await?;
+        }
+        Ok(())
     }
 
     fn effect_refused(
@@ -4328,18 +4380,15 @@ impl App {
                 .await?;
                 match &body.kind {
                     OpKind::ReceiveKeyPut { record } if body.app_id == Some(me) => {
-                        match self.own_registration(
-                            item.seq,
-                            envelope.server_time,
-                            record,
-                            &mut read.tx,
-                        )? {
+                        match self
+                            .own_registration(item.seq, envelope.server_time, record, &mut read.tx)
+                            .await?
+                        {
                             RegistrationStep::Continue => Ok(Step::Pass),
                             RegistrationStep::Stop => Ok(Step::Stop),
-                            RegistrationStep::Compromise(alarm) => {
-                                let error = self.raise(alarm).await;
-                                self.leave_on_compromise().await;
-                                Err(error)
+                            RegistrationStep::Pause(pause) => {
+                                read.pause = Some(pause);
+                                Ok(Step::Stop)
                             }
                         }
                     }
@@ -4348,6 +4397,8 @@ impl App {
                     {
                         // Fetched before the cursor passes the part (Dispatch spec 3.5). A
                         // part stored after the full-bundle request answers it.
+                        // The fetch may ask for a full bundle, a write.
+                        self.commit_before_look(read).await?;
                         self.part_stored(envelope.server_time);
                         self.fetch_key_parts().await?;
                         Ok(Step::Pass)

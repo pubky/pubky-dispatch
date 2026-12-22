@@ -716,7 +716,7 @@ async fn test_receive_context_claim_goes_in_the_effect_and_is_checked() {
 async fn test_receive_context_attempt_refused_in_reconcile_mode() {
     let w = World::new();
     let protocol = ApiProtocol::new(Mode::Attempt);
-    let app = join(&w, &protocol, "wallet").await;
+    let mut app = join(&w, &protocol, "wallet").await;
     let backup = app.backup().await.unwrap();
     drop(app);
     let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
@@ -1160,7 +1160,7 @@ async fn test_record_op_and_key_fetch_refuse_a_stopped_app() {
 #[tokio::test]
 async fn test_submit_batch_refuses_an_attempt_in_reconcile_mode() {
     let w = World::new();
-    let app = join(&w, &ApiProtocol::new(Mode::Plain), "wallet").await;
+    let mut app = join(&w, &ApiProtocol::new(Mode::Plain), "wallet").await;
     let backup = app.backup().await.unwrap();
     let mut app = App::restore(
         w.env_on(Arc::new(MemoryStore::new())),
@@ -5158,7 +5158,7 @@ async fn release_held(app: &mut App, protocol: &str) {
 async fn test_backup_outbox_restore_holds_a_queued_message_until_released() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     shop.invite(&p.alice.identity().public()).await.unwrap();
@@ -5249,7 +5249,7 @@ fn undelivered_once(events: &[AppEvent], msg_id: &str, resend: bool) -> bool {
 async fn test_backup_outbox_past_the_window_gives_the_delivery_up() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     shop.invite(&p.alice.identity().public()).await.unwrap();
@@ -5838,6 +5838,8 @@ async fn test_send_first_attempt_succeeds_without_fresh_service_time() {
     .await
     .unwrap();
     assert!(loaded.time_fresh_at.is_none());
+    // Its own entry was looked at already (Dispatch spec 3.6): only the time is left to ask.
+    loaded.own_key_checked = true;
     p.alice.dispatch().fail_next(Fault::Unreachable {
         path: String::new(),
         after: 0,
@@ -5961,7 +5963,7 @@ async fn test_send_held_before_first_attempt_gets_full_replay_window_from_first_
 async fn test_outbox_first_send_preserves_existing_restored_replay_deadline() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let msg_id = signed.msg_id().to_owned();
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
@@ -6418,7 +6420,7 @@ async fn test_backup_outbox_restored_in_time_and_tried_past_the_window_isnt_sent
 async fn test_backup_outbox_window_holds_on_a_device_clock_behind() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     shop.invite(&p.alice.identity().public()).await.unwrap();
@@ -6443,7 +6445,7 @@ async fn test_backup_outbox_window_holds_on_a_device_clock_behind() {
 async fn tried_at_the_deadline(offset: i64) -> bool {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     shop.invite(&p.alice.identity().public()).await.unwrap();
@@ -6471,7 +6473,7 @@ async fn test_backup_replay_deadline_is_checked_after_recipient_preparation() {
     for elapsed in [1, 2] {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+        let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
         let backup = wallet.backup().await.unwrap();
         drop(wallet);
         shop.invite(&p.alice.identity().public()).await.unwrap();
@@ -6534,7 +6536,7 @@ async fn test_backup_replay_deadline_is_checked_before_timestamp_retry() {
     for elapsed in [1, 2] {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+        let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
         let backup = wallet.backup().await.unwrap();
         drop(wallet);
         shop.invite(&p.alice.identity().public()).await.unwrap();
@@ -6601,7 +6603,7 @@ async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_de
     for elapsed in [1, 2] {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+        let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
         let backup = wallet.backup().await.unwrap();
         drop(wallet);
         shop.invite(&p.alice.identity().public()).await.unwrap();
@@ -6678,7 +6680,7 @@ async fn test_backup_replay_waits_after_a_clock_jump_and_reopens_with_a_fresh_sa
 
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     shop.invite(&p.alice.identity().public()).await.unwrap();
@@ -6734,10 +6736,10 @@ async fn test_backup_replay_waits_after_a_clock_jump_and_reopens_with_a_fresh_sa
 async fn test_backup_outbox_deadline_survives_a_later_backup() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
-    let first = restored_wallet(&p, &protocol, &backup).await;
+    let mut first = restored_wallet(&p, &protocol, &backup).await;
     let deadline = first
         .outbox_record(signed.msg_id())
         .await
@@ -6769,7 +6771,7 @@ async fn test_backup_outbox_deadline_survives_a_later_backup() {
 async fn test_backup_outbox_resend_after_its_deadline_is_given_up() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let alice = p.alice.identity().public();
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
@@ -7053,7 +7055,7 @@ async fn wallet_with_queued_notes(
 async fn test_backup_outbox_restore_in_place_holds_a_full_outbox() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, store, backup, queued) = wallet_with_queued_notes(&p, &protocol, 260).await;
+    let (mut wallet, store, backup, queued) = wallet_with_queued_notes(&p, &protocol, 260).await;
     assert!(
         !wallet.backup().await.unwrap().outbox_left_out.is_empty(),
         "more than a backup carries"
@@ -8573,7 +8575,7 @@ async fn test_restore_hold_is_separate_from_host_hold() {
 async fn test_restore_hold_survives_backup_apart_from_host_hold() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let alice = p.alice.identity().public();
     let msg_id = signed.msg_id().to_owned();
     let first_backup = wallet.backup().await.unwrap();
@@ -9432,7 +9434,7 @@ async fn test_backup_outbox_restore_in_place_keeps_the_earliest_deadline_of_both
     let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
     let first = wallet.backup().await.unwrap();
     drop(wallet);
-    let other = restored_wallet(&p, &protocol, &first).await;
+    let mut other = restored_wallet(&p, &protocol, &first).await;
     let earliest = other
         .outbox_record(&msg_id)
         .await
@@ -9464,7 +9466,7 @@ async fn test_backup_outbox_restore_in_place_keeps_the_earliest_deadline_of_both
 async fn test_backup_outbox_restore_hold_survives_a_crash_and_a_second_restore() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let msg_id = signed.msg_id().to_owned();
     let backup = wallet.backup().await.unwrap();
     let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
@@ -9568,7 +9570,7 @@ async fn test_backup_outbox_restore_in_place_ends_a_delivery_its_backup_gave_up(
 async fn test_backup_outbox_restore_in_place_keeps_a_message_its_backup_left_out() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, store, _before, queued) = wallet_with_queued_notes(&p, &protocol, 260).await;
+    let (mut wallet, store, _before, queued) = wallet_with_queued_notes(&p, &protocol, 260).await;
     let backup = wallet.backup().await.unwrap();
     let left_out: Vec<String> = backup
         .outbox_left_out
@@ -10212,7 +10214,7 @@ async fn test_backup_outbox_restore_in_place_clears_marks_that_dont_read() {
 async fn test_backup_outbox_restore_onto_another_store_wipes_its_delivery_state() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (wallet, _shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
+    let (mut wallet, _shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
     let backup = wallet.backup().await.unwrap();
     let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     let store = Arc::new(MemoryStore::new());

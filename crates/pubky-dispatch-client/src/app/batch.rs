@@ -1412,6 +1412,8 @@ impl App {
         resent: bool,
     ) -> Result<Submitted, AppError> {
         super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
+        // Before the stamp, which says the batch may have been sent.
+        self.check_own_key().await?;
         let stamped;
         let unsent = pending;
         let first_send = pending.kept_ms.is_none();
@@ -1833,6 +1835,7 @@ impl App {
         pending: &PendingBatch,
         batch: &Batch,
     ) -> Result<(), AppError> {
+        self.check_own_key().await?;
         let sent = self.submit_pending(id, pending, batch).await;
         if let Err(error) = &sent {
             self.note_kept_rate_limited(error);

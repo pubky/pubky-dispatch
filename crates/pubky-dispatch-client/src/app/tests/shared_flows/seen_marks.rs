@@ -89,7 +89,7 @@ fn incomplete(events: &[AppEvent]) -> Vec<String> {
 #[tokio::test]
 async fn test_seen_marks_fresh_restore_checks_a_write_against_the_backup_mark() {
     let s = Setup::new();
-    let (mut writer, reader, target, key) = seen(&s, &["a", "b"]).await;
+    let (mut writer, mut reader, target, key) = seen(&s, &["a", "b"]).await;
     let backup = reader.backup().await.unwrap();
     let mut restored = fresh(&s, &backup).await;
     assert!(incomplete(&restored.take_events()).is_empty());
@@ -170,7 +170,7 @@ async fn test_seen_marks_marks_that_dont_fit_are_left_out_and_told() {
 #[tokio::test]
 async fn test_seen_marks_refuse_a_backup_without_them() {
     let s = Setup::new();
-    let (_, reader, _, _) = seen(&s, &["a"]).await;
+    let (_, mut reader, _, _) = seen(&s, &["a"]).await;
     let backup = reader.backup().await.unwrap();
     for member in ["seen_marks", "seen_marks_incomplete"] {
         let read = edited(&backup, |value| {
@@ -188,7 +188,7 @@ async fn test_seen_marks_refuse_a_backup_without_them() {
 #[tokio::test]
 async fn test_seen_marks_refuse_a_mark_over_the_bound() {
     let s = Setup::new();
-    let (_, reader, _, _) = seen(&s, &["a"]).await;
+    let (_, mut reader, _, _) = seen(&s, &["a"]).await;
     let backup = reader.backup().await.unwrap();
     let over = edited(&backup, |value| {
         value["seen_marks"][0]["mark"]["mark"] =
@@ -472,7 +472,7 @@ async fn test_seen_marks_backup_selects_across_scan_pages() {
 #[tokio::test]
 async fn test_seen_marks_refuse_one_record_marked_twice() {
     let s = Setup::new();
-    let (_, reader, _, _) = seen(&s, &["a"]).await;
+    let (_, mut reader, _, _) = seen(&s, &["a"]).await;
     let backup = reader.backup().await.unwrap();
     let twice = edited(&backup, |value| {
         let first = value["seen_marks"][0].clone();
@@ -515,7 +515,7 @@ async fn test_seen_marks_restore_out_of_space_with_marks_goes_ahead_without_them
     // The store is out of space for the restore's commit with the marks: the restore is
     // taken without them, as before backups carried marks, and tells the marks incomplete.
     let s = Setup::new();
-    let (_, reader, _, key) = seen(&s, &["a"]).await;
+    let (_, mut reader, _, key) = seen(&s, &["a"]).await;
     let backup = reader.backup().await.unwrap();
     assert!(!backup.seen_marks.is_empty());
     let faulty = Arc::new(crate::store::FaultStore::new(
@@ -587,7 +587,7 @@ impl Protocol for Other {
 #[tokio::test]
 async fn test_seen_marks_incomplete_is_for_the_protocol_it_names() {
     let s = Setup::new();
-    let (_, reader, _, _) = seen(&s, &["a"]).await;
+    let (_, mut reader, _, _) = seen(&s, &["a"]).await;
     let backup = edited(&reader.backup().await.unwrap(), |value| {
         value["seen_marks_incomplete"] = json!(true);
     })
