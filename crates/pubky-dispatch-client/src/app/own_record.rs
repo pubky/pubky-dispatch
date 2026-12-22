@@ -649,6 +649,7 @@ impl App {
     pub fn sign_protocol(&self, label: &str, fields: &[&[u8]]) -> Result<[u8; 64], AppError> {
         self.require_loaded()?;
         self.refuse_when_stopped()?;
+        self.refuse_on_observed_rollback()?;
         if is_dispatch_label(label) {
             return Err(Refusal::Usage(
                 "Dispatch spec 13.2: a protocol signs under labels of its own, never a \

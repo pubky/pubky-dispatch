@@ -1270,6 +1270,28 @@ async fn test_own_record_sign_protocol_refuses_until_reload_after_unknown_commit
 }
 
 #[tokio::test]
+async fn test_own_record_sign_protocol_stays_refused_after_an_unknown_commit_stored_a_stop() {
+    let w = World::new();
+    let (mut app, _) = on_faulty_store(&w, StoreFault::FailAfter(1)).await;
+    assert!(matches!(
+        app.raise_rollback(PROTO, "a rule").await,
+        Err(AppError::Store(crate::error::StoreError::Unknown))
+    ));
+    assert!(matches!(
+        app.sign_protocol("sample/v1/grant", &[b"x"]),
+        Err(AppError::Refused(Refusal::NotNow(_)))
+    ));
+    assert!(matches!(
+        app.receive(None).await,
+        Err(AppError::Refused(Refusal::Stopped))
+    ));
+    assert_eq!(
+        app.sign_protocol("sample/v1/grant", &[b"x"]),
+        Err(AppError::Refused(Refusal::Stopped))
+    );
+}
+
+#[tokio::test]
 async fn test_own_record_renewed_certificate_is_republished() {
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
