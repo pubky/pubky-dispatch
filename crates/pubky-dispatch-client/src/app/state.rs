@@ -122,10 +122,12 @@ pub(crate) mod key {
     pub(crate) const CHAIN: &str = "chain";
     pub(crate) const JOIN: &str = "join";
     pub(crate) const ALARM: &str = "alarm";
+    /// The app's pause ([`super::super::Pause`], Dispatch spec 3.6).
+    pub(crate) const PAUSE: &str = "pause";
     pub(crate) const RESTORE: &str = "restore";
     pub(crate) const RESTORE_CURSOR: &str = "hcur";
     /// After a restore, until a read reached the end of the feed once its key check closed
-    /// the registrations it asks about (`rpage`, [`super::App::end_reconcile_for`]).
+    /// the registrations it takes as its own (`rpage`, [`super::App::end_reconcile_for`]).
     pub(crate) const RESTORE_PAGE: &str = "rpage";
     pub(crate) const LEAVE: &str = "leave";
     pub(crate) const SERVICE_TIME: &str = "service_time";
@@ -296,13 +298,11 @@ pub(crate) struct KnownKid {
 /// What a registration of the own app is, whose key this device doesn't hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RegStatus {
-    /// The app's own key, lost to a restore or deleted on another device: older keys can be
-    /// deleted after it.
+    /// The app's own key, lost to a restore or deleted on another device, or one that shows no
+    /// other copy ([`super::App::shows_another_copy`]): older keys can be deleted after it.
     Own,
     /// A key another device of the app registered; this device waits for device sync.
     AwaitingSync,
-    /// After a restore: a registration the app can't account for (Dispatch spec 12.4).
-    Unaccounted,
 }
 
 /// `reg/<n>`: a registration of the own app whose key this device doesn't hold.
@@ -689,8 +689,8 @@ pub(crate) struct RestoreState {
     pub(crate) n_floor: u64,
     /// Whether the app checked its current receive key record since the restore.
     pub(crate) key_checked: bool,
-    /// The end of the registrations the restore asks about, set by its key check: the `n`
-    /// of the key the restored app registered itself, or one above `n_floor` when its key
+    /// The end of the registrations the restore takes as its own, set by its key check: the
+    /// `n` of the key the restored app registered itself, or one above `n_floor` when its key
     /// was current; `None` until the check.
     pub(crate) own_key_n: Option<u64>,
     /// Reconcile mode: no new attempts until the protocol's reconciliation ends it.
@@ -729,8 +729,6 @@ pub(crate) struct LeaveState {
     pub(crate) removed_seen_ms: Option<u64>,
     /// When it deleted its keys.
     pub(crate) keys_deleted_ms: Option<u64>,
-    /// The leave follows a compromise: the keys stay for the user.
-    pub(crate) compromise: bool,
 }
 
 /// `service_time`: the highest service time verified, with the key that signed it, and

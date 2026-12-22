@@ -907,7 +907,8 @@ impl App {
     /// A `409 conflict` names the key registered there (Dispatch spec 3.6): this very key is
     /// a registration answered before. Another device's key is adopted: this device drops
     /// its own, and its record goes alone, signed once and kept, since the conflict applied
-    /// nothing. A key no device of the app made is a compromise: the app stops and leaves.
+    /// nothing. A key another copy of the app registered first pauses this one (Dispatch
+    /// spec 3.6).
     async fn loss_register(&mut self, loss: &mut LossRecord) -> Result<(), AppError> {
         // The record the new service accepted, if it did: the batch applied, now or at an
         // earlier try whose answer was lost (Dispatch spec 4.2).
@@ -1330,6 +1331,7 @@ impl App {
                 (until - now).div_ceil(1000)
             ))));
         }
+        self.check_own_key().await?;
         let result = self.client.recovery_upload_body(body, false).await;
         match self.take(result).await {
             Ok(answer) => {

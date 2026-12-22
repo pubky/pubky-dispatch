@@ -623,6 +623,7 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
+            self.check_own_key().await?;
             let mut delivered = false;
             loop {
                 let doc = self.peer_identity(pubky, false).await?;
@@ -682,6 +683,7 @@ impl App {
             self.refuse_when_stopped()?;
             self.may_write_own()?;
             self.need(Permission::ReplyAdd).await?;
+            self.check_own_key().await?;
             let result = self.client.decline_connect(pubky).await;
             self.take(result).await?;
             Ok(())

@@ -178,7 +178,7 @@ async fn test_service_time_restored_headless_refusal_establishes_watermark() {
     use pubky_dispatch_core::http::ErrorCode;
 
     let w = World::new();
-    let original = Box::pin(w.join("wallet")).await;
+    let mut original = Box::pin(w.join("wallet")).await;
     let backup = Box::pin(original.backup()).await.unwrap();
     let router = Router::of(&w);
     let mut app = Box::pin(App::restore(
@@ -258,7 +258,7 @@ async fn test_service_time_stamped_baseline_detects_headless_refusal() {
     use pubky_dispatch_core::http::ErrorCode;
 
     let w = World::new();
-    let original = Box::pin(w.join("wallet")).await;
+    let mut original = Box::pin(w.join("wallet")).await;
     let backup = Box::pin(original.backup()).await.unwrap();
     let router = Router::of(&w);
     let mut app = Box::pin(App::restore(
@@ -302,7 +302,7 @@ async fn test_service_time_stamped_baseline_detects_headless_refusal() {
 
 /// A restored app has a pinned service key but no clock sample or time watermark.
 async fn restored(w: &World, router: &Router, store: Arc<dyn StateStore>) -> App {
-    let original = Box::pin(w.join("wallet")).await;
+    let mut original = Box::pin(w.join("wallet")).await;
     let backup = Box::pin(original.backup()).await.unwrap();
     let mut app = Box::pin(App::restore(
         router.env(w, store),

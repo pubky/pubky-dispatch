@@ -972,28 +972,18 @@ async fn test_move_registers_again_a_key_the_next_service_rolled_back() {
 }
 
 #[tokio::test]
-async fn test_move_next_service_showing_a_foreign_key_is_a_compromise() {
+async fn test_move_next_service_showing_another_copys_key_pauses() {
     let w = World::new();
     let router = Router::of(&w);
     let mut app = join(&w, &router).await;
     let me = app.app_id();
-    let registered_at = w.clock.now_ms();
-    // The freeze, an hour later, is the newest chain item the app verifies at the old
-    // service.
-    w.clock.advance_ms(3_600_000);
-    let frozen_at = w.clock.now_ms();
     let n_key = next_key();
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    // A key signed with the app's signing key that no device of the app made.
-    let thief = pubky_dispatch_core::keys::ReceiveKey::generate(1).unwrap();
-    let record = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
-        &app_keys("wallet"),
-        app.cert(),
-        pubky_dispatch_core::records::ReceiveKeyBody::new(app.cert(), &thief),
-    )
-    .unwrap();
+    // Another copy of the app followed the move first, and rotated there.
+    let theirs = pubky_dispatch_core::keys::ReceiveKey::generate(1).unwrap();
+    let record = wallet_key_record(&app, &theirs);
     {
         let mut inner = next.lock();
         let held = inner.apps.get_mut(&me).unwrap();
@@ -1001,7 +991,6 @@ async fn test_move_next_service_showing_a_foreign_key_is_a_compromise() {
         held.receive_n = Some(1);
     }
     app.receive(None).await.unwrap();
-    w.clock.advance_ms(3_600_000);
     publish_at(
         &w,
         &next,
@@ -1009,20 +998,15 @@ async fn test_move_next_service_showing_a_foreign_key_is_a_compromise() {
         2,
         None,
     );
-    let error = app.receive(None).await.unwrap_err();
-    assert!(
-        matches!(
-            error,
-            AppError::Alarm(crate::app::Alarm::Compromise { n: 1, .. })
-        ),
-        "{error:?}"
-    );
-    // Without the registration's chain item, it distrusts from the later of the newest
-    // chain item it verified, the freeze, and its own last registration (Dispatch spec 3.6).
-    assert!(registered_at < frozen_at);
-    assert_eq!(app.compromise_distrust_from(), Some(frozen_at));
-    // It left at once, at the service it follows.
-    assert!(next.app(&me).departed);
+    let applied = next.applied().len();
+    let report = app.receive(None).await.unwrap();
+    assert!(report.stopped);
+    assert_eq!(elsewhere(&report.events), vec![(1, None)]);
+    assert_eq!(app.pause().map(|pause| pause.n), Some(1));
+    assert!(app.alarm().is_none());
+    // The next service holds what the other copy left there.
+    assert_eq!(next.applied().len(), applied);
+    assert!(!next.app(&me).departed);
 }
 
 #[tokio::test]
@@ -1550,6 +1534,16 @@ pub(crate) async fn load_loss(lost: &Lost, store: Arc<dyn StateStore>) -> Result
     .await
 }
 
+/// The backup of a session that looked at its own entry before the loss: the service that is
+/// gone answers no look, so an app loaded since backs up only at the next one (Dispatch
+/// spec 3.6).
+pub(crate) async fn backup_before_loss(app: &mut App) -> AppBackup {
+    app.own_key_checked = true;
+    let backup = app.backup().await.unwrap();
+    app.own_key_checked = false;
+    backup
+}
+
 pub(crate) async fn follow_loss(
     lost: &Lost,
     store: Arc<dyn StateStore>,
@@ -1565,7 +1559,7 @@ async fn test_loss_local_writes_over_the_bound_are_refused_with_the_loss_as_call
     let store = Arc::new(MemoryStore::new());
     let lost = lost_world(Arc::clone(&store) as Arc<dyn StateStore>).await;
     *lost.protocol.local_bytes.lock().unwrap() = MAX_STEP_LOCAL_BYTES;
-    let (app, events) = follow_loss(&lost, store as Arc<dyn StateStore>)
+    let (mut app, events) = follow_loss(&lost, store as Arc<dyn StateStore>)
         .await
         .unwrap();
     // Asked once, with a view of nothing zero.
@@ -4512,7 +4506,7 @@ async fn test_large_signed_lists_resume_only_the_unanswered_page_after_restore()
     );
     assert!(!third.lock().admission_staged);
     drop(app);
-    let app = reopen().await.unwrap();
+    let mut app = reopen().await.unwrap();
     let backup = app.backup().await.unwrap();
     drop(app);
     let stale = App::restore(
@@ -4592,7 +4586,7 @@ async fn test_refused_list_upload_remains_owed_after_reopen() {
             .all(|(body, _)| body.get("lists").is_none())
     );
     drop(app);
-    let app = load_loss(&lost, store.clone()).await.unwrap();
+    let mut app = load_loss(&lost, store.clone()).await.unwrap();
     let backup = app.backup().await.unwrap();
     drop(app);
     let mut app = App::restore(
@@ -4615,7 +4609,7 @@ async fn test_read_only_recovery_without_denies_keeps_an_earlier_backup_restorab
     let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
     let lost = lost_world_with(store.clone(), &[Permission::ListsRead], false, false).await;
     let mut app = load_loss(&lost, store.clone()).await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_before_loss(&mut app).await;
     app.refresh_identity().await.unwrap();
     app.follow_provider().await.unwrap();
     assert!(
@@ -4647,7 +4641,7 @@ async fn restore_owed_lists(layered: bool) {
     )
     .await;
     let mut app = load_loss(&lost, store.clone()).await.unwrap();
-    let earlier = app.backup().await.unwrap();
+    let earlier = backup_before_loss(&mut app).await;
     lost.next.fail_next(Fault::Unanswered {
         path: "recovery/upload".into(),
         after: 1,
@@ -8525,27 +8519,31 @@ async fn test_loss_registration_taken_by_another_device_is_adopted() {
 }
 
 #[tokio::test]
-async fn test_loss_registration_taken_by_a_foreign_key_is_a_compromise() {
+async fn test_loss_registration_taken_by_another_copy_pauses() {
     let store = Arc::new(MemoryStore::new());
     let lost = lost_world(Arc::clone(&store) as Arc<dyn StateStore>).await;
-    // A copy of the signing key registers a key of its own first at the new service.
+    // Another copy of the app registers a key of its own first at the new service.
     let app = load_lost(&lost, Arc::clone(&store) as Arc<dyn StateStore>).await;
     let me = app.app_id();
-    let thief = pubky_dispatch_core::keys::ReceiveKey::generate(1).unwrap();
-    register_first(&lost, &app, &wallet_key_record(&app, &thief));
+    let theirs = pubky_dispatch_core::keys::ReceiveKey::generate(1).unwrap();
+    register_first(&lost, &app, &wallet_key_record(&app, &theirs));
     drop(app);
-    let error = follow_loss(&lost, store as Arc<dyn StateStore>)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            AppError::Alarm(crate::app::Alarm::Compromise { n: 1, .. })
-        ),
-        "{error:?}"
-    );
-    // It left at once, at the new service.
-    assert!(lost.next.app(&me).departed);
+    let paused = |result: Result<(App, Vec<AppEvent>), AppError>| match result {
+        Ok((app, events)) => {
+            assert_eq!(elsewhere(&events), vec![(1, None)], "{events:?}");
+            app.pause().is_some()
+        }
+        Err(error) => error == AppError::Refused(Refusal::Paused),
+    };
+    assert!(paused(
+        follow_loss(&lost, Arc::clone(&store) as Arc<dyn StateStore>).await
+    ));
+    let app = load_lost(&lost, store as Arc<dyn StateStore>).await;
+    assert_eq!(app.pause().map(|pause| pause.n), Some(1));
+    assert!(app.alarm().is_none());
+    // The key the other copy registered stands, and the account isn't uploaded from here.
+    assert_eq!(lost.next.app(&me).receive_n, Some(1));
+    assert!(!lost.next.app(&me).departed);
 }
 
 #[tokio::test]
@@ -9331,29 +9329,26 @@ async fn restored_at(
     .unwrap()
 }
 
-fn asked(events: &[AppEvent]) -> bool {
-    has(events, |e| matches!(e, AppEvent::RestoreQuestion { .. }))
-}
-
 #[tokio::test]
-async fn test_restore_meeting_a_key_change_asks_about_a_later_registration() {
+async fn test_restore_meeting_a_key_change_takes_a_later_registration() {
     let w = World::new();
     let router = Router::of(&w);
     let backup = backed_up_then_rotated(&w, &router).await;
     let changed = change_key(&w, &router);
     let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     let report = restored.receive(None).await.unwrap();
-    assert!(asked(&report.events), "{:?}", report.events);
-    assert_eq!(restored.restore_question(), vec![1]);
-    assert!(restored.alarm().is_none());
+    let told = elsewhere(&report.events);
+    assert!(matches!(told[..], [(1, _)]), "{:?}", report.events);
+    assert_eq!(taken(&restored), vec![1]);
+    assert_eq!(restored.pause(), None);
     assert_eq!(restored.cursor().generation, 2);
-    // It registered a key above the one it can't account for, at the service it follows.
+    // It registered a key above the one it doesn't know, at the service it follows.
     assert_eq!(restored.receive_key_numbers().last(), Some(&2));
     assert_eq!(changed.app(&restored.app_id()).receive_n, Some(2));
 }
 
 #[tokio::test]
-async fn test_restore_meeting_a_move_asks_about_a_later_registration() {
+async fn test_restore_meeting_a_move_takes_a_later_registration() {
     let w = World::new();
     let router = Router::of(&w);
     let backup = backed_up_then_rotated(&w, &router).await;
@@ -9373,35 +9368,16 @@ async fn test_restore_meeting_a_move_asks_about_a_later_registration() {
     for _ in 0..2 {
         events.extend(restored.receive(None).await.unwrap().events);
     }
-    assert!(asked(&events), "{events:?}");
-    assert_eq!(restored.restore_question(), vec![1]);
-    assert!(restored.alarm().is_none());
+    assert!(matches!(elsewhere(&events)[..], [(1, _)]), "{events:?}");
+    assert_eq!(taken(&restored), vec![1]);
+    assert_eq!(restored.pause(), None);
     assert_eq!(restored.cursor().generation, 2);
 }
 
-#[tokio::test]
-async fn test_restore_meeting_a_key_change_then_denied_is_a_compromise() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let backup = backed_up_then_rotated(&w, &router).await;
-    change_key(&w, &router);
-    let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
-    restored.receive(None).await.unwrap();
-    assert_eq!(restored.restore_question(), vec![1]);
-    let error = restored.refuse_restored_registrations().await.unwrap_err();
-    assert!(
-        matches!(
-            error,
-            AppError::Alarm(crate::app::Alarm::Compromise { n: 1, .. })
-        ),
-        "{error:?}"
-    );
-}
-
 /// The device sync of an app that shares its keys: a registration since the backup that no
-/// device made is asked about while the restore is held, not taken for a compromise.
+/// device made is the restore's, and doesn't pause it.
 #[tokio::test]
-async fn test_restore_device_sync_asks_about_a_registration_no_device_made() {
+async fn test_restore_device_sync_takes_a_registration_no_device_made() {
     let w = World::new();
     let router = Router::of(&w);
     let mut app = join(&w, &router).await;
@@ -9414,22 +9390,28 @@ async fn test_restore_device_sync_asks_about_a_registration_no_device_made() {
     assert_eq!(app.receive_key_numbers().last(), Some(&1));
     drop(app);
     let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
-    restored.receive(None).await.unwrap();
+    let report = restored.receive(None).await.unwrap();
     assert!(
-        restored.restore_question().is_empty(),
+        elsewhere(&report.events).is_empty(),
         "the device sync decides"
     );
     // A device sync that brings no key 1: no device made it.
     let keys = restored.device_keys();
     restored.take_device_keys(keys).await.unwrap();
-    assert_eq!(restored.restore_question(), vec![1]);
-    assert!(restored.alarm().is_none());
+    let mut events = restored.take_events();
+    events.extend(restored.receive(None).await.unwrap().events);
+    assert!(
+        matches!(elsewhere(&events)[..], [(1, Some(_))]),
+        "{events:?}"
+    );
+    assert_eq!(taken(&restored), vec![1]);
+    assert_eq!(restored.pause(), None);
 }
 
 /// A provider loss the device the backup came from followed first, registering its own
-/// key at the new service: the restored app's registration there meets it, and asks.
+/// key at the new service: the restored app's registration there meets it, and takes it.
 #[tokio::test]
-async fn test_restore_meeting_a_loss_asks_about_a_later_registration() {
+async fn test_restore_meeting_a_loss_takes_a_later_registration() {
     let w = World::new();
     let router = Router::of(&w);
     let mut app = join(&w, &router).await;
@@ -9459,19 +9441,19 @@ async fn test_restore_meeting_a_loss_asks_about_a_later_registration() {
     for _ in 0..2 {
         events.extend(restored.receive(None).await.unwrap().events);
     }
-    assert!(asked(&events), "{events:?}");
     assert!(
-        restored.restore_question().contains(&theirs),
-        "{:?}",
-        restored.restore_question()
+        matches!(elsewhere(&events)[..], [(n, _)] if n == theirs),
+        "{events:?}"
     );
-    assert!(restored.alarm().is_none());
+    assert!(taken(&restored).contains(&theirs));
+    assert_eq!(restored.pause(), None);
+    assert!(next.app(&restored.app_id()).receive_n.unwrap() > theirs);
 }
 
 /// The restore's key check owed across a crash: the read that follows the key change stops
-/// before the check, and the app loaded again asks, as the first read would have.
+/// before the check, and the app loaded again takes the key, as the first read would have.
 #[tokio::test]
-async fn test_restore_check_owed_across_a_crash_after_a_key_change_still_asks() {
+async fn test_restore_check_owed_across_a_crash_after_a_key_change_still_runs() {
     let w = World::new();
     let router = Router::of(&w);
     let backup = backed_up_then_rotated(&w, &router).await;
@@ -9490,7 +9472,7 @@ async fn test_restore_check_owed_across_a_crash_after_a_key_change_still_asks() 
         after: 1,
     });
     assert!(restored.receive(None).await.is_err());
-    assert!(restored.alarm().is_none());
+    assert_eq!(restored.pause(), None);
     drop(restored);
     let mut loaded = App::load(
         router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
@@ -9502,8 +9484,8 @@ async fn test_restore_check_owed_across_a_crash_after_a_key_change_still_asks() 
     .unwrap();
     assert!(loaded.reconcile_mode());
     loaded.receive(None).await.unwrap();
-    assert_eq!(loaded.restore_question(), vec![1]);
-    assert!(loaded.alarm().is_none());
+    assert_eq!(taken(&loaded), vec![1]);
+    assert_eq!(loaded.pause(), None);
     assert_eq!(loaded.receive_key_numbers().last(), Some(&2));
 }
 

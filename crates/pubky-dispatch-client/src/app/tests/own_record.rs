@@ -1441,53 +1441,6 @@ async fn test_own_record_later_publication_is_checked_for_the_accepted_record() 
     assert_eq!(w.published(app.app_id()), Some(bytes_of(later.signed())));
 }
 
-/// A key of the app's own that no device of it made is registered: a compromise.
-fn register_foreign_key(w: &World, app: &App) {
-    use pubky_dispatch_core::keys::ReceiveKey;
-    use pubky_dispatch_core::records::{ReceiveKeyBody, ReceiveKeyRecord};
-    let foreign = ReceiveKey::from_secret(1, [42; 32]);
-    let record = ReceiveKeyRecord::sign(
-        &app_keys("wallet"),
-        app.cert(),
-        ReceiveKeyBody::new(app.cert(), &foreign),
-    )
-    .unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::ReceiveKeyPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
-}
-
-/// Dispatch spec 3.6, 12.3: on a compromise a publishing app leaves at once. Its Homeserver
-/// down, the delete fails, and the app leaves at the Dispatch all the same, in the read that
-/// raised the alarm, and publishes nothing after.
-#[tokio::test]
-async fn test_own_record_compromise_leave_goes_with_the_homeserver_down() {
-    use crate::app::Alarm;
-    let w = World::new();
-    let mut app = w.join_publishing("wallet").await;
-    let id = app.app_id();
-    register_foreign_key(&w, &app);
-    w.homeserver.set_down(true);
-    let error = app.receive(None).await.unwrap_err();
-    assert!(
-        matches!(error, AppError::Alarm(Alarm::Compromise { n: 1, .. })),
-        "{error:?}"
-    );
-    assert!(
-        w.dispatch.app(&id).departed,
-        "the leave waited on the delete"
-    );
-    let writes = w.record_writes(id);
-    w.homeserver.set_down(false);
-    app.receive(None).await.unwrap_err();
-    assert_eq!(w.record_writes(id), writes);
-}
-
 /// An immediate leave goes on when the delete fails, reporting it; a two-step leave waits
 /// for the delete, and calls `leave` once it is made (Dispatch spec 12.3).
 #[tokio::test]
@@ -1668,7 +1621,7 @@ async fn test_own_record_restore_never_publishes_a_record_never_delivered() {
 #[tokio::test]
 async fn test_own_record_restore_without_an_accepted_record_publishes_once_the_dispatch_shows_it() {
     let w = World::new();
-    let app = w.join_publishing("wallet").await;
+    let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
     let mut backup = serde_json::to_value(app.backup().await.unwrap()).unwrap();
     backup.as_object_mut().unwrap().remove("accepted").unwrap();
@@ -1693,7 +1646,7 @@ async fn test_own_record_restore_without_an_accepted_record_publishes_once_the_d
 #[tokio::test]
 async fn test_own_record_restore_publishing_needs_a_writer() {
     let w = World::new();
-    let app = w.join_publishing("wallet").await;
+    let mut app = w.join_publishing("wallet").await;
     let backup = app.backup().await.unwrap();
     drop(app);
     let env = AppEnv {
@@ -2024,33 +1977,6 @@ async fn test_own_record_immediate_leave_after_a_failed_two_step_one_goes_ahead(
         app.take_events()
             .iter()
             .any(|e| matches!(e, AppEvent::RecordPublishFailed { .. }))
-    );
-}
-
-/// Dispatch spec 3.6, 12.3: a leave after a compromise goes without the delete, also a
-/// two-step one asked for once the compromise's own leave failed.
-#[tokio::test]
-async fn test_own_record_two_step_leave_after_a_compromise_goes_without_the_delete() {
-    use crate::app::Alarm;
-    let w = World::new();
-    let mut app = w.join_publishing("wallet").await;
-    let id = app.app_id();
-    register_foreign_key(&w, &app);
-    w.homeserver.set_down(true);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/leave".into(),
-        after: 0,
-    });
-    let error = app.receive(None).await.unwrap_err();
-    assert!(
-        matches!(error, AppError::Alarm(Alarm::Compromise { n: 1, .. })),
-        "{error:?}"
-    );
-    assert!(!w.dispatch.app(&id).departed);
-    let outcome = app.leave(LeaveMode::TwoStep).await;
-    assert!(
-        w.dispatch.app(&id).departed,
-        "the leave waited on the delete: {outcome:?}"
     );
 }
 

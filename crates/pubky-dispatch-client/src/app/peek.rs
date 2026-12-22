@@ -49,7 +49,7 @@ pub enum Peeked {
         message: Box<Message>,
     },
     /// A generic notification: the message failed a check, its sender couldn't be checked
-    /// from a fresh copy, the chain didn't verify, or the app found itself compromised.
+    /// from a fresh copy, the chain didn't verify, or the app is stopped on an alarm.
     Generic {
         /// The entry's `seq`.
         seq: u64,
@@ -108,16 +108,17 @@ impl App {
     ///
     /// # Errors
     ///
-    /// [`Refusal::Left`] for an app that left; [`Refusal::Gone`] for one that isn't current
-    /// any more, or whose account is gone; a failed feed read.
-    /// Returns [`Refusal::NotNow`] after a failed or interrupted save until a call such
-    /// as [`App::receive`] reloads the stored state.
+    /// [`Refusal::Left`] for an app that left; [`Refusal::Paused`] for a paused one;
+    /// [`Refusal::Gone`] for one that isn't current any more, or whose account is gone; a
+    /// failed feed read. Returns [`Refusal::NotNow`] after a failed or interrupted save
+    /// until a call such as [`App::receive`] reloads the stored state.
     pub async fn peek(&self) -> Result<PeekReport, AppError> {
         Box::pin(async move {
             self.require_loaded()?;
             if self.state.leave.is_some() {
                 return Err(Refusal::Left.into());
             }
+            self.refuse_paused()?;
             if self.state.gone.is_some() {
                 return Err(Refusal::Gone.into());
             }

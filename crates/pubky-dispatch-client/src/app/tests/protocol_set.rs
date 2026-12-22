@@ -1959,7 +1959,7 @@ async fn restored_loss_answers(add_protocol: bool) {
     )
     .await
     .unwrap();
-    let before_loss = source.backup().await.unwrap();
+    let before_loss = super::moves::backup_before_loss(&mut source).await;
     source.refresh_identity().await.unwrap();
     assert!(
         matches!(source.receive(None).await, Err(AppError::Protocol(error))
@@ -4507,7 +4507,7 @@ async fn test_protocol_set_restore_in_place_keeps_one_copy_of_a_duty_partly_ackn
     let id = app.unacknowledged_events().await.unwrap()[0].id().unwrap();
     app.ack_events_for("tasks", id).await.unwrap();
     drop(app);
-    let restored = Box::pin(App::restore(p.env(), p.set(), World::config(), &backup))
+    let mut restored = Box::pin(App::restore(p.env(), p.set(), World::config(), &backup))
         .await
         .unwrap();
     let held: Vec<_> = restored

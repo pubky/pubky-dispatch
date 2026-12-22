@@ -1440,6 +1440,7 @@ impl App {
             return Ok(());
         }
         let doc = self.peer_identity(pubky, false).await?;
+        self.check_own_key().await?;
         let client = self.peer_client(pubky, &doc)?;
         match client.put_peers(own.signed(), invite_code).await {
             Ok(answer) => {

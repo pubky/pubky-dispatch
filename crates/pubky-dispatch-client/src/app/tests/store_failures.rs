@@ -1300,7 +1300,7 @@ async fn test_restore_refused_protocol_layer_writes_nothing() {
     // The app's own store, holding its state and journal: a refused restore leaves it as
     // it was.
     let store = Arc::new(MemoryStore::new());
-    let (app, backup) = journaled(&w, &protocol, &store, b"at the backup").await;
+    let (mut app, backup) = journaled(&w, &protocol, &store, b"at the backup").await;
     let before = snapshot(&store, &app.app_id());
     assert!(!before.is_empty());
     let fault = Arc::new(FaultStore::new(
@@ -2531,7 +2531,7 @@ async fn refused_on_its_cert(
 async fn test_restore_refused_on_its_cert_from_a_plain_backup_writes_nothing() {
     let w = World::new();
     let store = Arc::new(MemoryStore::new());
-    let app = cert_checked(&w, &CertCheckProtocol::new(None, None), &store).await;
+    let mut app = cert_checked(&w, &CertCheckProtocol::new(None, None), &store).await;
     let backup = AppBackup::from_bytes(&app.backup().await.unwrap().to_bytes().unwrap()).unwrap();
     let cert = app.cert().clone();
     refused_on_its_cert(&w, None, &Arc::new(MemoryStore::new()), &backup, &cert).await;
@@ -3591,24 +3591,23 @@ async fn test_restore_cutoff_registration_store_failure_keeps_own_key_n_and_key_
     assert_eq!(mid_restore.key_current, Some(false));
 
     // Next receive recovers via `maybe_rotate` (`409` with own key `n = 4`), setting
-    // `own_key_n = Some(4)` and `key_current = Some(false)` with no false `Compromise` alarm.
+    // `own_key_n = Some(4)` and `key_current = Some(false)`, and pauses nothing.
     restored.receive(None).await.unwrap();
-    assert!(restored.alarm().is_none(), "alarm: {:?}", restored.alarm());
+    assert_eq!(restored.pause(), None);
     let done = restored.state.restore.as_ref().expect("restore state");
     assert!(done.key_checked);
     assert_eq!(done.own_key_n, Some(4));
     assert_eq!(done.key_current, Some(false));
     assert!(restored.state.receive_keys.contains_key(&4));
-    assert_eq!(restored.restore_question(), vec![1, 2, 3]);
+    assert_eq!(taken(&restored), vec![1, 2, 3]);
 }
 
 #[tokio::test]
 async fn test_restore_cut_off_key_ending_reconcile_keeps_the_restore_rule() {
     // The key check is done, but the fresh key it registers isn't noted yet (`own_key_n`
     // none): the restore isn't checked, so the protocol's call is refused for now, and the
-    // user's end of reconcile mode keeps the restore's rule, so the registrations since the
-    // backup the next read meets are asked about, never a compromise (Dispatch spec 3.6,
-    // 12.4).
+    // user's end of reconcile mode keeps the restore's rule, so the next read takes the
+    // registrations since the backup it meets as the app's own (Dispatch spec 3.6, 12.4).
     let w = World::new();
     let (restored, inner, me) = cut_off_mid_restore(&w).await;
     drop(restored);
@@ -3635,9 +3634,9 @@ async fn test_restore_cut_off_key_ending_reconcile_keeps_the_restore_rule() {
     assert!(!app.reconcile_mode());
     assert!(app.state.restore.is_some());
     app.receive(None).await.unwrap();
-    assert!(app.alarm().is_none(), "alarm: {:?}", app.alarm());
+    assert_eq!(app.pause(), None);
     assert_eq!(app.state.restore.as_ref().unwrap().own_key_n, Some(4));
-    assert_eq!(app.restore_question(), vec![1, 2, 3]);
+    assert_eq!(taken(&app), vec![1, 2, 3]);
 }
 
 #[tokio::test]
@@ -3645,7 +3644,7 @@ async fn test_restore_end_reconcile_store_failure_keeps_reconcile_mode() {
     // The commit that ends reconcile mode fails: the app answers as the store holds it,
     // still in reconcile mode, until a commit that ends it is done.
     let w = World::new();
-    let app = w.join("wallet").await;
+    let mut app = w.join("wallet").await;
     let backup = app.backup().await.unwrap();
     drop(app);
     let store = Arc::new(FaultStore::new(

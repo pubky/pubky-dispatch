@@ -65,8 +65,8 @@ pub enum Woken {
     /// handle sent nothing: the last read stopped ([`super::ReceiveReport::stopped`]: a key
     /// another device made that this one lacks, a provider change or a move awaited), its
     /// owed listing waits for a scope key ([`super::AppEvent::ListingWaitsForKey`]), or the
-    /// app is removed, gone, departed or stopped on an alarm. The host reads again after
-    /// the pause [`WaitPace`] gives, not at once. A read that gets further takes the app out
+    /// app is removed, gone, departed, paused or stopped on an alarm. The host reads again
+    /// after the pause [`WaitPace`] gives, not at once. A read that gets further takes the app out
     /// of this state.
     ReadLater,
 }

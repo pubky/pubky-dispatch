@@ -39,7 +39,7 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 
-use super::error::{Alarm, AppError};
+use super::error::AppError;
 use super::events::{AppEvent, Duty};
 use super::feed::ReceiveReport;
 use super::identity;
@@ -726,7 +726,7 @@ impl App {
         }
     }
 
-    fn stopped_report(&self) -> ReceiveReport {
+    pub(super) fn stopped_report(&self) -> ReceiveReport {
         ReceiveReport {
             stopped: true,
             cursor: self.cursor(),
@@ -1734,9 +1734,8 @@ impl App {
     /// here). A `403 not_current` without a verified head means the next service holds no
     /// record of the app yet (Dispatch wire 7.2), so the kept registration batch proceeds as
     /// the app's first call there. An older key of the app shown as current is a rollback of
-    /// its registrations: reported, and the current key registered again. A key no device of
-    /// the app made is a compromise, or, while a restore asks about it, unaccounted, the user
-    /// asked ([`App::restore_asks_about`], Dispatch spec 12.4).
+    /// its registrations: reported, and the current key registered again. A key another copy
+    /// of the app registered pauses it ([`App::judge_directory_key`]).
     async fn reregister(&mut self, mv: &MoveRecord) -> Result<bool, AppError> {
         let current = self
             .state
@@ -1758,24 +1757,7 @@ impl App {
         if let (Some(shown), Some((n, kid))) = (shown, current)
             && shown.kid() != kid
         {
-            if !self.state.known_kids.contains_key(&shown.kid())
-                && !self.state.device.multi_device
-                && self.restore_asks_about(shown.n())
-            {
-                let mut tx = self.tx()?;
-                self.ask_about_registration(shown.n(), shown.kid(), None, &mut tx)?;
-                self.commit(tx).await?;
-                self.push_restore_question();
-            } else if !self.state.known_kids.contains_key(&shown.kid()) {
-                let error = self
-                    .raise(Alarm::Compromise {
-                        n: shown.n(),
-                        distrust_from: self.distrust_bound(),
-                    })
-                    .await;
-                self.leave_on_compromise().await;
-                return Err(error);
-            }
+            self.judge_directory_key(&shown).await?;
             if shown.n() < n {
                 self.events.push(AppEvent::ReceiveKeyRolledBack {
                     shown: shown.n(),
@@ -1843,6 +1825,7 @@ impl App {
                     proofs,
                     ..RecoveryUpload::default()
                 };
+                self.check_own_key().await?;
                 let result = self.client.recovery_upload(&upload, false).await;
                 let answer = self.take(result).await;
                 match answer {

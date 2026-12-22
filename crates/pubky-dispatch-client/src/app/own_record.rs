@@ -1247,6 +1247,9 @@ impl App {
                 return Ok(Publication::AwaitingRead);
             }
             _ => {
+                // A copy left behind doesn't write over the record of the one that took over
+                // (Dispatch spec 3.6).
+                self.check_own_key().await?;
                 if let Err(error) = writer.put(identity, path, bytes).await {
                     // A repair that failed stays owed, so the next read tries it again
                     // without waiting out the check's interval.

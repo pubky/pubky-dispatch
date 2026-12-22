@@ -142,6 +142,7 @@ impl App {
         if self.state.leave.is_some() {
             return Err(Refusal::Left.into());
         }
+        self.refuse_paused()?;
         if self.state.gone.is_some() {
             return Err(Refusal::Gone.into());
         }

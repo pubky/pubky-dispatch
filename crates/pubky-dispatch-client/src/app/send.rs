@@ -3865,6 +3865,13 @@ impl App {
         round: &super::CallBudget,
         enforce_deadline: bool,
     ) -> Result<Delivered, AppError> {
+        // The message is in the outbox: the own Dispatch not answering the look keeps it
+        // there, whatever it said, as nothing of the message was tried yet.
+        match self.check_own_key().await {
+            Ok(()) => {}
+            Err(error) if is_local(&error) => return Err(error),
+            Err(error) => return Ok(Delivered::Tried(Tried::Queued(diagnostic(&error)))),
+        }
         let to = item.to;
         let own = to == self.state.meta.identity;
         let invite = item.invite_code.clone();
@@ -4382,10 +4389,13 @@ fn diagnostic(error: &impl std::fmt::Display) -> String {
     text
 }
 
-/// Whether an error is the app's own (an alarm, the store, a refusal of the app's rules)
-/// rather than the network's or the Dispatch's, which the outbox retries.
+/// Whether an error is the app's own (an alarm, the store, its pause) rather than the
+/// network's or the Dispatch's, which the outbox retries.
 fn is_local(error: &AppError) -> bool {
-    matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_))
+    matches!(
+        error.unkept(),
+        AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused)
+    )
 }
 
 /// A failed try: failed for good only when the Dispatch refused it for good, the Retry column
@@ -4397,7 +4407,7 @@ fn is_local(error: &AppError) -> bool {
 /// message's invite code, the try drops the code ([`code_refused`]).
 fn queued_or(error: AppError) -> Result<Tried, AppError> {
     match &error {
-        AppError::Alarm(_) | AppError::Store(_) => Err(error),
+        AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused) => Err(error),
         AppError::Dispatch(ClientError::Dispatch {
             code: ErrorCode::NotAdmitted,
             ..

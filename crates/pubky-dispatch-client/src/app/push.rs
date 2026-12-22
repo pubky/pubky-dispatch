@@ -573,6 +573,7 @@ impl App {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.may_write_own()?;
+            self.check_own_key().await?;
             let service = self.state.meta.service_key;
             let held = self.push_record().await?;
             let (replaces, prior) = match held.filter(|r| r.service_key == service) {
@@ -614,6 +615,7 @@ impl App {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.may_write_own()?;
+            self.check_own_key().await?;
             let service = self.state.meta.service_key;
             let Some(held) = self
                 .push_record()
@@ -664,6 +666,7 @@ impl App {
             if held.set && held.service_key == self.state.meta.service_key {
                 return self.push_registration().await;
             }
+            self.check_own_key().await?;
             let same_service = held.service_key == self.state.meta.service_key;
             let replaces = held.replacing.filter(|_| same_service);
             let prior = if same_service && replaces.is_none() {
@@ -718,6 +721,7 @@ impl App {
             let Some(record) = self.push_record().await? else {
                 return Ok(());
             };
+            self.check_own_key().await?;
             let service = self.state.meta.service_key;
             let result = async {
                 if record.service_key != service {

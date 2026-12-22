@@ -16453,7 +16453,7 @@ async fn test_records_own_delete_of_a_record_never_seen_keeps_no_mark() {
 #[tokio::test]
 async fn test_records_own_delete_mark_is_carried_by_a_backup() {
     let s = Setup::new();
-    let (wallet, mut phone, target, key) = seen_then_deleted(&s).await;
+    let (mut wallet, mut phone, target, key) = seen_then_deleted(&s).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     let mut restored = App::restore(
@@ -17493,7 +17493,7 @@ async fn test_send_two_slow_failing_peers_dont_starve_the_others() {
 /// before the Dispatch takes it, as after a lost device. Returns the wallet, the second
 /// device, which has read the removal, and `distrust_from`.
 async fn removed_app_and_its_second_device(s: &Setup) -> (App, App, u64) {
-    let wallet = s.join("wallet").await;
+    let mut wallet = s.join("wallet").await;
     let backup = wallet.backup().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let mut device = App::restore(
@@ -22789,7 +22789,7 @@ async fn test_record_put_back_restored_settlement_move_must_be_its_delete() {
     // A settlement's cursor move goes through its own delete, never past it: a backup whose
     // settlement says otherwise is refused.
     Box::pin(async {
-        let (s, reader, _, _, _) = kept_with_a_move().await;
+        let (s, mut reader, _, _, _) = kept_with_a_move().await;
         let backup = reader.backup().await.unwrap();
         let mut value: serde_json::Value =
             serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
@@ -22819,7 +22819,7 @@ async fn test_record_put_back_restored_settlement_copies_keep_the_move() {
     // The backup's copy of a settlement forgot the move the store's copy keeps: the restore
     // in place keeps the move.
     Box::pin(async {
-        let (s, reader, _, batch_id, _) = kept_with_a_move().await;
+        let (s, mut reader, _, batch_id, _) = kept_with_a_move().await;
         let backup = reader.backup().await.unwrap();
         let mut value: serde_json::Value =
             serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
@@ -23434,7 +23434,7 @@ async fn test_scope_reduction_cuts_off_receive_key_and_triggers_immediate_rotati
     // spec 3.2, 3.6, 12.2; wire 3.8, 6.2, 7.6).
     let s = Setup::new();
     let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
-    let phone = join_scoped(&s, "phone", &["sample-a", "sample-c"]).await;
+    let mut phone = join_scoped(&s, "phone", &["sample-a", "sample-c"]).await;
     let wallet_id = wallet.cert().app_id();
     let wallet_id_text = pubky_dispatch_core::enc::zbase32_encode(&wallet_id);
 
@@ -23590,14 +23590,12 @@ async fn test_scope_reduction_cuts_off_receive_key_and_triggers_immediate_rotati
 }
 
 #[tokio::test]
-async fn test_restore_from_older_backup_after_scope_reduction_registers_above_cutoff_without_compromise()
- {
+async fn test_restore_from_older_backup_after_scope_reduction_registers_above_the_cutoff() {
     // An app registers n = 0..3, a scope-removing renewal cuts off n = 3 (leaving no current
     // receive key in the directory), and the app is restored from an older backup holding only
     // n = 0 (Dispatch spec 3.6, 12.4; Dispatch wire 6.2). The restored app must discover the
     // cutoff floor (`current.highest_n = 3`), register n = 4 above it, set `own_key_n = 4` so
-    // its earlier registrations n = 1..3 become a restore question instead of a `Compromise`
-    // alarm, and continue working cleanly.
+    // its earlier registrations n = 1..3 are taken as its own, and go on.
     let s = Setup::new();
     let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
     // Take a backup while the app only holds receive key n = 0.
@@ -23638,8 +23636,7 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_cu
     .unwrap();
 
     // First receive reads the feed (meeting n = 1..3 and cert.put), delivers app.put with the
-    // reduced cert, learns `highest_n = 3` from 409 conflict, and registers n = 4 without any
-    // InvalidData or Compromise alarm.
+    // reduced cert, learns `highest_n = 3` from 409 conflict, and registers n = 4.
     let report = restored.receive(None).await.unwrap();
     assert!(restored.alarm().is_none(), "alarm: {:?}", restored.alarm());
     assert_eq!(restored.cert().hash(), renewed.hash());
@@ -23658,19 +23655,13 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_cu
     );
 
     // The second receive walks the feed and meets the app's earlier registrations n = 1..3:
-    // because `own_key_n` was set to 4, `restore_asks_about` covers them as a restore
-    // question rather than raising a `Compromise` alarm.
+    // because `own_key_n` was set to 4, they are the app's own, told once.
     let second = restored.receive(None).await.unwrap();
-    assert!(restored.alarm().is_none(), "alarm: {:?}", restored.alarm());
-    assert_eq!(restored.restore_question(), vec![1, 2, 3]);
-    assert!(
-        second
-            .events
-            .iter()
-            .any(|e| matches!(e, AppEvent::RestoreQuestion { n } if n == &[1, 2, 3])),
-        "expected RestoreQuestion([1, 2, 3]): {:?}",
-        second.events
-    );
+    assert_eq!(restored.pause(), None);
+    assert_eq!(taken(&restored), vec![1, 2, 3]);
+    let mut told = elsewhere(&report.events);
+    told.extend(elsewhere(&second.events));
+    assert!(matches!(told[..], [(1, Some(_))]), "{told:?}");
 }
 
 #[tokio::test]
