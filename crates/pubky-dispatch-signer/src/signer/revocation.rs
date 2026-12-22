@@ -512,7 +512,8 @@ impl Signer {
     /// - A backup or a Dispatch's copy that is read and shows a take-over or records behind
     ///   stops this send, alarm or not. A take-over shows at the Dispatch first, as a
     ///   newer copy (Dispatch wire 3.13).
-    /// - A backup that can't be read, is missing or doesn't open adds nothing. Nor does a
+    /// - A backup that can't be read, is missing, doesn't open or was written by a later version
+    ///   ([`Refusal::WrittenByLaterVersion`]) adds nothing: nothing is written over it. Nor does a
     ///   Dispatch's copy that can't be read, whatever the Dispatch answered instead, a signed
     ///   error included, or that doesn't verify for the identity. With neither copy read, the
     ///   revocation goes on with the records alone: it is the user's confirmed safety step,
@@ -549,11 +550,16 @@ impl Signer {
         // revocation writes nothing over it, so it is no take-over here. What it shows is
         // kept before any revocation's answer is ([`Signer::backup_read_before_signing`]);
         // a revocation it adds is sent with these.
-        if let Ok(Some(bytes)) = self.env.homeserver.get(SIGNER_BACKUP_PATH).await
-            && let Some(found) = self.open_backup(&bytes)?
-            && let Some(copies) = self.backup_read_kept(found).await?
-        {
-            self.keep_removals(copies).await?;
+        if let Ok(Some(bytes)) = self.env.homeserver.get(SIGNER_BACKUP_PATH).await {
+            let found = match self.open_backup(&bytes) {
+                Err(SignerError::Refused(Refusal::WrittenByLaterVersion)) => None,
+                read => read?,
+            };
+            if let Some(found) = found
+                && let Some(copies) = self.backup_read_kept(found).await?
+            {
+                self.keep_removals(copies).await?;
+            }
         }
         Ok((Named::check(&self.state)?, statuses))
     }

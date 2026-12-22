@@ -1399,7 +1399,7 @@ impl Signer {
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the version can't go higher",
             )))?;
-        let mut body = base.body().clone();
+        let mut body = base.next_base()?;
         body.version = version;
         body.signer = state.install;
         change(&mut body);
@@ -2544,7 +2544,7 @@ impl Signer {
         let Ok(backup) = serde_json::from_slice::<SignerBackup>(bytes) else {
             return Ok(None);
         };
-        Ok(self.keyring.open_backup(&backup)?)
+        self.keyring.open_backup(&backup)
     }
 
     /// Whether `backup`, sealed but not yet written, holds every removal the records hold

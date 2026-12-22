@@ -6,11 +6,12 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::{CLOCK_TOLERANCE_MS, Inbox, check_tag, decode, encode, fmt, open_value};
 use crate::enc::{hash, serde_b64};
-use crate::error::{Result, invalid};
-use crate::json::MAX_INT;
+use crate::error::{Error, Result, invalid};
+use crate::json::{MAX_INT, holds_unread};
 use crate::keys::IdentityKey;
 use crate::labels;
 use crate::sig::SignedDoc;
@@ -435,9 +436,55 @@ impl IdentityDoc {
         Self::verify(signed, &crate::enc::pubky_key(id)?)
     }
 
-    /// The members as read.
+    /// The members as read. A next version starts from [`IdentityDoc::next_base`] instead.
     pub fn body(&self) -> &IdentityBody {
         &self.body
+    }
+
+    /// The body a signer builds the next version on: this document's, refused when it was
+    /// signed with a member this version doesn't read, which the next version would drop
+    /// (Dispatch wire 3.3 "Written by a later version"). Every next version starts here,
+    /// whoever signed this one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::LaterVersion`] for such a member, at any depth and whatever its value.
+    pub fn next_base(&self) -> Result<IdentityBody> {
+        if self.holds_unread_members()? {
+            return Err(Error::LaterVersion(
+                "Dispatch wire 3.3: identity.json carries a member this version doesn't read"
+                    .into(),
+            ));
+        }
+        Ok(self.body.clone())
+    }
+
+    /// Whether the signed bytes carry a member this version doesn't read, at any depth. They
+    /// are never compared with its own encoding: writers may use any member order and
+    /// whitespace (Dispatch wire 1.1). A member it leaves out when absent or empty may be
+    /// written as `null` or empty.
+    fn holds_unread_members(&self) -> Result<bool> {
+        let signed: Value = serde_json::from_slice(&self.signed.body_bytes()?)?;
+        let read: Value = serde_json::from_slice(&self.body.to_json()?)?;
+        let (Value::Object(signed), Value::Object(read)) = (&signed, &read) else {
+            return Ok(true);
+        };
+        Ok(signed.iter().any(|(name, value)| match read.get(name) {
+            Some(known) => holds_unread(value, known),
+            // A name it leaves out can only be `null` or empty here: else it would read it.
+            None => !self.left_out_when_empty(read, name),
+        }))
+    }
+
+    /// Whether this version reads the top-level member `name` and left it out of `read`, its
+    /// own encoding of this body: the reader is asked, not a list kept beside it. A name it
+    /// reads, given a value of no type it takes, fails to read or reads otherwise; an unknown
+    /// one is passed over.
+    fn left_out_when_empty(&self, read: &Map<String, Value>, name: &str) -> bool {
+        let mut probe = read.clone();
+        probe.insert(name.to_owned(), Value::String("\u{0}".to_owned()));
+        serde_json::from_value::<IdentityBody>(Value::Object(probe))
+            .map_or(true, |probed| probed != self.body)
     }
 
     /// The signed document, in its exact bytes.
@@ -714,6 +761,40 @@ mod tests {
             &[],
             serde_json::to_vec(value).unwrap(),
         )
+    }
+
+    /// The document of [`body`] with its JSON edited.
+    fn edited(edit: impl FnOnce(&mut Value)) -> IdentityDoc {
+        let mut value = serde_json::from_slice(&body().to_json().unwrap()).unwrap();
+        edit(&mut value);
+        IdentityDoc::verify(&resign(&value), &identity().public()).unwrap()
+    }
+
+    #[test]
+    fn test_identity_next_base_refuses_a_member_it_does_not_read() {
+        assert_eq!(sign(body()).next_base().unwrap(), body());
+        // At any depth and whatever its value: a reader still takes the document.
+        for value in [Value::from(1), Value::Null, Value::Array(Vec::new())] {
+            let docs = [
+                edited(|v| v["later_member"] = value.clone()),
+                edited(|v| v["inbox"]["later_member"] = value.clone()),
+                edited(|v| v["apps"][0]["later_member"] = value.clone()),
+            ];
+            for doc in docs {
+                assert_eq!(doc.body(), &body());
+                assert!(matches!(doc.next_base(), Err(Error::LaterVersion(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn test_identity_next_base_takes_members_it_leaves_out_when_empty() {
+        let doc = edited(|v| {
+            v["record_max_age"] = Value::Null;
+            v["service_keys"] = Value::Array(Vec::new());
+            v["renewed"] = Value::Array(Vec::new());
+        });
+        assert_eq!(doc.next_base().unwrap(), body());
     }
 
     #[test]

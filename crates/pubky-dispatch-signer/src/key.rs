@@ -46,6 +46,7 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_core::signing::{Signs, SignsRequests};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::error::SignerError;
 use crate::signer::gate::GatePassed;
 
 /// The identity's 32-byte Ed25519 secret, its seed (Dispatch spec 13.3). Zeroized on drop, and
@@ -437,17 +438,18 @@ impl IdentityKeyring {
     ///
     /// # Errors
     ///
-    /// The errors of [`IdentityKeyring::with_key`].
+    /// [`crate::Refusal::WrittenByLaterVersion`] for one a later version wrote: an error, so no
+    /// caller takes it for an unreadable one, to recover without it or write over it (Dispatch
+    /// spec 12.8). The errors of [`IdentityKeyring::with_key`].
     pub(crate) fn open_backup(
         &self,
         backup: &SignerBackup,
-    ) -> Result<Option<BackupView>, KeyError> {
-        self.with_key(|key| {
-            backup
-                .open(key)
-                .ok()
-                .map(|records| BackupView::of(&records))
-        })
+    ) -> Result<Option<BackupView>, SignerError> {
+        match self.with_key(|key| backup.open(key).map(|records| BackupView::of(&records)))? {
+            Ok(view) => Ok(Some(view)),
+            Err(error @ pubky_dispatch_core::Error::LaterVersion(_)) => Err(error.into()),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Delete this identity's secret if the vault still holds it.

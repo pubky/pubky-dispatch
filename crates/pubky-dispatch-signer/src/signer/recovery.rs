@@ -509,7 +509,7 @@ impl Signer {
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the version can't go higher",
             )))?;
-        let mut body = base.body().clone();
+        let mut body = base.next_base()?;
         body.version = version;
         body.signer = state.install;
         body.generation = generation;

@@ -1201,7 +1201,10 @@ pub enum ChainError {
 
 fn reason(error: Error) -> String {
     match error {
-        Error::Invalid(why) | Error::Signature(why) | Error::Crypto(why) => why,
+        Error::Invalid(why)
+        | Error::Signature(why)
+        | Error::Crypto(why)
+        | Error::LaterVersion(why) => why,
     }
 }
 

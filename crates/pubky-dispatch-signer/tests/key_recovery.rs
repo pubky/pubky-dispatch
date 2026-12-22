@@ -2853,24 +2853,24 @@ async fn test_key_recovery_reads_the_copy_as_signed() {
         let expected = match case {
             "service" => {
                 world.dispatch.deliver_identity(&unknown).unwrap();
-                KeyRecoveryStop::UnknownMembers
+                Refusal::WrittenByLaterVersion
             }
             _ => {
                 world.dispatch.deliver_identity(&plain).unwrap();
                 world
                     .homeserver
                     .set(IDENTITY_PATH, serde_json::to_vec(unknown.signed()).unwrap());
-                KeyRecoveryStop::ServiceBehind {
+                Refusal::KeyRecovery(KeyRecoveryStop::ServiceBehind {
                     dispatch_version: plain.version(),
                     seen_version: plain.version(),
-                }
+                })
             }
         };
         assert_eq!(
             survey(&world, &Arc::new(MemoryStore::new()))
                 .await
                 .unwrap_err(),
-            refused(expected),
+            SignerError::Refused(expected),
             "{case}"
         );
     }
@@ -3298,7 +3298,7 @@ async fn test_key_recovery_refuses_an_unknown_member_whatever_its_value() {
                 survey(&world, &Arc::new(MemoryStore::new()))
                     .await
                     .unwrap_err(),
-                refused(KeyRecoveryStop::UnknownMembers),
+                SignerError::Refused(Refusal::WrittenByLaterVersion),
                 "{place} {value}"
             );
         }

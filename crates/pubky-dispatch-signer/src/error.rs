@@ -27,7 +27,7 @@ pub enum SignerError {
     Protocol(#[from] ProtocolError),
     /// Data that didn't verify or parse, such as a document from the network.
     #[error("invalid data: {0}")]
-    InvalidData(#[from] pubky_dispatch_core::Error),
+    InvalidData(#[source] pubky_dispatch_core::Error),
     /// A call to the Dispatch failed. A call that may not have arrived is resent with the same
     /// bytes by [`crate::Signer::resume`].
     #[error(transparent)]
@@ -67,6 +67,15 @@ pub enum SignerError {
         /// The signer ID the Dispatch's copy names.
         install: [u8; 16],
     },
+}
+
+impl From<pubky_dispatch_core::Error> for SignerError {
+    fn from(error: pubky_dispatch_core::Error) -> Self {
+        match error {
+            pubky_dispatch_core::Error::LaterVersion(_) => Refusal::WrittenByLaterVersion.into(),
+            error => Self::InvalidData(error),
+        }
+    }
 }
 
 /// Which of the signer's two atomic local records could not be decoded.
@@ -395,6 +404,13 @@ pub enum Refusal {
     /// user deals with it ([`crate::Alert::UnreadableBackupBeforeEnrollment`]).
     #[error("refused: the Homeserver holds a signer backup this install can't open")]
     UnreadableBackup,
+    /// A later version of the signer wrote what this call would build on or write over: the
+    /// signer backup, a hand-over or a copy of `identity.json`. The version this one signs, or
+    /// its backup, would drop what it doesn't read, so nothing is signed or sent for the
+    /// identity and nothing is written over it (Dispatch spec 12.8). The host tells the user
+    /// to update the app: the updated one makes the same call.
+    #[error("refused: a later version of the signer wrote this; update the app")]
+    WrittenByLaterVersion,
     /// A flow is in progress, or a restore's version naming this install is owed or in flight,
     /// which comes before any other step until its delivery has won or been refused for good
     /// (Dispatch wire 3.13): [`crate::Signer::resume`] finishes it first. While that version
@@ -467,10 +483,6 @@ pub enum KeyRecoveryStop {
     },
     /// What the survey shows changed since the user confirmed it: survey again and confirm.
     SurveyChanged,
-    /// The service's copy carries members this signer doesn't read, which a later version of
-    /// the signer signed: recovering here would drop them. A signer version that reads them
-    /// recovers.
-    UnknownMembers,
 }
 
 /// The signer's result type.

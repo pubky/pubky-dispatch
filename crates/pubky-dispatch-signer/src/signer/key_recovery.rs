@@ -58,8 +58,8 @@ use pubky_dispatch_client::store::OwnedStoreHandle;
 use pubky_dispatch_core::enc::{hash, lp, random_bytes, u64be};
 use pubky_dispatch_core::records::{
     AccountAssociation, AccountObservation, AppCert, AppRecord, CLOCK_TOLERANCE_MS, Enrollment,
-    EnrollmentAnswer, EnrollmentBody, IDENTITY_PATH, IdentityBody, IdentityDoc, IdentityPolicy,
-    Limits, RemovedApp, SIGNER_BACKUP_PATH, app_record_path,
+    EnrollmentAnswer, EnrollmentBody, IDENTITY_PATH, IdentityDoc, IdentityPolicy, Limits,
+    RemovedApp, SIGNER_BACKUP_PATH, app_record_path,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -1242,11 +1242,8 @@ impl Signer {
             .and_then(|signed| IdentityDoc::verify(signed, &identity).ok())
             .filter(|copy| copy.inbox().url == origin && copy.inbox().service_key == key)
             .ok_or_else(|| stop(KeyRecoveryStop::DispatchCopy))?;
-        // The recovery signs the copy's content from the members this signer reads: a copy
-        // that carries others, signed by a later signer, would lose them.
-        if carries_unknown_members(&copy)? {
-            return Err(stop(KeyRecoveryStop::UnknownMembers));
-        }
+        // Refused before the enrollment, not only once the version is built on the copy.
+        copy.next_base()?;
         let matched = backed_up
             .filter(|view| backup_matches(view, &copy, created))
             .cloned();
@@ -1758,7 +1755,7 @@ impl Signer {
     ///
     /// [`Refusal::KeyRecovery`] with [`KeyRecoveryStop::NotServing`] when the service at
     /// `origin` doesn't answer the account discovery (another service is the way on), or
-    /// [`KeyRecoveryStop::UnknownMembers`]; an `origin` that isn't a Dispatch origin; the
+    /// [`Refusal::WrittenByLaterVersion`]; an `origin` that isn't a Dispatch origin; the
     /// Dispatch's, the Homeserver's or the store's error.
     pub async fn survey_provider_loss_with_key(
         env: SignerEnv,
@@ -2115,10 +2112,8 @@ impl Signer {
             }
             .carried());
         };
-        // The version signs the members this signer reads, as at the service.
-        if carries_unknown_members(&base)? {
-            return Err(stop(KeyRecoveryStop::UnknownMembers));
-        }
+        // Refused before the enrollment, as at the service.
+        base.next_base()?;
         let lost = base.generation().max(found.generations);
         let kind = KeyRecoveryKind::ProviderLoss { lost: Some(lost) };
         let docs: Vec<&IdentityDoc> = seen.iter().collect();
@@ -2235,69 +2230,6 @@ impl Signer {
         // copies to build on: a missing or unreadable one is no reason to stop.
         state.homeserver_copy_waived = true;
         Ok(state)
-    }
-}
-
-/// Whether the body `copy` was signed with carries a member this signer doesn't read, at
-/// any depth. Its bytes are never compared with this signer's own encoding: writers may use
-/// any member order and whitespace (Dispatch wire 1.1). A member this signer leaves out when
-/// it is absent or empty may be written as `null` or empty; any other name it doesn't
-/// read counts, whatever its value.
-fn carries_unknown_members(copy: &IdentityDoc) -> Result<bool> {
-    let invalid = |error: serde_json::Error| {
-        SignerError::InvalidData(pubky_dispatch_core::Error::Invalid(error.to_string()))
-    };
-    let signed: serde_json::Value =
-        serde_json::from_slice(&copy.signed().body_bytes()?).map_err(invalid)?;
-    let read: serde_json::Value =
-        serde_json::from_slice(&copy.body().to_json()?).map_err(invalid)?;
-    let (serde_json::Value::Object(signed), serde_json::Value::Object(read)) = (&signed, &read)
-    else {
-        return Ok(true);
-    };
-    Ok(signed.iter().any(|(name, value)| match read.get(name) {
-        Some(known) => unknown_in(value, known),
-        // A name it leaves out can only be `null` or empty here: else it would read it.
-        None => !left_out_when_empty(read, name, copy.body()),
-    }))
-}
-
-/// Whether this signer reads the top-level member `name` of `identity.json` and left it out
-/// of `read`, its own encoding of `body`, as it leaves out a member that is absent or
-/// empty: the reader is asked, not a list kept beside it. A name it reads, given a value of
-/// no type it takes, fails to read or reads otherwise; an unknown one is passed over.
-fn left_out_when_empty(
-    read: &serde_json::Map<String, serde_json::Value>,
-    name: &str,
-    body: &IdentityBody,
-) -> bool {
-    let mut probe = read.clone();
-    probe.insert(
-        name.to_owned(),
-        serde_json::Value::String("\u{0}".to_owned()),
-    );
-    serde_json::from_value::<IdentityBody>(serde_json::Value::Object(probe))
-        .map_or(true, |probed| &probed != body)
-}
-
-/// Whether `signed` holds a member `read`, the same value as this signer reads it, lacks,
-/// below the top level, where this signer leaves no member out. Both come from the same
-/// bytes, so each list holds as many entries in both, and a member read as an object or a
-/// list was one: only names can differ.
-fn unknown_in(signed: &serde_json::Value, read: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    match (signed, read) {
-        (Value::Object(signed), Value::Object(read)) => {
-            signed.iter().any(|(name, value)| match read.get(name) {
-                Some(known) => unknown_in(value, known),
-                None => true,
-            })
-        }
-        (Value::Array(signed), Value::Array(read)) => signed
-            .iter()
-            .zip(read)
-            .any(|(value, known)| unknown_in(value, known)),
-        _ => false,
     }
 }
 

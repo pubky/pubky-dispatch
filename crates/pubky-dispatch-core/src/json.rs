@@ -59,6 +59,24 @@ pub fn parse_json_as<T: DeserializeOwned>(bytes: &[u8], doc: Doc<'_>) -> Result<
     Ok(serde_json::from_slice(bytes)?)
 }
 
+/// Whether `signed` holds a member, at any depth, that `read` lacks: `read` is the same value
+/// as this version writes it, from the type it reads it into. Both come from the same bytes,
+/// so each list holds as many entries in both, and only names can differ.
+pub(crate) fn holds_unread(signed: &serde_json::Value, read: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (signed, read) {
+        (Value::Object(signed), Value::Object(read)) => signed.iter().any(|(name, value)| {
+            read.get(name)
+                .is_none_or(|known| holds_unread(value, known))
+        }),
+        (Value::Array(signed), Value::Array(read)) => signed
+            .iter()
+            .zip(read)
+            .any(|(value, known)| holds_unread(value, known)),
+        _ => false,
+    }
+}
+
 /// Check that `bytes` are a strict JSON document without opaque members (Dispatch wire 1.1).
 ///
 /// # Errors

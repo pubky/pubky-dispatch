@@ -183,7 +183,8 @@ impl Signer {
     /// `Recovering` or `RecoveryRefused`.
     ///
     /// Refused with `RefusalKind::Erased`, `FlowInProgress`, `HandingOver`, `TakingOver`,
-    /// `NoBackup`, `UnreadableBackup` or `StaleBackup`; otherwise as `resume`. A signer call,
+    /// `NoBackup`, `UnreadableBackup`, `StaleBackup` or `WrittenByLaterVersion`; otherwise as
+    /// `resume`. A signer call,
     /// which waits its turn behind the call the signer is running: never awaited from inside
     /// a host callback of this signer
     /// ([signer host guide, 2.4](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#24-the-homeserver-and-the-store)).
