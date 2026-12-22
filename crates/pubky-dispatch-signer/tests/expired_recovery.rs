@@ -303,10 +303,9 @@ async fn test_provider_loss_waits_once_the_identity_was_erased_elsewhere() {
     // is absent again, as when the loss was declared. The Homeserver's copy is gone too, so
     // nothing is signed or published without the user.
     let (world, service, mut signer) = expired_recovery(Arc::new(MemoryStore::new())).await;
-    let mut files = world.homeserver.files.lock().unwrap();
-    files.remove(IDENTITY_PATH);
-    files.remove(SIGNER_BACKUP_PATH);
-    drop(files);
+    for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+        world.homeserver.files.lock().unwrap().remove(path);
+    }
     for _ in 0..2 {
         let missing = Refusal::HomeserverCopyMissing.into();
         assert_eq!(signer.resume().await, Err(missing));
