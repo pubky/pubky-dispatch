@@ -1028,7 +1028,12 @@ impl Signer {
         match built {
             Ok((state, flow)) => self.commit(state, Some(flow)).await,
             Err(error @ (SignerError::Refused(_) | SignerError::Alarm(_))) => {
-                Err(if self.enrollment_settled(&observed, &answer).await? {
+                let settled = match self.enrollment_settled(&observed, &answer).await {
+                    // A discovery that fails for now hides no alarm.
+                    Err(_) if matches!(error, SignerError::Alarm(_)) => false,
+                    settled => settled?,
+                };
+                Err(if settled {
                     self.end_key_recovery(held, error).await
                 } else {
                     // The enrollment's answer alone doesn't show a changed key. Until the

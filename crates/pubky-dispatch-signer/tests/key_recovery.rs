@@ -25,7 +25,7 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     Alert, AppFate, BackupFound, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey,
-    RecordsDiscarded, Refusal, Signer, SignerError, SignerStatus, UserConfirmed,
+    RecordsDiscarded, Refusal, Signer, SignerError, SignerStatus, Source, UserConfirmed,
 };
 
 fn confirmed() -> UserConfirmed {
@@ -1776,6 +1776,55 @@ async fn test_key_recovery_at_a_rotated_enrollment_key_keeps_an_unfinished_surve
             .any(|alert| matches!(alert, Alert::ServiceKeyNotFollowed { .. }))
     );
     signs_on(&world, &mut signer).await;
+}
+
+#[tokio::test]
+async fn test_key_recovery_answers_a_held_alarm_while_its_service_is_unreadable() {
+    // The enrollment is answered under a new service key, and the discovery that would show
+    // the change fails for now. The alarm this install holds is still the answer, with the
+    // recovery kept, and the discovery's next success ends it.
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH);
+    let shown = signer.survey_key_recovery().await.unwrap();
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/enroll".into(),
+    });
+    signer
+        .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+        .await
+        .unwrap_err();
+    drop(signer);
+    let alarm = Alert::Equivocation {
+        source: Source::Homeserver,
+        version: 1,
+    };
+    edit_state(&world, &store, |state| {
+        let number = state["next_alert_number"].as_u64().unwrap();
+        let alerts = state["alerts"].as_array_mut().unwrap();
+        alerts.push(serde_json::to_value(&alarm).unwrap());
+        let numbers = state["alert_numbers"].as_array_mut().unwrap();
+        numbers.push(number.into());
+        state["next_alert_number"] = (number + 1).into();
+    });
+    let mut env = world.env(store);
+    env.transport = other_key_at(&world, &["/enroll", "/account"], true);
+    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/account".into(),
+        code: ErrorCode::Unavailable,
+        current: serde_json::Value::Null,
+    });
+    let held = SignerError::Alarm(alarm);
+    assert_eq!(signer.resume().await.unwrap_err(), held);
+    assert!(signer.pending_key_recovery().is_some());
+    assert_eq!(signer.resume().await.unwrap_err(), held);
+    assert_eq!(signer.pending_key_recovery(), None);
 }
 
 #[tokio::test]

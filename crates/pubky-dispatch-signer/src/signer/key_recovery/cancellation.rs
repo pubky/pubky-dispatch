@@ -2,9 +2,9 @@
 //! (Dispatch spec 12.8, Dispatch account binding 3).
 
 use super::{
-    AccountAssociation, AccountObservation, ClientError, Enrollment, EnrollmentAnswer, Flow, Held,
-    KeyEnrollmentStep, KeyRecoveryStop, RecordsFault, RecoveryEnrollment, Refusal, RequestClient,
-    Result, Signer, SignerError, Target, UserConfirmed, gate, stop,
+    AccountObservation, ClientError, Enrollment, EnrollmentAnswer, Flow, Held, KeyEnrollmentStep,
+    KeyRecoveryStop, RecordsFault, RecoveryEnrollment, Refusal, RequestClient, Result, Signer,
+    SignerError, Target, UserConfirmed, gate, stop,
 };
 
 impl Signer {
@@ -137,8 +137,8 @@ impl Signer {
     }
 
     /// Whether the service that refused the enrollment with `error` shows that the account
-    /// selected in `observed` is gone: its erasure completed since, or a later account is
-    /// served. The selected key's own refusal is checked with that key. One that key didn't
+    /// selected in `observed` is gone: its erasure completed since, or a later account took its
+    /// place. The selected key's own refusal is checked with that key. One that key didn't
     /// sign proves nothing: only a discovery that verifies under another key shows that the
     /// service changed its key (Dispatch spec 12.5) and may have signed the refusal with it. A
     /// zero mark can also answer not hosted: the refusal alone never shows this (Dispatch
@@ -164,8 +164,9 @@ impl Signer {
         let erased = now.store_id == selected.store_id
             && now.erased_at > selected.erased_at
             && now.erased_at >= selected.created;
-        let replaced =
-            now.association == AccountAssociation::Account && now.created > selected.created;
+        // A later creation, also where the service lost that account and only its mark is left:
+        // the selected account is served no more (Dispatch account binding 1).
+        let replaced = now.created > selected.created;
         Ok(erased || replaced)
     }
 

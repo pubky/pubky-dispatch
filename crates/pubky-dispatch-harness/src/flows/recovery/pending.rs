@@ -553,6 +553,57 @@ async fn test_pending_key_recovery_ends_once_its_account_is_gone_under_a_new_key
     check_gone(Backend::Service, true).await;
 }
 
+/// The service lost the account the pending recovery selected, a provider loss in place took
+/// its mark over, and the service lost that later account too: only its mark is left, so
+/// nothing can answer for the selected one. The holder then declares the provider lost.
+async fn only_a_later_mark(world: &World, at: At, way: Way) -> FlowResult {
+    let alice = world.identity("alice")?;
+    world.add_dispatch(ORIGIN, &[&alice]).await?;
+    let (owner, owned) = Box::pin(set_up(world, &alice)).await?;
+    let left = Left::Unanswered;
+    let (owner, env, shown) = Box::pin(pending(world, &alice, owner, owned, at, left)).await?;
+    let mut owner = owner.ok_or("the owner is gone")?;
+    world.lose_account(ORIGIN, &alice).await?;
+    Box::pin(owner.declare_provider_loss(ORIGIN, confirmed())).await?;
+    drop(owner);
+    world.lose_account(ORIGIN, &alice).await?;
+    let stop = KeyRecoveryStop::NotServing;
+    Box::pin(ends(world, &alice, &env, shown, at, way, stop)).await?;
+    let keyring = world.keyring(&alice)?;
+    let survey = Signer::survey_provider_loss_with_key(env.clone(), keyring, ORIGIN);
+    let shown = KeyRecoveryConfirmed::shown_and_confirmed(&Box::pin(survey).await?, &[]);
+    let keyring = world.keyring(&alice)?;
+    let declared = Signer::declare_provider_loss_with_key(env, keyring, shown);
+    let mut signer = Box::pin(declared).await?;
+    Box::pin(signs_at(world, &alice, &mut signer, ORIGIN)).await
+}
+
+async fn check_later_mark(backend: Backend) {
+    for at in [At::NewStore, At::FirstSetup] {
+        for way in WAYS {
+            let result = Box::pin(crate::run_here(backend, async |world: &World| {
+                Box::pin(only_a_later_mark(world, at, way)).await
+            }))
+            .await;
+            assert!(
+                matches!(result, Ok(Some(_))),
+                "{at:?} {way:?}: {:?}",
+                result.err()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_pending_key_recovery_ends_where_only_a_later_mark_is_left_scripted() {
+    check_later_mark(Backend::Scripted).await;
+}
+
+#[tokio::test]
+async fn test_pending_key_recovery_ends_where_only_a_later_mark_is_left_service() {
+    check_later_mark(Backend::Service).await;
+}
+
 /// The account the pending recovery selected was erased, and an intermediary answers its
 /// enrollment with `status` in the service's place. That answer proves nothing, and the
 /// service's discovery shows no other key: the recovery stays as it was, until the service
