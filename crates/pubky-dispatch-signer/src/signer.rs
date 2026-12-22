@@ -65,6 +65,7 @@ mod recovery;
 mod renewal;
 mod restore;
 mod revocation;
+mod role;
 mod takeover;
 #[cfg(test)]
 mod vector_cases;
@@ -87,6 +88,7 @@ pub use link_approval::{
 pub use renewal::{CertChange, RunDue};
 pub use restore::RecordsDiscarded;
 pub use revocation::UserConfirmed;
+pub use role::{RestoredSigner, UserAction};
 pub use takeover::ReceivingApp;
 
 /// What the signer works with, from the host.
@@ -755,7 +757,9 @@ impl Signer {
         self.state.identity
     }
 
-    /// This install's signer ID (Dispatch spec 4.3).
+    /// This install's signer ID (Dispatch spec 4.3). The host keeps it in the app's own
+    /// backup, for [`Signer::restore_own`], and saves it whenever a call returns a signer, also
+    /// when it is unchanged (Dispatch spec 12.8).
     pub fn install_id(&self) -> [u8; 16] {
         self.state.install
     }

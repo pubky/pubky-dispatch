@@ -314,7 +314,8 @@ impl KeyRecovery {
     /// it and confirmed it, with `dropped` the 16-byte App IDs of listed apps the user chose to
     /// revoke too (Dispatch spec 12.8). Returns the version this install delivers as the
     /// signer. `confirmation` is `UserConfirmation::ShownAndConfirmed`, the host's word that
-    /// the user saw this survey and confirmed it.
+    /// the user saw this survey and confirmed it, or, with nothing dropped, that their action
+    /// that started a restore with no usable backup confirmed it (Dispatch spec 12.8).
     ///
     /// A backup the service's copy matches, found by the time the recovery runs, is restored from
     /// instead, as [`Signer::restore`] does, and `dropped` isn't applied then. A recovery with the
@@ -880,7 +881,8 @@ impl NewKeyRecovery {
     /// it and confirmed it, with `dropped` the 16-byte App IDs of listed apps the user chose
     /// to revoke too (Dispatch spec 12.8). Returns the open signer. `confirmation` is
     /// `UserConfirmation::ShownAndConfirmed`, the host's word that the user saw this survey and
-    /// confirmed it.
+    /// confirmed it, or, with nothing dropped, that their action that started a restore with no
+    /// usable backup confirmed it (Dispatch spec 12.8).
     ///
     /// A backup the service's copy matches, found by the time the recovery runs, is restored from
     /// instead, and `dropped` isn't applied then. A recovery with the key alone already in progress
