@@ -10,10 +10,10 @@
 
 use crate::signer::SignerRef;
 use crate::{Signer, SignerFfiError};
-use pubky_dispatch_core::records::AuthRequest;
+use pubky_dispatch_core::records::{AuthRequest, PathAccess};
 use pubky_dispatch_core::scopes::permission_names;
 use pubky_dispatch_core::sig::SignedDoc;
-use pubky_dispatch_signer::{AppReview, ApprovalConsent, ApprovedRequest, GrantPath};
+use pubky_dispatch_signer::{AppReview, ApprovalConsent, ApprovedRequest, AskedPath};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use zeroize::{Zeroize, Zeroizing};
@@ -71,15 +71,37 @@ impl fmt::Debug for AuthRequestInfo {
     }
 }
 
-/// One Homeserver path a protocol adds to an app's grant, with what it is for (Dispatch spec
-/// 3.4, Dispatch wire 3.9).
+/// What an app may do at a path of its grant (Dispatch spec 3.4, Dispatch wire 3.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PathAccessKind {
+    /// Read only (Dispatch wire 3.9).
+    Read,
+    /// Read and write (Dispatch wire 3.9).
+    ReadWrite,
+}
+
+impl From<PathAccess> for PathAccessKind {
+    fn from(access: PathAccess) -> Self {
+        match access {
+            PathAccess::Read => Self::Read,
+            PathAccess::ReadWrite => Self::ReadWrite,
+        }
+    }
+}
+
+/// One Homeserver path an app asks for beside its own record and backup folder, for the host
+/// to show the user (Dispatch spec 3.4, Dispatch wire 3.9).
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct GrantPathView {
-    /// The path, granted read and write: a file, or a folder ending in `/` (Dispatch spec 3.4).
+    /// The path: a folder and everything in it when it ends in `/`, one file otherwise
+    /// (Dispatch spec 3.4).
     pub path: String,
-    /// What the path is for, in the protocol's words, for the host to show the user (Dispatch
+    /// What the app may do there (Dispatch spec 3.4).
+    pub access: PathAccessKind,
+    /// What the path is for, in the words of the protocol that added it. Absent for a path the
+    /// app asks for itself: no protocol says what it is for, and the host says so (Dispatch
     /// spec 3.4).
-    pub purpose: String,
+    pub purpose: Option<String>,
 }
 
 impl fmt::Debug for GrantPathView {
@@ -88,11 +110,12 @@ impl fmt::Debug for GrantPathView {
     }
 }
 
-impl From<GrantPath> for GrantPathView {
-    fn from(grant: GrantPath) -> Self {
+impl From<AskedPath> for GrantPathView {
+    fn from(asked: AskedPath) -> Self {
         Self {
-            path: grant.path,
-            purpose: grant.purpose,
+            path: asked.path,
+            access: asked.access.into(),
+            purpose: asked.purpose,
         }
     }
 }
@@ -116,8 +139,9 @@ pub struct AppReviewView {
     /// The Pubky capabilities the auth request asks for, for display only: never the
     /// capabilities to grant, which are [`ApprovedRequestView::caps`] (Dispatch wire 3.9).
     pub asked_caps: String,
-    /// The paths the protocols added to the app's grant that the app asks for, which the user
-    /// may decline via [`ReviewedApp::decline`] (Dispatch spec 3.4, Dispatch wire 3.9).
+    /// Every path the app asks for beside its own record and backup folder, in the order it
+    /// names them, which the user may decline via [`ReviewedApp::decline`] (Dispatch spec 3.4,
+    /// Dispatch wire 3.9).
     pub grant_paths: Vec<GrantPathView>,
     /// True when the App ID is listed already with exactly the keys this request names:
     /// approving it renews the app's certificate with the scopes asked for (Dispatch wire 3.9
@@ -462,7 +486,8 @@ mod tests {
         };
         let grant = GrantPathView {
             path: secret_marker.into(),
-            purpose: secret_marker.into(),
+            access: PathAccessKind::ReadWrite,
+            purpose: Some(secret_marker.into()),
         };
         let review = AppReviewView {
             request_hash: vec![1; 32],
@@ -489,6 +514,24 @@ mod tests {
             format!("{approved:?}"),
         ] {
             assert!(!shown.contains(secret_marker), "{shown}");
+        }
+    }
+
+    #[test]
+    fn test_approval_grant_path_crosses_with_its_access_and_purpose() {
+        for (access, kind) in [
+            (PathAccess::Read, PathAccessKind::Read),
+            (PathAccess::ReadWrite, PathAccessKind::ReadWrite),
+        ] {
+            for purpose in [None, Some("sample data".to_owned())] {
+                let view = GrantPathView::from(AskedPath {
+                    path: "/pub/sample/".into(),
+                    access,
+                    purpose: purpose.clone(),
+                });
+                assert!(view.path == "/pub/sample/" && view.access == kind);
+                assert_eq!(view.purpose, purpose);
+            }
         }
     }
 
@@ -651,6 +694,10 @@ mod tests {
             assert!(!summary.renews);
             assert!(summary.declined.is_empty());
             assert_eq!(summary.grant_paths.len(), 2);
+            for path in &summary.grant_paths {
+                assert_eq!(path.access, PathAccessKind::ReadWrite);
+                assert!(path.purpose.is_some());
+            }
 
             // Declining the app's own record path is refused (`NotDeclinable`), naming it.
             let Err(SignerFfiError::Refused {
