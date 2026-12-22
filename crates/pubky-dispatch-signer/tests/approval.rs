@@ -1340,16 +1340,22 @@ async fn test_approval_withholds_renewal_claim_after_removal_delivery_fails() {
 }
 
 /// Neither `signer` nor the records in `store`, opened again, release or hold a claim for
-/// `request`.
+/// `request`, and the stored claim list is empty.
 async fn holds_no_claim(
     world: &World,
     signer: Signer,
     store: std::sync::Arc<pubky_dispatch_client::store::MemoryStore>,
     request: &[u8; 32],
 ) {
+    use pubky_dispatch_client::store::StateStore;
+    use pubky_dispatch_signer::state::signer_namespace;
     assert!(signer.approved(request).unwrap().is_none());
     assert!(!signer.holds_claim(request).unwrap());
     drop(signer);
+    let ns = signer_namespace(&world.key.public());
+    let stored: serde_json::Value =
+        serde_json::from_slice(&store.get(&ns, b"state").unwrap().unwrap()).unwrap();
+    assert_eq!(stored["claims"], serde_json::json!([]));
     let signer = Signer::open(world.env(store), world.keyring())
         .await
         .unwrap();
