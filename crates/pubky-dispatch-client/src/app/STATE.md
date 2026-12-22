@@ -496,7 +496,7 @@ A read after a restore, until a read took the own entry since the restore or a c
 | The directory shows | Next cause | Taken |
 |---|---|---|
 | no entry | none | |
-| an entry that doesn't verify, its record neither | `EntryUnverified` | nothing; a receive key in it that verifies is judged once the app goes on |
+| an entry that doesn't verify, its record neither | `EntryUnverified` | nothing; a receive key in it that verifies is judged at the first answer after a load (`App::check_shown_key`), and once the app goes on |
 | an entry that doesn't verify, its record S does | `EntryUnverified` for S = P or earlier; else as the rows below | S's record, as below |
 | S = P, or S earlier than P | none | S's record, when under P and later than the one held, or at the same time with another body; nothing while a record is pending |
 | S = L, L later than P, accepted | none | L, from that record |

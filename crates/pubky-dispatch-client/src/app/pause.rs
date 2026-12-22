@@ -171,8 +171,9 @@ impl App {
             && self.state.gone.is_none()
     }
 
-    /// Judge the app's key in `own`, the first answer with its own entry since the load. An
-    /// entry that doesn't verify shows no key: the feed and a conflict still show it.
+    /// Judge the app's key in `own`, the first answer with its own entry since the load, also
+    /// when that verifies beside a record that doesn't. One that doesn't verify shows no key:
+    /// the feed and a conflict still show it.
     pub(crate) async fn check_shown_key(&mut self, own: &OwnDirectory) -> Result<(), AppError> {
         if !self.own_key_unchecked() {
             return Ok(());
@@ -183,7 +184,10 @@ impl App {
             .apps
             .iter()
             .find(|app| app.app_id == me)
-            .and_then(|app| app.receive_key.clone())
+            .map_or_else(
+                || own.unverified.as_ref()?.receive_key.clone(),
+                |app| app.receive_key.clone(),
+            )
         {
             self.judge_directory_key(&shown).await?;
         }

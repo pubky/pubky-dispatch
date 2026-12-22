@@ -101,44 +101,62 @@ async fn test_own_record_unread_record_is_signed_again_after_a_second_read() {
 #[tokio::test]
 async fn test_own_record_directory_that_never_verifies_gets_one_record_and_one_key() {
     // Neither part of the entry verifies, at any read: one record and one registration go,
-    // over several reads, a load, and answers without an entry or with another bad one.
-    let w = World::new();
-    let mut app = loaded_over_a_bad_entry(&w, |w, id| {
-        unverifiable_entry(w, id);
-        unverifiable_record(w, id);
-    })
-    .await;
-    let id = app.app_id();
-    let (puts, keys) = (w.app_puts(), registrations(&w));
-    for read in 0..6 {
-        w.clock.advance_ms(1_000);
-        match read {
-            2 => {
-                drop(app);
-                app = w.load_publishing_on(w.store.clone(), id).await;
+    // over several reads, a load, and answers without an entry or with another bad one. The
+    // registration of a restore is that one.
+    for restore in [false, true] {
+        let w = World::new();
+        let (app, backup) = backed_up(&w).await;
+        let id = app.app_id();
+        drop(app);
+        unverifiable_entry(&w, id);
+        unverifiable_record(&w, id);
+        let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+        let (mut app, store) = if restore {
+            let env = w.env_on(Arc::clone(&store));
+            let app = App::restore(env, w.protocol.clone(), publishing(), &backup).await;
+            (app.unwrap(), store)
+        } else {
+            let mut app = w.load_publishing_on(w.store.clone(), id).await;
+            not_now(app.update_accepts().await, "doesn't verify");
+            (app, w.store.clone() as Arc<dyn StateStore>)
+        };
+        let (puts, keys) = (w.app_puts(), registrations(&w));
+        for read in 0..6 {
+            w.clock.advance_ms(1_000);
+            match read {
+                2 => {
+                    drop(app);
+                    app = w.load_publishing_on(store.clone(), id).await;
+                }
+                3 => w.dispatch.fail_next(Fault::Replace {
+                    path: "/directory".into(),
+                    member: "apps".into(),
+                    value: json!([]),
+                }),
+                4 => {
+                    w.dispatch.lock().apps.get_mut(&id).unwrap().shown_key = w.held(id);
+                }
+                _ => {}
             }
-            3 => w.dispatch.fail_next(Fault::Replace {
-                path: "/directory".into(),
-                member: "apps".into(),
-                value: json!([]),
-            }),
-            4 => {
-                w.dispatch.lock().apps.get_mut(&id).unwrap().shown_key = w.held(id);
-            }
-            _ => {}
+            app.receive(None).await.unwrap();
+            assert_eq!(w.app_puts(), puts + 1, "restore {restore}, read {read}");
+            assert_eq!(
+                registrations(&w),
+                keys + 1,
+                "restore {restore}, read {read}"
+            );
         }
-        app.receive(None).await.unwrap();
-        assert_eq!(w.app_puts(), puts + 1, "read {read}");
-        assert_eq!(registrations(&w), keys + 1, "read {read}");
+        assert_eq!(told(&mut app).await, [RecordBaseCause::EntryUnverified]);
+        // The registration was accepted with its proof: the key is the app's current one.
+        assert_eq!(app.receive_key_numbers().last(), Some(&1));
+        assert!(app.state.receive_keys[&1].registered);
+        app.set_protocol_member(PROTO, member(json!({ "a": 3 })), None)
+            .await
+            .unwrap();
+        assert_eq!(w.app_puts(), puts + 2);
+        assert_eq!(app.pause(), None);
+        assert_eq!(app.alarm(), None);
     }
-    assert_eq!(told(&mut app).await, [RecordBaseCause::EntryUnverified]);
-    // The registration was accepted with its proof: the key is the app's current one.
-    assert_eq!(app.receive_key_numbers().last(), Some(&1));
-    assert!(app.state.receive_keys[&1].registered);
-    app.set_protocol_member(PROTO, member(json!({ "a": 3 })), None)
-        .await
-        .unwrap();
-    assert_eq!(w.app_puts(), puts + 2);
 }
 
 #[tokio::test]
@@ -168,6 +186,38 @@ async fn test_own_record_unread_entry_is_gone_on_from_again_once_one_verified() 
     );
     app.receive(None).await.unwrap();
     assert_eq!(registrations(&w), keys + 2);
+}
+
+#[tokio::test]
+async fn test_own_record_answer_without_an_entry_keeps_the_one_attempt() {
+    // After the app went on, the directory leaves its entry out, and then shows one that
+    // doesn't verify again: the app, loaded since, changes its record as it is and goes on
+    // no second time.
+    let w = World::new();
+    let mut app = loaded_over_a_bad_entry(&w, |w, id| {
+        unverifiable_entry(w, id);
+        unverifiable_record(w, id);
+    })
+    .await;
+    let id = app.app_id();
+    let (puts, keys) = (w.app_puts(), registrations(&w));
+    app.receive(None).await.unwrap();
+    w.dispatch.fail_next(Fault::Replace {
+        path: "/directory".into(),
+        member: "apps".into(),
+        value: json!([]),
+    });
+    app.receive(None).await.unwrap();
+    assert_eq!(app.state.base_unread, None);
+    drop(app);
+    w.clock.advance_ms(1_000);
+    let mut app = w.load_publishing_on(w.store.clone(), id).await;
+    app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+        .await
+        .unwrap();
+    app.receive(None).await.unwrap();
+    assert_eq!(w.app_puts(), puts + 2, "the first and the change");
+    assert_eq!(registrations(&w), keys + 1);
 }
 
 #[tokio::test]
@@ -205,10 +255,10 @@ async fn test_own_record_one_unread_answer_signs_nothing() {
 #[tokio::test]
 async fn test_own_record_failed_second_read_decides_nothing() {
     // A read that fails isn't an entry that doesn't verify: nothing is signed, and the next
-    // read that gets an answer goes on.
+    // read that gets an answer goes on. The entry's key verifies, so no fresh one goes.
     let w = World::new();
     let mut app = loaded_over_a_bad_entry(&w, unverifiable_record).await;
-    let puts = w.app_puts();
+    let (puts, keys) = (w.app_puts(), registrations(&w));
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/directory".into(),
         after: 1,
@@ -218,6 +268,7 @@ async fn test_own_record_failed_second_read_decides_nothing() {
     not_now(app.publish_record().await, "doesn't verify");
     app.receive(None).await.unwrap();
     assert_eq!(w.app_puts(), puts + 1);
+    assert_eq!(registrations(&w), keys);
 }
 
 #[tokio::test]
@@ -235,6 +286,7 @@ async fn test_own_record_record_that_verifies_beside_a_bad_key_is_taken() {
     let (puts, keys) = (w.app_puts(), registrations(&w));
     let mut app = w.load_publishing_on(w.store.clone(), id).await;
     not_now(app.update_accepts().await, "doesn't verify");
+    assert_eq!(app.record(), later.signed(), "taken before any feed");
     app.receive(None).await.unwrap();
     assert_eq!(w.held(id).as_ref(), Some(later.signed()));
     assert_eq!(app.record(), later.signed());
@@ -258,6 +310,33 @@ async fn test_own_record_goes_on_from_a_later_record_the_feed_shows() {
     assert_eq!(protocol_member(&restored), member(json!({ "a": 7 })));
     assert!(record_of(&restored).updated_at() > later.updated_at());
     assert_eq!(w.held(id).as_ref(), Some(restored.record()));
+}
+
+#[tokio::test]
+async fn test_own_record_waits_for_the_end_of_a_long_feed() {
+    // The later record lies past what one read takes: the reads before the feed's end sign
+    // nothing, and the one that reaches it goes on from that record.
+    let w = World::new();
+    let (app, backup) = backed_up(&w).await;
+    let id = app.app_id();
+    let cert = app.cert().clone();
+    drop(app);
+    for _ in 0..=crate::app::feed::FEED_PAGES_PER_READ {
+        w.note(id, "queued");
+    }
+    let later = signed_later(&w, &cert, json!({ "a": 7 }));
+    delivers(&w, &later);
+    unverifiable_record(&w, id);
+    let puts = w.app_puts();
+    let mut restored = restored_publishing(&w, &backup).await;
+    restored.config.page_size = 1;
+    assert!(restored.receive(None).await.unwrap().more);
+    assert_eq!(w.app_puts(), puts);
+    while restored.receive(None).await.unwrap().more {
+        assert_eq!(w.app_puts(), puts);
+    }
+    assert_eq!(protocol_member(&restored), member(json!({ "a": 7 })));
+    assert_eq!(w.app_puts(), puts + 1);
 }
 
 #[tokio::test]
@@ -303,6 +382,39 @@ async fn test_own_record_unread_record_beside_another_copys_key_pauses() {
     );
     assert_eq!(app.pause().map(|pause| pause.n), Some(1));
     assert_eq!((w.app_puts(), registrations(&w)), (puts, keys + 1));
+}
+
+#[tokio::test]
+async fn test_own_record_first_look_reads_the_key_beside_an_unread_record() {
+    // Another copy took over, and the record it put doesn't verify here: the key beside it
+    // does, so the copy left behind pauses at its first write, before it changes anything.
+    let w = World::new();
+    let (app, _) = backed_up(&w).await;
+    let id = app.app_id();
+    crate::app::tests::other_copy_registers(&w.dispatch, app.cert(), 1);
+    drop(app);
+    unverifiable_record(&w, id);
+    let puts = w.app_puts();
+    let mut app = w.load_publishing_on(w.store.clone(), id).await;
+    let refused = app
+        .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+        .await;
+    assert!(
+        matches!(refused, Err(AppError::Refused(Refusal::Paused))),
+        "{refused:?}"
+    );
+    assert_eq!(w.app_puts(), puts);
+}
+
+#[tokio::test]
+async fn test_own_record_conflict_reads_the_key_beside_an_unread_record() {
+    // A registration is refused with no key named, and the entry's record doesn't verify:
+    // the key beside it does, and shows that another copy took over.
+    let w = World::new();
+    let mut app = loaded_over_a_bad_entry(&w, unverifiable_record).await;
+    crate::app::tests::other_copy_registers(&w.dispatch, app.cert(), 1);
+    let read = app.conflict_receive_key(&json!({})).await.unwrap();
+    assert_eq!(read.n(), 1);
 }
 
 #[tokio::test]
