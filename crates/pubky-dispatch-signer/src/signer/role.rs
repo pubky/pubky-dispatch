@@ -96,7 +96,8 @@ impl Signer {
     /// a signer, [`KeyRecoveryStop::NotServing`] to be tried again, and
     /// [`KeyRecoveryStop::SurveyChanged`] where the copies changed again while this call
     /// surveyed them a second time: make the same call again. A host, store or transport
-    /// error, also to be tried again. Otherwise as [`Signer::restore`].
+    /// error, or the service's `503 unavailable`, also to be tried again. Otherwise as
+    /// [`Signer::restore`].
     pub async fn restore_own(
         env: SignerEnv,
         keyring: IdentityKeyring,
