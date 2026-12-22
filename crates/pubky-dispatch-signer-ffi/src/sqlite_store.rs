@@ -2995,6 +2995,38 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_sqlite_provider_loss_with_key_declares_on_a_new_directory() {
+        let (service, _home, id_vault) = restore_fixture();
+        let key_vault = Arc::new(TestVault::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("new").to_string_lossy().into_owned();
+        let loss = crate::KeyProviderLoss::on_sqlite(
+            [
+                Box::new(service.signer_env_factory()),
+                Box::new(service.signer_env_factory()),
+            ],
+            id_vault.boxed(),
+            dir.clone(),
+            key_vault.boxed(),
+            "https://dispatch.example".into(),
+        )
+        .await
+        .unwrap();
+        let shown = loss.survey().unwrap();
+        assert_eq!(
+            shown.kind,
+            crate::KeyRecoveryKindView::ProviderLoss { lost: None }
+        );
+        let recovered = loss
+            .declare(Vec::new(), crate::UserConfirmation::ShownAndConfirmed)
+            .await
+            .unwrap();
+        assert_eq!(recovered.status().unwrap(), SignerStatus::Signing);
+        shutdown_sqlite_signers(dir).await.unwrap();
+    }
+
     /// The host's Homeserver object over `home`, which tells where its last reference went:
     /// off the runtime workers or not.
     #[cfg(feature = "test-fixtures")]
