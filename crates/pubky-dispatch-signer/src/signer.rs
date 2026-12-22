@@ -1153,6 +1153,9 @@ impl Signer {
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn check_copies_steps(&mut self) -> Result<Option<DispatchRead>> {
         let Some(newest) = self.state.newest_doc()? else {
+            // No version to compare the Dispatch's or the Homeserver's copy with, as after a
+            // refused first delivery. The backup still shows another install that took over.
+            self.check_backup_copy().await?;
             return Ok(None);
         };
         let read = self.ensure_signer().await?;
