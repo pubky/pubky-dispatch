@@ -144,9 +144,6 @@ impl Signer {
         let answer = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
             .enroll(signed)
             .await?;
-        if Some(answer.created) != target.created {
-            return Err(stop(KeyRecoveryStop::NotServing));
-        }
         // Ordinary recovery has its own key-change handling. Only the originally
         // selected service key can settle the enrollment for an offline stop.
         if held != Held::Unusable && answer.service_key == observed.body().service_key {

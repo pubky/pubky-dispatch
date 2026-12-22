@@ -1552,7 +1552,7 @@ async fn test_key_recovery_only_past_a_refused_backup() {
     let shown = survey(&world, &store).await.unwrap();
     world.dispatch.fail_next(DispatchFault::Error {
         path: "/apps".into(),
-        code: ErrorCode::Staged,
+        code: ErrorCode::Unavailable,
         current: serde_json::Value::Null,
     });
     let requests = world.transport.requests().len();
