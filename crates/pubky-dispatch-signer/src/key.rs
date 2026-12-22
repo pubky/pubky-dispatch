@@ -506,22 +506,26 @@ impl BackupView {
     }
 
     /// Whether another install than `own_signer` wrote it at or past `own_newest`, the
-    /// high-water mark's document, which built on `own_prev`: it took over, and this one
-    /// stops (Dispatch wire 3.13 "Another install's backup"; the core's `taken_over`). One that
-    /// builds on `own_prev` too and isn't the mark itself is a losing delivery's, whatever its
-    /// version, and this install, still the signer, writes over it.
+    /// high-water mark's document, which built on `own_prev` at the account created at
+    /// `own_created`: it took over, and this one stops (Dispatch wire 3.13 "Another install's
+    /// backup"; the core's `taken_over`). One that builds on `own_prev` too and isn't the mark
+    /// itself is a losing delivery's, whatever its version, and this install, still the
+    /// signer, writes over it.
     pub(crate) fn taken_over(
         &self,
         own_signer: &[u8; 16],
         own_newest: Option<&IdentityDoc>,
         own_prev: Option<[u8; 32]>,
+        own_created: Option<u64>,
     ) -> bool {
         pubky_dispatch_core::records::backup_taken_over(
             &self.identity_doc,
             self.prev,
+            self.account_created,
             own_signer,
             own_newest,
             own_prev,
+            own_created,
         )
     }
 
@@ -1056,21 +1060,38 @@ pub(crate) mod tests {
         let (me, other) = ([1; 16], [2; 16]);
         let (built_on, elsewhere) = (Some([5; 32]), Some([9; 32]));
         let mine = doc(3, me, Some(60));
+        let taken = |found: BackupView, mark: &IdentityDoc, mark_prev| {
+            found.taken_over(&me, Some(mark), mark_prev, Some(123))
+        };
         // Another install's, built on what the mark built on: a losing delivery's, at the
         // mark's version or past it, as after a spent version.
-        assert!(!view(doc(3, other, None), built_on).taken_over(&me, Some(&mine), built_on));
-        assert!(!view(doc(4, other, None), built_on).taken_over(&me, Some(&mine), built_on));
+        assert!(!taken(view(doc(3, other, None), built_on), &mine, built_on));
+        assert!(!taken(view(doc(4, other, None), built_on), &mine, built_on));
         // Built on something else, at or past the mark: taken over.
-        assert!(view(doc(3, other, None), elsewhere).taken_over(&me, Some(&mine), built_on));
-        assert!(view(doc(4, other, None), elsewhere).taken_over(&me, Some(&mine), built_on));
+        assert!(taken(view(doc(3, other, None), elsewhere), &mine, built_on));
+        assert!(taken(view(doc(4, other, None), elsewhere), &mine, built_on));
         // The mark itself, another install's: taken over.
         let theirs = doc(3, other, None);
-        assert!(view(theirs.clone(), built_on).taken_over(&me, Some(&theirs), built_on));
-        // Behind the mark, this install's own, or a first version's: as before.
-        assert!(!view(doc(2, other, None), elsewhere).taken_over(&me, Some(&mine), built_on));
-        assert!(!view(doc(5, me, None), elsewhere).taken_over(&me, Some(&mine), built_on));
-        assert!(view(doc(3, other, None), None).taken_over(&me, Some(&mine), None));
-        assert!(view(doc(1, other, None), None).taken_over(&me, None, None));
+        assert!(taken(view(theirs.clone(), built_on), &theirs, built_on));
+        // Behind the mark, or this install's own.
+        assert!(!taken(
+            view(doc(2, other, None), elsewhere),
+            &mine,
+            built_on
+        ));
+        assert!(!taken(view(doc(5, me, None), elsewhere), &mine, built_on));
+        // Without a `prev`, only two first versions of one account build on the same base.
+        let first = doc(1, me, None);
+        let rival = || view(doc(1, other, None), None);
+        assert!(!taken(rival(), &first, None));
+        // Of two accounts the one created later is the later one, whatever the versions.
+        assert!(rival().taken_over(&me, Some(&first), None, Some(122)));
+        assert!(rival().taken_over(&me, Some(&mine), built_on, Some(122)));
+        assert!(!rival().taken_over(&me, Some(&first), None, Some(124)));
+        assert!(taken(view(doc(3, other, None), None), &first, None));
+        assert!(taken(view(doc(3, other, None), None), &mine, None));
+        // Before any version of this install's own, any other install's backup.
+        assert!(rival().taken_over(&me, None, None, None));
     }
 
     #[test]

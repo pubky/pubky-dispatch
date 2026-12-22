@@ -522,15 +522,17 @@ failure_kinds! {
         /// There is no ordinary recovery that the holder can stop before its version is signed
         /// (Dispatch spec 12.8). What to do: [signer host guide, 2.13 Backup and restore](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
         NoPendingKeyRecovery,
-        /// The original first creation expired and can't be replaced under the same account
-        /// binding (Dispatch account binding 3). What to do: [signer host guide, 2.1 First set-up
+        /// The call needs a pending first creation it can use at the service named: none is
+        /// pending there, or the service's account, store or erasures aren't those it was signed
+        /// for (Dispatch account binding 3). What to do: [signer host guide, 2.1 First set-up
         /// and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstEnrollmentUnavailable,
         /// The identity was set up elsewhere, before this install signed a first creation or
         /// while that was pending (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstEnrollmentHeld,
-        /// First discovery found an account or its mark before this install signed a creation
-        /// (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1
+        /// First discovery found an account an install set up, or left with its backup written,
+        /// or its mark, before this install signed a creation (Dispatch account binding 3,
+        /// Dispatch spec 12.8). What to do: [signer host guide, 2.1
         /// First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstAccountPresent,
         /// The store holds no signer records for this identity. What to do: [signer host
@@ -558,8 +560,8 @@ failure_kinds! {
         /// 1). What to do: [signer host guide, 2.9 Provider loss and recovery](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#29-provider-loss-and-recovery).
         HomeserverCopyMissing,
         /// The Homeserver's `identity.json` doesn't verify, which the signer's own steps never
-        /// leave (Dispatch spec 12.6 step 1), or it stops an expired first creation from being
-        /// replaced (Dispatch account binding 3). What to do: [signer host guide, 2.9 Provider
+        /// leave (Dispatch spec 12.6 step 1), or it stops a first set-up from
+        /// going on (Dispatch account binding 3). What to do: [signer host guide, 2.9 Provider
         /// loss and recovery](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#29-provider-loss-and-recovery),
         /// and [2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         HomeserverCopyUnreadable,

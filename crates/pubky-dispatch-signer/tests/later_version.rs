@@ -433,26 +433,34 @@ async fn test_later_version_backup_is_never_written_over() {
 #[tokio::test]
 async fn test_later_version_backup_stops_a_first_setup() {
     // The backup of an identity whose document isn't on the Homeserver, and a service that
-    // holds no account of it: nothing is signed, sent or kept for a first version.
+    // holds no account of it, or one no install finished setting up: nothing is signed, sent
+    // or kept for a first version.
     for how in RECORDS.into_iter().chain(["suite"]) {
-        let world = World::new();
-        let (signer, _) = world.enrolled().await;
-        drop(signer);
-        let fresh = World::new();
-        fresh
-            .homeserver
-            .set(SIGNER_BACKUP_PATH, later_backup(&world, how));
-        let store = empty();
-        let mut signer = Signer::create(fresh.env(store.clone()), fresh.keyring(), DISPATCH_ORIGIN)
-            .await
-            .unwrap();
-        let before = (held(&fresh), snapshot(&fresh, &store));
-        for _ in 0..2 {
-            assert_eq!(signer.resume().await.unwrap_err(), REFUSED, "{how}");
-            let after = (held(&fresh), snapshot(&fresh, &store));
-            assert_eq!(after, before, "{how}");
+        for unfinished in [false, true] {
+            let world = World::new();
+            let (signer, _) = world.enrolled().await;
+            drop(signer);
+            let fresh = World::new();
+            if unfinished {
+                fresh.create_staged_account().await;
+            }
+            fresh
+                .homeserver
+                .set(SIGNER_BACKUP_PATH, later_backup(&world, how));
+            let store = empty();
+            let mut signer =
+                Signer::create(fresh.env(store.clone()), fresh.keyring(), DISPATCH_ORIGIN)
+                    .await
+                    .unwrap();
+            let before = (held(&fresh), snapshot(&fresh, &store));
+            for _ in 0..2 {
+                let refused = signer.resume().await;
+                assert_eq!(refused.unwrap_err(), REFUSED, "{how}, {unfinished}");
+                let after = (held(&fresh), snapshot(&fresh, &store));
+                assert_eq!(after, before, "{how}, {unfinished}");
+            }
+            assert_eq!(signer.status(), SignerStatus::Enrolling, "{how}");
         }
-        assert_eq!(signer.status(), SignerStatus::Enrolling, "{how}");
     }
 }
 
