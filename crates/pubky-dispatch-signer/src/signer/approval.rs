@@ -22,6 +22,10 @@
 //! renewing version, committed with it and released the same way. A listed App ID with
 //! other keys is refused.
 //!
+//! With the `approval-inbox` feature, `Signer::review_link` and `Signer::approve_link` take the
+//! app's sign-in link and do steps 3 to 6 below for the host, which only makes the grant, and
+//! `Signer::resume_approvals` finishes what was interrupted (Dispatch wire 3.10.1).
+//!
 //! # What the host does, in this order
 //!
 //! The relay and the Pubky grant are Pubky's transport, so they are the host's, through its
@@ -137,9 +141,12 @@ pub struct AppReview {
     pub renews: bool,
     /// What the review showed, as [`Signer::review`] made it, with no declines.
     shown: ApprovalConsent,
-    request: AppRequest,
+    pub(super) request: AppRequest,
     auth: AuthRequest,
     protocols: Protocols,
+    /// The sign-in link it was read from, for [`Signer::approve_link`].
+    #[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
+    pub(super) link: Option<zeroize::Zeroizing<String>>,
 }
 
 /// The reviewed terms and selected paths that the host saves after user confirmation.
@@ -267,7 +274,7 @@ impl AppReview {
     }
 
     /// The capabilities to grant: those asked for, in their order, less the declined paths.
-    fn granted_caps(&self) -> String {
+    pub(super) fn granted_caps(&self) -> String {
         self.shown
             .asked_caps
             .split(',')
@@ -403,6 +410,8 @@ impl Signer {
             request: request.clone(),
             auth: auth.clone(),
             protocols,
+            #[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
+            link: None,
         })
     }
 

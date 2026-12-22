@@ -188,10 +188,12 @@ impl Homeserver for TestHomeserver {
     }
 }
 
-/// A store whose commits fail with `Unavailable`, applying nothing, while `failing` is set.
+/// A store whose commits fail with `Unavailable`, applying nothing, while `failing` is set or
+/// once the commits [`FlakyStore::fail_after`] allows went through.
 pub struct FlakyStore {
     pub inner: Arc<MemoryStore>,
     pub failing: Mutex<bool>,
+    pub commits_left: Mutex<Option<usize>>,
 }
 
 impl FlakyStore {
@@ -199,11 +201,17 @@ impl FlakyStore {
         Arc::new(Self {
             inner,
             failing: Mutex::new(false),
+            commits_left: Mutex::new(None),
         })
     }
 
     pub fn fail(&self, failing: bool) {
         *self.failing.lock().unwrap() = failing;
+    }
+
+    /// Fail every owned commit after `commits` more; `None` fails none.
+    pub fn fail_after(&self, commits: Option<usize>) {
+        *self.commits_left.lock().unwrap() = commits;
     }
 }
 
@@ -247,6 +255,9 @@ impl StateStore for FlakyStore {
     {
         if *self.failing.lock().unwrap() {
             return Err(StoreError::Unavailable);
+        }
+        if let Some(left) = self.commits_left.lock().unwrap().as_mut() {
+            *left = left.checked_sub(1).ok_or(StoreError::Unavailable)?;
         }
         self.inner.commit_if(ns, owner, batch)
     }

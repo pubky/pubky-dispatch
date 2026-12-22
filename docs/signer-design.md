@@ -140,6 +140,7 @@ pub trait Protocol: Send + Sync {
 | the flow in progress (below) and its signed artifacts | crash recovery | |
 | the previous service and its pointer window | offering erasure | 12.5, 12.7 |
 | pending alerts | the user is told even after a restart | |
+| approvals from sign-in links, each until its hour is over: the step it reached, with the link and the consent or the sealed claim that step needs | finishing or ending an interrupted approval, and never repeating a grant | wire 3.10.1 |
 
 The list of apps isn't stored separately: it comes from the newest document and the referenced certificates.
 
@@ -302,6 +303,10 @@ impl Signer {
     async fn approve(&mut self, review: AppReview) -> Result<ApprovedRequest>;      // cert, version, approval and claim
     fn approved(&self, request: &[u8; 32]) -> Result<Option<ApprovedRequest>>;     // the claim, once its version is delivered
     async fn claim_delivered(&mut self, request: &[u8; 32]) -> Result<()>;          // the host sent the claim and the grant
+    // the same from a sign-in link, saved and finished by the signer (wire 3.10.1)
+    fn review_link(&self, link: &str) -> Result<AppReview>;
+    async fn approve_link(&mut self, review: AppReview, host: &impl ApprovalHost) -> Result<ApprovalOutcome>;
+    async fn resume_approvals(&mut self, host: &impl ApprovalHost) -> Result<ResumedApprovals>;   // then run_due
     async fn renew(&mut self, app: [u8; 16], change: CertChange) -> Result<IdentityDoc>;   // a reduction's closing follows at once
     async fn complete_renewals(&mut self) -> Result<Vec<[u8; 16]>>;                         // cooperative: until = record_at + 5 min
     async fn revoke(&mut self, app: [u8; 16], distrust_from: Option<u64>, ok: UserConfirmed) -> Result<IdentityDoc>;

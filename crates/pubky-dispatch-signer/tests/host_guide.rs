@@ -46,6 +46,10 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../src/signer/key_recovery.rs"),
     ),
     (
+        "signer/link_approval.rs",
+        include_str!("../src/signer/link_approval.rs"),
+    ),
+    (
         "signer/recovery.rs",
         include_str!("../src/signer/recovery.rs"),
     ),
@@ -97,6 +101,8 @@ const COVERED: &[&str] = &[
     "AppFate",
     "BackupFound",
     "KeyRecoveryKind",
+    "GrantOutcome",
+    "ApprovalOutcome",
 ];
 
 /// Public enums a host never receives or returns, so the guide needn't name their variants.

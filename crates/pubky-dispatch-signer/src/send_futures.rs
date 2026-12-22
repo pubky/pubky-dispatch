@@ -97,3 +97,15 @@ fn signer_futures_are_send(
     is_send(signer.purge_removed([0; 16]));
     is_send(signer.serve_full_bundles());
 }
+
+/// The calls that approve by a sign-in link, as [`signer_futures_are_send`].
+#[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
+#[allow(dead_code)]
+fn link_approvals_are_send(
+    signer: &mut Signer,
+    review: AppReview,
+    host: &impl crate::ApprovalHost,
+) {
+    is_send(signer.approve_link(review, host));
+    is_send(signer.resume_approvals(host));
+}

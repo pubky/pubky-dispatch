@@ -118,6 +118,8 @@ A canceled blocking save retains its lease until the worker actually finishes. T
 
 ### 2.5 Adding an app (approval)
 
+A host with the app's sign-in link can leave the steps after the user's yes to the signer: see "Approving from a sign-in link" below. A host that delivers the claim itself follows these rules.
+
 For [inbox delivery](../spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox), save the sealed claim before posting. Before any retry, resume the signer and check that `Signer::approved(&hash)` still releases the same claim and capabilities. If that check fails, stop without posting or granting. When `approved` returns none while `Signer::holds_claim(&hash)` is true, and the host recorded that no POST for the request was ever started, keep the saved bytes and the consent and check again later: a lost response or a crash without that record counts as a POST, and a grant recorded as unsent says nothing of the claim's POSTs. In every other case, discard the saved bytes and abandon the request. Reuse the saved bytes while consent is valid. Record the grant attempt durably before sending. If the grant might have gone out, check with the app. Never repeat it automatically.
 
 | The case | How the host learns of it | What the user needs to know | What to do | What not to do |
@@ -149,6 +151,28 @@ Through the Kotlin and Swift bindings (`pubky-dispatch-signer-ffi`), every error
 | `Signer::approved(&hash)` | `Signer::approved(request_hash)` returns an `ApprovedRequestView`, or none | `InvalidInput` for a hash that isn't 32 bytes |
 | `Signer::holds_claim(&hash)` | `Signer::holds_claim(request_hash)` returns whether the records hold a claim for the request, released or not: while `approved` returns none and this is true, the claim is held back, so resume later, keeping a saved sealed claim and the consent only if it recorded that no POST for the request was ever started. The records hold a claim only while they can still release it: once the app is cut off, another install is the signer or the records are behind, this is false; when it is false, approve the request again with the saved consent only while that consent still stands, the app isn't cut off, and neither a delivery nor a grant attempt is recorded for the request; otherwise start from a new request or stop | `InvalidInput` for a hash that isn't 32 bytes |
 | `Signer::claim_delivered(&request)` | `Signer::claim_delivered(request_hash)` | `InvalidInput` for a hash that isn't 32 bytes |
+
+#### Approving from a sign-in link
+
+With the `approval-inbox` feature, the signer takes the app's sign-in link itself, delivers the claim over the link's relay and keeps the approval until it ends ([Dispatch wire 3.10.1](../spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox)). The host makes two calls and stores nothing of its own:
+
+- `Signer::review_link(link)` returns the `AppReview` to show, as `Signer::review` does. After the user's yes, `Signer::approve_link(review, host)` finishes the approval or saves how far it came.
+- `Signer::resume_approvals(host)`, at start and on return to the foreground, in place of `Signer::run_due`: it continues what is saved, ends what is over, then runs the periodic work, whose answer is `ResumedApprovals::due`. It asks the user nothing. On an install that isn't the signer it returns `SignerError::NotNamed` and sends nothing. It never restores this install.
+
+The host implements `ApprovalHost`: a reqwest 0.13 client for the relay that follows no redirects and connects to public addresses over HTTPS only, and `ApprovalHost::approve_grant(link, caps)`, which approves the Homeserver grant for exactly `caps` with `approve_auth_with_capabilities` and says what it knows of it. The link holds the sign-in's secret and is kept in the signer's store until the grant is attempted: never log it.
+
+| The case | How the host learns of it | What the user needs to know | What to do | What not to do |
+|---|---|---|---|---|
+| The grant was made | `approve_grant` answers `GrantOutcome::Done` | nothing | nothing | do not answer it before the Homeserver confirmed the grant |
+| Nothing of the grant left the device | `approve_grant` answers `GrantOutcome::NotSent` | nothing | the signer asks again at the next `Signer::resume_approvals` | do not answer it after a timeout or a lost connection |
+| The grant may have been made | `approve_grant` answers `GrantOutcome::Unknown`, or takes longer than the minute the delivery has | nothing yet | the signer never asks for this grant again | do not repeat it from the host |
+| The approval is finished | `ApprovalOutcome::Completed` | "approved" | nothing | |
+| The approval isn't finished | `ApprovalOutcome::Pending` | "approval pending" | call `Signer::resume_approvals` when the network or the app is back. The yes stands for an hour | do not ask the user again within it |
+| The grant's outcome isn't known | `ApprovalOutcome::Unconfirmed`, from each call until the hour is over | "check in the app whether it is connected; if it isn't, sign in from it again" | offer to revoke the app (2.7) if the user doesn't go on | do not show it as connected or as failed |
+| The approval ended without a grant | `ApprovalOutcome::Dropped`: its hour is over, the app was removed, the terms changed, or the relay can't take the claim | "sign in from the app again" | if the app is in the list and never joins, offer to revoke it (2.7) | do not approve the old link by itself |
+| The approval is refused before anything is signed | `Signer::approve_link` returns the refusal, as `Signer::approve` does | as in the rows above | as in the rows above. Nothing is saved | |
+
+The same link accepted again while its approval is pending continues it, for an hour from the new yes and with the paths declined now. After the grant was attempted, it answers how the approval ended and repeats nothing.
 
 ### 2.6 Renewal and reductions
 
@@ -347,6 +371,7 @@ Not bound yet: the provider loss with the key (2.9). Through the bindings a host
 | The case | How the host learns of it | What the user needs to know | What to do | What not to do |
 |---|---|---|---|---|
 | A run left work | `Signer::run_due` returns a `RunDue` whose `more_due()` is true | nothing | run again soon, a minute later say | do not call it in a tight loop |
+| The host approves apps from sign-in links | nothing | nothing | call `Signer::resume_approvals` in place of `Signer::run_due` at start and on return to the foreground (2.5): it runs the same work, whose answer is `ResumedApprovals::due` | do not call both at once |
 | A run met an error | `Signer::run_due` returns an error | the recovery or refusal that needs attention | Handle the error and keep scheduling runs. During hand-over or take-over only `resume` runs. An early resume failure can stop other work. Routine step failures are reported after the remaining eligible steps. See the limits and error cases on `Signer::run_due`. | do not stop scheduling runs |
 | A settings change | `Signer::set_record_max_age` or `Signer::set_connect_requests` returns the version | if a step is pending, the setting has to wait | on `Refusal::FlowInProgress`, read `Signer::status()` and follow that flow's row (2.9, "Another flow is in progress"); retry the setting once the signer is ready. If the records cannot be read or the saved delivery cannot be verified, follow 2.4. | do not change settings during a hand-over, recovery or erasure |
 | `Signer::renew_expiring` renewed four apps | it returns four App IDs | nothing | call it again, until it returns fewer than four: each call renews at most four, the soonest to expire first, so none of them takes long. The bound is the signer's own (the Kotlin and Swift bindings return what it returns). The next periodic run renews the rest too | do not read four as "all renewed" |
@@ -390,6 +415,7 @@ After a call that changes state, read `Signer::status()` and `Signer::alerts()` 
 
 The [Rust signer example](../crates/pubky-dispatch-signer/examples/approve_app.rs) takes an open signer and resumes saved approvals after restart. The host supplies device-bound storage, confirmation, relay delivery and the Homeserver grant. Build it with `cargo build -p pubky-dispatch-signer --example approve_app`.
 
+- [ ] With a sign-in link, prefers `Signer::review_link` and `Signer::approve_link`, with `Signer::resume_approvals` at start and on return to the foreground (2.5): the items below on saving the approval, delivering the claim and reporting it are then the signer's.
 - [ ] Calls `Signer::review(request, auth)` and shows the `AppReview`: the App ID, the scopes, the Dispatch permissions, the scopes with keys, the purpose of each grant path and which paths the user can decline, and "renews this app" when `AppReview::renews` is true; for a renewing request, says that a decline keeps the path out of this request's grant only, and that an earlier approval's grant still covers it until it expires or the app is revoked.
 - [ ] Shows the rights of each peer permission separately (Dispatch spec 3.2, 7, 12.6).
   - `lists.read` reads peer admission, deny entries, flags, live invite registrations and pending connect requests. After provider loss it can contribute saved deny entries.
