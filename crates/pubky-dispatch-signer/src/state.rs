@@ -6,9 +6,11 @@
 //! nothing is signed twice (Dispatch wire 2.1). Nothing in the Dispatch spec fixes this layout;
 //! it is the crate's own, versioned by [`SCHEMA_VERSION`].
 //!
-//! The records hold no secret: the identity key stays in the host's vault. A take-over's flow
-//! holds the hand-over as the Dispatch served it, sealed to the new signer's bundle key, until
-//! the secret it carries is in the vault (Dispatch wire 3.12).
+//! The records hold no secret of the identity: its key stays in the host's vault. A take-over's
+//! flow holds the hand-over as the Dispatch served it, sealed to the new signer's bundle key,
+//! until the secret it carries is in the vault (Dispatch wire 3.12). A saved approval holds the
+//! app's sign-in link, whose secret protects only that sign-in, until its grant is attempted
+//! (Dispatch wire 3.10.1).
 
 use pubky_dispatch_client::client::Batch;
 use pubky_dispatch_client::store::{OwnedStoreHandle, WriteBatch};
@@ -17,7 +19,7 @@ use pubky_dispatch_core::ops::SignedOp;
 use pubky_dispatch_core::records::{
     AccountAssociation, AccountObservation, AppCert, CarriedAccountObservation,
     DEFAULT_CERT_LIFETIME_MS, Enrollment, EnrollmentAnswer, EnrollmentIntent, IdentityDoc,
-    IdentityPolicy, Limits, SignerBackup, SignerHandover, StoredPart,
+    IdentityPolicy, Limits, RemovedApp, SignerBackup, SignerHandover, StoredPart,
 };
 use pubky_dispatch_core::scopes;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -25,6 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::alert::Alert;
 use crate::error::{RecordsFault, Result, SignerError, SignerRecord};
+use crate::key::BackupView;
+use crate::signer::ApprovalConsent;
 
 /// The version of the records' layout.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -237,6 +241,70 @@ pub(crate) struct Newest {
     pub(crate) delivered_at: Option<u64>,
 }
 
+/// The removals a signer backup holds (Dispatch wire 3.13).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BackedUp {
+    /// The App IDs it revokes, those its version removes included.
+    revoked: Vec<[u8; 16]>,
+    /// The earliest time it shows to distrust an app from, for each app it shows one for: its
+    /// version's `removed` entry's, or an earlier one waiting for the next version.
+    distrusted: Vec<RemovedApp>,
+}
+
+impl BackedUp {
+    /// The removals `view`, an opened backup, holds.
+    pub(crate) fn of(view: &BackupView) -> Self {
+        let removed = &view.identity_doc.body().removed;
+        let mut revoked = view.revoked_apps.clone();
+        revoked.extend(removed.iter().map(|removed| removed.app_id));
+        revoked.sort_unstable();
+        revoked.dedup();
+        let mut distrusted: Vec<RemovedApp> = Vec::new();
+        for time in removed.iter().chain(&view.pending_distrust) {
+            match distrusted.iter_mut().find(|d| d.app_id == time.app_id) {
+                Some(held) => held.distrust_from = held.distrust_from.min(time.distrust_from),
+                None => distrusted.push(*time),
+            }
+        }
+        Self {
+            revoked,
+            distrusted,
+        }
+    }
+
+    /// Whether it holds every removal the records `state` hold beside those `doc` shows: each
+    /// App ID revoked for good, and each earlier time to distrust one from
+    /// ([`SignerState::picked_distrust`]).
+    pub(crate) fn holds_removals_of(&self, state: &SignerState, doc: &IdentityDoc) -> bool {
+        state.revoked().all(|app| self.revokes(app, doc))
+            && state
+                .picked_distrust(doc)
+                .iter()
+                .all(|picked| self.distrusts_from(picked))
+    }
+
+    /// Whether it holds every removal `copy`, another version, shows beside those `doc` does:
+    /// `doc` written over `copy` then hides none.
+    pub(crate) fn holds_removals_in(&self, copy: &IdentityDoc, doc: &IdentityDoc) -> bool {
+        copy.body().removed.iter().all(|removed| {
+            self.revokes(&removed.app_id, doc)
+                && (!doc.trusts_past(removed) || self.distrusts_from(removed))
+        })
+    }
+
+    /// Whether it or `doc` shows `app` removed for good.
+    fn revokes(&self, app: &[u8; 16], doc: &IdentityDoc) -> bool {
+        self.revoked.binary_search(app).is_ok() || doc.lists_removed(app)
+    }
+
+    /// Whether it shows the time `picked` or an earlier one for its app.
+    fn distrusts_from(&self, picked: &RemovedApp) -> bool {
+        self.distrusted
+            .iter()
+            .any(|held| held.app_id == picked.app_id && held.distrust_from <= picked.distrust_from)
+    }
+}
+
 /// The signer's records.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SignerState {
@@ -288,11 +356,11 @@ pub(crate) struct SignerState {
     /// A restore's backup write is owed: it raced another signer, so it is written once its
     /// delivery has won (Dispatch wire 3.13).
     pub(crate) backup_owed: bool,
-    /// Keeping the removals of a copy about to be written over changed the records after
-    /// the newest version's backup was sealed: that backup lacks them. The backup is sealed
-    /// again from the records and written before any copy is written over (Dispatch spec
-    /// 12.8). Set in the commit that keeps them, so no stop between the two loses it.
-    pub(crate) backup_behind: bool,
+    /// The removals the signer backup on the Homeserver is known to hold: those of the one
+    /// this install last wrote, or was restored from; none before that. Whether that backup
+    /// lacks a removal the records hold is read off the two
+    /// ([`SignerState::backup_behind`]), never noted by the step that took the removal.
+    pub(crate) backed_up: BackedUp,
     /// The hand-over this install is making, until it takes effect or is aborted (Dispatch wire
     /// 3.12): it signs nothing for the identity but the abort meanwhile.
     pub(crate) handing_over: Option<HandingOver>,
@@ -301,6 +369,10 @@ pub(crate) struct SignerState {
     pub(crate) taking_over: bool,
     /// A take-over's or abort's version won, and its publication waits for its backup (Dispatch
     /// wire 3.12, 3.13): the old signer's deletion and split-brain check rely on that order.
+    /// So does the publication of a recovery's version of this install's own that settled a
+    /// restore (`Signer::own_recovery_in_force`). Such a version is held back until it is
+    /// published while the records hold an earlier time only the next version carries, also
+    /// one the checks right before its publication find.
     pub(crate) publish_after_backup: bool,
     /// The newest version is a hand-over take-over or abort (Dispatch spec 12.8; Dispatch wire
     /// 3.12, 3.13): another install's verified backup on the same `prev` at any version proves
@@ -344,6 +416,9 @@ pub(crate) struct SignerState {
     /// The companion claims of approvals, signed once, until the host has delivered them
     /// (Dispatch wire 3.10).
     pub(crate) claims: Vec<PendingClaim>,
+    /// The approvals the user confirmed by a sign-in link, one per request, each until the hour
+    /// its consent stands is over (Dispatch wire 3.10.1).
+    pub(crate) approvals: Vec<SavedApproval>,
     /// The Dispatch showed a rollback or an equivocation, and no delivery has succeeded since:
     /// the signer doesn't know that the Dispatch holds its high-water version, so it releases
     /// no claim.
@@ -604,6 +679,53 @@ pub(crate) struct PendingClaim {
     pub(crate) plaintext: Vec<u8>,
 }
 
+/// An approval by a sign-in link, from the user's yes on (Dispatch wire 3.10.1). What it signed
+/// is the request's [`PendingClaim`], in the same records.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedApproval {
+    /// The document hash of the app request.
+    pub(crate) request: [u8; 32],
+    /// The app that asks.
+    pub(crate) app_id: [u8; 16],
+    /// When the user said yes, by the device clock.
+    pub(crate) approved_at: u64,
+    /// How far it is.
+    pub(crate) step: ApprovalStep,
+}
+
+/// How far a [`SavedApproval`] is, with what its next step needs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ApprovalStep {
+    /// The user said yes. No claim was sealed.
+    Confirmed {
+        /// The sign-in link, with its secret.
+        link: String,
+        /// The terms and declines the user confirmed.
+        consent: Box<ApprovalConsent>,
+    },
+    /// The claim is sealed: a POST of it may have started.
+    Sealed {
+        /// The sign-in link, with its secret.
+        link: String,
+        /// The sealed claim, posted again as these bytes.
+        sealed: Bytes,
+        /// The device time before which the relay asked for no other POST.
+        not_before: u64,
+    },
+    /// The grant may have gone out: it is never asked for again.
+    Attempted,
+    /// The host confirmed the grant.
+    Granted,
+}
+
+impl std::fmt::Debug for SavedApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedApproval")
+            .field("app_id", &zbase32_encode(&self.app_id))
+            .finish_non_exhaustive()
+    }
+}
+
 impl SignerState {
     /// Whether the records cut `app_id` off: revoked for good, a removal a recovery holds
     /// apart included ([`SignerState::revoked`]), or a revocation asked for.
@@ -630,8 +752,23 @@ impl SignerState {
             .find(|claim| &claim.request == request && self.holds(claim))
     }
 
-    /// Drop every claim these records no longer hold ([`SignerState::holds`]).
+    /// End the saved approvals that are `over`, each with the claim signed for it: without
+    /// the user's yes, nothing releases it (Dispatch wire 3.10.1).
+    pub(crate) fn end_approvals(&mut self, over: impl Fn(&SavedApproval) -> bool) {
+        let (ended, kept): (Vec<_>, _) = std::mem::take(&mut self.approvals)
+            .into_iter()
+            .partition(over);
+        self.approvals = kept;
+        self.claims
+            .retain(|claim| ended.iter().all(|saved| saved.request != claim.request));
+    }
+
+    /// Drop every claim these records no longer hold ([`SignerState::holds`]), and with the
+    /// signer's role or the account every saved approval: nothing here finishes one again.
     fn drop_unheld_claims(&mut self) {
+        if self.managed_by.is_some() || self.records_behind.is_some() || self.erased {
+            self.end_approvals(|_| true);
+        }
         let claims = std::mem::take(&mut self.claims);
         self.claims = claims
             .into_iter()
@@ -678,19 +815,43 @@ impl SignerState {
         Ok(())
     }
 
-    /// The `distrust_from` the user picked for each revocation asked for, which the records
-    /// carry for those no version carried out yet (Dispatch wire 3.12, 3.13).
-    pub(crate) fn picked_distrust(&self) -> Vec<pubky_dispatch_core::records::RemovedApp> {
-        self.revoking
-            .iter()
-            .filter_map(|r| {
-                r.distrust_from
-                    .map(|distrust_from| pubky_dispatch_core::records::RemovedApp {
-                        app_id: r.app_id,
-                        distrust_from,
-                    })
-            })
-            .collect()
+    /// The earlier times to distrust apps from that `doc` doesn't show, the earliest for each
+    /// app: those picked in a revocation, and those a restore, a repair or a recovery found
+    /// ([`SignerState::earlier_distrust`]), for each app revoked for good that `doc` still
+    /// lists or removes from a later time. A backup of `doc` carries every one (Dispatch wire
+    /// 3.12, 3.13).
+    pub(crate) fn picked_distrust(
+        &self,
+        doc: &IdentityDoc,
+    ) -> Vec<pubky_dispatch_core::records::RemovedApp> {
+        let asked = self.revoking.iter().filter_map(|r| {
+            r.distrust_from
+                .map(|distrust_from| pubky_dispatch_core::records::RemovedApp {
+                    app_id: r.app_id,
+                    distrust_from,
+                })
+        });
+        let mut picked: Vec<pubky_dispatch_core::records::RemovedApp> = Vec::new();
+        for time in asked.chain(self.earlier_distrust.iter().copied()) {
+            if !doc.trusts_past(&time) || !self.revoked().any(|app| *app == time.app_id) {
+                continue;
+            }
+            match picked.iter_mut().find(|p| p.app_id == time.app_id) {
+                Some(p) => p.distrust_from = p.distrust_from.min(time.distrust_from),
+                None => picked.push(time),
+            }
+        }
+        picked
+    }
+
+    /// Whether the records hold a removal, or an earlier time to distrust an app from, that
+    /// the signer backup may lack ([`SignerState::backed_up`]) and the newest version doesn't
+    /// show, however the records came to hold it. The backup is then sealed again from the
+    /// records and written at the next run that may sign (Dispatch spec 12.8).
+    pub(crate) fn backup_behind(&self) -> Result<bool> {
+        Ok(self
+            .newest_doc()?
+            .is_some_and(|newest| !self.backed_up.holds_removals_of(self, &newest)))
     }
 
     /// The records of a new identity, for this install.
@@ -714,7 +875,7 @@ impl SignerState {
             grant_reminded: Vec::new(),
             deletion_checks: Vec::new(),
             backup_owed: false,
-            backup_behind: false,
+            backed_up: BackedUp::default(),
             handing_over: None,
             taking_over: false,
             handed_over_to: None,
@@ -729,6 +890,7 @@ impl SignerState {
             cert_lifetime_ms: DEFAULT_CERT_LIFETIME_MS,
             untaken_renewals: Vec::new(),
             claims: Vec::new(),
+            approvals: Vec::new(),
             dispatch_unconfirmed: false,
             epoch_through: 0,
             time_asked: None,
@@ -1653,6 +1815,30 @@ mod tests {
         assert!(state.cut_off(&held_apart));
         save(&mut owned, &mut state, None).await.unwrap();
         assert_eq!(state.claims, [claim(kept)]);
+    }
+
+    #[test]
+    fn test_state_ends_an_approval_with_its_own_claim_only() {
+        let claim = |request: [u8; 32]| PendingClaim {
+            request,
+            app_id: [3; 16],
+            cert: [7; 32],
+            caps: String::new(),
+            plaintext: Vec::new(),
+        };
+        let approval = |request: [u8; 32]| SavedApproval {
+            request,
+            app_id: [3; 16],
+            approved_at: 5,
+            step: ApprovalStep::Attempted,
+        };
+        let mut state = SignerState::new([1; 32], [2; 16]);
+        state.approvals = vec![approval([4; 32]), approval([5; 32])];
+        // The third was signed for a host that delivers its claims itself.
+        state.claims = vec![claim([4; 32]), claim([5; 32]), claim([6; 32])];
+        state.end_approvals(|saved| saved.request == [4; 32]);
+        assert_eq!(state.approvals, [approval([5; 32])]);
+        assert_eq!(state.claims, [claim([5; 32]), claim([6; 32])]);
     }
 
     #[test]

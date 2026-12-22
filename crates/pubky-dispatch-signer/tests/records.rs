@@ -2654,6 +2654,25 @@ fn older_removal(
     pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap()
 }
 
+/// The backup still holds `doc`, which lists `id`, and revokes that app from `at`.
+fn assert_backed_up(
+    world: &World,
+    doc: &pubky_dispatch_core::records::IdentityDoc,
+    id: [u8; 16],
+    at: u64,
+) {
+    let backup = world.backup();
+    assert_eq!(backup.identity_doc().hash(), doc.hash());
+    assert!(backup.revoked_apps().contains(&id));
+    assert_eq!(
+        backup.pending_distrust(),
+        [pubky_dispatch_core::records::RemovedApp {
+            app_id: id,
+            distrust_from: at,
+        }]
+    );
+}
+
 fn publish_copy(world: &World, doc: &pubky_dispatch_core::records::IdentityDoc) {
     world.homeserver.set(
         pubky_dispatch_core::records::IDENTITY_PATH,
@@ -2692,6 +2711,8 @@ async fn test_records_renewal_binding_repair_keeps_a_signed_removal_on_the_homes
     ] {
         assert!(doc.listed_cert(&id).is_none_or(|listed| listed == cert));
     }
+    // The backup it was repaired from lacked the removal, and holds it now.
+    assert_backed_up(&world, &predecessor, id, at);
     removed_from(&world, signer, id, at).await;
 }
 
@@ -2749,6 +2770,8 @@ async fn test_records_alarm_repair_keeps_a_signed_removal_on_the_homeserver() {
         .clear_alert(&occurrence(&signer, &alarm))
         .await
         .unwrap();
+    // The backup it was repaired from lacked the removal, and holds it now.
+    assert_backed_up(&world, &current.0, id, at);
     removed_from(&world, signer, id, at).await;
 }
 

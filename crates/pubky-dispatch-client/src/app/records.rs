@@ -71,10 +71,11 @@ use crate::client::read::Obj;
 use crate::error::ClientError;
 
 const RECORD_PREFIX: &str = "rec/";
-/// The index of the records at a permanent policy the app holds live, by key, each with
-/// its collection's name (Dispatch spec 10.3.1 "Absence"): kept with `rec/` by
-/// [`put_held`], so a listing page judges absence without reading every held record.
-const PERMANENT_PREFIX: &str = "recp/";
+/// `recc/<collection ID>/<key>`: the index of the records the app holds, by collection
+/// ([`App::put_held`]), so reading one collection reads no other's records. Its value says
+/// whether the record is held live at a permanent policy, so a listing page checks only
+/// omissions that could mean rollback (Dispatch spec 10.3.1 "Absence").
+const COLLECTION_PREFIX: &str = "recc/";
 pub(crate) const SEEN_PREFIX: &str = "hw/";
 const NAME_PREFIX: &str = "recname/";
 const FLAG_PREFIX: &str = "flag/";
@@ -299,9 +300,9 @@ pub(super) struct ObservedView {
 
 /// A key read or conflict can establish that even a tombstone is absent.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MissingFrom {
+pub(super) enum MissingFrom<'a> {
     Key,
-    LiveListing,
+    LiveListing(&'a str),
 }
 
 /// Local cursor identity for the set of policies this pass can admit. An older
@@ -373,17 +374,9 @@ pub(crate) fn record_key_of(key: &[u8; 32]) -> String {
     format!("{RECORD_PREFIX}{}", b64(key))
 }
 
-/// Write `held` as the record the app holds at `key`, and keep its entry in the index of
-/// permanent records held live (`recp/`) in step: there while it is live and was seen live
-/// at a permanent policy, else gone.
-pub(crate) fn put_held(tx: &mut Tx, key: &[u8; 32], held: &HeldRecord) -> Result<(), AppError> {
-    tx.put(&record_key_of(key), held)?;
-    let index = format!("{PERMANENT_PREFIX}{}", b64(key));
-    if held.live_in.is_some() && held.content != RecordContent::Deleted {
-        tx.put(&index, &held.collection)
-    } else {
-        tx.delete(&index)
-    }
+/// Where the index holds the record keys of the collection `id`, each in base64.
+pub(super) fn collection_prefix(id: &[u8; 32]) -> String {
+    format!("{COLLECTION_PREFIX}{}/", b64(id))
 }
 
 pub(crate) fn seen_key(key: &[u8; 32]) -> String {
@@ -758,6 +751,17 @@ pub(crate) struct DeleteBase {
 }
 
 impl HeldRecord {
+    fn live_permanent(&self) -> bool {
+        self.live_in.is_some() && self.content != RecordContent::Deleted
+    }
+
+    fn check_index(&self, collection: &str, live_permanent: bool) -> Result<(), AppError> {
+        if self.collection != collection || self.live_permanent() != live_permanent {
+            return Err(store_corrupt());
+        }
+        Ok(())
+    }
+
     /// Bind the cached address and the store key to the signed write before using it
     /// (Dispatch wire 6.2, 7.4.9). A protocol can only read its registered collections.
     pub(super) fn registered(
@@ -1572,6 +1576,19 @@ impl App {
         )
     }
 
+    /// Write `held` as the record the app holds at `key`, with its row in the index of its
+    /// collection (`recc/`): the only place a record is written, so the two never differ.
+    pub(super) fn put_held(
+        &self,
+        tx: &mut Tx,
+        key: &[u8; 32],
+        held: &HeldRecord,
+    ) -> Result<(), AppError> {
+        tx.put(&record_key_of(key), held)?;
+        let index = collection_prefix(&self.collection_id(&held.collection));
+        tx.put(&format!("{index}{}", b64(key)), &held.live_permanent())
+    }
+
     async fn held_in(&self, key: &[u8; 32], tx: &Tx) -> Result<Option<HeldRecord>, AppError> {
         self.check_held(key, self.read_in(&record_key_of(key), tx).await?, None)
     }
@@ -1628,12 +1645,20 @@ impl App {
     ///
     /// A store failure.
     pub async fn records_of(&self, collection: &str) -> Result<Vec<SharedRecord>, AppError> {
+        let reader = self.reader();
+        let index = collection_prefix(&self.collection_id(collection));
+        let rows = reader.scan::<bool>(&index).await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
-        for (rest, held) in self.reader().scan::<HeldRecord>(RECORD_PREFIX).await? {
-            if held.collection != collection {
-                continue;
-            }
+        for (rest, live_permanent) in rows {
             let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
+            let held = reader
+                .get::<HeldRecord>(&record_key_of(&key))
+                .await?
+                .ok_or_else(store_corrupt)?;
+            held.check_index(collection, live_permanent)?;
             if let Some(held) = self.check_held(&key, Some(held), None)? {
                 out.push(held.shared(&key, self.is_divergent(&key).await?));
             }
@@ -3284,7 +3309,7 @@ impl App {
                     && held.content.waits_for_key()
                 {
                     held.content = RecordContent::Unreadable(Unopened::DoesNotOpen);
-                    put_held(tx, &shown_key, &held)?;
+                    self.put_held(tx, &shown_key, &held)?;
                 }
                 if check == FailedCheck::Grant {
                     self.retire_refused_grant(&shown_key, checked.as_ref(), tx)
@@ -3317,7 +3342,7 @@ impl App {
             Err(Refused::Ignored | Refused::Unheld(_)) => None,
         };
         match refused {
-            Some(RefusedVersion::First(first)) => put_held(tx, &shown_key, &first)?,
+            Some(RefusedVersion::First(first)) => self.put_held(tx, &shown_key, &first)?,
             Some(RefusedVersion::Follow(checked)) => {
                 let (write, placement) = *checked;
                 self.follow_write(&shown_key, write, placement, tx).await?;
@@ -3350,7 +3375,7 @@ impl App {
                 write.applied = held.applied;
                 held.follow = Some(write);
             }
-            put_held(tx, key, &held)?;
+            self.put_held(tx, key, &held)?;
         }
         Ok(())
     }
@@ -3513,7 +3538,7 @@ impl App {
             held.proof = f.proof.clone();
             held.written_at_ms = time.or(held.written_at_ms);
         }
-        put_held(tx, key, &held)?;
+        self.put_held(tx, key, &held)?;
         Ok(())
     }
 
@@ -4603,7 +4628,7 @@ impl App {
                         self.end_record_lifetime(key, &accepted.collection, upgraded.version, tx)?;
                     }
                     if upgraded != *held {
-                        put_held(tx, &key, &upgraded)?;
+                        self.put_held(tx, &key, &upgraded)?;
                     }
                     if let Some(h) = placement.historical && !confirms {
                         return Ok(Taken::Historical(h));
@@ -4745,7 +4770,7 @@ impl App {
                         gone: false,
                         live_in: None,
                     };
-                    put_held(tx, &key, &refused)?;
+                    self.put_held(tx, &key, &refused)?;
                 } else {
                     self.follow_write(&key, accepted.write, placement, tx).await?;
                 }
@@ -4839,7 +4864,7 @@ impl App {
             if placement.historical.is_none() {
                 self.observe_readable_record(&key, &record, held.as_ref(), accepted.observation, !reopened, tx).await?;
             }
-            put_held(tx, &key, &record)?;
+            self.put_held(tx, &key, &record)?;
             self.events.push(AppEvent::RecordChanged { key });
             Ok(if let Some(h) = placement.historical {
                 Taken::Historical(h)
@@ -5006,7 +5031,7 @@ impl App {
         &mut self,
         key: &[u8; 32],
         current: CurrentAt,
-        from: MissingFrom,
+        from: MissingFrom<'_>,
         tx: &mut Tx,
     ) -> Result<bool, AppError> {
         let v = match current {
@@ -5027,7 +5052,13 @@ impl App {
         {
             return Ok(false);
         }
-        let held = self.held_in(key, tx).await?;
+        let held: Option<HeldRecord> = self.read_in(&record_key_of(key), tx).await?;
+        if let MissingFrom::LiveListing(collection) = from {
+            held.as_ref()
+                .ok_or_else(store_corrupt)?
+                .check_index(collection, true)?;
+        }
+        let held = self.check_held(key, held, None)?;
         if let Some(held) = &held
             && self
                 .listing_upload(&held.collection)
@@ -5039,7 +5070,7 @@ impl App {
         // A protected delete must still exist throughout its protected interval,
         // including before a later observation of the same key (Dispatch spec 10.3).
         let can_report_absence = v.generation == self.state.meta.generation
-            && (from == MissingFrom::LiveListing
+            && (matches!(from, MissingFrom::LiveListing(_))
                 || self.put_back_absence_is_current(key, at).await?);
         let current =
             can_report_absence && held.as_ref().is_none_or(|h| self.covers_record_base(h, at));
@@ -5047,7 +5078,7 @@ impl App {
             self.check_absent(&held, at.generation).await?;
             if from == MissingFrom::Key && (!held.gone || held.observed != at) {
                 held.reconcile_base(at, None);
-                put_held(tx, key, &held)?;
+                self.put_held(tx, key, &held)?;
             }
         }
         if from == MissingFrom::Key {
@@ -5083,8 +5114,8 @@ impl App {
     /// listing page covered, after `after` and through `last` (to the end for `None`), and
     /// that the page didn't list.
     ///
-    /// Check the index of permanent records held live (`recp/`). Deleted keys are
-    /// normally absent from these pages (Dispatch wire 7.4.9).
+    /// Check the collection's records the index (`recc/`) says are held live at a permanent
+    /// policy. Deleted keys are normally absent from these pages (Dispatch wire 7.4.9).
     async fn note_unlisted(
         &mut self,
         collection: &str,
@@ -5095,11 +5126,13 @@ impl App {
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         let (after, last) = (after.map(|k| b64(k)), last.map(|k| b64(k)));
-        for (rest, of) in self.reader().scan::<String>(PERMANENT_PREFIX).await? {
-            if of != collection
-                || after.as_ref().is_some_and(|after| rest <= *after)
-                || last.as_ref().is_some_and(|last| rest > *last)
-            {
+        let index = collection_prefix(&self.collection_id(collection));
+        let rows = self
+            .reader()
+            .scan_after::<bool>(&index, after.as_deref(), last.as_deref())
+            .await?;
+        for (rest, live_permanent) in rows {
+            if !live_permanent {
                 continue;
             }
             let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
@@ -5110,8 +5143,8 @@ impl App {
                     .is_none_or(|upload| self.covers_upload(upload_at, upload))
             {
                 let mut omitted = Tx::new(&self.ns);
-                Box::pin(self.note_absent(&key, at, MissingFrom::LiveListing, &mut omitted))
-                    .await?;
+                let from = MissingFrom::LiveListing(collection);
+                Box::pin(self.note_absent(&key, at, from, &mut omitted)).await?;
                 self.append_listing_writes(tx, omitted).await?;
             }
         }
@@ -5928,7 +5961,7 @@ pub(super) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
     inventory::clear_on_leave(tx)?;
     tx.delete_prefixes(&[
         RECORD_PREFIX,
-        PERMANENT_PREFIX,
+        COLLECTION_PREFIX,
         SEEN_PREFIX,
         NAME_PREFIX,
         LISTC_PREFIX,

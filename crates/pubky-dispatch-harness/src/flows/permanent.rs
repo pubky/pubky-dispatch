@@ -292,3 +292,128 @@ async fn refused_there(
     world.advance_ms(STEP_MS);
     expect_answer(world, WALLET_OPS, 400, "bad_request")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{Backend, run};
+    use pubky_dispatch_client::app::{Alarm, AppEvent, RecordContent};
+    use pubky_dispatch_client::testing::TestProtocol;
+    use pubky_dispatch_core::enc::b64;
+    use pubky_dispatch_core::ops::SignedOp;
+
+    #[tokio::test]
+    async fn test_permanent_deleted_key_service() -> FlowResult {
+        run(Backend::Service, deleted_key).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_permanent_deleted_key_scripted() -> FlowResult {
+        run(Backend::Scripted, deleted_key).await?;
+        Ok(())
+    }
+
+    async fn deleted_key(world: &World) -> FlowResult {
+        let alice = world.identity("alice")?;
+        world.add_dispatch(ORIGIN, &[&alice]).await?;
+        let mut signer = enroll(world, &alice, ORIGIN).await?;
+        let protocol = tasks_protocol_with_permanent();
+        let reader = TestProtocol::new(protocol.spec().clone()).waiting_for_records();
+        let (mut wallet, _) = joined_as(
+            world,
+            &alice,
+            &mut signer,
+            Asking::for_scope(world.app_keys(&alice, "wallet")?, TASKS)?,
+            protocol,
+        )
+        .await?;
+        let (mut phone, _) = joined_as(
+            world,
+            &alice,
+            &mut signer,
+            Asking::for_scope(world.app_keys(&alice, "phone")?, TASKS)?,
+            Arc::new(reader),
+        )
+        .await?;
+        let count = RecordTarget::new(share_counts(), b"generation 1");
+        let value = br#"{"shares":2}"#;
+        let create = wallet.record_op(&count, Some(value), vec![]).await?;
+        wallet
+            .put_record(&count, br#"{"shares":1}"#, vec![])
+            .await?;
+        look(world, &mut phone, "the phone followed the original count").await?;
+        lose_and_recover(world, &alice, &mut signer).await?;
+        follow_recovery(world, &mut wallet, "wallet", 1).await?;
+        follow_recovery(world, &mut phone, "phone", 1).await?;
+        assert!(matches!(
+            wallet.read_record_fresh(&count).await?,
+            RecordRead::Fresh(_)
+        ));
+        let deleted = wallet.delete_record(&count, vec![]).await?;
+        assert_eq!(deleted.version.generation, 2);
+        assert_eq!(deleted.content, RecordContent::Deleted);
+
+        // Dispatch spec 10.3.1 "The rule": a zero base outside generation 1
+        // gets 400 bad_request before the service compares versions.
+        assert!(matches!(&create.1, OpKind::RecordPut(put)
+            if put.key == deleted.key && put.expected_version.is_none()));
+        refused_there(
+            world,
+            &alice,
+            &signer,
+            &wallet,
+            create,
+            "a create over the delete",
+        )
+        .await?;
+
+        // Dispatch spec 10.3.1 "Generations" allows a write naming the delete.
+        let written = wallet.put_record(&count, value, vec![]).await?;
+        look(world, &mut phone, "the phone followed the new count").await?;
+        let read = phone
+            .read_record_application(&count)
+            .await?
+            .ok_or("missing count after the delete")?;
+        let op = SignedOp::peek(&read.evidence.op)?;
+        assert!(matches!(&op.body().kind, OpKind::RecordPut(put)
+            if put.expected_version == deleted.version));
+        assert!(read.record.authenticated);
+        assert_eq!(read.record.version, written.version);
+        assert!(written.version > deleted.version);
+        assert_eq!(read.record.content.value(), Some(value.as_slice()));
+
+        // Dispatch spec 8.3 and 10.3: even past the policy's generation (10.3.1),
+        // a deletion held for publication cannot disappear before the cursor passes it.
+        let deletion = wallet.delete_record(&count, vec![]).await?;
+        look(world, &mut phone, "the phone held the deletion").await?;
+        let held = phone
+            .shared_record(&deletion.key)
+            .await?
+            .ok_or("missing deletion")?;
+        assert_eq!(held.version, deletion.version);
+        assert_eq!(held.content, RecordContent::Deleted);
+        assert!(held.authenticated);
+        let duties = phone.unacknowledged_events_for(TASKS).await?;
+        assert!(duties.iter().any(|event| matches!(event,
+            AppEvent::PutBackWaits { key, generation, version, .. }
+                if *key == deletion.key && *generation == deletion.version.generation
+                    && *version == deletion.version.version
+        )));
+        assert!(phone.service_cursor().seq < deletion.version.version);
+        world
+            .drop_record(RECOVERY_ORIGIN, &alice, &deletion.key)
+            .await?;
+        let read = phone.read_record_fresh(&count).await;
+        let label = format!(
+            "{{alice/phone}} GET /v1/{{alice}}/records/{}",
+            b64(&deletion.key)
+        );
+        expect_answer(world, &label, 404, "not_found")?;
+        assert!(matches!(read, Err(AppError::Alarm(Alarm::Rollback { .. }))));
+        assert!(matches!(phone.alarm(), Some(Alarm::Rollback { .. })));
+        Ok(())
+    }
+}

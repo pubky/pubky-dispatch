@@ -433,14 +433,19 @@ impl Signer {
             }
             Err(alert) => {
                 self.record_erasure_answer(false).await?;
-                return self.alarm(alert).await;
+                let shown = super::restore::VerifiedCopies::of(copy);
+                return Err(self.alarm(self.state.clone(), alert, shown).await?);
             }
         }
         let shown = ShownCopy {
             hash: copy.as_ref().map(IdentityDoc::hash),
         };
+        // A removal only an older copy shows is kept, as from any verified copy: the erasure
+        // may still end without erasing (Dispatch spec 12.8).
+        let mut state = self.state.clone();
+        self.keep_shown(&mut state, super::restore::VerifiedCopies::of(copy))?;
         let flow = self.erasure_after(ErasureStep::Shown(shown))?;
-        self.commit(self.state.clone(), Some(flow)).await?;
+        self.commit(state, Some(flow)).await?;
         Box::pin(self.send_erasure(reminded, false, false)).await
     }
 

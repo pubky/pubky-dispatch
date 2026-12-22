@@ -303,7 +303,8 @@ impl AppConfig {
 /// Homeserver reader and, for an app that publishes its record, the Homeserver writer.
 #[derive(Clone)]
 pub struct AppEnv {
-    /// The host's store.
+    /// The host's store. Protocol callbacks read it directly on the app's async task
+    /// ([`crate::store::StateStore`], "Where the calls run").
     pub store: StoreHandle,
     /// The transport to the Dispatch.
     pub transport: Arc<dyn Transport>,
@@ -4103,13 +4104,13 @@ impl App {
     ///
     /// The [`Refusal`] that holds the attempt back.
     pub fn may_attempt(&self, automatic: bool) -> Result<(), Refusal> {
-        self.may_write_own()?;
         if self.state.alarm.is_some() {
             return Err(Refusal::Stopped);
         }
         if self.state.leave.is_some() {
             return Err(Refusal::Left);
         }
+        self.may_write_own()?;
         if !self.restore_question().is_empty() {
             return Err(Refusal::RestoreQuestionOpen);
         }

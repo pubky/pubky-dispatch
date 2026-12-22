@@ -12,6 +12,10 @@ publish.workspace = true
 name = "approve_app"
 crate-type = ["lib"]
 
+[features]
+# Approvals by a sign-in link, saved and finished by the signer (Dispatch wire 3.10.1).
+approval-inbox = ["pubky-dispatch-client/approval-inbox"]
+
 [dependencies]
 pubky-dispatch-client.workspace = true
 pubky-dispatch-core.workspace = true
@@ -23,8 +27,10 @@ zeroize.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 hex.workspace = true
+inbox-http = { package = "reqwest", version = "0.13", default-features = false }
 pubky-dispatch-client = { workspace = true, features = ["test-support", "tokio"] }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+url.workspace = true
 
 [lints]
 workspace = true
