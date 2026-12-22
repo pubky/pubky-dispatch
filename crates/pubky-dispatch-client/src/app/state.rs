@@ -32,7 +32,7 @@ use crate::error::StoreError;
 use crate::store::{StoreHandle, Write, WriteBatch};
 
 /// The schema version of every value the app layer writes.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// The prefix of the protocol's own keys in the app's namespace.
 pub const PROTOCOL_PREFIX: &[u8] = b"p/";
@@ -1002,7 +1002,7 @@ pub(crate) struct Reader {
 }
 
 /// The most entries one scan returns; scans page through larger sets.
-const SCAN_PAGE: u32 = 512;
+pub(crate) const SCAN_PAGE: u32 = 512;
 
 impl Reader {
     pub(crate) async fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, AppError> {
@@ -1047,8 +1047,17 @@ impl Reader {
 
     /// Every entry under `prefix`, the key's rest after the prefix, as text.
     pub(crate) async fn scan_raw(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, AppError> {
+        self.scan_raw_after(prefix, None).await
+    }
+
+    /// As [`Reader::scan_raw`], of the keys whose rest sorts after `after`.
+    async fn scan_raw_after(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+    ) -> Result<Vec<(String, Vec<u8>)>, AppError> {
         let mut out = Vec::new();
-        let mut after: Option<Vec<u8>> = None;
+        let mut after = after.map(|after| format!("{prefix}{after}").into_bytes());
         loop {
             let page = self
                 .store
@@ -1075,7 +1084,16 @@ impl Reader {
         &self,
         prefix: &str,
     ) -> Result<Vec<(String, T)>, AppError> {
-        self.scan_raw(prefix)
+        self.scan_after(prefix, None).await
+    }
+
+    /// As [`Reader::scan`], of the keys whose rest sorts after `after`.
+    pub(crate) async fn scan_after<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+    ) -> Result<Vec<(String, T)>, AppError> {
+        self.scan_raw_after(prefix, after)
             .await?
             .into_iter()
             .map(|(rest, bytes)| Ok((rest, decode(&bytes)?)))
@@ -1374,7 +1392,7 @@ mod tests {
             sent: 6,
         };
         let bytes = encode(&cursor).unwrap();
-        assert!(bytes.starts_with(b"{\"v\":2,\"d\":"));
+        assert!(bytes.starts_with(b"{\"v\":3,\"d\":"));
         assert_eq!(decode::<Cursor>(&bytes).unwrap(), cursor);
     }
 
