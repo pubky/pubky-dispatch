@@ -35,10 +35,11 @@ impl From<RestoreConfirmation> for UserConfirmed {
 #[derive(uniffi::Record)]
 pub struct RestoredSignerView {
     /// The open signer. The host saves its `install_id` in the app's own backup, also when it
-    /// is unchanged (Dispatch spec 12.8).
+    /// is unchanged (Dispatch spec 12.8). Its status isn't `SignerStatus::Signing` where a
+    /// provider loss is still in progress: the host follows that status (Dispatch spec 12.6).
     pub signer: Arc<Signer>,
-    /// The App IDs of the apps cut off, since no copy of their certificate was found: each
-    /// must connect again. The host shows them now, as no later call names them (Dispatch
+    /// The App IDs of the apps cut off, ascending, since no copy of their certificate was
+    /// found: each must connect again. The host shows them now, as no later call names them (Dispatch
     /// spec 12.8).
     pub cut_off: Vec<Vec<u8>>,
     /// Whether this install's records didn't read or verify and were replaced. A removal that
