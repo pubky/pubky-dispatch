@@ -113,12 +113,13 @@ The `pubky_dispatch_trusted_time_available` metric shows whether the service has
 
 #### Without trusted time
 
-**What stops.** Every API request is answered `503 unavailable`: sending and receiving messages, reads, record writes, claims, approvals and revocations. Webhooks wait too, and one that waits longer than a minute is dropped. `GET /health/ready` answers `503` and `GET /health/live` stays `200`, so an orchestrator takes the service out of rotation without restarting it. Nothing is lost: apps and signers send the same requests again later. A user can't revoke an app at this service until it has trusted time again.
+**What stops.** Every API request is answered `503 unavailable`: sending and receiving messages, reads, record writes, claims, approvals and revocations. Webhooks wait too, and one that waits longer than a minute is dropped. `GET /health/ready` answers `503` and `GET /health/live` stays `200`, so an orchestrator takes the service out of rotation without restarting it. An unknown route is still answered `404` and a body over its limit `413`. Nothing is lost: apps and signers send the same requests again later. A user can't revoke an app at this service until it has trusted time again.
 
-**When.** In two cases:
+**When.** In three cases:
 
 - the service starts while too few of its time servers answer. With working servers the first sample is taken within seconds, and requests are refused only until then;
-- the service has had no sample for `max_sample_age_ms`, 24 hours by default. Until then a running service keeps trusted time by itself, so a shorter outage of the time servers stops nothing.
+- the service has had no sample for `max_sample_age_ms`, 24 hours by default. Until then a running service keeps trusted time by itself, so a shorter outage of the time servers stops nothing;
+- the uncertainty of its trusted time, the sample's own plus the drift since, is above `max_uncertainty_ms`, 5 minutes by default.
 
 **How many servers must answer.** `trusted_time.roughtime.min_agreeing` of them, and their answers must agree: by default 2 of the 3 configured servers. One failing server stops nothing; a second one does, 24 hours later or at the next start.
 
