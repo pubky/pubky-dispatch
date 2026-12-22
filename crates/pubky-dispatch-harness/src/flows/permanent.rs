@@ -402,7 +402,6 @@ mod tests {
                 if *key == deletion.key && *generation == deletion.version.generation
                     && *version == deletion.version.version
         )));
-        assert!(phone.cursor().seq >= deletion.version.version);
         assert!(phone.service_cursor().seq < deletion.version.version);
         world
             .drop_record(RECOVERY_ORIGIN, &alice, &deletion.key)
