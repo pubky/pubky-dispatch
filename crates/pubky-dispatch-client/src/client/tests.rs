@@ -1168,6 +1168,81 @@ async fn test_public_read_requires_a_pin_before_sending() {
     assert!(transport.last_request().is_none());
 }
 
+#[tokio::test]
+async fn test_unpinned_public_read_takes_only_an_answer_of_the_documents_own_key() {
+    let signed_by = |key: &IdentityKey, origin: &str| {
+        let body = IdentityBody::first(
+            key.public(),
+            [0; 16],
+            Inbox::new(origin, service_public()),
+            IdentityPolicy::default(),
+        );
+        json!({ "identity": IdentityDoc::sign(key, body).unwrap().signed() })
+    };
+    let held = signed_by(&identity(), ORIGIN);
+    let window = http::PUBLIC_READ_CACHE_MS + 2 * pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    let other_key = SigningKey::from_bytes(&[23; 32]);
+    let refusal = json!({ "code": "staged", "message": "waiting" });
+    let unchecked = |status| Some(ClientError::BadServiceSignature { status });
+    for (key, status, body, at, error) in [
+        (service_key(), 200, held.clone(), NOW, None),
+        // Another key than the document names, another identity's document, and one that
+        // names another service.
+        (other_key, 200, held.clone(), NOW, unchecked(200)),
+        (
+            service_key(),
+            200,
+            signed_by(&IdentityKey::from_secret([9; 32]), ORIGIN),
+            NOW,
+            unchecked(200),
+        ),
+        (
+            service_key(),
+            200,
+            signed_by(&identity(), "https://elsewhere.example"),
+            NOW,
+            unchecked(200),
+        ),
+        // A refusal names no key to check it with, whoever signed it.
+        (service_key(), 503, refusal, NOW, unchecked(503)),
+        (service_key(), 503, held.clone(), NOW, unchecked(503)),
+        (
+            service_key(),
+            200,
+            held,
+            NOW - window - 1,
+            Some(ClientError::StaleAnswer {
+                server_time_ms: NOW - window - 1,
+            }),
+        ),
+    ] {
+        let transport = Arc::new(MockTransport::with_handler(move |request| {
+            Ok(timed_response_of(
+                &key,
+                request,
+                status,
+                body.clone(),
+                None,
+                at,
+            ))
+        }));
+        // A pin the client holds counts for nothing here.
+        for pin in [None, Some([5; 32])] {
+            let client = client_with(signer_requests(), pin, Arc::clone(&transport));
+            let answer = client.public_identity_unpinned().await;
+            assert_eq!(answer.as_ref().err(), error.as_ref());
+            if let Ok(answer) = answer {
+                assert_eq!(answer.identity.inbox().service_key, service_public());
+                assert_eq!(answer.server_time_ms(), at);
+            }
+            assert_eq!(client.pinned_key(), pin);
+            assert_eq!(client.last_server_time(), None);
+            let sent = transport.last_request().unwrap();
+            assert!(sent.headers.is_empty(), "{:?}", sent.headers);
+        }
+    }
+}
+
 /// A delivery of the account's `identity.json` naming `named` as its service key here.
 fn delivery_naming(named: [u8; 32]) -> IdentityDelivery {
     let mut body = IdentityBody::first(
@@ -2806,10 +2881,22 @@ fn timed_response(
     head: Option<&str>,
     time: u64,
 ) -> Response {
+    timed_response_of(&service_key(), request, status, body, head, time)
+}
+
+/// [`timed_response`], signed with `key`.
+fn timed_response_of(
+    key: &SigningKey,
+    request: &Request,
+    status: u16,
+    body: Value,
+    head: Option<&str>,
+    time: u64,
+) -> Response {
     let body = serde_json::to_vec(&body).unwrap();
     let server_time = rfc3339(time);
     let sig = sign_response(
-        &service_key(),
+        key,
         &http::ResponseParts {
             status,
             request: SentRequest::of(request).received(true),

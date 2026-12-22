@@ -1061,6 +1061,50 @@ impl DispatchClient {
         )
     }
 
+    /// [`DispatchClient::public_identity`] for a reader that doesn't know the key the account
+    /// answers under (Dispatch wire 7.1 "An unpinned public read"): the document verifies with
+    /// the identity key and names this origin, and the key it names there must have signed the
+    /// answer. A pin the client holds is neither used nor changed, and the answer's time counts
+    /// in no account-time comparison.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::BadServiceSignature`] for any other answer, every refusal among them: none
+    /// shows that the service holds no document. [`ClientError::StaleAnswer`] as the pinned read.
+    pub async fn public_identity_unpinned(&self) -> Result<PublicIdentity, ClientError> {
+        self.forget_latest();
+        let signed = self.build(
+            "GET",
+            &self.path("identity"),
+            Vec::new(),
+            Body::Empty,
+            Auth {
+                public: true,
+                ..Auth::new(TimeoutClass::Bulk)
+            },
+        )?;
+        let response = self.send_response(signed.request.clone()).await?;
+        let key = parse_json::<serde_json::Value>(&response.body)
+            .ok()
+            .filter(|_| response.status == 200)
+            .and_then(|body| body.get("identity").and_then(read::doc))
+            .and_then(|signed| IdentityDoc::verify(&signed, &self.account).ok())
+            .filter(|doc| doc.inbox().url == self.origin)
+            .map(|doc| doc.inbox().service_key)
+            .ok_or(ClientError::BadServiceSignature {
+                status: response.status,
+            })?;
+        let sent = SentRequest::of(&signed.request);
+        let checked = check_response(&key, &self.account, &sent, &response)?;
+        self.check_public_time(checked.server_time_ms)?;
+        let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.15: a public read")?;
+        PublicIdentity::read(
+            Obj::of(&value, what)?,
+            &self.account,
+            checked.server_time_ms,
+        )
+    }
+
     /// `POST /v1/{id}/erase` (signer, Dispatch wire 7.4.16), naming `created`, the account's
     /// creation time its enrollment answer gave, or none for a signer that holds none, and
     /// `identity_hash`, the document hash of the newest `identity.json` the account holds, or

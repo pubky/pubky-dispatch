@@ -439,6 +439,13 @@ mod tests {
             check_delivery(&at_v2, &v1, Some(&v2.hash())),
             Err(DeliveryRefusal::StaleIdentity(_))
         ));
+        // A move's target holds the moved document while staged, so it takes no first version.
+        let mut target = at_v2;
+        target.staged = true;
+        assert!(matches!(
+            check_delivery(&target, &v1, None),
+            Err(DeliveryRefusal::StaleIdentity(_))
+        ));
     }
 
     #[test]
