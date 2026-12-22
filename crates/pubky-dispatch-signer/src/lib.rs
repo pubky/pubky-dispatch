@@ -49,8 +49,8 @@ pub use protocol::{GrantPath, Protocol, ProtocolError, Protocols, ScopeDef, Scop
 pub use signer::{
     AbortOutcome, AppFate, AppReview, AppStanding, AppSummary, ApprovalConsent, ApprovedRequest,
     AskedPath, BackupFound, CertChange, FirstEnrollmentRestore, HighWater, KeyRecoveryConfirmed,
-    KeyRecoveryKind, KeyRecoverySurvey, ReceivingApp, RecordsDiscarded, RestoreConfirmed, RunDue,
-    Signer, SignerEnv, SignerStatus, UserConfirmed,
+    KeyRecoveryKind, KeyRecoverySurvey, ReceivingApp, RecordsDiscarded, RestoreConfirmed,
+    RestoredSigner, RunDue, Signer, SignerEnv, SignerStatus, UserAction, UserConfirmed,
 };
 #[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
 pub use signer::{ApprovalHost, ApprovalOutcome, GrantOutcome, ResumedApproval, ResumedApprovals};

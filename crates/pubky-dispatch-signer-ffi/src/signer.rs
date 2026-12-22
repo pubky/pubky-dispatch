@@ -1225,6 +1225,9 @@ impl Signer {
     }
 
     /// This install's signer ID (Dispatch spec 4.3). Answered at once, also while a call runs.
+    /// The host keeps it in the app's own backup, which tells a later restore whose install
+    /// `identity.json` names, and saves it whenever a call returns a signer, also when it is
+    /// unchanged (Dispatch spec 12.8).
     pub fn install_id(&self) -> Result<Vec<u8>, SignerFfiError> {
         self.entry.status()?;
         Ok(self.install_id.to_vec())
