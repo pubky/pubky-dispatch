@@ -84,8 +84,9 @@ is being handed over can leave that result allocated until the process ends: the
 `openKeyring` that result is a keyring and its hold on the host's vault object. It holds no
 secret, the identity stays in the vault, and opening it again gives a working keyring. For
 `createSigner`, `openSigner`, the restores, `receiveHandOver`, `resumeTakeOver` and `recover` or
-`recoverOverUnusable` of a `NewKeyRecovery` it is a signer, which holds the store's records, and a cancelled
-`surveyKeyRecoveryNew` may still hold them while it ends: the host ends it with
+`recoverOverUnusable` of a `NewKeyRecovery` and `declare` of a `KeyProviderLoss` it is a signer, which
+holds the store's records, and a cancelled `surveyKeyRecoveryNew` or `surveyProviderLossWithKey` may
+still hold them while it ends: the host ends it with
 `shutdownSigners(store)`, or `shutdownSqliteSigners(storeDir)` on the built-in store, which shuts
 down every signer the process holds open on that store, with or without a handle. A host doesn't
 cancel these calls. Swift waits for a call's answer.
@@ -151,13 +152,14 @@ to open the hand-over the store holds.
 ## Optional built-in SQLite store
 
 Enabling the `sqlite-store` Cargo feature compiles in `pubky-dispatch-store-sqlite` and exports
-nine additional entry points so hosts do not have to implement `HostStore` themselves:
+ten additional entry points so hosts do not have to implement `HostStore` themselves:
 
 - `SignerEnvironment.createSignerSqlite(vault, storeDir, storeKeyVault, origin)`
 - `SignerEnvironment.openSignerSqlite(vault, storeDir, storeKeyVault)`
 - `SignerEnvironment.restoreSignerSqlite(vault, storeDir, storeKeyVault, confirmation)`
 - `SignerEnvironment.restoreSignerOverUnusableSqlite(vault, storeDir, storeKeyVault, confirmation)`
 - `SignerEnvironment.surveyKeyRecoveryNewSqlite(vault, storeDir, storeKeyVault, origin)`
+- `SignerEnvironment.surveyProviderLossWithKeySqlite(vault, storeDir, storeKeyVault, origin)`
 - `SignerEnvironment.receiveHandOverSqlite(vault, storeDir, storeKeyVault, appKeysVault, app)`
 - `SignerEnvironment.resumeTakeOverSqlite(vault, storeDir, storeKeyVault, appKeysVault, identity)`
 - `shutdownSqliteSigners(storeDir)`

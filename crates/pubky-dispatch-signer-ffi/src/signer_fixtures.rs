@@ -5,9 +5,9 @@ use crate::environment_fixtures::{SAMPLE_EXTRA_PATH, SAMPLE_PAIRED_PATH};
 use crate::key_recovery::Environment;
 use crate::signer::{Opener, bind_signer};
 use crate::{
-    AuthRequestInfo, HostHomeserver, HostStore, HostVault, NewKeyRecovery, ReceivingAppInfo,
-    RecordsDiscardedConfirmation, SignedDocView, Signer, SignerFfiError, TakeOverError,
-    UserConfirmation, hand_over, protocol, restore,
+    AuthRequestInfo, HostHomeserver, HostStore, HostVault, KeyProviderLoss, NewKeyRecovery,
+    ReceivingAppInfo, RecordsDiscardedConfirmation, SignedDocView, Signer, SignerFfiError,
+    TakeOverError, UserConfirmation, hand_over, protocol, restore,
 };
 use pubky_dispatch_client::{
     clock::{Clock, TestClock},
@@ -198,6 +198,20 @@ impl FixtureService {
             Box::new(self.signer_env_factory()),
         ];
         NewKeyRecovery::on_host(environments, vault, store, origin).await
+    }
+
+    /// [`crate::SignerEnvironment::survey_provider_loss_with_key`] at the scripted service.
+    pub async fn survey_provider_loss_with_key(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        origin: String,
+    ) -> Result<Arc<KeyProviderLoss>, SignerFfiError> {
+        let environments: [Environment; 2] = [
+            Box::new(self.signer_env_factory()),
+            Box::new(self.signer_env_factory()),
+        ];
+        KeyProviderLoss::on_host(environments, vault, store, origin).await
     }
 
     /// The service applies the next enrollment and its answer is lost (Dispatch wire 7.4.1).
