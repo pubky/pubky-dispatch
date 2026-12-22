@@ -2142,14 +2142,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_signer_ten_closers_at_once_release_everything() {
+    async fn test_signer_closers_for_every_thread_release_everything() {
         // As many closers at once as the pool has threads, all running before any closes:
         // each then waits for its own release, which needs a thread of the pool, and every
         // release runs.
         let _alone = runtime::CALLS_FILLED.lock().await;
         let environment = offline();
         let mut signers = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..runtime::BLOCKING_THREADS {
             let host = MemoryHost::default();
             let signer = environment
                 .create_signer(vault(), host.boxed(), ORIGIN.into())
