@@ -49,12 +49,12 @@
 //! `status`, `identity` and `install_id`, an alert's `facts` and `names_app`, a reviewed app's
 //! `summary`, `request_hash`, `declined`, `decline`, `consent` and `apply_consent`, and a
 //! keyring's public key and Pubky ID. Synchronous host callbacks, such as the
-//! vault's, run on the runtime's pool of ten blocking threads, never on the two workers
+//! vault's, run on the runtime's pool of twelve blocking threads, never on the two workers
 //! that serve the network and the timers. A signer's call has one of those threads to
 //! itself while it runs, on which its vault callbacks run too, and takes one more for each
 //! store call it makes. At most four signer calls run at once, over all signers, so each
 //! always finds a thread for its store call, with two left for the store's releases and a
-//! keyring's calls. A signer's close runs on a thread of its own, outside that pool, for
+//! keyring's calls, and two for looking up a relay's address. A signer's close runs on a thread of its own, outside that pool, for
 //! as long as it lasts, and so holds none of the threads its release needs. A host with
 //! more than four signers working at the same moment sees the calls beyond four start
 //! later, in turn; one that gets no place within 30 seconds fails with

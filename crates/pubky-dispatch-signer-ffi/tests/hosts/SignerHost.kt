@@ -218,7 +218,7 @@ private class HeldHomeserver(private val home: MemoryHomeserver) : HostHomeserve
 }
 
 // A shutdown stops the signer's call and never cancels the host's: the write goes on to its
-// end, and the next signer's write of that file comes after it.
+// end, and the next signer resumes over it.
 private suspend fun signerLateWrite(root: Path) {
     val vault = signerVault()
     val home = HeldHomeserver(MemoryHomeserver())

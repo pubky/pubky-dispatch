@@ -58,8 +58,7 @@ impl From<HomeserverFailure> for TransportError {
 
 /// Access the identity's files with its authenticated session. Files are at most 16 MiB, the
 /// signer's local value limit, which its largest backup fits (Dispatch wire 3.13). Report every
-/// failure as a [`HomeserverFailure`]: another exception's text is dropped, and an error a
-/// Kotlin callback throws that isn't an `Exception` leaves the call unanswered.
+/// failure as a [`HomeserverFailure`]: another exception's text is dropped.
 ///
 /// The signer waits for each call until a deadline, the long timeout of the environment's
 /// [`TransportOptions`], and never cancels one. A call may take longer: it goes on to its end,

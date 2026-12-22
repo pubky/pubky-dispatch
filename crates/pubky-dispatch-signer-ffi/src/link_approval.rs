@@ -182,8 +182,10 @@ impl Signer {
     /// Read an app's sign-in link and review its request, as [`Signer::review`] does, for the
     /// user to inspect and for [`ReviewedApp::approve_link`] (Dispatch wire 3.9, 3.10.1).
     ///
-    /// A link whose relay isn't HTTPS on port 443 at a public address is refused as
-    /// [`SignerFfiError::InvalidInput`]: the signer would never deliver the claim to it.
+    /// A link whose relay isn't HTTPS on port 443, or is given by an address that isn't public,
+    /// is refused as [`SignerFfiError::InvalidInput`]: the signer would never deliver the claim
+    /// to it. A relay's name is looked up only for the delivery: where it leads to such an
+    /// address, the approval stays pending and lapses after its hour.
     ///
     /// The link holds the sign-in's secret: never log it. The argument is wiped after use, and
     /// the handle keeps a copy until its review is used or the handle is dropped. A signer

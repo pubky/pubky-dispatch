@@ -219,7 +219,7 @@ private actor HeldHomeserver: HostHomeserver {
 }
 
 // A shutdown stops the signer's call and never cancels the host's: the write goes on to its
-// end, and the next signer's write of that file comes after it.
+// end, and the next signer resumes over it.
 private func signerLateWrite(_ root: URL) async throws {
     let vault = signerVault()
     let home = HeldHomeserver()
