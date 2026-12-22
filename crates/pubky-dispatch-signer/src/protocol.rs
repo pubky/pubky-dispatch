@@ -16,16 +16,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
+use pubky_dispatch_core::records::{check_grant_path, path_covers};
 use pubky_dispatch_core::scopes::{self, Permission, is_protocol_name, owns_root};
 
 use crate::error::{Refusal, Result};
 
 pub use pubky_dispatch_core::scopes::MAX_PROTOCOL_NAME;
-
-/// The Dispatch's own Homeserver folders. Only the Dispatch's formats live there, so a protocol
-/// adds no grant path inside them (Dispatch spec 3.4, 4.1).
-const DISPATCH_FOLDERS: [&str; 2] = ["/pub/pubky-dispatch/", "/priv/pubky-dispatch/"];
 
 /// A scope name a protocol owns (Dispatch spec 3.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,11 +409,10 @@ impl Protocols {
     }
 
     /// The grant paths the owning protocols add for an app with `app_id` holding `scopes`,
-    /// each checked against the Dispatch's rules (Dispatch spec 3.4, Dispatch wire 3.9 step 3): an
-    /// absolute path the capability text can carry, outside the Dispatch's own folders, and
-    /// covering neither `identity.json` nor the signer's backup. Each path appears once, and
-    /// none covers another, of its protocol or another one, so that a path the user declines
-    /// is off the grant.
+    /// each checked against the Dispatch's rules on a grant's paths ([`check_grant_path`],
+    /// Dispatch spec 3.4, Dispatch wire 3.9 step 3). Each path appears once, and none covers
+    /// another, of its protocol or another one, so that a path the user declines is off the
+    /// grant.
     ///
     /// # Errors
     ///
@@ -437,7 +432,7 @@ impl Protocols {
                 }
                 if out
                     .iter()
-                    .any(|p| covers(&p.path, &path.path) || covers(&path.path, &p.path))
+                    .any(|p| path_covers(&p.path, &path.path) || path_covers(&path.path, &p.path))
                 {
                     return Err(bad("a path that covers another").into());
                 }
@@ -476,45 +471,6 @@ impl Protocols {
         }
         Ok(())
     }
-}
-
-/// Whether `path`, a capability's path, covers `target`: it is that path, or a folder it lies
-/// in (Dispatch wire 3.9 step 3).
-fn covers(path: &str, target: &str) -> bool {
-    path == target || (path.ends_with('/') && target.starts_with(path))
-}
-
-/// The Dispatch's rules on a path a protocol adds to an app's grant.
-fn check_grant_path(path: &str) -> std::result::Result<(), &'static str> {
-    if !path.starts_with('/') || path.len() < 2 {
-        return Err("not an absolute path");
-    }
-    // The capability text is `path:rw` entries joined by `,` (Dispatch wire 3.9 step 3).
-    if path
-        .bytes()
-        .any(|b| b == b',' || b == b':' || b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return Err("a character the capability text can't carry");
-    }
-    if path
-        .split('/')
-        .any(|segment| segment == "." || segment == "..")
-    {
-        return Err("a '.' or '..' segment");
-    }
-    if path.contains("//") {
-        return Err("an empty segment");
-    }
-    if covers(path, IDENTITY_PATH) || covers(path, SIGNER_BACKUP_PATH) {
-        return Err("it covers identity.json or the signer's backup");
-    }
-    if DISPATCH_FOLDERS
-        .iter()
-        .any(|folder| path.starts_with(folder) || covers(path, folder))
-    {
-        return Err("it lies in or covers the Dispatch's own folders");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -869,6 +825,8 @@ mod tests {
             "/priv/pubky-dispatch/",
             "/pub/pubky-dispatch/v1/apps/x.json",
             "/priv/pubky-dispatch/v1/apps/x/",
+            "/pub/pubky-dispatch",
+            "/other/beta/a.json",
         ] {
             let protocols = Protocols::new(vec![Arc::new(Beta { path })]).unwrap();
             let error = protocols
@@ -999,21 +957,6 @@ mod tests {
                 .len(),
             3
         );
-    }
-
-    #[test]
-    fn test_protocols_feed_the_core_app_request_caps_check() {
-        // The paths the set adds are the `extra_paths` of the core's caps check (Dispatch wire
-        // 3.9 step 3): the app's record plus an allowed protocol path passes, a path the set
-        // didn't add doesn't.
-        use pubky_dispatch_core::records::{app_record_path, check_caps};
-        let protocols = set();
-        let id = [9u8; 16];
-        let paths = protocols.grant_paths(&id, &owned(&["beta"])).unwrap();
-        let extra: Vec<&str> = paths.iter().map(|p| p.path.as_str()).collect();
-        let record = app_record_path(&id);
-        check_caps(&format!("{record}:rw,{}:rw", extra[0]), &id, &extra).unwrap();
-        assert!(check_caps(&format!("{record}:rw,/pub/other.json:rw"), &id, &extra).is_err());
     }
 }
 

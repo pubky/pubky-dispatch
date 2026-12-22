@@ -83,6 +83,7 @@ func checkApproval() async {
                    summary.keyed == ["sample-a:private-label"] &&
                    !summary.renews &&
                    summary.grantPaths.count == 2 &&
+                   summary.grantPaths.allSatisfy { $0.access == .readWrite && $0.purpose != nil } &&
                    summary.declined.isEmpty,
                    "review summary matches request")
 
