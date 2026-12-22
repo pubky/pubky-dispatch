@@ -83,8 +83,7 @@ async fn live() -> &'static str {
 
 async fn ready(State(state): State<AdminState>) -> impl IntoResponse {
     let mut checks = BTreeMap::new();
-    let trusted_time = state.time.peek().trusted;
-    let mut ready = trusted_time;
+    let mut ready = true;
     for check in &state.checks {
         let result = match check.check().await {
             Ok(()) => "ok".to_string(),
@@ -95,7 +94,10 @@ async fn ready(State(state): State<AdminState>) -> impl IntoResponse {
         };
         checks.insert(check.name().to_string(), result);
     }
-    state.time.record_gauges();
+    // Read last, once for the answer and the metrics: a sample can get too old while the
+    // checks run.
+    let trusted_time = state.time.record_gauges().trusted;
+    ready &= trusted_time;
     let body = Readiness {
         ready,
         checks,
@@ -212,6 +214,43 @@ mod tests {
         let (status, body) = get_json(router(state), "/health/ready").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["ready"], true);
+    }
+
+    /// A check that takes `ms`, on the service's clock.
+    struct Slow(Arc<ManualClock>, u64);
+
+    impl ReadinessCheck for Slow {
+        fn name(&self) -> &str {
+            "database"
+        }
+
+        fn check(&self) -> CheckFuture<'_> {
+            Box::pin(async move {
+                self.0.advance_ms(self.1);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_ready_reads_trusted_time_after_the_checks() {
+        // The sample gets too old while a check runs: the answer says so, as the metrics it
+        // records then do.
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let config = TrustedTimeConfig::default();
+        let slow = Slow(clock.clone(), config.max_sample_age_ms + 1);
+        let time = Arc::new(TrustedTime::new(config, clock));
+        let sample = TimeSample {
+            utc_ms: START_MS,
+            uncertainty_ms: 0,
+        };
+        time.note(sample, 0);
+        let state = AdminState::new(time, None).with_check(Arc::new(slow));
+        let (status, body) = get_json(router(state), "/health/ready").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["checks"]["database"], "ok");
+        assert_eq!(body["trusted_time"], false);
     }
 
     #[tokio::test]

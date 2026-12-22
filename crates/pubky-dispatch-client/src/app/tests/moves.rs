@@ -11277,6 +11277,30 @@ async fn test_loss_without_its_recovery_record_is_dated_by_the_registration() {
 }
 
 #[tokio::test]
+async fn test_loss_with_a_recovery_record_of_time_zero_is_dated_by_the_registration() {
+    // A faulty service dates its recovery record 0, which would close the loss's window at
+    // once: that is no time, and the loss is dated as without the record (Dispatch spec
+    // 12.6 step 1).
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut lost = lost_world(Arc::clone(&store)).await;
+    let key = next_key();
+    let zero = Arc::new(TestClock::new(0));
+    lost.next = ScriptedDispatch::recovering(&lost.w.alice, key.to_bytes(), zero, 2, 1).unwrap();
+    assert_eq!(lost.next.lock().recovery_declared_at, Some(0));
+    lost.next.lock().clock = Arc::clone(&lost.w.clock);
+    lost.router.add(NEXT, &lost.next);
+    let inbox = Inbox::new(NEXT, key.verifying_key().to_bytes());
+    publish_at(&lost.w, &lost.next, inbox, 2, Some(1));
+    let followed_at = lost.w.clock.now_ms();
+    let (app, _) = follow_loss(&lost, store).await.unwrap();
+    let loss = app.recovery_info().await.unwrap().unwrap().loss;
+    assert!(
+        (followed_at..=lost.w.clock.now_ms()).contains(&loss.declared_at_ms),
+        "{loss:?}, followed at {followed_at}"
+    );
+}
+
+#[tokio::test]
 async fn test_loss_followed_through_a_service_unavailable() {
     // The new service answers `503 unavailable` to the first calls of the recovery: each
     // read ends with that error, the loss stays at its step, and the recovery then finishes,

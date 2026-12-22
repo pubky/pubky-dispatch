@@ -393,8 +393,9 @@ impl TrustedTime {
         }
     }
 
-    /// Publish whether the service has trusted time, and its uncertainty.
-    pub fn record_gauges(&self) {
+    /// Publish whether the service has trusted time, and its uncertainty. Returns the reading
+    /// published.
+    pub fn record_gauges(&self) -> TimeReading {
         let reading = self.peek();
         metrics::gauge!("pubky_dispatch_trusted_time_available").set(if reading.trusted {
             1.0
@@ -406,6 +407,7 @@ impl TrustedTime {
             #[allow(clippy::cast_precision_loss)]
             metrics::gauge!("pubky_dispatch_trusted_time_uncertainty_ms").set(uncertainty as f64);
         }
+        reading
     }
 
     /// Sample `source` every `sample_interval_ms`, and after a failure every
