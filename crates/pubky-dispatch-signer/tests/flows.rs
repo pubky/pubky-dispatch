@@ -498,6 +498,35 @@ async fn test_first_setup_signs_nothing_for_an_answer_about_another_account() {
 }
 
 #[tokio::test]
+async fn test_first_setup_goes_on_after_an_unsigned_answer_beside_an_earlier_document() {
+    use pubky_dispatch_client::testing::Fault as DispatchFault;
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    // A document that names the same service key explains no answer under another one.
+    let world = World::new();
+    let earlier = first_version_backup(&world, [7; 16], 1);
+    world.homeserver.files.lock().unwrap().clear();
+    let published = serde_json::to_vec(earlier.signed()).unwrap();
+    world.homeserver.set(IDENTITY_PATH, published);
+    let store = Arc::new(MemoryStore::new());
+    let mut signer = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    world.dispatch.fail_next(DispatchFault::ErrorSignedWith {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+        secret: [23; 32],
+    });
+    assert!(matches!(
+        signer.resume().await,
+        Err(SignerError::Dispatch(
+            ClientError::BadServiceSignature { .. }
+        ))
+    ));
+    assert_eq!(signer.status(), SignerStatus::Enrolling);
+    assert!(signer.alerts().is_empty());
+}
+
+#[tokio::test]
 async fn test_first_setup_leaves_an_account_with_a_file_to_the_restore() {
     use pubky_dispatch_core::records::IDENTITY_PATH;
     let earlier = World::new();

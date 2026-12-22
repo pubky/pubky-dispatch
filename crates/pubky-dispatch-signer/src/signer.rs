@@ -2762,12 +2762,14 @@ impl Signer {
             }
             // Another install can have finished the first setup under a key the service changed
             // to, which this version doesn't name: it publishes what the service took
-            // (Dispatch account binding 3).
+            // (Dispatch account binding 3). Any other document leaves an answer nobody signed
+            // to be asked for again.
             Err(error @ ClientError::BadServiceSignature { .. })
                 if prev.is_none() && !self.state.recovering =>
             {
+                let ours = (account.origin.as_str(), account.service_key);
                 match self.published_identity().await? {
-                    Some(copy) if copy.signed() != &doc => {
+                    Some(copy) if (copy.inbox().url.as_str(), copy.inbox().service_key) != ours => {
                         self.adopt(copy, Source::Homeserver).await
                     }
                     _ => Err(error.into()),
