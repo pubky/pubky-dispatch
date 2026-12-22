@@ -106,6 +106,7 @@ mod key_recovery;
 mod protocol;
 mod renewal;
 mod restore;
+mod role;
 mod runtime;
 mod signer;
 #[cfg(feature = "test-fixtures")]
@@ -141,6 +142,7 @@ pub use key_recovery::*;
 pub use protocol::*;
 pub use renewal::*;
 pub use restore::*;
+pub use role::*;
 pub use signer::*;
 #[cfg(feature = "test-fixtures")]
 pub use signer_fixtures::*;

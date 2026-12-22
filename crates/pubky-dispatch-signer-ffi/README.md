@@ -73,7 +73,7 @@ is being handed over can leave that result allocated until the process ends: the
 (UniFFI 0.29.5) frees the call without taking the result it had ready. For `createKeyring` and
 `openKeyring` that result is a keyring and its hold on the host's vault object. It holds no
 secret, the identity stays in the vault, and opening it again gives a working keyring. For
-`createSigner`, `openSigner`, the restores, `receiveHandOver`, `resumeTakeOver` and `recover` or
+`createSigner`, `openSigner`, the restores, `restoreOwn` and `takeOverSigning`, `receiveHandOver`, `resumeTakeOver` and `recover` or
 `recoverOverUnusable` of a `NewKeyRecovery` it is a signer, which holds the store's records, and a cancelled
 `surveyKeyRecoveryNew` may still hold them while it ends: the host ends it with
 `shutdownSigners(store)`, or `shutdownSqliteSigners(storeDir)` on the built-in store, which shuts
