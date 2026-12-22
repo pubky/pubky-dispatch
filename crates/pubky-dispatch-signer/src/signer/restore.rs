@@ -1891,6 +1891,7 @@ impl Signer {
                             &self.state.install,
                             mark.as_ref(),
                             mark_prev,
+                            Some(account.created),
                         ) {
                             return self.handover_conflict_alarm(&found).await;
                         } else {

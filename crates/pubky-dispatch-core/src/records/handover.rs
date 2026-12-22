@@ -1046,29 +1046,36 @@ pub fn check_restore_copies(
 /// `own_newest` itself, whatever its version. The service accepted this signer's version on
 /// that `prev`, so it accepted no other document there; this signer's write replaces it. A
 /// take-over builds on the version the service held, or a later one, never on `own_prev`.
+/// Two first versions build on none: they name the same account when its origin and its
+/// creation, `own_created` for `own_newest`, are the same.
 pub fn taken_over(
     found: &SignerRecords,
     own_signer: &[u8; 16],
     own_newest: Option<&IdentityDoc>,
     own_prev: Option<[u8; 32]>,
+    own_created: Option<u64>,
 ) -> bool {
     backup_taken_over(
         &found.identity_doc,
         found.prev,
+        found.account_created,
         own_signer,
         own_newest,
         own_prev,
+        own_created,
     )
 }
 
-/// [`taken_over`] for a backup's document `doc` and the `prev` it built on, as a signer keeps
-/// them once it has dropped the records' key.
+/// [`taken_over`] for a backup's document `doc`, the `prev` it built on and its account's
+/// creation `created`, as a signer keeps them once it has dropped the records' key.
 pub fn backup_taken_over(
     doc: &IdentityDoc,
     prev: Option<[u8; 32]>,
+    created: u64,
     own_signer: &[u8; 16],
     own_newest: Option<&IdentityDoc>,
     own_prev: Option<[u8; 32]>,
+    own_created: Option<u64>,
 ) -> bool {
     if &doc.body().signer == own_signer {
         return false;
@@ -1076,7 +1083,15 @@ pub fn backup_taken_over(
     let Some(mark) = own_newest else {
         return true;
     };
-    let losing = prev.is_some() && prev == own_prev && doc.signed() != mark.signed();
+    // Of the documents that build on none, only a generation 1 one is a first version: a
+    // provider loss's starts a later generation, which the account can still take.
+    let same_base = prev == own_prev
+        && (prev.is_some()
+            || doc.generation() == 1
+                && mark.generation() == 1
+                && doc.inbox().url == mark.inbox().url
+                && own_created == Some(created));
+    let losing = same_base && doc.signed() != mark.signed();
     !losing && doc.version() >= mark.version()
 }
 
@@ -1725,32 +1740,62 @@ mod tests {
 
         // At or past this signer's newest version, built on something else: taken over.
         let other = Some([7; 32]);
-        assert!(taken_over(&opened, &[8; 16], Some(&doc(2, &[])), other));
-        assert!(taken_over(&opened, &[8; 16], Some(&held), Some(first_hash)));
+        assert!(taken_over(
+            &opened,
+            &[8; 16],
+            Some(&doc(2, &[])),
+            other,
+            None
+        ));
+        assert!(taken_over(
+            &opened,
+            &[8; 16],
+            Some(&held),
+            Some(first_hash),
+            None
+        ));
         let other_at_mark = doc(3, &[]);
         assert_eq!(other_at_mark.version(), held.version());
         assert_ne!(other_at_mark.signed(), held.signed());
-        assert!(taken_over(&opened, &[8; 16], Some(&other_at_mark), other));
-        assert!(taken_over(&opened, &[8; 16], None, None));
+        assert!(taken_over(
+            &opened,
+            &[8; 16],
+            Some(&other_at_mark),
+            other,
+            None
+        ));
+        assert!(taken_over(&opened, &[8; 16], None, None, None));
         // Built on what this signer's newest version built on, and not that version: a
         // losing delivery's, at its version or past it.
         assert!(!taken_over(
             &opened,
             &[8; 16],
             Some(&other_at_mark),
-            Some(first_hash)
+            Some(first_hash),
+            None
         ));
         assert!(!taken_over(
             &opened,
             &[8; 16],
             Some(&doc(2, &[])),
-            Some(first_hash)
+            Some(first_hash),
+            None
         ));
-        // A backup of a first version builds on nothing: no losing delivery's.
-        assert!(taken_over(&first, &[8; 16], Some(&other_at_mark), None));
         // Behind it, or this signer's own.
-        assert!(!taken_over(&opened, &[8; 16], Some(&doc(4, &[])), other));
-        assert!(!taken_over(&opened, &[1; 16], Some(&doc(2, &[])), other));
+        assert!(!taken_over(
+            &opened,
+            &[8; 16],
+            Some(&doc(4, &[])),
+            other,
+            None
+        ));
+        assert!(!taken_over(
+            &opened,
+            &[1; 16],
+            Some(&doc(2, &[])),
+            other,
+            None
+        ));
         assert!(DeliveryKind::NewVersion.backup_before());
         for kind in [
             DeliveryKind::TakeOver,
@@ -1759,6 +1804,61 @@ mod tests {
         ] {
             assert!(!kind.backup_before());
         }
+    }
+
+    #[test]
+    fn test_backup_of_a_losing_first_version_is_no_take_over() {
+        const CREATED: u64 = 1_700_000_000_000;
+        let first = |signer: [u8; 16], origin: &str| {
+            IdentityBody::first(
+                identity().public(),
+                signer,
+                Inbox::new(origin, [5; 32]),
+                IdentityPolicy::default(),
+            )
+        };
+        let sign = |body| IdentityDoc::sign(&identity(), body).unwrap();
+        let mine = sign(first([1; 16], "https://inbox.example"));
+        let taken = |doc: &IdentityDoc, prev, created| {
+            backup_taken_over(
+                doc,
+                prev,
+                created,
+                &[1; 16],
+                Some(&mine),
+                None,
+                Some(CREATED),
+            )
+        };
+        // The account took this signer's first version, so it took no other one.
+        let theirs = sign(first([8; 16], "https://inbox.example"));
+        assert!(!taken(&theirs, None, CREATED));
+        // Another account's: a later creation at the same service, or another service.
+        assert!(taken(&theirs, None, CREATED + 1));
+        let elsewhere = sign(first([8; 16], "https://elsewhere.example"));
+        assert!(taken(&elsewhere, None, CREATED));
+        // Built on this signer's first version, or a provider loss's at the same account,
+        // which builds on none too.
+        let mut next = first([8; 16], "https://inbox.example");
+        next.version = 2;
+        assert!(taken(&sign(next.clone()), Some(mine.hash()), CREATED));
+        next.generation = 2;
+        next.recovery_from = Some(1);
+        assert!(taken(&sign(next), None, CREATED));
+        // The mark itself, restored from the backup of the install that still signs.
+        assert!(backup_taken_over(
+            &theirs,
+            None,
+            CREATED,
+            &[1; 16],
+            Some(&theirs),
+            None,
+            Some(CREATED)
+        ));
+        // Before this signer has a version, any other install's backup shows it.
+        assert!(backup_taken_over(
+            &theirs, None, CREATED, &[1; 16], None, None, None
+        ));
     }
 
     #[test]

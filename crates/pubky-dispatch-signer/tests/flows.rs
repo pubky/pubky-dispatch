@@ -699,6 +699,58 @@ async fn test_signer_another_installs_backup_stops_signing_before_the_delivery()
     assert_eq!(world.backup().identity_doc().body().signer, other);
 }
 
+/// The first version `install` signed at the account created at `created`, with its backup on
+/// the Homeserver.
+fn first_version_backup(world: &World, install: [u8; 16], created: u64) -> IdentityDoc {
+    use pubky_dispatch_core::records::{IdentityBody, IdentityPolicy, Inbox};
+    let body = IdentityBody::first(
+        world.key.public(),
+        install,
+        Inbox::new(DISPATCH_ORIGIN, world.dispatch.service_key()),
+        IdentityPolicy::default(),
+    );
+    let doc = IdentityDoc::sign(&world.key, body).unwrap();
+    let records = SignerRecords::new(
+        IdentityKey::from_secret(SECRET),
+        doc.clone(),
+        created,
+        &[],
+        &[],
+        Limits::default(),
+        &[],
+        None,
+    )
+    .unwrap();
+    let backup = SignerBackup::seal(&world.key, &records).unwrap();
+    world
+        .homeserver
+        .set(SIGNER_BACKUP_PATH, serde_json::to_vec(&backup).unwrap());
+    doc
+}
+
+#[tokio::test]
+async fn test_signer_a_losing_first_versions_backup_is_written_over() {
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let created = world.backup().account_created();
+    // The service took this install's first version, so not the other one of that account.
+    first_version_backup(&world, [7; 16], created);
+    signer.set_record_max_age(Some(86_400)).await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let backup = world.backup();
+    assert_eq!(backup.identity_doc().version(), 2);
+    assert_eq!(backup.identity_doc().body().signer, signer.install_id());
+    // The first version of a later account isn't a losing one.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    first_version_backup(&world, [7; 16], created + 1);
+    assert_eq!(
+        signer.set_record_max_age(Some(86_400)).await,
+        Err(SignerError::NotNamed { install: [7; 16] })
+    );
+    assert_eq!(world.backup().identity_doc().version(), 1);
+}
+
 #[tokio::test]
 async fn test_signer_own_earlier_backup_doesnt_stop_signing() {
     let world = World::new();

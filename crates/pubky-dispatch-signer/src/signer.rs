@@ -1168,14 +1168,18 @@ impl Signer {
         if mark.as_ref().is_some_and(|mark| mark.hash() == doc.hash()) && self.state.recovering {
             return Ok(());
         }
-        let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
+        let newest = self.state.newest.as_ref();
+        let mark_prev = newest.and_then(|n| n.prev);
+        let created = newest
+            .and_then(|n| n.account.as_ref())
+            .map(|account| account.created);
         if self.state.handover_conflict == Some(doc.hash())
             || self.state.handover_outcome
                 && found.handover_conflict(&self.state.install, mark.as_ref(), mark_prev)
         {
             return self.handover_conflict_alarm(found).await;
         }
-        if found.taken_over(&self.state.install, mark.as_ref(), mark_prev) {
+        if found.taken_over(&self.state.install, mark.as_ref(), mark_prev, created) {
             return self.managed_by(doc.body().signer).await;
         }
         if doc.body().signer == self.state.install && doc.version() > self.state.signed_through {
