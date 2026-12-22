@@ -869,16 +869,47 @@ The signer must already have a Homeserver account. Use a shared-secret `signin_g
 one explicit `secret` and one explicit `relay`. The link uses `pubkyauth` or `pubkyring`,
 the host `signin_grant`, no user information, port or fragment, and an empty path or `/`.
 Check any proposed Dispatch origin against the local operator's port policy (7.1).
-The link carries the claim pair in 3.10, `x-pubky-dispatch-request` (base64url without
-padding of the signed app request JSON
-in 3.9) and optionally `x-pubky-dispatch-origin` (the proposed Dispatch origin). Append these
-to the original grant link once. Refuse repeated parameters, empty required values, a missing
+The link carries the claim pair in 3.10, `x-pubky-dispatch-request` (the app request of 3.9
+in the short form below) and optionally `x-pubky-dispatch-origin` (the proposed Dispatch
+origin). Append these to the original grant link once. Refuse repeated parameters, empty required values, a missing
 or malformed 32-byte secret, and a relay other than an absolute HTTP(S) URL with a host and
 a path ending in `/inbox` or `/inbox/`. The relay stores messages on POST, retains them
 across GETs and supports DELETE and acknowledgment status. A synchronous link endpoint
 does not suffice. A host can resolve the relay name and port before sending. Keep the
 method, scheme and channel path unchanged. Send no query or fragment. Disable redirects
 and check the response against the prepared destination.
+
+**The request in the link.** The link already holds the rest of the request, so
+`x-pubky-dispatch-request` carries only `signing_key`, `bundle_key`, the document's signature
+and the scopes, in this order, joined by `.`:
+
+`<signing_key>.<bundle_key>.<sig>` and then `.<scope>` for each entry of `scopes`, in the
+body's order. The keys are `b64(32)`, the signature is `b64(64)`, and a scope is its text (3.1),
+which never holds a `.`. The value is percent-encoded as any query value is.
+
+The reader refuses a decoded value over 2,286 characters or with more than 32 scopes before it builds
+anything from it. It then builds the body of 3.9 from the link's decoded values: `client_id` is
+`cid`, `client_key` is the key of `cpk`, `caps` is `caps`, `secret_hash` is the hash of the
+decoded `secret`, and `app_id` is the App ID of `signing_key`. The body's bytes are exactly:
+
+- one JSON object in UTF-8, without a byte order mark and with no whitespace between tokens or
+  around it;
+- every member of the table in 3.9 once, in the table's order, and no other;
+- each string between quotation marks, with `"` written `\"`, `\` written `\\`, U+0008, U+0009,
+  U+000A, U+000C and U+000D written `\b`, `\t`, `\n`, `\f` and `\r`, and every other character
+  below U+0020 written `\u00` and two lower-case hex digits. Every other character stands as
+  itself, `/`, U+007F and characters outside ASCII included, and no text is normalized.
+
+These bytes and the signature are the signed app request the app made, so its document hash
+(2.2) is the same: the reader verifies it and uses that hash as 3.9 and 3.10 say. An app that sends its request in a link signs its
+body in this form, and refuses to make a link from a request whose bytes differ, since no
+reader could verify it.
+
+Example (`documents.json` "wallet app request", with `auth_request`):
+
+```text
+x-pubky-dispatch-request=PCRQ05oBHn-wi_6v7B1LfvcyJ65d0j0v4Wfp5PvrmbQ.pK7MZ6vvB_z7R5Vr9t_j34_Sej432iZ4Ec1_rHWq_g0.g87ymxg6z9Uc41AcPa9ve6shIstkF3A-bU2VGxgN3Dbb5riLdUfFlvzMfRmXCG3ASyrGWdOp5IhNN94KBRx-Cg.tasks.tasks_people.tasks_people_admin
+```
 
 Before approving or publishing, the signer checks the grant link, including any expected
 signer (`spk`), the binding to the signed request (3.9), the origin and the protocol's terms.
