@@ -1082,7 +1082,10 @@ pub(crate) mod tests {
         let first = doc(1, me, None);
         let rival = || view(doc(1, other, None), None);
         assert!(!taken(rival(), &first, None));
-        assert!(rival().taken_over(&me, Some(&first), None, Some(124)));
+        // Of two accounts the one created later is the later one, whatever the versions.
+        assert!(rival().taken_over(&me, Some(&first), None, Some(122)));
+        assert!(rival().taken_over(&me, Some(&mine), built_on, Some(122)));
+        assert!(!rival().taken_over(&me, Some(&first), None, Some(124)));
         assert!(taken(view(doc(3, other, None), None), &first, None));
         assert!(taken(view(doc(3, other, None), None), &mine, None));
         // Before any version of this install's own, any other install's backup.
