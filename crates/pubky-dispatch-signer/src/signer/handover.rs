@@ -513,7 +513,8 @@ impl Signer {
             // none, is a rollback, and another body at the mark equivocation (Dispatch wire 3.3
             // "Never back").
             if let Err(alert) = self.judge_copy(copy.as_ref())? {
-                self.alarm(alert).await?;
+                let shown = super::restore::VerifiedCopies::of(copy);
+                return Err(self.alarm(self.state.clone(), alert, shown).await?);
             }
             let copy = copy.ok_or(Refusal::NothingToTakeBack)?;
             let open = copy.version() == handed.version().saturating_add(1)

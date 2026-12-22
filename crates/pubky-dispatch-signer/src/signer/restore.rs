@@ -1805,7 +1805,8 @@ impl Signer {
     }
 
     /// Write the backup a restore owes, holding the newest version, once its delivery has won
-    /// (Dispatch wire 3.13 "When it is written"). It passes the checks of every backup write
+    /// (Dispatch wire 3.13 "When it is written"), or again when the one written lacks a removal
+    /// kept since ([`SignerState::backup_behind`]). It passes the checks of every backup write
     /// first ([`Signer::check_backup_write`]): a backup there that another install wrote at or
     /// past the mark, or a newer one of this install's own, is never written over, and the
     /// install stops as those checks say. A write, or a check, that fails on the Homeserver or
@@ -1819,7 +1820,7 @@ impl Signer {
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn write_owed_backup_steps(&mut self) -> Result<()> {
         // A restore's own version owed comes first: its delivery writes the backup.
-        if !self.state.backup_owed
+        if !(self.state.backup_owed || self.state.backup_behind)
             || self.flow.is_some()
             || gate::owed_backup_refusal(&self.state).is_some()
             || gate::owed_version_refusal(&self.state).is_some()
@@ -1841,7 +1842,8 @@ impl Signer {
             return Ok(());
         }
         // Sealed before the check, so only the check's read comes before the write; sealed
-        // again when the backup the check read held a removal the records lacked.
+        // again when the records took a removal during the check, from the backup it read or
+        // from the Dispatch's answer.
         let account = self.newest_account()?;
         let mut backup = self.seal_backup(&self.state, &newest.doc, newest.prev, &account)?;
         let (raised, kept) = match self.check_backup_write().await {
@@ -1856,7 +1858,7 @@ impl Signer {
             }
             Err(error) => return Err(error),
         };
-        if kept.changed() {
+        if !self.backs_up_every_removal(&backup)? {
             backup = self.seal_backup(&self.state, &newest.doc, newest.prev, &account)?;
         }
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
@@ -2072,17 +2074,7 @@ impl VerifiedCopies {
 /// the signer backup each consume one: this install never writes over a copy the identity key
 /// signed whose removals it hasn't kept (Dispatch spec 12.8). Only this module makes one.
 #[must_use = "a copy is written over only once its removals are kept"]
-pub(super) struct Kept {
-    changed: bool,
-}
-
-impl Kept {
-    /// Whether keeping the copy's removals changed the records: a version signed before
-    /// then, and the backup sealed with it, don't hold them yet.
-    pub(super) fn changed(&self) -> bool {
-        self.changed
-    }
-}
+pub(super) struct Kept(());
 
 impl Signer {
     /// Keep in the records every removal `copies` shows, the copies a write is about to
@@ -2091,11 +2083,10 @@ impl Signer {
     pub(super) async fn keep_before_overwrite(&mut self, copies: VerifiedCopies) -> Result<Kept> {
         let mut state = self.state.clone();
         self.keep_shown(&mut state, copies)?;
-        let changed = state != self.state;
-        if changed {
+        if state != self.state {
             self.commit(state, self.flow.clone()).await?;
         }
-        Ok(Kept { changed })
+        Ok(Kept(()))
     }
 
     /// Keep in `state`, the records with what the caller commits, every removal `copies`

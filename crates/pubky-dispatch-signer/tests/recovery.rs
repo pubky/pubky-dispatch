@@ -5477,6 +5477,36 @@ async fn test_provider_loss_restored_revokes_before_the_version_it_owes() {
 }
 
 #[tokio::test]
+async fn test_provider_loss_restored_revokes_what_the_check_before_the_owed_version_finds() {
+    // As above, but the older signed removal shows on the Homeserver only once the restore has
+    // made its first commit: the check before the version naming the restored install finds
+    // it. That version's delivery fails, and the app's revocation has reached the new service
+    // all the same (Dispatch spec 12.6 step 1).
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    let world = World::new();
+    let (router, service, id) = recovered_but_unpublished(&world).await;
+    let older = world.homeserver.file(IDENTITY_PATH).unwrap();
+    world.homeserver.files.lock().unwrap().remove(IDENTITY_PATH);
+    let memory = Arc::new(MemoryStore::new());
+    let faulty: Arc<dyn StateStore> =
+        Arc::new(FaultStore::new(memory.clone(), StoreFault::StopAfter(1)));
+    let mut env = world.env_with(faulty, notes());
+    env.transport = router.clone();
+    Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    world.homeserver.set(IDENTITY_PATH, older);
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    let mut signer = reopened(&world, memory, &router, notes()).await;
+    signer.resume().await.unwrap_err();
+    assert!(service.identity_doc().unwrap().listed_cert(&id).is_some());
+    assert!(service.app(&id).revoked_at.is_some());
+}
+
+#[tokio::test]
 async fn test_provider_loss_revokes_at_the_new_service_while_the_homeserver_read_fails() {
     // A revocation pending at the loss, and the recovery's version taken at the new service
     // with its answer lost. Resumed while the Homeserver's `identity.json` can't be read, the

@@ -290,8 +290,9 @@ pub(crate) struct SignerState {
     pub(crate) backup_owed: bool,
     /// Keeping the removals a verified copy shows changed the records after the newest
     /// version's backup was sealed: that backup lacks them. The backup is sealed again from the
-    /// records and written before any copy is written over (Dispatch spec 12.8). Set in the
-    /// commit that keeps them, so no stop between the two loses it.
+    /// records and written at the next run that may sign, before any copy is written over
+    /// (Dispatch spec 12.8). Set in the commit that keeps them, so no stop between the two
+    /// loses it.
     pub(crate) backup_behind: bool,
     /// The hand-over this install is making, until it takes effect or is aborted (Dispatch wire
     /// 3.12): it signs nothing for the identity but the abort meanwhile.

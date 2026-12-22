@@ -433,7 +433,8 @@ impl Signer {
             }
             Err(alert) => {
                 self.record_erasure_answer(false).await?;
-                return self.alarm(alert).await;
+                let shown = super::restore::VerifiedCopies::of(copy);
+                return Err(self.alarm(self.state.clone(), alert, shown).await?);
             }
         }
         let shown = ShownCopy {

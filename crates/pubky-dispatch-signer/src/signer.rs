@@ -471,8 +471,9 @@ impl Signer {
             // never sealed with a closing owed; Dispatch spec 12.8; wire 3.12, 3.13), only the
             // closing delivery's own backup write comes before it (Dispatch wire 3.8, 3.13).
             if !self.queue_owed_closing().await? {
-                // A restore's backup is written once its delivery has won, before publication,
-                // so a failed publication doesn't hold it back (Dispatch wire 3.13).
+                // A restore's backup is written once its delivery has won, and one that lacks a
+                // removal kept since is written again, before publication, so a failed
+                // publication doesn't hold it back (Dispatch wire 3.13).
                 let revoking = self.state.revoking.clone();
                 self.write_owed_backup().await?;
                 // The backup's check may have kept a revocation of an app the version lists:
@@ -514,12 +515,14 @@ impl Signer {
     /// records as soon as its copy is judged, before the next read, as the restore keeps them
     /// ([`restore::VerifiedCopies`]): the version
     /// signed next may still list such an app, but with its revocation pending and kept in
-    /// the backup written with it; a recovery's version the new service took is published
-    /// only once that revocation went to the service (Dispatch spec 12.6 step 1).
+    /// the backup written with it. After a recovery, a revocation found here goes to the new
+    /// service at once, before that version, whose delivery can fail, and before the
+    /// recovery's version is published (Dispatch spec 12.6 step 1).
     async fn check_before_own_version(&mut self) -> Result<()> {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(());
         };
+        let revoking = self.state.revoking.clone();
         let published = self.published_identity().await?;
         self.judge_homeserver_copy(&newest, published.clone())
             .await?;
@@ -535,6 +538,9 @@ impl Signer {
             .map_err(SignerError::Homeserver)?;
         if let Some(found) = found.and_then(|bytes| self.open_backup(&bytes).transpose()) {
             self.backup_read_before_signing(found?).await?;
+        }
+        if self.state.revoking != revoking {
+            self.revoke_first().await?;
         }
         Ok(())
     }
@@ -1205,31 +1211,15 @@ impl Signer {
     /// its hash, so the same backup found again raises the same alarm.
     pub(super) async fn handover_conflict_alarm(&mut self, conflicting: &BackupView) -> Result<()> {
         let version = conflicting.identity_doc.version();
+        let alert = Alert::Equivocation {
+            source: Source::Backup,
+            version,
+        };
         let mut state = self.state.clone();
         state.signed_through = state.signed_through.max(version);
         state.handover_conflict = Some(conflicting.identity_doc.hash());
         let shown = restore::VerifiedCopies::of(None).and_backup(conflicting.clone());
-        Err(self
-            .equivocation(state, shown, Source::Backup, version)
-            .await?)
-    }
-
-    /// Commit `state` with the equivocation alarm that `shown`, a verified copy found at
-    /// `source` with `version`, raises, and return the alarm. The copy may be gone at the next
-    /// read, so the removals it shows are kept in the same commit (Dispatch spec 12.8).
-    async fn equivocation(
-        &mut self,
-        mut state: SignerState,
-        shown: restore::VerifiedCopies,
-        source: Source,
-        version: u64,
-    ) -> Result<SignerError> {
-        self.keep_shown(&mut state, shown)?;
-        let alert = Alert::Equivocation { source, version };
-        state.alert(alert.clone());
-        state.dispatch_unconfirmed = true;
-        self.commit(state, self.erasure_kept()).await?;
-        Ok(SignerError::Alarm(alert))
+        Err(self.alarm(state, alert, shown).await?)
     }
 
     /// Judge the Homeserver's `identity.json` against `mine`, the mark (Dispatch spec 4.3): a
@@ -1261,7 +1251,9 @@ impl Signer {
         // For a hand-over's take-over (`v + 1`) or abort (`v + 2`), another install's
         // verified document on the Homeserver at the same generation at or adjacent to the
         // mark (and not the handed-over predecessor itself) proves a conflicting outcome from
-        // a faulty service (Dispatch spec 12.8; wire 3.12, 3.13).
+        // a faulty service (Dispatch spec 12.8; wire 3.12, 3.13). Its version isn't counted as
+        // spent: a backup of this install's own at that version must still show the records
+        // behind once the alarm is cleared (Dispatch wire 3.13).
         let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
         if self.state.handover_outcome
             && copy.body().signer != self.state.install
@@ -1269,11 +1261,12 @@ impl Signer {
             && copy.version() >= mine.version().saturating_sub(1)
             && Some(copy.hash()) != mark_prev
         {
-            let version = copy.version();
+            let alert = Alert::Equivocation {
+                source: Source::Homeserver,
+                version: copy.version(),
+            };
             let shown = restore::VerifiedCopies::of(Some(copy));
-            return Err(self
-                .equivocation(self.state.clone(), shown, Source::Homeserver, version)
-                .await?);
+            return Err(self.alarm(self.state.clone(), alert, shown).await?);
         }
         if copy.version() > mine.version() && copy.generation() >= mine.generation() {
             self.adopt(copy, Source::Homeserver).await?;
@@ -1290,10 +1283,12 @@ impl Signer {
             }
             let mut state = self.state.clone();
             state.homeserver_other = Some(other);
+            let alert = Alert::Equivocation {
+                source: Source::Homeserver,
+                version: copy.version(),
+            };
             let shown = restore::VerifiedCopies::of(Some(copy));
-            return Err(self
-                .equivocation(state, shown, Source::Homeserver, mine.version())
-                .await?);
+            return Err(self.alarm(state, alert, shown).await?);
         }
         Ok(copy.signed() == mine.signed())
     }
@@ -2096,11 +2091,7 @@ impl Signer {
         // revocation asked for while the write kept failing. It is sealed again from them, and
         // kept, before the write, so a retry writes the same bytes (Dispatch wire 3.13). This
         // is the one place a delivery's backup is sealed again.
-        if !self
-            .keyring
-            .open_backup(&backup)?
-            .is_some_and(|sealed| sealed.holds_removals_of(&self.state))
-        {
+        if !self.backs_up_every_removal(&backup)? {
             backup = self.seal_backup(&self.state, doc, prev, &account)?;
             let flow = Flow::Deliver {
                 account: account.clone(),
@@ -2419,7 +2410,10 @@ impl Signer {
                 Some(copy) => self.adopt(copy, Source::Dispatch).await,
                 None => Ok(()),
             },
-            Err(alert) => self.alarm(alert).await,
+            Err(alert) => {
+                let shown = restore::VerifiedCopies::of(copy);
+                Err(self.alarm(self.state.clone(), alert, shown).await?)
+            }
         }
     }
 
@@ -2486,6 +2480,16 @@ impl Signer {
             return Ok(None);
         };
         Ok(self.keyring.open_backup(&backup)?)
+    }
+
+    /// Whether `backup`, sealed but not yet written, holds every removal the records hold
+    /// ([`BackupView::holds_removals_of`]). Asked right before every backup write: the
+    /// records may have taken one since the backup was sealed (Dispatch wire 3.13).
+    fn backs_up_every_removal(&self, backup: &SignerBackup) -> Result<bool> {
+        Ok(self
+            .keyring
+            .open_backup(backup)?
+            .is_some_and(|sealed| sealed.holds_removals_of(&self.state)))
     }
 
     /// Seal the records `state` holds, with `doc`, to the backup key (Dispatch wire 3.13). It holds
@@ -2859,7 +2863,10 @@ impl Signer {
             return self.own_recovery_held(copy.clone()).await;
         }
         match self.judge_copy(copy.as_ref())? {
-            Err(alert) => self.alarm(alert).await,
+            Err(alert) => {
+                let shown = restore::VerifiedCopies::of(copy);
+                Err(self.alarm(self.state.clone(), alert, shown).await?)
+            }
             Ok(Verdict::Newer) => match copy {
                 Some(copy) => self.adopt(copy, Source::Dispatch).await,
                 // No copy above no mark: the outcome isn't known, and the owed version stays
@@ -3143,10 +3150,19 @@ impl Signer {
         state.alert(Alert::ManagedByOtherInstall { install });
     }
 
-    /// Keep `alert` and end the flow: the signer doesn't build on what it saw. An erasure in
-    /// progress is kept ([`Signer::erasure_kept`]).
-    async fn alarm(&mut self, alert: Alert) -> Result<()> {
-        let mut state = self.state.clone();
+    /// Commit `state` with `alert`, the rollback or equivocation alarm that `shown`, the
+    /// verified copy found, or none, raises, and return the alarm. The flow ends: the signer
+    /// doesn't build on what it saw. An erasure in progress is kept
+    /// ([`Signer::erasure_kept`]). Every such alarm goes through here, so the removals the
+    /// copy shows are kept in the same commit: it may be gone at the next read (Dispatch spec
+    /// 12.8).
+    async fn alarm(
+        &mut self,
+        mut state: SignerState,
+        alert: Alert,
+        shown: restore::VerifiedCopies,
+    ) -> Result<SignerError> {
+        self.keep_shown(&mut state, shown)?;
         state.alert(alert.clone());
         state.dispatch_unconfirmed = true;
         // The flow ends, a renewal it carried with it: the user is told it didn't happen
@@ -3155,7 +3171,7 @@ impl Signer {
             self.note_refused_renewals(&mut state, doc)?;
         }
         self.commit(state, self.erasure_kept()).await?;
-        Err(SignerError::Alarm(alert))
+        Ok(SignerError::Alarm(alert))
     }
 
     /// The flow an alarm or records behind keep: an erasure in progress, whose request may be
