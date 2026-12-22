@@ -95,8 +95,7 @@ fn with_known_version(stored: &[u8], known: Option<u64>) -> Vec<u8> {
 
 impl Service {
     /// `POST /v1/{id}/inbox` (Dispatch wire 7.4.3) under the lock, from `appender`, with the
-    /// account's newest `identity.json` `held`; `trusted` says whether the service has trusted
-    /// time, which an invite code's expiry needs (7.3).
+    /// account's newest `identity.json` `held`.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn append(
         &self,
@@ -107,7 +106,6 @@ impl Service {
         envelope: &[u8],
         query: &BTreeMap<String, String>,
         invite_code: Option<&str>,
-        trusted: bool,
         time_ms: u64,
     ) -> Result<Answer, ApiError> {
         let account = txn.head().clone();
@@ -161,9 +159,7 @@ impl Service {
             if standing.denied {
                 return Err(refused());
             }
-            let invite = self
-                .live_invite(txn, invite_code, trusted.then_some(time_ms), "append")
-                .await?;
+            let invite = self.live_invite(txn, invite_code, time_ms).await?;
             if invite_code.is_some() && invite.is_none() {
                 return Err(refused());
             }
@@ -259,12 +255,10 @@ impl Service {
 
         // The append brings the pressure: marks first, so a lagging app stops holding the
         // quota before it is judged (Dispatch wire 7.4.4).
-        if trusted {
-            self.release(true)
-                .mark(txn, &current)
-                .await
-                .map_err(|e| store_error(&e))?;
-        }
+        self.release()
+            .mark(txn, &current)
+            .await
+            .map_err(|e| store_error(&e))?;
         // Check 6: the inbox quota, then the sender's share of it (Dispatch wire 9.3).
         let quota_bytes = u64::try_from(envelope.len())
             .unwrap_or(u64::MAX)
@@ -334,21 +328,17 @@ impl Service {
         .map_err(|e| store_error(&e))?;
         // A `notify` entry owes each handle of each target's registration a webhook, queued
         // with the entry and sent by the background worker, never during the append (Dispatch
-        // spec 9 step 4, Dispatch wire 8.2). Queued without trusted time too: it is sent once
-        // trusted time is back within the entry's minute, and goes unsent past it.
+        // spec 9 step 4, Dispatch wire 8.2).
         if header.notify && self.push_enabled {
             txn.queue_pushes(&targets)
                 .await
                 .map_err(|e| store_error(&e))?;
         }
-        // An append brings the pressure lagging marks answer, with trusted time (Dispatch wire
-        // 7.4.4).
-        if trusted {
-            self.release(true)
-                .mark(txn, &current)
-                .await
-                .map_err(|e| store_error(&e))?;
-        }
+        // An append brings the pressure lagging marks answer (Dispatch wire 7.4.4).
+        self.release()
+            .mark(txn, &current)
+            .await
+            .map_err(|e| store_error(&e))?;
         self.answer(txn, signer, stored, other).await
     }
 

@@ -96,7 +96,8 @@ impl Signer {
     /// a signer, [`KeyRecoveryStop::NotServing`] to be tried again, and
     /// [`KeyRecoveryStop::SurveyChanged`] where the copies changed again while this call
     /// surveyed them a second time: make the same call again. A host, store or transport
-    /// error, also to be tried again. Otherwise as [`Signer::restore`].
+    /// error, or the service's `503 unavailable`, also to be tried again. Otherwise as
+    /// [`Signer::restore`].
     pub async fn restore_own(
         env: SignerEnv,
         keyring: IdentityKeyring,
@@ -250,7 +251,7 @@ impl Signer {
             if self.repair_signed_step(&mut local, own).await? {
                 return self.go_on_or_restore(kept_id).await;
             }
-            self.restore_over(local, idle, true, own).await
+            self.restore_over(local, idle, true, None, own).await
         } else if pending {
             Err(Refusal::NoBackup.into())
         } else {
@@ -260,7 +261,7 @@ impl Signer {
                 check_local_restore(&self.state, self.flow_blocks_restore())?;
                 Some(RestoreLocal::intact(self.state.clone())?)
             };
-            let restored = Box::pin(self.restore_records(local, true, own)).await;
+            let restored = Box::pin(self.restore_records(local, true, None, own)).await;
             restored.map(|_| true)
         };
         match restored {

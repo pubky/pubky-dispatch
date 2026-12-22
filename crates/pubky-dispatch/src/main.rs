@@ -452,8 +452,8 @@ async fn serve(
         );
     } else {
         tracing::warn!(
-            "no time source is configured: the service has no trusted time, and refuses what \
-             depends on its time"
+            "no time source is configured: the service has no trusted time, and refuses every \
+             request"
         );
     }
     time.record_gauges();

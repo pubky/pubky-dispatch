@@ -153,6 +153,33 @@ async fn test_restore_on_a_new_install_takes_over() {
 }
 
 #[tokio::test]
+async fn test_restore_waits_for_a_service_unavailable() {
+    // The service answers `503 unavailable` for a while, as it does without trusted time: the
+    // restore is that error, not a stale backup or an account that isn't served, and the
+    // same restore goes through once the service answers (Dispatch wire 7.3).
+    let world = World::new();
+    let (old, _) = world.enrolled().await;
+    let before = old.identity_doc().unwrap().unwrap();
+    drop(old);
+    for _ in 0..3 {
+        world.dispatch.fail_next(DispatchFault::Error {
+            path: "/apps".into(),
+            code: ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+        let error = restored(&world).await.unwrap_err();
+        assert!(
+            matches!(&error, SignerError::Dispatch(e) if e.code() == Some(ErrorCode::Unavailable)),
+            "{error:?}"
+        );
+        assert_eq!(world.published().unwrap(), before);
+    }
+    let signer = restored(&world).await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert!(signer.alerts().is_empty(), "{:?}", signer.alerts());
+}
+
+#[tokio::test]
 async fn test_restore_delivers_the_backups_version_first_when_the_dispatch_is_before_it() {
     // The signer wrote the backup of version 2 and stopped before delivering it: the Dispatch
     // is at version 1, the one version 2 builds on. The restore delivers version 2 first, then

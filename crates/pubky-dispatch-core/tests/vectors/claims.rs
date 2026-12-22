@@ -153,7 +153,7 @@ impl Dispatch {
     fn sweep(&mut self) {
         let now = self.now;
         self.claims
-            .retain(|_, claim| !claim.deletable(Some(now), MAX_CLAIM_AGE_MS));
+            .retain(|_, claim| !claim.deletable(now, MAX_CLAIM_AGE_MS));
     }
 
     /// Authentication (Dispatch wire 7.2): an own app that isn't current is `403 not_current`.
