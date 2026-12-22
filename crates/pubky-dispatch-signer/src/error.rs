@@ -372,18 +372,18 @@ pub enum Refusal {
     /// (Dispatch spec 12.8). A signed delivery or other pending work resumes normally.
     #[error("refused: no ordinary key recovery is pending before its signed version")]
     NoPendingKeyRecovery,
-    /// The original first creation expired and can't be replaced under the same account
-    /// binding, or the call needs a first creation that isn't pending (Dispatch account
-    /// binding 3).
-    #[error("refused: first enrollment cannot be restarted at this service")]
+    /// The call needs a pending first creation it can use at the service named: none is
+    /// pending there, or the service's account, store or erasures aren't those it was signed
+    /// for (Dispatch account binding 3).
+    #[error("refused: no first creation is pending that this service matches")]
     FirstEnrollmentUnavailable,
     /// The identity was set up elsewhere while this install's signed first creation was
     /// pending ([`crate::Alert::FirstEnrollmentHeld`]). The user can restore the signer
     /// (Dispatch account binding 3 and spec 12.8).
     #[error("refused: this identity was set up elsewhere during first enrollment")]
     FirstEnrollmentHeld,
-    /// First discovery found an account or its mark before this install signed a creation.
-    /// The user can restore the signer (Dispatch account binding 3 and spec 12.8).
+    /// First discovery found an account an install set up, or left with its backup written, or
+    /// its mark, before this install signed a creation. The user can restore the signer (Dispatch account binding 3 and spec 12.8).
     #[error("refused: the service already has this identity's account or its mark")]
     FirstAccountPresent,
     /// The store holds no signer records for this identity.

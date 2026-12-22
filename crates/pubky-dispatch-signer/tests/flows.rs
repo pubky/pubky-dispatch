@@ -104,9 +104,9 @@ async fn test_first_enrollment_sends_the_same_creation_once_a_call_after_a_refus
     }
 }
 
-async fn expired_first_enrollment(world: &World, store: Arc<MemoryStore>) -> Signer {
+/// A signer whose signed first creation got no answer, and wasn't applied.
+async fn pending_first_enrollment(world: &World, store: Arc<MemoryStore>) -> Signer {
     use pubky_dispatch_client::testing::Fault as DispatchFault;
-    use pubky_dispatch_core::records::ACCOUNT_OBSERVATION_VALIDITY_MS;
 
     let mut signer = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
         .await
@@ -116,7 +116,15 @@ async fn expired_first_enrollment(world: &World, store: Arc<MemoryStore>) -> Sig
         after: 0,
     });
     assert!(signer.resume().await.is_err());
-    world.clock.advance_ms(ACCOUNT_OBSERVATION_VALIDITY_MS);
+    signer
+}
+
+/// [`pending_first_enrollment`], once that creation expired.
+async fn expired_first_enrollment(world: &World, store: Arc<MemoryStore>) -> Signer {
+    let signer = pending_first_enrollment(world, store).await;
+    world
+        .clock
+        .advance_ms(pubky_dispatch_core::records::ACCOUNT_OBSERVATION_VALIDITY_MS);
     signer
 }
 
@@ -199,49 +207,14 @@ async fn test_first_enrollment_replaces_an_expired_creation_once_a_call() {
 }
 
 #[tokio::test]
-async fn test_first_enrollment_keeps_a_creation_its_fresh_observation_shows_as_current() {
+async fn test_first_enrollment_takes_on_the_account_an_earlier_creation_made() {
     use pubky_dispatch_client::testing::Fault as DispatchFault;
     use pubky_dispatch_core::http::ErrorCode;
-    use pubky_dispatch_core::records::ACCOUNT_OBSERVATION_VALIDITY_MS;
-    // The service answered the creation as expired, and its time then stepped back before
-    // the expiry: the creation can still be applied, so none takes its place.
+    // The service answers the creation as expired and its time then steps back: that creation,
+    // still on its way, is applied before the new one, which is answered `changed`.
     let world = World::new();
     let store = Arc::new(MemoryStore::new());
     let mut signer = expired_first_enrollment(&world, store.clone()).await;
-    world
-        .clock
-        .set_ms(START_MS + ACCOUNT_OBSERVATION_VALIDITY_MS - 1);
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/v1/enroll".into(),
-        code: ErrorCode::Conflict,
-        current: serde_json::json!({ "binding": "expired" }),
-    });
-    let error = signer.resume().await.unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            SignerError::Dispatch(ClientError::Dispatch { code: ErrorCode::Conflict, current, .. })
-                if *current == serde_json::json!({ "binding": "expired" })
-        ),
-        "{error:?}"
-    );
-    assert_eq!(signer.status(), SignerStatus::Enrolling);
-    assert!(signer.alerts().is_empty());
-    drop(signer);
-    let mut signer = Signer::open(world.env(store), world.keyring())
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
-    assert_eq!(signer.status(), SignerStatus::Signing);
-    assert_eq!(world.distinct_requests("POST", "/v1/enroll"), 1);
-}
-
-#[tokio::test]
-async fn test_first_enrollment_holds_when_its_new_creation_is_answered_changed() {
-    use pubky_dispatch_client::testing::Fault as DispatchFault;
-    use pubky_dispatch_core::http::ErrorCode;
-    let world = World::new();
-    let mut signer = expired_first_enrollment(&world, Arc::new(MemoryStore::new())).await;
     for binding in ["expired", "changed"] {
         world.dispatch.fail_next(DispatchFault::Error {
             path: "/v1/enroll".into(),
@@ -249,76 +222,234 @@ async fn test_first_enrollment_holds_when_its_new_creation_is_answered_changed()
             current: serde_json::json!({ "binding": binding }),
         });
     }
-    assert_eq!(
+    assert!(matches!(
         signer.resume().await,
-        Err(Refusal::FirstEnrollmentHeld.into())
-    );
-    assert_eq!(signer.status(), SignerStatus::FirstEnrollmentHeld);
+        Err(SignerError::Dispatch(ClientError::Dispatch {
+            code: ErrorCode::Conflict,
+            ..
+        }))
+    ));
+    assert_eq!(signer.status(), SignerStatus::Enrolling);
     assert_eq!(world.distinct_requests("POST", "/v1/enroll"), 2);
+    drop(signer);
+    let created = world.create_staged_account().await;
+    let mut signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    signer.resume().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert!(signer.alerts().is_empty());
+    assert_eq!(world.published().unwrap().version(), 1);
+    assert_eq!(world.backup().account_created(), created);
 }
 
-/// A second service at the same origin and key, holding no account: with another store, or
-/// with the same one after an account was created and erased there.
-async fn changed_service(world: &mut World, store_id: Option<[u8; 16]>) {
-    if let Some(store_id) = store_id {
-        world.dispatch = pubky_dispatch_client::testing::ScriptedDispatch::unenrolled_at_in_store(
-            &world.key,
-            SERVICE_SECRET,
-            Arc::clone(&world.clock),
-            DISPATCH_ORIGIN,
-            store_id,
-        );
-        world.transport = world.dispatch.transport();
-    } else {
-        let created = world.create_staged_account().await;
-        world
-            .signer_client(Some(created))
-            .erase(Some(created), None)
-            .await
-            .unwrap();
-        world.clock.advance_ms(1000);
+/// What changed at a service between the first creation and the next call.
+#[derive(Clone, Copy, Debug)]
+enum ServiceChange {
+    /// The database the service answers from.
+    Store,
+    /// The service's key.
+    Key,
+    /// An account of this identity was created and erased there.
+    Erasure,
+}
+
+/// The same service, holding no account of this identity, after `change`.
+async fn change_service(world: &mut World, change: ServiceChange) {
+    let (secret, store_id) = match change {
+        ServiceChange::Store => (SERVICE_SECRET, [2; 16]),
+        ServiceChange::Key => ([23; 32], [1; 16]),
+        ServiceChange::Erasure => {
+            let created = world.create_staged_account().await;
+            world
+                .signer_client(Some(created))
+                .erase(Some(created), None)
+                .await
+                .unwrap();
+            world.clock.advance_ms(1000);
+            return;
+        }
+    };
+    world.dispatch = pubky_dispatch_client::testing::ScriptedDispatch::unenrolled_at_in_store(
+        &world.key,
+        secret,
+        Arc::clone(&world.clock),
+        DISPATCH_ORIGIN,
+        store_id,
+    );
+    world.transport = world.dispatch.transport();
+}
+
+#[tokio::test]
+async fn test_first_enrollment_starts_again_at_a_changed_service() {
+    for change in [
+        ServiceChange::Store,
+        ServiceChange::Key,
+        ServiceChange::Erasure,
+    ] {
+        for expired in [false, true] {
+            let mut world = World::new();
+            let store = Arc::new(MemoryStore::new());
+            drop(if expired {
+                expired_first_enrollment(&world, store.clone()).await
+            } else {
+                pending_first_enrollment(&world, store.clone()).await
+            });
+            change_service(&mut world, change).await;
+            let sent = world.transport.requests().len();
+            let mut signer = Signer::open(world.env(store), world.keyring())
+                .await
+                .unwrap();
+            signer.resume().await.unwrap();
+            assert_eq!(signer.status(), SignerStatus::Signing, "{change:?}");
+            assert!(signer.alerts().is_empty());
+            // The creation it had signed, then one new one.
+            let enrollments = world.transport.requests()[sent..]
+                .iter()
+                .filter(|request| request.path_and_query.ends_with("/v1/enroll"))
+                .count();
+            assert_eq!(enrollments, 2, "{change:?}, expired {expired}");
+            let first = world.published().unwrap();
+            assert_eq!(first.version(), 1);
+            assert_eq!(first.inbox().service_key, world.dispatch.service_key());
+        }
     }
 }
 
 #[tokio::test]
-async fn test_first_enrollment_isnt_replaced_at_a_changed_store_or_after_an_erasure() {
-    for store_id in [Some([2; 16]), None] {
-        let mut world = World::new();
+async fn test_first_setup_takes_on_an_account_no_install_finished() {
+    // Another install created the account, and is lost: nothing is on the Homeserver. A stop
+    // around the commit of the enrollment's answer leaves the same first version to one call.
+    for fault in [None, Some(Fault::StopBefore(1)), Some(Fault::StopAfter(1))] {
+        let world = World::new();
+        let created = world.create_staged_account().await;
         let store = Arc::new(MemoryStore::new());
-        drop(expired_first_enrollment(&world, store.clone()).await);
-        changed_service(&mut world, store_id).await;
-        let sent = world.distinct_requests("POST", "/v1/enroll");
+        drop(
+            Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
+                .await
+                .unwrap(),
+        );
+        if let Some(fault) = fault {
+            let faulty = Arc::new(FaultStore::new(store.clone(), fault));
+            let mut signer = Signer::open(world.env(faulty), world.keyring())
+                .await
+                .unwrap();
+            assert!(matches!(signer.resume().await, Err(SignerError::Store(_))));
+        }
         let mut signer = Signer::open(world.env(store), world.keyring())
             .await
             .unwrap();
-        for _ in 0..2 {
-            assert_eq!(
-                signer.resume().await,
-                Err(Refusal::FirstEnrollmentUnavailable.into()),
-                "{store_id:?}"
-            );
-        }
-        assert_eq!(signer.status(), SignerStatus::Enrolling);
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Signing);
         assert!(signer.alerts().is_empty());
-        // The same creation, at most: no other was signed.
-        assert!(world.distinct_requests("POST", "/v1/enroll") <= sent + 1);
-        // The identity key goes on with a set-up in a store of its own.
-        let (other, _) = world.enrolled().await;
-        assert_eq!(other.status(), SignerStatus::Signing);
+        let first = signer.identity_doc().unwrap().unwrap();
+        assert_eq!((first.version(), first.generation()), (1, 1));
+        assert_eq!(first.body().signer, signer.install_id());
+        assert_eq!(world.published().unwrap().hash(), first.hash());
+        assert_eq!(world.backup().identity_doc().hash(), first.hash());
+        assert_eq!(world.backup().account_created(), created);
+        world.assert_no_version_sent_twice();
+        signer.set_record_max_age(Some(86_400)).await.unwrap();
+        assert_eq!(world.dispatch.identity_doc().unwrap().version(), 2);
     }
 }
 
 #[tokio::test]
-async fn test_first_enrollment_set_up_elsewhere_holds_at_a_changed_store_or_after_an_erasure() {
+async fn test_first_setup_takes_on_no_account_it_cant_read() {
+    use pubky_dispatch_client::testing::Fault as DispatchFault;
+    use pubky_dispatch_core::http::ErrorCode;
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    // A failed read of the account or of either file shows nothing: it is made again.
+    for failing in ["/apps", IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+        let world = World::new();
+        world.create_staged_account().await;
+        let mut signer = Signer::create(
+            world.env(Arc::new(MemoryStore::new())),
+            world.keyring(),
+            DISPATCH_ORIGIN,
+        )
+        .await
+        .unwrap();
+        if failing == "/apps" {
+            world.dispatch.fail_next(DispatchFault::Error {
+                path: failing.into(),
+                code: ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+        } else {
+            *world.homeserver.failing_read_path.lock().unwrap() = Some(failing.into());
+        }
+        signer.resume().await.unwrap_err();
+        assert_eq!(signer.status(), SignerStatus::Enrolling, "{failing}");
+        assert_eq!(world.distinct_requests("POST", "/v1/enroll"), 1);
+        *world.homeserver.failing_read_path.lock().unwrap() = None;
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Signing, "{failing}");
+    }
+}
+
+#[tokio::test]
+async fn test_first_setup_leaves_an_account_with_a_file_to_the_restore() {
     use pubky_dispatch_core::records::IDENTITY_PATH;
     let earlier = World::new();
     let (_signer, _) = earlier.enrolled().await;
-    for store_id in [Some([2; 16]), None] {
+    for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+        for readable in [true, false] {
+            let world = World::new();
+            world.create_staged_account().await;
+            let kept = if readable {
+                earlier.homeserver.file(path).unwrap()
+            } else {
+                b"not a document".to_vec()
+            };
+            world.homeserver.set(path, kept.clone());
+            let mut signer = Signer::create(
+                world.env(Arc::new(MemoryStore::new())),
+                world.keyring(),
+                DISPATCH_ORIGIN,
+            )
+            .await
+            .unwrap();
+            let (refusal, status) = match (readable, path) {
+                (true, _) => (
+                    Refusal::FirstAccountPresent,
+                    SignerStatus::FirstAccountPresent,
+                ),
+                (false, IDENTITY_PATH) => {
+                    (Refusal::HomeserverCopyUnreadable, SignerStatus::Enrolling)
+                }
+                (false, _) => (Refusal::UnreadableBackup, SignerStatus::Enrolling),
+            };
+            assert_eq!(signer.resume().await, Err(refusal.into()), "{path}");
+            assert_eq!(signer.status(), status, "{path}");
+            assert_eq!(world.distinct_requests("POST", "/v1/enroll"), 1);
+            assert_eq!(world.homeserver.file(path), Some(kept));
+            assert!(world.homeserver.writes.lock().unwrap().is_empty());
+            // One that can't be read may be another install's, until it is gone.
+            if !readable {
+                world.homeserver.files.lock().unwrap().remove(path);
+                signer.resume().await.unwrap();
+                assert_eq!(signer.status(), SignerStatus::Signing, "{path}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_first_enrollment_set_up_elsewhere_holds_at_a_changed_service() {
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    let earlier = World::new();
+    let (_signer, _) = earlier.enrolled().await;
+    for change in [
+        ServiceChange::Store,
+        ServiceChange::Key,
+        ServiceChange::Erasure,
+    ] {
         for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
             let mut world = World::new();
             let store = Arc::new(MemoryStore::new());
             drop(expired_first_enrollment(&world, store.clone()).await);
-            changed_service(&mut world, store_id).await;
+            change_service(&mut world, change).await;
             let kept = earlier.homeserver.file(path).unwrap();
             world.homeserver.set(path, kept);
             let mut signer = Signer::open(world.env(store), world.keyring())
@@ -327,7 +458,7 @@ async fn test_first_enrollment_set_up_elsewhere_holds_at_a_changed_store_or_afte
             assert_eq!(
                 signer.resume().await,
                 Err(Refusal::FirstEnrollmentHeld.into()),
-                "{store_id:?} {path}"
+                "{change:?} {path}"
             );
             assert_eq!(signer.status(), SignerStatus::FirstEnrollmentHeld);
         }
@@ -749,6 +880,84 @@ async fn test_signer_a_losing_first_versions_backup_is_written_over() {
         Err(SignerError::NotNamed { install: [7; 16] })
     );
     assert_eq!(world.backup().identity_doc().version(), 1);
+}
+
+#[tokio::test]
+async fn test_restore_delivers_a_first_version_its_install_never_did() {
+    let world = World::new();
+    let created = world.create_staged_account().await;
+    let lost = first_version_backup(&world, [7; 16], created);
+    let mut signer = Signer::create(
+        world.env(Arc::new(MemoryStore::new())),
+        world.keyring(),
+        DISPATCH_ORIGIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        signer.resume().await,
+        Err(Refusal::FirstAccountPresent.into())
+    );
+    // A service that can't be reached shows nothing about the account.
+    world
+        .dispatch
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/apps".into(),
+            after: 0,
+        });
+    let confirmed = UserConfirmed::shown_and_confirmed;
+    assert!(matches!(
+        signer.restore(confirmed()).await,
+        Err(SignerError::Dispatch(ClientError::Transport(_)))
+    ));
+    assert!(world.sent_docs().is_empty());
+    let restored = signer.restore(confirmed()).await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let sent: Vec<_> = world.sent_docs().iter().map(IdentityDoc::hash).collect();
+    assert_eq!(sent, [lost.hash(), restored.hash()]);
+    assert_eq!(
+        (restored.version(), restored.body().signer),
+        (2, signer.install_id())
+    );
+    assert_eq!(world.published().unwrap().hash(), restored.hash());
+    assert_eq!(world.backup().identity_doc().hash(), restored.hash());
+}
+
+#[tokio::test]
+async fn test_restore_at_a_staged_account_refuses_a_backup_that_builds_on_a_version() {
+    let earlier = World::new();
+    let (mut first, _) = earlier.enrolled().await;
+    first.set_record_max_age(Some(86_400)).await.unwrap();
+    // The account the second version builds on is gone: this one waits for a first version.
+    let world = World::new();
+    world.create_staged_account().await;
+    world.homeserver.set(
+        SIGNER_BACKUP_PATH,
+        earlier.homeserver.file(SIGNER_BACKUP_PATH).unwrap(),
+    );
+    assert_eq!(
+        world.backup().account_created(),
+        world.dispatch.created(),
+        "the same creation, so only the missing version refuses it"
+    );
+    let error = Signer::restore_new(
+        world.env(Arc::new(MemoryStore::new())),
+        world.keyring(),
+        UserConfirmed::shown_and_confirmed(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SignerError::Dispatch(ClientError::Dispatch {
+                code: pubky_dispatch_core::http::ErrorCode::Staged,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert!(world.sent_docs().is_empty());
 }
 
 #[tokio::test]

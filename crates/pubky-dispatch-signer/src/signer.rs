@@ -149,8 +149,8 @@ pub enum SignerStatus {
     /// pending ([`Alert::FirstEnrollmentHeld`]). Offer a confirmed [`Signer::restore`]
     /// (Dispatch account binding 3, Dispatch spec 12.8).
     FirstEnrollmentHeld,
-    /// The selected service already held an account or its mark before this install signed
-    /// a creation. Offer a confirmed [`Signer::restore`] (Dispatch spec 12.8).
+    /// The selected service already held an account an install set up, or left with its backup
+    /// written, or its mark, before this install signed a creation. Offer a confirmed [`Signer::restore`] (Dispatch spec 12.8).
     FirstAccountPresent,
     /// This install signs for the identity.
     Signing,
@@ -267,7 +267,9 @@ impl Signer {
     /// Set up the signer of a new identity, whose key `keyring` holds, to enroll at the Dispatch
     /// at `origin`: commit this install's signer ID and enrollment nonce before discovery
     /// (Dispatch spec 4.3, account binding 2-3). Nothing is sent: [`Signer::resume`] enrolls,
-    /// delivers the first `identity.json` and publishes it.
+    /// delivers the first `identity.json` and publishes it. Where an earlier install of this
+    /// identity was lost before its first version was delivered, that goes on with the account
+    /// it left (Dispatch account binding 3).
     ///
     /// # Errors
     ///
@@ -1851,10 +1853,12 @@ impl Signer {
         Err(Refusal::FirstEnrollmentHeld.into())
     }
 
-    /// Take the first setup's saved step again: any failure leaves it to the next call,
-    /// which sends the same signed bytes. A creation the service answers as expired, and
-    /// whose expiry its fresh observation shows too, is replaced, once in a call, so no
-    /// answer keeps this one signing (Dispatch account binding 3).
+    /// Take the first setup's saved step again: any failure leaves it to the next call. A
+    /// signed creation is sent again with the same bytes. One the service says it can't apply
+    /// any more, or that it can't answer under the observed key because its key changed, has
+    /// the account discovered again, once in a call, so no answer keeps this one signing: an
+    /// absent account gets a new creation, and one no install has finished setting up is
+    /// taken on. Anything else shows the identity set up elsewhere (Dispatch account binding 3).
     async fn finish_first_setup(
         &mut self,
         origin: &str,
@@ -1865,23 +1869,39 @@ impl Signer {
         if self.first_enrollment_held() {
             return Err(Refusal::FirstEnrollmentHeld.into());
         }
-        let Some(signed) = enrollment else {
+        if enrollment.is_none() {
             return self.observe_first_account(origin, nonce, policy).await;
+        }
+        let original = self.pending_first_creation(origin)?;
+        let old_key = observed_key(&original)?;
+        let sent = Box::pin(self.enroll(&original, old_key)).await;
+        let Err(SignerError::Dispatch(error)) = &sent else {
+            return sent;
         };
-        let mut sent = Box::pin(self.enroll(origin, &signed, policy)).await;
-        if matches!(&sent, Err(SignerError::Dispatch(error)) if answers_binding(error, "expired")) {
-            match Box::pin(self.replace_expired_creation(origin)).await? {
-                Expired::Replaced(new) => {
-                    sent = Box::pin(self.enroll(origin, new.signed(), policy)).await;
-                }
-                Expired::SetUpElsewhere => return self.hold_first_enrollment().await,
-                Expired::NotShown => return sent,
-            }
+        let unchecked = matches!(error, ClientError::BadServiceSignature { .. });
+        if !unchecked && !answers_binding(error, "expired") && !answers_binding(error, "changed") {
+            return sent;
         }
-        if matches!(&sent, Err(SignerError::Dispatch(error)) if answers_binding(error, "changed")) {
-            return self.hold_first_enrollment().await;
+        let found = self.discover_account(origin).await?;
+        let key = found.body().service_key;
+        if unchecked && key == old_key {
+            return sent;
         }
-        sent
+        if found.body().association == AccountAssociation::Absent
+            && !self.set_up_at_homeserver().await?
+        {
+            self.keep_first_enrollment(origin, random_bytes()?, policy, &found)
+                .await?;
+            let new = self.pending_first_creation(origin)?;
+            return Box::pin(self.enroll(&new, key)).await;
+        }
+        if self
+            .take_on_unfinished_setup(origin, policy, &found)
+            .await?
+        {
+            return Ok(());
+        }
+        self.hold_first_enrollment().await
     }
 
     /// The signed first creation this install can still continue at the selected service.
@@ -1899,51 +1919,6 @@ impl Signer {
         }
         flow.first_creation_at(&self.state.identity, origin)?
             .ok_or(Refusal::FirstEnrollmentUnavailable.into())
-    }
-
-    /// Replace the pending first creation, which its service just answered as expired, by a
-    /// new one, kept before anything is sent (Dispatch account binding 3). An identity set up
-    /// elsewhere since is told first, whatever else changed at the service, so the user can
-    /// always restore it. Then only a fresh observation of the same absent account allows
-    /// the new creation: under the same key and store, with no completed erasure, and at a
-    /// service time that shows the old one expired. The service's answer alone doesn't: its
-    /// time can step back, and the old creation, still on its way, be applied after all.
-    ///
-    /// # Errors
-    ///
-    /// [`Refusal::FirstEnrollmentUnavailable`] when the store or an erasure differs from what
-    /// this allows; [`Signer::set_up_at_homeserver`]'s for a file there that can't be read;
-    /// otherwise the error of the observation, the Homeserver or the store.
-    async fn replace_expired_creation(&mut self, origin: &str) -> Result<Expired> {
-        let original = self.pending_first_creation(origin)?;
-        let old = original
-            .observation()
-            .ok_or(Refusal::FirstEnrollmentUnavailable)?
-            .body();
-        let target = Target {
-            origin,
-            identity: self.state.identity,
-            pinned: Some(old.service_key),
-            created: None,
-        };
-        let observation = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-            .observe_account()
-            .await?;
-        let now = observation.body();
-        if now.association != AccountAssociation::Absent || self.set_up_at_homeserver().await? {
-            return Ok(Expired::SetUpElsewhere);
-        }
-        if old.erased_at.is_some() || now.erased_at.is_some() || now.store_id != old.store_id {
-            return Err(Refusal::FirstEnrollmentUnavailable.into());
-        }
-        if now.observed_at < old.expires_at {
-            return Ok(Expired::NotShown);
-        }
-        let policy = original.body().policy;
-        self.keep_first_enrollment(origin, random_bytes()?, policy, &observation)
-            .await?;
-        self.pending_first_creation(origin)
-            .map(|new| Expired::Replaced(Box::new(new)))
     }
 
     /// Whether the Homeserver shows this identity set up by another install, before this one
@@ -1987,32 +1962,104 @@ impl Signer {
         Ok(false)
     }
 
-    /// Retain the original authenticated observation and complete signed creation before
-    /// its first enrollment send (Dispatch account binding 2-3).
-    async fn observe_first_account(
-        &mut self,
-        origin: &str,
-        nonce: [u8; 16],
-        policy: IdentityPolicy,
-    ) -> Result<()> {
+    /// What the service at `origin` shows of this identity's account, under the key it
+    /// answers with now (Dispatch account binding 2).
+    async fn discover_account(&self, origin: &str) -> Result<AccountObservation> {
         let target = Target {
             origin,
             pinned: None,
             created: None,
             identity: self.state.identity,
         };
-        let observation = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-            .observe_account()
-            .await?;
-        if observation.body().association != AccountAssociation::Absent {
-            let flow = Flow::FirstAccountPresent {
-                origin: origin.to_owned(),
-                observation: observation.carried().clone(),
-            };
-            return self.commit(self.state.clone(), Some(flow)).await;
+        Ok(
+            RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
+                .observe_account()
+                .await?,
+        )
+    }
+
+    /// Discover the account before anything is signed. An absent one has the original
+    /// authenticated observation and complete signed creation retained before its first
+    /// enrollment send, and one no install has finished setting up is taken on. Any other is
+    /// retained for the user to restore from (Dispatch account binding 2-3).
+    async fn observe_first_account(
+        &mut self,
+        origin: &str,
+        nonce: [u8; 16],
+        policy: IdentityPolicy,
+    ) -> Result<()> {
+        let found = self.discover_account(origin).await?;
+        if found.body().association == AccountAssociation::Absent {
+            return self
+                .keep_first_enrollment(origin, nonce, policy, &found)
+                .await;
         }
-        self.keep_first_enrollment(origin, nonce, policy, &observation)
+        if self
+            .take_on_unfinished_setup(origin, policy, &found)
+            .await?
+        {
+            return Ok(());
+        }
+        let flow = Flow::FirstAccountPresent {
+            origin: origin.to_owned(),
+            observation: found.carried().clone(),
+        };
+        self.commit(self.state.clone(), Some(flow)).await
+    }
+
+    /// Take on the account `found` shows when no install has finished setting it up: the
+    /// service still waits for its first version, and the Homeserver holds neither a document
+    /// nor a backup. Returns whether it did. This install's first version is then the next
+    /// step. The install that created the account may still deliver its own: the service
+    /// takes one of them, and the other install ends as managed by the winner (Dispatch
+    /// account binding 3, wire 3.3).
+    ///
+    /// The enrollment creates nothing and changes nothing at such an account, so it isn't
+    /// kept before it is sent: until its answer is, the next call starts here again.
+    ///
+    /// # Errors
+    ///
+    /// A failed read, which shows nothing about the account, and those of
+    /// [`Signer::set_up_at_homeserver`] and [`Signer::enroll`].
+    async fn take_on_unfinished_setup(
+        &mut self,
+        origin: &str,
+        policy: IdentityPolicy,
+        found: &AccountObservation,
+    ) -> Result<bool> {
+        let account = found.body();
+        let (AccountAssociation::Account, Some(created)) = (account.association, account.created)
+        else {
+            return Ok(false);
+        };
+        let target = Target {
+            origin,
+            pinned: Some(account.service_key),
+            created: Some(created),
+            identity: self.state.identity,
+        };
+        match RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
+            .apps()
             .await
+        {
+            Err(ClientError::Dispatch {
+                code: ErrorCode::Staged,
+                ..
+            }) => {}
+            Ok(_)
+            | Err(ClientError::Dispatch {
+                code: ErrorCode::RecoveryRequired,
+                ..
+            }) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        if self.set_up_at_homeserver().await? {
+            return Ok(false);
+        }
+        let intent = EnrollmentIntent::Existing { created };
+        let enrollment = self.sign_first_enrollment(origin, random_bytes()?, policy, intent)?;
+        Box::pin(self.enroll(&enrollment, account.service_key)).await?;
+        Ok(true)
     }
 
     async fn keep_first_enrollment(
@@ -2022,21 +2069,10 @@ impl Signer {
         policy: IdentityPolicy,
         observation: &AccountObservation,
     ) -> Result<()> {
-        let key = self.signing_key()?;
-        let enrollment = Enrollment::sign(
-            &key,
-            EnrollmentBody {
-                identity: self.state.identity,
-                origin: origin.to_owned(),
-                nonce,
-                intent: EnrollmentIntent::Create {
-                    observation: observation.carried().clone(),
-                },
-                policy,
-                identity_doc: None,
-                revoked_apps: None,
-            },
-        )?;
+        let intent = EnrollmentIntent::Create {
+            observation: observation.carried().clone(),
+        };
+        let enrollment = self.sign_first_enrollment(origin, nonce, policy, intent)?;
         let flow = Flow::Enroll {
             origin: origin.to_owned(),
             nonce,
@@ -2046,51 +2082,78 @@ impl Signer {
         self.commit(self.state.clone(), Some(flow)).await
     }
 
-    /// Enroll at the Dispatch, then sign the first `identity.json` naming it (Dispatch spec 4.3
-    /// steps 1 to 3, Dispatch wire 3.7).
-    async fn enroll(
-        &mut self,
+    fn sign_first_enrollment(
+        &self,
         origin: &str,
-        signed: &SignedDoc,
+        nonce: [u8; 16],
         policy: IdentityPolicy,
-    ) -> Result<()> {
+        intent: EnrollmentIntent,
+    ) -> Result<Enrollment> {
+        let key = self.signing_key()?;
+        Ok(Enrollment::sign(
+            &key,
+            EnrollmentBody {
+                identity: self.state.identity,
+                origin: origin.to_owned(),
+                nonce,
+                intent,
+                policy,
+                identity_doc: None,
+                revoked_apps: None,
+            },
+        )?)
+    }
+
+    /// Enroll at the Dispatch, which answers under `service_key`, then sign the first
+    /// `identity.json` naming it (Dispatch spec 4.3 steps 1 to 3, Dispatch wire 3.7). At an
+    /// account another install created, that version's delivery races the other install's, so
+    /// its backup is owed until it has won (Dispatch wire 3.13 "When it is written").
+    async fn enroll(&mut self, enrollment: &Enrollment, service_key: [u8; 32]) -> Result<()> {
         let identity = self.state.identity;
-        let enrollment =
-            Enrollment::verify(signed, &identity, origin).map_err(SignerError::StoredData)?;
+        let EnrollmentBody {
+            origin,
+            policy,
+            intent,
+            ..
+        } = enrollment.body();
         let target = Target {
             origin,
-            pinned: enrollment
-                .observation()
-                .map(|observation| observation.body().service_key),
-            created: enrollment.body().intent.created(),
+            pinned: Some(service_key),
+            created: intent.created(),
             identity,
         };
         let answer = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-            .enroll(&enrollment)
+            .enroll(enrollment)
             .await?;
         let key = self.signing_key()?;
         let body = IdentityBody::first(
             identity,
             self.state.install,
             Inbox::new(origin, answer.service_key),
-            policy,
+            *policy,
         );
         let doc = IdentityDoc::sign(&key, body)?;
+        let races = matches!(intent, EnrollmentIntent::Existing { .. });
         let mut state = self.state.clone();
         let account = Service {
-            origin: origin.to_owned(),
+            origin: origin.clone(),
             service_key: answer.service_key,
             limits: answer.limits,
             created: answer.created,
         };
         state.service = Some(account.clone());
         state.signed_through = state.signed_through.max(doc.version());
+        state.backup_owed = races;
         let flow = Flow::Deliver {
             account,
             doc: doc.signed().clone(),
             prev: None,
             backup: None,
-            step: DeliverStep::Signed,
+            step: if races {
+                DeliverStep::BackupWritten
+            } else {
+                DeliverStep::Signed
+            },
         };
         self.commit(state, Some(flow)).await
     }
@@ -2259,7 +2322,10 @@ impl Signer {
                 .map(|()| (Some(Alert::BackupMissing), None)),
             None if self.state.newest.is_some() => {
                 self.dispatch_at_mark().await?;
-                Ok((Some(Alert::BackupMissing), None))
+                // The backup of a first version that raced another install's is written only
+                // now: none was there to go missing.
+                let first = self.state.backup_owed && self.state.signed_through == 1;
+                Ok(((!first).then_some(Alert::BackupMissing), None))
             }
             None => Ok((None, None)),
         }
@@ -3541,18 +3607,6 @@ impl Signer {
     }
 }
 
-/// What becomes of a first creation its service answered as expired
-/// ([`Signer::replace_expired_creation`]).
-enum Expired {
-    /// A new creation took its place, committed and not yet sent.
-    Replaced(Box<Enrollment>),
-    /// The identity was set up elsewhere since: nothing is signed.
-    SetUpElsewhere,
-    /// The fresh observation is from before the expiry: the creation stays, and the next call
-    /// sends it again.
-    NotShown,
-}
-
 /// What a copy of `identity.json` is, next to the high-water mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
@@ -3880,6 +3934,14 @@ impl DispatchRead {
             && self.answer.identity.as_ref() == Some(accepted.signed()))
         .then_some(self.answer.server_time)
     }
+}
+
+/// The service key the signed creation's observation names.
+fn observed_key(creation: &Enrollment) -> Result<[u8; 32]> {
+    let observation = creation
+        .observation()
+        .ok_or(Refusal::FirstEnrollmentUnavailable)?;
+    Ok(observation.body().service_key)
 }
 
 /// Whether the service, under the key the signed creation's observation names, answered that

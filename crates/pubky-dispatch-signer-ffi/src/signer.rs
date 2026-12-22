@@ -25,8 +25,8 @@ pub enum SignerStatus {
     /// The identity was set up elsewhere while this install's signed first creation was
     /// pending: offer a confirmed `restore` (Dispatch account binding 3, Dispatch spec 12.8).
     FirstEnrollmentHeld,
-    /// The selected service already held an account or its mark before this install signed
-    /// a creation (Dispatch account binding 3).
+    /// The selected service already held an account an install set up, or left with its backup
+    /// written, or its mark, before this install signed a creation (Dispatch account binding 3).
     FirstAccountPresent,
     /// This install signs for the identity (Dispatch spec 4.3).
     Signing,

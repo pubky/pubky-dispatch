@@ -1116,17 +1116,16 @@ impl Signer {
             .await
         {
             Ok(answer) => answer,
-            // A backup written mid-recovery names the service the recovery went to, which
-            // holds a staged account and no document until it takes that version, or which
-            // can't be reached: it shows no copy, so the version is delivered first, and the
-            // recovery is in progress again (Dispatch spec 12.6 step 1, wire 3.13, 7.3).
-            Err(
-                ClientError::Dispatch {
-                    code: ErrorCode::Staged,
-                    ..
-                }
-                | ClientError::Transport(_),
-            ) if is_recovery(&view) => no_copy(),
+            // A staged account holds no document, so a backup whose version builds on none is
+            // delivered first: an identity's first version its install never delivered, or a
+            // recovery's (Dispatch spec 12.6 step 1, wire 3.13, 7.3).
+            Err(ClientError::Dispatch {
+                code: ErrorCode::Staged,
+                ..
+            }) if view.prev.is_none() => no_copy(),
+            // A recovery's version is in progress again also where the service the recovery
+            // went to can't be reached (Dispatch spec 12.6 step 1, wire 3.13).
+            Err(ClientError::Transport(_)) if is_recovery(&view) => no_copy(),
             // In place, before the service takes the version, its notice for the lost
             // generation or the version's counts as no copy (Dispatch wire 3.13).
             Err(ClientError::Dispatch {

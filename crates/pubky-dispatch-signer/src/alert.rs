@@ -106,7 +106,7 @@ pub enum Alert {
     AdmissionNotEnded,
     /// Before this install's first version was delivered, the Homeserver held a signer backup
     /// it can't open: another install may sign for the identity, or the file is damaged. The
-    /// signer writes nothing, delivers nothing and replaces no expired first creation until
+    /// signer writes nothing, delivers nothing, and neither replaces a first creation nor takes an account on until
     /// the user deals with it (Dispatch wire 3.13, Dispatch account binding 3): by restoring
     /// from it on the install that wrote it, or, sure that no other install signs, by removing
     /// it from the Homeserver, after which `resume` goes on.
