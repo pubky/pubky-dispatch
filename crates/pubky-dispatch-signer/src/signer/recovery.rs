@@ -147,12 +147,13 @@ impl Signer {
         let goes_to = self.recovery_goes_to(origin);
         // What a backup read here adds is kept at once, but an App ID an enrollment in
         // progress can't refuse is held apart, for the enrollment this declaration starts
-        // ([`Signer::keep_verified`]; Dispatch spec 12.6 step 1, 12.8).
+        // ([`Signer::keep_removals`]; Dispatch spec 12.6 step 1, 12.8). Nothing is sent: the
+        // service here may be the one declared lost.
         // Every read's is kept: a later read lacking what an earlier one showed takes
         // nothing away (Dispatch wire 3.13).
         let mut kept = Vec::new();
         if !goes_to && let Some(read) = self.read_backup_copy().await? {
-            self.keep_verified(read.clone()).await?;
+            self.keep_removals(read.clone()).await?;
             kept.push(read);
         }
         let held_apart = !self.state.withheld_removals.is_empty();
@@ -185,7 +186,7 @@ impl Signer {
         // spec 4.3). Another body there at the mark is an alarm, which the recovery passes,
         // and its version waits for the user to clear it before it is published.
         if let Some(read) = self.read_backup_copy().await? {
-            self.keep_verified(read.clone()).await?;
+            self.keep_removals(read.clone()).await?;
             kept.push(read);
         }
         let waived = self

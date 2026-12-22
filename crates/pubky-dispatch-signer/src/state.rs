@@ -17,7 +17,7 @@ use pubky_dispatch_core::ops::SignedOp;
 use pubky_dispatch_core::records::{
     AccountAssociation, AccountObservation, AppCert, CarriedAccountObservation,
     DEFAULT_CERT_LIFETIME_MS, Enrollment, EnrollmentAnswer, EnrollmentIntent, IdentityDoc,
-    IdentityPolicy, Limits, SignerBackup, SignerHandover, StoredPart,
+    IdentityPolicy, Limits, RemovedApp, SignerBackup, SignerHandover, StoredPart,
 };
 use pubky_dispatch_core::scopes;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alert::Alert;
 use crate::error::{RecordsFault, Result, SignerError, SignerRecord};
+use crate::key::BackupView;
 
 /// The version of the records' layout.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -237,6 +238,70 @@ pub(crate) struct Newest {
     pub(crate) delivered_at: Option<u64>,
 }
 
+/// The removals a signer backup holds (Dispatch wire 3.13).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BackedUp {
+    /// The App IDs it revokes, those its version removes included.
+    revoked: Vec<[u8; 16]>,
+    /// The earliest time it shows to distrust an app from, for each app it shows one for: its
+    /// version's `removed` entry's, or an earlier one waiting for the next version.
+    distrusted: Vec<RemovedApp>,
+}
+
+impl BackedUp {
+    /// The removals `view`, an opened backup, holds.
+    pub(crate) fn of(view: &BackupView) -> Self {
+        let removed = &view.identity_doc.body().removed;
+        let mut revoked = view.revoked_apps.clone();
+        revoked.extend(removed.iter().map(|removed| removed.app_id));
+        revoked.sort_unstable();
+        revoked.dedup();
+        let mut distrusted: Vec<RemovedApp> = Vec::new();
+        for time in removed.iter().chain(&view.pending_distrust) {
+            match distrusted.iter_mut().find(|d| d.app_id == time.app_id) {
+                Some(held) => held.distrust_from = held.distrust_from.min(time.distrust_from),
+                None => distrusted.push(*time),
+            }
+        }
+        Self {
+            revoked,
+            distrusted,
+        }
+    }
+
+    /// Whether it holds every removal the records `state` hold beside those `doc` shows: each
+    /// App ID revoked for good, and each earlier time to distrust one from
+    /// ([`SignerState::picked_distrust`]).
+    pub(crate) fn holds_removals_of(&self, state: &SignerState, doc: &IdentityDoc) -> bool {
+        state.revoked().all(|app| self.revokes(app, doc))
+            && state
+                .picked_distrust(doc)
+                .iter()
+                .all(|picked| self.distrusts_from(picked))
+    }
+
+    /// Whether it holds every removal `copy`, another version, shows beside those `doc` does:
+    /// `doc` written over `copy` then hides none.
+    pub(crate) fn holds_removals_in(&self, copy: &IdentityDoc, doc: &IdentityDoc) -> bool {
+        copy.body().removed.iter().all(|removed| {
+            self.revokes(&removed.app_id, doc)
+                && (!doc.trusts_past(removed) || self.distrusts_from(removed))
+        })
+    }
+
+    /// Whether it or `doc` shows `app` removed for good.
+    fn revokes(&self, app: &[u8; 16], doc: &IdentityDoc) -> bool {
+        self.revoked.binary_search(app).is_ok() || doc.lists_removed(app)
+    }
+
+    /// Whether it shows the time `picked` or an earlier one for its app.
+    fn distrusts_from(&self, picked: &RemovedApp) -> bool {
+        self.distrusted
+            .iter()
+            .any(|held| held.app_id == picked.app_id && held.distrust_from <= picked.distrust_from)
+    }
+}
+
 /// The signer's records.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SignerState {
@@ -288,12 +353,11 @@ pub(crate) struct SignerState {
     /// A restore's backup write is owed: it raced another signer, so it is written once its
     /// delivery has won (Dispatch wire 3.13).
     pub(crate) backup_owed: bool,
-    /// Keeping the removals a verified copy shows changed the records after the newest
-    /// version's backup was sealed: that backup lacks them. The backup is sealed again from the
-    /// records and written at the next run that may sign, before any copy is written over
-    /// (Dispatch spec 12.8). Set in the commit that keeps them, so no stop between the two
-    /// loses it.
-    pub(crate) backup_behind: bool,
+    /// The removals the signer backup on the Homeserver is known to hold: those of the one
+    /// this install last wrote, or was restored from; none before that. Whether that backup
+    /// lacks a removal the records hold is read off the two
+    /// ([`SignerState::backup_behind`]), never noted by the step that took the removal.
+    pub(crate) backed_up: BackedUp,
     /// The hand-over this install is making, until it takes effect or is aborted (Dispatch wire
     /// 3.12): it signs nothing for the identity but the abort meanwhile.
     pub(crate) handing_over: Option<HandingOver>,
@@ -303,8 +367,9 @@ pub(crate) struct SignerState {
     /// A take-over's or abort's version won, and its publication waits for its backup (Dispatch
     /// wire 3.12, 3.13): the old signer's deletion and split-brain check rely on that order.
     /// So does the publication of a recovery's version of this install's own that settled a
-    /// restore, which also waits for an earlier time only the next version carries
-    /// (`Signer::own_recovery_in_force`).
+    /// restore (`Signer::own_recovery_in_force`). Such a version is held back until it is
+    /// published while the records hold an earlier time only the next version carries, also
+    /// one the checks right before its publication find.
     pub(crate) publish_after_backup: bool,
     /// The newest version is a hand-over take-over or abort (Dispatch spec 12.8; Dispatch wire
     /// 3.12, 3.13): another install's verified backup on the same `prev` at any version proves
@@ -711,6 +776,16 @@ impl SignerState {
         picked
     }
 
+    /// Whether the records hold a removal, or an earlier time to distrust an app from, that
+    /// the signer backup may lack ([`SignerState::backed_up`]) and the newest version doesn't
+    /// show, however the records came to hold it. The backup is then sealed again from the
+    /// records and written at the next run that may sign (Dispatch spec 12.8).
+    pub(crate) fn backup_behind(&self) -> Result<bool> {
+        Ok(self
+            .newest_doc()?
+            .is_some_and(|newest| !self.backed_up.holds_removals_of(self, &newest)))
+    }
+
     /// The records of a new identity, for this install.
     pub(crate) fn new(identity: [u8; 32], install: [u8; 16]) -> Self {
         Self {
@@ -732,7 +807,7 @@ impl SignerState {
             grant_reminded: Vec::new(),
             deletion_checks: Vec::new(),
             backup_owed: false,
-            backup_behind: false,
+            backed_up: BackedUp::default(),
             handing_over: None,
             taking_over: false,
             handed_over_to: None,

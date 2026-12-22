@@ -983,3 +983,93 @@ async fn test_overwrite_delivery_backs_up_a_revocation_asked_for_before_its_writ
     let held = world.dispatch.identity_doc().unwrap();
     assert!(held.body().removed.contains(&removal));
 }
+
+#[tokio::test]
+async fn test_overwrite_revocation_the_dispatch_didnt_take_is_backed_up() {
+    // The newest version isn't published yet. The user revokes `a` from T1, but the Dispatch
+    // can't be reached: the revocation is in the records alone, and the backup can't be
+    // written. An older signed copy on the Homeserver that also removes `a`, from T2, after
+    // T1, isn't written over, while one that shows no removal is: the publication loses
+    // nothing it shows. Once it can be written, the backup holds the revocation and T1, though
+    // the version still lists `a` (Dispatch spec 12.8).
+    for removes in [true, false] {
+        let world = World::new();
+        let (mut signer, _) = world.enrolled().await;
+        let (a, _) = two_joined(&world, &mut signer).await;
+        let listing = signer.identity_doc().unwrap().unwrap();
+        let removal = RemovedApp {
+            app_id: a.keys.app_id_bytes(),
+            distrust_from: START_MS - 3_600_000,
+        };
+        *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.into());
+        signer.set_record_max_age(Some(60)).await.unwrap_err();
+        *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+        let newest = signer.identity_doc().unwrap().unwrap();
+        assert!(newest.version() > listing.version());
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/revoke".into(),
+            after: 0,
+        });
+        signer
+            .revoke(removal.app_id, Some(removal.distrust_from), confirmed())
+            .await
+            .unwrap_err();
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), newest.hash());
+        let older = older_removal_of(
+            &world,
+            &listing,
+            removal.app_id,
+            removal.distrust_from + 60_000,
+        );
+        let shown = if removes { &older } else { &listing };
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(shown.signed()).unwrap());
+        signer.resume().await.unwrap();
+        let left = if removes { &older } else { &newest };
+        assert_eq!(world.published().unwrap().hash(), left.hash());
+        assert!(!world.backup().revoked_apps().contains(&removal.app_id));
+        assert!(signer.alerts().contains(&Alert::BackupNotWritten));
+        *world.homeserver.failing_path.lock().unwrap() = None;
+        signer.resume().await.unwrap();
+        assert_eq!(world.published().unwrap().hash(), newest.hash());
+        let backup = world.backup();
+        assert_eq!(backup.identity_doc().hash(), newest.hash());
+        assert!(backup.revoked_apps().contains(&removal.app_id));
+        assert_eq!(backup.pending_distrust(), [removal], "removes {removes}");
+    }
+}
+
+#[tokio::test]
+async fn test_overwrite_time_the_dispatch_forgot_is_backed_up_with_nothing_owed() {
+    // The Dispatch took the revocation of `a` at T1, and the backup revokes `a`, but no
+    // version removes it yet. The Dispatch then forgets the revocation and serves `a` again,
+    // so T1 becomes the time to distrust `a` from, in the records alone. The next run writes
+    // the backup again with T1, though no backup was owed (Dispatch spec 12.2, 12.8).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    *world.homeserver.failing_read_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
+    *world.homeserver.failing_read_path.lock().unwrap() = None;
+    let revoked_at = world.dispatch.app(&id).revoked_at.unwrap();
+    // Another version is delivered, which writes its backup and still lists `a`.
+    signer.set_record_max_age(Some(60)).await.unwrap();
+    assert!(world.backup().revoked_apps().contains(&id));
+    assert!(world.backup().pending_distrust().is_empty());
+    world.dispatch.forget_removal(id);
+    world.clock.advance_ms(60_000);
+    // Any step that reads the Dispatch's list finds it: this one changes nothing else.
+    signer.end_staged_admission().await.unwrap();
+    signer.resume().await.unwrap();
+    let backup = world.backup();
+    assert!(backup.identity_doc().listed_cert(&id).is_some());
+    assert_eq!(
+        backup.pending_distrust(),
+        [RemovedApp {
+            app_id: id,
+            distrust_from: revoked_at,
+        }]
+    );
+}

@@ -536,11 +536,13 @@ impl Signer {
         }
         // The backup a restored install came from names the install it was restored from: a
         // revocation writes nothing over it, so it is no take-over here. What it shows is
-        // kept before any revocation's answer is ([`Signer::backup_read_before_signing`]).
+        // kept before any revocation's answer is ([`Signer::backup_read_before_signing`]);
+        // a revocation it adds is sent with these.
         if let Ok(Some(bytes)) = self.env.homeserver.get(SIGNER_BACKUP_PATH).await
             && let Some(found) = self.open_backup(&bytes)?
+            && let Some(copies) = self.backup_read_kept(found).await?
         {
-            self.backup_read_before_signing(found).await?;
+            self.keep_removals(copies).await?;
         }
         Ok((Named::check(&self.state)?, statuses))
     }
