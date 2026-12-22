@@ -8,6 +8,7 @@ use super::{
 };
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
 use crate::signer::answers_binding;
+use crate::signer::role::check_own;
 use crate::state::{Flow, SignerState};
 
 /// The current account and recovery the holder can choose on the installation that still
@@ -27,12 +28,14 @@ pub struct FirstEnrollmentRestore {
 
 impl Signer {
     /// Recover the local routing field without sending or replacing the signed creation
-    /// (Dispatch account binding 3, Dispatch spec 12.8).
+    /// (Dispatch account binding 3, Dispatch spec 12.8). With `own`, the account's copy must
+    /// name one of those installs ([`check_own`]).
     pub(in crate::signer) async fn repair_first_origin(
-        mut self,
+        &mut self,
         state: SignerState,
         mut flow: Flow,
-    ) -> Result<Self> {
+        own: Option<[[u8; 16]; 2]>,
+    ) -> Result<()> {
         let sources = self.read_published().await?;
         let view = sources
             .opened
@@ -61,14 +64,14 @@ impl Signer {
         {
             return Err(Refusal::StaleBackup.into());
         }
+        check_own(own, plan.copy.body().signer)?;
         let Flow::Enroll { origin, .. } = &mut flow else {
             return Err(Refusal::FirstEnrollmentUnavailable.into());
         };
         origin.clone_from(expected);
         // The records as read are what this commit replaces: their alerts keep their numbers.
         self.state.clone_from(&state);
-        self.commit(state, Some(flow)).await?;
-        Ok(self)
+        self.commit(state, Some(flow)).await
     }
 
     /// Read the ordinary recovery at the original service while the first signed creation
@@ -136,7 +139,8 @@ impl Signer {
             let local = RestoreLocal::intact(self.state.clone())?;
             // The Homeserver's copy as this call read and verified it, not read again.
             let read = Some(published);
-            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None, read)).await?;
+            Box::pin(self.restore_from_copy(view, plan.answer, Some(local), None, read, None))
+                .await?;
         } else {
             let confirmed = KeyRecoveryConfirmed::shown_and_confirmed(&current.recovery, dropped);
             let marks = marks_of(&self.state)?;

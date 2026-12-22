@@ -2,7 +2,7 @@
 
 use crate::{
     HostHomeserver, HostStore, HostVault, Signer, SignerFfiError,
-    environment::session,
+    environment::{HostEnv, HostSession, session},
     protocol,
     signer::{Opener, app_id as app_id_bytes, bind_signer},
 };
@@ -21,7 +21,7 @@ use pubky_dispatch_core::{
     },
 };
 use pubky_dispatch_signer::{
-    Homeserver, IdentitySecret, Protocols, Refusal, Signer as NativeSigner, SignerEnv, SignerError,
+    IdentitySecret, Protocols, Refusal, Signer as NativeSigner, SignerError,
 };
 use std::{
     fmt,
@@ -35,7 +35,7 @@ use zeroize::Zeroize;
 pub struct FixtureApps {
     service: Arc<ScriptedDispatch>,
     clock: Arc<TestClock>,
-    homeserver: Arc<dyn Homeserver>,
+    homeserver: HostSession,
     protocols: Protocols,
     joined: Arc<Mutex<Vec<JoinedApp>>>,
 }
@@ -67,7 +67,7 @@ impl FixtureApps {
         Ok(Arc::new(Self {
             service: ScriptedDispatch::unenrolled(&identity, [22; 32], clock.clone()),
             clock,
-            homeserver: session(Arc::from(homeserver), &HttpConfig::default()),
+            homeserver: session(homeserver, &HttpConfig::default()),
             protocols: protocol::registered()?,
             joined: Arc::default(),
         }))
@@ -128,8 +128,8 @@ impl FixtureApps {
     }
 
     /// The signer's environment at the scripted service (Dispatch wire 7.4.1).
-    fn signer_env(&self, store: StoreHandle) -> SignerEnv {
-        SignerEnv {
+    fn signer_env(&self, store: StoreHandle) -> HostEnv {
+        HostEnv {
             store,
             clock: self.clock.clone(),
             transport: self.service.transport(),

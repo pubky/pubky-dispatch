@@ -68,6 +68,7 @@ use super::restore::{
     KeptCopy, RestoreLocal, backup_unknown, check_local_restore, no_copy, restored_alerts,
 };
 use super::revocation::UserConfirmed;
+use super::role::check_own;
 use super::{CAP_HEADROOM, Signer, SignerEnv, enrollment_limit, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
@@ -127,6 +128,8 @@ pub struct KeyRecoverySurvey {
     /// signed, or none: the takeover keeps its removals and earliest times, so the
     /// confirmation binds it too.
     matched_published: Option<[u8; 32]>,
+    /// The install the matching backup's version names, which `matched_backup` binds.
+    matched_signer: Option<[u8; 16]>,
     digest: [u8; 32],
 }
 
@@ -222,8 +225,14 @@ pub enum BackupFound {
 }
 
 /// The user's confirmation of a recovery with the identity key alone, bound to the whole
-/// survey they were shown, with the listed apps they chose to drop (Dispatch spec 12.8). This
-/// is the host's attestation, not verification that a user interface was shown.
+/// survey, with the listed apps they chose to drop (Dispatch spec 12.8). This is the host's
+/// attestation, not verification that a user interface was shown.
+///
+/// The user's action that started a restore (restoring the app, signing in, or starting the
+/// take-over) confirms the survey too, with no app dropped, where the signer backup can't be
+/// used: [`Signer::restore_own`] and [`Signer::take_over_signing`] then go on by themselves.
+/// It confirms nothing after a transport, Homeserver or store failure, nor while the service
+/// doesn't serve the account: those are retried.
 #[derive(Clone, Debug)]
 pub struct KeyRecoveryConfirmed {
     digest: [u8; 32],
@@ -244,9 +253,16 @@ impl KeyRecoveryConfirmed {
     }
 
     /// Made by the host only after showing `survey` and what it loses, with `dropped` the
-    /// apps of the survey the user chose to revoke too.
+    /// apps of the survey the user chose to revoke too, or, with none dropped, where the
+    /// user's action that started a restore confirms it ([`KeyRecoveryConfirmed`]).
     #[must_use]
     pub fn shown_and_confirmed(survey: &KeyRecoverySurvey, dropped: &[[u8; 16]]) -> Self {
+        Self::of(survey, dropped)
+    }
+
+    /// The confirmation bound to `survey`, also where the user's own action gives it with no
+    /// survey shown ([`super::UserAction`]).
+    pub(super) fn of(survey: &KeyRecoverySurvey, dropped: &[[u8; 16]]) -> Self {
         Self {
             digest: survey.digest,
             shown: survey.carried.clone(),
@@ -416,10 +432,17 @@ impl KeyRecoverySurvey {
             carried: None,
             matched_backup: None,
             matched_published: None,
+            matched_signer: None,
             digest: [0; 32],
         };
         survey.digest = digest_of(&survey);
         survey
+    }
+
+    /// The install named by the newest version this survey verified: a matching backup's,
+    /// which holds the service's copy or the version after it, or that copy's.
+    pub(super) fn goes_on_from(&self) -> [u8; 16] {
+        self.matched_signer.unwrap_or(self.signer)
     }
 }
 
@@ -572,6 +595,35 @@ impl Signer {
             .survey)
     }
 
+    /// The survey the recovery pending on this store goes on under, read as
+    /// [`Signer::restore_or_key_recovery`] reads it: at the service and the account its
+    /// enrollment selected, also when no other copy names them any more.
+    pub(super) async fn survey_pending(&mut self) -> Result<KeyRecoverySurvey> {
+        self.refresh().await?;
+        let Some(Flow::KeyRecover {
+            origin, enrollment, ..
+        }) = &self.flow
+        else {
+            return Err(Refusal::NoPendingKeyRecovery.into());
+        };
+        let (observed, _) = enrollment.existing(&self.state.identity, origin)?;
+        let marks = marks_of(&self.state)?;
+        Ok(self
+            .key_plan(&self.state, &marks, Some(origin), None, Some(&observed))
+            .await?
+            .survey)
+    }
+
+    /// The survey over the unusable records `local` was read from.
+    pub(super) async fn survey_over(&self, local: &RestoreLocal) -> Result<KeyRecoverySurvey> {
+        let kept = fresh_records(self.state.identity, self.state.install, Some(local));
+        let first = local.first_account_origin.as_deref();
+        let plan = self
+            .key_plan(&kept, &copies_of(local), None, first, None)
+            .await?;
+        Ok(plan.survey)
+    }
+
     /// Go on with the recovery with the key alone a crash left on a store that held no
     /// records, under the user's confirmation `confirmed`.
     pub(super) async fn continue_fresh(
@@ -589,7 +641,7 @@ impl Signer {
             return Err(Refusal::AlreadySetUp.into());
         }
         let mut signer = Self::open_owned(env, keyring, store).await?;
-        Box::pin(signer.restore_or_key_recovery(confirmed)).await?;
+        Box::pin(signer.restore_or_key_recovery(confirmed, None)).await?;
         Ok(signer)
     }
 
@@ -606,9 +658,14 @@ impl Signer {
     /// recovery doesn't run in its place. Otherwise the recovery goes on under `confirmed` with that survey,
     /// which it doesn't read twice. A read that may pass on the same call is the error, with
     /// nothing of `confirmed` kept.
+    ///
+    /// With `own`, the service's copy must name one of those installs where the recovery goes
+    /// on, since that copy is what it builds on, whichever install a backup names
+    /// ([`check_own`]).
     pub(super) async fn restore_or_key_recovery(
         &mut self,
         confirmed: KeyRecoveryConfirmed,
+        own: Option<[[u8; 16]; 2]>,
     ) -> Result<IdentityDoc> {
         let Some(Flow::KeyRecover {
             origin,
@@ -640,11 +697,13 @@ impl Signer {
             // confirmation not taken, as it keeps a restore that failed so.
             Err(error) if backup_unknown(&error) => Err(error),
             Ok(plan) if plan.survey.digest == confirmed.digest => {
-                if let Some(restored) =
-                    Box::pin(self.take_backup_over_recovery(&plan, held, may_stop)).await?
+                if may_stop
+                    && let Some(restored) =
+                        Box::pin(self.take_backup_over_recovery(&plan, held)).await?
                 {
                     return Ok(restored);
                 }
+                check_own(own, plan.copy.body().signer)?;
                 let plan = (!unsent).then_some(plan);
                 Box::pin(self.continue_key_recovery(confirmed, plan, answered)).await
             }
@@ -688,21 +747,19 @@ impl Signer {
         }
     }
 
-    /// The one place that decides, for a survey `plan` the user confirmed, between the backup
-    /// and the recovery (Dispatch spec 12.8): a restore over a pending recovery and the
-    /// recovery itself, resumed or not, both ask it. When `plan` shows a backup matching the
-    /// service's copy and the recovery `may_stop`, the backup is restored from in its place,
-    /// and the revocations it carries are made at once, as the recovery makes them; the apps
-    /// the user dropped are never revoked then. `None` when the recovery goes on. In place, a
-    /// refusal of the restore by the records is the error. Over unusable records nothing is
-    /// taken: that restore reads the backup itself first.
+    /// Restore from the backup in the recovery's place where `plan`, the survey the user
+    /// confirmed, shows one matching the service's copy (Dispatch spec 12.8): before a
+    /// recovery starts, and over a pending one that may stop. The revocations it carries are
+    /// made at once, as the recovery makes them; the apps the user dropped are never revoked
+    /// then. `None` without such a backup: the recovery goes on. In place, a refusal of the
+    /// restore by the records is the error. Over unusable records, the restore that read the
+    /// backup first refused it, so one that matches now came back since.
     async fn take_backup_over_recovery(
         &mut self,
         plan: &KeyPlan,
         held: Held,
-        may_stop: bool,
     ) -> Result<Option<IdentityDoc>> {
-        let (Some(view), true) = (plan.matched.clone(), may_stop) else {
+        let Some(view) = plan.matched.clone() else {
             return Ok(None);
         };
         let local = match held {
@@ -711,7 +768,11 @@ impl Signer {
                 check_local_restore(&self.state, false)?;
                 Some(RestoreLocal::intact(self.state.clone())?)
             }
-            Held::Unusable => return Ok(None),
+            Held::Unusable => {
+                let identity = self.state.identity;
+                let records = state::read(&self.store, &identity).await?;
+                Some(RestoreLocal::unusable(records, &identity)?)
+            }
         };
         // How the takeover and the recovery differ: both take the removals and earliest times
         // of the verified sources by one rule, `verified_removals`, but the takeover judges
@@ -726,7 +787,8 @@ impl Signer {
         // backup and the Homeserver's copy.
         let answer = plan.answer.clone();
         let read = Some(plan.published.clone());
-        let restored = Box::pin(self.restore_from_copy(view, answer, local, None, read)).await?;
+        let restored =
+            Box::pin(self.restore_from_copy(view, answer, local, None, read, None)).await?;
         if self.state.revoking.is_empty() {
             return Ok(Some(restored));
         }
@@ -743,8 +805,8 @@ impl Signer {
     /// `plan` is `None` when the enrollment wasn't answered before it was read: the recovery
     /// reads its survey again after the answer. Nothing of `confirmed` is written here:
     /// [`Signer::key_recover`] takes it as arguments and writes it only with what it accepts,
-    /// in the commit of the recovery's version or of the backup taken in its place. Until
-    /// then the saved recovery keeps its own confirmation, whatever fails or stops.
+    /// in the commit of the recovery's version. Until then the saved recovery keeps its own
+    /// confirmation, whatever fails or stops.
     async fn continue_key_recovery(
         &mut self,
         confirmed: KeyRecoveryConfirmed,
@@ -762,7 +824,7 @@ impl Signer {
         };
         let held = if fresh { Held::Fresh } else { Held::InPlace };
         let marks = marks_of(&self.state)?;
-        let taken = Box::pin(self.key_recover(
+        Box::pin(self.key_recover(
             &origin,
             &enrollment,
             confirmed.digest,
@@ -773,17 +835,17 @@ impl Signer {
             answered,
         ))
         .await?;
-        match taken {
-            Some(restored) => Ok(restored),
-            None => self.finish_key_recovery().await,
-        }
+        self.finish_key_recovery().await
     }
 
     /// Start a recovery with the key alone from `found`, under `confirmed`: the survey read
-    /// again must be the one confirmed; then the `existing` enrollment is signed. On this
-    /// install's records, or a store that held none, it is committed with the records it
-    /// starts from before anything is sent. Over unusable records nothing is written before
-    /// the recovery's own commit: a refusal or a crash leaves them as found.
+    /// again must be the one confirmed. Where it shows a backup matching the service's copy,
+    /// that backup is restored from and no enrollment is sent: one answered under another key
+    /// can't be stopped, and what the backup holds ahead of that copy would be lost.
+    /// Otherwise the `existing` enrollment is signed. On this install's records, or a store
+    /// that held none, it is committed with the records it starts from before anything is
+    /// sent. Over unusable records nothing is written before the recovery's own commit: a
+    /// refusal or a crash leaves them as found.
     pub(super) async fn recover_with_key(
         &mut self,
         found: Found,
@@ -815,6 +877,9 @@ impl Signer {
     ) -> Result<IdentityDoc> {
         if plan.survey.digest != confirmed.digest {
             return Err(stop(KeyRecoveryStop::SurveyChanged));
+        }
+        if let Some(restored) = Box::pin(self.take_backup_over_recovery(&plan, held)).await? {
+            return Ok(restored);
         }
         let identity = self.state.identity;
         let origin = plan.survey.origin;
@@ -908,8 +973,10 @@ impl Signer {
     /// ([`KeyRecoveryStop::SurveyChanged`]). `digest` and `dropped` are the confirmation this
     /// call runs under, which the saved flow holds only once it is accepted. If the survey
     /// still matches the confirmation, commit the version naming this install, built on the
-    /// service's copy. A definite refusal before that commit ends the recovery as
-    /// [`Signer::end_key_recovery`] says.
+    /// service's copy. A confirmation this runs under never binds a matching backup that may
+    /// be restored from: that restore came first ([`Signer::take_backup_over_recovery`]). A
+    /// definite refusal before that commit ends the recovery as [`Signer::end_key_recovery`]
+    /// says.
     // `planned` and `answered` are only for the restore that read them first, so that
     // neither is read twice; grouping them with `marks` would add a type for one caller.
     #[allow(clippy::too_many_arguments)]
@@ -923,7 +990,7 @@ impl Signer {
         marks: &[IdentityDoc],
         planned: Option<Result<KeyPlan>>,
         answered: Option<EnrollmentAnswer>,
-    ) -> Result<Option<IdentityDoc>> {
+    ) -> Result<()> {
         let (observed, signed) = enrollment.existing(&self.state.identity, origin)?;
         let read = match answered {
             Some(answer) => Ok(answer),
@@ -959,12 +1026,6 @@ impl Signer {
         let first = held == Held::InPlace && self.state.before_first_version();
         let built = match planned {
             Ok(plan) if plan.survey.digest == digest => {
-                let may_stop = answer.service_key == observed.body().service_key;
-                if let Some(restored) =
-                    Box::pin(self.take_backup_over_recovery(&plan, held, may_stop)).await?
-                {
-                    return Ok(Some(restored));
-                }
                 self.recovered_records(origin, plan, &answer, dropped)
             }
             Ok(_) => Err(stop(KeyRecoveryStop::SurveyChanged)),
@@ -974,7 +1035,7 @@ impl Signer {
             Err(error) => Err(error),
         };
         match built {
-            Ok((state, flow)) => self.commit(state, Some(flow)).await.map(|()| None),
+            Ok((state, flow)) => self.commit(state, Some(flow)).await,
             // A rotated enrollment key can announce its result while the old key still
             // serves the account. Until the survey succeeds it cannot release this retry.
             Err(error @ (SignerError::Refused(_) | SignerError::Alarm(_)))
@@ -1247,6 +1308,7 @@ impl Signer {
             .as_ref()
             .and(published.as_ref())
             .map(IdentityDoc::hash);
+        survey.matched_signer = matched.as_ref().map(|view| view.identity_doc.body().signer);
         survey.digest = digest_of(&survey);
         let view = fates.view(&copy, created, Limits::default());
         Ok(KeyPlan {
@@ -1728,7 +1790,8 @@ impl Signer {
     /// names a certificate this install doesn't hold, or there is none; before it otherwise.
     ///
     /// Close an open signer for this identity first ([`Signer::close`]): while one owns its
-    /// records, this call is refused with `StoreError::InUse`.
+    /// records, this call is refused with `StoreError::InUse`. Once this returns, the host
+    /// saves [`Signer::install_id`] in the app's own backup.
     ///
     /// # Errors
     ///
@@ -2037,6 +2100,7 @@ impl Signer {
                 carried: None,
                 matched_backup: None,
                 matched_published: None,
+                matched_signer: None,
                 digest: [0; 32],
             };
             survey.digest = digest_of(&survey);
@@ -2448,6 +2512,9 @@ fn fresh_records(
             .cloned()
             .collect();
     }
+    if local.unusable {
+        state.alert(Alert::RecordsReplaced);
+    }
     // The removals of a version a damaged flow signed, kept as the records' own: as removed
     // App IDs and their times, never as a copy a service must have reached.
     if let Some(signed) = &local.flow_signed {
@@ -2670,6 +2737,7 @@ mod tests {
             carried: None,
             matched_backup: None,
             matched_published: None,
+            matched_signer: None,
             digest: [0; 32],
         };
         let changes: Vec<fn(&mut KeyRecoverySurvey)> = vec![
