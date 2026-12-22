@@ -553,8 +553,10 @@ failure_kinds! {
         /// 1). What to do: [signer host guide, 2.9 Provider loss and recovery](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#29-provider-loss-and-recovery).
         HomeserverCopyMissing,
         /// The Homeserver's `identity.json` doesn't verify, which the signer's own steps never
-        /// leave (Dispatch spec 12.6 step 1). What to do: [signer host guide, 2.9 Provider loss
-        /// and recovery](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#29-provider-loss-and-recovery).
+        /// leave (Dispatch spec 12.6 step 1), or it stops an expired first creation from being
+        /// replaced (Dispatch account binding 3). What to do: [signer host guide, 2.9 Provider
+        /// loss and recovery](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#29-provider-loss-and-recovery),
+        /// and [2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         HomeserverCopyUnreadable,
         /// The Dispatch holds a newer `identity.json` that this install didn't sign, which it
         /// adopted; the change asked for wasn't made (Dispatch spec 4.3). What to do: [signer

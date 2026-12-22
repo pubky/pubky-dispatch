@@ -306,8 +306,15 @@ mod tests {
         let other = enroll(world, &alice, ORIGIN).await?;
         let original = other.identity_doc()?.ok_or("missing current document")?;
         let mut first = Signer::open(env.clone(), world.keyring(&alice)?).await?;
-        assert!(first.resume().await.is_err());
+        assert_eq!(
+            first.resume().await,
+            Err(Refusal::FirstEnrollmentHeld.into())
+        );
         assert_eq!(first.status(), SignerStatus::FirstEnrollmentHeld);
+        assert_eq!(
+            first.alerts(),
+            [pubky_dispatch_signer::Alert::FirstEnrollmentHeld]
+        );
         drop(first);
         damage_first_state(&store, &alice)?;
         assert!(matches!(

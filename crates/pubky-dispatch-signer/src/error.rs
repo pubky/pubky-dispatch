@@ -416,8 +416,10 @@ pub enum Refusal {
     #[error("refused: the Homeserver holds no identity.json")]
     HomeserverCopyMissing,
     /// The Homeserver's `identity.json` doesn't verify, which the signer's own steps never
-    /// leave: it is refused as [`Refusal::HomeserverCopyMissing`] is, with the same way past
-    /// it.
+    /// leave. At a provider loss it is refused as [`Refusal::HomeserverCopyMissing`] is, with
+    /// the same way past it. Found before a new first creation takes an expired one's place,
+    /// nothing is signed: [`crate::Signer::resume`] goes on once the user removed the file or
+    /// it verifies again (Dispatch account binding 3).
     #[error("refused: the Homeserver's identity.json doesn't verify")]
     HomeserverCopyUnreadable,
     /// The Dispatch holds a newer `identity.json` that this install didn't sign, which it

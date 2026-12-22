@@ -832,7 +832,9 @@ impl Signer {
     /// Clear `occurrence`, once the user has seen it, and nothing else: an occurrence no
     /// longer held, cleared already or replaced by a later one, is left alone, so an alert
     /// raised again after the user cleared it stays until they have seen it again.
-    /// [`Alert::ReductionNotClosed`] stays until its renewals are closed.
+    /// [`Alert::ReductionNotClosed`] stays until its renewals are closed, and
+    /// [`Alert::FirstEnrollmentHeld`] until the user restored the signer: it is what keeps a
+    /// first creation the signer must send no more, and what lets the restore go on in place.
     ///
     /// A rollback or an equivocation leaves the Dispatch unconfirmed: the signer doesn't know that
     /// it holds the high-water version, so it releases no claim (Dispatch spec 4.3). Clearing such
@@ -877,6 +879,11 @@ impl Signer {
         }
         // A reduction's alert stays until its renewals are closed (Dispatch wire 3.8).
         if matches!(alert, Alert::ReductionNotClosed { .. }) && !self.owed()?.is_empty() {
+            return Ok(());
+        }
+        // A first setup overtaken elsewhere waits for the restore, and so does its alert
+        // (Dispatch account binding 3).
+        if matches!(alert, Alert::FirstEnrollmentHeld) && self.first_enrollment_held() {
             return Ok(());
         }
         let mut state = self.state.clone();
@@ -1832,9 +1839,9 @@ impl Signer {
     }
 
     /// Take the first setup's saved step again: any failure leaves it to the next call,
-    /// which sends the same signed bytes. A creation the service answers as expired is
-    /// replaced, once in a call, so no answer keeps this one signing (Dispatch account
-    /// binding 3).
+    /// which sends the same signed bytes. A creation the service answers as expired, and
+    /// whose expiry its fresh observation shows too, is replaced, once in a call, so no
+    /// answer keeps this one signing (Dispatch account binding 3).
     async fn finish_first_setup(
         &mut self,
         origin: &str,
@@ -1850,10 +1857,13 @@ impl Signer {
         };
         let mut sent = Box::pin(self.enroll(origin, &signed, policy)).await;
         if matches!(&sent, Err(SignerError::Dispatch(error)) if answers_binding(error, "expired")) {
-            let Some(replaced) = Box::pin(self.replace_expired_creation(origin)).await? else {
-                return self.hold_first_enrollment().await;
-            };
-            sent = Box::pin(self.enroll(origin, replaced.signed(), policy)).await;
+            match Box::pin(self.replace_expired_creation(origin)).await? {
+                Expired::Replaced(new) => {
+                    sent = Box::pin(self.enroll(origin, new.signed(), policy)).await;
+                }
+                Expired::SetUpElsewhere => return self.hold_first_enrollment().await,
+                Expired::NotShown => return sent,
+            }
         }
         if matches!(&sent, Err(SignerError::Dispatch(error)) if answers_binding(error, "changed")) {
             return self.hold_first_enrollment().await;
@@ -1879,16 +1889,19 @@ impl Signer {
     }
 
     /// Replace the pending first creation, which its service just answered as expired, by a
-    /// new one, kept before anything is sent. Only a fresh observation of the same absent
-    /// account, under the same key and store and with no completed erasure, and a Homeserver
-    /// without a document or signer backup allow it (Dispatch account binding 3). `None`
-    /// when the identity was set up elsewhere since: nothing is signed or replaced.
+    /// new one, kept before anything is sent (Dispatch account binding 3). An identity set up
+    /// elsewhere since is told first, whatever else changed at the service, so the user can
+    /// always restore it. Then only a fresh observation of the same absent account allows
+    /// the new creation: under the same key and store, with no completed erasure, and at a
+    /// service time that shows the old one expired. The service's answer alone doesn't: its
+    /// time can step back, and the old creation, still on its way, be applied after all.
     ///
     /// # Errors
     ///
     /// [`Refusal::FirstEnrollmentUnavailable`] when the store or an erasure differs from what
-    /// this allows; otherwise the error of the observation, the Homeserver or the store.
-    async fn replace_expired_creation(&mut self, origin: &str) -> Result<Option<Enrollment>> {
+    /// this allows; [`Signer::set_up_at_homeserver`]'s for a file there that can't be read;
+    /// otherwise the error of the observation, the Homeserver or the store.
+    async fn replace_expired_creation(&mut self, origin: &str) -> Result<Expired> {
         let original = self.pending_first_creation(origin)?;
         let old = original
             .observation()
@@ -1904,28 +1917,61 @@ impl Signer {
             .observe_account()
             .await?;
         let now = observation.body();
+        if now.association != AccountAssociation::Absent || self.set_up_at_homeserver().await? {
+            return Ok(Expired::SetUpElsewhere);
+        }
         if old.erased_at.is_some() || now.erased_at.is_some() || now.store_id != old.store_id {
             return Err(Refusal::FirstEnrollmentUnavailable.into());
         }
-        if now.association != AccountAssociation::Absent {
-            return Ok(None);
-        }
-        for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
-            if self
-                .env
-                .homeserver
-                .get(path)
-                .await
-                .map_err(SignerError::Homeserver)?
-                .is_some()
-            {
-                return Ok(None);
-            }
+        if now.observed_at < old.expires_at {
+            return Ok(Expired::NotShown);
         }
         let policy = original.body().policy;
         self.keep_first_enrollment(origin, random_bytes()?, policy, &observation)
             .await?;
-        self.pending_first_creation(origin).map(Some)
+        self.pending_first_creation(origin)
+            .map(|new| Expired::Replaced(Box::new(new)))
+    }
+
+    /// Whether the Homeserver shows this identity set up by another install, before this one
+    /// signed a version: a document that verifies, or a signer backup that opens (Dispatch
+    /// account binding 3).
+    ///
+    /// # Errors
+    ///
+    /// With neither, a file that can't be read: [`Refusal::UnreadableBackup`], with its
+    /// alert, or [`Refusal::HomeserverCopyUnreadable`]. It may be another install's, so
+    /// nothing is signed over it, and [`Signer::resume`] goes on once it is gone or readable
+    /// again. Otherwise the Homeserver's error, the vault's or the store's.
+    async fn set_up_at_homeserver(&mut self) -> Result<bool> {
+        let document = self
+            .env
+            .homeserver
+            .get(IDENTITY_PATH)
+            .await
+            .map_err(SignerError::Homeserver)?;
+        if document.as_deref().is_some_and(|bytes| {
+            serde_json::from_slice::<SignedDoc>(bytes)
+                .is_ok_and(|signed| IdentityDoc::verify(&signed, &self.state.identity).is_ok())
+        }) {
+            return Ok(true);
+        }
+        let backup = self
+            .env
+            .homeserver
+            .get(SIGNER_BACKUP_PATH)
+            .await
+            .map_err(SignerError::Homeserver)?;
+        if let Some(bytes) = backup {
+            if self.open_backup(&bytes)?.is_some() {
+                return Ok(true);
+            }
+            self.unreadable_before_mark().await?;
+        }
+        if document.is_some() {
+            return Err(Refusal::HomeserverCopyUnreadable.into());
+        }
+        Ok(false)
     }
 
     /// Retain the original authenticated observation and complete signed creation before
@@ -3401,6 +3447,18 @@ impl Signer {
         }
         self.commit(state, self.flow.clone()).await
     }
+}
+
+/// What becomes of a first creation its service answered as expired
+/// ([`Signer::replace_expired_creation`]).
+enum Expired {
+    /// A new creation took its place, committed and not yet sent.
+    Replaced(Box<Enrollment>),
+    /// The identity was set up elsewhere since: nothing is signed.
+    SetUpElsewhere,
+    /// The fresh observation is from before the expiry: the creation stays, and the next call
+    /// sends it again.
+    NotShown,
 }
 
 /// What a copy of `identity.json` is, next to the high-water mark.

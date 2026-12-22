@@ -329,6 +329,10 @@ async fn resolve_first_alarm(
     Ok(())
 }
 
+/// At the account the other install set up, the service answers the first creation `changed`
+/// also once it expired, since it judges the account before the expiry. Only the scripted
+/// Dispatch, which judges the expiry first, answers `expired` there, so the restore over an
+/// `expired` answer is covered on the scripted Dispatch only.
 async fn check_changed_creation(backend: Backend) {
     for (backup, expired) in [(true, false), (false, false), (true, true)] {
         let result = Box::pin(crate::run_here(backend, async |world: &World| {

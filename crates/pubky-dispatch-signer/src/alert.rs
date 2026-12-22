@@ -65,8 +65,8 @@ pub struct AlertOccurrence {
 pub enum Alert {
     /// The identity was set up elsewhere while this install's signed first creation was
     /// pending: the original service holds another account or its mark, or the Homeserver a
-    /// document or signer backup. The user can restore the signer (Dispatch account binding 3,
-    /// Dispatch spec 12.8).
+    /// document or signer backup. The user can restore the signer, and the alert stays until
+    /// they did (Dispatch account binding 3, Dispatch spec 12.8).
     FirstEnrollmentHeld,
     /// A copy of `identity.json` older than the newest one a service accepted from this signer:
     /// a rollback, which the signer doesn't build on (Dispatch spec 4.3, Dispatch wire 3.3 "Never
@@ -106,9 +106,10 @@ pub enum Alert {
     AdmissionNotEnded,
     /// Before this install's first version was delivered, the Homeserver held a signer backup
     /// it can't open: another install may sign for the identity, or the file is damaged. The
-    /// signer writes nothing and delivers nothing until the user deals with it (Dispatch wire
-    /// 3.13): by restoring from it on the install that wrote it, or, sure that no other
-    /// install signs, by removing it from the Homeserver, after which `resume` goes on.
+    /// signer writes nothing, delivers nothing and replaces no expired first creation until
+    /// the user deals with it (Dispatch wire 3.13, Dispatch account binding 3): by restoring
+    /// from it on the install that wrote it, or, sure that no other install signs, by removing
+    /// it from the Homeserver, after which `resume` goes on.
     UnreadableBackupBeforeEnrollment,
     /// The Homeserver held no signer backup, though this signer had written one. The Dispatch
     /// still held the newest version this signer delivered, so the signer wrote its backup

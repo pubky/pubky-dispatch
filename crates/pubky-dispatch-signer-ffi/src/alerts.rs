@@ -538,8 +538,9 @@ impl SeenAlert {
 
     /// Clear this occurrence of the alert once the user has seen it, and nothing else: an
     /// occurrence no longer held, cleared already, is left alone, and the call succeeds
-    /// (Dispatch spec 4.3). A call of its signer,
-    /// which waits its turn behind the call the signer is running: never awaited from inside
+    /// (Dispatch spec 4.3). One the signer keeps until its cause is gone stays, and the call
+    /// succeeds too: `FirstEnrollmentHeld`, `RecordsBehind` and `ReductionNotClosed`. A call of
+    /// its signer, which waits its turn behind the call the signer is running: never awaited from inside
     /// a host callback of that signer
     /// ([signer host guide, 2.4](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#24-the-homeserver-and-the-store)).
     pub async fn clear(&self) -> Result<(), SignerFfiError> {
