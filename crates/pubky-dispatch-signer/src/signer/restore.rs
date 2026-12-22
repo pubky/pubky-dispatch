@@ -732,7 +732,7 @@ impl Signer {
             };
         }
         let mut signer = Self::restore_target(env, keyring, store)?;
-        match (signer.restore_records(None, key.is_some()).await, key) {
+        match (signer.restore_records(None, key.as_ref()).await, key) {
             (Err(error), Some(key)) if backup_refused(&error) => {
                 Box::pin(signer.recover_with_key(Found::Fresh(None), key)).await?;
             }
@@ -815,7 +815,7 @@ impl Signer {
             }) {
             Box::pin(signer.repair_alarmed_account(state)).await
         } else {
-            Box::pin(signer.restore_records(Some(local), confirmed.0.is_some()))
+            Box::pin(signer.restore_records(Some(local), confirmed.0.as_ref()))
                 .await
                 .map(drop)
         };
@@ -1066,7 +1066,7 @@ impl Signer {
         }
         check_local_restore(&self.state, self.flow_blocks_restore())?;
         let local = RestoreLocal::intact(self.state.clone())?;
-        match (self.restore_records(Some(local), key.is_some()).await, key) {
+        match (self.restore_records(Some(local), key.as_ref()).await, key) {
             (Err(error), Some(key)) if backup_refused(&error) => {
                 Box::pin(self.recover_with_key(Found::InPlace, key)).await
             }
@@ -1076,15 +1076,13 @@ impl Signer {
 
     /// The restore from the backup, the doc of [`Signer::restore`]. Under the user's
     /// confirmation of a recovery with the key alone, `key_confirmed`, a backup its own
-    /// service can't check is refused as stale, and the recovery goes on without it: one
-    /// that service refuses for good, or, unreachable or failing for now, one naming another
-    /// service or key than the newest copy the install reads, as a backup from before a move
-    /// does. The service that copy names failing for now fails the recovery too: that error
-    /// is returned, and the restore tried again.
+    /// service can't check is refused as stale, and the recovery goes on without it
+    /// ([`Signer::unchecked_backup`]). The service failing for now fails the recovery too:
+    /// that error is returned, and the restore tried again.
     async fn restore_records(
         &mut self,
         local: Option<RestoreLocal>,
-        key_confirmed: bool,
+        key_confirmed: Option<&KeyRecoveryConfirmed>,
     ) -> Result<IdentityDoc> {
         let identity = self.state.identity;
         let bytes = self
@@ -1151,7 +1149,11 @@ impl Signer {
                 }
             }
             Err(error) => {
-                if key_confirmed && self.unchecked_backup(&view, &error, local.as_ref()).await? {
+                if let Some(confirmed) = key_confirmed
+                    && self
+                        .unchecked_backup(&view, &error, local.as_ref(), confirmed)
+                        .await?
+                {
                     return Err(Refusal::StaleBackup.into());
                 }
                 return Err(error.into());
@@ -1318,18 +1320,29 @@ impl Signer {
     }
 
     /// Whether the backup `view` can't be checked at the service it names, which answered
-    /// `error` (the doc of [`Signer::restore_records`]), with `local` what in-place or
-    /// unusable records keep.
+    /// `error`, with `local` what in-place or unusable records keep (Dispatch wire 3.13):
+    ///
+    /// - the service refuses it for good;
+    /// - the service can't be reached, fails for now or gave an answer its key didn't sign,
+    ///   and the account is served elsewhere: at the origin the user gave for the recovery
+    ///   `confirmed`, or at the service or key the newest copy the install reads names, as
+    ///   for a backup from before a move;
+    /// - the service answers under another key now. An answer its key didn't sign doesn't show
+    ///   that by itself, since it may be an intermediary's: only an account discovery that
+    ///   verifies under the key it names does.
+    ///
+    /// Otherwise `error` says nothing about the backup, and the restore is tried again.
     async fn unchecked_backup(
         &self,
         view: &BackupView,
         error: &ClientError,
         local: Option<&RestoreLocal>,
+        confirmed: &KeyRecoveryConfirmed,
     ) -> Result<bool> {
         let transient = matches!(
             error,
             ClientError::Transport(_)
-                | ClientError::BadServiceSignature { status: 500.. }
+                | ClientError::BadServiceSignature { .. }
                 | ClientError::Dispatch {
                     status: 429 | 500..,
                     ..
@@ -1340,7 +1353,8 @@ impl Signer {
                 }
                 | ClientError::BodyUnread { .. }
         );
-        if !transient {
+        let inbox = view.identity_doc.inbox();
+        if !transient || confirmed.asked().is_some_and(|origin| origin != inbox.url) {
             return Ok(true);
         }
         let identity = self.state.identity;
@@ -1364,7 +1378,15 @@ impl Signer {
             .chain(std::iter::once(&view.identity_doc))
             .chain(kept)
             .max_by_key(|doc| (doc.generation(), doc.version()));
-        Ok(newest.is_some_and(|doc| doc.inbox() != view.identity_doc.inbox()))
+        if newest.is_some_and(|doc| doc.inbox() != inbox) {
+            return Ok(true);
+        }
+        // A server error is no answer for now, whichever key signed it.
+        if !matches!(error, ClientError::BadServiceSignature { status: ..500 }) {
+            return Ok(false);
+        }
+        let now = self.discovery(&inbox.url, None).await?;
+        Ok(now.is_ok_and(|now| now.body().service_key != inbox.service_key))
     }
 
     /// The records a restore takes from `view`, the backup's or those a recovery with the

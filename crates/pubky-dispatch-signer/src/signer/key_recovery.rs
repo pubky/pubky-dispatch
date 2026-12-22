@@ -244,6 +244,11 @@ impl KeyRecoveryConfirmed {
         self.to.is_some()
     }
 
+    /// The origin the user gave for the survey, if they gave one.
+    pub(super) fn asked(&self) -> Option<&str> {
+        self.asked.as_deref()
+    }
+
     /// Made by the host only after showing `survey` and what it loses, with `dropped` the
     /// apps of the survey the user chose to revoke too.
     #[must_use]
@@ -814,7 +819,7 @@ impl Signer {
             ),
         };
         let plan = self
-            .key_plan(&kept, &marks, confirmed.asked.as_deref(), None, None)
+            .key_plan(&kept, &marks, confirmed.asked(), None, None)
             .await?;
         self.start_key_recovery(kept, &marks, held, plan, confirmed)
             .await
@@ -1852,7 +1857,7 @@ impl Signer {
     /// Read the account the service at `origin` shows for the identity (Dispatch account
     /// binding 2), under the key `pinned`, or the one its answer names. Client construction
     /// can fail in the outer result.
-    async fn discovery(
+    pub(super) async fn discovery(
         &self,
         origin: &str,
         pinned: Option<[u8; 32]>,

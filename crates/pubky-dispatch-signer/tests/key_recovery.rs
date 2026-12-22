@@ -15,6 +15,7 @@ use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, WriteBatch
 use pubky_dispatch_client::testing::{
     DISPATCH_ORIGIN, Fault as DispatchFault, Router, ScriptedDispatch,
 };
+use pubky_dispatch_client::transport::{MockTransport, Response};
 use pubky_dispatch_client::{ClientError, StoreError};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
@@ -254,6 +255,110 @@ async fn test_key_recovery_waits_to_check_a_backup_its_service_cant_answer_for()
         .await
         .unwrap();
     restored_from_the_backup(&world, &mut signer, x.keys.app_id_bytes(), &before).await;
+}
+
+/// An answer of `status` that carries no signature, as an intermediary gives.
+fn unsigned(status: u16) -> Response {
+    Response {
+        status,
+        headers: Vec::new(),
+        body: b"{}".to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_keeps_a_backup_through_unsigned_answers() {
+    // The backup is good, and an intermediary answers for the service, `GET /apps` alone or
+    // every call. Nobody signed that answer, so it says nothing about the backup, whatever its
+    // status: the confirmed recovery doesn't go on without it, and the same call restores
+    // from it once the service answers (Dispatch spec 12.8, Dispatch wire 3.13).
+    for (status, every_call) in [(403, false), (404, false), (429, false), (200, false)]
+        .into_iter()
+        .chain([(403, true), (404, true)])
+    {
+        let world = World::new();
+        let (mut first, _) = world.enrolled().await;
+        let (x, _) = joined(&world, &mut first, 3).await;
+        let before = first.identity_doc().unwrap().unwrap();
+        drop(first);
+        let store = Arc::new(MemoryStore::new());
+        let shown = survey(&world, &store).await.unwrap();
+        assert_eq!(shown.backup, BackupFound::Matches);
+        let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+        let mut env = world.env(store.clone());
+        let dispatch = Arc::clone(&world.dispatch);
+        env.transport = Arc::new(MockTransport::with_handler(move |request| {
+            if every_call || request.path_and_query.ends_with("/apps") {
+                return Ok(unsigned(status));
+            }
+            dispatch.handle(request)
+        }));
+        let error = Signer::restore_new(env, world.keyring(), confirmation.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            dispatch_error(
+                &error,
+                |e| matches!(e, ClientError::BadServiceSignature { status: got } if *got == status)
+            ),
+            "{status}, {every_call}: {error:?}"
+        );
+        assert!(records(&world, &store).is_empty());
+        let mut signer = Signer::restore_new(world.env(store), world.keyring(), confirmation)
+            .await
+            .unwrap();
+        restored_from_the_backup(&world, &mut signer, x.keys.app_id_bytes(), &before).await;
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_past_a_backup_naming_its_services_earlier_key() {
+    // The service changed its key and the account followed, but the Homeserver holds the
+    // backup and the `identity.json` from before. The answer to `GET /apps` doesn't verify
+    // under the key both name, and the account discovery verifies under another: the
+    // confirmed recovery goes on without the backup, which nothing could check any more
+    // (Dispatch spec 12.8, Dispatch wire 3.13).
+    let world = World::new();
+    let (first, store) = world.enrolled().await;
+    let backup = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+    let published = world.homeserver.file(IDENTITY_PATH).unwrap();
+    drop(first);
+    let current = ScriptedDispatch::unenrolled_at(
+        &world.key,
+        [0x6e; 32],
+        Arc::clone(&world.clock),
+        DISPATCH_ORIGIN,
+    );
+    let router = Arc::new(Router::new());
+    router.add_dispatch(DISPATCH_ORIGIN, &current);
+    let mut signer = Signer::open(routed(&world, &store, &router), world.keyring())
+        .await
+        .unwrap();
+    let before = signer
+        .declare_provider_loss(DISPATCH_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    drop(signer);
+    assert_eq!(before.inbox().service_key, current.service_key());
+
+    world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+    world.homeserver.set(IDENTITY_PATH, published);
+    let store = Arc::new(MemoryStore::new());
+    let shown = Signer::survey_key_recovery_new(routed(&world, &store, &router), world.keyring())
+        .await
+        .unwrap();
+    assert_eq!(shown.backup, BackupFound::Stale { version: 1 });
+    let signer = Signer::restore_new(
+        routed(&world, &store, &router),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap();
+    let recovered = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(recovered.inbox(), before.inbox());
+    assert_eq!(recovered.version(), before.version() + 1);
+    assert_eq!(current.identity_doc().unwrap().hash(), recovered.hash());
 }
 
 #[tokio::test]
@@ -3129,6 +3234,51 @@ async fn test_key_recovery_past_a_backup_naming_a_service_gone_or_limiting_its_r
 }
 
 #[tokio::test]
+async fn test_key_recovery_at_a_given_service_past_a_backup_naming_a_former_one() {
+    // The Homeserver lost its copy, and the backup names a former service, which can't be
+    // reached, or whose origin now answers without a signature. Only the user knows the
+    // service that serves the account: the recovery they confirmed there goes on past that
+    // backup, which the former service can't check any more (Dispatch spec 12.8).
+    for parked in [false, true] {
+        let world = World::new();
+        let (mut first, _) = world.enrolled().await;
+        let doc = first.identity_doc().unwrap().unwrap();
+        first.set_record_max_age(Some(60)).await.unwrap();
+        drop(first);
+        let mut body = doc.body().clone();
+        body.inbox = pubky_dispatch_core::records::Inbox::new(FORMER, body.inbox.service_key);
+        let former = IdentityDoc::sign(&world.key, body).unwrap();
+        world
+            .homeserver
+            .set(SIGNER_BACKUP_PATH, backup_holding(&world, &former, &[]));
+        world.homeserver.files.lock().unwrap().remove(IDENTITY_PATH);
+        let router = Arc::new(Router::new());
+        router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
+        if parked {
+            let answers = MockTransport::with_handler(|_| Ok(unsigned(404)));
+            router.add(FORMER, Arc::new(answers));
+        }
+        let store = Arc::new(MemoryStore::new());
+        let shown = Signer::survey_key_recovery_new_at(
+            routed(&world, &store, &router),
+            world.keyring(),
+            DISPATCH_ORIGIN,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shown.backup, BackupFound::Stale { version: 1 });
+        let mut signer = Signer::restore_new(
+            routed(&world, &store, &router),
+            world.keyring(),
+            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+        )
+        .await
+        .unwrap();
+        signs_on(&world, &mut signer).await;
+    }
+}
+
+#[tokio::test]
 async fn test_key_recovery_only_the_local_copy_names_the_current_service() {
     let world = World::new();
     let (first, store) = world.enrolled().await;
@@ -4547,7 +4697,7 @@ async fn test_key_recovery_pending_goes_on_past_a_backup_at_its_origin_under_an_
 async fn test_key_recovery_pending_settles_its_enrollment_once_before_the_backup() {
     use pubky_dispatch_client::client::SentRequest;
     use pubky_dispatch_client::store::{Fault, FaultStore};
-    use pubky_dispatch_client::transport::{Header, MockTransport, Response};
+    use pubky_dispatch_client::transport::Header;
     use pubky_dispatch_core::enc::b64;
     use pubky_dispatch_core::http::{ResponseParts, header, not_hosted_current, sign_response};
     use pubky_dispatch_core::keys::IdentityKey;
