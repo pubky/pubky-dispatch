@@ -445,7 +445,7 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
 | `departed/<app_id>` | another own app's departure verified in the chain, and its time | |
 | `join` | the join step: the registration batch while it is owed. It ends with its answer, or in the commit that follows a later generation, whose registration replaces it (Dispatch spec 12.5 step 4, 12.6 step 1) | |
 | `pending/effect` | a received message's effect batch and its outcome writes, the keys of the processed pairs its step forgets (`forget`) among them, with the deadlines of the claims it writes, and the opened entry, to store it locally if the batch outlives the batch ID window; its local writes are kept in base64 (`kept_local`) | yes |
-| `pending/record` | an `app.put` batch | |
+| `pending/record` | the `app.put` batch of a record no service has accepted yet: deleted in the commit that notes that record as accepted (`record/accepted`), whichever batch carried it, or that takes a later record of the app in its place, and signed again in the commit that follows a later generation. A registration there carries the record too; refused, it leaves this batch to the next read | |
 | `pending/publish` | a publication is owed, for an app that publishes its record: written with `record/accepted`, and by a check that found the Homeserver copy missing or different when the repair's write failed, or when the copy is missing on an app whose devices share its keys and the call hasn't shown the app current (written back only once the Dispatch has: in a read, after its feed, or right after the Dispatch accepts the app's `app.put`); gone once the Homeserver copy is the newest accepted record, or a later one of the app's, which is never written over. While it is held every read tries the publication once, without waiting out `PUBLISHED_CHECK_MS`: right after a delivery the Dispatch accepted at the read's start, or else after its feed, once the feed shows the app current; a read whose owed listing waits for a key reads no feed, and publishes as a call outside a read does. A check counts against the interval only once what it found is committed | |
 | `record/accepted` | the newest record the Dispatch accepted from the app, the one a publication writes: written in the commit that records an accepted `app.put` (a delivery, the join's registration, a re-registration at a new service), and never from a refused one. A `409 conflict` naming no record is an acceptance only when the Dispatch's directory shows it holds the very record; one whose directory shows a later record of the app, another device's, drops `pending/record` as superseded and, when the later record carries the certificate the app presents, takes it here and as `record`, in the same commit: the app's next record builds on it, so the dropped body is never signed again. One carrying a renewal another device took that the newest `identity.json` lists is first taken with that certificate, as after a restore, and then so; one under any other certificate, which only a faulty Dispatch shows, is never taken: `pending/record` is dropped alone. A backup carries it apart from `record`, which may hold a record whose `app.put` was refused or never answered, and a restore takes it from there, never from `record` (none from a backup without it); the record held then goes to the Dispatch only with the next change, signed anew, and is never published before the Dispatch accepts it. A provider loss deletes it until the new service accepts the re-registration | |
 | `alarm` | the alarm that stopped the app, deleted in the commit that follows a later generation | |
@@ -776,8 +776,8 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   service), `Switched` (`meta`, the cursor's generation, the chain view and the
   re-registration batch, in one commit), `Registered`; then `mv` goes. The old feed is read
   by its pages' `next`, apart from the verified chain position. Of the batches signed for
-  the old generation, `pending/record` and a pending receive key registration go at the
-  switch, since the record and the newest key go in the re-registration. A kept
+  the old generation, a pending receive key registration goes at the switch, since the
+  newest key goes in the re-registration; `pending/record` is signed again. A kept
   `pending/effect` or `opq/<batch_id>` whose batch ID the old chain holds was applied: its
   outcome commits at the switch. Otherwise the effect goes, and its entry is read again;
   a kept `opq/` batch is signed again for the new generation, its bytes under a new wire
@@ -800,7 +800,9 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   view as at a move (a kept batch holding an `attempt` goes instead of being signed
   again), `restore.reconcile` on, and `loss`. Each step then commits as done; the
   protocol's re-send writes commit with their step, once. A registration another device
-  of the app made first is adopted, and the record then goes alone. A protocol that answers
+  of the app made first is adopted, and the record then goes alone. `pending/record` is
+  signed again at the start, as at a move, and settles a record refused for a later one of
+  another device. A protocol that answers
   the re-send step with an error leaves the loss at that step, to be asked again.
 - **`gone`** stops every read; `push` goes with it. It is kept only once the newest verified
   own `identity.json` removes the app or doesn't list it, a `403 not_current` came while it

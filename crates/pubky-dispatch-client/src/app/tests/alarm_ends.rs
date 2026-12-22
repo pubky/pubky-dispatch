@@ -7,10 +7,12 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
-    AppRecord, IDENTITY_PATH, ReceiveKeyBody, ReceiveKeyRecord, RemovedApp, RenewedCert,
+    AppRecord, AppRecordBody, IDENTITY_PATH, ReceiveKeyBody, ReceiveKeyRecord, RemovedApp,
+    RenewedCert,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
+use serde_json::Map;
 
 use super::moves::{
     LossProtocol, NEXT, Router, freeze_for, has, join, join_on, load_loss, lost_world,
@@ -20,7 +22,8 @@ use super::*;
 use crate::app::provider::{MoveRecord, MoveStep, keys};
 use crate::app::state::{JoinStep, key};
 use crate::app::{
-    Alarm, AppError, AppEvent, IdentityRefresh, ProviderStatus, Refusal, UserConfirmed,
+    Alarm, AppError, AppEvent, DeviceKeys, HeldKeyOut, IdentityRefresh, ProviderStatus, Refusal,
+    UserConfirmed,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault, Item};
@@ -558,16 +561,11 @@ async fn test_alarm_stopped_app_takes_a_renewal_where_it_goes_on() {
 
 /// The signer renews the certificate of `app`, which keeps the renewal it reads and stops
 /// before a document lists it. That document closes the earlier certificate's window.
-async fn stop_before_a_renewal(w: &World, app: &mut App) -> AppCert {
+async fn stop_before_a_renewal(w: &World, app: &mut App, scopes: &[&str]) -> AppCert {
     let me = app.app_id();
     let old = app.cert().hash();
     w.clock.advance_ms(1000);
-    let renewed = cert_for(
-        &w.alice,
-        &app_keys("wallet"),
-        w.clock.now_ms(),
-        &["sample-a"],
-    );
+    let renewed = cert_for(&w.alice, &app_keys("wallet"), w.clock.now_ms(), scopes);
     w.dispatch
         .signer_op(OpKind::CertPut {
             target_app_id: me,
@@ -607,7 +605,7 @@ async fn test_alarm_renewal_goes_with_the_next_registration() {
             let mut app = join(&w, &router).await;
             app.set_multi_device(devices).await.unwrap();
             let me = app.app_id();
-            let renewed = stop_before_a_renewal(&w, &mut app).await;
+            let renewed = stop_before_a_renewal(&w, &mut app, &["sample-a"]).await;
             assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
             if reloaded {
                 app = reload(&w, &router).await;
@@ -642,6 +640,227 @@ async fn test_alarm_renewal_goes_with_the_next_registration() {
             );
         }
     }
+}
+
+/// The scopes of an app whose renewal can remove one and leave it its messages.
+const TWO_SCOPES: [&str; 2] = ["sample-a", "sample-c"];
+
+async fn join_with_two_scopes(w: &World, router: &Router) -> App {
+    App::join(
+        router.env(w, Arc::clone(&w.store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        w.approve(&app_keys("wallet"), &TWO_SCOPES),
+    )
+    .await
+    .unwrap()
+}
+
+/// Another device of the app, which shares its keys with this one.
+struct OtherDevice {
+    key: ReceiveKey,
+}
+
+impl OtherDevice {
+    /// It makes the receive key after `app`'s first and shares the key's `kid`.
+    async fn of(app: &mut App) -> Self {
+        app.set_multi_device(true).await.unwrap();
+        let key = ReceiveKey::generate(1).unwrap();
+        let known = vec![(pubky_dispatch_core::enc::b64(&key.kid), 1)];
+        app.take_device_keys(DeviceKeys {
+            receive_keys: Vec::new(),
+            known,
+            rotation_ms: 0,
+        })
+        .await
+        .unwrap();
+        Self { key }
+    }
+
+    fn record(&self, cert: &AppCert) -> SignedDoc {
+        let body = ReceiveKeyBody::new(cert, &self.key);
+        let record = ReceiveKeyRecord::sign(&app_keys("wallet"), cert, body).unwrap();
+        record.signed().clone()
+    }
+
+    /// It registers its key at `service`, with a record of its own under `cert` first where
+    /// the service holds none.
+    fn register(&self, w: &World, service: &ScriptedDispatch, cert: &AppCert) {
+        if service.app(&cert.app_id()).record.is_none() {
+            self.put_record(w, service, cert);
+        }
+        let record = self.record(cert);
+        service
+            .app_op(&app_keys("wallet"), OpKind::ReceiveKeyPut { record })
+            .unwrap();
+    }
+
+    /// It delivers a record of its own under `cert`, dated now.
+    fn put_record(&self, w: &World, service: &ScriptedDispatch, cert: &AppCert) {
+        let body = AppRecordBody::new(cert, Vec::new(), w.clock.now_ms());
+        let record = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+        let record = record.signed().clone();
+        service
+            .app_op(&app_keys("wallet"), OpKind::AppPut { record })
+            .unwrap();
+    }
+
+    /// It shares the key itself.
+    async fn share(&self, app: &mut App) {
+        let record = self.record(app.cert());
+        app.take_device_keys(DeviceKeys {
+            receive_keys: vec![HeldKeyOut {
+                key: self.key.clone(),
+                record,
+            }],
+            known: Vec::new(),
+            rotation_ms: 0,
+        })
+        .await
+        .unwrap();
+    }
+}
+
+/// The record `service` holds for `app` is the one the app holds, and none is left to send.
+fn assert_delivered(app: &App, service: &ScriptedDispatch, case: &str) {
+    let held = service.app(&app.app_id()).record;
+    assert_eq!(held.as_ref(), Some(app.record()), "{case}");
+    assert!(app.state.pending_record.is_none(), "{case}");
+}
+
+/// A service that refuses the registration for its receive key took nothing of it, the
+/// record for the renewal neither: that one is still sent, and the app reads on. The key is
+/// refused when the renewal removed a scope, which cut the key off, and when another device
+/// of the app registered the next one.
+#[tokio::test]
+async fn test_alarm_renewal_outlasts_a_refused_registration() {
+    for next in [Next::Loss, Next::Move, Next::NewKey] {
+        for (rotated, reloaded) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{next:?}, rotated {rotated}, reloaded {reloaded}");
+            let w = World::new();
+            let router = Router::of(&w);
+            let mut app = join_with_two_scopes(&w, &router).await;
+            let me = app.app_id();
+            let other = match rotated {
+                true => Some(OtherDevice::of(&mut app).await),
+                false => None,
+            };
+            let scopes = if rotated {
+                &TWO_SCOPES[..]
+            } else {
+                &TWO_SCOPES[..1]
+            };
+            let renewed = stop_before_a_renewal(&w, &mut app, scopes).await;
+            if reloaded {
+                app = reload(&w, &router).await;
+            }
+            let service = next.follow(&w, &router);
+            if let Some(other) = &other {
+                other.register(&w, &service, &renewed);
+            }
+            for _ in 0..2 {
+                app.receive(None).await.expect(&case);
+            }
+            assert_eq!(app.alarm(), None, "{case}");
+            assert_eq!(app.cert().hash(), renewed.hash(), "{case}");
+            assert_delivered(&app, &service, &case);
+            app = reload(&w, &router).await;
+            if let Some(other) = &other {
+                other.share(&mut app).await;
+            }
+            let seq = note_at(&w, &service, me, "after");
+            let report = app.receive(None).await.expect(&case);
+            assert_eq!(received(&report.events), vec![seq], "{case}");
+        }
+    }
+}
+
+/// A change of the app's record not delivered yet goes on to the next service, also when
+/// that one refuses the registration for the receive key. A service that recovers from a
+/// loss holds the other device's record, which stays: the change is held aside for its
+/// protocol.
+#[tokio::test]
+async fn test_kept_record_change_outlasts_a_refused_registration() {
+    for next in [Next::Loss, Next::Move, Next::NewKey] {
+        for reloaded in [false, true] {
+            let case = format!("{next:?}, reloaded {reloaded}");
+            let w = World::new();
+            let router = Router::of(&w);
+            let mut app = join(&w, &router).await;
+            let cert = app.cert().clone();
+            let other = OtherDevice::of(&mut app).await;
+            w.clock.advance_ms(1000);
+            w.dispatch.fail_next(Fault::Unanswered {
+                path: "/ops".into(),
+                after: 0,
+            });
+            let change = change_unsent(&mut app).await;
+            w.clock.advance_ms(1000);
+            let service = next.follow(&w, &router);
+            other.register(&w, &service, &cert);
+            app.refresh_identity().await.unwrap();
+            if reloaded {
+                app = reload(&w, &router).await;
+            }
+            for _ in 0..2 {
+                app.receive(None).await.expect(&case);
+            }
+            assert_delivered(&app, &service, &case);
+            assert_change_kept(&mut app, change, matches!(next, Next::Loss), &case).await;
+        }
+    }
+}
+
+/// The app's protocol changes its member, in a record that can't be delivered now.
+async fn change_unsent(app: &mut App) -> Map<String, Value> {
+    let change = json!({ "a": 1 }).as_object().unwrap().clone();
+    app.set_protocol_member("sample", Some(change.clone()), None)
+        .await
+        .unwrap_err();
+    assert!(app.state.pending_record.is_some());
+    change
+}
+
+/// `change` is in the app's record, or, `aside`, held aside for its protocol.
+async fn assert_change_kept(app: &mut App, change: Map<String, Value>, aside: bool, case: &str) {
+    let record = AppRecord::verify(app.record(), &app.identity()).unwrap();
+    let held = app.held_record_edit("sample").await.unwrap();
+    let held = held.map(|edit| edit.member);
+    if aside {
+        assert_eq!(record.body().protocol("sample"), None, "{case}");
+        assert_eq!(held, Some(Some(change)), "{case}");
+    } else {
+        assert_eq!(record.body().protocol("sample"), Some(&change), "{case}");
+        assert_eq!(held, None, "{case}");
+    }
+}
+
+/// The registration after a loss is applied and its answer lost. A change made since goes in
+/// the next try, which another device's later record refuses: only the first try's record
+/// was taken, so the change is still the app's to deliver.
+#[tokio::test]
+async fn test_kept_record_change_outlasts_a_registration_answered_before() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let cert = app.cert().clone();
+    let other = OtherDevice::of(&mut app).await;
+    let service = Next::Loss.follow(&w, &router);
+    app.refresh_identity().await.unwrap();
+    service.fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    app.receive(None).await.unwrap_err();
+    assert!(service.app(&app.app_id()).record.is_some());
+    w.clock.advance_ms(1000);
+    let change = change_unsent(&mut app).await;
+    w.clock.advance_ms(1000);
+    other.put_record(&w, &service, &cert);
+    for _ in 0..2 {
+        app.receive(None).await.unwrap();
+    }
+    assert_delivered(&app, &service, "");
+    assert_change_kept(&mut app, change, true, "").await;
 }
 
 /// An app whose first registration alice's service didn't answer, applied there or not,

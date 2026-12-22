@@ -115,12 +115,12 @@ impl App {
     }
 
     /// The kept renewal taken before the app registers at the service it follows, whose
-    /// registration delivers the record built for it. Returns whether it was taken.
-    pub(super) async fn take_renewal_to_register(&mut self) -> Result<bool, AppError> {
-        let Some(renewal) = self.state.renewal.clone() else {
-            return Ok(false);
-        };
-        self.take_if_listed(renewal.cert, renewal.at).await
+    /// registration carries the record built for it.
+    pub(super) async fn take_renewal_to_register(&mut self) -> Result<(), AppError> {
+        if let Some(renewal) = self.state.renewal.clone() {
+            self.take_if_listed(renewal.cert, renewal.at).await?;
+        }
+        Ok(())
     }
 
     /// Take `renewal` once the own `identity.json` lists it, with a record built for it and
@@ -952,10 +952,8 @@ impl App {
         }
         let delivered = delivered_record(&batch)?;
         let mut tx = self.tx()?;
-        tx.delete(key::PENDING_RECORD)?;
         tx.put(key::CURSOR, &self.state.cursor)?;
         self.note_accepted(&delivered, &mut tx)?;
-        self.state.pending_record = None;
         self.commit(tx).await?;
         self.took_accepted(delivered);
         Ok(true)

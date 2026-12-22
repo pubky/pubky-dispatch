@@ -1454,9 +1454,7 @@ impl App {
         // A deletion of an earlier generation waits for no later write of its own: the
         // holds end here (Dispatch spec 10.3).
         self.end_earlier_put_backs(&mut tx).await?;
-        if self.state.pending_record.take().is_some() {
-            tx.delete(key::PENDING_RECORD)?;
-        }
+        self.keep_delivery_signed_again(&mut tx)?;
         // The next service imported the record the old one accepted, so it stays the newest
         // accepted until the re-registration's answer (Dispatch spec 4.2, 12.5).
         // A loss followed before, its kept batch unanswered, goes on at this generation.
@@ -1709,15 +1707,9 @@ impl App {
             return Ok(Registering::NotHere);
         }
         // A kept renewal the document followed lists: a record under the earlier certificate
-        // is refused there (Dispatch wire 6.2). The registration delivers the one built for
+        // is refused there (Dispatch wire 6.2). The registration carries the one built for
         // it, since nothing goes before it (Dispatch spec 12.6 step 3).
-        if Box::pin(self.take_renewal_to_register()).await?
-            && self.state.pending_record.take().is_some()
-        {
-            let mut tx = self.tx()?;
-            tx.delete(key::PENDING_RECORD)?;
-            self.commit(tx).await?;
-        }
+        Box::pin(self.take_renewal_to_register()).await?;
         // Signed again whenever its `app.put` isn't the record held: after a read took
         // another, or after a restart that came before the batch signed for it was kept.
         // Once it carries the record held, the same bytes go at every try.
@@ -1854,8 +1846,9 @@ impl App {
                 submitted.proofs
             }
             // A registration the service refuses as it stands, an older own key current
-            // there included, is reported; the app reads on with what the service holds. An
-            // app with no feed yet asks the directory again first, at the next call.
+            // there included, is reported; the app reads on with what the service holds, and
+            // the read delivers a record still kept. An app with no feed yet asks the
+            // directory again first, at the next call.
             Err(AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::Conflict,
                 ..

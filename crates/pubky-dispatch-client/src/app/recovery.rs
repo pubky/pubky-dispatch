@@ -640,9 +640,7 @@ impl App {
         tx.delete_prefix(super::uploaded::DIVERGENT_PREFIX)?;
         // Entries stored locally stay as they are: their local IDs, not the `seq`s they
         // were read at, key them, so nothing of them is written again here.
-        if self.state.pending_record.take().is_some() {
-            tx.delete(key::PENDING_RECORD)?;
-        }
+        self.keep_delivery_signed_again(&mut tx)?;
         // What the old service accepted counts for nothing at the new one: the record the
         // new service accepts at the re-registration is the one published from then on
         // (Dispatch spec 4.2).
@@ -905,7 +903,9 @@ impl App {
     /// A `409 conflict` names the key registered there (Dispatch spec 3.6): this very key is
     /// a registration answered before. Another device's key is adopted: this device drops
     /// its own, and its record goes alone, signed once and kept, since the conflict applied
-    /// nothing. A key no device of the app made is a compromise: the app stops and leaves.
+    /// nothing. A conflict on the record itself accepted none: the service holds a later one,
+    /// and a delivery still kept is settled by the read ([`App::deliver_pending_record`]). A
+    /// key no device of the app made is a compromise: the app stops and leaves.
     async fn loss_register(&mut self, loss: &mut LossRecord) -> Result<(), AppError> {
         // The record the new service accepted, if it did: the batch applied, now or at an
         // earlier try whose answer was lost (Dispatch spec 4.2).
@@ -934,7 +934,8 @@ impl App {
             let named = self.conflict_receive_key(&current).await?;
             let ours = self.state.receive_keys.get(&loss.key_n).map(|h| h.key.kid);
             if Some(named.kid()) == ours {
-                break (Vec::new(), Some(carried));
+                let refused = current.get("record").is_some();
+                break (Vec::new(), (!refused).then_some(carried));
             }
             self.registered_elsewhere(loss.key_n, &named).await?;
             loss.key_n = named.n();
