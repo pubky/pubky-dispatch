@@ -3235,7 +3235,9 @@ impl Signer {
     /// Commit `state` with `alert`, the rollback or equivocation alarm that `shown`, the
     /// verified copy found, or none, raises, and return the alarm. The flow ends: the signer
     /// doesn't build on what it saw. An erasure in progress is kept
-    /// ([`Signer::erasure_kept`]). Every such alarm goes through here, so the removals the
+    /// ([`Signer::erasure_kept`]), and so is the enrollment of a provider loss the user
+    /// declared, which goes on while an alarm is held (Dispatch spec 12.6 step 1), so a crash
+    /// after this commit doesn't end it. Every such alarm goes through here, so the removals the
     /// copy shows are kept in the same commit: it may be gone at the next read (Dispatch spec
     /// 12.8).
     async fn alarm(
@@ -3252,7 +3254,11 @@ impl Signer {
         if let Some(Flow::Renew { doc, .. } | Flow::Deliver { doc, .. }) = &self.flow {
             self.note_refused_renewals(&mut state, doc)?;
         }
-        self.commit(state, self.erasure_kept()).await?;
+        let kept = match &self.flow {
+            Some(Flow::Recover { .. }) => self.flow.clone(),
+            _ => self.erasure_kept(),
+        };
+        self.commit(state, kept).await?;
         Ok(SignerError::Alarm(alert))
     }
 

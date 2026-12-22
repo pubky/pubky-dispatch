@@ -727,30 +727,45 @@ impl Signer {
 
     /// Replace the recovery's enrollment `signed`, which its service just answered as
     /// expired, by a new one for the same account, kept before it is sent (Dispatch account
-    /// binding 3). Only a fresh observation of what the user's declaration selected allows
-    /// it, `old`: under the same key and store, with the same association and creation and no
-    /// erasure completed since, at a service time that shows the old one expired. The old
-    /// enrollment was then never applied and can't be any more. `None` where the observation
-    /// shows anything else: the enrollment stays as it is, and the user declares the loss
-    /// again.
+    /// binding 3). Only one that carries an observation expires, a creation or the takeover of
+    /// a mark: one for an existing account can still be applied, whatever the answer says.
+    /// Only a fresh observation of what the user's declaration selected allows it, `old`:
+    /// under the same key and store, with the same association and creation and no erasure
+    /// completed since, at a service time that shows the old one expired. The old enrollment
+    /// was then never applied and can't be any more. `None` where the observation shows
+    /// anything else: the enrollment stays as it is, and the user declares the loss again.
+    ///
+    /// # Errors
+    ///
+    /// Where the declaration went by the Homeserver's `identity.json`, that copy must still
+    /// allow it ([`Signer::check_homeserver_copy`]): it is gone once another install erased the
+    /// identity, and nothing is signed for it then.
     async fn renew_expired_recovery(
         &mut self,
         origin: &str,
         old: &AccountObservation,
         signed: &SignedDoc,
     ) -> Result<Option<SignedDoc>> {
+        let expired = Enrollment::verify(signed, &self.state.identity, origin)
+            .map_err(SignerError::StoredData)?;
+        if expired.observation().is_none() {
+            return Ok(None);
+        }
         let old = old.body();
         let observation = self.discovery(origin, Some(old.service_key)).await??;
         let now = observation.body();
+        // The service forgets an erasure after a while, so none is no later one.
         let same = now.store_id == old.store_id
             && now.association == old.association
             && now.created == old.created
-            && now.erased_at <= old.erased_at;
+            && now.erased_at.is_none_or(|at| Some(at) == old.erased_at);
         if !same || now.observed_at < old.expires_at {
             return Ok(None);
         }
-        let expired = Enrollment::verify(signed, &self.state.identity, origin)
-            .map_err(SignerError::StoredData)?;
+        if !self.state.homeserver_copy_waived {
+            let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
+            self.check_homeserver_copy(&newest, false).await?;
+        }
         let policy = expired.body().policy;
         let revoked_apps = expired.revoked_apps().to_vec();
         self.keep_recovery_enrollment(origin, random_bytes()?, policy, revoked_apps, &observation)
