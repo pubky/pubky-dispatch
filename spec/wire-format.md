@@ -937,6 +937,13 @@ rules below. When the check passes, post
 the saved bytes, including the original nonce, refreshing every piece on its original
 channel within a new window. Never derive a nonce from the secret.
 
+The user's consent stands for at most one hour from the moment they gave it, across a
+restart too. After that, abandon a request that is still pending: neither post nor grant it.
+A user who approves the same request again while it is pending continues that one delivery,
+with the saved box. The hour then starts again, and the paths declined are the later ones.
+A request whose grant was attempted is not delivered or granted again within that hour,
+even when the user approves it again.
+
 Only after successful companion delivery, issue exactly the approved capabilities in
 request order, omitting declined paths. If signer state can change during upload, check
 release again before granting. Durably record the attempt first. Never automatically
