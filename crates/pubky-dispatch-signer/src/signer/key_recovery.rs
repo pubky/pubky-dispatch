@@ -1106,6 +1106,9 @@ impl Signer {
             Some(&plan.copy),
             true,
         )?;
+        if !local.signed_here(&plan.copy) {
+            state.install = random_bytes()?;
+        }
         if let Some(alert) = changed {
             state.alert(alert);
         }
@@ -1387,6 +1390,13 @@ impl Signer {
             backup_hash,
             published,
         })
+    }
+
+    /// Whether the Homeserver shows a version of the identity: an `identity.json` the identity
+    /// key signed, or a signer backup that opens.
+    pub(super) async fn homeserver_shows_a_version(&self) -> Result<bool> {
+        let found = self.read_published().await?;
+        Ok(found.published.is_some() || matches!(found.opened, Some(Some(_))))
     }
 
     /// What becomes of each app `copy` lists, and what the recovery takes, with `docs` every
@@ -2298,7 +2308,7 @@ impl Signer {
                 let kept = &found.kept;
                 let mut state = SignerState::new(kept.identity, kept.install);
                 state.alerts = restored_alerts(kept);
-                // The same install: its alerts keep their numbers, and its counter goes on.
+                // The records it replaces: its alerts keep their numbers, and its counter goes on.
                 state.number_alerts(kept);
                 state.tombstones.clone_from(&plan.survey.revoked);
                 state.cleanup.clone_from(&kept.cleanup);

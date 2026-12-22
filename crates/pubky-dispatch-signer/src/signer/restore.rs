@@ -36,6 +36,7 @@
 use pubky_dispatch_client::client::answers::AppsAnswer;
 use pubky_dispatch_client::store::OwnedStoreHandle;
 use pubky_dispatch_client::{ClientError, StoreError};
+use pubky_dispatch_core::enc::random_bytes;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
@@ -257,6 +258,16 @@ impl RestoreLocal {
         Ok(Self::from_state(Some(state), &identity))
     }
 
+    /// Whether these records show that their install signed `doc` itself. A newer version of
+    /// its own that they don't account for is another copy's of it.
+    pub(super) fn signed_here(&self, doc: &IdentityDoc) -> bool {
+        self.state.as_ref().is_some_and(|state| {
+            state.records_behind.is_none()
+                && doc.body().signer == state.install
+                && doc.version() <= state.signed_through
+        })
+    }
+
     pub(super) fn unusable(records: state::ReadRecords, identity: &[u8; 32]) -> Result<Self> {
         let local = Self::unusable_for_backup(records, identity)?;
         if local.pending_delivery.is_some() || local.repair_on_install.is_some() {
@@ -395,17 +406,26 @@ impl RestoreLocal {
 /// `Ok` where `error` shows records that don't read or verify; else `error` itself, such as a
 /// read the store failed, which says nothing about them.
 pub(super) fn local_damage(error: SignerError) -> Result<()> {
-    match error {
-        SignerError::StoredData(_)
-        | SignerError::Records(
-            RecordsFault::Undecodable { .. }
-            | RecordsFault::InvalidHeader
-            | RecordsFault::OtherIdentity
-            | RecordsFault::Incomplete
-            | RecordsFault::Damaged(_),
-        ) => Ok(()),
-        other => Err(other),
+    if is_local_damage(&error) {
+        Ok(())
+    } else {
+        Err(error)
     }
+}
+
+/// Whether `error` shows records that don't read or verify.
+pub(super) fn is_local_damage(error: &SignerError) -> bool {
+    matches!(
+        error,
+        SignerError::StoredData(_)
+            | SignerError::Records(
+                RecordsFault::Undecodable { .. }
+                    | RecordsFault::InvalidHeader
+                    | RecordsFault::OtherIdentity
+                    | RecordsFault::Incomplete
+                    | RecordsFault::Damaged(_),
+            )
+    )
 }
 
 pub(super) fn restored_alerts(state: &SignerState) -> Vec<Alert> {
@@ -1068,7 +1088,7 @@ impl Signer {
         store: OwnedStoreHandle,
     ) -> Result<Self> {
         let identity = keyring.public_key();
-        let install = pubky_dispatch_core::enc::random_bytes::<16>()?;
+        let install = random_bytes()?;
         Ok(Self {
             store,
             env,
@@ -1092,8 +1112,11 @@ impl Signer {
     /// declared again ([`crate::SignerStatus::Recovering`],
     /// [`crate::SignerStatus::RecoveryRefused`]).
     ///
-    /// The user starts it, also where the records are only behind: two copies of one install
-    /// that restored by themselves would take the role from each other in turns.
+    /// Unless these records show that this install signed the version restored itself, as in a
+    /// recovery in progress, it gets a new signer ID ([`Signer::install_id`]), which the host
+    /// saves in the app's own backup. So another copy of this install, as one put back from a
+    /// device backup, finds another install named and stops, and the two never take the role
+    /// from each other in turns.
     ///
     /// # Errors
     ///
@@ -1281,6 +1304,9 @@ impl Signer {
             held.as_ref(),
             true,
         )?;
+        if local.as_ref().is_some_and(|local| !local.signed_here(&doc)) {
+            state.install = random_bytes()?;
+        }
         state.backed_up = backed_up;
         // The backup's version goes first, built on the Dispatch's copy: each app it removes
         // that this copy lists is revoked there before that version is delivered, whatever
@@ -1668,7 +1694,7 @@ impl Signer {
         let mut state = SignerState::new(self.state.identity, self.state.install);
         state.signed_through = self.state.signed_through.max(doc.version());
         state.alerts = restored_alerts(&self.state);
-        // The same install: its alerts keep their numbers, and its counter goes on.
+        // The records it replaces: its alerts keep their numbers, and its counter goes on.
         state.number_alerts(&self.state);
         state.service = Some(service);
         state.certs = view.certs.iter().map(|c| c.signed().clone()).collect();

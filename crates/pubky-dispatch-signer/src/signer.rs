@@ -271,45 +271,61 @@ impl Signer {
     /// (Dispatch spec 4.3, account binding 2-3). Nothing is sent: [`Signer::resume`] enrolls,
     /// delivers the first `identity.json` and publishes it.
     ///
+    /// Records that don't read or verify are replaced where nothing shows a version of the
+    /// identity, neither what still reads of them nor the Homeserver: there is nothing to
+    /// restore from, and whoever holds the key goes on with the set-up (Dispatch spec 12.8).
+    ///
     /// # Errors
     ///
-    /// [`Refusal::AlreadySetUp`] when the store holds signer records for this identity,
-    /// [`SignerError::InvalidData`] for an origin that isn't a Dispatch origin, or a key, store
-    /// or random generator failure.
+    /// [`Refusal::AlreadySetUp`] when the store holds signer records for this identity; the
+    /// error [`Signer::open`] gives for records that don't read or verify, when something
+    /// shows a version, which [`Signer::restore_own`] and [`Signer::take_over_signing`] restore
+    /// from; [`SignerError::InvalidData`] for an origin that isn't a Dispatch origin; or a key,
+    /// store, Homeserver or random generator failure.
     pub async fn create(env: SignerEnv, keyring: IdentityKeyring, origin: &str) -> Result<Self> {
-        let identity = keyring.public_key();
-        let mut store = env
-            .store
-            .acquire(&state::signer_namespace(&identity))
-            .await?;
-        if state::set_up(&store, &identity).await? {
-            return Err(Refusal::AlreadySetUp.into());
-        }
-        let install = random_bytes::<16>()?;
-        let policy = IdentityPolicy::default();
-        let mut state = SignerState::new(identity, install);
         if !pubky_dispatch_core::records::is_origin(origin) {
             return Err(
                 pubky_dispatch_core::Error::Invalid("invalid Dispatch origin".into()).into(),
             );
         }
+        let identity = keyring.public_key();
+        let store = env
+            .store
+            .acquire(&state::signer_namespace(&identity))
+            .await?;
+        let set_up = state::set_up(&store, &identity).await;
+        let mut signer = Self::restore_target(env, keyring, store)?;
+        match set_up {
+            Ok(false) => {}
+            Ok(true) => return Err(Refusal::AlreadySetUp.into()),
+            Err(error) if signer.nothing_to_restore(&error).await? => {}
+            Err(error) => return Err(error),
+        }
         let flow = Flow::Enroll {
             origin: origin.to_owned(),
             nonce: random_bytes()?,
             enrollment: None,
-            policy,
+            policy: IdentityPolicy::default(),
         };
-        state::save(&mut store, &mut state, Some(&flow)).await?;
-        Ok(Self {
-            store,
-            env,
-            keyring,
-            state,
-            flow: Some(flow),
-            unsure: false,
-            left: RunDue::default(),
-            run: Arc::default(),
-        })
+        state::save(&mut signer.store, &mut signer.state, Some(&flow)).await?;
+        signer.flow = Some(flow);
+        Ok(signer)
+    }
+
+    /// Whether a new set-up may replace the records this store holds, which don't read or
+    /// verify as `damage` says: neither what still reads of them nor the Homeserver shows a
+    /// version of the identity. `false` for any other error, such as a read the store failed.
+    async fn nothing_to_restore(&self, damage: &SignerError) -> Result<bool> {
+        if !restore::is_local_damage(damage) {
+            return Ok(false);
+        }
+        let records = state::read(&self.store, &self.state.identity).await?;
+        let never_signed = !matches!(&records.state, Ok(Some(state)) if !state.before_first_version())
+            && matches!(
+                &records.flow,
+                Err(_) | Ok(None | Some(Flow::Enroll { .. } | Flow::FirstAccountPresent { .. }))
+            );
+        Ok(never_signed && !self.homeserver_shows_a_version().await?)
     }
 
     /// The signer whose records the store holds for the identity `keyring` holds the key of.

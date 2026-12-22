@@ -573,8 +573,13 @@ pub(crate) mod tests {
                 .unwrap();
             let theirs = other.identity_doc().await.unwrap().unwrap();
             stopped(&old, &other).await;
+            let before = old.install_id().unwrap();
             let version = old.restore(CONFIRMED).await.unwrap();
             assert!(version.version > theirs.version);
+            // The open signer answers the ID the restore gave it.
+            let install = old.install_id().unwrap();
+            assert_ne!(install, before);
+            assert_ne!(install, other.install_id().unwrap());
             assert_eq!(old.status().unwrap(), SignerStatus::Signing);
             assert_eq!(
                 old.identity_doc().await.unwrap().unwrap().version,

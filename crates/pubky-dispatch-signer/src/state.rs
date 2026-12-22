@@ -312,7 +312,8 @@ pub(crate) struct SignerState {
     pub(crate) v: u32,
     /// The identity.
     pub(crate) identity: [u8; 32],
-    /// This install's signer ID, picked at random when it first signs (Dispatch spec 4.3).
+    /// This install's signer ID, picked at random when it first signs, and anew at a restore
+    /// of a version it didn't sign itself (Dispatch spec 4.3, 12.8).
     pub(crate) install: [u8; 16],
     /// The Dispatch, once the enrollment is answered.
     pub(crate) service: Option<Service>,

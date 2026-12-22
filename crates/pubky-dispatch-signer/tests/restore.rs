@@ -83,7 +83,7 @@ async fn restored(world: &World) -> Result<Signer, SignerError> {
 async fn test_restore_in_place_clears_records_behind() {
     // The Dispatch and the backup hold this install's own version 9, at data epoch 2, and the
     // records are at version 1. The restore takes the backup's records and signs version 10
-    // as this install, so signing goes on.
+    // under a new signer ID, so signing goes on here and nowhere else.
     let world = World::new();
     let (signer, memory) = world.enrolled().await;
     let first = signer.identity_doc().unwrap().unwrap();
@@ -100,7 +100,8 @@ async fn test_restore_in_place_clears_records_behind() {
     let ten = signer.restore(confirmed()).await.unwrap();
     assert_eq!(ten.version(), 10);
     assert_eq!(ten.data_epoch(), 2);
-    assert_eq!(ten.body().signer, install);
+    assert_eq!(ten.body().signer, signer.install_id());
+    assert_ne!(signer.install_id(), install);
     assert_eq!(signer.status(), SignerStatus::Signing);
     assert!(
         !signer
@@ -3844,6 +3845,9 @@ async fn at_the_size_edge(world: &World, other: bool) -> (Arc<MemoryStore>, Iden
         SIGNER_BACKUP_PATH,
         backup_after(world, &full, base.hash(), &[&a]),
     );
+    if !other {
+        hold_as_own(world, &memory, &full, Some(base.hash()));
+    }
     (memory, full, b_id)
 }
 
@@ -4138,6 +4142,7 @@ async fn test_restore_refusal_of_its_own_version_waits_for_the_dispatch_read_bef
         let (nine, backup) = own_newer(&world, &first, 9);
         world.dispatch.deliver_identity(&nine).unwrap();
         world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+        hold_as_own(&world, &memory, &nine, None);
         let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
             .await
             .unwrap();

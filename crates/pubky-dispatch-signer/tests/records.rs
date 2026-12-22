@@ -13,10 +13,10 @@ use pubky_dispatch_client::store::{
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router, ScriptedDispatch};
 use pubky_dispatch_core::enc::{b64, unb64};
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::AppRequestStep;
+use pubky_dispatch_core::records::{AppRequestStep, IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{
     CertChange, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal, Signer, SignerError,
-    SignerRecord, UserConfirmed,
+    SignerRecord, SignerStatus, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -192,12 +192,6 @@ async fn test_records_flow_without_state_is_not_an_empty_install() {
         expected
     );
     assert_eq!(
-        Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
-            .await
-            .unwrap_err(),
-        expected
-    );
-    assert_eq!(
         Signer::restore_new(
             world.env(store.clone()),
             world.keyring(),
@@ -214,6 +208,94 @@ async fn test_records_flow_without_state_is_not_an_empty_install() {
         .await
         .unwrap();
     signer.resume().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_records_damaged_before_the_first_version_are_set_up_anew() {
+    // The first set-up stopped before its creation was signed, or once it was signed and not
+    // answered. Whatever of its records no longer reads, the holder of the key sets the
+    // identity up again on the same store (Dispatch spec 12.8).
+    for signed in [false, true] {
+        for damaged in ["state", "flow", "both", "no state", "origin"] {
+            let label = format!("signed {signed}, {damaged}");
+            let world = World::new();
+            let store = Arc::new(MemoryStore::new());
+            let set_up =
+                || Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN);
+            let mut signer = set_up().await.unwrap();
+            if signed {
+                world.dispatch.fail_next(Fault::Unreachable {
+                    path: "/v1/enroll".into(),
+                    after: 0,
+                });
+                signer.resume().await.unwrap_err();
+            }
+            drop(signer);
+            assert_eq!(set_up().await.unwrap_err(), Refusal::AlreadySetUp.into());
+            let mut records = snapshot(&world, &store);
+            if damaged == "origin" {
+                records = change(&records, b"flow", |flow| {
+                    flow["Enroll"]["origin"] = "unreadable".into()
+                });
+            }
+            if damaged == "no state" {
+                records.retain(|(key, _)| key != b"state");
+            }
+            for (key, value) in &mut records {
+                if damaged == "both" || damaged.as_bytes() == key {
+                    *value = b"{".to_vec();
+                }
+            }
+            replace(&world, &store, &records);
+            Signer::open(world.env(store.clone()), world.keyring())
+                .await
+                .expect_err(&label);
+            let mut signer = set_up().await.expect(&label);
+            signer.resume().await.expect(&label);
+            assert_eq!(signer.status(), SignerStatus::Signing, "{label}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_records_damaged_after_a_version_are_never_set_up_over() {
+    // A version of the identity shows on the Homeserver, in `identity.json` or the backup, or
+    // in what still reads of the records: a set-up leaves them to a restore, as they are.
+    for shown in ["identity.json", "backup", "state", "flow"] {
+        let world = World::new();
+        let (mut signer, store) = world.enrolled().await;
+        *world.homeserver.failing_puts.lock().unwrap() = true;
+        signer.set_record_max_age(Some(60)).await.unwrap_err();
+        *world.homeserver.failing_puts.lock().unwrap() = false;
+        drop(signer);
+        let records = snapshot(&world, &store);
+        assert!(records.iter().any(|(key, _)| key == b"flow"));
+        let mut damaged = match shown {
+            "state" => change(&records, b"state", |state| {
+                break_signature(state.pointer_mut("/newest/doc").unwrap())
+            }),
+            _ => unreadable_state(&records),
+        };
+        if shown != "flow" {
+            damaged.retain(|(key, _)| key != b"flow");
+        }
+        replace(&world, &store, &damaged);
+        for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+            let kept = (path == IDENTITY_PATH && shown == "identity.json")
+                || (path == SIGNER_BACKUP_PATH && shown == "backup");
+            if !kept {
+                world.homeserver.files.lock().unwrap().remove(path).unwrap();
+            }
+        }
+        let expected = Signer::open(world.env(store.clone()), world.keyring())
+            .await
+            .unwrap_err();
+        let refused = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, expected, "{shown}");
+        assert_eq!(snapshot(&world, &store), damaged, "{shown}");
+    }
 }
 
 #[tokio::test]

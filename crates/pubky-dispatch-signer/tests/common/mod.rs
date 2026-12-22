@@ -874,6 +874,18 @@ pub fn replace(world: &World, store: &MemoryStore, records: &[KeyValue]) {
     store.commit(batch).unwrap();
 }
 
+/// Have the records `store` holds show that this install signed `doc` itself, on `prev`, and
+/// that it is the newest version accepted, as for one a test signs and delivers in its place.
+pub fn hold_as_own(world: &World, store: &MemoryStore, doc: &IdentityDoc, prev: Option<[u8; 32]>) {
+    let records = change(&snapshot(world, store), b"state", |state| {
+        state["newest"]["doc"] = serde_json::to_value(doc.signed()).unwrap();
+        state["newest"]["prev"] = serde_json::to_value(prev).unwrap();
+        state["signed_through"] = doc.version().into();
+        state["epoch_through"] = doc.data_epoch().into();
+    });
+    replace(world, store, &records);
+}
+
 /// `records` with the JSON value at `key` edited.
 pub fn change(records: &[KeyValue], key: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<KeyValue> {
     let mut records = records.to_vec();

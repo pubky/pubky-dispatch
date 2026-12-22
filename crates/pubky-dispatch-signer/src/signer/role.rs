@@ -23,8 +23,8 @@ use crate::key::IdentityKeyring;
 use crate::state::{self, Flow, SignerState};
 
 /// The host's word that the user's own action started this: they restored the app or signed in
-/// to the identity in it, its records there no longer read or verify, or they started the
-/// take-over. It stands for the confirmation of what [`Signer::restore_own`] and
+/// to the identity in it, its records there no longer read or verify or are behind, or they
+/// started the take-over. It stands for the confirmation of what [`Signer::restore_own`] and
 /// [`Signer::take_over_signing`] do, a recovery with the key alone and the replacement of
 /// unusable records included, with no separate question (Dispatch spec 12.8). Every call that
 /// needs one takes [`crate::UserConfirmed`] instead, which this never gives.
@@ -59,15 +59,18 @@ pub struct RestoredSigner {
 impl Signer {
     /// Go on as the signer with the records of this app's own install, whose signer ID the app
     /// kept as `signer_id` (Dispatch spec 12.8). The app calls this by itself, as part of
-    /// the user's own restore of the app or sign-in to the identity, and when
-    /// [`Signer::open`] finds records that don't read or verify ([`UserAction`]).
-    /// [`Alert::RecordsBehind`] on a signer that runs is no such case: there the user starts
-    /// [`Signer::restore`].
+    /// the user's own restore of the app or sign-in to the identity, when [`Signer::open`]
+    /// finds records that don't read or verify, and when a signer finds its records behind
+    /// ([`Alert::RecordsBehind`]) ([`UserAction`]).
     ///
     /// It goes on only while the version it builds on names `signer_id` or the install this
     /// store holds. The Dispatch takes one version on it, so an install that takes over
     /// meanwhile keeps the role. An install that signs already is returned as it is. After a
     /// failure, call it again with the same `signer_id` until it returns.
+    ///
+    /// Of two copies of one install, as after a device backup was put back, the one restored
+    /// last signs: it gets a new signer ID, so the same call on the other one answers
+    /// [`SignerError::NotNamed`] and changes nothing.
     ///
     /// Close an open signer for this identity first ([`Signer::close`]). A backup taken while
     /// a provider was being replaced restores that recovery too: follow [`Signer::status`]
@@ -82,7 +85,8 @@ impl Signer {
     /// - a hand-over to another app, [`Refusal::HandingOver`]: [`Signer::abort_hand_over`];
     /// - a take-over received from another signer, [`Refusal::FlowInProgress`]:
     ///   [`Signer::resume_take_over`], with the signer closed;
-    /// - a first setup not finished, [`Refusal::FlowInProgress`]: [`Signer::resume`].
+    /// - a first setup not finished, [`Refusal::FlowInProgress`]: [`Signer::resume`], or
+    ///   [`Signer::create`] where its records don't read or verify.
     ///
     /// Records put back from an older copy of the device can hold one that their own call no
     /// longer ends, since this install went on from it. The same call on a separate, empty
@@ -93,7 +97,8 @@ impl Signer {
     /// [`SignerError::NotNamed`] when another install signs: the app offers
     /// [`Signer::take_over_signing`]. [`Refusal::KeyRecovery`] with the reason a recovery
     /// with the key alone can't go ahead: [`KeyRecoveryStop::NoCopy`] where nothing shows
-    /// a signer, [`KeyRecoveryStop::NotServing`] to be tried again, and
+    /// a signer, where [`Signer::create`] sets the identity up,
+    /// [`KeyRecoveryStop::NotServing`] to be tried again, and
     /// [`KeyRecoveryStop::SurveyChanged`] where the copies changed again while this call
     /// surveyed them a second time: make the same call again. A host, store or transport
     /// error, or the service's `503 unavailable`, also to be tried again. Otherwise as

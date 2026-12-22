@@ -126,7 +126,6 @@ impl From<NativeStatus> for SignerStatus {
 pub struct Signer {
     entry: Arc<Entry>,
     identity: [u8; 32],
-    install_id: [u8; 16],
     _handles: Arc<Handles>,
 }
 
@@ -182,6 +181,8 @@ enum State {
         signer: Option<NativeSigner>,
         /// The status as of the open or the last call that ended.
         status: SignerStatus,
+        /// The signer ID as of then: a restore in place gives the install a new one.
+        install_id: [u8; 16],
         /// Answers the release of the store's records, once the signer has let them go.
         released: Released,
     },
@@ -254,6 +255,14 @@ impl Entry {
         })
     }
 
+    /// The signer ID, while the signer is open.
+    fn install_id(&self) -> Result<[u8; 16], SignerFfiError> {
+        self.with(|state| match state {
+            State::Open { install_id, .. } => Ok(*install_id),
+            _ => Err(closed()),
+        })
+    }
+
     /// The opener's signer: the entry is open, or, with a close asked meanwhile, closing.
     /// Returns what the closer needs, if one is to start.
     fn opened(&self, signer: NativeSigner, released: Released) -> Option<Released> {
@@ -268,6 +277,7 @@ impl Entry {
             }
             *state = State::Open {
                 status: signer.status().into(),
+                install_id: signer.install_id(),
                 signer: Some(signer),
                 released,
             };
@@ -286,8 +296,14 @@ impl Entry {
     /// The call's signer comes back: to the open entry, or to the closer.
     fn give_back(&self, returned: NativeSigner) {
         self.with(|state| match state {
-            State::Open { signer, status, .. } => {
+            State::Open {
+                signer,
+                status,
+                install_id,
+                ..
+            } => {
                 *status = returned.status().into();
+                *install_id = returned.install_id();
                 *signer = Some(returned);
             }
             State::Closing { signer } => {
@@ -509,7 +525,10 @@ impl Drop for Handles {
 impl SignerEnvironment {
     /// Set up the signer of a new identity, whose key the vault holds, to enroll at the
     /// service at `origin`: commit this install's signer ID and enrollment nonce before
-    /// discovery (Dispatch spec 4.3, account binding 2-3). Nothing is sent.
+    /// discovery (Dispatch spec 4.3, account binding 2-3). Nothing is sent. Records that don't
+    /// read or verify are replaced where neither they nor the Homeserver show a version of the
+    /// identity; otherwise this answers `open_signer`'s error, and
+    /// [`SignerEnvironment::restore_own`] repairs them (Dispatch spec 12.8).
     pub async fn create_signer(
         &self,
         vault: Box<dyn HostVault>,
@@ -999,7 +1018,7 @@ pub(crate) async fn open_entry(
             return Err(failure);
         }
     };
-    let (identity, install_id) = (signer.identity(), signer.install_id());
+    let identity = signer.identity();
     // From here the entry's outcome is its closer's.
     finish.hand_over();
     if let Some(released) = entry.opened(signer, released) {
@@ -1016,7 +1035,6 @@ pub(crate) async fn open_entry(
         _handles: Arc::new(Handles(entry.clone())),
         entry,
         identity,
-        install_id,
     }))
 }
 
@@ -1224,13 +1242,13 @@ impl Signer {
         Ok(self.identity.to_vec())
     }
 
-    /// This install's signer ID (Dispatch spec 4.3). Answered at once, also while a call runs.
-    /// The host keeps it in the app's own backup, which tells a later restore whose install
-    /// `identity.json` names, and saves it whenever a call returns a signer, also when it is
-    /// unchanged (Dispatch spec 12.8).
+    /// This install's signer ID, as of the open or the last call that ended (Dispatch spec
+    /// 4.3). Answered at once, also while a call runs. The host keeps it in the app's own
+    /// backup, which tells a later restore whose install `identity.json` names. It saves the
+    /// ID whenever a call returns a signer and after [`Signer::restore`], which gives a new one
+    /// (Dispatch spec 12.8).
     pub fn install_id(&self) -> Result<Vec<u8>, SignerFfiError> {
-        self.entry.status()?;
-        Ok(self.install_id.to_vec())
+        self.entry.install_id().map(|id| id.to_vec())
     }
 
     /// Where the signer stands, as of the open or the last call that ended (Dispatch spec
