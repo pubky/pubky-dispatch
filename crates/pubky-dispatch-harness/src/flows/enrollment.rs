@@ -454,12 +454,7 @@ mod tests {
             (previous.version() + 1, previous.generation())
         );
         assert_eq!(restored.body().signer, signer.install_id());
-        if !matches!(
-            account,
-            FirstAccount::DamagedStateWithBackup | FirstAccount::DamagedStateWithServiceCopy
-        ) {
-            assert_eq!(signer.install_id(), install);
-        }
+        assert_ne!(signer.install_id(), install);
         assert_eq!(restored.inbox(), previous.inbox());
         assert_eq!(restored.body().record_max_age, Some(3600));
         assert_eq!(

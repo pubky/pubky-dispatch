@@ -207,7 +207,8 @@ async fn repair_first_origin(world: &World, retained_alarm: bool) -> FlowResult 
         .await?;
     assert_eq!(signer.status(), SignerStatus::Signing);
     let next = Box::pin(signer.set_record_max_age(Some(7200))).await?;
-    assert_eq!(next.body().signer, install);
+    assert_eq!(next.body().signer, signer.install_id());
+    assert_ne!(signer.install_id(), install);
     assert_eq!(next.generation(), serving.generation());
     assert_eq!(next.version(), serving.version() + 2);
     assert_eq!(world.enrollments_sent(), before);
@@ -476,8 +477,8 @@ async fn restore_changed_creation(world: &World, backup: bool, expired: bool) ->
     }
     let next = first.identity_doc()?.ok_or("missing restored document")?;
     assert_eq!(first.status(), SignerStatus::Signing);
-    assert_eq!(first.install_id(), install);
-    assert_eq!(next.body().signer, install);
+    assert_ne!(first.install_id(), install);
+    assert_eq!(next.body().signer, first.install_id());
     assert_eq!(
         (next.generation(), next.version()),
         (predecessor.generation(), predecessor.version() + 1)
