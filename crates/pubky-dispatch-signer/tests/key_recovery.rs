@@ -18,7 +18,6 @@ use pubky_dispatch_client::testing::{
 use pubky_dispatch_client::transport::{MockTransport, Response};
 use pubky_dispatch_client::{ClientError, StoreError};
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::{
     AppCert, AppRecord, AppRecordBody, IDENTITY_PATH, IdentityDoc, RemovedApp, SIGNER_BACKUP_PATH,
     app_record_path,
@@ -73,32 +72,6 @@ async fn recovered_in_place(signer: &mut Signer) -> Result<IdentityDoc, SignerEr
         .await
 }
 
-/// `app` publishes its record, carrying `cert`, on the Homeserver (Dispatch spec 4.2).
-fn publish_record(world: &World, app: &App, cert: &AppCert) {
-    let record =
-        AppRecord::sign(&app.keys, AppRecordBody::new(cert, Vec::new(), START_MS)).unwrap();
-    world.homeserver.set(
-        &app_record_path(&app.keys.app_id_bytes()),
-        serde_json::to_vec(record.signed()).unwrap(),
-    );
-}
-
-/// An app holding `notes`, approved and joined, its record published, with its certificate.
-async fn joined(world: &World, signer: &mut Signer, seed: u8) -> (App, AppCert) {
-    let app = App::with_keys(
-        AppKeys::from_secrets([seed; 32], [seed.wrapping_add(1); 32]),
-        &["notes", "notes_sync"],
-        None,
-        [seed; 32],
-    );
-    let review = signer.review(&app.request, &app.auth).unwrap();
-    let approved = signer.approve(review).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
-    let cert = world.join(&app, &approved);
-    publish_record(world, &app, &cert);
-    (app, cert)
-}
-
 /// A racing delivery won and its owed backup write failed: an install restored on another
 /// device, then lost. The backup is the one it restored from; the Dispatch and the Homeserver
 /// hold its version.
@@ -114,35 +87,7 @@ async fn racer_won_and_lost(world: &World) -> [u8; 16] {
 
 /// A backup holding `doc` and `revoked`, of the account the backup on the Homeserver names.
 fn backup_holding(world: &World, doc: &IdentityDoc, revoked: &[[u8; 16]]) -> Vec<u8> {
-    let records = pubky_dispatch_core::records::SignerRecords::new(
-        pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
-        doc.clone(),
-        world.backup().account_created(),
-        revoked,
-        &[],
-        pubky_dispatch_core::records::Limits::default(),
-        &[],
-        None,
-    )
-    .unwrap();
-    let backup = pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
-    serde_json::to_vec(&backup).unwrap()
-}
-
-/// The version `signer` delivered last names it, at the Dispatch and on the Homeserver, and
-/// it signs on: a later ordinary version is delivered and published.
-async fn signs_on(world: &World, signer: &mut Signer) {
-    let doc = signer.identity_doc().unwrap().unwrap();
-    assert_eq!(doc.body().signer, signer.install_id());
-    assert_eq!(
-        world.dispatch.identity_doc().unwrap().signed(),
-        doc.signed()
-    );
-    assert_eq!(signer.status(), SignerStatus::Signing);
-    let later = signer.set_record_max_age(Some(3_600)).await.unwrap();
-    assert_eq!(later.version(), doc.version() + 1);
-    assert_eq!(world.published().unwrap().signed(), later.signed());
-    assert_eq!(world.backup().identity_doc().signed(), later.signed());
+    backup_of(world, doc, world.backup().account_created(), revoked)
 }
 
 #[tokio::test]

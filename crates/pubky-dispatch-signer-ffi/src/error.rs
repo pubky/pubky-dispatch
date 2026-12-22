@@ -703,6 +703,8 @@ failure_kinds! {
         RevocationPending { .. },
         /// After a restore, the signer backup couldn't be written (Dispatch wire 3.13).
         BackupNotWritten,
+        /// This install's records didn't read or verify and were replaced (Dispatch spec 12.8).
+        RecordsReplaced,
         /// The Dispatch refused to store the hand-over for good (Dispatch wire 7.4.17).
         HandOverRefused { .. },
         /// The take-over's delivery won, but the vault didn't take the received secret (Dispatch
@@ -2563,6 +2565,7 @@ mod tests {
                 K::RevocationPending,
             ),
             (Alert::BackupNotWritten, K::BackupNotWritten),
+            (Alert::RecordsReplaced, K::RecordsReplaced),
             (Alert::HandOverRefused { to_app: ID }, K::HandOverRefused),
             (Alert::KeyNotInstalled, K::KeyNotInstalled),
             (Alert::TakeOverRefused, K::TakeOverRefused),

@@ -11,7 +11,7 @@ use pubky_dispatch_core::records::ConnectRequests;
 use crate::{
     AlertOccurrence, AppReview, CertChange, FirstEnrollmentRestore, IdentityKeyring,
     KeyRecoveryConfirmed, ReceivingApp, RecordsDiscarded, SecretVault, Signer, SignerEnv,
-    UserConfirmed,
+    UserAction, UserConfirmed,
 };
 
 fn is_send<T: Send>(_: T) {}
@@ -39,6 +39,17 @@ fn signer_futures_are_send(
     is_send(Signer::create(env.clone(), keyring(), origin));
     is_send(Signer::open(env.clone(), keyring()));
     is_send(Signer::restore_new(env.clone(), keyring(), confirmed()));
+    is_send(Signer::restore_own(
+        env.clone(),
+        keyring(),
+        [0; 16],
+        UserAction::started(),
+    ));
+    is_send(Signer::take_over_signing(
+        env.clone(),
+        keyring(),
+        UserAction::started(),
+    ));
     is_send(Signer::restore_over_unusable(
         env.clone(),
         keyring(),

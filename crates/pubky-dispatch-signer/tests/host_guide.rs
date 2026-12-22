@@ -65,6 +65,7 @@ const SOURCES: &[(&str, &str)] = &[
         "signer/revocation.rs",
         include_str!("../src/signer/revocation.rs"),
     ),
+    ("signer/role.rs", include_str!("../src/signer/role.rs")),
     (
         "signer/takeover.rs",
         include_str!("../src/signer/takeover.rs"),
