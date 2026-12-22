@@ -45,7 +45,7 @@ use pubky_dispatch_client::ClientError;
 use super::clients::{RequestClient, Target};
 use super::erasure::withdraw_reminders;
 use super::revocation::UserConfirmed;
-use super::{Signer, gate, restore};
+use super::{Signer, check_discovered_key, gate, restore};
 use crate::alert::{Alert, Source};
 use crate::error::{RecordsFault, Refusal, Result, SignerError};
 use crate::state::{self, DeliverStep, Flow, RecoveryEnrollment, Service, SignerState};
@@ -546,11 +546,7 @@ impl Signer {
         // The enrollment's answer names the key the service signs with from then on: only the
         // one its account discovery showed, which the user confirmed, is followed. Another
         // fails the step, and the recovery is declared again (Dispatch spec 12.6, 12.8).
-        if answer.service_key != observed.body().service_key {
-            return Err(SignerError::InvalidData(pubky_dispatch_core::Error::Invalid(
-                "Dispatch wire 7.4.1: the enrollment's answer names another key than the account discovery".into(),
-            )));
-        }
+        check_discovered_key(&answer, observed.body().service_key)?;
         let base = self.recovery_base()?;
         let lost = self.lost_generation(base.as_ref())?;
         let until = self.env.clock.now_ms().saturating_add(CLOCK_TOLERANCE_MS);
