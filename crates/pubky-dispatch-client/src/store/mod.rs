@@ -2,8 +2,10 @@
 //! through, its write batches, an in-memory implementation and an async handle.
 //!
 //! The trait is synchronous and takes plain bytes, so Swift and Kotlin hosts implement it
-//! without async callbacks and never parse what the crates store. The crates call it off the
-//! async executor through [`StoreHandle`].
+//! without async callbacks and never parse what the crates store. The crates call it through
+//! [`StoreHandle`], off the async executor with the `tokio` feature, but for the reads a
+//! protocol's callbacks make, which run on the async task itself: see [`StateStore`], "Where
+//! the calls run".
 //!
 //! Nothing in the Dispatch spec fixes how a client persists its state; these are the crates'
 //! own rules. They exist so that every network effect can follow one pattern: sign an
@@ -81,6 +83,23 @@ pub fn client_namespace(app_id: &[u8; 16]) -> String {
 ///    [`MAX_BATCH_BYTES`] (32 MiB). A hand-over or backup, the largest value, is at most
 ///    11,185,390 bytes of JSON (Dispatch wire 3.12, 3.13). [`WriteBatch`] refuses a larger
 ///    value or batch before the host sees it.
+///
+/// # Where the calls run
+///
+/// - **On the blocking pool**, for a handle made by [`StoreHandle::new`] with the `tokio`
+///   feature: every call the crates await, which is each [`acquire`](StateStore::acquire),
+///   [`commit`](StateStore::commit) and [`commit_if`](StateStore::commit_if), and each
+///   [`get`](StateStore::get) and [`scan`](StateStore::scan) of the crates' own. Without the
+///   feature, or with [`StoreHandle::inline`], these run on the calling task too.
+/// - **On the async task, whatever the handle:** the [`get`](StateStore::get) and
+///   [`scan`](StateStore::scan) calls a protocol's callbacks make through the view they are
+///   given ([`crate::app::Protocol`], "Callbacks and the store"). The callbacks are
+///   synchronous, so the store is read directly, and the executor thread waits for each
+///   answer. A callback makes no commit.
+///
+/// `get` and `scan` must therefore answer at the speed of a local store. One that waits for a
+/// network, or for another thread that needs the same executor, stalls every task of that
+/// thread and can deadlock.
 pub trait StateStore: Send + Sync {
     /// The value at `key` in `ns`, or `None`.
     ///

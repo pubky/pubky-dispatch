@@ -37,7 +37,7 @@ mod send_futures;
 mod signer;
 pub mod state;
 
-pub use alert::{Alert, AlertOccurrence, FirstEnrollmentStop, RenewalSkip, Source};
+pub use alert::{Alert, AlertOccurrence, RenewalSkip, Source};
 pub use error::{
     KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError, SignerRecord, SizedBody,
 };
@@ -52,3 +52,5 @@ pub use signer::{
     KeyRecoveryKind, KeyRecoverySurvey, ReceivingApp, RecordsDiscarded, RestoreConfirmed, RunDue,
     Signer, SignerEnv, SignerStatus, UserConfirmed,
 };
+#[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
+pub use signer::{ApprovalHost, ApprovalOutcome, GrantOutcome, ResumedApproval, ResumedApprovals};

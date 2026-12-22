@@ -2807,6 +2807,47 @@ async fn test_erasure_at_a_notice_names_the_older_copy_its_409_shows() {
 }
 
 #[tokio::test]
+async fn test_erasure_keeps_the_removal_an_older_copy_its_409_shows() {
+    // The older copy the `409` shows, another install's, removes the app from T1, which no
+    // other copy does. The erasure sent again is refused and the user aborts it: the removal
+    // was kept, and the next version removes the app from T1 (Dispatch spec 12.8).
+    let world = World::new();
+    let (mut signer, app, _) = with_an_app(&world).await;
+    let removal = pubky_dispatch_core::records::RemovedApp {
+        app_id: app,
+        distrust_from: START_MS - 3_600_000,
+    };
+    let mut body = signer.identity_doc().unwrap().unwrap().body().clone();
+    body.version -= 1;
+    body.signer = [7; 16];
+    body.apps.retain(|listed| listed.app_id != removal.app_id);
+    body.removed.push(removal);
+    let older = IdentityDoc::sign(&world.key, body).unwrap();
+    let mut current = checked_against(world.dispatch.created());
+    current["identity"] = serde_json::to_value(older.signed()).unwrap();
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/erase".into(),
+        code: ErrorCode::Conflict,
+        current,
+    });
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/erase".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.close_account(confirmed()).await.unwrap_err();
+    assert_eq!(named_hashes(&world).last(), Some(&Some(older.hash())));
+    signer.abort_erasure().await.unwrap();
+    signer.complete_removals().await.unwrap();
+    let held = world.dispatch.identity_doc().unwrap();
+    assert!(
+        held.body().removed.contains(&removal),
+        "{:?}",
+        held.body().removed
+    );
+}
+
+#[tokio::test]
 async fn test_erasure_409_with_a_copy_that_doesnt_verify_stops_and_tells() {
     // A `409` whose `current.identity` doesn't verify: the erasure stops there, in progress,
     // and the user is told; the next run sends the same request again (Dispatch wire 7.4.16).

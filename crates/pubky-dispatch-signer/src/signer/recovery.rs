@@ -147,12 +147,13 @@ impl Signer {
         let goes_to = self.recovery_goes_to(origin);
         // What a backup read here adds is kept at once, but an App ID an enrollment in
         // progress can't refuse is held apart, for the enrollment this declaration starts
-        // ([`Signer::keep_verified`]; Dispatch spec 12.6 step 1, 12.8).
+        // ([`Signer::keep_removals`]; Dispatch spec 12.6 step 1, 12.8). Nothing is sent: the
+        // service here may be the one declared lost.
         // Every read's is kept: a later read lacking what an earlier one showed takes
         // nothing away (Dispatch wire 3.13).
         let mut kept = Vec::new();
         if !goes_to && let Some(read) = self.read_backup_copy().await? {
-            self.keep_verified(read.clone()).await?;
+            self.keep_removals(read.clone()).await?;
             kept.push(read);
         }
         let held_apart = !self.state.withheld_removals.is_empty();
@@ -185,7 +186,7 @@ impl Signer {
         // spec 4.3). Another body there at the mark is an alarm, which the recovery passes,
         // and its version waits for the user to clear it before it is published.
         if let Some(read) = self.read_backup_copy().await? {
-            self.keep_verified(read.clone()).await?;
+            self.keep_removals(read.clone()).await?;
             kept.push(read);
         }
         let waived = self
@@ -817,6 +818,19 @@ impl Signer {
                 .find(|cert| cert.hash() == listed.cert)
                 .is_none_or(|cert| cert.has_permission(Permission::ListsManage))
         }))
+    }
+
+    /// A restore finds `doc`, its backup's version, in force: a recovery's version naming this
+    /// install, whether the service took the restore's replay or held it already. That settles
+    /// what the restore owes (Dispatch wire 3.13): nothing more is signed, but the backup is
+    /// written again before `doc` is published, with the removals and times the restore kept,
+    /// so a failed write leaves the older public copy in place. While the records hold an
+    /// earlier time to distrust an app `doc` already removes, the version naming this install
+    /// stays owed and is signed next with it: the public copy shows that time only then.
+    pub(super) fn own_recovery_in_force(state: &mut SignerState, doc: &IdentityDoc) {
+        state.backup_owed = true;
+        state.publish_after_backup = true;
+        state.owes_own_version = !super::revocation::earlier_picks(state, doc).is_empty();
     }
 
     /// The recovery's version `doc` is delivered (Dispatch spec 12.6 step 1): the account

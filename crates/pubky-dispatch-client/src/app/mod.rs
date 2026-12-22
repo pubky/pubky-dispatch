@@ -303,7 +303,8 @@ impl AppConfig {
 /// Homeserver reader and, for an app that publishes its record, the Homeserver writer.
 #[derive(Clone)]
 pub struct AppEnv {
-    /// The host's store.
+    /// The host's store. Protocol callbacks read it directly on the app's async task
+    /// ([`crate::store::StateStore`], "Where the calls run").
     pub store: StoreHandle,
     /// The transport to the Dispatch.
     pub transport: Arc<dyn Transport>,

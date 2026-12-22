@@ -2074,7 +2074,8 @@ async fn test_hand_over_abort_detects_competing_take_over_backup_on_same_prev() 
     // handed-over version v. When the new signer's backup (v+1, prev = hash(v)) is already on
     // the Homeserver, the old signer's abort MUST NOT overwrite it (even though v+1 < v+2):
     // it raises Alert::Equivocation (Source::Backup), leaves the backup intact, publishes
-    // nothing, keeps its key, and stops signing (Dispatch spec 12.8; wire 3.12, 3.13).
+    // nothing, keeps its key, and stops signing. The app that backup revokes is kept as revoked
+    // with the alarm (Dispatch spec 12.8; wire 3.12, 3.13).
     use pubky_dispatch_core::records::{Limits, SignerBackup, SignerRecords};
     use pubky_dispatch_signer::Source;
 
@@ -2096,7 +2097,7 @@ async fn test_hand_over_abort_detects_competing_take_over_backup_on_same_prev() 
         world.key.clone(),
         to_doc.clone(),
         created,
-        &[],
+        &[s.app_id()],
         std::slice::from_ref(&s.target.cert),
         Limits::default(),
         &[],
@@ -2128,6 +2129,11 @@ async fn test_hand_over_abort_detects_competing_take_over_backup_on_same_prev() 
             ..
         }))
     ));
+    let ns = signer_namespace(&world.key.public());
+    let records: serde_json::Value =
+        serde_json::from_slice(&s.old_store.get(&ns, b"state").unwrap().unwrap()).unwrap();
+    let tombstones: Vec<[u8; 16]> = serde_json::from_value(records["tombstones"].clone()).unwrap();
+    assert!(tombstones.contains(&s.app_id()));
 }
 
 #[tokio::test]

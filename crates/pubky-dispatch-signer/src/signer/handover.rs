@@ -104,10 +104,10 @@ impl Signer {
             return Err(Refusal::ClosingOwed.into());
         }
         // A revocation whose version isn't delivered: the app is still listed. So is an earlier
-        // time the user picked that no version carries yet: the sealed records carry picks only
-        // for listed apps, so the new signer would never learn it. One that only owes its
-        // record's deletion is in the sealed records as a tombstone, and the new signer owes
-        // that deletion again from them (Dispatch spec 12.2, Dispatch wire 3.12).
+        // time the user picked that no version carries yet: this install signs what it was asked
+        // for, and a hand-over carries no pick. One that only owes its record's deletion is in
+        // the sealed records as a tombstone, and the new signer owes that deletion again from
+        // them (Dispatch spec 12.2, Dispatch wire 3.12).
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
         if self
             .state
@@ -192,7 +192,6 @@ impl Signer {
                 &issued,
                 limits,
                 &self.state.bundle_parts,
-                &self.state.picked_distrust(),
                 cert,
                 &confirmed,
             )?
@@ -514,7 +513,8 @@ impl Signer {
             // none, is a rollback, and another body at the mark equivocation (Dispatch wire 3.3
             // "Never back").
             if let Err(alert) = self.judge_copy(copy.as_ref())? {
-                self.alarm(alert).await?;
+                let shown = super::restore::VerifiedCopies::of(copy);
+                return Err(self.alarm(self.state.clone(), alert, shown).await?);
             }
             let copy = copy.ok_or(Refusal::NothingToTakeBack)?;
             let open = copy.version() == handed.version().saturating_add(1)

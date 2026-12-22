@@ -5348,6 +5348,16 @@ fn older_removal_on_the_homeserver(
         .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
 }
 
+/// Another body at `doc`'s version, signed by the identity key: it raises an alarm.
+fn another_body(
+    world: &World,
+    doc: &pubky_dispatch_core::records::IdentityDoc,
+) -> pubky_dispatch_core::records::IdentityDoc {
+    let mut body = doc.body().clone();
+    body.record_max_age = Some(77);
+    pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap()
+}
+
 /// The requests `router` sent until the next write of `identity.json` on the Homeserver.
 fn log_at_publication(
     world: &World,
@@ -5435,6 +5445,170 @@ async fn test_provider_loss_restored_after_the_new_service_took_it_and_resumed_r
         .clone()
         .expect("a version was published");
     assert!(revoked_at_the_new_service(&sent), "{sent:?}");
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_revokes_before_the_version_it_owes() {
+    // As above, and the delivery of the version naming the restored install fails: the app's
+    // revocation has reached the new service all the same, whether the restore signs that
+    // version or a resume does (Dispatch spec 12.6 step 1).
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    for resumed in [false, true] {
+        let world = World::new();
+        let (router, service, id) = recovered_but_unpublished(&world).await;
+        let memory = Arc::new(MemoryStore::new());
+        let env_on = |store: Arc<dyn StateStore>| {
+            let mut env = world.env_with(store, notes());
+            env.transport = router.clone();
+            env
+        };
+        if resumed {
+            let faulty = Arc::new(FaultStore::new(memory.clone(), StoreFault::StopAfter(1)));
+            Signer::restore_new(env_on(faulty), world.keyring(), confirmed())
+                .await
+                .unwrap_err();
+        }
+        service.fail_next(Fault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        });
+        if resumed {
+            let mut signer = reopened(&world, memory, &router, notes()).await;
+            signer.resume().await.unwrap_err();
+        } else {
+            Signer::restore_new(env_on(memory), world.keyring(), confirmed())
+                .await
+                .unwrap_err();
+        }
+        let held = service.identity_doc().unwrap();
+        assert!(held.listed_cert(&id).is_some(), "resumed {resumed}");
+        assert!(service.app(&id).revoked_at.is_some(), "resumed {resumed}");
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_revokes_what_the_check_before_the_owed_version_finds() {
+    // As above, but the older signed removal shows on the Homeserver only once the restore has
+    // made its first commit: the check before the version naming the restored install finds
+    // it. That version's delivery fails, and the app's revocation has reached the new service
+    // all the same (Dispatch spec 12.6 step 1).
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    let world = World::new();
+    let (router, service, id) = recovered_but_unpublished(&world).await;
+    let older = world.homeserver.file(IDENTITY_PATH).unwrap();
+    world.homeserver.files.lock().unwrap().remove(IDENTITY_PATH);
+    let memory = Arc::new(MemoryStore::new());
+    let faulty: Arc<dyn StateStore> =
+        Arc::new(FaultStore::new(memory.clone(), StoreFault::StopAfter(1)));
+    let mut env = world.env_with(faulty, notes());
+    env.transport = router.clone();
+    Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    world.homeserver.set(IDENTITY_PATH, older);
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    let mut signer = reopened(&world, memory, &router, notes()).await;
+    signer.resume().await.unwrap_err();
+    assert!(service.identity_doc().unwrap().listed_cert(&id).is_some());
+    assert!(service.app(&id).revoked_at.is_some());
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_revokes_before_the_backup_read_that_fails() {
+    // As above, but the read of the backup that follows the removal's copy fails: the app's
+    // revocation has reached the new service all the same (Dispatch spec 12.6 step 1).
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    let world = World::new();
+    let (router, service, id) = recovered_but_unpublished(&world).await;
+    let older = world.homeserver.file(IDENTITY_PATH).unwrap();
+    world.homeserver.files.lock().unwrap().remove(IDENTITY_PATH);
+    let memory = Arc::new(MemoryStore::new());
+    let faulty: Arc<dyn StateStore> =
+        Arc::new(FaultStore::new(memory.clone(), StoreFault::StopAfter(1)));
+    let mut env = world.env_with(faulty, notes());
+    env.transport = router.clone();
+    Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    world.homeserver.set(IDENTITY_PATH, older);
+    *world.homeserver.failing_read_path.lock().unwrap() =
+        Some(pubky_dispatch_core::records::SIGNER_BACKUP_PATH.to_owned());
+    let mut signer = reopened(&world, memory, &router, notes()).await;
+    signer.resume().await.unwrap_err();
+    assert!(service.identity_doc().unwrap().listed_cert(&id).is_some());
+    assert!(service.app(&id).revoked_at.is_some());
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_under_an_alarm_revokes_what_a_copy_shows() {
+    // A restore stopped after its first commit, then an alarm the Homeserver raises. While it
+    // is held the install signs nothing, but reads the Homeserver's copy: a removal it shows
+    // goes to the new service in that run, though nothing else can (Dispatch spec 12.6 step 1).
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    let world = World::new();
+    let (router, service, id) = recovered_but_unpublished(&world).await;
+    let older = world.homeserver.file(IDENTITY_PATH).unwrap();
+    world.homeserver.files.lock().unwrap().remove(IDENTITY_PATH);
+    let memory = Arc::new(MemoryStore::new());
+    let faulty: Arc<dyn StateStore> =
+        Arc::new(FaultStore::new(memory.clone(), StoreFault::StopAfter(1)));
+    let mut env = world.env_with(faulty, notes());
+    env.transport = router.clone();
+    Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap_err();
+    let taken = service.identity_doc().unwrap();
+    world.homeserver.set(
+        IDENTITY_PATH,
+        serde_json::to_vec(another_body(&world, &taken).signed()).unwrap(),
+    );
+    let mut signer = reopened(&world, memory, &router, notes()).await;
+    let error = signer.resume().await.unwrap_err();
+    assert!(matches!(error, SignerError::Alarm(_)), "{error:?}");
+    assert!(service.app(&id).revoked_at.is_none());
+    world.homeserver.set(IDENTITY_PATH, older);
+    signer.resume().await.unwrap();
+    assert_eq!(service.identity_doc().unwrap().hash(), taken.hash());
+    assert!(service.app(&id).revoked_at.is_some());
+}
+
+#[tokio::test]
+async fn test_provider_loss_revokes_what_the_copy_shows_before_a_publication_that_waits() {
+    // The new service took the recovery's version. The Homeserver's copy, about to be written
+    // over, is then an older one that removes the app. The publication waits, for an alarm
+    // the user hasn't cleared or for a backup whose write fails, and the app's revocation has
+    // reached the new service all the same (Dispatch spec 12.6 step 1).
+    for alarmed in [true, false] {
+        let world = World::new();
+        let store = Arc::new(MemoryStore::new());
+        let (mut signer, service, router) =
+            lost_with_an_app_in(&world, notes(), store.clone()).await;
+        let lost = signer.identity_doc().unwrap().unwrap();
+        let id = lost.body().apps[0].app_id;
+        if alarmed {
+            world.homeserver.set(
+                IDENTITY_PATH,
+                serde_json::to_vec(another_body(&world, &lost).signed()).unwrap(),
+            );
+        } else {
+            *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.to_owned());
+        }
+        let _ = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+        assert!(service.identity_doc().unwrap().listed_cert(&id).is_some());
+        drop(signer);
+        older_removal_on_the_homeserver(&world, &lost, id);
+        let older = world.published().unwrap();
+        *world.homeserver.failing_path.lock().unwrap() =
+            (!alarmed).then(|| pubky_dispatch_core::records::SIGNER_BACKUP_PATH.to_owned());
+        let mut signer = reopened(&world, store, &router, notes()).await;
+        assert!(service.app(&id).revoked_at.is_none(), "alarmed {alarmed}");
+        signer.resume().await.unwrap();
+        assert_eq!(world.published().unwrap().hash(), older.hash());
+        assert!(service.app(&id).revoked_at.is_some(), "alarmed {alarmed}");
+    }
 }
 
 #[tokio::test]
@@ -6580,6 +6754,159 @@ async fn test_provider_loss_restored_in_place_keeps_the_older_copy_while_its_ear
     assert!(held.version() > refused.version());
     assert_eq!(time(&held), Some(earlier));
     assert_eq!(world.published().unwrap().hash(), held.hash());
+}
+
+/// The time `doc` removes the notes app from, if it does.
+fn notes_removed_from(doc: &pubky_dispatch_core::records::IdentityDoc) -> Option<u64> {
+    doc.body()
+        .removed
+        .iter()
+        .find(|r| r.app_id == notes_app_id())
+        .map(|r| r.distrust_from)
+}
+
+/// A provider loss of an identity that removed the notes app, whose recovery's version the
+/// new service took and whose publication failed, its records in `store`: the signer, the
+/// service, the router, that version, and the last one that listed the app.
+async fn removed_then_recovered(
+    world: &World,
+    store: Arc<MemoryStore>,
+) -> (
+    Signer,
+    Arc<ScriptedDispatch>,
+    Arc<Router>,
+    pubky_dispatch_core::records::IdentityDoc,
+    pubky_dispatch_core::records::IdentityDoc,
+) {
+    let mut signer = Signer::create(
+        world.env_with(store.clone(), notes()),
+        world.keyring(),
+        DISPATCH_ORIGIN,
+    )
+    .await
+    .unwrap();
+    signer.resume().await.unwrap();
+    let app = App::new(&["notes"], None, [9; 32]);
+    let listed = world.approve(&mut signer, &app).await;
+    signer
+        .revoke(notes_app_id(), None, confirmed())
+        .await
+        .unwrap();
+    drop(signer);
+    let (service, router) = new_service(world);
+    router.remove(DISPATCH_ORIGIN);
+    let mut signer = reopened(world, store, &router, notes()).await;
+    *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.to_owned());
+    let _ = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let taken = service.identity_doc().unwrap();
+    assert!(taken.body().recovery_from.is_some());
+    (signer, service, router, taken, listed)
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_in_place_keeps_the_older_copy_once_the_service_took_it() {
+    // The new service took the recovery's version, which removes the app, before the restore;
+    // only its publication failed. An older `identity.json` the identity key signed removes
+    // the app from an earlier time. Restored in place, the next version carrying that time is
+    // refused for good. The older copy stays published, as when the restore's own replay is
+    // what the service takes, and no alert says the time was given up; the version the next
+    // run signs carries it, and is published (Dispatch wire 3.13).
+    let world = World::new();
+    let (mut signer, service, _, taken, listed) =
+        removed_then_recovered(&world, Arc::new(MemoryStore::new())).await;
+    let time = notes_removed_from;
+    let earlier = time(&taken).unwrap() - 5_000;
+    let mut body = listed.body().clone();
+    body.apps.retain(|a| a.app_id != notes_app_id());
+    body.removed.push(pubky_dispatch_core::records::RemovedApp {
+        app_id: notes_app_id(),
+        distrust_from: earlier,
+    });
+    let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    service.fail_next(Fault::Error {
+        path: "/identity".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    signer.restore(confirmed()).await.unwrap_err();
+    let _ = signer.resume().await;
+    assert_eq!(service.identity_doc().unwrap().hash(), taken.hash());
+    assert_eq!(world.published().unwrap().hash(), older.hash());
+    assert!(
+        !signer
+            .alerts()
+            .iter()
+            .any(|alert| matches!(alert, Alert::EarlierRemovalNotPublished { .. }))
+    );
+    signer.run_due().await.unwrap();
+    signer.resume().await.unwrap();
+    let held = service.identity_doc().unwrap();
+    assert!(held.version() > taken.version());
+    assert_eq!(time(&held), Some(earlier));
+    assert_eq!(world.published().unwrap().hash(), held.hash());
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_in_place_publishes_an_earlier_time_found_last() {
+    // The new service took the recovery's version, which removes the app from T2, before the
+    // restore in place; the backup's write then fails, so nothing is published. An older
+    // `identity.json` the identity key signed, removing the app from T1, before T2, shows only
+    // now. The next run doesn't publish T2 over it: it signs the version that carries T1, and
+    // publishes that one, also when it is stopped at any of its commits first (Dispatch wire
+    // 3.13).
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    let mut stopped = 0;
+    for stop in std::iter::once(None).chain((0..12).map(Some)) {
+        let world = World::new();
+        let store = Arc::new(MemoryStore::new());
+        let (mut signer, service, router, taken, listed) =
+            removed_then_recovered(&world, store.clone()).await;
+        *world.homeserver.failing_path.lock().unwrap() =
+            Some(pubky_dispatch_core::records::SIGNER_BACKUP_PATH.to_owned());
+        signer.restore(confirmed()).await.unwrap();
+        assert_eq!(service.identity_doc().unwrap().hash(), taken.hash());
+        assert_ne!(world.published().unwrap().hash(), taken.hash());
+        *world.homeserver.failing_path.lock().unwrap() = None;
+        let earlier = notes_removed_from(&taken).unwrap() - 5_000;
+        let mut body = listed.body().clone();
+        body.apps.retain(|a| a.app_id != notes_app_id());
+        body.removed.push(pubky_dispatch_core::records::RemovedApp {
+            app_id: notes_app_id(),
+            distrust_from: earlier,
+        });
+        let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+        if let Some(commits) = stop {
+            drop(signer);
+            let faulty: Arc<dyn StateStore> = Arc::new(FaultStore::new(
+                store.clone(),
+                StoreFault::StopAfter(commits),
+            ));
+            let mut env = world.env_with(faulty, notes());
+            env.transport = router.clone();
+            let mut stopping = Signer::open(env, world.keyring()).await.unwrap();
+            stopped += usize::from(stopping.resume().await.is_err());
+            let published = world.published().unwrap();
+            assert_eq!(notes_removed_from(&published), Some(earlier), "{stop:?}");
+            drop(stopping);
+            signer = reopened(&world, store, &router, notes()).await;
+            signer.run_due().await.unwrap();
+        }
+        signer.resume().await.unwrap();
+        let held = service.identity_doc().unwrap();
+        assert!(held.version() > taken.version(), "{stop:?}");
+        assert_eq!(notes_removed_from(&held), Some(earlier), "{stop:?}");
+        assert_eq!(world.published().unwrap().hash(), held.hash(), "{stop:?}");
+        assert_eq!(world.backup().identity_doc().hash(), held.hash());
+        assert_eq!(signer.status(), SignerStatus::Signing);
+    }
+    assert!((3..12).contains(&stopped), "{stopped} stops");
 }
 
 #[tokio::test]

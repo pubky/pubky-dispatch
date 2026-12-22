@@ -483,7 +483,8 @@ pub(crate) struct BackupView {
     pub(crate) bundle_parts: Vec<StoredPart>,
     /// The document hash of the version `identity_doc` builds on.
     pub(crate) prev: Option<[u8; 32]>,
-    /// The `distrust_from` the user picked for each revocation not carried out yet.
+    /// The earlier `distrust_from` picked for each app `identity_doc` still lists, or removes
+    /// from a later time.
     pub(crate) pending_distrust: Vec<RemovedApp>,
 }
 
@@ -615,7 +616,6 @@ impl SigningKey {
         issued: &[AppCert],
         limits: Limits,
         parts: &[StoredPart],
-        picked: &[RemovedApp],
         new_signer: &AppCert,
         _confirmed: &crate::signer::UserConfirmed,
     ) -> Result<SignerHandover, pubky_dispatch_core::Error> {
@@ -628,8 +628,7 @@ impl SigningKey {
             limits,
             parts,
             None,
-        )?
-        .with_pending_distrust(picked);
+        )?;
         SignerHandover::seal(&self.key, new_signer, &records)
     }
 }

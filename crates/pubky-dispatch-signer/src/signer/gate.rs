@@ -10,7 +10,7 @@
 //! new.
 //!
 //! Outside the gate, with the records' own key, are only the steps that sign nothing new:
-//! the backup of a version that passed the gate (sealed once in its flow), opening a backup,
+//! the backup of a version that passed the gate (sealed in its flow), opening a backup,
 //! request signatures, and the delivery and publication of signed versions, the re-delivery
 //! that clears an alarm included.
 

@@ -329,7 +329,7 @@ async fn test_protocol_collection_member_listing_resumes_one_union_cursor() {
             }
             read(&mut app, 2).await;
             let mut tx = app.tx().unwrap();
-            tx.delete_prefix("rec/").unwrap();
+            tx.delete_prefixes(&["rec/", "recc/"]).unwrap();
             app.commit(tx).await.unwrap();
             p.w.dispatch.lock().max_page_bytes = 1;
             let before = p.w.dispatch.lock().shared.listings;
@@ -357,7 +357,7 @@ async fn test_protocol_collection_member_listing_resumes_one_union_cursor() {
             );
             // A caller asking for one fixed policy still gets only that member.
             let mut tx = app.tx().unwrap();
-            tx.delete_prefix("rec/").unwrap();
+            tx.delete_prefixes(&["rec/", "recc/"]).unwrap();
             app.commit(tx).await.unwrap();
             while app.list_collection(&members[0]).await.unwrap().more {}
             assert_eq!(app.records_of("task_lists").await.unwrap().len(), 3);

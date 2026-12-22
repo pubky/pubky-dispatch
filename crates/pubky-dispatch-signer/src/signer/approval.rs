@@ -22,6 +22,10 @@
 //! renewing version, committed with it and released the same way. A listed App ID with
 //! other keys is refused.
 //!
+//! With the `approval-inbox` feature, `Signer::review_link` and `Signer::approve_link` take the
+//! app's sign-in link and do steps 3 to 6 below for the host, which only makes the grant, and
+//! `Signer::resume_approvals` finishes what was interrupted (Dispatch wire 3.10.1).
+//!
 //! # What the host does, in this order
 //!
 //! The relay and the Pubky grant are Pubky's transport, so they are the host's, through its
@@ -137,9 +141,12 @@ pub struct AppReview {
     pub renews: bool,
     /// What the review showed, as [`Signer::review`] made it, with no declines.
     shown: ApprovalConsent,
-    request: AppRequest,
+    pub(super) request: AppRequest,
     auth: AuthRequest,
     protocols: Protocols,
+    /// The sign-in link it was read from, for [`Signer::approve_link`].
+    #[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
+    pub(super) link: Option<zeroize::Zeroizing<String>>,
 }
 
 /// The reviewed terms and selected paths that the host saves after user confirmation.
@@ -151,7 +158,7 @@ pub struct AppReview {
 /// the host shows a fresh review.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ApprovalConsent {
-    identity: [u8; 32],
+    pub(super) identity: [u8; 32],
     request: [u8; 32],
     app_id: [u8; 16],
     scopes: Vec<String>,
@@ -267,7 +274,7 @@ impl AppReview {
     }
 
     /// The capabilities to grant: those asked for, in their order, less the declined paths.
-    fn granted_caps(&self) -> String {
+    pub(super) fn granted_caps(&self) -> String {
         self.shown
             .asked_caps
             .split(',')
@@ -403,6 +410,8 @@ impl Signer {
             request: request.clone(),
             auth: auth.clone(),
             protocols,
+            #[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
+            link: None,
         })
     }
 
@@ -573,7 +582,8 @@ impl Signer {
     /// approval's commit until the host reports it delivered ([`Signer::claim_delivered`]),
     /// the records cut the app off, another install is the signer, the records are behind a
     /// newer version of this install's own, or they no longer hold the certificate it names,
-    /// as after a later renewal, a delivery that wasn't taken or a restore. The records hold
+    /// as after a later renewal, a delivery that wasn't taken or a restore. An approval by a
+    /// sign-in link that the signer saves takes its claim with it when it ends. The records hold
     /// a claim only while they can still release it, so this is never true of one that will
     /// never be released (Dispatch wire 3.10.1).
     ///
