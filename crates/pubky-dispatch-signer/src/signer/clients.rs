@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use pubky_dispatch_client::client::answers::{
-    AppsAnswer, HandoverStored, StoredHandover, WriteAnswer,
+    AppsAnswer, HandoverStored, PublicIdentity, StoredHandover, WriteAnswer,
 };
 use pubky_dispatch_client::client::{Batch, Submitted};
 use pubky_dispatch_client::{ClientError, Credentials, DispatchClient};
@@ -130,6 +130,14 @@ impl RequestClient {
     /// `GET /apps` (Dispatch wire 7.4.12).
     pub(crate) async fn apps(&self) -> std::result::Result<AppsAnswer, ClientError> {
         self.0.apps().await
+    }
+
+    /// The document the service holds, read without knowing the key the account answers under
+    /// (Dispatch wire 7.1 "An unpinned public read", 7.4.15).
+    pub(crate) async fn public_identity_unpinned(
+        &self,
+    ) -> std::result::Result<PublicIdentity, ClientError> {
+        self.0.public_identity_unpinned().await
     }
 
     /// The verified generation and service time used together for a reduction cutoff.
