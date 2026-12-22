@@ -1042,6 +1042,10 @@ pub fn check_restore_copies(
 /// `own_prev`. Then the signer writes nothing and refuses this and every later signing call.
 /// With no such version yet, any other install's backup shows it.
 ///
+/// At one service the version decides, since it takes only higher ones. Between two services
+/// the generation comes first, as in Dispatch spec 12.8: a provider loss declared elsewhere can
+/// start below the newest version of the generation lost.
+///
 /// The exception is a losing delivery's backup: one that builds on `own_prev` too and isn't
 /// `own_newest` itself, whatever its version. The service accepted this signer's version on
 /// that `prev`, so it accepted no other document there; this signer's write replaces it. A
@@ -1083,16 +1087,20 @@ pub fn backup_taken_over(
     let Some(mark) = own_newest else {
         return true;
     };
-    // Of the documents that build on none, only a generation 1 one is a first version: a
-    // provider loss's starts a later generation, which the account can still take.
+    // Of the documents that build on none, only version 1 is a first version: a provider
+    // loss's starts a later generation, which the account can still take.
+    let first = |doc: &IdentityDoc| (doc.generation(), doc.version()) == (1, 1);
+    let same_service = doc.inbox().url == mark.inbox().url;
     let same_base = prev == own_prev
         && (prev.is_some()
-            || doc.generation() == 1
-                && mark.generation() == 1
-                && doc.inbox().url == mark.inbox().url
-                && own_created == Some(created));
+            || first(doc) && first(mark) && same_service && own_created == Some(created));
     let losing = same_base && doc.signed() != mark.signed();
-    !losing && doc.version() >= mark.version()
+    let past = if same_service {
+        doc.version() >= mark.version()
+    } else {
+        (doc.generation(), doc.version()) >= (mark.generation(), mark.version())
+    };
+    !losing && past
 }
 
 /// Whether a verified backup's document `doc` built on `prev` proves a conflicting hand-over
@@ -1837,11 +1845,12 @@ mod tests {
         assert!(taken(&theirs, None, CREATED + 1));
         let elsewhere = sign(first([8; 16], "https://elsewhere.example"));
         assert!(taken(&elsewhere, None, CREATED));
-        // Built on this signer's first version, or a provider loss's at the same account,
-        // which builds on none too.
+        // Built on this signer's first version, or after it without a `prev`, as the records
+        // of a recovery in place and a provider loss at the same account keep it.
         let mut next = first([8; 16], "https://inbox.example");
         next.version = 2;
         assert!(taken(&sign(next.clone()), Some(mine.hash()), CREATED));
+        assert!(taken(&sign(next.clone()), None, CREATED));
         next.generation = 2;
         next.recovery_from = Some(1);
         assert!(taken(&sign(next), None, CREATED));
@@ -1859,6 +1868,42 @@ mod tests {
         assert!(backup_taken_over(
             &theirs, None, CREATED, &[1; 16], None, None, None
         ));
+    }
+
+    #[test]
+    fn test_backup_from_another_service_is_ordered_by_its_generation_first() {
+        let doc = |signer: u8, origin: &str, generation, version| {
+            let mut body = IdentityBody::first(
+                identity().public(),
+                [signer; 16],
+                Inbox::new(origin, [5; 32]),
+                IdentityPolicy::default(),
+            );
+            (body.generation, body.version) = (generation, version);
+            body.recovery_from = (generation > 1).then(|| generation - 1);
+            IdentityDoc::sign(&identity(), body).unwrap()
+        };
+        let taken = |doc: &IdentityDoc, mark: &IdentityDoc| {
+            backup_taken_over(
+                doc,
+                None,
+                1,
+                &mark.body().signer,
+                Some(mark),
+                Some([7; 32]),
+                Some(1),
+            )
+        };
+        let (lost, next) = ("https://inbox.example", "https://next.example");
+        // A provider loss declared elsewhere, on a copy behind the newest version here: that
+        // install signs on, and this one stops.
+        let (left, started) = (doc(1, lost, 1, 4), doc(8, next, 2, 3));
+        assert!(taken(&started, &left));
+        assert!(!taken(&left, &started));
+        // One service took this version last, whatever generation a losing one names.
+        let refused = doc(8, lost, 2, 3);
+        assert!(!taken(&refused, &left));
+        assert!(taken(&doc(8, lost, 2, 5), &left));
     }
 
     #[test]

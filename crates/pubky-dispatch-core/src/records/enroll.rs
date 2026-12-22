@@ -389,8 +389,9 @@ impl EnrollmentAnswer {
     }
 
     /// The signer's check that the answer answers `enrollment` (Dispatch wire 3.7): its
-    /// identity, origin, nonce and enrollment hash, and an app limit of at most 255. The
-    /// signer also verifies the response signature with `service_key`.
+    /// identity, origin, nonce and enrollment hash, the creation an `existing` intent names,
+    /// and an app limit of at most 255. The signer also verifies the response signature with
+    /// `service_key`.
     ///
     /// # Errors
     ///
@@ -403,6 +404,10 @@ impl EnrollmentAnswer {
         }
         if self.enrollment != enrollment.hash {
             return invalid("Dispatch wire 3.7: enrollment isn't the enrollment's document hash");
+        }
+        if matches!(body.intent, EnrollmentIntent::Existing { created } if created != self.created)
+        {
+            return invalid("Dispatch wire 3.7: created isn't the account's the enrollment names");
         }
         if self.limits.app_limit > MAX_APP_LIMIT {
             return invalid("Dispatch wire 3.7: app_limit is above 255");
@@ -489,7 +494,7 @@ mod tests {
     #[test]
     fn test_enrollment_answer_checks() {
         let e = Enrollment::sign(&identity(), body()).unwrap();
-        let answer = EnrollmentAnswer::new(&e, [5; 32], Limits::default(), 1_767_225_600_123);
+        let answer = EnrollmentAnswer::new(&e, [5; 32], Limits::default(), 1_767_225_600_000);
         answer.check(&e).unwrap();
         let read = EnrollmentAnswer::from_json(&answer.to_json().unwrap()).unwrap();
         assert_eq!(read, answer);
@@ -499,6 +504,9 @@ mod tests {
         let mut wrong_hash = answer.clone();
         wrong_hash.enrollment = [0; 32];
         assert!(wrong_hash.check(&e).is_err());
+        let mut another_account = answer.clone();
+        another_account.created += 1;
+        assert!(another_account.check(&e).is_err());
         let mut big = answer;
         big.limits.app_limit = 256;
         assert!(big.check(&e).is_err());
