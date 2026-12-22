@@ -1560,7 +1560,7 @@ fn check_app_request(
     let auth = auth_request(&v["auth_request"], wallet);
     assert!(request.binds(&auth));
     assert_eq!(body.secret_hash, auth.secret_hash());
-    records::check_caps(&body.caps, &body.app_id, &[]).unwrap();
+    records::check_caps(&body.caps, &body.app_id).unwrap();
 
     let v3 = IdentityDoc::verify(&docs["alice identity.json"].signed, &alice).unwrap();
     let mut without = v3.body().clone();
@@ -1581,7 +1581,6 @@ fn check_app_request(
             identity,
             listed: &listed,
             app_limit: 32,
-            extra_paths: &[],
             knows_scope: &knows,
         };
         records::check_app_request(signed, auth, &view).map(|(_, approve)| approve)
