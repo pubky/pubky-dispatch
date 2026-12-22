@@ -295,10 +295,15 @@ fn seal_later_hand_over(world: &World, keys: &AppKeys, how: &str) {
     let records = handover
         .open(&identity, &app_id, &keys.bundle_secret())
         .unwrap();
-    let json = records.to_json().unwrap();
-    let json = later_records(world, how, &json, records.identity_doc());
+    let mut json = records.to_json().unwrap().to_vec();
+    if how != "suite" {
+        json = later_records(world, how, &json, records.identity_doc());
+    }
     let recipient = Recipient::new(keys.bundle_public());
-    let envelope = seal_framed(&identity, &recipient, &json).unwrap();
+    let mut envelope = seal_framed(&identity, &recipient, &json).unwrap();
+    if how == "suite" {
+        envelope[5] = 2;
+    }
     let count = 1u32.to_be_bytes();
     let sig = world.key.sign(
         sig::SIGNER_HANDOVER,
@@ -311,7 +316,7 @@ fn seal_later_hand_over(world: &World, keys: &AppKeys, how: &str) {
 
 #[tokio::test]
 async fn test_later_version_hand_over_is_refused_before_anything_is_kept() {
-    for how in RECORDS {
+    for how in RECORDS.into_iter().chain(["suite"]) {
         let world = World::new();
         let (old, target) = handed_over(&world).await;
         seal_later_hand_over(&world, &target.keys, how);
