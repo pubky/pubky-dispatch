@@ -292,9 +292,10 @@ pub fn check_grant_path(path: &str) -> std::result::Result<(), &'static str> {
     // The Dispatch's folder itself, whatever lies in it, and every folder it lies in: so no
     // grant covers identity.json, the signer's backup or another app's files.
     if DISPATCH_FOLDERS.iter().any(|folder| {
-        let rest = path.strip_prefix(folder);
-        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            || path_covers(path, folder)
+        path_covers(path, folder)
+            || path
+                .strip_prefix(folder)
+                .is_some_and(|rest| rest.starts_with('/'))
     }) {
         return Err("a path that lies in or covers the Dispatch's own folders");
     }
