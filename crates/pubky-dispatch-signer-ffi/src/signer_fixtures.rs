@@ -6,8 +6,8 @@ use crate::key_recovery::Environment;
 use crate::signer::{Opener, bind_signer};
 use crate::{
     AuthRequestInfo, HostHomeserver, HostStore, HostVault, NewKeyRecovery, ReceivingAppInfo,
-    RecordsDiscardedConfirmation, SignedDocView, Signer, SignerFfiError, TakeOverError,
-    UserConfirmation, hand_over, protocol, restore,
+    RecordsDiscardedConfirmation, RestoreConfirmation, RestoredSignerView, SignedDocView, Signer,
+    SignerFfiError, TakeOverError, UserConfirmation, hand_over, protocol, restore, role::SignHere,
 };
 use pubky_dispatch_client::{
     clock::{Clock, TestClock},
@@ -184,6 +184,29 @@ impl FixtureService {
             restore::restore_over_unusable(confirmation),
         )
         .await
+    }
+
+    /// [`crate::SignerEnvironment::restore_own`] at the scripted service.
+    pub async fn restore_own(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        signer_id: Vec<u8>,
+        confirmation: RestoreConfirmation,
+    ) -> Result<RestoredSignerView, SignerFfiError> {
+        let call = SignHere::own(&signer_id, confirmation)?;
+        bind_signer(|handle| self.signer_env(handle), store, vault, call).await
+    }
+
+    /// [`crate::SignerEnvironment::take_over_signing`] at the scripted service.
+    pub async fn take_over_signing(
+        &self,
+        vault: Box<dyn HostVault>,
+        store: Box<dyn HostStore>,
+        confirmation: RestoreConfirmation,
+    ) -> Result<RestoredSignerView, SignerFfiError> {
+        let call = SignHere::take_over(confirmation);
+        bind_signer(|handle| self.signer_env(handle), store, vault, call).await
     }
 
     /// [`crate::SignerEnvironment::survey_key_recovery_new`] at the scripted service.

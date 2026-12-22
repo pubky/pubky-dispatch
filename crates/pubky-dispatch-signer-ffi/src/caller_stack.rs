@@ -10,9 +10,10 @@
 
 use crate::test_host::MemoryHost;
 use crate::{
-    HomeserverFailure, HostHomeserver, HostSecret, HostVault, RefusalKind, SignerEnvironment,
-    SignerFfiError, SignerStatus, TransportOptions, UserConfirmation, VaultAddOutcome,
-    VaultFailure, create_keyring, open_keyring, protocol, release_owed_locks, shutdown_signers,
+    HomeserverFailure, HostHomeserver, HostSecret, HostVault, RefusalKind, RestoreConfirmation,
+    SignerEnvironment, SignerFfiError, SignerStatus, TransportOptions, UserConfirmation,
+    VaultAddOutcome, VaultFailure, create_keyring, open_keyring, protocol, release_owed_locks,
+    shutdown_signers,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -241,6 +242,20 @@ fn probe(name: &str, stack: usize) -> Option<()> {
             // No backup on the Homeserver: the refusal, after the backup's read.
             assert_eq!(refusal(block_on(restore)), RefusalKind::NoBackup);
         })),
+        "restore_own" | "take_over_signing" => {
+            let own = name == "restore_own";
+            measured(Box::new(move || {
+                let confirmed = RestoreConfirmation::ByOwnAction;
+                // Nothing is published: no copy shows a signer.
+                let restored = if own {
+                    let id = vec![7; 16];
+                    block_on(env.restore_own(vault.boxed(), store.boxed(), id, confirmed))
+                } else {
+                    block_on(env.take_over_signing(vault.boxed(), store.boxed(), confirmed))
+                };
+                assert_eq!(refusal(restored), RefusalKind::KeyRecovery);
+            }));
+        }
         "survey_key_recovery_new" => measured(Box::new(move || {
             let survey = env.survey_key_recovery_new(vault.boxed(), store.boxed(), None);
             assert_eq!(refusal(block_on(survey)), RefusalKind::KeyRecovery);
@@ -404,6 +419,20 @@ fn sqlite_probe(name: &str, host: &Host, stack: usize) -> Option<()> {
             );
             assert_eq!(refusal(block_on(restore)), RefusalKind::NotSetUp);
         })),
+        "restore_own_sqlite" | "take_over_signing_sqlite" => {
+            let own = name == "restore_own_sqlite";
+            measured(Box::new(move || {
+                let confirmed = RestoreConfirmation::ByOwnAction;
+                let (vault, key_vault) = (vault.boxed(), key_vault.boxed());
+                let restored = if own {
+                    let id = vec![7; 16];
+                    block_on(env.restore_own_sqlite(vault, store_dir, key_vault, id, confirmed))
+                } else {
+                    block_on(env.take_over_signing_sqlite(vault, store_dir, key_vault, confirmed))
+                };
+                assert_eq!(refusal(restored), RefusalKind::KeyRecovery);
+            }));
+        }
         "survey_key_recovery_new_sqlite" => measured(Box::new(move || {
             let survey = env.survey_key_recovery_new_sqlite(
                 vault.boxed(),
@@ -490,6 +519,8 @@ fn exports() -> Vec<&'static str> {
         "create_signer",
         "open_signer",
         "restore_signer",
+        "restore_own",
+        "take_over_signing",
         "survey_key_recovery_new",
         "signer_call",
         "shutdown",
@@ -504,6 +535,8 @@ fn exports() -> Vec<&'static str> {
             "open_signer_sqlite",
             "restore_signer_sqlite",
             "restore_signer_over_unusable_sqlite",
+            "restore_own_sqlite",
+            "take_over_signing_sqlite",
             "survey_key_recovery_new_sqlite",
             "shutdown_sqlite_signers",
             "checkpoint_sqlite_store",
@@ -519,6 +552,8 @@ fn exports() -> Vec<&'static str> {
             "resume_approvals",
             "restore_signer_from_backup",
             "restore_signer_over_unusable",
+            "take_over_signing_from_backup",
+            "take_over_signing_with_the_key_alone",
             "recover",
             "recover_over_unusable",
         ]);
@@ -581,6 +616,19 @@ fn fixture_probe(name: &str, stack: usize) -> Option<()> {
                 let restore =
                     service.restore_signer_over_unusable(Box::new(Seeded), host.boxed(), DISCARDED);
                 signing(block_on(restore).unwrap());
+            }));
+        }
+        "take_over_signing_from_backup" | "take_over_signing_with_the_key_alone" => {
+            // The deepest paths: the backup over usable records, and the key alone over
+            // damaged ones.
+            if name == "take_over_signing_with_the_key_alone" {
+                home.take(SIGNER_BACKUP_PATH).unwrap();
+                damage(&host);
+            }
+            measured(Box::new(move || {
+                let confirmed = RestoreConfirmation::ByOwnAction;
+                let taken = service.take_over_signing(Box::new(Seeded), host.boxed(), confirmed);
+                signing(block_on(taken).unwrap().signer);
             }));
         }
         "recover" | "recover_over_unusable" => {
