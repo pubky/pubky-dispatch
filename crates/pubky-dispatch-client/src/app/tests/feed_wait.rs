@@ -385,15 +385,125 @@ async fn test_feed_wait_rollback_stops_signing_before_and_after_receive() {
     assert!(matches!(app.alarm(), Some(Alarm::Rollback { .. })));
     assert_stopped(&app);
 
+    assert!(app.client.own_reads.as_ref().unwrap().rollback());
+    assert_eq!(app.client.own_reads.as_ref().unwrap().first(), None);
+    app.backup_layered().await.unwrap();
+    let pending = app.pending_duty_events().await.unwrap();
+    let recovery_id = pending
+        .iter()
+        .find_map(|p| match p.event {
+            AppEvent::RecoveryRequired { id, .. } => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        app.unacknowledged_events()
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.id() == Some(recovery_id))
+    );
+    app.ack_events(recovery_id).await.unwrap();
+    assert!(app.pending_duty_events().await.unwrap().is_empty());
+    let held = app.alarm().cloned().unwrap();
+    assert_eq!(app.raise_rollback("sample", "later").await.unwrap(), held);
+    assert_eq!(app.feed_wait(25).wait().await, Woken::ReadLater);
+    assert_eq!(
+        app.receive(None).await.unwrap_err(),
+        AppError::Refused(Refusal::Stopped)
+    );
+
     // A fresh client has the stored alarm but no pending read decisions.
     let env = app.env.clone();
     let id = app.app_id();
     drop(app);
-    let loaded = App::load(env, s.protocol.clone(), World::config(), id)
+    let mut loaded = App::load(env, s.protocol.clone(), World::config(), id)
         .await
         .unwrap();
     assert!(matches!(loaded.alarm(), Some(Alarm::Rollback { .. })));
     assert_stopped(&loaded);
+    assert_eq!(loaded.may_attempt(false), Err(Refusal::Stopped));
+    assert_eq!(loaded.may_attempt(true), Err(Refusal::Stopped));
+    assert_eq!(
+        loaded
+            .submit_batch(reply_grant([47; 32]))
+            .await
+            .unwrap_err(),
+        AppError::Refused(Refusal::Stopped)
+    );
+}
+
+#[tokio::test]
+async fn test_feed_wait_rollback_failed_commit_keeps_decision_until_persisted() {
+    use crate::app::state::key;
+    use crate::app::{Alarm, Refusal};
+    use crate::client::own::Decision;
+    use crate::store::{Fault as StoreFault, FaultStore};
+
+    let s = Setup::new(false);
+    let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let mut app = s.join_on("wallet", store.clone()).await;
+    s.w.dispatch.fail_next(feed_recovery_notice(true));
+    assert!(app.receive(None).await.unwrap().stopped);
+    let id = app.app_id();
+    drop(app);
+
+    let fault = Arc::new(FaultStore::new(store, StoreFault::FailBefore(1)));
+    let env = s.w.signer.env_with(fault.clone(), s.router.clone());
+    let mut app = App::load(env, s.protocol.clone(), World::config(), id)
+        .await
+        .unwrap();
+    assert_eq!(fault.commits(), 0);
+    assert_eq!(app.feed_wait(1).wait().await, Woken::ReadNow);
+    assert_eq!(
+        app.client.own_reads.as_ref().unwrap().first(),
+        Some(Decision::Rollback)
+    );
+    assert!(app.client.own_reads.as_ref().unwrap().rollback());
+
+    assert!(matches!(
+        app.receive(None).await,
+        Err(AppError::Alarm(Alarm::Rollback { .. }))
+    ));
+    assert_eq!(fault.commits(), 1);
+    assert_eq!(app.reader().get::<Alarm>(key::ALARM).await.unwrap(), None);
+    assert_eq!(
+        app.client.own_reads.as_ref().unwrap().first(),
+        Some(Decision::Rollback)
+    );
+    assert!(app.client.own_reads.as_ref().unwrap().rollback());
+    assert!(matches!(
+        app.sign_protocol("sample/v1/grant", &[b"y"]),
+        Err(AppError::Refused(Refusal::NotNow(_)))
+    ));
+    assert!(matches!(
+        app.sign_message(note_to_bob(&s, "later")),
+        Err(AppError::Refused(Refusal::NotNow(_)))
+    ));
+    assert_eq!(app.may_attempt(false), Err(Refusal::Stopped));
+    assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
+
+    assert_eq!(
+        app.receive(None).await.unwrap_err(),
+        AppError::Refused(Refusal::Stopped)
+    );
+    assert_eq!(fault.commits(), 2);
+    assert!(matches!(
+        app.reader().get::<Alarm>(key::ALARM).await.unwrap(),
+        Some(Alarm::Rollback { .. })
+    ));
+    assert_eq!(app.client.own_reads.as_ref().unwrap().first(), None);
+    assert!(app.client.own_reads.as_ref().unwrap().rollback());
+    assert_eq!(
+        app.sign_protocol("sample/v1/grant", &[b"z"]),
+        Err(AppError::Refused(Refusal::Stopped))
+    );
+    assert_eq!(
+        app.sign_message(note_to_bob(&s, "after")),
+        Err(AppError::Refused(Refusal::Stopped))
+    );
+    app.backup_layered().await.unwrap();
+    assert_eq!(app.feed_wait(25).wait().await, Woken::ReadLater);
 }
 
 #[tokio::test]
