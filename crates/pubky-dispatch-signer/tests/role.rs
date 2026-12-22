@@ -428,6 +428,7 @@ async fn test_role_failure_never_leads_to_the_key_alone() {
         "identity.json",
         "account",
         "apps",
+        "unavailable",
         "refused",
         "store",
     ] {
@@ -453,9 +454,13 @@ async fn test_role_failure_never_leads_to_the_key_alone() {
                 }
                 "account" => world.dispatch.fail_next(unreachable("/account")),
                 "apps" => world.dispatch.fail_next(unreachable("/apps")),
-                "refused" => world.dispatch.fail_next(Fault::Error {
+                "unavailable" | "refused" => world.dispatch.fail_next(Fault::Error {
                     path: "/apps".into(),
-                    code: ErrorCode::Unavailable,
+                    code: if fault == "refused" {
+                        ErrorCode::Staged
+                    } else {
+                        ErrorCode::Unavailable
+                    },
                     current: serde_json::Value::Null,
                 }),
                 _ => store.fail(true),
@@ -465,7 +470,7 @@ async fn test_role_failure_never_leads_to_the_key_alone() {
             let error = failed.unwrap_err();
             let expected = match fault {
                 "backup" | "identity.json" => matches!(error, SignerError::Homeserver(_)),
-                "account" | "apps" => matches!(error, SignerError::Dispatch(_)),
+                "account" | "apps" | "unavailable" => matches!(error, SignerError::Dispatch(_)),
                 "refused" => {
                     error == SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::NotServing))
                 }

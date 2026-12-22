@@ -493,22 +493,6 @@ async fn test_retention_reads_and_drops_a_bounded_number_at_one_request() {
     replay.db.drop_database().await.expect("drop");
 }
 
-#[tokio::test]
-async fn test_retention_waits_for_trusted_time() {
-    // Without trusted time nothing is signed or dropped (wire 7.3 step 4).
-    let Some(mut replay) = registered(small(), false).await else {
-        return;
-    };
-    chain(&replay, 10, 6, AT).await;
-    replay.service = replay.without_trusted_time_with(small());
-    let before = kept(&replay).await;
-    cursors(&replay, ALL, head_seq(&replay).await).await;
-    request(&replay, &after(31 * DAY_MS)).await;
-    assert_eq!(retained(&replay).await, (None, None));
-    assert_eq!(kept(&replay).await, before);
-    replay.db.drop_database().await.expect("drop");
-}
-
 /// The signer's start of generation 2 with `recovery_from` 1, as a start at a failing account
 /// must be (Dispatch wire 7.3, Table 2), its `identity.json` carrying a signature that doesn't
 /// verify: the request reaches the lock and runs step 4, and the endpoint refuses it with

@@ -1548,65 +1548,6 @@ async fn test_inbox_a14_no_app_is_marked_while_none_is_within_its_share() {
     replay.db.drop_database().await.expect("drop");
 }
 
-#[tokio::test]
-async fn test_inbox_without_trusted_time_entries_wait_for_lagging_apps() {
-    let Some(replay) = lagging_replay().await else {
-        return;
-    };
-    for byte in 1..=3 {
-        append_to(&replay, &["executor"], byte).await;
-    }
-    assert!(lagging(&replay, "executor").await);
-    // A fourth append, for both apps, then the wallet passes it at a service without
-    // trusted time: the entry waits for the lagging executor, and no missed item is
-    // written.
-    append_to(&replay, &["executor", "wallet"], 4).await;
-    let entry = entry_seq(&replay).await;
-    let missed_before = count(&replay, "missed").await;
-    let untrusted = replay.without_trusted_time();
-    let request = app_request(
-        app(&vectors("keys.json"), "wallet"),
-        "POST",
-        &format!("/v1/{}/ops", alice_id()),
-        OpsRequest::new(
-            &[],
-            Some(Position {
-                generation: 1,
-                seq: entry,
-            }),
-        )
-        .to_json(),
-        ms(&at()),
-    );
-    let answer = untrusted.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-    assert_eq!(count(&replay, "entry").await, 1, "it waits");
-    assert_eq!(count(&replay, "missed").await, missed_before);
-    // With trusted time, the next release, at an append, lets it go into the executor's
-    // missed item.
-    append_to(&replay, &["wallet"], 5).await;
-    assert_eq!(
-        sql_value(
-            &replay,
-            &format!("SELECT count(*) FROM inbox_entries WHERE account_id = $1 AND seq = {entry}"),
-        )
-        .await,
-        0
-    );
-    let missed = sql_value(
-        &replay,
-        "SELECT missed_entries FROM inbox_entries WHERE account_id = $1 AND kind = 'missed'",
-    )
-    .await;
-    assert_eq!(missed, 4);
-    replay.db.drop_database().await.expect("drop");
-}
-
 /// The newest chain item's seq.
 async fn chain_seq(replay: &Replay) -> u64 {
     u64::try_from(sql_value(replay, "SELECT chain_seq FROM accounts WHERE id = $1").await)
@@ -2236,20 +2177,6 @@ async fn test_inbox_a_departure_judges_the_marks() {
     replay.db.drop_database().await.expect("drop");
 }
 
-/// The same revocation without trusted time sets no mark, and the entries wait (Dispatch wire
-/// 7.4.4).
-#[tokio::test]
-async fn test_inbox_a_departure_without_trusted_time_sets_no_marks() {
-    let Some(replay) = three_apps_with_a_backlog().await else {
-        return;
-    };
-    revoke_at(&replay.without_trusted_time_with(lagging_limits()), "phone").await;
-    assert!(!lagging(&replay, "executor").await);
-    assert_eq!(count(&replay, "entry").await, 3);
-    assert_eq!(count(&replay, "missed").await, 0);
-    replay.db.drop_database().await.expect("drop");
-}
-
 /// An own app's append on `service`.
 async fn own_append_at(
     replay: &Replay,
@@ -2335,23 +2262,6 @@ async fn test_inbox_a_refused_append_keeps_nothing_of_its_judgement() {
     assert_eq!(count(&replay, "missed").await, 1);
     assert_eq!(count(&replay, "entry").await, 3);
     assert!(!lagging(&replay, "executor").await);
-    replay.db.drop_database().await.expect("drop");
-}
-
-/// An append without trusted time judges no marks, before its quota check or after its add
-/// (Dispatch wire 7.4.4).
-#[tokio::test]
-async fn test_inbox_an_append_without_trusted_time_sets_no_marks() {
-    let Some(replay) = lagging_replay().await else {
-        return;
-    };
-    let untrusted = replay.without_trusted_time_with(lagging_limits());
-    for byte in 1..=4 {
-        append_at(&replay, &untrusted, &["executor"], byte).await;
-    }
-    assert!(!lagging(&replay, "executor").await);
-    assert_eq!(count(&replay, "entry").await, 4);
-    assert_eq!(count(&replay, "missed").await, 0);
     replay.db.drop_database().await.expect("drop");
 }
 

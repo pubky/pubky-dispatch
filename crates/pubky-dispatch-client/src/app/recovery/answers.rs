@@ -51,10 +51,8 @@ impl SavedAnswers {
         if loss.step < RecoveryStep::Resend {
             return None;
         }
-        // The head was for the evidence upload. Registration already used the
-        // old clock sample to determine the residual window.
+        // The head was for the evidence upload.
         loss.newest_head = None;
-        loss.old_offset_ms = None;
         Some(Self { loss })
     }
 
@@ -77,10 +75,9 @@ impl SavedAnswers {
             })
             || loss
                 .declared_at_ms
-                .is_none_or(|t| t > pubky_dispatch_core::time::MAX_TIME_MS)
+                .is_none_or(|t| t == 0 || t > pubky_dispatch_core::time::MAX_TIME_MS)
             || loss.cursor_time_ms > pubky_dispatch_core::time::MAX_TIME_MS
             || loss.newest_head.is_some()
-            || loss.old_offset_ms.is_some()
             || loss.reply_peers.len() > MAX_LOSS_REPLY_PEERS
             || !loss
                 .reply_peers

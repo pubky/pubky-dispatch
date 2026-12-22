@@ -316,6 +316,18 @@ impl World {
             })
     }
 
+    /// The operator of the service at `origin` changes its key (Dispatch spec 12.5): returns
+    /// the new one. For the service alone: the scripted Dispatch changes an account's key
+    /// with the account.
+    #[cfg(test)]
+    pub(crate) async fn change_service_key(&self, origin: &str) -> Result<[u8; 32], HarnessError> {
+        let key = self
+            .change_service(origin, RealDispatch::change_service_key)
+            .await?;
+        self.checker.dispatch_key(key);
+        Ok(key)
+    }
+
     #[cfg(test)]
     pub(crate) async fn snapshot_account(
         &self,
@@ -552,21 +564,6 @@ impl World {
                 Ok(())
             }
         }
-    }
-
-    /// The operator of the service at `origin` changes its key (Dispatch spec 12.5), which
-    /// this returns. A scripted Dispatch keeps one key.
-    ///
-    /// # Errors
-    ///
-    /// When no service runs at `origin`, or it can't be started again.
-    #[cfg(test)]
-    pub(crate) async fn change_service_key(&self, origin: &str) -> Result<[u8; 32], HarnessError> {
-        let key = self
-            .change_service(origin, async |dispatch| dispatch.change_service_key().await)
-            .await?;
-        self.checker.dispatch_key(key);
-        Ok(key)
     }
 
     /// Retain one authenticated erasure at a controlled outcome boundary in either backend.
