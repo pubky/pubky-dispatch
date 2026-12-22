@@ -64,7 +64,7 @@ App hosts end a protocol's reconciliation with `App::end_reconcile_for(protocol)
 
 Before closing the database, await `Service::shutdown` or, if the service has yet to be constructed, `ServiceStore::shutdown`. A service dropped without it keeps the lock until the work it accepted has ended. The lock stops a second process from starting to commit; a commit already sent when a process stops may still land after another takes the lock (`docs/configuration.md`, "Embedding the service").
 
-The core's `taken_over` and `backup_taken_over` take the creation of the account the signer's newest version was accepted at, `own_created`, and `backup_taken_over` also the backup's own, `created`. Pass the creation the signer keeps with that version, or `None` while it holds none.
+The core's `taken_over` and `backup_taken_over` take the creation of the account the signer's newest version was accepted at, `own_created`, and `backup_taken_over` also the backup's own, `created`. Pass the creation the signer keeps with that version, or `None` while it holds none. Between two services they compare the generation before the version. `EnrollmentAnswer::check` also refuses an answer to an `existing` enrollment that carries another `created`.
 
 ### Caller changes already on main
 
