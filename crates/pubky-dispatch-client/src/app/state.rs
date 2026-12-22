@@ -689,6 +689,8 @@ pub(crate) struct PendingRecord {
 /// protocols' reconciliation ends it, and the record goes with the mode.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RestoreState {
+    /// The highest `n` of the backup's receive keys, which tells them from later ones.
+    pub(crate) n_floor: u64,
     /// Whether a read took the app's own directory entry since the restore: until then the
     /// base its next record builds on isn't known (Dispatch spec 4.2).
     pub(crate) key_checked: bool,

@@ -2863,6 +2863,7 @@ impl App {
                 }
                 receive_keys.insert(held.key.n, held);
             }
+            let n_floor = receive_keys.keys().next_back().copied().unwrap_or(0);
             let mut cursor = backup.cursor;
             // The service may hold a later cursor: the first move after the restore is sent.
             cursor.at_service = 0;
@@ -3282,6 +3283,7 @@ impl App {
                 alarm: None,
                 pause: None,
                 restore: Some(RestoreState {
+                    n_floor,
                     key_checked: false,
                     key_open: true,
                     key_current: false,
@@ -5121,7 +5123,9 @@ impl App {
 
     /// `leave` at the service, once: the intent is committed first, so a crash calls it
     /// again; an app the service already counts as departed is answered `403 not_current`,
-    /// which is the leave done.
+    /// which is the leave done. So is `403 cert_expired`: the service serves an app whose
+    /// certificate has expired nothing more, and takes no leave from it, which must not keep
+    /// the user from leaving on this device (Dispatch spec 12.3).
     async fn leave_at_service(&mut self, two_step: bool) -> Result<(), AppError> {
         if self.state.leave.is_some_and(|l| l.left_at_ms.is_some()) {
             return Ok(());
@@ -5157,7 +5161,13 @@ impl App {
                 true
             }
             Err(error)
-                if error.code() == Some(pubky_dispatch_core::http::ErrorCode::NotCurrent) =>
+                if matches!(
+                    error.code(),
+                    Some(
+                        pubky_dispatch_core::http::ErrorCode::NotCurrent
+                            | pubky_dispatch_core::http::ErrorCode::CertExpired
+                    )
+                ) =>
             {
                 true
             }

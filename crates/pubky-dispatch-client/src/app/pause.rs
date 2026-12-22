@@ -199,31 +199,35 @@ impl App {
     /// directory entry once: a copy left behind learns that it is paused before it changes anything
     /// (Dispatch spec 3.6). Every remote write calls it, before the write is noted as sent.
     ///
+    /// Returns `false` when the service showed the app nothing to compare: it holds no record
+    /// of the app yet, as after a provider change, or no longer, or the app's certificate has
+    /// expired (Dispatch wire 7.2). The next write then reads again. A write to the Dispatch
+    /// goes all the same, and gets the service's own answer, and so does a backup. The
+    /// Homeserver gives no such answer: what the app writes there it checks itself
+    /// ([`App::publish_owed`], [`App::unpublish_to_leave`]).
+    ///
     /// # Errors
     ///
     /// [`Refusal::Paused`] when the app is paused or this read pauses it; the read's failure,
     /// after which nothing is written and the next write reads again.
     pub(crate) fn check_own_key(
         &mut self,
-    ) -> crate::transport::BoxFuture<'_, Result<(), AppError>> {
+    ) -> crate::transport::BoxFuture<'_, Result<bool, AppError>> {
         // Boxed, as `App::receive_inner` says: writes await it from inside a read.
         Box::pin(async move {
             self.refuse_paused()?;
             if !self.own_key_unchecked() {
-                return Ok(());
+                return Ok(true);
             }
             match self.read_own_directory().await {
-                Ok(_) => Ok(()),
-                // The service holds no record of the app yet, as after a provider change, or
-                // the app's certificate has expired (Dispatch wire 7.2): there is nothing to
-                // compare, the write goes, and the next one reads again.
+                Ok(_) => Ok(true),
                 Err(error)
                     if matches!(
                         error.code(),
                         Some(ErrorCode::NotCurrent | ErrorCode::CertExpired)
                     ) =>
                 {
-                    Ok(())
+                    Ok(false)
                 }
                 Err(error) => Err(error),
             }
