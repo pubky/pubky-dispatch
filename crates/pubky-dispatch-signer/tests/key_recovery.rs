@@ -549,13 +549,17 @@ async fn test_key_recovery_leaves_a_matching_backup_to_the_restore() {
 }
 
 #[tokio::test]
-async fn test_key_recovery_retries_a_matching_backup_after_429_or_503() {
-    // A temporary failure at the current service doesn't disqualify the backup
-    // (Dispatch wire 3.13, 7.1, Dispatch spec 6.4).
+async fn test_key_recovery_retries_a_matching_backup_after_a_temporary_failure() {
+    // A temporary failure at the current service doesn't disqualify the backup, nor does any
+    // answer given before the body was read, which is final for nothing (Dispatch wire 3.13,
+    // 7.1, Dispatch spec 6.4).
     for (code, before_body) in [
         (ErrorCode::RateLimited, false),
-        (ErrorCode::RateLimited, true),
         (ErrorCode::Unavailable, false),
+        (ErrorCode::StaleTimestamp, false),
+        (ErrorCode::RateLimited, true),
+        (ErrorCode::TooLarge, true),
+        (ErrorCode::NotFound, true),
     ] {
         let world = World::new();
         let (mut first, _) = world.enrolled().await;
@@ -602,6 +606,47 @@ async fn test_key_recovery_retries_a_matching_backup_after_429_or_503() {
         assert_eq!(world.backup().identity_doc().signed(), doc.signed());
         restored_from_the_backup(&world, &mut signer, app.keys.app_id_bytes(), &before).await;
     }
+}
+
+#[tokio::test]
+async fn test_key_recovery_over_unusable_records_retries_the_backup_after_an_unread_answer() {
+    // An answer given before the body was read doesn't turn the restore of a matching backup
+    // into a recovery with the key alone (Dispatch wire 3.13, 7.1).
+    let world = World::new();
+    let (mut first, store) = world.enrolled().await;
+    let (app, _) = joined(&world, &mut first, 3).await;
+    let before = first.identity_doc().unwrap().unwrap();
+    drop(first);
+    damage_flow(&world, &store);
+    let shown = survey(&world, &store).await.unwrap();
+    assert_eq!(shown.backup, BackupFound::Matches);
+    let restore = || {
+        Box::pin(Signer::restore_over_unusable(
+            world.env(store.clone()),
+            world.keyring(),
+            RecordsDiscarded::shown_and_confirmed()
+                .and_key_recovery(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[])),
+        ))
+    };
+    let requests = world.transport.requests().len();
+    world.dispatch.fail_next(DispatchFault::BeforeTheBody {
+        path: "/apps".into(),
+        code: ErrorCode::TooLarge,
+    });
+    let error = restore().await.unwrap_err();
+    assert!(
+        dispatch_error(&error, |e| matches!(
+            e,
+            ClientError::BodyUnread {
+                code: ErrorCode::TooLarge,
+                ..
+            }
+        )),
+        "{error:?}"
+    );
+    let mut signer = restore().await.unwrap();
+    world.assert_request_attempts(requests, "POST", "/enroll", 0);
+    restored_from_the_backup(&world, &mut signer, app.keys.app_id_bytes(), &before).await;
 }
 
 #[tokio::test]

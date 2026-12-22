@@ -1338,7 +1338,11 @@ impl Signer {
                     status: 429 | 500..,
                     ..
                 }
-                | ClientError::BodyUnread { status: 429, .. }
+                | ClientError::Dispatch {
+                    code: ErrorCode::StaleTimestamp,
+                    ..
+                }
+                | ClientError::BodyUnread { .. }
         );
         if !transient {
             return Ok(true);
