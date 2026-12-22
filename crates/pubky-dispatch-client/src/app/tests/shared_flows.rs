@@ -23767,6 +23767,48 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_th
 }
 
 #[tokio::test]
+async fn test_restore_not_ended_by_a_key_of_its_backup_in_the_feed() {
+    // The backup holds key 1 with its registration unanswered; the app registered key 2
+    // after it, and a scope-removing renewal cut that off. The restored app waits for its
+    // certificate in the feed before it registers a key of its own, and meets both keys on
+    // the way: key 1 isn't the restore's own, so key 2 is still taken as the app's own.
+    let s = Setup::new();
+    let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
+    s.w.dispatch
+        .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
+    assert!(wallet.rotate().await.is_err());
+    let backup = wallet.backup().await.unwrap();
+    for _ in 0..2 {
+        s.w.clock.advance_ms(1_000);
+        assert!(wallet.rotate().await.unwrap());
+    }
+    assert_eq!(wallet.receive_key_numbers().last(), Some(&2));
+    s.w.clock.advance_ms(1_000);
+    let earlier = wallet.cert().clone();
+    let renewed = renewed_cert(&s, "wallet", &["sample-c"]);
+    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+    drop(wallet);
+
+    let mut restored = App::restore(
+        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        s.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        restored.receive(None).await.unwrap();
+        assert_eq!(restored.pause(), None);
+    }
+    assert_eq!(restored.cert().hash(), renewed.hash());
+    assert_eq!(restored.receive_key_numbers().last(), Some(&3));
+    assert_eq!(taken(&restored), vec![2]);
+    assert!(!restored.restore_key_open());
+}
+
+#[tokio::test]
 async fn test_rotate_before_first_read_after_restore_does_not_mark_key_checked() {
     // Calling `rotate()` on a fresh restore before the first `receive()` must not mark the
     // restore's key check done or allow record changes to overwrite a newer published app

@@ -3202,7 +3202,7 @@ async fn test_app_key_bundle_with_a_missing_epoch_asks_for_a_full_bundle() {
 
 /// The signer stores `me`'s key bundle part over `first`..=`last` at the scripted Dispatch,
 /// through its batch path: the `seq` it takes.
-fn store_part(w: &World, me: [u8; 16], cert: &AppCert, first: u64, last: u64) -> u64 {
+pub(super) fn store_part(w: &World, me: [u8; 16], cert: &AppCert, first: u64, last: u64) -> u64 {
     let has_keys = |s: &str| SampleProtocol::default().has_keys(s);
     let mut seq = 0;
     for part in seal_bundle_parts(&w.alice, cert, first, last, &has_keys).unwrap() {

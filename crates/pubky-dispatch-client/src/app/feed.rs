@@ -468,10 +468,12 @@ impl App {
                 self.reload = true;
             }
             let mut report = match result {
-                // A write of this read found the app left behind: the read stopped there.
+                // A write of this read found the app left behind: the read stopped there,
+                // and the report and the memory show what the store holds.
                 Err(error)
                     if !paused && matches!(error.unkept(), AppError::Refused(Refusal::Paused)) =>
                 {
+                    self.ready_local().await?;
                     self.paused_report()
                 }
                 result => result?,
@@ -2432,6 +2434,7 @@ impl App {
         // one, so an effect is never kept while the service can't be reached.
         self.fresh_service_time().await?;
         // Before the effect is kept, which says it may have been sent.
+        self.commit_before_look(read).await?;
         self.check_own_key().await?;
         let batch = self.sign_ops(effect.ops, cursor_to)?;
         let pending = PendingEffect {
@@ -3307,6 +3310,16 @@ impl App {
         self.put_told(&mut read.tx)?;
         let tx = std::mem::replace(&mut read.tx, self.tx()?);
         self.commit(tx).await
+    }
+
+    /// Before a write made while the read's writes are open, when it is the one that looks at
+    /// the app's own entry ([`App::check_own_key`]): commit them first. A look that pauses
+    /// the app ends the read there, and what the read reported before it is kept.
+    async fn commit_before_look(&mut self, read: &mut Read) -> Result<(), AppError> {
+        if self.own_key_unchecked() {
+            self.commit_read(read).await?;
+        }
+        Ok(())
     }
 
     fn effect_refused(
@@ -4384,6 +4397,8 @@ impl App {
                     {
                         // Fetched before the cursor passes the part (Dispatch spec 3.5). A
                         // part stored after the full-bundle request answers it.
+                        // The fetch may ask for a full bundle, a write.
+                        self.commit_before_look(read).await?;
                         self.part_stored(envelope.server_time);
                         self.fetch_key_parts().await?;
                         Ok(Step::Pass)

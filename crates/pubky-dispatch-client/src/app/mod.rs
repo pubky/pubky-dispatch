@@ -399,6 +399,8 @@ pub enum LeaveReport {
 /// device sync (Dispatch spec 3.1, 3.6). Sensitive: its `Debug` shows no key.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceKeys {
+    /// The generation the sharing device follows, whose service `registered` speaks of.
+    generation: u64,
     receive_keys: Vec<HeldKeyOut>,
     known: Vec<(String, u64)>,
     rotation_ms: u64,
@@ -408,6 +410,8 @@ pub struct DeviceKeys {
 struct HeldKeyOut {
     key: ReceiveKey,
     record: SignedDoc,
+    /// Whether the service the sharing device follows registered it, as far as it knows.
+    registered: bool,
 }
 
 impl std::fmt::Debug for DeviceKeys {

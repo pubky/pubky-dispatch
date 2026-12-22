@@ -115,7 +115,8 @@ impl App {
         Ok(pause)
     }
 
-    /// Pause on `record`, the key another copy registered, committing `tx` with it.
+    /// Pause on `record`, the key another copy registered, committing `tx` with it. A leave
+    /// the service hasn't answered goes with it: the App ID is the other copy's too.
     pub(crate) async fn pause_on(
         &mut self,
         record: &ReceiveKeyRecord,
@@ -124,8 +125,10 @@ impl App {
         let pause = self
             .put_pause(record.n(), &record.kid(), None, &mut tx)
             .await?;
+        tx.delete(key::LEAVE)?;
         self.commit(tx).await?;
         self.state.pause = Some(pause);
+        self.state.leave = None;
         Err(Refusal::Paused.into())
     }
 
@@ -153,14 +156,18 @@ impl App {
     /// since a provider loss changed the service it follows.
     /// Never for one that can't be left behind or has nothing to compare: a join not
     /// answered yet, a restore whose own key isn't registered, devices that share the app's
-    /// keys, and an app that is stopped, leaving or gone.
-    fn own_key_unchecked(&self) -> bool {
+    /// keys, and an app that is stopped, left or gone. A leave the service hasn't answered is
+    /// still to be sent, so it looks.
+    pub(crate) fn own_key_unchecked(&self) -> bool {
         !self.own_key_checked
             && matches!(self.state.join, JoinStep::Done)
             && !self.restore_key_open()
             && !self.state.device.multi_device
             && self.state.alarm.is_none()
-            && self.state.leave.is_none()
+            && self
+                .state
+                .leave
+                .is_none_or(|leave| leave.left_at_ms.is_none())
             && self.state.gone.is_none()
     }
 

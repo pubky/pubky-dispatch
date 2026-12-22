@@ -8496,6 +8496,7 @@ async fn test_loss_registration_taken_by_another_device_is_adopted() {
     let other = pubky_dispatch_core::keys::ReceiveKey::generate(1).unwrap();
     register_first(&lost, &app, &wallet_key_record(&app, &other));
     app.take_device_keys(crate::app::DeviceKeys {
+        generation: 2,
         receive_keys: Vec::new(),
         known: vec![(pubky_dispatch_core::enc::b64(&other.kid), 1)],
         rotation_ms: 0,
@@ -9687,6 +9688,7 @@ async fn test_loss_record_the_new_service_refuses_is_never_published() {
         )
         .unwrap();
     app.take_device_keys(crate::app::DeviceKeys {
+        generation: 2,
         receive_keys: Vec::new(),
         known: vec![(pubky_dispatch_core::enc::b64(&other.kid), 1)],
         rotation_ms: 0,

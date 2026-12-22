@@ -94,6 +94,17 @@ fn target() -> RecordTarget {
     RecordTarget::new(items(), b"key")
 }
 
+/// Another copy's key `n` of the wallet, as a service names it.
+fn other_key(app: &App, n: u64) -> ReceiveKeyRecord {
+    let key = ReceiveKey::from_secret(n, [48; 32]);
+    ReceiveKeyRecord::sign(
+        &app_keys("wallet"),
+        app.cert(),
+        ReceiveKeyBody::new(app.cert(), &key),
+    )
+    .unwrap()
+}
+
 /// The wallet left behind and closed: it read its feed to the end, and another copy of it
 /// registered key 1 since.
 async fn left_behind(w: &World) -> [u8; 16] {
@@ -543,19 +554,10 @@ async fn test_pause_not_set_by_an_earlier_key_in_the_directory() {
         w.clock.advance_ms(1_000);
         assert!(app.rotate().await.unwrap());
     }
-    let shown = |app: &App, n: u64| {
-        let key = ReceiveKey::from_secret(n, [48; 32]);
-        ReceiveKeyRecord::sign(
-            &app_keys("wallet"),
-            app.cert(),
-            ReceiveKeyBody::new(app.cert(), &key),
-        )
-        .unwrap()
-    };
-    let earlier = shown(&app, 1);
+    let earlier = other_key(&app, 1);
     app.judge_directory_key(&earlier).await.unwrap();
     assert_eq!(app.pause(), None);
-    let later = shown(&app, 3);
+    let later = other_key(&app, 3);
     assert_paused(app.judge_directory_key(&later).await);
     assert_eq!(app.pause().map(|pause| pause.n), Some(3));
 }
@@ -915,4 +917,229 @@ async fn test_pause_of_a_read_is_reported_with_a_provider_loss_unfinished() {
     assert_eq!(app.pause().map(|pause| pause.n), Some(2));
     assert_eq!(elsewhere(&report.events).len(), 1);
     assert!(report.held_cursor.is_some());
+}
+
+#[tokio::test]
+async fn test_pause_in_the_middle_of_a_page_keeps_what_the_read_did_before() {
+    // The first effect after a load looks at the app's own entry with the page's earlier
+    // items open: what the read told of them is in the store with the pause, whether they
+    // came on the same page or on the one before.
+    for page_size in [50, 1] {
+        let w = World::new();
+        let phone = w.join("phone").await;
+        let app = w.join("wallet").await;
+        let me = app.app_id();
+        let cert = app.cert().clone();
+        drop(app);
+        let (seq, notice) = w
+            .dispatch
+            .send(
+                &w.alice,
+                &app_keys("phone"),
+                phone.cert(),
+                "sample.notice",
+                json!({ "text": "no effect" }),
+                &[me],
+            )
+            .unwrap();
+        let (note, _) = w.note(me, "with an effect");
+        other_copy_registers(&w.dispatch, &cert, 1);
+        let mut loaded = w.load(me).await;
+        loaded.config.page_size = page_size;
+        let report = loaded.receive(None).await.unwrap();
+        assert!(report.stopped);
+        assert_eq!(elsewhere(&report.events).len(), 1);
+        assert!(super::flows::received(&report.events, seq));
+        assert!(!super::flows::received(&report.events, note));
+        assert_eq!(report.cursor.seq, note - 1);
+        assert_eq!(loaded.cursor(), report.cursor);
+        drop(loaded);
+        let stored = w.load(me).await;
+        assert_eq!(stored.pause().map(|pause| pause.n), Some(1));
+        assert_eq!(stored.cursor(), report.cursor, "pages of {page_size}");
+        let local = format!("notes/{}", notice.msg_id);
+        assert!(
+            stored
+                .protocol_get("sample", local.as_bytes())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_pause_at_a_key_request_in_a_page_keeps_what_the_read_did_before() {
+    // The first write after a load asks for the keys a bundle part on the page left short.
+    let w = World::new();
+    let phone = w.join("phone").await;
+    let app = w.join("wallet").await;
+    let me = app.app_id();
+    let cert = app.cert().clone();
+    drop(app);
+    let (seq, _) = w
+        .dispatch
+        .send(
+            &w.alice,
+            &app_keys("phone"),
+            phone.cert(),
+            "sample.notice",
+            json!({ "text": "no effect" }),
+            &[me],
+        )
+        .unwrap();
+    w.next_doc(|body| body.data_epoch = 3);
+    let part = super::flows::store_part(&w, me, &cert, 3, 3);
+    other_copy_registers(&w.dispatch, &cert, 1);
+    let mut loaded = w.load(me).await;
+    let report = loaded.receive(None).await.unwrap();
+    assert_eq!(elsewhere(&report.events).len(), 1);
+    assert!(super::flows::received(&report.events, seq));
+    assert_eq!(report.cursor.seq, part - 1);
+    drop(loaded);
+    assert_eq!(w.load(me).await.cursor(), report.cursor);
+    assert!(w.dispatch.app(&me).full_requested.is_none());
+}
+
+#[tokio::test]
+async fn test_pause_before_a_leave_is_tried_again_after_a_load() {
+    // The leave never reached the service, and another copy took over since: trying it again
+    // would take down that copy's app.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    app.receive(None).await.unwrap();
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "leave".into(),
+        after: 0,
+    });
+    assert!(app.leave(LeaveMode::TwoStep).await.is_err());
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 1);
+    drop(app);
+    let mut loaded = w.load(me).await;
+    assert_paused(loaded.leave(LeaveMode::TwoStep).await);
+    assert!(!w.dispatch.app(&me).departed);
+    // The leave is over: the app is paused, and says so.
+    assert_paused(loaded.receive(None).await);
+    drop(loaded);
+    let mut loaded = w.load(me).await;
+    assert_paused(loaded.leave(LeaveMode::TwoStep).await);
+    assert_eq!(loaded.may_attempt(false), Err(Refusal::Paused));
+}
+
+#[tokio::test]
+async fn test_pause_not_set_by_a_conflict_that_names_an_earlier_key() {
+    // A service that went back to an earlier state names a key from before the app's own
+    // newest: this copy is the one that took over.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.receive(None).await.unwrap();
+    for _ in 0..2 {
+        w.clock.advance_ms(1_000);
+        assert!(app.rotate().await.unwrap());
+    }
+    let conflict = |app: &App, n: u64| Fault::Error {
+        path: "ops".into(),
+        code: pubky_dispatch_core::http::ErrorCode::Conflict,
+        current: json!({ "receive_key": other_key(app, n).signed() }),
+    };
+    w.dispatch.fail_next(conflict(&app, 1));
+    assert!(!app.rotate().await.unwrap());
+    assert_eq!(app.pause(), None);
+    // One above it is the sign.
+    w.dispatch.fail_next(conflict(&app, 3));
+    assert_paused(app.rotate().await);
+    assert_eq!(app.pause().map(|pause| pause.n), Some(3));
+}
+
+#[tokio::test]
+async fn test_pause_at_a_move_on_a_conflict_over_a_registered_key() {
+    // The entry at the next service showed the app's own key, and another copy registered
+    // above it before the re-registration got there.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = moves::join(&w, &router).await;
+    let n_key = moves::next_key();
+    w.dispatch
+        .freeze(&moves::freeze_for(&w, &n_key, 2))
+        .unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    app.receive(None).await.unwrap();
+    let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+    moves::publish_at(&w, &next, inbox, 2, None);
+    next.fail_next(Fault::Error {
+        path: "ops".into(),
+        code: pubky_dispatch_core::http::ErrorCode::Conflict,
+        current: json!({ "receive_key": other_key(&app, 1).signed() }),
+    });
+    assert!(app.receive(None).await.unwrap().stopped);
+    assert_eq!(app.pause().map(|pause| pause.n), Some(1));
+}
+
+#[tokio::test]
+async fn test_pause_not_hidden_by_a_device_sync_from_before_a_provider_loss() {
+    // Another device's keys, registered at the lost service, come after the loss: they say
+    // nothing of the next service, where another copy registered above this device's key.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = moves::join(&w, &router).await;
+    app.set_multi_device(true).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let mut device = App::restore(
+        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    device.receive(None).await.unwrap();
+    for _ in 0..3 {
+        w.clock.advance_ms(1_000);
+        assert!(device.rotate().await.unwrap());
+    }
+    let late = device.device_keys();
+    let next = declare_loss(&w, &router);
+    app.refresh_identity().await.unwrap();
+    app.receive(None).await.unwrap();
+    assert_eq!(app.receive_key_numbers().last(), Some(&1));
+    other_copy_registers(&next, &app.cert().clone(), 2);
+    assert!(app.receive(None).await.unwrap().stopped);
+    assert_eq!(app.pause(), None);
+    assert_paused(app.take_device_keys(late).await);
+    assert_eq!(app.pause().map(|pause| pause.n), Some(2));
+    // Told by the pause alone.
+    assert_eq!(elsewhere(&app.take_events()).len(), 1);
+}
+
+#[tokio::test]
+async fn test_pause_not_hidden_by_a_shared_key_no_service_registered() {
+    // A device shares the key it made before its registration got anywhere, and another copy
+    // registered that number: the shared key says nothing of the one registered.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.set_multi_device(true).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let mut device = App::restore(
+        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    device.receive(None).await.unwrap();
+    w.clock.advance_ms(1_000);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.rotate().await.is_err());
+    assert_eq!(app.receive_key_numbers().last(), Some(&1));
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 1);
+    assert!(device.receive(None).await.unwrap().stopped);
+    assert_eq!(device.pause(), None);
+    assert_paused(device.take_device_keys(app.device_keys()).await);
+    assert_eq!(device.pause().map(|pause| pause.n), Some(1));
 }

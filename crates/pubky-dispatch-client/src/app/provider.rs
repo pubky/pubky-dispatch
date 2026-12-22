@@ -1796,11 +1796,22 @@ impl App {
                 current: answer,
                 ..
             })) => {
-                if answer.get("receive_key").is_some_and(|key| !key.is_null())
-                    && let Some(held) = carried.filter(|held| !held.registered)
-                {
-                    self.registration_conflict(held.key.n, &held, &answer)
-                        .await?;
+                match carried {
+                    Some(held)
+                        if !held.registered
+                            && answer.get("receive_key").is_some_and(|key| !key.is_null()) =>
+                    {
+                        self.registration_conflict(held.key.n, &held, &answer)
+                            .await?;
+                    }
+                    // A key registered before stays: the one named only shows whether
+                    // another copy went above it.
+                    Some(_) => {
+                        if let Some(named) = self.named_receive_key(&answer) {
+                            self.judge_directory_key(&named).await?;
+                        }
+                    }
+                    None => {}
                 }
                 return Ok(true);
             }

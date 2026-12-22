@@ -215,10 +215,13 @@ impl App {
     /// Note in `tx` and memory that the service followed holds the registration of the held
     /// key `n`, with the `seq` and service time of its chain item when known.
     ///
-    /// One not known to be registered before is the key of its own a restore still had to
-    /// register, once its key check ran: it takes no later registration as its own (Dispatch
-    /// spec 3.6, 12.4). If that check was deferred (for example after a scope-removing
-    /// reduction cut off the app's receive key), `own_key_n` is recorded here.
+    /// The first registration known of a key the last restore made is the one it still had to
+    /// register, once its key check ran: from now on it takes no registration it meets as its
+    /// own (Dispatch spec 3.6, 12.4). If that check was deferred (for example after a
+    /// scope-removing reduction cut off the app's receive key), `own_key_n` is recorded here.
+    /// A key of the backup doesn't count, nor an answer to its registration, which may be the
+    /// first answer sent again: others may have been registered since, which the restore
+    /// still has to meet.
     pub(super) fn note_registered(
         &mut self,
         n: u64,
@@ -239,6 +242,7 @@ impl App {
             && let Some(restore) = self.state.restore.as_mut()
             && restore.key_checked
             && restore.key_open
+            && (restore.own_key_n == Some(n) || n > restore.n_floor)
         {
             restore.key_open = false;
             if restore.own_key_n.is_none() {
@@ -257,7 +261,7 @@ impl App {
         self.note_registered(n, at, &mut tx)?;
         self.state.rotation.last_ms = now;
         self.state.rotation.opened_since = false;
-        self.state.rotation.due_now = false;
+        self.state.rotation.due_now = self.restore_key_owed();
         tx.put(key::ROTATION, &self.state.rotation)?;
         tx.put(key::CURSOR, &self.state.cursor)?;
         if let Some(chain) = self.state.chain.as_mut() {
@@ -266,6 +270,15 @@ impl App {
         self.commit(tx).await?;
         self.events.push(AppEvent::Rotated { n });
         Ok(())
+    }
+
+    /// Whether a restore's key check ran and the key of its own it then has to register isn't
+    /// registered yet: a key of the backup doesn't end what it owes.
+    fn restore_key_owed(&self) -> bool {
+        self.state
+            .restore
+            .as_ref()
+            .is_some_and(|restore| restore.key_checked && restore.key_open)
     }
 
     /// A `409 conflict` on a registration (Dispatch wire 6.2): its `current.receive_key` is
@@ -286,18 +299,25 @@ impl App {
         Ok(false)
     }
 
-    /// The key a registration's `409 conflict` names in `current.receive_key`, verified
-    /// with the app's certificate; without one, the own entry in the directory (Dispatch wire
+    /// The key a registration's `409 conflict` names in `current.receive_key`, if it verifies
+    /// with the app's certificate (Dispatch wire 6.2).
+    pub(super) fn named_receive_key(
+        &self,
+        current: &serde_json::Value,
+    ) -> Option<ReceiveKeyRecord> {
+        current
+            .get("receive_key")
+            .and_then(|value| SignedDoc::from_strict_value(value).ok())
+            .and_then(|doc| ReceiveKeyRecord::verify(&doc, &self.state.cert).ok())
+    }
+
+    /// [`App::named_receive_key`]; without one, the own entry in the directory (Dispatch wire
     /// 6.2).
     pub(crate) async fn conflict_receive_key(
         &mut self,
         current: &serde_json::Value,
     ) -> Result<ReceiveKeyRecord, AppError> {
-        let named = current
-            .get("receive_key")
-            .and_then(|value| SignedDoc::from_strict_value(value).ok())
-            .and_then(|doc| ReceiveKeyRecord::verify(&doc, &self.state.cert).ok());
-        let record = match named {
+        let record = match self.named_receive_key(current) {
             Some(record) => Some(record),
             None => match self.own_directory_key().await? {
                 DirectoryKey::Key(record) => record,
@@ -320,7 +340,9 @@ impl App {
     /// made is adopted; with keys shared across devices, an unknown one waits for the
     /// device sync. A restore takes any while its own key isn't registered, and its key check
     /// runs again at the next read and registers above it (Dispatch spec 12.4). Any other
-    /// is another copy's, and pauses the app (Dispatch spec 3.6).
+    /// above the app's own newest registered key is another copy's, and pauses the app; one
+    /// below it, as a service that went back to an earlier state names, was the app's own
+    /// before (Dispatch spec 3.6).
     ///
     /// # Errors
     ///
@@ -334,42 +356,45 @@ impl App {
         tx.delete(&key::receive_key(n))?;
         self.state.receive_keys.remove(&n);
         let known = self.state.known_kids.contains_key(&record.kid());
-        if known || self.state.device.multi_device {
-            let registration = Registration {
-                kid: record.kid(),
-                seq: None,
-                at_ms: None,
-                status: if known {
-                    RegStatus::Own
-                } else {
-                    RegStatus::AwaitingSync
-                },
-            };
-            tx.put(&key::registration(record.n()), &registration)?;
-            self.state.registrations.insert(record.n(), registration);
-            if self.state.rotation.due_now {
-                self.state.rotation.due_now = false;
-                tx.put(key::ROTATION, &self.state.rotation)?;
+        let awaits_sync = !known && self.state.device.multi_device;
+        if !known && !awaits_sync {
+            if self.restore_key_open() {
+                self.take_registration(record.n(), record.kid(), &mut tx)?;
+                if let Some(restore) = self.state.restore.as_mut() {
+                    restore.key_checked = false;
+                    restore.own_key_n = None;
+                    restore.key_current = None;
+                    tx.put(key::RESTORE, restore)?;
+                }
+                return self.commit(tx).await;
             }
-            self.commit(tx).await?;
-            self.events.push(if known {
-                AppEvent::RotationLost { n: record.n() }
+            if self.shows_another_copy(record.n()) {
+                return self.pause_on(record, tx).await;
+            }
+        }
+        let registration = Registration {
+            kid: record.kid(),
+            seq: None,
+            at_ms: None,
+            status: if awaits_sync {
+                RegStatus::AwaitingSync
             } else {
-                AppEvent::AwaitingDeviceSync { n: record.n() }
-            });
-            return Ok(());
+                RegStatus::Own
+            },
+        };
+        tx.put(&key::registration(record.n()), &registration)?;
+        self.state.registrations.insert(record.n(), registration);
+        if self.state.rotation.due_now {
+            self.state.rotation.due_now = false;
+            tx.put(key::ROTATION, &self.state.rotation)?;
         }
-        if self.restore_key_open() {
-            self.take_registration(record.n(), record.kid(), &mut tx)?;
-            if let Some(restore) = self.state.restore.as_mut() {
-                restore.key_checked = false;
-                restore.own_key_n = None;
-                restore.key_current = None;
-                tx.put(key::RESTORE, restore)?;
-            }
-            return self.commit(tx).await;
-        }
-        self.pause_on(record, tx).await
+        self.commit(tx).await?;
+        self.events.push(if awaits_sync {
+            AppEvent::AwaitingDeviceSync { n: record.n() }
+        } else {
+            AppEvent::RotationLost { n: record.n() }
+        });
+        Ok(())
     }
 
     /// Keep the registration `n` as the app's own, in `tx` and memory, met without its feed
@@ -446,7 +471,7 @@ impl App {
             if was_pending && current == Some(n) && n > 0 {
                 self.state.rotation.last_ms = now;
                 self.state.rotation.opened_since = false;
-                self.state.rotation.due_now = false;
+                self.state.rotation.due_now &= self.restore_key_owed();
                 tx.put(key::ROTATION, &self.state.rotation)?;
             }
             return Ok(RegistrationStep::Continue);
@@ -761,6 +786,7 @@ impl App {
     /// the app's own device sync (Dispatch spec 3.6). Sensitive.
     pub fn device_keys(&self) -> DeviceKeys {
         DeviceKeys {
+            generation: self.state.meta.generation,
             receive_keys: self
                 .state
                 .receive_keys
@@ -768,6 +794,7 @@ impl App {
                 .map(|held| HeldKeyOut {
                     key: held.key.clone(),
                     record: held.record.clone(),
+                    registered: held.registered,
                 })
                 .collect(),
             known: self
@@ -778,6 +805,14 @@ impl App {
                 .collect(),
             rotation_ms: self.state.rotation.last_ms,
         }
+    }
+
+    /// The registration `n` this app met and holds no key for yet, if it is of the key `kid`.
+    fn registration_of(&self, n: u64, kid: &[u8; 8]) -> Option<&Registration> {
+        self.state
+            .registrations
+            .get(&n)
+            .filter(|registration| registration.kid == *kid)
     }
 
     /// Take what another device of the app shares (Dispatch spec 3.6): its keys and the kids
@@ -802,6 +837,10 @@ impl App {
                     kids.push((kid, *n));
                 }
             }
+            // What the sharing device knows of its keys' registrations counts only for the
+            // sequence this one is in: after a provider loss those of the lost service
+            // mean nothing (Dispatch spec 3.6).
+            let same_sequence = self.current_sequence(keys.generation);
             let mut held_keys = Vec::new();
             for shared in keys.receive_keys {
                 let n = shared.key.n;
@@ -818,13 +857,13 @@ impl App {
                         "device sync: a receive key record doesn't verify".into(),
                     ));
                 }
-                let registration = self.state.registrations.get(&n);
+                let registration = self.registration_of(n, &shared.key.kid);
                 let held = HeldKey {
                     key: shared.key,
                     record: shared.record,
                     reg_seq: registration.and_then(|r| r.seq),
                     reg_time_ms: registration.and_then(|r| r.at_ms),
-                    registered: true,
+                    registered: registration.is_some() || (shared.registered && same_sequence),
                     pending: Vec::new(),
                 };
                 held_keys.push((n, held));
@@ -832,8 +871,12 @@ impl App {
             let known = |kid: &[u8; 8]| {
                 self.state.known_kids.contains_key(kid) || kids.iter().any(|(k, _)| k == kid)
             };
-            let taken = |n: &u64| held_keys.iter().any(|(m, _)| m == n);
-            let below = |n: &u64| held_keys.iter().any(|(m, _)| m > n);
+            let taken = |n: &u64, r: &Registration| {
+                held_keys
+                    .iter()
+                    .any(|(m, held)| m == n && held.key.kid == r.kid)
+            };
+            let below = |n: &u64| held_keys.iter().any(|(m, held)| held.registered && m > n);
             // One no device made is the app's own if a restore takes it, and otherwise shows
             // another copy, unless a device registered a key above it since (Dispatch spec
             // 3.6, 12.4).
@@ -841,13 +884,14 @@ impl App {
                 .state
                 .registrations
                 .iter()
-                .filter(|(n, r)| r.status == RegStatus::AwaitingSync && !taken(n))
+                .filter(|(n, r)| r.status == RegStatus::AwaitingSync && !taken(n, r))
                 .map(|(n, r)| (*n, r.clone()))
                 .partition(|(n, r)| known(&r.kid) || below(n) || !self.shows_another_copy(*n));
-            // What is taken only now is told now, unless a restore still reads its feed.
+            // What is taken only now is told now, unless a restore still reads its feed or
+            // the pause tells it.
             let told = synced
                 .iter()
-                .find(|(_, r)| !known(&r.kid) && !self.state.restore_page_owed)
+                .find(|(_, r)| !known(&r.kid) && !self.state.restore_page_owed && unmade.is_empty())
                 .map(|(n, r)| (*n, r.at_ms));
             let synced: Vec<u64> = synced.into_iter().map(|(n, _)| n).collect();
             let device = Device { multi_device: true };
@@ -859,7 +903,7 @@ impl App {
             }
             for (n, held) in &held_keys {
                 tx.put(&key::receive_key(*n), held)?;
-                if self.state.registrations.contains_key(n) {
+                if self.registration_of(*n, &held.key.kid).is_some() {
                     tx.delete(&key::registration(*n))?;
                 }
             }
@@ -891,7 +935,9 @@ impl App {
             self.state.device = device;
             self.state.known_kids.extend(kids);
             for (n, held) in held_keys {
-                self.state.registrations.remove(&n);
+                if self.registration_of(n, &held.key.kid).is_some() {
+                    self.state.registrations.remove(&n);
+                }
                 self.state.receive_keys.insert(n, held);
             }
             self.state.rotation.last_ms = rotation_ms;
