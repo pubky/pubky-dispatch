@@ -20,8 +20,8 @@ use pubky_dispatch_core::records::{
 };
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
-    Alert, CertChange, KeyRecoveryStop, Refusal, RestoredSigner, Signer, SignerEnv, SignerError,
-    SignerStatus, UserConfirmed,
+    Alert, CertChange, KeyRecoveryStop, ReceivingApp, Refusal, RestoredSigner, Signer, SignerEnv,
+    SignerError, SignerStatus, UserAction, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -36,10 +36,10 @@ enum Call {
 
 impl Call {
     async fn with(self, world: &World, env: SignerEnv) -> Result<RestoredSigner, SignerError> {
-        let confirmed = UserConfirmed::by_own_action();
+        let action = UserAction::started();
         match self {
-            Self::Own(id) => Signer::restore_own(env, world.keyring(), id, confirmed).await,
-            Self::TakeOver => Signer::take_over_signing(env, world.keyring(), confirmed).await,
+            Self::Own(id) => Signer::restore_own(env, world.keyring(), id, action).await,
+            Self::TakeOver => Signer::take_over_signing(env, world.keyring(), action).await,
         }
     }
 
@@ -971,9 +971,19 @@ async fn test_role_backup_back_during_the_call_keeps_every_app() {
 #[tokio::test]
 async fn test_role_backup_ahead_of_the_dispatch_back_during_the_call_is_restored() {
     // This install backed up a version that withdraws a scope and stopped before delivering
-    // it. A first read that misses that backup loses nothing of it.
-    for (own, damaged) in [(true, false), (true, true), (false, false), (false, true)] {
-        let label = format!("own {own}, damaged {damaged}");
+    // it. A first read that misses that backup loses nothing of it, also at a service whose
+    // enrollment answers come under another key by now: with the backup back, none is sent.
+    for (own, damaged, rotated) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, false),
+        (false, true, false),
+        (true, false, true),
+        (true, true, true),
+        (false, false, true),
+        (false, true, true),
+    ] {
+        let label = format!("own {own}, damaged {damaged}, rotated {rotated}");
         let case = Enrolled::new().await;
         let world = &case.world;
         let store = case.store(damaged);
@@ -1001,7 +1011,25 @@ async fn test_role_backup_ahead_of_the_dispatch_back_during_the_call_is_restored
         let back = move || homeserver.set(SIGNER_BACKUP_PATH, backup);
         *world.homeserver.after_get.lock().unwrap() =
             Some((SIGNER_BACKUP_PATH.into(), 1, Box::new(back)));
-        let mut restored = case.call(own).on(world, &store).await.expect(&label);
+        let mut env = world.env(store);
+        let transport = if rotated {
+            other_enrollment_key(world, true)
+        } else {
+            world.transport.clone()
+        };
+        env.transport = transport.clone();
+        let enrollments = || {
+            let requests = transport.requests();
+            let enroll = |path: &str| path.ends_with("/enroll");
+            requests
+                .iter()
+                .filter(|r| enroll(&r.path_and_query))
+                .count()
+        };
+        let before = enrollments();
+        let restored = case.call(own).with(world, env).await;
+        let mut restored = restored.expect(&label);
+        assert_eq!(enrollments(), before, "{label}");
         assert_eq!(restored.cut_off, Vec::<[u8; 16]>::new(), "{label}");
         assert_eq!(restored.records_replaced, damaged, "{label}");
         let doc = restored.signer.identity_doc().unwrap().unwrap();
@@ -1056,6 +1084,286 @@ async fn test_restore_own_leaves_the_role_with_the_install_a_backup_read_late_na
             world.dispatch.identity_doc().unwrap().signed(),
             before.signed()
         );
+    }
+}
+
+#[tokio::test]
+async fn test_restore_own_never_builds_on_another_installs_copy() {
+    // This install took the role back from another one, and the service was set back to the
+    // other's version since, its enrollment answers now under another key. The backup read
+    // late is this install's own, on the version after. With nothing pending it is restored
+    // from. A pending recovery that can't stop would build on the service's copy, which names
+    // the other install: the call that goes on by itself leaves the role there.
+    for pending in [false, true] {
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        let other = Call::TakeOver.on(world, &empty()).await.unwrap();
+        let other_id = other.signer.install_id();
+        drop(other);
+        let (theirs, published, _) = case.held();
+        drop(Call::TakeOver.on(world, &case.store).await.unwrap());
+        let (mine, _, backup) = case.held();
+        assert_eq!(theirs.body().signer, other_id);
+        assert_eq!(mine.body().signer, case.install);
+
+        let own = Call::Own(case.install);
+        let store = empty();
+        case.lose_backup("missing");
+        if pending {
+            world.dispatch.fail_next(Fault::LoseAnswer {
+                path: "/enroll".into(),
+            });
+            own.on(world, &store).await.unwrap_err();
+        }
+        world.dispatch.deliver_identity(&theirs).unwrap();
+        world.homeserver.set(IDENTITY_PATH, published.unwrap());
+        let homeserver = world.homeserver.clone();
+        let backup = backup.unwrap();
+        if pending {
+            homeserver.set(SIGNER_BACKUP_PATH, backup);
+        } else {
+            let back = move || homeserver.set(SIGNER_BACKUP_PATH, backup);
+            *world.homeserver.after_get.lock().unwrap() =
+                Some((SIGNER_BACKUP_PATH.into(), 1, Box::new(back)));
+        }
+        let mut env = world.env(store);
+        env.transport = other_enrollment_key(world, true);
+        let restored = own.with(world, env).await;
+        let held = world.dispatch.identity_doc().unwrap();
+        if pending {
+            assert_eq!(restored.unwrap_err(), not_named(other_id));
+            assert_eq!(held.signed(), theirs.signed());
+            continue;
+        }
+        let mut restored = restored.unwrap();
+        assert_eq!(held.body().signer, restored.signer.install_id());
+        assert!(held.version() > mine.version());
+        signs_on(world, &mut restored.signer).await;
+    }
+}
+
+/// An operation that only its own calls continue or end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Operation {
+    Erasure,
+    UnansweredErasure,
+    HandOver,
+    TakeOver,
+    FirstSetup,
+}
+
+/// Records with `operation` pending, as a device backup keeps them. With `ended`, the install
+/// they were copied from ended that operation since and signed a version after it.
+struct Pending {
+    world: World,
+    store: Arc<MemoryStore>,
+    install: [u8; 16],
+    /// The receiving app, where an app takes over.
+    app: Option<ReceivingApp>,
+}
+
+impl Pending {
+    async fn new(operation: Operation, ended: bool) -> Self {
+        let world = World::new();
+        let confirmed = UserConfirmed::shown_and_confirmed;
+        let unreachable = |path: &str| {
+            world.dispatch.fail_next(Fault::Unreachable {
+                path: path.into(),
+                after: 0,
+            });
+        };
+        if operation == Operation::FirstSetup {
+            let store = empty();
+            let env = world.env(store.clone());
+            let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+                .await
+                .unwrap();
+            unreachable("/enroll");
+            signer.resume().await.unwrap_err();
+            let copy = copy_of(&world, &store);
+            if ended {
+                signer.resume().await.unwrap();
+                signer.set_record_max_age(Some(60)).await.unwrap();
+            }
+            let install = signer.install_id();
+            drop(signer);
+            return Self {
+                world,
+                store: copy,
+                install,
+                app: None,
+            };
+        }
+        let (mut signer, store) = world.enrolled().await;
+        let (app, cert) = joined(&world, &mut signer, 3).await;
+        let app = ReceivingApp {
+            cert,
+            origin: DISPATCH_ORIGIN.into(),
+            service_key: world.dispatch.service_key(),
+            keys: app.keys,
+        };
+        let received = empty();
+        let taking = operation == Operation::TakeOver;
+        match operation {
+            Operation::Erasure => {
+                let failing = &world.homeserver.failing_deletes;
+                failing.lock().unwrap().insert(IDENTITY_PATH.into());
+                signer.close_account(confirmed()).await.unwrap_err();
+                failing.lock().unwrap().clear();
+            }
+            Operation::UnansweredErasure => {
+                unreachable("/erase");
+                signer.close_account(confirmed()).await.unwrap_err();
+            }
+            _ => {
+                let to_app = app.cert.app_id();
+                signer.hand_over_to(to_app, confirmed()).await.unwrap();
+            }
+        }
+        if taking {
+            unreachable("/identity");
+            let env = world.env(received.clone());
+            let taken = Signer::receive_hand_over(env, &app, world.vault.clone()).await;
+            taken.map(|_| ()).unwrap_err();
+        }
+        let copy = copy_of(&world, if taking { &received } else { &store });
+        if ended {
+            match operation {
+                Operation::Erasure => signer.abort_erasure().await.unwrap(),
+                Operation::UnansweredErasure => {
+                    world.dispatch.fail_next(Fault::Error {
+                        path: "/erase".into(),
+                        code: ErrorCode::BadRequest,
+                        current: Value::Null,
+                    });
+                    signer.resume().await.unwrap_err();
+                    signer.abort_erasure().await.unwrap();
+                }
+                Operation::HandOver => {
+                    signer.abort_hand_over(confirmed()).await.unwrap();
+                }
+                _ => {
+                    let env = world.env(received.clone());
+                    let (identity, vault) = (world.key.public(), world.vault.clone());
+                    let taken = Signer::resume_take_over(env, identity, &app.keys, vault).await;
+                    signer = taken.unwrap();
+                }
+            }
+            signer.set_record_max_age(Some(60)).await.unwrap();
+        }
+        drop(signer);
+        let opened = Signer::open(world.env(copy.clone()), world.keyring()).await;
+        Self {
+            install: opened.unwrap().install_id(),
+            world,
+            store: copy,
+            app: taking.then_some(app),
+        }
+    }
+
+    /// The operation's own call, which the host guide names for it. Returns its refusal.
+    async fn end(&self, operation: Operation) -> Option<SignerError> {
+        let world = &self.world;
+        let env = world.env(self.store.clone());
+        if let Some(app) = &self.app {
+            let (identity, vault) = (world.key.public(), world.vault.clone());
+            let taken = Signer::resume_take_over(env, identity, &app.keys, vault).await;
+            return taken.err();
+        }
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        match operation {
+            Operation::Erasure => signer.abort_erasure().await.err(),
+            Operation::UnansweredErasure => {
+                let refused = signer.abort_erasure().await.unwrap_err();
+                assert_eq!(refused, Refusal::ErasureUnanswered.into());
+                signer.resume().await.err()
+            }
+            Operation::HandOver => {
+                let confirmed = UserConfirmed::shown_and_confirmed();
+                signer.abort_hand_over(confirmed).await.err()
+            }
+            _ => signer.resume().await.err(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_leaves_an_operation_to_its_own_calls() {
+    // Only its own calls continue or end an erasure, a hand-over in either direction or a
+    // first setup: both calls refuse the records as a restore in place does, and send, delete
+    // and change nothing. Once the operation's own call ended it, the same call goes on, also
+    // on records put back from a copy taken before this install ended the operation and signed
+    // on. Two of those end no more in place: a separate, empty store needs nothing of them
+    // (Dispatch spec 12.8).
+    for operation in [
+        Operation::Erasure,
+        Operation::UnansweredErasure,
+        Operation::HandOver,
+        Operation::TakeOver,
+        Operation::FirstSetup,
+    ] {
+        for (own, ended) in [(true, false), (false, false), (true, true), (false, true)] {
+            let label = format!("{operation:?}, own {own}, ended {ended}");
+            let case = Pending::new(operation, ended).await;
+            let (world, store) = (&case.world, &case.store);
+            let call = if own {
+                Call::Own(case.install)
+            } else {
+                Call::TakeOver
+            };
+            let env = world.env(store.clone());
+            let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+            let confirmed = UserConfirmed::shown_and_confirmed();
+            let refused = signer.restore(confirmed).await.unwrap_err();
+            drop(signer);
+            let expected = match (operation, &refused) {
+                (Operation::HandOver, SignerError::Refused(Refusal::HandingOver { .. })) => true,
+                (_, refused) => *refused == Refusal::FlowInProgress.into(),
+            };
+            assert!(expected, "{label}: {refused:?}");
+            let outside = || {
+                (
+                    world.transport.requests().len(),
+                    world.homeserver.writes.lock().unwrap().len(),
+                    world.homeserver.deletes.lock().unwrap().len(),
+                    *world.vault.0.lock().unwrap(),
+                    snapshot(world, store),
+                )
+            };
+            let before = outside();
+            let error = call.on(world, store).await.unwrap_err();
+            assert_eq!(error, refused, "{label}");
+            assert!(outside() == before, "{label}");
+
+            let stopped = case.end(operation).await;
+            let behind = matches!(
+                stopped,
+                Some(SignerError::Refused(Refusal::RecordsBehind { .. }))
+            );
+            assert_eq!(behind, ended, "{label}: {stopped:?}");
+            if operation == Operation::UnansweredErasure && !ended {
+                // The erasure was still to be sent, and is what the user confirmed.
+                assert_eq!(stopped, None, "{label}");
+                let error = call.on(world, store).await.unwrap_err();
+                assert_eq!(error, Refusal::Erased.into(), "{label}");
+                continue;
+            }
+            let left = ended
+                && matches!(
+                    operation,
+                    Operation::HandOver | Operation::UnansweredErasure
+                );
+            let mut restored = if left {
+                let error = call.on(world, store).await.unwrap_err();
+                assert_eq!(error, refused, "{label}");
+                call.on(world, &empty()).await
+            } else {
+                assert!(ended || stopped.is_none(), "{label}: {stopped:?}");
+                call.on(world, store).await
+            }
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            signs_on(world, &mut restored.signer).await;
+        }
     }
 }
 
