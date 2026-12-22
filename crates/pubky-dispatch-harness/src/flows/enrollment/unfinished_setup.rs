@@ -650,9 +650,10 @@ async fn finished_under_an_earlier_key(world: &World, files_left: bool) -> FlowR
     let next = other.identity_doc()?.ok_or("missing second version")?;
     assert_eq!(next.version(), served.version() + 1);
     assert_eq!(next.inbox().service_key, served.inbox().service_key);
-    // The restore bound to the pending creation can't check the service any more.
+    // The restore bound to the pending creation can't check the service's answer any more:
+    // it comes under the key the account keeps.
     let survey = Box::pin(pending.survey_first_enrollment_restore(ORIGIN)).await;
-    let stop = Refusal::KeyRecovery(KeyRecoveryStop::NotServing);
+    let stop = Refusal::KeyRecovery(KeyRecoveryStop::DispatchCopy);
     assert_eq!(survey.err(), Some(stop.into()));
     if files_left {
         let confirmed = UserConfirmed::shown_and_confirmed();
