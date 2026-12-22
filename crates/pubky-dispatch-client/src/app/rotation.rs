@@ -219,9 +219,9 @@ impl App {
     /// register, once its key check ran: from now on it takes no registration it meets as its
     /// own (Dispatch spec 3.6, 12.4). If that check was deferred (for example after a
     /// scope-removing reduction cut off the app's receive key), `own_key_n` is recorded here.
-    /// A key of the backup doesn't count, nor an answer to its registration, which may be the
-    /// first answer sent again: others may have been registered since, which the restore
-    /// still has to meet.
+    /// So is a key above it that a device of the app registered. A key of the backup doesn't
+    /// count, nor an answer to its registration, which may be the first answer sent again:
+    /// others may have been registered since, which the restore still has to meet.
     pub(super) fn note_registered(
         &mut self,
         n: u64,
@@ -236,13 +236,14 @@ impl App {
             held.reg_time_ms = Some(time);
         }
         held.pending.clear();
-        let known = std::mem::replace(&mut held.registered, true);
+        held.registered = true;
         tx.put(&key::receive_key(n), held)?;
-        if !known
-            && let Some(restore) = self.state.restore.as_mut()
+        if let Some(restore) = self.state.restore.as_mut()
             && restore.key_checked
             && restore.key_open
-            && (restore.own_key_n == Some(n) || n > restore.n_floor)
+            && restore
+                .own_key_n
+                .map_or(n > restore.n_floor, |own| n >= own)
         {
             restore.key_open = false;
             if restore.own_key_n.is_none() {
@@ -338,8 +339,9 @@ impl App {
     /// Another key holds the place this device's key `n` was registered for (Dispatch spec
     /// 3.6): this device discards its own, never registered. A key one of the app's devices
     /// made is adopted; with keys shared across devices, an unknown one waits for the
-    /// device sync. A restore takes any while its own key isn't registered, and its key check
-    /// runs again at the next read and registers above it (Dispatch spec 12.4). Any other
+    /// device sync. A restore whose own key isn't registered pauses on none: whoever made the
+    /// key, its key check runs again at the next read and registers above it, unless a device
+    /// shared that key meanwhile (Dispatch spec 12.4). Any other
     /// above the app's own newest registered key is another copy's, and pauses the app; one
     /// below it, as a service that went back to an earlier state names, was the app's own
     /// before (Dispatch spec 3.6).
@@ -357,15 +359,16 @@ impl App {
         self.state.receive_keys.remove(&n);
         let known = self.state.known_kids.contains_key(&record.kid());
         let awaits_sync = !known && self.state.device.multi_device;
+        let restore_open = self.restore_key_open();
+        if restore_open && let Some(restore) = self.state.restore.as_mut() {
+            restore.key_checked = false;
+            restore.own_key_n = None;
+            restore.key_current = None;
+            tx.put(key::RESTORE, restore)?;
+        }
         if !known && !awaits_sync {
-            if self.restore_key_open() {
+            if restore_open {
                 self.take_registration(record.n(), record.kid(), &mut tx)?;
-                if let Some(restore) = self.state.restore.as_mut() {
-                    restore.key_checked = false;
-                    restore.own_key_n = None;
-                    restore.key_current = None;
-                    tx.put(key::RESTORE, restore)?;
-                }
                 return self.commit(tx).await;
             }
             if self.shows_another_copy(record.n()) {
@@ -668,6 +671,12 @@ impl App {
         }
         let mut tx = self.tx()?;
         let mut register = None;
+        // A current key that a device made since the backup, shared before this check, isn't
+        // the restored one: the app may lack a key between the two.
+        let made_since = self.state.device.multi_device
+            && current
+                .as_ref()
+                .is_some_and(|record| record.n() > restore.n_floor);
         if let Some(record) = current {
             let n = record.n();
             if let Some(held) = self.state.receive_keys.get_mut(&n)
@@ -695,7 +704,7 @@ impl App {
         if let Some(state) = self.state.restore.as_mut() {
             state.key_checked = true;
             state.own_key_n = Some(register.unwrap_or(restore.n_floor.saturating_add(1)));
-            state.key_current = Some(register.is_none());
+            state.key_current = Some(register.is_none() && !made_since);
             state.key_open = register.is_some();
             tx.put(key::RESTORE, state)?;
         }
@@ -822,11 +831,20 @@ impl App {
     ///
     /// # Errors
     ///
-    /// [`Refusal::Paused`] when the app is paused or this pauses it; a store failure.
+    /// [`Refusal::Paused`] when the app is paused or this pauses it; [`Refusal::Left`] once
+    /// the service answered its leave, and [`Refusal::Stopped`] on an alarm: a pause would end
+    /// the leave before the keys are deleted, or the backup that gets a stopped app going
+    /// again. A store failure.
     pub async fn take_device_keys(&mut self, keys: DeviceKeys) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_paused()?;
+            if self.state.alarm.is_some() {
+                return Err(Refusal::Stopped.into());
+            }
+            if self.state.leave.is_some_and(|l| l.left_at_ms.is_some()) {
+                return Err(Refusal::Left.into());
+            }
             // Everything is read and checked into locals first, and memory takes it only
             // once the commit is done: a set that fails a check changes nothing.
             let mut kids = Vec::new();
@@ -845,6 +863,18 @@ impl App {
             let mut held_keys = Vec::new();
             for shared in keys.receive_keys {
                 let n = shared.key.n;
+                // One this device holds already, whose registration only the other one saw.
+                if let Some(held) = self.state.receive_keys.get(&n)
+                    && held.key.kid == shared.key.kid
+                    && !held.registered
+                    && shared.registered
+                    && same_sequence
+                {
+                    let mut held = held.clone();
+                    held.registered = true;
+                    held_keys.push((n, held));
+                    continue;
+                }
                 // A retired key this device deleted once the cursor passed its successor's
                 // registration doesn't come back from another device (Dispatch spec 3.6).
                 if self.state.receive_keys.contains_key(&n)

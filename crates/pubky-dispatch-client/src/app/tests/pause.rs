@@ -10,8 +10,8 @@ use super::moves::{self, NEXT, Router};
 use super::shared_flows::{items, value};
 use super::*;
 use crate::app::{
-    AppBackup, AppError, AppEvent, Delivery, LeaveMode, OutgoingMessage, RecordTarget, Refusal,
-    UserConfirmed, Woken,
+    AppBackup, AppError, AppEvent, Delivery, HeldCursor, LeaveMode, LeaveReport, OutgoingMessage,
+    RecordTarget, Refusal, UserConfirmed, Woken,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
@@ -1118,6 +1118,169 @@ async fn test_pause_at_a_device_sync_ends_a_leave_not_answered() {
     assert_paused(app.receive(None).await);
     assert_paused(app.leave(LeaveMode::TwoStep).await);
     assert!(!w.dispatch.app(&me).departed);
+}
+
+#[tokio::test]
+async fn test_device_sync_refused_once_the_service_answered_a_leave() {
+    // The service answered the leave while a registration still waited for the device sync,
+    // which would show the take-over: the leave stays, and is finished.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    app.set_multi_device(true).await.unwrap();
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 1);
+    assert!(app.receive(None).await.unwrap().stopped);
+    let report = app.leave(LeaveMode::TwoStep).await.unwrap();
+    assert_eq!(report, LeaveReport::AwaitingRemoval);
+    for load in [false, true] {
+        if load {
+            drop(app);
+            app = w.load(me).await;
+        }
+        let refused = app.take_device_keys(app.device_keys()).await;
+        assert_eq!(
+            refused,
+            Err(AppError::Refused(Refusal::Left)),
+            "load {load}"
+        );
+        assert_eq!(app.pause(), None);
+        let report = app.finish_leave().await.unwrap();
+        assert_eq!(report, LeaveReport::AwaitingRemoval);
+    }
+    let done = app
+        .leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    assert_eq!(done, LeaveReport::Done);
+    assert!(app.receive_key_numbers().is_empty());
+}
+
+#[tokio::test]
+async fn test_device_sync_refused_on_an_alarm_keeps_the_way_out() {
+    // A pause would take the backup away that a stopped app is restored from.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.set_multi_device(true).await.unwrap();
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 1);
+    assert!(app.receive(None).await.unwrap().stopped);
+    app.raise_rollback("sample", "a rule").await.unwrap();
+    let refused = app.take_device_keys(app.device_keys()).await;
+    assert_eq!(refused, Err(AppError::Refused(Refusal::Stopped)));
+    assert_eq!(app.pause(), None);
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    let mut restored = App::restore(w.env(), w.protocol.clone(), World::config(), &backup)
+        .await
+        .unwrap();
+    assert!(restored.alarm().is_none());
+    // The sync it was refused is taken now.
+    let keys = restored.device_keys();
+    restored.take_device_keys(keys).await.unwrap();
+    assert!(!restored.receive(None).await.unwrap().stopped);
+}
+
+/// A device restored from a backup of the shared app, which rotated since: the key the
+/// device registers has number 2, and its first registration doesn't reach the service.
+async fn device_registering(w: &World) -> (App, App) {
+    let mut app = w.join("wallet").await;
+    app.set_multi_device(true).await.unwrap();
+    app.receive(None).await.unwrap();
+    app.flush_cursor().await.unwrap();
+    let backup = app.backup().await.unwrap();
+    assert!(app.rotate().await.unwrap());
+    let mut device = restore_elsewhere(w, &backup).await;
+    device.refresh_identity().await.unwrap();
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(device.receive(None).await.is_err());
+    assert_eq!(device.receive_key_numbers().last(), Some(&2));
+    assert!(device.restore_key_open());
+    (app, device)
+}
+
+#[tokio::test]
+async fn test_restore_whose_number_another_copy_took_registers_above_it() {
+    let w = World::new();
+    let (app, mut device) = device_registering(&w).await;
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 2);
+    assert!(device.receive(None).await.is_err());
+    // The sync knows of no device that made it: the restore takes it as its own.
+    device.take_device_keys(app.device_keys()).await.unwrap();
+    assert_eq!(device.pause(), None);
+    let report = device.receive(None).await.unwrap();
+    assert!(!report.stopped && !report.more);
+    assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(3));
+    assert!(!device.restore_key_open());
+    device.end_reconcile_for("sample").await.unwrap();
+    // From then on another copy's key pauses it.
+    let above = other_key(&app, 4).signed().clone();
+    w.dispatch
+        .app_op(&app_keys("wallet"), OpKind::ReceiveKeyPut { record: above })
+        .unwrap();
+    assert!(device.receive(None).await.unwrap().stopped);
+    assert_paused(device.take_device_keys(app.device_keys()).await);
+}
+
+#[tokio::test]
+async fn test_restore_whose_number_a_device_took_goes_on_with_that_key() {
+    let w = World::new();
+    let (mut app, mut device) = device_registering(&w).await;
+    assert!(app.rotate().await.unwrap());
+    assert!(device.receive(None).await.is_err());
+    device.take_device_keys(app.device_keys()).await.unwrap();
+    let report = device.receive(None).await.unwrap();
+    assert!(!report.stopped && !report.more);
+    assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
+    assert!(!device.restore_key_open());
+    // The current key isn't the one it was restored with.
+    assert_eq!(device.restore_held_cursor(), Some(HeldCursor::Unknown));
+    device.end_reconcile_for("sample").await.unwrap();
+    // From then on another copy's key pauses it.
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 3);
+    assert!(device.receive(None).await.unwrap().stopped);
+    assert_paused(device.take_device_keys(app.device_keys()).await);
+}
+
+#[tokio::test]
+async fn test_restore_whose_number_a_known_key_took_registers_above_it() {
+    // The sync tells of the device's key 2 while the restored device still holds its own.
+    let w = World::new();
+    let (mut app, mut device) = device_registering(&w).await;
+    assert!(app.rotate().await.unwrap());
+    device.take_device_keys(app.device_keys()).await.unwrap();
+    assert!(device.receive(None).await.is_err());
+    let report = device.receive(None).await.unwrap();
+    assert!(!report.stopped && !report.more);
+    assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(3));
+    assert!(!device.restore_key_open());
+}
+
+#[tokio::test]
+async fn test_pause_not_set_by_a_held_key_registered_since_its_sync() {
+    // A device shares key 2 before its registration is answered, and again after it: the
+    // second sync tells that key 2 covers the registration of key 1.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.set_multi_device(true).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 1);
+    let mut device = restore_elsewhere(&w, &backup).await;
+    device.refresh_identity().await.unwrap();
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(device.receive(None).await.is_err());
+    app.take_device_keys(device.device_keys()).await.unwrap();
+    assert_eq!(app.receive_key_numbers().last(), Some(&2));
+    app.receive(None).await.unwrap();
+    device.receive(None).await.unwrap();
+    assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
+    app.take_device_keys(device.device_keys()).await.unwrap();
+    assert_eq!(app.pause(), None);
+    assert!(!app.receive(None).await.unwrap().stopped);
 }
 
 #[tokio::test]

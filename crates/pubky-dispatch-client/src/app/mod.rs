@@ -4237,22 +4237,13 @@ impl App {
     }
 
     /// Whether the last restore's own checks are done, so its reconcile mode may end without
-    /// the user (Dispatch spec 8.3, 12.4): its receive key check closed the registrations it
-    /// takes as its own, and a read since reached the end of the feed (`rpage` gone), so every
-    /// one of them was met and the continuity from the backup's position
+    /// the user (Dispatch spec 8.3, 12.4): it takes no more registrations as its own
+    /// ([`App::restore_key_open`]), and a read since reached the end of the feed (`rpage`
+    /// gone), so every one of them was met and the continuity from the backup's position
     /// decided. True without a restore, as after a provider loss alone, whose own steps hold
     /// the mode until its upload.
     fn restore_checked(&self) -> bool {
-        self.restore_key_closed() && !self.state.restore_page_owed
-    }
-
-    /// Whether the last restore's receive key check closed the registrations it takes
-    /// (`own_key_n`, set once the key it registers is noted); true without a restore.
-    fn restore_key_closed(&self) -> bool {
-        self.state
-            .restore
-            .as_ref()
-            .is_none_or(|r| r.key_checked && r.own_key_n.is_some())
+        !self.restore_key_open() && !self.state.restore_page_owed
     }
 
     /// Ends reconcile mode for every protocol at once, and the unverified continuity with
@@ -5230,7 +5221,9 @@ impl App {
 
     /// `leave` at the service, once: the intent is committed first, so a crash calls it
     /// again; an app the service already counts as departed is answered `403 not_current`,
-    /// which is the leave done.
+    /// which is the leave done. So is `403 cert_expired`: the service serves an app whose
+    /// certificate has expired nothing more, and takes no leave from it, which must not keep
+    /// the user from leaving on this device (Dispatch spec 12.3).
     async fn leave_at_service(&mut self, two_step: bool) -> Result<(), AppError> {
         if self.state.leave.is_some_and(|l| l.left_at_ms.is_some()) {
             return Ok(());
@@ -5266,7 +5259,13 @@ impl App {
                 true
             }
             Err(error)
-                if error.code() == Some(pubky_dispatch_core::http::ErrorCode::NotCurrent) =>
+                if matches!(
+                    error.code(),
+                    Some(
+                        pubky_dispatch_core::http::ErrorCode::NotCurrent
+                            | pubky_dispatch_core::http::ErrorCode::CertExpired
+                    )
+                ) =>
             {
                 true
             }

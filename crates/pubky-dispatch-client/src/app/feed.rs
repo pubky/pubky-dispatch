@@ -1494,7 +1494,7 @@ impl App {
             && list_through.is_none()
             && budget_through.is_none()
             && !page.more
-            && self.restore_key_closed()
+            && !self.restore_key_open()
         {
             read.tx.delete(key::RESTORE_PAGE)?;
             read.restore_paged = true;

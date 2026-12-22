@@ -698,7 +698,9 @@ pub(crate) struct RestoreState {
     pub(crate) own_key_n: Option<u64>,
     /// Whether the restored app still has to register a key of its own. Until then it takes
     /// every registration it doesn't know as its own (Dispatch spec 3.6). It ends when the
-    /// key check finds the restored key current, or when the key it registers is registered.
+    /// key check finds a key the app holds current, or when the key it registers, or one above
+    /// it, is registered. While it holds, the restore's checks aren't done. A key that takes
+    /// the number first, whoever made it, has the key check run again.
     pub(crate) key_open: bool,
     /// Reconcile mode: no new attempts until the protocol's reconciliation ends it.
     pub(crate) reconcile: bool,

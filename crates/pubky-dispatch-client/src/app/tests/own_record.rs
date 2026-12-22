@@ -16,7 +16,8 @@ use serde_json::Map;
 
 use super::*;
 use crate::app::{
-    AppError, AppEvent, LeaveMode, PUBLISHED_CHECK_MS, Publication, Refusal, UserConfirmed,
+    AppError, AppEvent, LeaveMode, LeaveReport, PUBLISHED_CHECK_MS, Publication, Refusal,
+    UserConfirmed,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
@@ -1513,6 +1514,141 @@ async fn test_own_record_only_a_two_step_leave_waits_for_the_delete() {
             .iter()
             .any(|e| matches!(e, AppEvent::RecordPublishFailed { .. }))
     );
+}
+
+/// The wallet left behind: a copy restored elsewhere took the renewed certificate, registered
+/// a key and published its record under it. The left one's store, its App ID, when its
+/// certificate expires and what the other copy published.
+async fn left_behind_a_renewal(w: &World) -> ([u8; 16], u64, Vec<u8>) {
+    let mut old = w.join_publishing("wallet").await;
+    let me = old.app_id();
+    old.receive(None).await.unwrap();
+    let expires = old.cert().expires_at();
+    let backup = old.backup().await.unwrap();
+    w.clock.advance_ms(200 * 24 * 3_600_000);
+    super::flows::renew_listed(w, &old);
+    drop(old);
+    let mut other = restored_publishing(w, &backup).await;
+    for _ in 0..2 {
+        other.receive(None).await.unwrap();
+    }
+    other.rotate().await.unwrap();
+    assert!(other.cert().expires_at() > expires);
+    let published = w.published(me).unwrap();
+    assert_eq!(published, bytes_of(other.record()));
+    (me, expires, published)
+}
+
+/// Dispatch spec 3.6, 12.3: a copy left behind whose certificate has expired leaves on its
+/// device, with either mode, and touches neither the other copy's app nor its record.
+#[tokio::test]
+async fn test_own_record_leave_with_an_expired_certificate_keeps_the_other_copys_record() {
+    for mode in [
+        LeaveMode::Immediate(UserConfirmed::new()),
+        LeaveMode::TwoStep,
+    ] {
+        let w = World::new();
+        let (me, expires, published) = left_behind_a_renewal(&w).await;
+        w.clock.set_ms(expires + 1);
+        let mut app = w.load_publishing_on(w.store.clone(), me).await;
+        let report = app.leave(mode).await.unwrap();
+        if mode == LeaveMode::TwoStep {
+            assert_eq!(report, LeaveReport::AwaitingRemoval);
+            // The service wasn't told, so the user may end the wait.
+            app.leave(LeaveMode::Immediate(UserConfirmed::new()))
+                .await
+                .unwrap();
+        }
+        assert!(app.receive_key_numbers().is_empty(), "{mode:?}");
+        assert!(!w.dispatch.app(&me).departed);
+        assert_eq!(w.published(me), Some(published));
+    }
+}
+
+/// The same for one the service doesn't count as current.
+#[tokio::test]
+async fn test_own_record_leave_when_not_current_keeps_the_other_copys_record() {
+    let w = World::new();
+    let (me, _, published) = left_behind_a_renewal(&w).await;
+    let mut app = w.load_publishing_on(w.store.clone(), me).await;
+    for path in ["directory", "leave"] {
+        w.dispatch.fail_next(Fault::Error {
+            path: path.into(),
+            code: ErrorCode::NotCurrent,
+            current: json!(null),
+        });
+    }
+    app.leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    assert!(app.receive_key_numbers().is_empty());
+    assert_eq!(w.published(me), Some(published));
+}
+
+/// An app that is the only copy deletes its record and its keys, also with an expired
+/// certificate, which the service refuses the leave for.
+#[tokio::test]
+async fn test_own_record_leave_with_an_expired_certificate_deletes_the_own_record() {
+    let w = World::new();
+    let app = w.join_publishing("wallet").await;
+    let me = app.app_id();
+    w.clock.set_ms(app.cert().expires_at() + 1);
+    drop(app);
+    let mut app = w.load_publishing_on(w.store.clone(), me).await;
+    let report = app
+        .leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    assert_eq!(report, LeaveReport::Done);
+    assert_eq!(w.published(me), None);
+    assert!(app.receive_key_numbers().is_empty());
+}
+
+/// Dispatch spec 4.2: after a load, a copy whose service shows it no entry of its own, for
+/// its expired certificate or because it isn't current, writes no record back.
+#[tokio::test]
+async fn test_own_record_not_written_back_while_the_app_is_not_shown_current() {
+    for code in [ErrorCode::CertExpired, ErrorCode::NotCurrent] {
+        let w = World::new();
+        let mut app = w.join_publishing("wallet").await;
+        let me = app.app_id();
+        app.receive(None).await.unwrap();
+        drop(app);
+        w.homeserver.remove(w.alice.public(), &app_record_path(&me));
+        let writes = w.record_writes(me);
+        let mut app = w.load_publishing_on(w.store.clone(), me).await;
+        w.dispatch.fail_next(Fault::Error {
+            path: "directory".into(),
+            code,
+            current: json!(null),
+        });
+        let outcome = app.publish_owed(true, false).await.unwrap();
+        assert_eq!(outcome, Publication::AwaitingRead, "{code:?}");
+        assert_eq!(w.record_writes(me), writes);
+        // It stays owed, and goes once the service shows the app.
+        app.receive(None).await.unwrap();
+        assert_eq!(w.published(me), Some(bytes_of(app.record())));
+    }
+}
+
+/// Dispatch spec 3.6, 4.2: a copy under a renewed certificate the app doesn't hold is never
+/// written over, however old it says it is.
+#[tokio::test]
+async fn test_own_record_under_a_renewed_certificate_is_never_written_over() {
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let keys = app_keys("wallet");
+    let renewed = cert_for(&w.alice, &keys, w.clock.now_ms(), &["sample-a"]);
+    let at = record_of(&app).updated_at() - 1;
+    let body = AppRecordBody::new(&renewed, w.protocol.accepts(&renewed), at);
+    let other = bytes_of(AppRecord::sign(&keys, body).unwrap().signed());
+    w.homeserver.put(
+        w.alice.public(),
+        &app_record_path(&app.app_id()),
+        other.clone(),
+    );
+    assert_eq!(app.publish_record().await.unwrap(), Publication::Superseded);
+    assert_eq!(w.published(app.app_id()), Some(other));
 }
 
 /// The wallet restored on a store of its own from `backup`.
