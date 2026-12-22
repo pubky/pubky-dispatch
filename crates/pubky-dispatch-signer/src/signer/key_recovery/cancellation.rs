@@ -1,6 +1,8 @@
 //! Disposition of an ordinary existing enrollment before the recovery signs its version
 //! (Dispatch spec 12.8, Dispatch account binding 3).
 
+use pubky_dispatch_core::http::ErrorCode;
+
 use super::{
     AccountObservation, ClientError, Enrollment, EnrollmentAnswer, Flow, Held, KeyEnrollmentStep,
     KeyRecoveryStop, RecordsFault, RecoveryEnrollment, Refusal, RequestClient, Result, Signer,
@@ -138,11 +140,12 @@ impl Signer {
 
     /// Whether the service that refused the enrollment with `error` shows that the account
     /// selected in `observed` is gone: its erasure completed since, or a later account took its
-    /// place. The selected key's own refusal is checked with that key. One that key didn't
-    /// sign proves nothing: only a discovery that verifies under another key shows that the
-    /// service changed its key (Dispatch spec 12.5) and may have signed the refusal with it. A
-    /// zero mark can also answer not hosted: the refusal alone never shows this (Dispatch
-    /// account binding 2-3).
+    /// place. A service that lost the later one too can answer with its recovery notice
+    /// (Dispatch wire 7.6). The selected key's own refusal is checked with that key. One that
+    /// key didn't sign proves nothing: only a discovery that verifies under another key shows
+    /// that the service changed its key (Dispatch spec 12.5) and may have signed the refusal
+    /// with it. A zero mark can also answer not hosted: the refusal alone never shows this
+    /// (Dispatch account binding 2-3).
     async fn selected_account_gone(
         &self,
         observed: &AccountObservation,
@@ -152,6 +155,10 @@ impl Signer {
         let pinned = match error {
             ClientError::Dispatch {
                 status: 404 | 409, ..
+            }
+            | ClientError::Dispatch {
+                code: ErrorCode::RecoveryRequired,
+                ..
             } => Some(selected.service_key),
             ClientError::BadServiceSignature { status: 404 | 409 } => None,
             _ => return Ok(false),

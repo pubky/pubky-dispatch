@@ -567,6 +567,7 @@ async fn only_a_later_mark(world: &World, at: At, way: Way) -> FlowResult {
     Box::pin(owner.declare_provider_loss(ORIGIN, confirmed())).await?;
     drop(owner);
     world.lose_account(ORIGIN, &alice).await?;
+    world.advance_ms(STEP_MS);
     let stop = KeyRecoveryStop::NotServing;
     Box::pin(ends(world, &alice, &env, shown, at, way, stop)).await?;
     let keyring = world.keyring(&alice)?;
