@@ -5558,6 +5558,54 @@ async fn test_renewal_reload_removed_permission_refuses_without_submission() {
     assert!(app.kept_batches().await.unwrap().is_empty());
 }
 
+async fn check_unowned_member_after_renewal(before: &[&str], after: &[&str], keep: bool) {
+    let s = Setup::new();
+    let mut app = join_scoped(&s, "wallet", before).await;
+    s.w.clock.advance_ms(1_000);
+    let notes = json!({ "pinned": 3 }).as_object().unwrap().clone();
+    let held = AppRecord::verify(app.record(), &app.identity()).unwrap();
+    let mut body = held.body().clone();
+    body.updated_at = s.w.clock.now_ms();
+    body.protocols.insert("notes".into(), notes.clone());
+    let other = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+    s.w.dispatch
+        .app_op(
+            &app_keys("wallet"),
+            OpKind::AppPut {
+                record: other.signed().clone(),
+            },
+        )
+        .unwrap();
+    app.receive(None).await.unwrap();
+    assert_eq!(app.record(), other.signed());
+
+    let spec = AppSpec::new(after).with_permissions(&ALL_PERMISSIONS);
+    let renewed = apply_renewal_with_unknown_save(&s, &mut app, spec).await;
+    app.ready_local().await.unwrap();
+    let record = AppRecord::verify(app.record(), &app.identity()).unwrap();
+    assert_eq!(record.cert(), &renewed);
+    assert_eq!(
+        record.body().protocol("notes"),
+        keep.then_some(&notes),
+        "{before:?} -> {after:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_renewal_reload_scope_child_does_not_cover_root() {
+    let root = &["sample-a"];
+    let child = &["sample-a:kiosk"];
+    check_unowned_member_after_renewal(root, child, false).await;
+    check_unowned_member_after_renewal(child, root, true).await;
+}
+
+#[tokio::test]
+async fn test_renewal_reload_scope_root_covers_all_children() {
+    let children = &["sample-a:kiosk", "sample-a:till"];
+    check_unowned_member_after_renewal(children, &["sample-a"], true).await;
+    check_unowned_member_after_renewal(children, &["sample-a:kiosk"], false).await;
+}
+
 #[tokio::test]
 async fn test_receive_feed_outage_allows_read_only_calls() {
     let s = Setup::new();
