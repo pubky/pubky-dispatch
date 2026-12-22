@@ -385,6 +385,49 @@ async fn test_own_record_unread_record_beside_another_copys_key_pauses() {
 }
 
 #[tokio::test]
+async fn test_own_record_load_tells_the_cause_that_holds_the_record() {
+    // At a load, a cause that holds the record has an event of its own: one retained, or one
+    // told then. An entry the app went on over holds nothing, and is told no more.
+    let causes = [
+        RecordBaseCause::EntryUnverified,
+        RecordBaseCause::CertificateRefused,
+        RecordBaseCause::OtherCertificate,
+    ];
+    for (i, cause) in causes.into_iter().enumerate() {
+        let other = causes[(i + 1) % causes.len()];
+        for went_on in [false, true] {
+            for retained in [&[][..], &[cause], &[other]] {
+                let w = World::new();
+                let mut app = w.join_publishing("wallet").await;
+                let id = app.app_id();
+                let mut tx = app.tx().unwrap();
+                tx.put(key::RECORD_BASE, &cause).unwrap();
+                let entry = UnreadEntry {
+                    key_n: Some(0),
+                    went_on,
+                };
+                tx.put(key::UNREAD_ENTRY, &entry).unwrap();
+                for cause in retained {
+                    let duty = crate::app::events::Duty::RecordBaseUnread { cause: *cause };
+                    app.keep_duty(&mut tx, duty).unwrap();
+                }
+                app.commit(tx).await.unwrap();
+                drop(app);
+                let mut app = w.load_publishing_on(w.store.clone(), id).await;
+                let holds = cause != RecordBaseCause::EntryUnverified || !went_on;
+                let row = format!("{cause:?}, went on {went_on}, retained {retained:?}");
+                assert_eq!(app.record_base_known().is_err(), holds, "{row}");
+                let mut expected = retained.to_vec();
+                if holds && !expected.contains(&cause) {
+                    expected.push(cause);
+                }
+                assert_eq!(told(&mut app).await, expected, "{row}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_own_record_first_look_reads_the_key_beside_an_unread_record() {
     // Another copy took over, and the record it put doesn't verify here: the key beside it
     // does, so the copy left behind pauses at its first write, before it changes anything.
