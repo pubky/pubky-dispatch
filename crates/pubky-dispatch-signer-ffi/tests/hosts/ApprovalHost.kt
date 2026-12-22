@@ -78,6 +78,9 @@ suspend fun checkApproval() {
                                 summary.keyed == listOf("sample-a:private-label") &&
                                 !summary.renews &&
                                 summary.grantPaths.size == 2 &&
+                                summary.grantPaths.all {
+                                    it.access == PathAccessKind.READ_WRITE && it.purpose != null
+                                } &&
                                 summary.declined.isEmpty(),
                             "review summary matches request",
                         )
