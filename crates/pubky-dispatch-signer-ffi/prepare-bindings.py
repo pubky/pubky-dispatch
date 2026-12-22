@@ -31,7 +31,7 @@ OPAQUE = {
     "SignerEnvironment",
 }
 # Objects only a fixture build exports.
-OPAQUE |= {"FixtureApps", "FixtureService", "StoreSession"}
+OPAQUE |= {"FixtureApps", "FixtureRelay", "FixtureService", "StoreSession"}
 # What Rust is handed in place of the text of what a host callback threw.
 CALLBACK_FAILURE = "a host callback failed"
 

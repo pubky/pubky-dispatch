@@ -1,6 +1,6 @@
 //! An in-memory service for the host's enrollment checks (Dispatch wire 7.4.1).
 
-use crate::environment::session;
+use crate::environment::{HostEnv, HostSession, session};
 use crate::environment_fixtures::{SAMPLE_EXTRA_PATH, SAMPLE_PAIRED_PATH};
 use crate::key_recovery::Environment;
 use crate::signer::{Opener, bind_signer};
@@ -22,7 +22,7 @@ use pubky_dispatch_core::{
         AppCert, AppRecord, AppRecordBody, AppRequest, AppRequestBody, AuthRequest, app_record_path,
     },
 };
-use pubky_dispatch_signer::{Homeserver, IdentitySecret, Protocols, SignerEnv};
+use pubky_dispatch_signer::{IdentitySecret, Protocols};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -41,7 +41,7 @@ pub struct FixtureService {
     service: Arc<ScriptedDispatch>,
     transport: Arc<MockTransport>,
     clock: Arc<TestClock>,
-    homeserver: Arc<dyn Homeserver>,
+    homeserver: HostSession,
     protocols: Protocols,
     joined: Arc<Mutex<Vec<JoinedApp>>>,
 }
@@ -54,8 +54,8 @@ impl fmt::Debug for FixtureService {
 
 impl FixtureService {
     /// The signer's environment at the scripted service (Dispatch wire 7.4.1).
-    pub(crate) fn signer_env(&self, store: StoreHandle) -> SignerEnv {
-        SignerEnv {
+    pub(crate) fn signer_env(&self, store: StoreHandle) -> HostEnv {
+        HostEnv {
             store,
             transport: self.transport.clone(),
             clock: self.clock.clone(),
@@ -73,12 +73,12 @@ impl FixtureService {
     /// A `'static` factory for the signer's environment at the scripted service.
     pub(crate) fn signer_env_factory(
         &self,
-    ) -> impl FnOnce(StoreHandle) -> SignerEnv + Send + 'static {
+    ) -> impl FnOnce(StoreHandle) -> HostEnv + Send + 'static {
         let transport = self.transport.clone();
         let clock = self.clock.clone();
         let homeserver = self.homeserver.clone();
         let protocols = self.protocols.clone();
-        move |store| SignerEnv {
+        move |store| HostEnv {
             store,
             transport,
             clock,
@@ -106,7 +106,7 @@ impl FixtureService {
             transport: service.transport(),
             service,
             clock,
-            homeserver: session(Arc::from(homeserver), &HttpConfig::default()),
+            homeserver: session(homeserver, &HttpConfig::default()),
             protocols: protocol::registered()?,
             joined: Arc::new(Mutex::new(Vec::new())),
         }))

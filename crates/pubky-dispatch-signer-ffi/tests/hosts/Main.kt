@@ -141,6 +141,7 @@ fun main(args: Array<String>) = runBlocking {
     checkAlerts()
     checkRenewal()
     checkApproval()
+    checkLinkApproval()
     checkUpkeep()
     checkRestore()
     checkKeyRecovery()

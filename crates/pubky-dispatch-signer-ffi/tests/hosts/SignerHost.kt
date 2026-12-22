@@ -5,7 +5,12 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import pubky.dispatch.signer.*
 
 private const val signerOrigin = "https://dispatch.example"
@@ -194,6 +199,48 @@ private suspend fun signerClosedCalls(root: Path) {
     }
 }
 
+// Holds its first write until it is let go, and tells whether that write was left to run.
+private class HeldHomeserver(private val home: MemoryHomeserver) : HostHomeserver by home {
+    val entered = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val leftToRun = CompletableDeferred<Boolean>()
+
+    override suspend fun put(path: String, bytes: ByteArray) {
+        if (entered.complete(Unit)) {
+            try {
+                release.await()
+            } finally {
+                leftToRun.complete(currentCoroutineContext().isActive)
+            }
+        }
+        home.put(path, bytes)
+    }
+}
+
+// A shutdown stops the signer's call and never cancels the host's: the write goes on to its
+// end, and the next signer resumes over it.
+private suspend fun signerLateWrite(root: Path) {
+    val vault = signerVault()
+    val home = HeldHomeserver(MemoryHomeserver())
+    FixtureService(seed(), home).use { service ->
+        service.createSigner(vault, FileStore(root), signerOrigin).use { signer ->
+            coroutineScope {
+                val stopped = async { signerFailureFrom("resume stopped by a shutdown") { signer.resume() } }
+                home.entered.await()
+                signerEnd(signer)
+                require(signerClosed(stopped.await()), "a shutdown stops a call that waits for the Homeserver")
+            }
+        }
+        home.release.complete(Unit)
+        require(home.leftToRun.await(), "a late write is never cancelled")
+        service.openSigner(vault, FileStore(root)).use { reopened ->
+            reopened.resume()
+            require(reopened.status() == SignerStatus.Signing, "resumed after a late write")
+            signerEnd(reopened)
+        }
+    }
+}
+
 // The last handle goes without a shutdown (here, Kotlin's close of the handle): the signer
 // is dropped as it is, its hold on the store's records goes with it, and the next open
 // takes them.
@@ -245,9 +292,10 @@ suspend fun checkSigner() {
         run("killed", ::signerKilledOwner)
         run("production", ::signerProduction)
         run("closed", ::signerClosedCalls)
+        run("late", ::signerLateWrite)
         run("dropped", ::signerDropped)
         run("lost", ::signerLostHandle)
-        require(completed == 7, "every signer check ran")
+        require(completed == 8, "every signer check ran")
     } finally {
         root.toFile().deleteRecursively()
     }
