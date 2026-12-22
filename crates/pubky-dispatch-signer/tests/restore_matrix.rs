@@ -309,6 +309,7 @@ async fn build(kind: Kind, stop: Stop, cond: Cond) -> Result<Cell, &'static str>
         );
         let signed = change(&snapshot(&world, &memory), b"state", |state| {
             state["signed_through"] = next.version().into();
+            state["signed_last"] = serde_json::to_value(next.hash()).unwrap();
         });
         replace(&world, &memory, &signed);
     }

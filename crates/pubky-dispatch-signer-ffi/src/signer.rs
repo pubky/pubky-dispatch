@@ -525,10 +525,19 @@ impl Drop for Handles {
 impl SignerEnvironment {
     /// Set up the signer of a new identity, whose key the vault holds, to enroll at the
     /// service at `origin`: commit this install's signer ID and enrollment nonce before
-    /// discovery (Dispatch spec 4.3, account binding 2-3). Nothing is sent. Records that don't
-    /// read or verify are replaced where neither they nor the Homeserver show a version of the
-    /// identity; otherwise this answers `open_signer`'s error, and
-    /// [`SignerEnvironment::restore_own`] repairs them (Dispatch spec 12.8).
+    /// discovery (Dispatch spec 4.3, account binding 2-3). Nothing is sent to the service, and the
+    /// Homeserver is read only over records that don't read or verify. Records of a
+    /// first set-up that don't read or verify are replaced where they show nothing more and
+    /// the Homeserver holds no `identity.json` and no signer backup. Otherwise nothing is
+    /// written (Dispatch spec 12.8), and the error says how to go on:
+    ///
+    /// - `UnreadableBackup` or `HomeserverCopyUnreadable`: call this again once the user removed
+    ///   that file, sure that no other install signs, or it reads again;
+    /// - `RecordsFailure::InvalidHeader`: another version of the app wrote the records, which
+    ///   the updated app opens;
+    /// - `open_signer`'s other errors: [`SignerEnvironment::restore_own`] repairs the records.
+    ///   Where it answers `FlowInProgress` or `NoCopy`, make that call, then this one, on a
+    ///   separate, empty store.
     pub async fn create_signer(
         &self,
         vault: Box<dyn HostVault>,
@@ -1245,8 +1254,9 @@ impl Signer {
     /// This install's signer ID, as of the open or the last call that ended (Dispatch spec
     /// 4.3). Answered at once, also while a call runs. The host keeps it in the app's own
     /// backup, which tells a later restore whose install `identity.json` names. It saves the
-    /// ID whenever a call returns a signer and after [`Signer::restore`], which gives a new one
-    /// (Dispatch spec 12.8).
+    /// ID whenever a call returns a signer, and after [`Signer::restore`] and
+    /// [`KeyRecovery::recover`](crate::KeyRecovery::recover), which give this signer a new one,
+    /// also where they fail (Dispatch spec 12.8).
     pub fn install_id(&self) -> Result<Vec<u8>, SignerFfiError> {
         self.entry.install_id().map(|id| id.to_vec())
     }

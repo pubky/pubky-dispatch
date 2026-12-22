@@ -156,8 +156,8 @@ fn stop_in_flight(slot: &Path) -> Vec<Arc<Finished>> {
 #[uniffi::export]
 impl SignerEnvironment {
     /// Set up the signer of a new identity using the built-in encrypted SQLite store in
-    /// `store_dir`, enrolling at `origin` (Dispatch spec 4.3, account binding 2-3). Nothing
-    /// is sent.
+    /// `store_dir`, enrolling at `origin` (Dispatch spec 4.3, account binding 2-3). It
+    /// sends, reads and replaces what [`SignerEnvironment::create_signer`] does.
     ///
     /// `store_key_vault` holds the 32-byte store encryption key, separate from `vault`
     /// (which holds the identity seed). If `store_key_vault` is empty and `store_dir` does

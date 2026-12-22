@@ -1498,6 +1498,44 @@ async fn test_role_running_signer_behind_its_records_is_closed_first() {
 }
 
 #[tokio::test]
+async fn test_role_restore_of_another_copys_version_at_a_spent_number_takes_a_new_signer_id() {
+    // One copy's next version was refused for good, so its number is spent, and the other copy
+    // of the install then signed its own version under that number. The first one's restore in
+    // place, before it saw that version, still builds on a version it didn't sign itself.
+    let case = Enrolled::new().await;
+    let world = &case.world;
+    let second = copy_of(world, &case.store);
+    let mut first = Signer::open(world.env(case.store.clone()), world.keyring())
+        .await
+        .unwrap();
+    world.dispatch.fail_next(Fault::Error {
+        path: "/identity".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    first.set_record_max_age(Some(30)).await.unwrap_err();
+    let ns = signer_namespace(&world.key.public());
+    let state = case.store.get(&ns, b"state").unwrap().unwrap();
+    let state: Value = serde_json::from_slice(&state).unwrap();
+    // The backup written for it is lost, so nothing shows the other copy that version.
+    case.lose_backup("missing");
+    let mut signer = Signer::open(world.env(second.clone()), world.keyring())
+        .await
+        .unwrap();
+    let theirs = signer.set_record_max_age(Some(60)).await.unwrap();
+    assert_eq!(theirs.body().signer, case.install);
+    assert_eq!(
+        state["signed_through"],
+        theirs.version(),
+        "one number, two documents"
+    );
+    drop(signer);
+    let confirmed = UserConfirmed::shown_and_confirmed();
+    first.restore(confirmed).await.unwrap();
+    assert_ne!(first.install_id(), case.install);
+}
+
+#[tokio::test]
 async fn test_role_two_copies_of_one_install_take_no_turns() {
     // A device backup was put back beside the app it was taken from, so both hold one signer
     // ID. The copy that is behind restores by itself, once, and ends the other's role. The

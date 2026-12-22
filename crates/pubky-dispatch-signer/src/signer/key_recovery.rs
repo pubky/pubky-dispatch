@@ -1106,9 +1106,6 @@ impl Signer {
             Some(&plan.copy),
             true,
         )?;
-        if !local.signed_here(&plan.copy) {
-            state.install = random_bytes()?;
-        }
         if let Some(alert) = changed {
             state.alert(alert);
         }
@@ -1392,13 +1389,6 @@ impl Signer {
         })
     }
 
-    /// Whether the Homeserver shows a version of the identity: an `identity.json` the identity
-    /// key signed, or a signer backup that opens.
-    pub(super) async fn homeserver_shows_a_version(&self) -> Result<bool> {
-        let found = self.read_published().await?;
-        Ok(found.published.is_some() || matches!(found.opened, Some(Some(_))))
-    }
-
     /// What becomes of each app `copy` lists, and what the recovery takes, with `docs` every
     /// copy seen, `backed_up` the backup that opened, `kept` the records it starts from and
     /// `answer` the Dispatch's `GET /apps` (the module's doc).
@@ -1539,11 +1529,7 @@ fn loss_found(records: state::ReadRecords, identity: [u8; 32], install: [u8; 16]
     let mut local = RestoreLocal::from_state(state.clone(), &identity);
     let mut marks = copies_of(&local);
     // A version a flow signed may have reached a service, and spent its version and epoch.
-    let signed = match &flow {
-        Some(Flow::Renew { doc, .. } | Flow::Deliver { doc, .. }) => Some(doc),
-        Some(Flow::TakingOver { delivery, .. }) => delivery.as_ref().map(|d| &d.doc),
-        _ => None,
-    };
+    let signed = flow.as_ref().and_then(Flow::signed);
     // The backup a delivery sealed, and the App IDs a declared recovery's enrollment names
     // revoked, count as the records' own, whether the state decodes or not; so do those the
     // recovery held apart, in a state that decodes.
@@ -1830,7 +1816,8 @@ impl Signer {
     /// Then the records it rebuilt and the declaration are committed in one write, and the
     /// provider loss goes on as one declared with [`Signer::declare_provider_loss`]: the
     /// enrollment, whose answer must name the key the discovery showed, the version naming
-    /// this install at the next generation, built on the copy the survey showed, above every
+    /// this install at the next generation, under a new signer ID unless the records show
+    /// that it signed that copy itself, built on the copy the survey showed, above every
     /// version any source or the survey showed or the records spent, and its delivery. Its
     /// backup is written once that delivery has won where the copy names another install,
     /// names a certificate this install doesn't hold, or there is none; before it otherwise.
@@ -2306,7 +2293,8 @@ impl Signer {
             }
             _ => {
                 let kept = &found.kept;
-                let mut state = SignerState::new(kept.identity, kept.install);
+                // With no version to build on, there is none these records show as signed here.
+                let mut state = SignerState::new(kept.identity, random_bytes()?);
                 state.alerts = restored_alerts(kept);
                 // The records it replaces: its alerts keep their numbers, and its counter goes on.
                 state.number_alerts(kept);

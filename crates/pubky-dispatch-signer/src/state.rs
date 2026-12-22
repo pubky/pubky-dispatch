@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::alert::Alert;
 use crate::error::{RecordsFault, Result, SignerError, SignerRecord};
 use crate::key::BackupView;
-use crate::signer::ApprovalConsent;
+use crate::signer::{ApprovalConsent, gate};
 
 /// The version of the records' layout.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -323,6 +323,10 @@ pub(crate) struct SignerState {
     /// Every new version is signed above it, so no version is signed twice with two bodies
     /// (Dispatch spec 4.3, 13.2).
     pub(crate) signed_through: u64,
+    /// The hash of the version the last flow that held one delivers or delivered, set by every
+    /// write of the records ([`save`]). It outlives a version refused for good, whose number
+    /// alone doesn't tell it from another copy's (Dispatch spec 12.8).
+    pub(crate) signed_last: Option<[u8; 32]>,
     /// The App IDs revoked or seen departing, kept for good (Dispatch spec 12.2), but those
     /// held apart in `withheld_removals`: [`SignerState::revoked`] gives them all.
     pub(crate) tombstones: Vec<[u8; 16]>,
@@ -864,6 +868,7 @@ impl SignerState {
             service: None,
             newest: None,
             signed_through: 0,
+            signed_last: None,
             tombstones: Vec::new(),
             certs: Vec::new(),
             bundle_parts: Vec::new(),
@@ -1407,6 +1412,15 @@ impl Flow {
         self.first_account_origin().is_none()
     }
 
+    /// The signed version this flow delivers, once it holds one.
+    pub(crate) fn signed(&self) -> Option<&SignedDoc> {
+        match self {
+            Self::Renew { doc, .. } | Self::Deliver { doc, .. } => Some(doc),
+            Self::TakingOver { delivery, .. } => delivery.as_ref().map(|d| &d.doc),
+            _ => None,
+        }
+    }
+
     pub(crate) fn check_state(&self, state: &SignerState) -> Result<()> {
         self.check_copies(&state.identity)?;
         if matches!(self, Self::FirstAccountPresent { .. }) && !state.before_first_version() {
@@ -1620,6 +1634,41 @@ pub(crate) struct ReadRecords {
     pub(crate) flow: Result<Option<Flow>>,
 }
 
+impl ReadRecords {
+    /// Whether these records, which don't read or verify as a pair, show no more than a first
+    /// set-up: no version, alarm or removal in what still reads, and a state of this identity
+    /// and format version, where its header says (Dispatch spec 12.8).
+    pub(crate) fn show_only_a_first_set_up(&self) -> bool {
+        let state = match &self.state {
+            Ok(Some(state)) => {
+                state.before_first_version()
+                    && state.recovery_base.is_none()
+                    && gate::refusal(state).is_none()
+                    && state.revoked().next().is_none()
+                    && state.epoch_through == 0
+            }
+            Ok(None) => true,
+            Err(error) => !matches!(
+                error,
+                SignerError::Records(RecordsFault::InvalidHeader | RecordsFault::OtherIdentity)
+            ),
+        };
+        state
+            && matches!(
+                &self.flow,
+                Err(_) | Ok(None | Some(Flow::Enroll { .. } | Flow::FirstAccountPresent { .. }))
+            )
+    }
+}
+
+/// The members every version of the state holds, read before the rest: a later version may
+/// change any other.
+#[derive(Deserialize)]
+struct StateHeader {
+    v: u32,
+    identity: [u8; 32],
+}
+
 pub(crate) async fn read(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Result<ReadRecords> {
     if store.namespace() != signer_namespace(identity) {
         return Err(RecordsFault::Invariant("another store namespace").into());
@@ -1628,13 +1677,14 @@ pub(crate) async fn read(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Resul
     let flow = store.get(FLOW_KEY).await?;
     let state = bytes
         .map(|bytes| {
-            let state: SignerState = decode(&bytes, SignerRecord::State)?;
-            if state.v != SCHEMA_VERSION {
+            let header: StateHeader = decode(&bytes, SignerRecord::State)?;
+            if header.v != SCHEMA_VERSION {
                 return Err(RecordsFault::InvalidHeader.into());
             }
-            if &state.identity != identity {
+            if &header.identity != identity {
                 return Err(RecordsFault::OtherIdentity.into());
             }
+            let state: SignerState = decode(&bytes, SignerRecord::State)?;
             if !state.alerts_numbered() {
                 return Err(RecordsFault::Invariant("the stored alerts aren't numbered").into());
             }
@@ -1666,7 +1716,8 @@ struct StoredAlerts {
 /// Commit the records and the flow together, in one atomic write. Before writing, it numbers
 /// `state`'s alerts against the records it replaces, when they are the same install's, and
 /// so takes `state` by `&mut`: the caller keeps the state as written. Every write drops the
-/// claims the records no longer hold ([`SignerState::holds`]), whichever step ended them.
+/// claims the records no longer hold ([`SignerState::holds`]), whichever step ended them, and
+/// keeps the hash of the version `flow` holds.
 pub(crate) async fn save(
     store: &mut OwnedStoreHandle,
     state: &mut SignerState,
@@ -1704,6 +1755,9 @@ pub(crate) async fn save(
         flow.check_state(state).map_err(|_| {
             RecordsFault::Invariant("the flow to write contains an invalid signed copy")
         })?;
+        if let Some(signed) = flow.signed() {
+            state.signed_last = Some(stored_identity(signed, &state.identity)?.hash());
+        }
     }
     let ns = signer_namespace(&state.identity);
     let mut batch = WriteBatch::new();

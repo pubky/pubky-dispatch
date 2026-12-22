@@ -86,7 +86,7 @@ impl Signer {
     /// - a take-over received from another signer, [`Refusal::FlowInProgress`]:
     ///   [`Signer::resume_take_over`], with the signer closed;
     /// - a first setup not finished, [`Refusal::FlowInProgress`]: [`Signer::resume`], or
-    ///   [`Signer::create`] where its records don't read or verify.
+    ///   [`Signer::create`] where its records don't read or verify, which says how to go on.
     ///
     /// Records put back from an older copy of the device can hold one that their own call no
     /// longer ends, since this install went on from it. The same call on a separate, empty

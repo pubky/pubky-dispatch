@@ -258,13 +258,19 @@ impl RestoreLocal {
         Ok(Self::from_state(Some(state), &identity))
     }
 
-    /// Whether these records show that their install signed `doc` itself. A newer version of
-    /// its own that they don't account for is another copy's of it.
-    pub(super) fn signed_here(&self, doc: &IdentityDoc) -> bool {
+    /// Whether these records show that their install signed `doc` itself, and still signs: it
+    /// is the newest version they hold, a recovery's base or the one signed last. Its number
+    /// shows nothing: another copy of this install can sign its own under one spent here.
+    fn signed_here(&self, doc: &IdentityDoc) -> bool {
+        let hash = doc.hash();
         self.state.as_ref().is_some_and(|state| {
             state.records_behind.is_none()
+                && state.managed_by.is_none()
                 && doc.body().signer == state.install
-                && doc.version() <= state.signed_through
+                && (state.signed_last == Some(hash)
+                    || self.copies.iter().any(
+                        |copy| matches!(copy, KeptCopy::Verified(kept) if kept.hash() == hash),
+                    ))
         })
     }
 
@@ -359,12 +365,7 @@ impl RestoreLocal {
         // and may have sent its epoch's keys. It is not proof that a service accepted it. Its
         // removals, which the identity key signed, count all the same: the state that held
         // them may be the part that no longer reads.
-        let signed = match &flow {
-            Some(Flow::Renew { doc, .. } | Flow::Deliver { doc, .. }) => Some(doc),
-            Some(Flow::TakingOver { delivery, .. }) => delivery.as_ref().map(|d| &d.doc),
-            _ => None,
-        };
-        if let Some(signed) = signed
+        if let Some(signed) = flow.as_ref().and_then(Flow::signed)
             && let Ok(doc) = state::stored_identity(signed, identity)
         {
             local.signed_through = Some(local.signed_through.unwrap_or(0).max(doc.version()));
@@ -1112,9 +1113,9 @@ impl Signer {
     /// declared again ([`crate::SignerStatus::Recovering`],
     /// [`crate::SignerStatus::RecoveryRefused`]).
     ///
-    /// Unless these records show that this install signed the version restored itself, as in a
-    /// recovery in progress, it gets a new signer ID ([`Signer::install_id`]), which the host
-    /// saves in the app's own backup. So another copy of this install, as one put back from a
+    /// Unless this install still signs and these records show that it signed the version
+    /// restored itself, as in a recovery in progress, it gets a new signer ID
+    /// ([`Signer::install_id`]), which the host saves in the app's own backup. So another copy of this install, as one put back from a
     /// device backup, finds another install named and stops, and the two never take the role
     /// from each other in turns.
     ///
@@ -1304,9 +1305,6 @@ impl Signer {
             held.as_ref(),
             true,
         )?;
-        if local.as_ref().is_some_and(|local| !local.signed_here(&doc)) {
-            state.install = random_bytes()?;
-        }
         state.backed_up = backed_up;
         // The backup's version goes first, built on the Dispatch's copy: each app it removes
         // that this copy lists is revoked there before that version is delivered, whatever
@@ -1496,7 +1494,8 @@ impl Signer {
     /// unusable records, what `local` keeps binding (Dispatch wire 3.13 "Restoring"). The
     /// caller sets `newest`; the version naming this install is owed. With `epochs_bound`,
     /// local epochs past the one after `view`'s refuse it as stale; a provider loss, which
-    /// builds on the highest copy there is, keeps them as its floor instead.
+    /// builds on the highest copy there is, keeps them as its floor instead. They keep the
+    /// signer ID only where `local` shows that this install signed `view`'s version itself.
     ///
     /// `held` is the copy the Dispatch of `service` is known to hold, verified: `view`'s
     /// version or the one it builds on. A revocation of an app neither lists is done, and its
@@ -1528,6 +1527,11 @@ impl Signer {
         let (service_origin, service_created) = (service.origin.clone(), service.created);
         let mut state = self.taken_records(view, answer, service, tombstones, cleanup);
         if let Some(local) = local {
+            // Another copy of this install may go on from a version these records don't show
+            // as signed here: this one is another install from now on (Dispatch spec 12.8).
+            if !local.signed_here(doc) {
+                state.install = random_bytes()?;
+            }
             if local.unusable {
                 state.alert(Alert::RecordsReplaced);
             }
