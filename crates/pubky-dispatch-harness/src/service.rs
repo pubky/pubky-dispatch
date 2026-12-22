@@ -929,6 +929,17 @@ impl RealDispatch {
         .await
     }
 
+    /// The operator changes the service key, the service stopped as the step requires
+    /// (Dispatch spec 12.5). Returns the new key.
+    #[cfg(test)]
+    pub(crate) async fn change_service_key(&mut self) -> Result<[u8; 32], HarnessError> {
+        self.while_stopped(async |_, _, key_dir| {
+            let lock = FileKeyStore::lock_dir(key_dir).map_err(setup)?;
+            FileKeyStore::change_key(key_dir, &lock).map_err(setup)
+        })
+        .await
+    }
+
     /// The service's temporary key directory, while the dispatch holds it.
     pub fn key_directory(&self) -> Option<PathBuf> {
         self.key_dir

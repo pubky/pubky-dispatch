@@ -895,28 +895,6 @@ impl Signer {
             .ok_or_else(|| RecordsFault::Invariant("the recovery's version is gone").into())
     }
 
-    /// Whether the service at the account `observed` selected, which answered that it doesn't
-    /// host the identity, shows that account's erasure completed since. A zero mark can also
-    /// answer not hosted: only a later completed erasure of the selected account ends its
-    /// pending retry (Dispatch account binding 2-3).
-    pub(super) async fn selected_account_erased(
-        &self,
-        observed: &AccountObservation,
-    ) -> Result<bool> {
-        let target = Target {
-            origin: &observed.body().origin,
-            pinned: Some(observed.body().service_key),
-            created: None,
-            identity: self.state.identity,
-        };
-        let current = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-            .observe_account()
-            .await?;
-        Ok(current.body().store_id == observed.body().store_id
-            && current.body().erased_at > observed.body().erased_at
-            && current.body().erased_at >= observed.body().created)
-    }
-
     /// Send the same signed `existing` enrollment and read the survey again using the
     /// verified local copies in `marks`, unless `planned` is that survey and `answered` that
     /// enrollment's answer, read already in the same call (Dispatch spec 12.8).
@@ -956,14 +934,8 @@ impl Signer {
             {
                 return Err(stop(KeyRecoveryStop::NotServing));
             }
-            Err(SignerError::Dispatch(error)) if error.is_not_hosted() => {
-                let ended = self.selected_account_erased(&observed).await?;
-                let refused = stop(KeyRecoveryStop::NotServing);
-                return Err(if ended {
-                    self.end_key_recovery(held, refused).await
-                } else {
-                    refused
-                });
+            Err(SignerError::Dispatch(error)) => {
+                return Err(self.enrollment_refused(&observed, held, error).await);
             }
             Err(error) => return Err(error),
         };
@@ -995,12 +967,16 @@ impl Signer {
         };
         match built {
             Ok((state, flow)) => self.commit(state, Some(flow)).await.map(|()| None),
-            // A rotated enrollment key can announce its result while the old key still
-            // serves the account. Until the survey succeeds it cannot release this retry.
-            Err(error @ (SignerError::Refused(_) | SignerError::Alarm(_)))
-                if answer.service_key == observed.body().service_key =>
-            {
-                Err(self.end_key_recovery(held, error).await)
+            Err(error @ (SignerError::Refused(_) | SignerError::Alarm(_))) => {
+                Err(if answer.service_key == observed.body().service_key {
+                    self.end_key_recovery(held, error).await
+                } else if self.selected_key_changed(&observed, &answer).await? {
+                    self.release_key_recovery(held, error).await
+                } else {
+                    // The enrollment's answer alone doesn't show a changed key. Until the
+                    // survey succeeds or the discovery shows it, this retry is kept.
+                    error
+                })
             }
             Err(error) => Err(error),
         }
@@ -1092,8 +1068,7 @@ impl Signer {
         if held == Held::InPlace && self.state.before_first_version() {
             return refused;
         }
-        let ended = self.clear_key_recovery(held).await;
-        ended.err().unwrap_or(refused)
+        self.release_key_recovery(held, refused).await
     }
 
     /// Read the survey of a recovery with the key alone (the module's doc), with `kept` the

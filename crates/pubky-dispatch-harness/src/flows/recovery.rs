@@ -16,6 +16,8 @@ mod member;
 #[cfg(test)]
 pub(super) use member::{app_env, join_member};
 #[cfg(test)]
+mod pending;
+#[cfg(test)]
 mod tests;
 
 use std::sync::Arc;

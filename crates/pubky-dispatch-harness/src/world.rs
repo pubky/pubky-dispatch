@@ -554,6 +554,21 @@ impl World {
         }
     }
 
+    /// The operator of the service at `origin` changes its key (Dispatch spec 12.5), which
+    /// this returns. A scripted Dispatch keeps one key.
+    ///
+    /// # Errors
+    ///
+    /// When no service runs at `origin`, or it can't be started again.
+    #[cfg(test)]
+    pub(crate) async fn change_service_key(&self, origin: &str) -> Result<[u8; 32], HarnessError> {
+        let key = self
+            .change_service(origin, async |dispatch| dispatch.change_service_key().await)
+            .await?;
+        self.checker.dispatch_key(key);
+        Ok(key)
+    }
+
     /// Retain one authenticated erasure at a controlled outcome boundary in either backend.
     ///
     /// # Errors
