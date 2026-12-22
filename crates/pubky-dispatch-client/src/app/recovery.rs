@@ -64,14 +64,17 @@ use crate::client::answers::{FeedItem, FeedQuery, RecoveryUpload, UploadedOp};
 use crate::error::{ClientError, StoreError};
 
 /// How long after a declared loss an attempt at the old service may be dated, by that
-/// service's own time: 30 minutes from the declaration (Dispatch spec 12.6, "Residual
+/// service's own time: 35 minutes from the declaration (Dispatch spec 12.6, "Residual
 /// risk"). It is the whole window, with both services' clocks in it: add no tolerance to it.
-pub const LOSS_WINDOW_MS: u64 = 30 * 60 * 1000;
+pub const LOSS_WINDOW_MS: u64 = 35 * 60 * 1000;
 
 // What the window has to cover: the 60 seconds an app trusts its own `identity.json` before
-// an attempt, a request taken a tolerance late, the old service's time up to two tolerances
-// and the minute it reserves ahead of true time, and the new service's up to two behind it.
-const _: () = assert!(LOSS_WINDOW_MS >= REVALIDATION_MS + 5 * CLOCK_TOLERANCE_MS + 60_000);
+// an attempt; the app's clock up to a tolerance ahead of the old service's time, and the
+// request taken until a tolerance after its timestamp; the old service's time up to two
+// tolerances ahead of true time, and the new service's up to two behind it; and the minute
+// the old service may reserve, once in the time the app compared its clock with and once in
+// the time it stamps.
+const _: () = assert!(LOSS_WINDOW_MS >= REVALIDATION_MS + 6 * CLOCK_TOLERANCE_MS + 2 * 60_000);
 
 /// The keys of this file's records (`STATE.md`, "Moves, recovery and push").
 pub(crate) mod keys {
@@ -1556,17 +1559,21 @@ mod tests {
     #[test]
     fn test_loss_window_covers_both_services_clocks_at_their_limits() {
         // The new service's time is two tolerances behind when it dates the declaration. An
-        // app that read its `identity.json` just before attempts a minute later; the old
-        // service takes the request a tolerance late, with its own time two tolerances ahead
-        // and a minute more reserved (Dispatch spec 12.6, "Residual risk").
+        // app that read its `identity.json` just before attempts a minute later. The old
+        // service's time base is two tolerances ahead, its stamped time a reserved minute
+        // more, and the app's clock a tolerance past that, which `App::may_attempt` allows.
+        // The service takes the request until its time base is a tolerance past the
+        // timestamp, and stamps it with a reserved minute again (Dispatch spec 12.6,
+        // "Residual risk").
         let declared = 1_700_000_000_000;
         let view = LossRecord {
             declared_at_ms: Some(declared - 2 * CLOCK_TOLERANCE_MS),
             ..loss()
         }
         .view();
-        let taken = declared + REVALIDATION_MS + CLOCK_TOLERANCE_MS;
-        let dated = taken + 2 * CLOCK_TOLERANCE_MS + 60_000;
+        let stamped = declared + REVALIDATION_MS + 2 * CLOCK_TOLERANCE_MS + 60_000;
+        let timestamp = stamped + CLOCK_TOLERANCE_MS;
+        let dated = timestamp + CLOCK_TOLERANCE_MS + 60_000;
         assert!(dated <= view.uncertain_until_ms, "{view:?}");
         assert_eq!(
             view.uncertain_until_ms - view.declared_at_ms,
