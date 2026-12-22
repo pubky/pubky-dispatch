@@ -275,6 +275,8 @@ mod tests {
                 Ok(self.0.request(method, url))
             }
         }
+        // A workspace build gives this client TLS, which needs a provider even for plain HTTP.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Resolving(
             Client::builder()
                 .redirect(inbox_http::redirect::Policy::none())

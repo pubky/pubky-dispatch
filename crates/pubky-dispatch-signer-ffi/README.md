@@ -23,6 +23,11 @@ hash, but a review it accepts keeps a full copy: the `ReviewedApp` holds it unti
 the review or the handle is dropped, also after its signer is shut down, and it is wiped then. A
 refused review keeps none. The host's own array is untouched: the host clears it.
 
+An app's sign-in link holds that same secret. It crosses as a string into `Signer.reviewLink`,
+whose argument the bindings wipe, and back out to the host's `HostGrants.approveGrant`, which
+makes the grant with it. The signer's store holds the link from the user's yes until the grant is
+attempted. A host never logs it.
+
 The keys of an app taking the identity over (`SignerEnvironment.receiveHandOver` and
 `resumeTakeOver`) are a secret too. They cross only as what the host's `appKeysVault` loads: 64
 bytes, the app's 32-byte signing seed then its 32-byte bundle secret. The bindings only read that
@@ -79,6 +84,18 @@ secret, the identity stays in the vault, and opening it again gives a working ke
 `shutdownSigners(store)`, or `shutdownSqliteSigners(storeDir)` on the built-in store, which shuts
 down every signer the process holds open on that store, with or without a handle. A host doesn't
 cancel these calls. Swift waits for a call's answer.
+
+## Approving an app from its sign-in link
+
+`Signer.reviewLink(link)` returns the `ReviewedApp` to show the user, and its
+`approveLink(grants)` finishes the approval: the signer saves it, delivers the version, posts the
+claim to the link's relay and asks the host's `HostGrants` for the grant (Dispatch wire 3.10.1).
+`Signer.resumeApprovals(grants)`, at start and on return to the foreground, continues what was
+interrupted and then runs what `runDue` runs. The
+[signer host guide](../../docs/signer-host-guide.md), section 2.5, has every case.
+
+The bindings bring the relay's HTTPS client with its own TLS set-up and root certificates, so a
+host installs none. It connects to public addresses on port 443 only.
 
 ## Handing the identity over
 

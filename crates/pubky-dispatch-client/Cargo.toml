@@ -65,6 +65,7 @@ blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 pubky-dispatch-client = { path = ".", features = ["test-support"] }
+rustls.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 
 [lints]

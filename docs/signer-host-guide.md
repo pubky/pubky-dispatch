@@ -174,6 +174,15 @@ The host implements `ApprovalHost`: a reqwest 0.13 client for the relay that fol
 
 The same link accepted again while its approval is pending continues it, for an hour from the new yes and with the paths declined now. After the grant was attempted, it answers how the approval ended and repeats nothing.
 
+Through the Kotlin and Swift bindings, with the errors of the binding note above. The bindings bring the relay's HTTPS client, so a host supplies only the grant:
+
+| The signer's call | Through the bindings | What the bindings add |
+|---|---|---|
+| `Signer::review_link(link)` returns an `AppReview` | `Signer::review_link(link)` returns a `ReviewedApp` handle, as `Signer::review` does | nothing |
+| `Signer::approve_link(review, host)` returns an `ApprovalOutcome` | `ReviewedApp::approve_link(grants)` returns a `LinkApprovalOutcome`, with the same outcomes. It takes the review once it starts, as `ReviewedApp::approve` does | `InvalidInput` once used, and "the signer is closed" once its signer is shut down or gone |
+| `Signer::resume_approvals(host)` returns a `ResumedApprovals` | `Signer::resume_approvals(grants)` returns a `ResumedApprovalsView`: `approvals`, each with its `app_id` and `outcome`, and either `due`, the `RunDueView` of `Signer::run_due`, or `due_error`, its failure | nothing |
+| `ApprovalHost::approve_grant(link, caps)` answers a `GrantOutcome` | the host's `HostGrants::approve_grant(link, caps)` returns `GrantAnswer::Done` or `GrantAnswer::NotSent`, or throws `GrantFailure::Unknown` | any other exception counts as an unknown outcome too: catch what proves that nothing was sent, and return `NotSent` for it |
+
 ### 2.6 Renewal and reductions
 
 | The case | How the host learns of it | What the user needs to know | What to do | What not to do |

@@ -149,6 +149,8 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Self {
+        // A workspace build gives this client TLS, which needs a provider even for plain HTTP.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let none = inbox_http::redirect::Policy::none();
         Self {
             client: Client::builder().redirect(none).build().unwrap(),

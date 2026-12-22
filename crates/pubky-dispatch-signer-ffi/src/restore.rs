@@ -331,8 +331,8 @@ pub(crate) mod tests {
             .expect("the test ended within its bound");
     }
 
-    /// A signing install with one approved app, on its own store.
-    pub(crate) async fn enrolled(home: &Home) -> (Arc<FixtureService>, Arc<Signer>, MemoryHost) {
+    /// A signing install without apps, on its own store.
+    pub(crate) async fn signing(home: &Home) -> (Arc<FixtureService>, Arc<Signer>, MemoryHost) {
         protocol::sample().unwrap();
         let service = FixtureService::new(SEED.to_vec(), Box::new(home.clone())).unwrap();
         let host = MemoryHost::default();
@@ -341,6 +341,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
         signer.resume().await.unwrap();
+        assert_eq!(signer.status().unwrap(), SignerStatus::Signing);
+        (service, signer, host)
+    }
+
+    /// As [`signing`], with one approved app.
+    pub(crate) async fn enrolled(home: &Home) -> (Arc<FixtureService>, Arc<Signer>, MemoryHost) {
+        let (service, signer, host) = signing(home).await;
         signer.fixture_approve_sample_app().await.unwrap();
         assert_eq!(signer.status().unwrap(), SignerStatus::Signing);
         (service, signer, host)
