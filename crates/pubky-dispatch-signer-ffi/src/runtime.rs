@@ -18,11 +18,18 @@ const WORKER_THREADS: usize = 2;
 /// ([`run_call`]).
 const SIGNER_CALLS: usize = 4;
 
+/// The lookups of sign-in relays' addresses that run at once, over every approval of the
+/// process. The app's link names the relay, so its lookup can be slow, and one that began
+/// can't be stopped: each keeps its place until it has ended.
+pub(crate) const RELAY_LOOKUPS: usize = 2;
+
 /// The most threads for the host's synchronous callbacks and for the work that makes them:
 /// a phone's budget, not the runtime's default of hundreds. They are counted so:
 /// - [`SIGNER_CALLS`] for the running signer calls and opens, one each, on which their vault
 ///   callbacks run too;
 /// - up to [`SIGNER_CALLS`] more for those calls' store calls, which each makes one at a time;
+/// - [`RELAY_LOOKUPS`] for the lookups of sign-in relays' addresses, also those nobody waits
+///   for any more;
 /// - two for the rest: the store's releases and a keyring's calls.
 ///
 /// So a call's thread does wait for work queued on this pool: it drives the signer's
@@ -30,9 +37,14 @@ const SIGNER_CALLS: usize = 4;
 /// store callback run on another thread of the pool. That wait can't starve. A call holds
 /// its own thread and, at most, one store call's thread at a time, whatever the call is, a
 /// setting's new version included; with at most [`SIGNER_CALLS`] calls, the calls and their
-/// store calls hold at most `2 * SIGNER_CALLS` threads, and the pool has two more. A store
+/// store calls hold at most `2 * SIGNER_CALLS` threads. The lookups of relays hold at most
+/// theirs, and one more waits for its place with no thread, so the pool has two more. A store
 /// call waits for a thread only behind a release or a keyring call, for as long as that
 /// host callback takes; only a host callback that never returns holds a thread for good.
+///
+/// The lookups of the Dispatch's own address run here too. A call waiting for one makes no
+/// store call meanwhile, so it takes that call's second thread; one that outlasts its request
+/// holds its thread until the system gives it up.
 ///
 /// The closers and the settlements of opens that failed run on threads of their own, outside
 /// this pool ([`spawn_on_thread`]): each waits for a release, which needs a thread of the
@@ -40,7 +52,7 @@ const SIGNER_CALLS: usize = 4;
 /// threads a release needs are all held by host callbacks that never answer, the release
 /// waits for one; a shutdown waiting for it answers [`SignerFfiError::Closing`] after 30
 /// seconds, and the close stays joinable.
-const BLOCKING_THREADS: usize = 2 * SIGNER_CALLS + 2;
+const BLOCKING_THREADS: usize = 2 * SIGNER_CALLS + RELAY_LOOKUPS + 2;
 
 /// How long work that calls the host waits for a blocking thread to take it up
 /// ([`blocking`]).

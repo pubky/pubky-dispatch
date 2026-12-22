@@ -24,7 +24,7 @@ suspend fun checkLinkApproval() {
     }
 
     registerSampleProtocol()
-    val roots = List(2) { Files.createTempDirectory("signer-link-approval") }
+    val roots = List(4) { Files.createTempDirectory("signer-link-approval") }
     val origin = "https://dispatch.example"
     try {
         val vault = MemoryVault().also { it.import() }
@@ -90,26 +90,59 @@ suspend fun checkLinkApproval() {
                 }
             }
         }
-        step("link approval: a grant that may have been made is never repeated") {
+        for ((thrown, root) in listOf(GrantFailure.Unknown(), IllegalStateException("private")).zip(roots.drop(2))) {
+            step("link approval: a grant that may have been made is never repeated") {
+                FixtureService(seed(), MemoryHomeserver()).use { service ->
+                    FixtureRelay().use { relay ->
+                        service.createSigner(vault, FileStore(root), origin).use { signer ->
+                            signer.resume()
+                            val link = relay.signInLink(true)
+                            val lost = Grants { throw thrown }
+                            val outcome = signer.reviewLink(link).use { it.approveLink(lost) }
+                            verify(outcome == LinkApprovalOutcome.UNCONFIRMED, "an unknown grant is unconfirmed")
+                            val resumed = signer.resumeApprovals(lost).approvals.single().outcome
+                            verify(
+                                resumed == LinkApprovalOutcome.UNCONFIRMED && lost.asked.size == 1,
+                                "an unknown grant isn't asked for again",
+                            )
+                            signerEnd(signer)
+                        }
+                    }
+                }
+            }
+        }
+        step("link approval: a forbidden relay is refused, a revoked app's approval is dropped") {
             FixtureService(seed(), MemoryHomeserver()).use { service ->
                 FixtureRelay().use { relay ->
                     service.createSigner(vault, FileStore(roots[1]), origin).use { signer ->
                         signer.resume()
                         val link = relay.signInLink(true)
-                        val lost = Grants { throw GrantFailure.Unknown() }
-                        val outcome = signer.reviewLink(link).use { it.approveLink(lost) }
-                        verify(outcome == LinkApprovalOutcome.UNCONFIRMED, "an unknown grant is unconfirmed")
-                        val resumed = signer.resumeApprovals(lost).approvals.single().outcome
+                        val forbidden = try {
+                            signer.reviewLink(link.replace("relay=http%3A", "relay=https%3A"))
+                            false
+                        } catch (failure: SignerFfiException.InvalidInput) {
+                            !failure.reason.contains("127.0.0.1")
+                        }
+                        verify(forbidden, "a link over a private address is refused")
+
+                        val none = Grants { throw IllegalStateException("no grant is due") }
+                        relay.refusePosts(true)
+                        signer.reviewLink(link).use { review ->
+                            val appId = review.summary().appId
+                            review.approveLink(none)
+                            signer.revoke(appId, null, UserConfirmation.SHOWN_AND_CONFIRMED)
+                        }
+                        val ended = signer.resumeApprovals(none).approvals.single().outcome
                         verify(
-                            resumed == LinkApprovalOutcome.UNCONFIRMED && lost.asked.size == 1,
-                            "an unknown grant isn't asked for again",
+                            ended == LinkApprovalOutcome.DROPPED && none.asked.isEmpty(),
+                            "the approval of a revoked app is dropped",
                         )
                         signerEnd(signer)
                     }
                 }
             }
         }
-        require(completed == 11, "every link approval check ran")
+        require(completed == 15, "every link approval check ran")
     } finally {
         roots.forEach { it.toFile().deleteRecursively() }
     }

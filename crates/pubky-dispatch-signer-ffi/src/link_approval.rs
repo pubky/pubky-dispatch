@@ -9,11 +9,10 @@
 //! section 2.5.
 
 use crate::approval::take_review;
-use crate::relay::RelayClient;
+use crate::relay::{RelayClient, check_relay};
 use crate::runtime::{OffWorkers, host_call};
 use crate::{ReviewedApp, RunDueView, Signer, SignerFfiError};
 use inbox_http::{Method, RequestBuilder};
-use pubky_dispatch_client::ClientError;
 use pubky_dispatch_client::approval::{Error as RelayError, InboxHttp};
 use pubky_dispatch_signer::{
     ApprovalHost, ApprovalOutcome, GrantOutcome, ResumedApproval, ResumedApprovals,
@@ -53,7 +52,8 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for GrantFailure {
 pub trait HostGrants: Send + Sync {
     /// Approve the grant of the sign-in `link` for exactly `caps`, with the Pubky SDK's
     /// `approve_auth_with_capabilities`. The claim is on the relay already: deliver none here.
-    /// The link holds the sign-in's secret: never log it. Any exception counts as
+    /// Make it with the key of the identity whose signer asks ([`Signer::identity`]): a link
+    /// needn't name one. The link holds the sign-in's secret: never log it. Any exception counts as
     /// [`GrantFailure::Unknown`], and so does an answer after the minute the delivery has. The
     /// call is never cancelled: past that minute, or once the signer was shut down, it goes on
     /// to its end. So return only when the request is really over, and give that request a
@@ -147,13 +147,13 @@ impl From<ResumedApprovals> for ResumedApprovalsView {
 
 /// The relay's client and the host's grants.
 struct LinkHost {
-    relay: RelayClient,
+    relay: &'static RelayClient,
     grants: Arc<OffWorkers<Box<dyn HostGrants>>>,
 }
 
 impl LinkHost {
     fn new(grants: Box<dyn HostGrants>) -> Result<Self, SignerFfiError> {
-        let relay = RelayClient::new().map_err(ClientError::from)?;
+        let relay = RelayClient::shared()?;
         let grants = Arc::new(OffWorkers::new(grants));
         Ok(Self { relay, grants })
     }
@@ -182,6 +182,9 @@ impl Signer {
     /// Read an app's sign-in link and review its request, as [`Signer::review`] does, for the
     /// user to inspect and for [`ReviewedApp::approve_link`] (Dispatch wire 3.9, 3.10.1).
     ///
+    /// A link whose relay isn't HTTPS on port 443 at a public address is refused as
+    /// [`SignerFfiError::InvalidInput`]: the signer would never deliver the claim to it.
+    ///
     /// The link holds the sign-in's secret: never log it. The argument is wiped after use, and
     /// the handle keeps a copy until its review is used or the handle is dropped. A signer
     /// call, which waits its turn behind the call the signer is running: never awaited from
@@ -190,7 +193,13 @@ impl Signer {
     pub async fn review_link(&self, link: String) -> Result<Arc<ReviewedApp>, SignerFfiError> {
         let link = Zeroizing::new(link);
         let review = self
-            .call(move |signer| Box::pin(async move { Ok(signer.review_link(&link)?) }))
+            .call(move |signer| {
+                Box::pin(async move {
+                    let review = signer.review_link(&link)?;
+                    check_relay(&link)?;
+                    Ok(review)
+                })
+            })
             .await?;
         Ok(ReviewedApp::new(review, self))
     }
@@ -421,7 +430,9 @@ mod tests {
                 let link = relay.sign_in_link(true).unwrap();
                 let grants = Grants::default();
                 let review = signer.review_link(link.clone()).await.unwrap();
-                let failing = grants.answering(Err(GrantFailure::Unknown));
+                // What the host's code throws beyond `GrantFailure` arrives as this error.
+                let thrown = uniffi::UnexpectedUniFFICallbackError::new("private callback text");
+                let failing = grants.answering(Err(thrown.into()));
                 let approved = review.approve_link(failing).await.unwrap();
                 assert_eq!(approved, LinkApprovalOutcome::Unconfirmed);
                 let resumed = signer.resume_approvals(grants.boxed()).await.unwrap();
@@ -464,6 +475,45 @@ mod tests {
                 let resumed = signer.resume_approvals(grants.boxed()).await.unwrap();
                 assert_eq!(outcomes(&resumed), [LinkApprovalOutcome::Unconfirmed]);
                 assert_eq!(grants.asked().len(), 1);
+                signer.shutdown().await.unwrap();
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn test_link_approval_is_dropped_once_its_app_is_revoked() {
+            bounded(async {
+                let (_service, signer, _host) = signing(&Home::default()).await;
+                let relay = FixtureRelay::new().unwrap();
+                let grants = Grants::default();
+                let link = relay.sign_in_link(true).unwrap();
+                let review = signer.review_link(link).await.unwrap();
+                let app = review.summary().unwrap().app_id;
+                relay.refuse_posts(true);
+                let approved = review.approve_link(grants.boxed()).await.unwrap();
+                assert_eq!(approved, LinkApprovalOutcome::Pending);
+                let confirmed = crate::UserConfirmation::ShownAndConfirmed;
+                signer.revoke(app, None, confirmed).await.unwrap();
+                relay.refuse_posts(false);
+                let resumed = signer.resume_approvals(grants.boxed()).await.unwrap();
+                assert_eq!(outcomes(&resumed), [LinkApprovalOutcome::Dropped]);
+                assert_eq!((relay.posts(), grants.asked().len()), (0, 0));
+                signer.shutdown().await.unwrap();
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn test_link_approval_refuses_a_forbidden_relay_at_the_review() {
+            bounded(async {
+                let (_service, signer, _host) = signing(&Home::default()).await;
+                let link = FixtureRelay::new().unwrap().sign_in_link(true).unwrap();
+                signer.review_link(link.clone()).await.unwrap();
+                // The same relay over HTTPS: a private address, on another port than 443.
+                let link = link.replace("relay=http%3A", "relay=https%3A");
+                let refused = signer.review_link(link).await.unwrap_err();
+                assert!(!format!("{refused} {refused:?}").contains("127.0.0.1"));
+                assert!(matches!(refused, SignerFfiError::InvalidInput { .. }));
                 signer.shutdown().await.unwrap();
             })
             .await;

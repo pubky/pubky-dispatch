@@ -100,7 +100,9 @@ interrupted and then runs what `runDue` runs. The
 [signer host guide](../../docs/signer-host-guide.md), section 2.5, has every case.
 
 The bindings bring the relay's HTTPS client with its own TLS set-up and root certificates, so a
-host installs none. It connects to public addresses on port 443 only.
+host installs none. It connects to public addresses on port 443 only, and
+`reviewLink` refuses a link that names another relay. The host makes the grant with the key of the
+signer's identity.
 
 ## Handing the identity over
 

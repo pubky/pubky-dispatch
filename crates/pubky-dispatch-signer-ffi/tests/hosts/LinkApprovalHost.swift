@@ -27,7 +27,7 @@ func checkLinkApproval() async {
         completed += 1
     }
 
-    let roots = (0..<2).map { _ in
+    let roots = (0..<4).map { _ in
         FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     }
     let origin = "https://dispatch.example"
@@ -98,22 +98,51 @@ func checkLinkApproval() async {
             let late = await none.asked
             verify(late.isEmpty, "no other grant was asked for")
         }
-        try await step("link approval: a grant that may have been made is never repeated") {
+        let unknown: [any Error] = [GrantFailure.Unknown, HostFault(text: "private")]
+        for (thrown, root) in zip(unknown, roots.dropFirst(2)) {
+            try await step("link approval: a grant that may have been made is never repeated") {
+                let service = try FixtureService(seed: seed(), homeserver: MemoryHomeserver())
+                let relay = try FixtureRelay()
+                let signer = try await service.createSigner(vault: vault, store: FileStore(root), origin: origin)
+                try await signer.resume()
+                let lost = Grants { throw thrown }
+                let review = try await signer.reviewLink(link: relay.signInLink(withGrantPaths: true))
+                let outcome = try await review.approveLink(grants: lost)
+                verify(outcome == .unconfirmed, "an unknown grant is unconfirmed")
+                let resumed = try await signer.resumeApprovals(grants: lost)
+                let asked = await lost.asked
+                verify(resumed.approvals.map(\.outcome) == [.unconfirmed] && asked.count == 1,
+                       "an unknown grant isn't asked for again")
+                try await signerEnd(signer)
+            }
+        }
+        try await step("link approval: a forbidden relay is refused, a revoked app's approval is dropped") {
             let service = try FixtureService(seed: seed(), homeserver: MemoryHomeserver())
             let relay = try FixtureRelay()
             let signer = try await service.createSigner(vault: vault, store: FileStore(roots[1]), origin: origin)
             try await signer.resume()
-            let lost = Grants { throw GrantFailure.Unknown }
-            let review = try await signer.reviewLink(link: relay.signInLink(withGrantPaths: true))
-            let outcome = try await review.approveLink(grants: lost)
-            verify(outcome == .unconfirmed, "an unknown grant is unconfirmed")
-            let resumed = try await signer.resumeApprovals(grants: lost)
-            let asked = await lost.asked
-            verify(resumed.approvals.map(\.outcome) == [.unconfirmed] && asked.count == 1,
-                   "an unknown grant isn't asked for again")
+            let link = try relay.signInLink(withGrantPaths: true)
+            do {
+                let forbidden = link.replacingOccurrences(of: "relay=http%3A", with: "relay=https%3A")
+                _ = try await signer.reviewLink(link: forbidden)
+                check(false, "a link over a private address was accepted")
+            } catch SignerFfiError.InvalidInput(let reason) {
+                verify(!reason.contains("127.0.0.1"), "a link over a private address is refused")
+            }
+
+            let none = Grants { throw HostFault(text: "no grant is due") }
+            relay.refusePosts(refusing: true)
+            let review = try await signer.reviewLink(link: link)
+            let appId = try review.summary().appId
+            _ = try await review.approveLink(grants: none)
+            _ = try await signer.revoke(appId: appId, distrustFrom: nil, confirmation: .shownAndConfirmed)
+            let ended = try await signer.resumeApprovals(grants: none)
+            let asked = await none.asked
+            verify(ended.approvals.map(\.outcome) == [.dropped] && asked.isEmpty,
+                   "the approval of a revoked app is dropped")
             try await signerEnd(signer)
         }
-        check(completed == 11, "every link approval check ran")
+        check(completed == 15, "every link approval check ran")
     } catch {
         check(false, "unexpected signer link approval failure")
     }

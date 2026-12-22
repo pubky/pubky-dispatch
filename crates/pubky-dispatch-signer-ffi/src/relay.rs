@@ -8,27 +8,57 @@
 use inbox_http::dns::{Addrs, Name, Resolve, Resolving};
 use inbox_http::redirect::Policy;
 use inbox_http::{Client, ClientBuilder, Method, RequestBuilder};
-use pubky_dispatch_client::TransportError;
 use pubky_dispatch_client::approval::{Error as RelayError, InboxHttp};
 use pubky_dispatch_core::net::{UrlUse, check_addresses, check_url};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use url::Url;
+use tokio::sync::Semaphore;
+use url::{Host, Url};
+
+use crate::SignerFfiError;
+use crate::runtime::RELAY_LOOKUPS;
 
 /// The time a connection to the relay may take. The delivery bounds the whole request.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The time one deletion may take. It only clears what expires at the relay anyway, inside the
+/// signer's call, so a relay that doesn't answer holds that call no longer.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The system's lookup of a host's addresses, which blocks and can't be stopped.
+fn system_lookup(host: &str) -> io::Result<Vec<SocketAddr>> {
+    Ok((host, 0).to_socket_addrs()?.collect())
+}
+
 /// Refuses a host with any address that isn't public, and returns only the addresses it
 /// checked, so the client connects to no other.
-struct PublicOnly;
+struct PublicOnly {
+    lookup: fn(&str) -> io::Result<Vec<SocketAddr>>,
+    /// One for each lookup that may hold a blocking thread ([`RELAY_LOOKUPS`]).
+    places: Arc<Semaphore>,
+}
+
+impl PublicOnly {
+    fn new(lookup: fn(&str) -> io::Result<Vec<SocketAddr>>) -> Self {
+        let places = Arc::new(Semaphore::new(RELAY_LOOKUPS));
+        Self { lookup, places }
+    }
+}
 
 impl Resolve for PublicOnly {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
+        let (lookup, places) = (self.lookup, Arc::clone(&self.places));
         Box::pin(async move {
-            let found: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let place = places.acquire_owned().await?;
+            let found = tokio::task::spawn_blocking(move || {
+                // Held until the lookup has ended, whoever still waits for it.
+                let _place = place;
+                lookup(&host)
+            })
+            .await??;
             let ips: Vec<IpAddr> = found.iter().map(SocketAddr::ip).collect();
             check_addresses(&ips)?;
             let addrs: Addrs = Box::new(found.into_iter());
@@ -46,12 +76,22 @@ pub(crate) struct RelayClient {
 }
 
 impl RelayClient {
-    pub(crate) fn new() -> Result<Self, TransportError> {
+    /// The one client of the process, so that every call shares its lookups' places.
+    pub(crate) fn shared() -> Result<&'static Self, SignerFfiError> {
+        static SHARED: OnceLock<RelayClient> = OnceLock::new();
+        if let Some(client) = SHARED.get() {
+            return Ok(client);
+        }
+        let built = Self::new()?;
+        Ok(SHARED.get_or_init(|| built))
+    }
+
+    fn new() -> Result<Self, SignerFfiError> {
         Ok(Self {
             client: built(
                 builder()?
                     .https_only(true)
-                    .dns_resolver(Arc::new(PublicOnly)),
+                    .dns_resolver(Arc::new(PublicOnly::new(system_lookup))),
             )?,
             #[cfg(feature = "test-fixtures")]
             loopback: built(builder()?)?,
@@ -59,12 +99,63 @@ impl RelayClient {
     }
 }
 
-fn builder() -> Result<ClientBuilder, TransportError> {
+/// The bindings' own fault, never the Dispatch's or the relay's.
+fn unbuilt() -> SignerFfiError {
+    SignerFfiError::Unknown {
+        reason: "the relay's client can't be built".into(),
+    }
+}
+
+/// Whether `url` is the test relay on loopback, over plain HTTP.
+#[cfg(feature = "test-fixtures")]
+fn is_test_relay(url: &Url) -> bool {
+    url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
+}
+
+/// Refuse a sign-in `link` whose relay the client never contacts, before the user reviews the
+/// app. The relay is checked as it stands in the link, and has to parse to the same host and
+/// port: the host's Pubky client reads the link again for the grant.
+pub(crate) fn check_relay(link: &str) -> Result<(), SignerFfiError> {
+    if names_public_relay(link) {
+        return Ok(());
+    }
+    Err(SignerFfiError::InvalidInput {
+        reason: "the sign-in link's relay isn't allowed".into(),
+    })
+}
+
+fn names_public_relay(link: &str) -> bool {
+    let Ok(link) = Url::parse(link) else {
+        return false;
+    };
+    let Some((_, relay)) = link.query_pairs().find(|(name, _)| name == "relay") else {
+        return false;
+    };
+    let Ok(url) = Url::parse(&relay) else {
+        return false;
+    };
+    #[cfg(feature = "test-fixtures")]
+    if is_test_relay(&url) {
+        return true;
+    }
+    let Ok(checked) = check_url(&relay, &UrlUse::Relay) else {
+        return false;
+    };
+    let host = match url.host() {
+        Some(Host::Domain(name)) => name.to_owned(),
+        Some(Host::Ipv4(ip)) => ip.to_string(),
+        Some(Host::Ipv6(ip)) => ip.to_string(),
+        None => return false,
+    };
+    host == checked.host && url.port_or_known_default() == Some(checked.port)
+}
+
+fn builder() -> Result<ClientBuilder, SignerFfiError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|error| TransportError::Other(error.to_string()))?
+        .map_err(|_| unbuilt())?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Client::builder()
@@ -74,21 +165,26 @@ fn builder() -> Result<ClientBuilder, TransportError> {
         .connect_timeout(CONNECT_TIMEOUT))
 }
 
-fn built(builder: ClientBuilder) -> Result<Client, TransportError> {
-    builder
-        .build()
-        .map_err(|error| TransportError::Other(error.without_url().to_string()))
+fn built(builder: ClientBuilder) -> Result<Client, SignerFfiError> {
+    builder.build().map_err(|_| unbuilt())
 }
 
 impl InboxHttp for RelayClient {
     async fn request(&self, method: Method, url: Url) -> Result<RequestBuilder, RelayError> {
         #[cfg(feature = "test-fixtures")]
-        if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") {
+        if is_test_relay(&url) {
             return Ok(self.loopback.request(method, url));
         }
-        // An address literal reaches no resolver, so it is checked here.
-        check_url(url.as_str(), &UrlUse::Relay).map_err(|_| RelayError::Unavailable)?;
-        Ok(self.client.request(method, url))
+        // An address literal reaches no resolver, so it is checked here too. It stays refused,
+        // so this ends the approval ([`InboxHttp::request`]).
+        check_url(url.as_str(), &UrlUse::Relay).map_err(|_| RelayError::InvalidInbox)?;
+        let deletes = method == Method::DELETE;
+        let request = self.client.request(method, url);
+        Ok(if deletes {
+            request.timeout(DELETE_TIMEOUT)
+        } else {
+            request
+        })
     }
 }
 
@@ -96,6 +192,7 @@ impl InboxHttp for RelayClient {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn test_relay_client_takes_public_https_only() {
@@ -109,7 +206,7 @@ mod tests {
         ] {
             let request = client.request(Method::POST, refused.parse().unwrap());
             assert!(
-                matches!(request.await, Err(RelayError::Unavailable)),
+                matches!(request.await, Err(RelayError::InvalidInbox)),
                 "{refused}"
             );
         }
@@ -120,7 +217,101 @@ mod tests {
     #[tokio::test]
     async fn test_relay_client_resolves_no_private_address() {
         let name = "localhost".parse().unwrap();
-        assert!(PublicOnly.resolve(name).await.is_err());
+        let resolver = PublicOnly::new(system_lookup);
+        assert!(resolver.resolve(name).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_relay_client_keeps_a_lookups_place_until_it_ended() {
+        static BEGUN: AtomicUsize = AtomicUsize::new(0);
+        static LET_GO: AtomicBool = AtomicBool::new(false);
+        fn held_lookup(_: &str) -> io::Result<Vec<SocketAddr>> {
+            BEGUN.fetch_add(1, Ordering::SeqCst);
+            while !LET_GO.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(vec![([1, 1, 1, 1], 0).into()])
+        }
+        let begun = |count| async move {
+            while BEGUN.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let resolver = PublicOnly::new(held_lookup);
+        let resolve = || resolver.resolve("relay.example".parse().unwrap());
+        let given_up: Vec<_> = (0..RELAY_LOOKUPS)
+            .map(|_| tokio::spawn(resolve()))
+            .collect();
+        begun(RELAY_LOOKUPS).await;
+        for lookup in given_up {
+            lookup.abort();
+            assert!(lookup.await.is_err_and(|error| error.is_cancelled()));
+        }
+        // Nobody waits for the two any more, and they still hold their places.
+        let next = tokio::spawn(resolve());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let while_held = BEGUN.load(Ordering::SeqCst);
+        LET_GO.store(true, Ordering::SeqCst);
+        assert_eq!(while_held, RELAY_LOOKUPS);
+        assert!(next.await.unwrap().is_ok());
+        assert_eq!(BEGUN.load(Ordering::SeqCst), RELAY_LOOKUPS + 1);
+    }
+
+    #[tokio::test]
+    async fn test_relay_client_gives_only_a_deletion_a_time_of_its_own() {
+        let client = RelayClient::new().unwrap();
+        for (method, time) in [(Method::POST, None), (Method::DELETE, Some(DELETE_TIMEOUT))] {
+            let url = "https://relay.example/inbox/a".parse().unwrap();
+            let request = client.request(method, url).await.unwrap().build().unwrap();
+            assert_eq!(request.timeout(), time.as_ref());
+        }
+    }
+
+    #[test]
+    fn test_relay_client_is_built_once_and_its_failure_is_no_service_error() {
+        let shared = || std::ptr::from_ref(RelayClient::shared().unwrap());
+        assert_eq!(shared(), shared());
+        let unbuilt = built(builder().unwrap().user_agent("not\na header")).unwrap_err();
+        assert!(matches!(unbuilt, SignerFfiError::Unknown { .. }));
+    }
+
+    #[test]
+    fn test_relay_of_a_link_is_public_https_in_one_spelling() {
+        let checked = |relay: &str| {
+            let mut link = Url::parse("pubkyauth://signin_grant").unwrap();
+            link.query_pairs_mut()
+                .append_pair("secret", "hidden")
+                .append_pair("relay", relay);
+            check_relay(link.as_str())
+        };
+        for taken in [
+            "https://relay.example/inbox/",
+            "https://Relay.example:443/inbox",
+            "https://1.1.1.1/inbox/",
+            "https://[2606:4700::1111]/inbox/",
+        ] {
+            assert!(checked(taken).is_ok(), "{taken}");
+        }
+        for refused in [
+            "http://relay.example/inbox/",
+            "https://relay.example:8443/inbox/",
+            "https://user@relay.example/inbox/",
+            "https://relay.example./inbox/",
+            "https://127.0.0.1/inbox/",
+            "https://10.0.0.7/inbox/",
+            "https://[::1]/inbox/",
+            // Each parses to an allowed host in another spelling.
+            "https://1.1/inbox/",
+            "https://0x08080808/inbox/",
+            "https://r\u{e9}lay.example/inbox/",
+            "https://relay\t.example/inbox/",
+        ] {
+            let Err(SignerFfiError::InvalidInput { reason }) = checked(refused) else {
+                panic!("{refused} was taken");
+            };
+            assert!(!reason.contains("hidden") && !reason.contains("inbox"));
+        }
+        assert!(check_relay("pubkyauth://signin_grant?secret=hidden").is_err());
     }
 
     // A host app installs no TLS provider for the process: the client starts its handshake
