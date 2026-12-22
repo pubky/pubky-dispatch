@@ -1334,7 +1334,12 @@ impl Signer {
     ) -> Result<bool> {
         let transient = matches!(
             error,
-            ClientError::Transport(_) | ClientError::Dispatch { status: 500.., .. }
+            ClientError::Transport(_)
+                | ClientError::Dispatch {
+                    status: 429 | 500..,
+                    ..
+                }
+                | ClientError::BodyUnread { status: 429, .. }
         );
         if !transient {
             return Ok(true);
