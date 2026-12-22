@@ -1884,6 +1884,7 @@ impl App {
     pub fn sign_message(&self, message: OutgoingMessage) -> Result<SignedMessage, AppError> {
         self.require_loaded()?;
         self.refuse_when_stopped()?;
+        self.refuse_on_observed_rollback()?;
         if let Some(code) = &message.invite_code {
             pubky_dispatch_core::ident::invite_code_hash(code)?;
         }
