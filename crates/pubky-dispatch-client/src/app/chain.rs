@@ -13,8 +13,8 @@
 //!   keeps them: the chain item at the verified position is less than 30 days old (less the
 //!   clock tolerance, on the app's clock), or the app holds a head or own-write stub in
 //!   between from an answer that recent, and the app wasn't restored and doesn't share its
-//!   cursor with other devices. Otherwise the app continues from the checkpoint as a
-//!   recovery decision: continuity is unverified, which is reconcile mode.
+//!   cursor with other devices. Otherwise the app continues from the checkpoint with
+//!   its continuity unverified, which is reconcile mode.
 //!
 //! The view persists as records (`STATE.md`): its small fields in one, each chain hash and
 //! each batch ID in its own, written as a difference to what was last saved.
@@ -253,7 +253,7 @@ impl ChainView {
                 {
                     return Err(rollback(ChainError::Checkpoint { seq: cp.seq }));
                 }
-                // A recovery decision: continue from the checkpoint, continuity unverified.
+                // Continue from the checkpoint, continuity unverified: reconcile mode.
                 let mut from = Verifier::from_checkpoint(&cp);
                 check.envelopes.clear();
                 for stub in &stubs {

@@ -1395,8 +1395,6 @@ impl App {
         }
         self.state.meta.origin = doc.inbox().url.clone();
         self.state.meta.service_key = doc.inbox().service_key;
-        // Before the generation changes in memory: a go-ahead was for the service left.
-        self.go_ahead_ends();
         self.state.meta.generation = doc.generation();
         self.rebuild_client()?;
         self.state.cursor.generation = doc.generation();
@@ -1652,11 +1650,14 @@ impl App {
         }
         if self.base_unsettled() {
             match Box::pin(self.take_listed_cert()).await {
-                Ok(
-                    super::renewal::Listed::Key(_)
-                    | super::renewal::Listed::NoEntry
-                    | super::renewal::Listed::Unverified,
-                ) => {}
+                Ok(super::renewal::Listed::Key(_) | super::renewal::Listed::NoEntry) => {}
+                // The registration comes before any feed here, so the second read and what
+                // follows from it do too.
+                Ok(super::renewal::Listed::Unverified(_)) => {
+                    if !Box::pin(self.go_on_from_held_record()).await? {
+                        return Ok(Registering::NotHere);
+                    }
+                }
                 // A newer own identity.json the directory brought removes the app or names
                 // another generation: nothing is registered here, and the read follows it.
                 Ok(super::renewal::Listed::NotCurrentHere) => return Ok(Registering::NotHere),
@@ -1670,7 +1671,7 @@ impl App {
                     if error.code() == Some(ErrorCode::NotCurrent)
                         && self.client.latest_server_time().is_none() =>
                 {
-                    Box::pin(self.settle_base(None, None)).await?;
+                    Box::pin(self.settle_base(None, true)).await?;
                 }
                 Err(error) => return Err(error),
             }

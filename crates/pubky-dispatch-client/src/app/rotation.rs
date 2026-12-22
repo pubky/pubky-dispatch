@@ -55,7 +55,7 @@ pub(crate) enum RegistrationStep {
 
 impl App {
     /// The highest `n` the app holds a key for.
-    fn current_n(&self) -> Option<u64> {
+    pub(super) fn current_n(&self) -> Option<u64> {
         self.state.receive_keys.keys().next_back().copied()
     }
 
@@ -286,14 +286,26 @@ impl App {
 
     /// A `409 conflict` on a registration (Dispatch wire 6.2): its `current.receive_key` is
     /// the key registered. The own key again is a lost answer; another device's makes this
-    /// one discard its key; a key no device made pauses the app (Dispatch spec 3.6).
+    /// one discard its key; a key no device made pauses the app (Dispatch spec 3.6). One that
+    /// can't be read, at the fresh key an entry that doesn't verify made due
+    /// ([`App::go_on_from_held_record`]), ends that attempt: the app makes one.
     pub(super) async fn registration_conflict(
         &mut self,
         n: u64,
         held: &HeldKey,
         current: &serde_json::Value,
     ) -> Result<bool, AppError> {
-        let record = self.conflict_receive_key(current).await?;
+        let shown = self.conflict_key(current).await?;
+        if shown.is_none() && self.state.unread_entry.is_some_and(|entry| entry.went_on) {
+            // The key registered can't be read. The fresh one stays held, since an earlier
+            // send of it may have been the one applied, and isn't sent again for this.
+            self.state.rotation.due_now = false;
+            let mut tx = self.tx()?;
+            tx.put(key::ROTATION, &self.state.rotation)?;
+            self.commit(tx).await?;
+            return Ok(false);
+        }
+        let record = shown.ok_or_else(no_key_named)?;
         if record.kid() == held.key.kid {
             self.key_registered(n, None).await?;
             return Ok(true);
@@ -314,28 +326,29 @@ impl App {
             .and_then(|doc| ReceiveKeyRecord::verify(&doc, &self.state.cert).ok())
     }
 
-    /// [`App::named_receive_key`]; without one, the own entry in the directory (Dispatch wire
-    /// 6.2).
+    /// [`App::conflict_key`], refused without one.
     pub(crate) async fn conflict_receive_key(
         &mut self,
         current: &serde_json::Value,
     ) -> Result<ReceiveKeyRecord, AppError> {
-        let record = match self.named_receive_key(current) {
-            Some(record) => Some(record),
-            None => match self.own_directory_key().await? {
-                DirectoryKey::Key(record) => record,
-                DirectoryKey::NotCurrentHere => {
-                    return Err(
-                        Refusal::NotNow("the app is not current at this service".into()).into(),
-                    );
-                }
-            },
-        };
-        record.ok_or_else(|| {
-            AppError::InvalidData(
-                "Dispatch wire 6.2: a registration conflict that names no receive key".into(),
-            )
-        })
+        self.conflict_key(current).await?.ok_or_else(no_key_named)
+    }
+
+    /// [`App::named_receive_key`]; without one, the own entry in the directory (Dispatch wire
+    /// 6.2).
+    async fn conflict_key(
+        &mut self,
+        current: &serde_json::Value,
+    ) -> Result<Option<ReceiveKeyRecord>, AppError> {
+        if let Some(record) = self.named_receive_key(current) {
+            return Ok(Some(record));
+        }
+        match self.own_directory_key().await? {
+            DirectoryKey::Key(record) => Ok(record),
+            DirectoryKey::NotCurrentHere => {
+                Err(Refusal::NotNow("the app is not current at this service".into()).into())
+            }
+        }
     }
 
     /// Another key holds the place this device's key `n` was registered for (Dispatch spec
@@ -418,7 +431,6 @@ impl App {
             unverified,
         } = self.read_own_directory().await?;
         let me = self.state.meta.app_id;
-        self.answer_ends_go_ahead(unverified);
         let at = (head.generation == directory.identity.generation())
             .then_some((head.generation, head.seq));
         if directory.identity.version() > self.state.own_doc.version() {
@@ -441,7 +453,8 @@ impl App {
                 .apps
                 .into_iter()
                 .find(|app| app.app_id == me)
-                .and_then(|app| app.receive_key),
+                .and_then(|app| app.receive_key)
+                .or(unverified.and_then(|entry| entry.receive_key)),
         ))
     }
 
@@ -666,8 +679,8 @@ impl App {
     /// not from a verified item under 30 days old, nor from a held head or own write
     /// (Dispatch wire 7.4.4). A device behind such a checkpoint continues from it in reconcile
     /// mode ([`App::reconcile_mode`]); its host reconciles its state with the other devices'
-    /// and then calls [`App::end_reconcile`], and until then the app makes no new attempt
-    /// for any of its protocols ([`App::may_attempt`]).
+    /// and then each protocol calls [`App::end_reconcile_for`], and until then the app makes
+    /// no new attempt for any of its protocols ([`App::may_attempt`]).
     ///
     /// What that gives up: a dishonest Dispatch can drop or hide the recent chain between a
     /// device's position and a checkpoint it signs, and the device only reconciles. What is
@@ -886,6 +899,13 @@ impl App {
         }
         Ok(self.refuse_paused()?)
     }
+}
+
+/// The error of a registration's `409 conflict` whose key can't be read.
+fn no_key_named() -> AppError {
+    AppError::InvalidData(
+        "Dispatch wire 6.2: a registration conflict that names no receive key".into(),
+    )
 }
 
 /// After a scope-removing reduction cut off the app's receive key, a `409 conflict` on

@@ -19,7 +19,6 @@ use super::shared_flows::{ids, items, value};
 use super::*;
 use crate::app::{
     AppEvent, ClaimOp, MAX_RECORD_MARKS, ObligationDeadline, RECORD_REREADS_PER_READ, RecordTarget,
-    UserConfirmed,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
@@ -67,7 +66,7 @@ async fn followed(store: &Arc<MemoryStore>, record: bool) -> (Lost, App) {
         .await
         .unwrap();
     if app.reconcile_mode() {
-        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        app.end_reconcile_all().await.unwrap();
     }
     (lost, app)
 }

@@ -22,7 +22,7 @@ pub(super) fn put_back(entries: &Entries, app: &[u8; 16]) -> Arc<MemoryStore> {
     let ns = crate::store::client_namespace(app);
     let mut batch = WriteBatch::new();
     for (key, value) in entries {
-        batch.put(&ns, key.clone(), value.clone());
+        batch.put(&ns, key.clone(), value.clone()).unwrap();
     }
     store.commit(batch).unwrap();
     Arc::new(store)

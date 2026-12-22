@@ -613,7 +613,8 @@ impl App {
             match shown {
                 Listed::Key(current) => self.check_key_after_restore(current.as_ref()).await?,
                 Listed::NoEntry => self.check_key_after_restore(None).await?,
-                Listed::Unverified => {}
+                // Read again at this read's end (`App::go_on_from_held_record`).
+                Listed::Unverified(_) => {}
                 // A newer own document the directory brought: the next read follows it.
                 Listed::NotCurrentHere => {
                     if let Some(stop) = self.not_current_here() {
@@ -939,6 +940,19 @@ impl App {
         // A registration of the feed paused the app: the read ends there (Dispatch spec 3.6).
         if self.state.pause.is_some() {
             return Ok(self.paused_report());
+        }
+        // An own entry that didn't verify is read a second time once the feed's end is
+        // reached, and gone on over; the record signed for it goes now, and is published
+        // below (Dispatch spec 4.2, 12.4).
+        if reached.is_some() && self.state.alarm.is_none() {
+            if Box::pin(self.go_on_from_held_record()).await? {
+                self.deliver_pending_record().await?;
+            } else {
+                if let Some(stop) = self.not_current_here() {
+                    self.push_once(stop);
+                }
+                report.stopped = true;
+            }
         }
         // A member change the read after a load took whose item the walk didn't meet, once
         // the feed's end is reached.

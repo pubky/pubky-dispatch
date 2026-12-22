@@ -804,7 +804,7 @@ async fn test_app_two_devices_rotating_at_once_one_discards_its_key() {
     .await
     .unwrap();
     b.receive(None).await.unwrap();
-    b.end_reconcile(UserConfirmed::new()).await.unwrap();
+    b.end_reconcile_all().await.unwrap();
     a.take_device_keys(b.device_keys()).await.unwrap();
     // Device A rotates; B doesn't know A's key yet: it waits for device sync.
     assert!(a.rotate().await.unwrap());
@@ -1450,7 +1450,6 @@ async fn test_app_restore_in_place_leaves_behind_an_owed_call_that_isnt_whole() 
         "{events:?}"
     );
     assert_eq!(restored.owed_protocol_calls().await.unwrap(), 0);
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.receive(None).await.unwrap();
     assert!(w.protocol.missed.lock().unwrap().is_empty());
 }
@@ -3813,24 +3812,6 @@ async fn test_app_restore_ends_for_a_protocol_only_once_the_feed_reached_its_end
 }
 
 #[tokio::test]
-async fn test_app_restore_ended_early_by_the_user_still_takes_those_of_later_pages() {
-    // The user ends reconcile mode before the feed reached the registrations of keys 1 and
-    // 2: the restore record stays, so the later reads take them, and the read that reaches
-    // the end of the feed finishes its checks (Dispatch spec 12.4 step 2.4).
-    let w = World::new();
-    let mut restored = restored_three_rotations_on(&w).await;
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
-    assert!(!restored.reconcile_mode());
-    assert!(restored.state.restore.is_some());
-    let told = read_to_the_end(&mut restored).await;
-    assert!(matches!(told[..], [(1, Some(_))]), "{told:?}");
-    assert!(restored.restore_checked());
-    assert!(!restored.reconcile_mode());
-    assert!(restored.may_attempt(false).is_ok());
-    assert_eq!(restored.pause(), None);
-}
-
-#[tokio::test]
 async fn test_app_restore_notice_is_told_again_after_a_load_until_acknowledged() {
     let w = World::new();
     let mut app = w.join("wallet").await;
@@ -3978,7 +3959,7 @@ async fn test_app_restore_record_goes_when_reconciliation_ends() {
     let backup = app.backup().await.unwrap();
     let (mut restored, store) = restored(&w, &backup).await;
     restored.receive(None).await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.end_reconcile_all().await.unwrap();
     assert!(!restored.reconcile_mode());
     let ns = crate::store::client_namespace(&restored.app_id());
     assert!(store.get(&ns, b"restore").unwrap().is_none());
@@ -6620,7 +6601,6 @@ async fn test_deny_list_changes_since_a_backup_reach_the_restored_protocol() {
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.receive(None).await.unwrap();
     assert_eq!(denies(&restored_protocol), vec![(b, true), (a, false)]);
 }
@@ -6812,7 +6792,6 @@ async fn test_deny_list_change_owed_at_a_restore_in_place_is_handed_once_in_orde
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.receive(None).await.unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(denies(&protocol), vec![(x, true), (a, true)]);
@@ -7094,7 +7073,6 @@ async fn test_deny_list_owed_calls_at_a_restore_in_place_keep_feed_order() {
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     for _ in 0..2 {
         let _ = restored.receive(None).await;
     }
@@ -7148,7 +7126,7 @@ async fn restored_with_a_carried_deny_change(
     );
     let seq = reader.cursor().seq;
     drop(reader);
-    let mut restored = App::restore(
+    let restored = App::restore(
         w.env_on(Arc::clone(store) as Arc<dyn StateStore>),
         Arc::clone(kinds) as Arc<dyn Protocol>,
         World::config(),
@@ -7156,7 +7134,6 @@ async fn restored_with_a_carried_deny_change(
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     (restored, seq)
 }
 
@@ -7276,16 +7253,14 @@ async fn restored_from_a_newer_backup(
     let newer = reader.backup().await.unwrap();
     drop(reader);
     let restore = async |backup: &crate::app::AppBackup| {
-        let mut restored = App::restore(
+        App::restore(
             w.env_on(Arc::clone(store) as Arc<dyn StateStore>),
             Arc::clone(kinds) as Arc<dyn Protocol>,
             World::config(),
             backup,
         )
         .await
-        .unwrap();
-        restored.end_reconcile(UserConfirmed::new()).await.ok();
-        restored
+        .unwrap()
     };
     let mut restored = restore(&older).await;
     *kinds.sample.failing_deny.lock().unwrap() = 1;
@@ -7555,7 +7530,6 @@ async fn owed_across_a_restore_and_key_changes(
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     *kinds.sample.failing_deny.lock().unwrap() = failing_deny;
     let mut dispatch = Arc::clone(&w.dispatch);
     for n in 0..changes {
@@ -7681,7 +7655,6 @@ async fn restored_reader(
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     for _ in 0..2 {
         let _ = restored.receive(None).await;
     }
@@ -8375,7 +8348,6 @@ async fn restored_and_read(
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     for _ in 0..4 {
         restored.receive(None).await.unwrap();
     }
@@ -8465,7 +8437,6 @@ async fn test_deny_list_restore_without_lists_read_notes_no_gap() {
             .await
             .unwrap()
     );
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.receive(None).await.unwrap();
     assert!(protocol.deny_gaps.lock().unwrap().is_empty());
 }
@@ -8531,13 +8502,12 @@ async fn test_deny_list_restore_tells_a_gap_owed_when_the_backup_was_taken() {
     assert_eq!(gaps.last().map(|gap| gap.seq), Some(cursor.seq));
 }
 
-/// The steps after a restore that commit: its reconcile ended, then four reads.
+/// The steps after a restore that commit: four reads, then its reconcile ended.
 async fn restore_steps(app: &mut App) -> Result<(), AppError> {
-    let _ = app.end_reconcile(UserConfirmed::new()).await;
     for _ in 0..4 {
         app.receive(None).await?;
     }
-    Ok(())
+    app.end_reconcile_all().await
 }
 
 #[tokio::test]
@@ -8854,7 +8824,6 @@ async fn test_deny_list_backup_after_a_loss_with_a_lost_change_owed_tells_a_gap(
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.refresh_identity().await.ok();
     for _ in 0..4 {
         let _ = restored.receive(None).await;
@@ -9182,7 +9151,6 @@ async fn test_deny_list_unverifiable_change_after_a_restores_gap_is_not_lost() {
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.receive(None).await.unwrap();
     let told = protocol.deny_gaps.lock().unwrap().clone();
     assert_eq!(
@@ -9250,7 +9218,6 @@ async fn restored_kinds(
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     for _ in 0..3 {
         restored.receive(None).await.unwrap();
     }
@@ -9415,7 +9382,6 @@ async fn test_backup_layered_carries_an_owed_call() {
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.receive(None).await.unwrap();
     let missed = protocol.sample.missed.lock().unwrap().clone();
     assert_eq!(missed.iter().map(|m| m.seq).collect::<Vec<_>>(), [seq]);
@@ -9463,7 +9429,6 @@ async fn test_backup_owed_call_that_isnt_whole_is_counted_not_made() {
         "{events:?}"
     );
     assert_eq!(restored.owed_protocol_calls().await.unwrap(), 0);
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.receive(None).await.unwrap();
     assert!(kinds.log.lock().unwrap().is_empty());
 }
@@ -9497,7 +9462,6 @@ async fn test_backup_owed_call_of_no_registered_protocol_is_counted_not_made() {
         "{events:?}"
     );
     assert_eq!(restored.owed_protocol_calls().await.unwrap(), 0);
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.receive(None).await.unwrap();
     assert!(kinds.log.lock().unwrap().is_empty());
 }
@@ -9569,7 +9533,6 @@ async fn test_backup_owed_call_keeps_only_the_registered_protocols() {
         .unwrap();
     let [(_, owed)] = <[_; 1]>::try_from(kept).unwrap();
     assert_eq!(owed.to, ["sample"]);
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.receive(None).await.unwrap();
     assert_eq!(*kinds.log.lock().unwrap(), [("missed", seq)]);
     assert_eq!(restored.owed_protocol_calls().await.unwrap(), 0);
@@ -9699,7 +9662,6 @@ async fn restore_gap_then_a_checkpoint(
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/feed".into(),
         after: 0,
@@ -9789,7 +9751,6 @@ async fn test_deny_list_loss_at_a_told_gaps_position_tells_the_new_list() {
     )
     .await
     .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     restored.receive(None).await.unwrap();
     let z = [0x5a; 32];
     restored.deny(&z).await.unwrap();

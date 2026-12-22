@@ -589,7 +589,7 @@ async fn test_service_time_failed_watermark_commit_is_retried_before_reload() {
 
 #[tokio::test]
 async fn test_service_time_first_headless_watermark_bounds_automatic_attempts() {
-    use crate::app::{AppEvent, Refusal, UserConfirmed};
+    use crate::app::{AppEvent, Refusal};
     use pubky_dispatch_core::http::ErrorCode;
     use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
@@ -597,9 +597,8 @@ async fn test_service_time_first_headless_watermark_bounds_automatic_attempts() 
     let router = Router::of(&w);
     let store = Arc::new(MemoryStore::new());
     let mut app = Box::pin(restored(&w, &router, store.clone())).await;
-    Box::pin(app.end_reconcile(UserConfirmed::new()))
-        .await
-        .unwrap();
+    // Out of reconcile mode with no service time read, which a read would bring.
+    Box::pin(app.close_reconcile()).await.unwrap();
     assert!(app.may_attempt(false).is_ok());
     assert!(app.may_attempt(true).is_ok());
     assert!(app.state.service_time.is_none());
@@ -657,14 +656,13 @@ async fn first_headless_clock(
     store: Arc<dyn StateStore>,
     at: u64,
 ) -> (App, Arc<crate::transport::MockTransport>) {
-    use crate::app::{AppError, UserConfirmed};
+    use crate::app::AppError;
     use crate::error::ClientError;
     use pubky_dispatch_core::http::ErrorCode;
 
     let mut app = Box::pin(restored(w, router, store)).await;
-    Box::pin(app.end_reconcile(UserConfirmed::new()))
-        .await
-        .unwrap();
+    // Out of reconcile mode with no service time read, which a read would bring.
+    Box::pin(app.close_reconcile()).await.unwrap();
     assert!(app.may_attempt(false).is_ok());
     assert!(app.may_attempt(true).is_ok());
     assert!(app.state.service_time.is_none());
@@ -884,16 +882,13 @@ async fn alarm_commit_case(
     Arc<crate::transport::MockTransport>,
     crate::app::Alarm,
 ) {
-    use crate::app::{Alarm, Refusal, UserConfirmed};
+    use crate::app::{Alarm, Refusal};
     use pubky_dispatch_core::http::ErrorCode;
 
     let w = World::new();
     let router = Router::of(&w);
     let store = Arc::new(MemoryStore::new());
-    let mut app = Box::pin(restored(&w, &router, store.clone())).await;
-    Box::pin(app.end_reconcile(UserConfirmed::new()))
-        .await
-        .unwrap();
+    let app = Box::pin(restored(&w, &router, store.clone())).await;
     assert!(router.log().is_empty());
     let id = app.app_id();
     drop(app);
@@ -916,8 +911,8 @@ async fn alarm_commit_case(
     assert!(router.log().is_empty());
     assert_eq!(app.highest_service_time(), None);
     assert_eq!(app.clock_skew_ms(), None);
-    assert_eq!(app.may_attempt(false), Ok(()));
-    assert_eq!(app.may_attempt(true), Ok(()));
+    let refused = app.may_attempt(false);
+    assert!(matches!(refused, Err(Refusal::NotNow(_))), "{refused:?}");
     let high = START + 2_000;
     let low = START + 1_000;
     let transport = refuse_at(

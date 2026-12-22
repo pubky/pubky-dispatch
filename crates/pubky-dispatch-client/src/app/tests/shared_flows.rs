@@ -3291,10 +3291,7 @@ async fn test_records_followed_upload_keeps_its_application_across_an_earlier_vi
     assert_eq!(phone.shared_record(&key).await.unwrap(), Some(displayed));
     assert_eq!(phone.record_condition(&key).await.unwrap(), condition);
     if phone.reconcile_mode() {
-        phone
-            .end_reconcile(crate::app::UserConfirmed::new())
-            .await
-            .unwrap();
+        phone.end_reconcile_all().await.unwrap();
     }
     let taken = phone
         .put_record(&target, &value(&["one", "two"]), vec![])
@@ -8742,9 +8739,7 @@ async fn test_claims_second_device_attempt_under_its_own_id_gets_the_conflict() 
     .await
     .unwrap();
     b.receive(None).await.unwrap();
-    b.end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    b.end_reconcile_all().await.unwrap();
     assert_eq!(a.app_id(), b.app_id());
     attempt_as(&mut a, CLAIM, 0, ATTEMPT).await;
     // Device B reads its feed: A's attempt is the app's own entry, kept at step 0.
@@ -13465,10 +13460,7 @@ async fn test_send_record_job_restored_before_its_write_stops_at_a_later_delete(
     .await
     .unwrap();
     restored.receive(None).await.unwrap();
-    restored
-        .end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    restored.end_reconcile_all().await.unwrap();
     // The protocol, after its read, still wants the message the restore holds.
     for held in restored.restore_held_messages("sample").await.unwrap() {
         restored
@@ -15490,10 +15482,7 @@ async fn record_job_after_delete_upload(uploaded: UploadedDelete, restore: bool)
     }
     wallet.receive(None).await.unwrap();
     if wallet.reconcile_mode() {
-        wallet
-            .end_reconcile(crate::app::UserConfirmed::new())
-            .await
-            .unwrap();
+        wallet.end_reconcile_all().await.unwrap();
     }
     wallet.flush_outbox().await.unwrap();
     let at_dispatch = s.w.dispatch.record(&key).unwrap();
@@ -16839,9 +16828,7 @@ async fn test_records_second_device_write_is_the_apps_own() {
     .await
     .unwrap();
     b.receive(None).await.unwrap();
-    b.end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    b.end_reconcile_all().await.unwrap();
     a.take_device_keys(b.device_keys()).await.unwrap();
     assert_eq!(a.app_id(), b.app_id());
     b.put_record(&target, &value(&["a"]), vec![]).await.unwrap();
@@ -16949,10 +16936,7 @@ async fn test_records_qualified_mark_holds_an_incomplete_own_write_across_load()
     .await
     .unwrap();
     other.receive(None).await.unwrap();
-    other
-        .end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    other.end_reconcile_all().await.unwrap();
     assert_eq!(other.app_id(), id);
     other.put_record(&target, &short, vec![]).await.unwrap();
     let report = wallet.receive(None).await.unwrap();
@@ -17015,9 +16999,7 @@ async fn second_device(s: &Setup) -> (App, App, RecordTarget, [u8; 32]) {
     .await
     .unwrap();
     b.receive(None).await.unwrap();
-    b.end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    b.end_reconcile_all().await.unwrap();
     a.take_device_keys(b.device_keys()).await.unwrap();
     (a, b, target, key)
 }
@@ -17136,9 +17118,7 @@ async fn test_records_second_device_write_waiting_for_its_key_keeps_the_mark() {
     .await
     .unwrap();
     b.receive(None).await.unwrap();
-    b.end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    b.end_reconcile_all().await.unwrap();
     a.take_device_keys(b.device_keys()).await.unwrap();
     rotate_data_epoch(&s, &[&a, &phone]);
     // B keeps everything, at the new epoch.
@@ -17414,9 +17394,7 @@ async fn second_device_write_unopened(s: &Setup) -> (App, App, RecordTarget, [u8
     .await
     .unwrap();
     b.receive(None).await.unwrap();
-    b.end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    b.end_reconcile_all().await.unwrap();
     a.take_device_keys(b.device_keys()).await.unwrap();
     rotate_data_epoch(s, &[&a, &phone]);
     b.put_record(&target, &value(&["a", "x", "y"]), vec![])
@@ -17611,10 +17589,6 @@ async fn removed_app_and_its_second_device(s: &Setup) -> (App, App, u64) {
     )
     .await
     .unwrap();
-    device
-        .end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .ok();
     s.w.clock.advance_ms(HOUR);
     let distrust_from = s.w.clock.now_ms();
     let me = wallet.app_id();

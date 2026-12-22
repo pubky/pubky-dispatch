@@ -8,7 +8,7 @@ use pubky_dispatch_core::export::{
 use pubky_dispatch_core::http::{self, IdentityDelivery, erase_body, header};
 use pubky_dispatch_core::json::parse_json;
 use pubky_dispatch_core::records::{
-    AccountObservation, AccountObservationBody, CarriedAccountObservation, DiscardAnswer,
+    AccountObservation, AccountObservationBody, AppCert, CarriedAccountObservation, DiscardAnswer,
     Enrollment, EnrollmentAnswer, Freeze, IdentityDoc, Unfreeze,
 };
 use pubky_dispatch_core::sig::SignedDoc;
@@ -646,15 +646,13 @@ impl DispatchClient {
     }
 
     /// The service must attach its signed head for an authenticated own app (Dispatch wire 7.1).
-    /// With the digest of the entry of `app_id`, the app's own, when it doesn't verify.
-    pub(crate) async fn own_directory(
-        &self,
-        app_id: [u8; 16],
-    ) -> Result<OwnDirectory, ClientError> {
+    /// With the parts of the app's own entry, `cert` being the certificate it presents, when
+    /// that entry doesn't verify.
+    pub(crate) async fn own_directory(&self, cert: &AppCert) -> Result<OwnDirectory, ClientError> {
         let checked = self.directory_answer(None).await?;
         let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.10: a directory")?;
         let (directory, unverified) =
-            Directory::read(Obj::of(&value, what)?, &self.account(), Some(app_id))?;
+            Directory::read(Obj::of(&value, what)?, &self.account(), Some(cert))?;
         Ok(OwnDirectory {
             directory,
             head: own_head(checked.head, "a directory")?,

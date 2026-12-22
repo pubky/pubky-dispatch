@@ -177,11 +177,10 @@ use serde::{Deserialize, Serialize};
 
 use self::chain::ChainView;
 use self::state::{
-    BaseEntry, BundleState, CachedDoc, Cursor, Device, HeldEntry, HeldKey, JoinStep, KnownKid,
-    LeaveState, Meta, ParkedEntry, PendingEffect, PendingRecord, Processed, Reader, Registration,
-    RestorePending, RestoreState, RetryEntry, Rotation, ServiceTime, Tx, key,
+    BundleState, CachedDoc, Cursor, Device, HeldEntry, HeldKey, JoinStep, KnownKid, LeaveState,
+    Meta, ParkedEntry, PendingEffect, PendingRecord, Processed, Reader, Registration,
+    RestorePending, RestoreState, RetryEntry, Rotation, ServiceTime, Tx, UnreadEntry, key,
 };
-use crate::client::answers::EntryDigest;
 use crate::client::{Batch, Credentials, DispatchClient, Submitted};
 use crate::clock::{AppClock, Clock, ClockSample};
 use crate::error::{ClientError, StoreError};
@@ -754,47 +753,6 @@ fn restore_build_error(error: AppError) -> Result<Restorable, AppError> {
     }
 }
 
-/// The user's go-ahead for an entry that didn't verify, in memory (`STATE.md`, "The
-/// restored base"): the answer to one [`AppEvent::RecordBaseUnread`] about one entry
-/// (Dispatch spec 4.2, 12.4).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum GoAhead {
-    /// None given, or one ended and its cause told again.
-    #[default]
-    None,
-    /// Given at `generation` over `entry`: the gates pass an entry that doesn't verify while
-    /// the app follows that generation and the entry held ([`AppState::base_entry`]) is that
-    /// one. A read that shows another entry ends it.
-    Given {
-        /// The generation it was given at.
-        generation: u64,
-        /// The entry it was given over.
-        entry: EntryDigest,
-    },
-    /// Ended, its cause not known to be told again yet: the gates are closed and a rebuild
-    /// is due. `told` is the duty event a commit that may have applied tells it with, which
-    /// the rebuild finds rather than telling it twice.
-    Lost {
-        /// That event's ID counter.
-        told: Option<u64>,
-    },
-}
-
-impl GoAhead {
-    /// Whether this is a go-ahead given at `generation` over `entry`: only
-    /// [`GoAhead::Given`] with that generation and that very entry. No entry (`None`) is
-    /// never covered.
-    pub(crate) fn covers(&self, generation: u64, entry: Option<EntryDigest>) -> bool {
-        match self {
-            GoAhead::Given {
-                generation: given_at,
-                entry: given_over,
-            } => *given_at == generation && entry == Some(*given_over),
-            GoAhead::None | GoAhead::Lost { .. } => false,
-        }
-    }
-}
-
 /// The app's state in memory, as the store holds it.
 #[derive(Clone, Debug)]
 pub(crate) struct AppState {
@@ -851,13 +809,9 @@ pub(crate) struct AppState {
     /// The renewed certificate the app refused (`cert/refused`), as stored: kept here so the
     /// gates where a record is signed or sent read it. One that doesn't read names nothing.
     pub(crate) cert_refused: Option<String>,
-    /// The entry that doesn't verify the base is unread over (`rbasee`, [`BaseEntry`]).
-    pub(crate) base_entry: Option<BaseEntry>,
-    /// The user's go-ahead to build on the record held over an entry that didn't verify
-    /// ([`App::build_on_held_record`]), bound to that entry. In memory only; every place
-    /// that drops it is a row of `STATE.md`, "The restored base", and tells the cause held
-    /// again.
-    pub(crate) go_ahead: GoAhead,
+    /// The app's entry at the Dispatch that didn't verify, until one that does is read
+    /// (`rentry`, [`UnreadEntry`]).
+    pub(crate) unread_entry: Option<UnreadEntry>,
     /// The last restore's check of the cursor the service holds (`hcur`).
     pub(crate) restore_cursor: Option<held_cursor::RestoreCursor>,
     /// After a restore, no read reached the end of the feed yet with the restore's own key
@@ -1344,8 +1298,7 @@ impl App {
                 restore: None,
                 base_unread: None,
                 cert_refused: None,
-                base_entry: None,
-                go_ahead: GoAhead::None,
+                unread_entry: None,
                 restore_cursor: None,
                 restore_page_owed: false,
                 leave: None,
@@ -1611,7 +1564,7 @@ impl App {
             app.check_stored_deletions().await?;
             // What an earlier run kept unsigned is that run's: held aside, and told.
             app.hold_earlier_record_edits().await?;
-            app.go_ahead_lost().await?;
+            app.retell_base_unread().await?;
             Ok(app)
         })
         .await
@@ -1683,20 +1636,6 @@ impl App {
         let health = health::ServiceHealth::read(reader, meta.generation).await?;
         let display_read = display::load(reader, &meta, health.display_id).await?;
         let base_unread: Option<RecordBaseCause> = reader.get(key::RECORD_BASE).await?;
-        // Read only beside the cause it is kept for: anywhere else it is ignored, not corrupt.
-        let base_entry = match base_unread {
-            // Audit: of the base's rows, this one alone may be dropped when it doesn't read.
-            // It is a local comparison key the next read of the entry writes again; with none
-            // held, the go-ahead is refused until that read tells a new event, so a row that
-            // doesn't read fails closed. A store that fails the read still fails the load.
-            Some(RecordBaseCause::EntryUnverified) => {
-                match reader.get_raw(key::RECORD_BASE_ENTRY.as_bytes()).await? {
-                    Some(bytes) => state::decode::<BaseEntry>(&bytes).ok(),
-                    None => None,
-                }
-            }
-            _ => None,
-        };
         Ok(AppState {
             keys,
             cert,
@@ -1739,8 +1678,7 @@ impl App {
                 Some(bytes) => state::decode(&bytes).ok(),
                 None => None,
             },
-            base_entry,
-            go_ahead: GoAhead::None,
+            unread_entry: reader.get(key::UNREAD_ENTRY).await?,
             restore_cursor: reader.get(key::RESTORE_CURSOR).await?,
             restore_page_owed: reader.exists(key::RESTORE_PAGE).await?,
             leave,
@@ -3346,13 +3284,11 @@ impl App {
                 restore: Some(RestoreState {
                     key_checked: false,
                     key_open: true,
-                    reconcile: true,
                     key_current: false,
                 }),
                 base_unread: None,
                 cert_refused: cert_refused.clone(),
-                base_entry: None,
-                go_ahead: GoAhead::None,
+                unread_entry: None,
                 // Checked at the first page after the restore, against the backup's
                 // committed position (Dispatch spec 12.4 "The held cursor").
                 restore_cursor: Some(held_cursor::RestoreCursor {
@@ -4128,10 +4064,9 @@ impl App {
     /// Whether the app is in reconcile mode: after a restore or a provider loss, or with
     /// continuity unverified (Dispatch spec 8.3, 12.4, 12.6). The protocol makes no new
     /// attempts until its reconciliation ends it: each protocol ends it with
-    /// [`App::end_reconcile_for`], and the user's decision with [`App::end_reconcile`], the
-    /// only way while continuity is unverified.
+    /// [`App::end_reconcile_for`].
     pub fn reconcile_mode(&self) -> bool {
-        self.state.restore.as_ref().is_some_and(|r| r.reconcile) || self.chain_gap()
+        self.state.restore.is_some() || self.chain_gap()
     }
 
     /// Whether the app's verified chain currently has a continuity gap (Dispatch spec 8.3).
@@ -4184,12 +4119,13 @@ impl App {
 
     /// The protocol `protocol` finished its reconciliation (Dispatch spec 12.4 step 2.4):
     /// the protocol's call says its steps ran, and ending the mode needs no answer from the
-    /// user. Reconcile mode is the app's, so it ends, as [`App::end_reconcile`] ends it, once
+    /// user. Reconcile mode is the app's, so it ends once
     /// every registered protocol has ended it; until then the app stays in it, and the
     /// protocols that ended it are kept across loads. Whether the mode ended. Outside
-    /// reconcile mode nothing is kept, and it returns `true`. It never ends unverified
-    /// continuity: that is the user's recovery decision, [`App::end_reconcile`] (Dispatch
-    /// spec 8.3).
+    /// reconcile mode nothing is kept, and it returns `true`. Unverified continuity
+    /// ([`App::chain_gap`]) ends with the mode, whatever caused it: a restore, history the
+    /// service dropped while the app was away, or devices that share a cursor (Dispatch spec
+    /// 8.3).
     ///
     /// After a restore it waits for the restore's own checks: the restore's receive key is
     /// registered, which closes the registrations it takes as its own, and after it a read
@@ -4199,15 +4135,14 @@ impl App {
     /// end, and the chain decided the continuity from the backup's position, which it defers
     /// only while more follows, so a gap from there shows. Each runs at a [`App::receive`];
     /// a call before them is refused for now, nothing kept, and the protocol calls again
-    /// after a later read. [`App::end_reconcile`] ends the mode before they finish, as the
-    /// user's decision, and the restore's rule still judges the registrations met until they
-    /// do.
+    /// after a later read.
     ///
     /// # Errors
     ///
-    /// [`Refusal::Usage`] for a protocol not registered; [`Refusal::NotNow`] while the
-    /// restore's checks aren't done, or while the continuity is unverified
-    /// ([`App::chain_gap`]); as [`App::end_reconcile`].
+    /// [`Refusal::Usage`] for a protocol not registered; [`Refusal::Paused`] for a paused
+    /// app; [`Refusal::NotNow`] while the restore's checks aren't done, or while a provider
+    /// loss is followed and the app's evidence isn't uploaded yet (Dispatch spec 12.6 step
+    /// 3), each of which a later read ends; a store failure.
     pub async fn end_reconcile_for(&mut self, protocol: &str) -> Result<bool, AppError> {
         Box::pin(async move {
             self.check_registered(protocol)?;
@@ -4219,9 +4154,6 @@ impl App {
             self.refuse_before_upload().await?;
             if !self.restore_checked() {
                 return Err(Refusal::NotNow("the restore's checks aren't done".into()).into());
-            }
-            if self.chain_gap() {
-                return Err(Refusal::NotNow("continuity unverified".into()).into());
             }
             let mut ended: Vec<String> = self
                 .reader()
@@ -4248,22 +4180,8 @@ impl App {
         .await
     }
 
-    /// The user decided to continue (Dispatch spec 8.3, 12.4 step 2.4): reconcile mode ends,
-    /// and with it the unverified continuity, if any, for every protocol at once. With the
-    /// continuity unverified this is the only way the mode ends; otherwise each protocol
-    /// ends it with [`App::end_reconcile_for`].
-    ///
-    /// # Errors
-    ///
-    /// [`Refusal::Paused`] for a paused app; [`Refusal::NotNow`] while a provider loss is
-    /// followed and the app's evidence isn't uploaded yet (Dispatch spec 12.6 step 3); a
-    /// store failure.
-    pub async fn end_reconcile(&mut self, _confirmed: UserConfirmed) -> Result<(), AppError> {
-        self.close_reconcile().await
-    }
-
-    /// Whether the last restore's own checks are done, so its reconcile mode may end without
-    /// the user (Dispatch spec 8.3, 12.4): it registered a receive key of its own, and a read
+    /// Whether the last restore's own checks are done, so its reconcile mode may end
+    /// (Dispatch spec 8.3, 12.4): it registered a receive key of its own, and a read
     /// since reached the end of the feed (`rpage` gone), so every registration since the
     /// backup was met and the continuity from the backup's position decided. True without a
     /// restore, as after a provider loss alone, whose own steps hold the mode until its
@@ -4273,56 +4191,31 @@ impl App {
     }
 
     /// Ends reconcile mode for every protocol at once, and the unverified continuity with
-    /// it, unless the app is paused or the evidence upload is owed.
+    /// it. A restore is over with it, its checks being done: it judges no registration any
+    /// more, every one it takes having been met.
     async fn close_reconcile(&mut self) -> Result<(), AppError> {
-        Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_paused()?;
-            self.refuse_before_upload().await?;
-            let mut tx = self.tx()?;
-            // With its checks done, the restore is over: its record goes, and no
-            // registration is judged by the restore rule again. Before that the record
-            // stays, out of reconcile mode, so the checks still to run judge by it. Once
-            // they are done it judges nothing new, every registration it takes having been
-            // met, and goes with the next end of reconcile mode or the next restore.
-            let over = self.state.restore.is_some() && self.restore_checked();
-            let mut kept = None;
-            if over {
-                tx.delete(key::RESTORE)?;
-                tx.delete(key::RESTORE_CURSOR)?;
-            } else if let Some(restore) = &self.state.restore {
-                let restore = RestoreState {
-                    reconcile: false,
-                    ..restore.clone()
-                };
-                tx.put(key::RESTORE, &restore)?;
-                kept = Some(restore);
-            }
-            let mut chain = self
-                .state
-                .chain
-                .as_ref()
-                .filter(|c| c.gap.is_some())
-                .cloned();
-            if let Some(chain) = chain.as_mut() {
-                chain.gap = None;
-                chain.write(&mut tx)?;
-            }
-            tx.delete(key::RECONCILED)?;
-            // Memory follows the store only once the commit is done.
-            self.commit(tx).await?;
-            if over {
-                self.state.restore = None;
-                self.state.restore_cursor = None;
-            } else if kept.is_some() {
-                self.state.restore = kept;
-            }
-            if chain.is_some() {
-                self.state.chain = chain;
-            }
-            Ok(())
-        })
-        .await
+        let mut tx = self.tx()?;
+        tx.delete(key::RESTORE)?;
+        tx.delete(key::RESTORE_CURSOR)?;
+        tx.delete(key::RECONCILED)?;
+        let mut chain = self
+            .state
+            .chain
+            .as_ref()
+            .filter(|c| c.gap.is_some())
+            .cloned();
+        if let Some(chain) = chain.as_mut() {
+            chain.gap = None;
+            chain.write(&mut tx)?;
+        }
+        // Memory follows the store only once the commit is done.
+        self.commit(tx).await?;
+        self.state.restore = None;
+        self.state.restore_cursor = None;
+        if chain.is_some() {
+            self.state.chain = chain;
+        }
+        Ok(())
     }
 
     /// Take the events collected since the last call. Duty events among them stay kept
@@ -4716,17 +4609,8 @@ impl App {
     /// Keep a duty event in `tx`, under the next ID: written in the commit of the change it
     /// reports, and reported once that commit is done (`events` module, "Duty events").
     pub(crate) fn keep_duty(&mut self, tx: &mut Tx, duty: events::Duty) -> Result<(), AppError> {
-        self.keep_duty_numbered(tx, duty).map(|_| ())
-    }
-
-    /// [`App::keep_duty`], returning the event's ID counter.
-    pub(crate) fn keep_duty_numbered(
-        &mut self,
-        tx: &mut Tx,
-        duty: events::Duty,
-    ) -> Result<u64, AppError> {
         let to = self.duty_to(&duty);
-        self.keep_duty_for_numbered(tx, to, duty)
+        self.keep_duty_for(tx, to, duty)
     }
 
     /// Keep a duty event for the protocols `to`, as [`App::keep_duty`] does. One raised in
@@ -4738,16 +4622,6 @@ impl App {
         to: Vec<String>,
         duty: events::Duty,
     ) -> Result<(), AppError> {
-        self.keep_duty_for_numbered(tx, to, duty).map(|_| ())
-    }
-
-    /// [`App::keep_duty_for`], returning the event's ID counter.
-    fn keep_duty_for_numbered(
-        &mut self,
-        tx: &mut Tx,
-        to: Vec<String>,
-        duty: events::Duty,
-    ) -> Result<u64, AppError> {
         let n = tx
             .renewal
             .as_ref()
@@ -4775,7 +4649,7 @@ impl App {
             kept.duty
                 .event(EventId::new(self.state.duty_epoch.epoch, n)),
         );
-        Ok(n)
+        Ok(())
     }
 
     /// The protocols a kept batch's duty events are for: its protocol, or every protocol
@@ -5483,18 +5357,10 @@ impl App {
         self.time_fresh_at = None;
         let told = self.reload || !self.told_loaded;
         if self.reload {
-            // The state rebuilt holds no go-ahead: one given or lost here is lost, its cause
-            // told again below, and stays lost across a rebuild that fails part way.
-            let go_ahead = match self.state.go_ahead {
-                GoAhead::Given { .. } => GoAhead::Lost { told: None },
-                kept => kept,
-            };
-            self.state.go_ahead = go_ahead;
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
             self.state = Self::read_state(&self.reader()).await?;
-            self.state.go_ahead = go_ahead;
             self.validate_waiting_state()?;
             self.check_saved_records()?;
             self.client = self.own_read_client()?;
@@ -5503,7 +5369,6 @@ impl App {
             // The reload is done only once the kept duty events it may owe the host are
             // queued: a replay that fails is made again by the next call.
             self.queue_unreported_duties().await?;
-            self.go_ahead_lost().await?;
             self.reload = false;
             self.save_needs_reload = false;
         }

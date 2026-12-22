@@ -183,7 +183,6 @@ async fn test_pause_refuses_every_remote_call_and_keeps_local_reads() {
     assert_paused(app.leave(LeaveMode::Immediate(UserConfirmed::new())).await);
     assert_paused(app.backup().await);
     assert_paused(app.backup_layered().await);
-    assert_paused(app.end_reconcile(UserConfirmed::new()).await);
     assert_paused(app.end_reconcile_for("sample").await);
     assert_eq!(app.may_attempt(false), Err(Refusal::Paused));
     assert_eq!(app.may_attempt(true), Err(Refusal::Paused));
