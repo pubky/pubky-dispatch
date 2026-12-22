@@ -288,6 +288,33 @@ fn entry_seqs(page: &Value) -> Vec<u64> {
 }
 
 #[tokio::test]
+async fn test_key_change_without_trusted_time_answers_under_the_new_key() {
+    // Without trusted time the service refuses before it reads the account, so it signs with
+    // its newest key also for an account that hasn't followed the change; with trusted time
+    // that account is served under the earlier key as before (Dispatch spec 10.1, 12.5).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let incoming = replay.change_service_key(Limits::default());
+    assert_ne!(incoming, outgoing);
+    let keys = vectors("keys.json");
+    let request = app_request(
+        app(&keys, "wallet"),
+        "GET",
+        &format!("/v1/{}/feed?after=1:0", alice_id()),
+        Vec::new(),
+        at,
+    );
+    let sent = Sent::of(&request);
+    let answer = replay.without_trusted_time().handle(request).await;
+    assert_eq!(answer.status, 503);
+    assert!(signed_with(&answer, &incoming, &sent));
+    assert!(!signed_with(&answer, &outgoing, &sent));
+    feed(&replay, "1:0", &outgoing, at).await;
+}
+
+#[tokio::test]
 async fn test_key_change_continues_the_sequence_under_the_new_key() {
     let Some(mut replay) = replay().await else {
         return;

@@ -454,7 +454,8 @@ pub enum KeyRecoveryStop {
     /// service that serves it ([`crate::Signer::survey_key_recovery_new_at`]).
     NotServing,
     /// The service's copy is missing, doesn't verify, or names another origin or service key
-    /// than the one that answered.
+    /// than the one that answered; or a pending recovery's service answers under another key
+    /// than the one the recovery enrolls with.
     DispatchCopy,
     /// A copy newer than the service's was seen, at `seen_version`: on the Homeserver, in the
     /// signer backup or in this install's records, or this install's own epochs show one.

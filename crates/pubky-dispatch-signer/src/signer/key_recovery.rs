@@ -428,12 +428,12 @@ fn stop(stop: KeyRecoveryStop) -> SignerError {
     Refusal::KeyRecovery(stop).into()
 }
 
-/// Whether the service gave no answer about the account for now: it wasn't reached, or it
-/// answered `503 unavailable`, as it answers every request while it has no trusted time
-/// (Dispatch wire 7.3, 7.6). A server error no pinned key signed is the same: before a key is
-/// pinned the service's own can't be told from an intermediary's. The same call is made
-/// again; it is never [`KeyRecoveryStop::NotServing`], which can lead the user to declare the
-/// provider lost.
+/// Whether the service gave no answer about the account for now, so the same call is made
+/// again: it wasn't reached, or it answered `503 unavailable`, as it answers every request
+/// while it has no trusted time (Dispatch wire 7.3, 7.6). A server error the signer can't
+/// check is the same, also with a key pinned: the service signs that `503` with its newest
+/// key, whichever key the account is served under (Dispatch spec 12.5). It is never a
+/// [`KeyRecoveryStop`], which can lead the user to declare the provider lost.
 fn no_answer_for_now(error: &ClientError) -> bool {
     matches!(
         error,
@@ -1144,18 +1144,25 @@ impl Signer {
             (None, None, Some(origin)) => (origin.to_owned(), true),
             _ => return Err(stop(KeyRecoveryStop::NoCopy)),
         };
-        let target = Target {
-            origin: &origin,
-            pinned: original.map(|old| old.body().service_key),
-            created: None,
-            identity,
+        let pinned = original.map(|old| old.body().service_key);
+        // What the key selected first didn't sign says nothing about the account, and ends no
+        // recovery (Dispatch spec 12.8).
+        let unchecked = |error: &ClientError| {
+            pinned.is_some() && matches!(error, ClientError::BadServiceSignature { .. })
         };
-        let observation = match RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-            .observe_account()
-            .await
-        {
+        let observation = match self.discovery(&origin, pinned).await? {
             Ok(observation) => observation,
             Err(error) if no_answer_for_now(&error) => return Err(error.into()),
+            Err(error) if unchecked(&error) => {
+                // Only a discovery that verifies under the key it names shows that the
+                // service answers under another one now.
+                return match self.discovery(&origin, None).await? {
+                    Ok(now) if Some(now.body().service_key) != pinned => {
+                        Err(stop(KeyRecoveryStop::DispatchCopy))
+                    }
+                    _ => Err(error.into()),
+                };
+            }
             Err(_) => return Err(stop(KeyRecoveryStop::NotServing)),
         };
         let body = observation.body();
@@ -1185,7 +1192,9 @@ impl Signer {
             .await
         {
             Ok(answer) => answer,
-            Err(error) if no_answer_for_now(&error) => return Err(error.into()),
+            Err(error) if no_answer_for_now(&error) || unchecked(&error) => {
+                return Err(error.into());
+            }
             Err(ClientError::Dispatch { .. }) => return Err(stop(KeyRecoveryStop::NotServing)),
             Err(_) => return Err(stop(KeyRecoveryStop::DispatchCopy)),
         };
@@ -1834,20 +1843,31 @@ impl Signer {
         if !pubky_dispatch_core::records::is_origin(origin) {
             return Ok(None);
         }
-        let identity = self.state.identity;
-        let target = Target {
-            origin,
-            pinned: None,
-            created: None,
-            identity,
-        };
-        let Ok(observation) = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-            .observe_account()
-            .await
-        else {
+        let Ok(observation) = self.discovery(origin, None).await? else {
             return Ok(None);
         };
         Ok(self.apps_of(origin, &observation).await?.ok())
+    }
+
+    /// Read the account the service at `origin` shows for the identity (Dispatch account
+    /// binding 2), under the key `pinned`, or the one its answer names. Client construction
+    /// can fail in the outer result.
+    async fn discovery(
+        &self,
+        origin: &str,
+        pinned: Option<[u8; 32]>,
+    ) -> Result<std::result::Result<AccountObservation, ClientError>> {
+        let target = Target {
+            origin,
+            pinned,
+            created: None,
+            identity: self.state.identity,
+        };
+        Ok(
+            RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
+                .observe_account()
+                .await,
+        )
     }
 
     /// Read `GET /apps` at `origin` using the observed service key and account creation.
@@ -1954,16 +1974,7 @@ impl Signer {
         let mut reads = Vec::new();
         Box::pin(self.follow(&mut pending, &mut visited, &mut reads)).await?;
         // The service picked, which the enrollment goes to.
-        let target = Target {
-            origin: to,
-            pinned: None,
-            created: None,
-            identity,
-        };
-        let observation = match RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
-            .observe_account()
-            .await
-        {
+        let observation = match self.discovery(to, None).await? {
             Ok(observation) => observation,
             Err(error) if no_answer_for_now(&error) => return Err(error.into()),
             Err(_) => return Err(stop(KeyRecoveryStop::NotServing)),

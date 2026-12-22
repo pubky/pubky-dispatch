@@ -1329,6 +1329,7 @@ impl Signer {
         let transient = matches!(
             error,
             ClientError::Transport(_)
+                | ClientError::BadServiceSignature { status: 500.. }
                 | ClientError::Dispatch {
                     status: 429 | 500..,
                     ..

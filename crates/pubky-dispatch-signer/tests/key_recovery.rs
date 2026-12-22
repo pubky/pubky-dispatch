@@ -222,6 +222,41 @@ async fn test_key_recovery_in_place_after_a_racer_lost_its_backup() {
 }
 
 #[tokio::test]
+async fn test_key_recovery_waits_to_check_a_backup_its_service_cant_answer_for() {
+    // The backup is good, and `GET /apps` is answered with a server error the install can't
+    // check, as a service without trusted time answers while it changes its key: the
+    // confirmed recovery doesn't go on without the backup, which would lose what only the
+    // backup holds. The same call restores from it afterwards (Dispatch spec 10.1, 12.8).
+    let world = World::new();
+    let (mut first, _) = world.enrolled().await;
+    let (x, _) = joined(&world, &mut first, 3).await;
+    let before = first.identity_doc().unwrap().unwrap();
+    drop(first);
+    let store = Arc::new(MemoryStore::new());
+    let shown = survey(&world, &store).await.unwrap();
+    assert_eq!(shown.backup, BackupFound::Matches);
+    let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+    world.dispatch.fail_next(DispatchFault::ErrorSignedWith {
+        path: "/apps".into(),
+        code: ErrorCode::Unavailable,
+        secret: OTHER_KEY,
+    });
+    let error = Signer::restore_new(
+        world.env(store.clone()),
+        world.keyring(),
+        confirmation.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(unavailable_for_now(&error), "{error:?}");
+    assert!(records(&world, &store).is_empty());
+    let mut signer = Signer::restore_new(world.env(store), world.keyring(), confirmation)
+        .await
+        .unwrap();
+    restored_from_the_backup(&world, &mut signer, x.keys.app_id_bytes(), &before).await;
+}
+
+#[tokio::test]
 async fn test_key_recovery_over_a_losing_siblings_backup() {
     // The live install removes an app, from a time the user picked, writing its backup
     // first; its delivery doesn't arrive, and a racer's version lands at the Dispatch on the
@@ -1103,8 +1138,7 @@ async fn test_key_recovery_service_unavailable_is_asked_again_not_lost() {
         let error = survey(&world, &store).await.unwrap_err();
         assert!(unavailable_for_now(&error), "{path}: {error:?}");
         survey(&world, &store).await.unwrap();
-        // The service the copy names is read first, then the one the user picks: here the
-        // same one, whose second read fails.
+        // The service the copy names is the one the user picks here, so it is read once.
         let loss = || {
             Signer::survey_provider_loss_with_key(
                 world.env(store.clone()),
@@ -1113,7 +1147,6 @@ async fn test_key_recovery_service_unavailable_is_asked_again_not_lost() {
             )
         };
         let shown = loss().await.unwrap();
-        world.dispatch.fail_next(fault());
         world.dispatch.fail_next(fault());
         let error = loss().await.unwrap_err();
         assert!(unavailable_for_now(&error), "{path}: {error:?}");
@@ -1589,57 +1622,12 @@ async fn test_key_recovery_refused_after_its_commit_leaves_nothing() {
     }
 }
 
-/// Sign the enrollment answer with a different key, naming it only for a rotation
-/// (Dispatch wire 7.4.1).
-fn other_enrollment_key(
-    world: &World,
-    name_key: bool,
-) -> Arc<pubky_dispatch_client::transport::MockTransport> {
-    use pubky_dispatch_client::client::SentRequest;
-    use pubky_dispatch_client::transport::MockTransport;
-    use pubky_dispatch_core::enc::b64;
-    use pubky_dispatch_core::http::{ResponseParts, header, sign_response};
-    use pubky_dispatch_core::keys::IdentityKey;
-    use pubky_dispatch_core::records::EnrollmentAnswer;
-
-    let dispatch = world.dispatch.clone();
-    let current = IdentityKey::from_secret([82; 32]);
-    Arc::new(MockTransport::with_handler(move |request| {
-        let mut response = dispatch.handle(request)?;
-        if request.path_and_query != "/v1/enroll" || response.status != 200 {
-            return Ok(response);
-        }
-        if name_key {
-            let mut answer = EnrollmentAnswer::from_json(&response.body).unwrap();
-            answer.service_key = current.public();
-            response.body = answer.to_json().unwrap();
-        }
-        let signature = sign_response(
-            &current,
-            &ResponseParts {
-                status: response.status,
-                request: SentRequest::of(request).received(true),
-                server_time: response.header(header::SERVER_TIME).unwrap(),
-                head: None,
-                body: &response.body,
-            },
-        );
-        let signed = response
-            .headers
-            .iter_mut()
-            .find(|h| h.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE))
-            .unwrap();
-        signed.value = b64(&signature);
-        Ok(response)
-    }))
-}
-
 #[tokio::test]
 async fn test_key_recovery_refuses_an_enrollment_signed_by_a_key_it_doesnt_name() {
     let world = World::new();
     let (store, _, _, before) = pending_with_x(&world, Pending::NewStore, true).await;
     let mut env = world.env(store.clone());
-    env.transport = other_enrollment_key(&world, false);
+    env.transport = other_key_at(&world, &["/enroll"], false);
     let mut signer = Signer::open(env, world.keyring()).await.unwrap();
     let kept = records(&world, &store);
     assert_eq!(
@@ -1710,7 +1698,7 @@ async fn test_key_recovery_at_a_rotated_enrollment_key_keeps_an_unfinished_surve
     // The operator's new current key answers successful enrollments while this account
     // remains served under the previous key (Dispatch spec 12.5, Dispatch wire 3.7).
     let mut env = world.env(store.clone());
-    env.transport = other_enrollment_key(&world, true);
+    env.transport = other_key_at(&world, &["/enroll"], true);
     let mut signer = Signer::open(env, world.keyring()).await.unwrap();
     assert_eq!(
         signer.cancel_key_recovery(confirmed()).await.unwrap_err(),
@@ -3936,21 +3924,73 @@ async fn test_key_recovery_pending_ends_on_its_own_service_limiting_its_rate() {
 }
 
 #[tokio::test]
-async fn test_key_recovery_pending_ends_on_its_own_service_answering_unverified() {
-    // A `503` whose signature doesn't verify with the pinned key, as an intermediary's.
-    let world = World::new();
-    ended_then_taken(
-        &world,
-        || {
-            world.dispatch.fail_next(DispatchFault::ErrorSignedWith {
-                path: "/apps".into(),
-                code: ErrorCode::Unavailable,
-                secret: [0x33; 32],
-            });
-        },
-        KeyRecoveryStop::DispatchCopy,
-    )
-    .await;
+async fn test_key_recovery_pending_waits_for_an_answer_its_own_service_signed() {
+    // `GET /apps` is answered under a key the recovery doesn't know: an intermediary's
+    // answer, or the service's own `503 unavailable`, which it signs with the key it is
+    // changing to. It proves nothing about the account, whatever its status, so the recovery
+    // is kept and the backup is taken once the service's answer verifies (Dispatch spec
+    // 10.1, 12.8).
+    for (code, status) in [
+        (ErrorCode::Unavailable, 503),
+        (ErrorCode::RateLimited, 429),
+        (ErrorCode::NotFound, 404),
+    ] {
+        let world = World::new();
+        answered_then_taken(
+            &world,
+            || {
+                world.dispatch.fail_next(DispatchFault::ErrorSignedWith {
+                    path: "/apps".into(),
+                    code,
+                    secret: [0x33; 32],
+                });
+            },
+            |error| {
+                dispatch_error(
+                    error,
+                    |error| matches!(error, ClientError::BadServiceSignature { status: got } if *got == status),
+                )
+            },
+            || {},
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_reads_the_account_its_own_service_signed() {
+    // The account discovery is signed under another key than the one the recovery enrolls
+    // with. Where it doesn't name that key, nothing is known, and the recovery is kept as
+    // it was. Where it names it, the service answers under that key now: the recovery ends,
+    // and never as an account that isn't served (Dispatch spec 12.8).
+    for named in [false, true] {
+        let world = World::new();
+        let (store, _, x, before) = pending_with_x(&world, Pending::NewStore, false).await;
+        let confirmation = dropping_x(&world, &store, None, x, true).await;
+        let pending = pending_records(&world, &store);
+        let mut env = world.env(store.clone());
+        env.transport = other_key_at(&world, &["/account"], named);
+        let error = Signer::restore_new(env, world.keyring(), confirmation.clone())
+            .await
+            .unwrap_err();
+        if named {
+            assert_eq!(error, refused(KeyRecoveryStop::DispatchCopy));
+            assert!(records(&world, &store).is_empty());
+        } else {
+            assert!(
+                dispatch_error(&error, |error| matches!(
+                    error,
+                    ClientError::BadServiceSignature { status: 200 }
+                )),
+                "{error:?}"
+            );
+            only_settled(&world, &store, &pending);
+        }
+        let mut signer = Signer::restore_new(world.env(store), world.keyring(), confirmation)
+            .await
+            .unwrap();
+        restored_from_the_backup(&world, &mut signer, x, &before).await;
+    }
 }
 
 #[tokio::test]
@@ -4387,10 +4427,9 @@ async fn test_key_recovery_pending_answers_its_own_service_failing_under_a_mid_r
 async fn test_key_recovery_pending_reads_its_own_service_under_its_key_only() {
     // The backup holds the recovery version of the current service, the one the recovery
     // enrolls at, and the Homeserver's copy of the lost generation names that service under
-    // an earlier key. The service answers `GET /apps` under a key that doesn't verify: the
-    // recovery's own survey, read once under the key it enrolled with, refuses the copy and
-    // the recovery ends, as it does when it goes on without a backup. A new survey then
-    // finishes there.
+    // an earlier key. `GET /apps` is answered under that earlier key: the recovery's own
+    // survey, read once under the key it enrolled with, takes nothing from it, and the
+    // recovery is kept. The same confirmation then finishes there.
     let world = World::new();
     let moved = moved_twice(&world).await;
     let earlier =
@@ -4411,15 +4450,23 @@ async fn test_key_recovery_pending_reads_its_own_service_under_its_key_only() {
         secret: [0x8e; 32],
     });
     let from = moved.router.log().len();
-    let error = moved.restore(&world, confirmation).await.unwrap_err();
-    assert_eq!(error, refused(KeyRecoveryStop::DispatchCopy));
+    let error = moved
+        .restore(&world, confirmation.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        dispatch_error(&error, |error| matches!(
+            error,
+            ClientError::BadServiceSignature { status: 200 }
+        )),
+        "{error:?}"
+    );
     let reads = moved.router.log()[from..]
         .iter()
         .filter(|line| line.ends_with("/apps"))
         .count();
     assert_eq!(reads, 1);
-    assert!(records(&world, &moved.store).is_empty());
-    let confirmation = moved.confirmed(&world).await;
+    assert!(!records(&world, &moved.store).is_empty());
     let signer = moved.restore(&world, confirmation).await.unwrap();
     moved.finished_at_current(&world, signer).await;
 }
