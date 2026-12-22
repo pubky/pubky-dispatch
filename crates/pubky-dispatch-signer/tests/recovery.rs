@@ -1469,6 +1469,59 @@ async fn test_provider_loss_restored_mid_recovery_in_place_declares_again() {
 }
 
 #[tokio::test]
+async fn test_provider_loss_restored_mid_recovery_is_returned_by_each_call() {
+    // The backup holds a recovery's version, which its service refuses, or which it can't be
+    // reached for: the call that goes on by itself and the take-over return the signer with
+    // that recovery in progress, and so does the call made again. The loss is then declared
+    // again elsewhere (Dispatch spec 12.6 step 1, 12.8).
+    for (own, refuses) in [(true, true), (true, false), (false, true), (false, false)] {
+        let label = format!("own {own}, refuses {refuses}");
+        let world = World::new();
+        let (signer, service, router, lost, _) = refused_after_its_backup(&world).await;
+        let install = signer.install_id();
+        drop(signer);
+        let origin = NEW_ORIGIN.to_owned();
+        let status = if refuses {
+            service.fail_next(Fault::Error {
+                path: "/identity".into(),
+                code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+                current: serde_json::Value::Null,
+            });
+            SignerStatus::RecoveryRefused { origin }
+        } else {
+            router.remove(NEW_ORIGIN);
+            SignerStatus::Recovering { origin }
+        };
+        let store = Arc::new(MemoryStore::new());
+        let mut install_ids = Vec::new();
+        for call in ["first", "again"] {
+            let mut env = world.env_with(store.clone(), notes());
+            env.transport = router.clone();
+            let action = UserConfirmed::by_own_action();
+            let restored = if own {
+                Signer::restore_own(env, world.keyring(), install, action).await
+            } else {
+                Signer::take_over_signing(env, world.keyring(), action).await
+            };
+            let restored = restored.unwrap_or_else(|error| panic!("{label}, {call}: {error:?}"));
+            assert_eq!(restored.signer.status(), status, "{label}, {call}");
+            assert_eq!(restored.cut_off, Vec::<[u8; 16]>::new(), "{label}, {call}");
+            install_ids.push(restored.signer.install_id());
+        }
+        assert_eq!(install_ids[0], install_ids[1], "{label}");
+
+        let third = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
+        let mut signer = reopened(&world, store, &router, notes()).await;
+        let recovered = signer
+            .declare_provider_loss(THIRD_ORIGIN, confirmed())
+            .await
+            .unwrap();
+        assert_eq!(recovered.body().recovery_from, Some(lost.generation()));
+        signs_again(&world, &mut signer, &third).await;
+    }
+}
+
+#[tokio::test]
 async fn test_provider_loss_restored_mid_recovery_completes_it() {
     // The install stopped after the recovery's backup, its delivery never sent: an install
     // restored from that backup delivers it, and the recovery is done there, the admission

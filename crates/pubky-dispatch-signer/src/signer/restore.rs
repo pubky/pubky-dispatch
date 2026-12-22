@@ -819,7 +819,7 @@ impl Signer {
             (local, _) => local?,
         };
         let mut signer = Self::restore_target(env, keyring, store)?;
-        if signer.repair_signed_step(&mut local).await? {
+        if signer.repair_signed_step(&mut local, None).await? {
             return Ok(signer);
         }
         let key_confirmed = confirmed.0.is_some();
@@ -836,14 +836,20 @@ impl Signer {
     }
 
     /// Repair the unusable records `local` was read from as this install's own, where a step
-    /// it signed can go on: a first creation or a renewal. `false` where there is none.
-    pub(super) async fn repair_signed_step(&mut self, local: &mut RestoreLocal) -> Result<bool> {
+    /// it signed can go on: a first creation or a renewal. `false` where there is none. A
+    /// renewal goes on only while its own install is named; for a first creation, `own` says
+    /// which may be, as [`Signer::restore_records`] takes it.
+    pub(super) async fn repair_signed_step(
+        &mut self,
+        local: &mut RestoreLocal,
+        own: Option<[[u8; 16]; 2]>,
+    ) -> Result<bool> {
         let Some(flow) = local.repair_on_install.take() else {
             return Ok(false);
         };
         let state = local.state.take().ok_or(Refusal::FlowInProgress)?;
         if matches!(*flow, Flow::Enroll { .. }) {
-            Box::pin(self.repair_first_origin(state, *flow)).await?;
+            Box::pin(self.repair_first_origin(state, *flow, own)).await?;
         } else {
             Box::pin(self.restore_renewal(state, *flow)).await?;
         }

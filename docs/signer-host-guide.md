@@ -325,7 +325,7 @@ Both restore from the signer backup. Where it is missing, unreadable or stale, o
 
 Both return a `RestoredSigner`:
 
-- `signer`, open. Save its `install_id()` at once, also when it is the one kept before.
+- `signer`, open. Save its `install_id()` at once, also when it is the one kept before. Its status isn't `SignerStatus::Signing` where a provider loss is still in progress: follow it (2.9). The same call made again returns the signer so too, until its service takes the version or the loss is declared again.
 - `cut_off`, the apps the signer no longer lists because no copy of their certificate was found. They must connect again. Show them as soon as a call returns them: once they are removed, no later call names them, also when the call that removed them stopped before it returned.
 - `records_replaced`, whether this install's records were unusable and were replaced: what may be lost is in 2.4.
 
