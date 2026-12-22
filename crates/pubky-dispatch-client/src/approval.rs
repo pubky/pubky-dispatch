@@ -38,7 +38,8 @@ pub enum Error {
     /// The grant link is missing a required field or is ambiguous.
     #[error("invalid sign-in link")]
     InvalidLink,
-    /// The signed request is invalid or names another grant.
+    /// The signed request is invalid or names another grant, or its body isn't written in the
+    /// form the link carries.
     #[error("invalid app request")]
     InvalidRequest,
     /// The proposed origin is not a Dispatch origin.
