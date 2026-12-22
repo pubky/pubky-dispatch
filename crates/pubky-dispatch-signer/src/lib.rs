@@ -50,7 +50,7 @@ pub use signer::{
     AbortOutcome, AppFate, AppReview, AppStanding, AppSummary, ApprovalConsent, ApprovedRequest,
     BackupFound, CertChange, FirstEnrollmentRestore, HighWater, KeyRecoveryConfirmed,
     KeyRecoveryKind, KeyRecoverySurvey, ReceivingApp, RecordsDiscarded, RestoreConfirmed,
-    RestoredSigner, RunDue, Signer, SignerEnv, SignerStatus, UserConfirmed,
+    RestoredSigner, RunDue, Signer, SignerEnv, SignerStatus, UserAction, UserConfirmed,
 };
 #[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
 pub use signer::{ApprovalHost, ApprovalOutcome, GrantOutcome, ResumedApproval, ResumedApprovals};

@@ -16,12 +16,28 @@ use pubky_dispatch_core::enc::random_bytes;
 
 use super::key_recovery::{AppFate, Found, KeyRecoveryConfirmed};
 use super::restore::{RestoreLocal, backup_refused, check_local_restore, local_damage};
-use super::revocation::UserConfirmed;
-use super::{Signer, SignerEnv};
+use super::{Signer, SignerEnv, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
 use crate::key::IdentityKeyring;
 use crate::state::{self, Flow, SignerState};
+
+/// The host's word that the user's own action started this: they restored the app or signed in
+/// to the identity in it, its records there no longer read or verify, or they started the
+/// take-over. It stands for the confirmation of what [`Signer::restore_own`] and
+/// [`Signer::take_over_signing`] do, a recovery with the key alone and the replacement of
+/// unusable records included, with no separate question (Dispatch spec 12.8). Every call that
+/// needs one takes [`crate::UserConfirmed`] instead, which this never gives.
+#[derive(Clone, Copy, Debug)]
+pub struct UserAction(());
+
+impl UserAction {
+    /// Made by the host only for the two calls, as part of that action.
+    #[must_use]
+    pub fn started() -> Self {
+        Self(())
+    }
+}
 
 /// What [`Signer::restore_own`] and [`Signer::take_over_signing`] return.
 #[derive(Debug)]
@@ -44,9 +60,9 @@ impl Signer {
     /// Go on as the signer with the records of this app's own install, whose signer ID the app
     /// kept as `signer_id` (Dispatch spec 12.8). The app calls this by itself, as part of
     /// the user's own restore of the app or sign-in to the identity, and when
-    /// [`Signer::open`] finds records that don't read or verify
-    /// ([`UserConfirmed::by_own_action`]). [`Alert::RecordsBehind`] on a signer that runs is
-    /// no such case: there the user starts [`Signer::restore`].
+    /// [`Signer::open`] finds records that don't read or verify ([`UserAction`]).
+    /// [`Alert::RecordsBehind`] on a signer that runs is no such case: there the user starts
+    /// [`Signer::restore`].
     ///
     /// It goes on only while the version it builds on names `signer_id` or the install this
     /// store holds. The Dispatch takes one version on it, so an install that takes over
@@ -57,18 +73,35 @@ impl Signer {
     /// a provider was being replaced restores that recovery too: follow [`Signer::status`]
     /// where it isn't [`crate::SignerStatus::Signing`].
     ///
+    /// Records that hold an operation with calls of its own are refused before anything is
+    /// sent or deleted, as [`Signer::restore`] refuses them. [`Signer::open`] and
+    /// [`Signer::status`] show which; end it, then make this call again:
+    ///
+    /// - an erasure, [`Refusal::FlowInProgress`]: [`Signer::abort_erasure`], or, once a
+    ///   request of it went unanswered, [`Signer::resume`], which sends it again;
+    /// - a hand-over to another app, [`Refusal::HandingOver`]: [`Signer::abort_hand_over`];
+    /// - a take-over received from another signer, [`Refusal::FlowInProgress`]:
+    ///   [`Signer::resume_take_over`], with the signer closed;
+    /// - a first setup not finished, [`Refusal::FlowInProgress`]: [`Signer::resume`].
+    ///
+    /// Records put back from an older copy of the device can hold one that their own call no
+    /// longer ends, since this install went on from it. The same call on a separate, empty
+    /// store needs nothing of them.
+    ///
     /// # Errors
     ///
     /// [`SignerError::NotNamed`] when another install signs: the app offers
     /// [`Signer::take_over_signing`]. [`Refusal::KeyRecovery`] with the reason a recovery
     /// with the key alone can't go ahead: [`KeyRecoveryStop::NoCopy`] where nothing shows
-    /// a signer, and [`KeyRecoveryStop::NotServing`] to be tried again. A host, store or
-    /// transport error, also to be tried again. Otherwise as [`Signer::restore`].
+    /// a signer, [`KeyRecoveryStop::NotServing`] to be tried again, and
+    /// [`KeyRecoveryStop::SurveyChanged`] where the copies changed again while this call
+    /// surveyed them a second time: make the same call again. A host, store or transport
+    /// error, also to be tried again. Otherwise as [`Signer::restore`].
     pub async fn restore_own(
         env: SignerEnv,
         keyring: IdentityKeyring,
         signer_id: [u8; 16],
-        _confirmed: UserConfirmed,
+        _started: UserAction,
     ) -> Result<RestoredSigner> {
         Box::pin(Self::sign_here(env, keyring, Some(signer_id))).await
     }
@@ -85,7 +118,7 @@ impl Signer {
     pub async fn take_over_signing(
         env: SignerEnv,
         keyring: IdentityKeyring,
-        _confirmed: UserConfirmed,
+        _started: UserAction,
     ) -> Result<RestoredSigner> {
         Box::pin(Self::sign_here(env, keyring, None)).await
     }
@@ -108,6 +141,7 @@ impl Signer {
         };
         let (mut signer, first) = if usable {
             let mut signer = Self::open_owned(env, keyring, store).await?;
+            signer.check_no_other_operation()?;
             let first = Box::pin(signer.go_on_or_restore(own)).await;
             (signer, first)
         } else {
@@ -123,6 +157,18 @@ impl Signer {
             restored => restored?,
         };
         Ok(signer.restored(cut_off))
+    }
+
+    /// Refuse records that hold an operation only its own calls continue or end, as a restore
+    /// in place refuses them ([`check_local_restore`]): an erasure, a hand-over in either
+    /// direction, or a first enrollment not answered yet. Every other flow is a restore's, a
+    /// recovery's, or a version this install signed, which these calls finish.
+    fn check_no_other_operation(&self) -> Result<()> {
+        let other = matches!(
+            self.flow,
+            Some(Flow::Enroll { .. } | Flow::TakingOver { .. } | Flow::Erase { .. })
+        );
+        check_local_restore(&self.state, other && self.flow_blocks_restore())
     }
 
     fn restored(self, cut_off: Vec<[u8; 16]>) -> RestoredSigner {
@@ -159,9 +205,16 @@ impl Signer {
         let resumed = self.resume().await;
         // A provider loss still in progress, whose service doesn't answer or refused its
         // version: the signer is returned, as by the restore that found it in the backup, and
-        // its status says how to go on (Dispatch spec 12.6 step 1).
-        if self.state.recovering && matches!(resumed, Ok(()) | Err(SignerError::Dispatch(_))) {
-            return Ok(Vec::new());
+        // its status says how to go on (Dispatch spec 12.6 step 1). One that another install
+        // named, or a newer version of this install's own, holds back is no such signer: its
+        // gate's refusal says so, also once an earlier call met it.
+        if self.state.recovering {
+            if let Some(refused) = gate::recovery_refusal(&self.state, gate::Step::Routine)? {
+                return Err(refused);
+            }
+            if matches!(resumed, Ok(()) | Err(SignerError::Dispatch(_))) {
+                return Ok(Vec::new());
+            }
         }
         resumed?;
         cut_off.extend(self.unheld_apps()?);
@@ -217,8 +270,9 @@ impl Signer {
             restored => return restored.map(|_| Vec::new()),
         }
         // The survey reads the backup once more, which another install's restore writes a moment
-        // after its version: one that matches by now is restored from. The recovery reads all
-        // of it again before it signs, and is refused if it changed.
+        // after its version: one that matches by now is restored from, with no enrollment sent
+        // unless one is pending ([`Signer::recover_with_key`]). The recovery reads all of it
+        // again before it signs, and is refused if it changed.
         let (survey, found) = if unusable {
             let records = state::read(&self.store, &identity).await?;
             let local = Box::new(RestoreLocal::unusable(records, &identity)?);
@@ -233,7 +287,7 @@ impl Signer {
         check_own(own, survey.goes_on_from())?;
         let confirmed = KeyRecoveryConfirmed::of(&survey, &[]);
         if pending {
-            Box::pin(self.restore_or_key_recovery(confirmed)).await?;
+            Box::pin(self.restore_or_key_recovery(confirmed, own)).await?;
         } else {
             Box::pin(self.recover_with_key(found, confirmed)).await?;
         }

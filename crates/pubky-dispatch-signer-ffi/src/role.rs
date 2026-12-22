@@ -7,7 +7,7 @@
 use crate::signer::{Opening, SignerWork, StoreCall, bind_signer, open_entry};
 use crate::{HostStore, HostVault, Signer, SignerEnvironment, SignerFfiError};
 use pubky_dispatch_signer::{
-    IdentityKeyring, RestoredSigner, Signer as NativeSigner, SignerEnv, UserConfirmed,
+    IdentityKeyring, RestoredSigner, Signer as NativeSigner, SignerEnv, UserAction,
 };
 use std::fmt;
 use std::sync::Arc;
@@ -22,10 +22,10 @@ pub enum RestoreConfirmation {
     ByOwnAction,
 }
 
-impl From<RestoreConfirmation> for UserConfirmed {
+impl From<RestoreConfirmation> for UserAction {
     fn from(confirmation: RestoreConfirmation) -> Self {
         match confirmation {
-            RestoreConfirmation::ByOwnAction => Self::by_own_action(),
+            RestoreConfirmation::ByOwnAction => Self::started(),
         }
     }
 }
@@ -58,7 +58,7 @@ impl fmt::Debug for RestoredSignerView {
 /// Either call, with the signer ID the app kept for the one it makes by itself.
 pub(crate) struct SignHere {
     own: Option<[u8; 16]>,
-    confirmed: UserConfirmed,
+    action: UserAction,
 }
 
 impl SignHere {
@@ -75,7 +75,7 @@ impl SignHere {
             })?;
         Ok(Self {
             own: Some(own),
-            confirmed: confirmation.into(),
+            action: confirmation.into(),
         })
     }
 
@@ -83,7 +83,7 @@ impl SignHere {
     pub(crate) fn take_over(confirmation: RestoreConfirmation) -> Self {
         Self {
             own: None,
-            confirmed: confirmation.into(),
+            action: confirmation.into(),
         }
     }
 }
@@ -104,10 +104,10 @@ impl StoreCall for SignHere {
 
     fn run(self, env: SignerEnv, keyring: IdentityKeyring) -> SignerWork<'static, RestoredSigner> {
         Box::pin(async move {
-            let confirmed = self.confirmed;
+            let action = self.action;
             Ok(match self.own {
-                Some(own) => NativeSigner::restore_own(env, keyring, own, confirmed).await?,
-                None => NativeSigner::take_over_signing(env, keyring, confirmed).await?,
+                Some(own) => NativeSigner::restore_own(env, keyring, own, action).await?,
+                None => NativeSigner::take_over_signing(env, keyring, action).await?,
             })
         })
     }
@@ -162,7 +162,9 @@ impl SignerEnvironment {
     /// [`SignerEnvironment::take_over_signing`]. `RefusalKind::KeyRecovery` with
     /// `KeyRecoveryStopKind::NoCopy` means that nothing shows a signer, and with `NotServing`,
     /// as after a transport, Homeserver, store or vault failure, that the same call is made
-    /// again later. The rest:
+    /// again later; with `SurveyChanged`, it is made again at once. `RefusalKind::FlowInProgress`
+    /// and `RefusalKind::HandingOver` mean that the records hold a hand-over, a take-over or a
+    /// first setup, which its own call ends first. Those calls, and the rest:
     /// [signer host guide, 2.13](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
     pub async fn restore_own(
         &self,

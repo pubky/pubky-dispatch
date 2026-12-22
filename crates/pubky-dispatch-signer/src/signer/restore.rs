@@ -1113,7 +1113,7 @@ impl Signer {
             return Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into());
         }
         if let (Some(key), Some(Flow::KeyRecover { .. })) = (&key, &self.flow) {
-            return Box::pin(self.restore_or_key_recovery(key.clone())).await;
+            return Box::pin(self.restore_or_key_recovery(key.clone(), None)).await;
         }
         check_local_restore(&self.state, self.flow_blocks_restore())?;
         let local = RestoreLocal::intact(self.state.clone())?;

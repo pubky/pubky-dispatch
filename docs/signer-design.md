@@ -290,8 +290,8 @@ impl Signer {
     async fn open(env: SignerEnv, keyring: IdentityKeyring) -> Result<Self>;                     // load records, no network
     async fn restore_new(env: SignerEnv, keyring: IdentityKeyring, ok: UserConfirmed) -> Result<Self>; // a new install, from the backup, wire 3.13
     async fn restore(&mut self, ok: UserConfirmed) -> Result<IdentityDoc>;   // in place: records behind, or taking over from another install
-    async fn restore_own(env: SignerEnv, keyring: IdentityKeyring, signer_id: [u8; 16], ok: UserConfirmed) -> Result<RestoredSigner>; // either, while the app's own install is named; the key alone past a refused backup
-    async fn take_over_signing(env: SignerEnv, keyring: IdentityKeyring, ok: UserConfirmed) -> Result<RestoredSigner>; // as restore_own, whichever install is named
+    async fn restore_own(env: SignerEnv, keyring: IdentityKeyring, signer_id: [u8; 16], started: UserAction) -> Result<RestoredSigner>; // either, while the app's own install is named; the key alone past a refused backup
+    async fn take_over_signing(env: SignerEnv, keyring: IdentityKeyring, started: UserAction) -> Result<RestoredSigner>; // as restore_own, whichever install is named
 
     async fn run_due(&mut self) -> Result<RunDue>;
     fn status(&self) -> SignerStatus;
@@ -338,7 +338,7 @@ async fn resume_take_over(env: SignerEnv, identity: [u8; 32], keys: &AppKeys, va
     -> Result<Signer>;   // the secret opened again from the flow's hand-over
 ```
 
-- **`UserConfirmed`** is a token the host makes only after it has shown the user the consequence: a revocation, a loss, an erasure, a hand-over or a take-over. For a restore from the signer backup, the user's own action can be the confirmation instead, also for the recovery with the key alone (`KeyRecoveryConfirmed`) that a restore with no usable backup goes on with (spec 12.8). The calls that take one, and what the host shows first:
+- **`UserConfirmed`** is a token the host makes only after it has shown the user the consequence: a revocation, a loss, an erasure, a hand-over or a take-over. For a restore from the signer backup, the user's own action (`UserAction`, a token of its own that no other call takes) can be the confirmation instead, also for the recovery with the key alone (`KeyRecoveryConfirmed`) that a restore with no usable backup goes on with (spec 12.8). The calls that take one, and what the host shows first:
 
   | Call | The host shows first |
   |---|---|
@@ -348,7 +348,7 @@ async fn resume_take_over(env: SignerEnv, identity: [u8; 32], keys: &AppKeys, va
   | `abort_hand_over(_)` | that the hand-over is called off, and this install signs again once the abort wins |
   | `take_back(_)` | that the new signer is taken to be lost, and this install signs again over its first version; a new signer still alive stops, keeping its key (wire 3.12) |
   | `restore(_)`, `restore_new(_, _, _)` | that this install signs from then on, and that another one that signs now stops. The user starts either; neither checks whose install is named, as `restore_own` does (spec 12.8) |
-  | `restore_own(_, _, signer_id, _)`, `take_over_signing(_, _, _)` | nothing: `UserConfirmed::by_own_action` stands for the user's restore of the app or sign-in, or for their start of the take-over, and the repair of this install's own unusable records needs no question. Afterwards the apps in `RestoredSigner::cut_off`, which must be approved again, and at `records_replaced` what may be lost (spec 12.8) |
+  | `restore_own(_, _, signer_id, _)`, `take_over_signing(_, _, _)` | nothing: `UserAction::started` stands for the user's restore of the app or sign-in, or for their start of the take-over, and the repair of this install's own unusable records needs no question. Afterwards the apps in `RestoredSigner::cut_off`, which must be approved again, and at `records_replaced` what may be lost (spec 12.8) |
   | `declare_provider_loss(origin, _)` | the service at `origin`, and that apps rebuild their state there (spec 12.6) |
   | `declare_provider_loss_confirming_records(origin, _)` | as above, and that no other install signs, since the Homeserver's `identity.json` is missing or doesn't verify |
 

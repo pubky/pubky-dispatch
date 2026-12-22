@@ -17,7 +17,7 @@ use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
-    Alert, Protocols, Refusal, Signer, SignerError, SignerStatus, UserConfirmed,
+    Alert, Protocols, Refusal, Signer, SignerError, SignerStatus, UserAction, UserConfirmed,
 };
 
 /// The service the signer recovers at.
@@ -1497,7 +1497,7 @@ async fn test_provider_loss_restored_mid_recovery_is_returned_by_each_call() {
         for call in ["first", "again"] {
             let mut env = world.env_with(store.clone(), notes());
             env.transport = router.clone();
-            let action = UserConfirmed::by_own_action();
+            let action = UserAction::started();
             let restored = if own {
                 Signer::restore_own(env, world.keyring(), install, action).await
             } else {
@@ -1518,6 +1518,80 @@ async fn test_provider_loss_restored_mid_recovery_is_returned_by_each_call() {
             .unwrap();
         assert_eq!(recovered.body().recovery_from, Some(lost.generation()));
         signs_again(&world, &mut signer, &third).await;
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_ended_by_a_newer_signer_is_no_signer_to_return() {
+    // The recovery's version was never answered. Another install restored from its backup and
+    // signs at the new service, or a copy of this one goes on there, and this install found
+    // that in an earlier run. The records still say that a provider loss is in progress, but
+    // no call returns a signer that doesn't sign for it (Dispatch spec 4.3, 12.8).
+    for other in [true, false] {
+        for own in [true, false] {
+            let label = format!("other {other}, own {own}");
+            let world = World::new();
+            let store = Arc::new(MemoryStore::new());
+            let (mut signer, service, router) =
+                lost_with_an_app_in(&world, notes(), store.clone()).await;
+            let install = signer.install_id();
+            service.fail_next(Fault::Unreachable {
+                path: "/identity".into(),
+                after: 0,
+            });
+            let stopped = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+            assert!(matches!(stopped, Err(SignerError::Dispatch(_))), "{label}");
+            drop(signer);
+            let env = |store: &Arc<MemoryStore>| {
+                let mut env = world.env_with(store.clone(), notes());
+                env.transport = router.clone();
+                env
+            };
+            let elsewhere = Arc::new(MemoryStore::new());
+            if other {
+                let action = UserAction::started();
+                let taken = Signer::take_over_signing(env(&elsewhere), world.keyring(), action);
+                assert_ne!(taken.await.unwrap().signer.install_id(), install);
+            } else {
+                replace(&world, &elsewhere, &snapshot(&world, &store));
+                let mut copy = reopened(&world, elsewhere, &router, notes()).await;
+                copy.resume().await.unwrap();
+                copy.set_record_max_age(Some(60)).await.unwrap();
+            }
+            let held = service.identity_doc().unwrap();
+            let named = held.body().signer;
+            assert_eq!(named == install, !other, "{label}");
+            let mut signer = reopened(&world, store.clone(), &router, notes()).await;
+            signer.resume().await.unwrap_err();
+            let status = if other {
+                SignerStatus::ManagedBy { install: named }
+            } else {
+                SignerStatus::RecordsBehind {
+                    version: held.version(),
+                }
+            };
+            assert_eq!(signer.status(), status, "{label}");
+            drop(signer);
+
+            let action = UserAction::started();
+            let restored = if own {
+                Signer::restore_own(env(&store), world.keyring(), install, action).await
+            } else {
+                Signer::take_over_signing(env(&store), world.keyring(), action).await
+            };
+            if own && other {
+                let refused = restored.unwrap_err();
+                assert_eq!(refused, SignerError::NotNamed { install: named });
+                assert_eq!(service.identity_doc().unwrap().hash(), held.hash());
+                continue;
+            }
+            let restored = restored.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            assert_eq!(restored.signer.status(), SignerStatus::Signing, "{label}");
+            assert_eq!(restored.signer.install_id(), install, "{label}");
+            let newest = service.identity_doc().unwrap();
+            assert_eq!(newest.body().signer, install, "{label}");
+            assert!(newest.version() > held.version(), "{label}");
+        }
     }
 }
 

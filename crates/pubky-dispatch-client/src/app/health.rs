@@ -189,7 +189,13 @@ impl App {
                         self.keep_health().await?;
                     }
                     crate::client::own::Decision::Rollback => {
-                        return Err(self.recovery_rollback().await);
+                        if self.state.alarm.is_none() || self.alarm_dirty {
+                            let error = self.recovery_rollback().await;
+                            if !self.alarm_dirty {
+                                reads.committed();
+                            }
+                            return Err(error);
+                        }
                     }
                 }
             }

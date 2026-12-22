@@ -88,7 +88,7 @@ pub use link_approval::{
 pub use renewal::{CertChange, RunDue};
 pub use restore::RecordsDiscarded;
 pub use revocation::UserConfirmed;
-pub use role::RestoredSigner;
+pub use role::{RestoredSigner, UserAction};
 pub use takeover::ReceivingApp;
 
 /// What the signer works with, from the host.
