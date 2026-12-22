@@ -4,7 +4,9 @@
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use super::*;
-use crate::app::records::{HeldRecord, collection_prefix, record_key_of};
+use crate::app::records::{HeldRecord, collection_prefix, previous, record_key_of};
+use crate::app::state::SCAN_PAGE;
+use crate::app::uploaded::divergent_key;
 use crate::error::StoreError;
 use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, WriteBatch};
 
@@ -13,6 +15,7 @@ use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, WriteBat
 struct Counting {
     inner: MemoryStore,
     scans: AtomicU64,
+    index_scans: AtomicU64,
     gets: AtomicU64,
     bytes: AtomicU64,
 }
@@ -21,6 +24,7 @@ struct Counting {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Reads {
     scans: u64,
+    index_scans: u64,
     gets: u64,
     bytes: u64,
 }
@@ -30,6 +34,7 @@ impl Counting {
     fn take(&self) -> Reads {
         Reads {
             scans: self.scans.swap(0, SeqCst),
+            index_scans: self.index_scans.swap(0, SeqCst),
             gets: self.gets.swap(0, SeqCst),
             bytes: self.bytes.swap(0, SeqCst),
         }
@@ -56,6 +61,9 @@ impl StateStore for Counting {
         limit: u32,
     ) -> Result<Vec<KeyValue>, StoreError> {
         self.scans.fetch_add(1, SeqCst);
+        if prefix.starts_with(b"recc/") {
+            self.index_scans.fetch_add(1, SeqCst);
+        }
         let page = self.inner.scan(ns, prefix, after, limit)?;
         page.iter().for_each(|(_, value)| self.count(value));
         Ok(page)
@@ -159,6 +167,12 @@ async fn test_collection_index_reads_one_collection_whatever_the_others_hold() {
     assert_eq!(keys_of(&app, &read).await, keys);
     let alone = store.take();
     let others = fill(&mut app, &other, 20, 4096).await;
+    // The marks of the others' divergent uploads aren't read either.
+    let mut tx = app.tx().unwrap();
+    for key in &others {
+        tx.put(&divergent_key(key), &()).unwrap();
+    }
+    app.commit(tx).await.unwrap();
     store.take();
     assert_eq!(keys_of(&app, &read).await, keys);
     assert_eq!(store.take(), alone);
@@ -191,6 +205,129 @@ async fn test_collection_index_row_without_its_record_is_corrupt() {
     let refused = app.records_of(&read.name).await;
     assert!(matches!(refused, Err(AppError::Store(StoreError::Corrupt))));
     assert_eq!(keys_of(&app, &other).await, foreign);
+}
+
+#[tokio::test]
+async fn test_collection_index_listing_scans_only_through_each_page() {
+    let s = Setup::new();
+    let store = Arc::new(Counting::default());
+    let mut app = wallet_on(&s, store.clone(), vec![items()]).await;
+    let pages = crate::app::LISTING_PAGES_PER_READ as usize;
+    let keys = fill(&mut app, &items(), SCAN_PAGE as usize + pages, 0).await;
+    s.w.dispatch.lock().max_page_bytes = 1;
+    // The first row of the next call is already in the first store page.
+    let mut tx = app.tx().unwrap();
+    tx.put(&row_of(&app, &items(), &keys[pages]), &0).unwrap();
+    app.commit(tx).await.unwrap();
+    store.take();
+    let listed = app.list_collection(&items()).await.unwrap();
+    assert!(listed.more);
+    assert_eq!(listed.records, pages as u64);
+    assert_eq!(store.take().index_scans, listed.records);
+    assert!(matches!(
+        app.list_collection(&items()).await,
+        Err(AppError::Store(StoreError::Corrupt))
+    ));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BadRow {
+    NonBoolean,
+    MissingRecord,
+    OtherCollection,
+    WrongFlag,
+}
+
+const BAD_ROWS: [BadRow; 4] = [
+    BadRow::NonBoolean,
+    BadRow::MissingRecord,
+    BadRow::OtherCollection,
+    BadRow::WrongFlag,
+];
+
+async fn with_bad_row(s: &Setup, bad: BadRow) -> App {
+    let mut app = wallet_on(s, s.w.store.clone(), vec![items(), kept_items()]).await;
+    let collection = match bad {
+        BadRow::OtherCollection => kept_items(),
+        _ => items(),
+    };
+    let key = fill(&mut app, &collection, 1, 0).await[0];
+    s.w.dispatch.drop_record(&key).unwrap();
+    let row = row_of(&app, &items(), &key);
+    let mut tx = app.tx().unwrap();
+    match bad {
+        BadRow::NonBoolean => tx.put(&row, &0).unwrap(),
+        BadRow::MissingRecord => {
+            tx.delete(&record_key_of(&key)).unwrap();
+            tx.put(&row, &true).unwrap();
+        }
+        BadRow::OtherCollection | BadRow::WrongFlag => tx.put(&row, &true).unwrap(),
+    }
+    app.commit(tx).await.unwrap();
+    app
+}
+
+#[tokio::test]
+async fn test_collection_index_records_of_rejects_bad_rows() {
+    for bad in BAD_ROWS {
+        let s = Setup::new();
+        let app = with_bad_row(&s, bad).await;
+        let result = app.records_of(&items().name).await;
+        assert!(
+            matches!(result, Err(AppError::Store(StoreError::Corrupt))),
+            "{bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_collection_index_note_unlisted_rejects_bad_rows() {
+    for bad in BAD_ROWS {
+        let s = Setup::new();
+        let mut app = with_bad_row(&s, bad).await;
+        let result = app.list_collection(&items()).await;
+        assert!(
+            matches!(result, Err(AppError::Store(StoreError::Corrupt))),
+            "{bad:?}"
+        );
+    }
+}
+
+fn previous_keys(app: &App) -> Result<Vec<[u8; 32]>, AppError> {
+    previous::records(
+        app.env.store.store().as_ref(),
+        &app.ns,
+        &app.state.cert,
+        &app.state.naming,
+        "sample",
+        vec![items()],
+    )
+    .map(|record| record.map(|record| record.key))
+    .collect()
+}
+
+#[tokio::test]
+async fn test_collection_index_previous_records_rejects_bad_rows() {
+    for bad in BAD_ROWS {
+        let s = Setup::new();
+        let app = with_bad_row(&s, bad).await;
+        let result = previous_keys(&app);
+        assert!(
+            matches!(result, Err(AppError::Store(StoreError::Corrupt))),
+            "{bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_collection_index_previous_records_stops_after_a_short_page() {
+    let s = Setup::new();
+    let store = Arc::new(Counting::default());
+    let mut app = wallet_on(&s, store.clone(), vec![items()]).await;
+    let keys = fill(&mut app, &items(), 3, 0).await;
+    store.take();
+    assert_eq!(previous_keys(&app).unwrap(), keys);
+    assert_eq!(store.take().scans, 1);
 }
 
 /// A commit whose answer is lost, applied or not, leaves the record and its row or neither.

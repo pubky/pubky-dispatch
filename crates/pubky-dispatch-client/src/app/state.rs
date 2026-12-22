@@ -1047,14 +1047,15 @@ impl Reader {
 
     /// Every entry under `prefix`, the key's rest after the prefix, as text.
     pub(crate) async fn scan_raw(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, AppError> {
-        self.scan_raw_after(prefix, None).await
+        self.scan_raw_after(prefix, None, None).await
     }
 
-    /// As [`Reader::scan_raw`], of the keys whose rest sorts after `after`.
+    /// As [`Reader::scan_raw`], for suffixes after `after` through `last`, inclusive.
     async fn scan_raw_after(
         &self,
         prefix: &str,
         after: Option<&str>,
+        last: Option<&str>,
     ) -> Result<Vec<(String, Vec<u8>)>, AppError> {
         let mut out = Vec::new();
         let mut after = after.map(|after| format!("{prefix}{after}").into_bytes());
@@ -1067,11 +1068,17 @@ impl Reader {
             for (key, value) in page {
                 let rest = key
                     .get(prefix.len()..)
-                    .and_then(|rest| std::str::from_utf8(rest).ok())
-                    .ok_or(AppError::Store(StoreError::Corrupt))?
-                    .to_owned();
+                    .ok_or(AppError::Store(StoreError::Corrupt))?;
+                if last.is_some_and(|last| rest > last.as_bytes()) {
+                    return Ok(out);
+                }
+                let rest =
+                    std::str::from_utf8(rest).map_err(|_| AppError::Store(StoreError::Corrupt))?;
+                out.push((rest.to_owned(), value));
+                if last == Some(rest) {
+                    return Ok(out);
+                }
                 after = Some(key);
-                out.push((rest, value));
             }
             if !full {
                 return Ok(out);
@@ -1084,16 +1091,17 @@ impl Reader {
         &self,
         prefix: &str,
     ) -> Result<Vec<(String, T)>, AppError> {
-        self.scan_after(prefix, None).await
+        self.scan_after(prefix, None, None).await
     }
 
-    /// As [`Reader::scan`], of the keys whose rest sorts after `after`.
+    /// As [`Reader::scan`], for suffixes after `after` through `last`, inclusive.
     pub(crate) async fn scan_after<T: DeserializeOwned>(
         &self,
         prefix: &str,
         after: Option<&str>,
+        last: Option<&str>,
     ) -> Result<Vec<(String, T)>, AppError> {
-        self.scan_raw_after(prefix, after)
+        self.scan_raw_after(prefix, after, last)
             .await?
             .into_iter()
             .map(|(rest, bytes)| Ok((rest, decode(&bytes)?)))
