@@ -7113,6 +7113,116 @@ async fn test_key_change_signs_a_kept_batch_again_only_on_stale_generation() {
     assert!(app.kept_batches().await.unwrap().is_empty());
 }
 
+/// An app whose batch with an attempt on `claim` was sent and never answered nor applied,
+/// while another app settles that claim, read by the app or not; then the service key
+/// changes. Returns the app, its kept batch and the service after the change.
+async fn kept_attempt_then_settled_elsewhere(
+    w: &World,
+    router: &Router,
+    read: bool,
+) -> (App, [u8; 16], Arc<ScriptedDispatch>) {
+    const SETTLED: [u8; 32] = [0x5e; 32];
+    let mut app = join_on(
+        w,
+        router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "ops".into(),
+        after: 0,
+    });
+    let attempt = ClaimOp::attempt(SETTLED, 0, [6; 16], 3600, None);
+    let error = app
+        .submit_batch(kept_peer_batch(carol).op(attempt.kind()))
+        .await
+        .unwrap_err();
+    let kept = error.kept_batch().unwrap();
+    let phone = w.other_app("phone", &[Permission::ClaimsWrite]);
+    for op in [
+        ClaimOp::attempt(SETTLED, 0, [9; 16], 3600, None),
+        ClaimOp::done(
+            SETTLED,
+            1,
+            [9; 16],
+            pubky_dispatch_core::claims::Basis::Owner,
+            None,
+        )
+        .unwrap(),
+    ] {
+        w.dispatch.app_op(&phone, op.kind()).unwrap();
+    }
+    if read {
+        app.read_claim(&SETTLED).await.unwrap().unwrap();
+    }
+    let changed = change_key(w, router);
+    (app, kept, changed)
+}
+
+#[tokio::test]
+async fn test_key_change_kept_attempt_on_a_claim_kept_settled_isnt_sent_again() {
+    // `409 stale_generation` shows the batch never applied: signed again, it is a first
+    // send of a fresh attempt on a claim the app keeps SETTLED, so it goes unsent (Dispatch
+    // wire 6.8).
+    let w = World::new();
+    let router = Router::of(&w);
+    let (mut app, kept, changed) = kept_attempt_then_settled_elsewhere(&w, &router, true).await;
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        match app.receive(None).await {
+            Ok(report) => events.extend(report.events),
+            Err(_) => events.extend(app.take_events()),
+        }
+    }
+    assert!(
+        has(&events, |e| matches!(e, AppEvent::AttemptDropped { .. })),
+        "{events:?}"
+    );
+    assert!(changed.applied().iter().all(|op| op.body().generation != 2));
+    assert!(matches!(
+        app.kept_batch(kept).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Unsent,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn test_key_change_kept_attempt_on_a_claim_not_kept_settled_is_signed_again() {
+    // The app never read the claim: it keeps nothing of it, and the batch is signed again
+    // and sent, as without the refusal; the service answers for the claim.
+    let w = World::new();
+    let router = Router::of(&w);
+    let (mut app, kept, _) = kept_attempt_then_settled_elsewhere(&w, &router, false).await;
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        match app.receive(None).await {
+            Ok(report) => events.extend(report.events),
+            Err(_) => events.extend(app.take_events()),
+        }
+    }
+    assert!(
+        has(&events, |e| matches!(
+            e,
+            AppEvent::KeptBatchSignedAgain { .. }
+        )),
+        "{events:?}"
+    );
+    // Sent, and refused by the service, which holds the settled claim.
+    let status = app.kept_batch(kept).await.unwrap();
+    assert!(
+        matches!(&status, Some(crate::app::KeptBatchStatus::Dropped {
+            reason: crate::app::KeptBatchDrop::Refused { code },
+            ..
+        }) if code == ErrorCode::Conflict.as_str()),
+        "{status:?} {events:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_key_change_resend_past_the_window_drops_instead_of_signing_again() {
     let w = World::new();

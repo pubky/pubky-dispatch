@@ -830,7 +830,9 @@ pub enum AppEvent {
     /// app follows now, its bytes under a new batch ID, and is sent there with the next
     /// write (Dispatch spec 12.5 step 2, 13.5). It is still kept, and known, under the batch
     /// ID it was first kept under: this event tells nothing [`super::App::kept_batch`]
-    /// doesn't, so a crash that loses it loses no fact.
+    /// doesn't, so a crash that loses it loses no fact. Its first send may still drop it
+    /// unsent, for an attempt on a claim the app keeps as settled
+    /// ([`super::Refusal::ClaimAlreadySettled`]).
     KeptBatchSignedAgain {
         /// The batch ID it is kept under, which doesn't change.
         batch_id: [u8; 16],

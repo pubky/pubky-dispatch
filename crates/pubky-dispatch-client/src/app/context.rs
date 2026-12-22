@@ -151,7 +151,7 @@ fn pending_get(pending: &[LocalWrite], key: &[u8]) -> Option<Option<Vec<u8>>> {
 
 /// An app key's value after `pending`, the read's writes not yet committed: as
 /// [`pending_get`], for the app's own keys in `ns`.
-fn pending_app_get(pending: &[Write], ns: &str, key: &[u8]) -> Option<Option<Vec<u8>>> {
+pub(super) fn pending_app_get(pending: &[Write], ns: &str, key: &[u8]) -> Option<Option<Vec<u8>>> {
     pending.iter().rev().find_map(|write| match write {
         Write::Put {
             ns: n,

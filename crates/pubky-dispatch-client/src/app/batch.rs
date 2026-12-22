@@ -1246,6 +1246,7 @@ impl App {
             };
         match self.run_pending(id, &pending, &batch, true).await {
             Ok(submitted) => self.check_attempts_of(&batch, &submitted).await,
+            Err(AppError::Refused(Refusal::ClaimAlreadySettled { .. })) => Ok(()),
             Err(error) if refused_at(&error) == Some(RefusalPlace::Caller) => Err(error),
             Err(error) => match refused_for_good(&error) {
                 Some(code) => self.kept_batch_refused(id, &pending, code).await,
@@ -1417,6 +1418,29 @@ impl App {
         let first_send = pending.kept_ms.is_none();
         let pending = if first_send {
             self.stamp_service_time().await?;
+            // An attempt on a claim the app keeps as settled isn't sent (Dispatch wire 6.8),
+            // judged at a service time read in this call, as a kept batch's age is: the
+            // stamp's may be a day old. A read that fails leaves the batch kept and unsent,
+            // as the stamp's does. Refused, the batch ends as never sent: the caller's error
+            // for its own, reported as dropped for one kept before.
+            let kinds: Vec<&OpKind> = batch.ops().iter().map(|op| &op.body().kind).collect();
+            let mut refused = self.settled_refusal(&kinds, &[]).await?;
+            if refused.is_some() {
+                self.fresh_service_time().await?;
+                refused = self.settled_refusal(&kinds, &[]).await?;
+            }
+            if let Some(refusal) = refused {
+                let mut tx = self.tx()?;
+                if resent {
+                    self.kept_batch_dropped(id, unsent, batch, &mut tx).await?;
+                } else {
+                    self.end_dropped_holds(id, unsent, &mut tx).await?;
+                    let ended = Ended::Dropped(KeptBatchDrop::Unsent);
+                    self.end_kept_batch(id, unsent, ended, &mut tx)?;
+                }
+                self.commit(tx).await?;
+                return Err(refusal.into());
+            }
             stamped = PendingBatch {
                 kept_ms: Some(self.kept_stamp()),
                 ..pending.clone()
@@ -1890,6 +1914,7 @@ impl App {
                 // commit, as a kept batch's refusal does; no caller waits for this one.
                 let submitted = match self.run_pending(id, &renewed, &signed, true).await {
                     Ok(submitted) => submitted,
+                    Err(AppError::Refused(Refusal::ClaimAlreadySettled { .. })) => return Ok(()),
                     Err(error) if refused_at(&error) == Some(RefusalPlace::Caller) => {
                         return Err(error);
                     }
