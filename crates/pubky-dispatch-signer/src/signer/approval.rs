@@ -35,8 +35,10 @@
 //!    the app's `pubkyauth://` URL, and show the user the App ID, the scopes, the Dispatch
 //!    permissions, the capabilities and each grant path with what it is for (Dispatch spec
 //!    12.1 step 1). A refusal ends the approval.
-//! 2. **Declines.** The user may decline any of [`AppReview::grant_paths`], the paths a
-//!    protocol added to the grant that the app asks for. [`AppReview::decline`] takes the
+//! 2. **Declines.** The user may decline any of [`AppReview::grant_paths`], the paths the app
+//!    asks for beside its own record and backup folder: those a protocol added, and those the
+//!    app asks for itself, which have no [`AskedPath::purpose`]. No approval needs a decline:
+//!    a host may offer the request as a whole. [`AppReview::decline`] takes the
 //!    whole set the user declines and says at once whether the protocols allow it, with the
 //!    rule's reason when they don't, such as two paths that go only together. The
 //!    certificate, its scopes and keys are the same whatever is declined (Dispatch spec 3.4).
@@ -101,7 +103,7 @@
 
 use pubky_dispatch_core::records::{
     AppCert, AppCertBody, AppRequest, AppRequestStep, Approval, ApprovalClaim, Approve,
-    AuthRequest, ListedApp, SignerView, check_app_request,
+    AuthRequest, ListedApp, PathAccess, SignerView, check_app_request, check_caps,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -109,8 +111,21 @@ use pubky_dispatch_core::sig::SignedDoc;
 use super::Signer;
 use super::renewal::{Answering, CertChange, clock_agrees};
 use crate::error::{Refusal, Result, SignerError};
-use crate::protocol::{GrantPath, Protocols};
+use crate::protocol::Protocols;
 use crate::state::PendingClaim;
+
+/// A path an app asks for beside its own record and backup folder, which the user may decline
+/// (Dispatch spec 3.4, Dispatch wire 3.9 step 3). Show it as it is, with its access.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AskedPath {
+    /// The path: a folder and everything in it when it ends in `/`, one file otherwise.
+    pub path: String,
+    /// What the app may do there.
+    pub access: PathAccess,
+    /// What the path is for, in the words of the protocol that added it. `None` for a path the
+    /// app asks for itself: no protocol says what it is for, and the user is told so.
+    pub purpose: Option<String>,
+}
 
 /// An app request, checked, with what the user is shown before approving it (Dispatch spec
 /// 12.1 step 1, Dispatch wire 3.9).
@@ -133,9 +148,9 @@ pub struct AppReview {
     /// the user. Never the capabilities to grant: those are [`ApprovedRequest::caps`], which
     /// leave out the paths the user declined.
     pub asked_caps: String,
-    /// The paths the protocols added to the app's grant that the app asks for, with what each
-    /// is for: the ones the user may decline ([`AppReview::decline`]).
-    pub grant_paths: Vec<GrantPath>,
+    /// Every path the app asks for beside its own record and backup folder, in the order it
+    /// names them: the ones the user may decline ([`AppReview::decline`]).
+    pub grant_paths: Vec<AskedPath>,
     /// The App ID is listed already, with exactly the keys this request names: approving it
     /// renews the app's certificate with the scopes asked for (Dispatch wire 3.9 step 5, 3.8).
     pub renews: bool,
@@ -165,7 +180,7 @@ pub struct ApprovalConsent {
     permissions: Vec<String>,
     keyed: Vec<String>,
     asked_caps: String,
-    grant_paths: Vec<GrantPath>,
+    grant_paths: Vec<AskedPath>,
     renews: bool,
     // Always written, `null` for a first approval, and required when read, so the consent
     // reads back in any format and one without it is refused.
@@ -231,8 +246,8 @@ impl AppReview {
 
     /// Set the paths the user declines to `paths`, in place of any set before, checked at
     /// once (Dispatch spec 3.4, Dispatch wire 3.9): each must be one of
-    /// [`AppReview::grant_paths`], and the paths left must pass each protocol's rule on its
-    /// grant paths. An empty set declines none. On a refusal the set stays as it was, so a
+    /// [`AppReview::grant_paths`], and those left that a protocol added must pass its rule on
+    /// its grant paths. An empty set declines none. On a refusal the set stays as it was, so a
     /// host can try a set to learn whether it is allowed. [`Signer::approve`] grants the
     /// capabilities asked for less these paths, and issues the certificate as asked.
     ///
@@ -258,7 +273,7 @@ impl AppReview {
                 declined.push((*path).to_owned());
             }
         }
-        let left: Vec<&str> = asked_paths(&self.shown.asked_caps)
+        let left: Vec<&str> = added_paths(&self.shown.grant_paths)
             .filter(|path| !declined.iter().any(|d| d == path))
             .collect();
         let body = self.request.body();
@@ -279,7 +294,7 @@ impl AppReview {
             .asked_caps
             .split(',')
             .filter(|cap| {
-                let path = cap.strip_suffix(":rw").unwrap_or(cap);
+                let path = cap.rsplit_once(':').map_or(*cap, |(path, _)| path);
                 !self.shown.declined.iter().any(|d| d == path)
             })
             .collect::<Vec<_>>()
@@ -287,10 +302,13 @@ impl AppReview {
     }
 }
 
-/// The paths `caps` names, each `path:rw` joined by `,` (Dispatch wire 3.9 step 3).
-fn asked_paths(caps: &str) -> impl Iterator<Item = &str> {
-    caps.split(',')
-        .map(|cap| cap.strip_suffix(":rw").unwrap_or(cap))
+/// Those of `paths` that a protocol added, which its own rule judges. A path the app asks for
+/// itself has no rule beside the Dispatch's.
+fn added_paths(paths: &[AskedPath]) -> impl Iterator<Item = &str> {
+    paths
+        .iter()
+        .filter(|path| path.purpose.is_some())
+        .map(|path| path.path.as_str())
 }
 
 /// An approval ready for the host to send: the companion claim to deliver to the auth
@@ -330,11 +348,11 @@ impl Signer {
     /// Check an app request and the auth request it travels with, in the order of Dispatch wire
     /// 3.9: the request verifies, its scopes follow the scope rule and are owned by registered
     /// protocols, whose own rules they pass (step 1); it binds the auth request (step 2); the
-    /// capabilities are exactly the app's own paths and the paths its protocols add (step 3);
+    /// capabilities name the app's record and only paths an app may ask for (step 3);
     /// the App ID was never revoked or removed (step 4), isn't listed, or is listed with
     /// exactly the keys the request names, which makes it a renewal ([`AppReview::renews`],
-    /// step 5), and a new App ID fits the app limit (step 6). The grant paths it asks for
-    /// pass their protocols' rules, and the review declines none of them.
+    /// step 5), and a new App ID fits the app limit (step 6). The paths a protocol added pass
+    /// its rule on them, and the review declines none of the paths asked for.
     ///
     /// # Errors
     ///
@@ -350,8 +368,7 @@ impl Signer {
         })?;
         let body = verified.body();
         let terms = self.env.protocols.terms(&body.scopes)?;
-        let grant_paths = self.env.protocols.grant_paths(&body.app_id, &body.scopes)?;
-        let extra: Vec<&str> = grant_paths.iter().map(|p| p.path.as_str()).collect();
+        let added = self.env.protocols.grant_paths(&body.app_id, &body.scopes)?;
         let doc = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
         let listed = self
             .state
@@ -368,7 +385,6 @@ impl Signer {
             identity: &doc,
             listed: &listed,
             app_limit: self.service()?.limits.app_limit,
-            extra_paths: &extra,
             knows_scope: &knows,
         };
         let (request, approve) =
@@ -377,12 +393,21 @@ impl Signer {
                 reason: refused.error.to_string(),
             })?;
         let body = request.body();
-        let asked: Vec<&str> = asked_paths(&body.caps).collect();
-        let grant_paths: Vec<GrantPath> = grant_paths
+        // A protocol adds its paths for reading and writing: one asked for read only is the
+        // app's own choice (Dispatch wire 3.9 step 3).
+        let grant_paths: Vec<AskedPath> = check_caps(&body.caps, &body.app_id)?
             .into_iter()
-            .filter(|p| asked.contains(&p.path.as_str()))
+            .map(|(path, access)| AskedPath {
+                path: path.to_owned(),
+                access,
+                purpose: added
+                    .iter()
+                    .find(|p| p.path == path && access == PathAccess::ReadWrite)
+                    .map(|p| p.purpose.clone()),
+            })
             .collect();
         let protocols = self.env.protocols.clone();
+        let asked: Vec<&str> = added_paths(&grant_paths).collect();
         protocols.check_grant_paths(&body.app_id, &body.scopes, &asked)?;
         let renews = approve == Approve::Renew;
         let shown = ApprovalConsent {

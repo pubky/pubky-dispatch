@@ -11,8 +11,8 @@ use pubky_dispatch_core::export::MAX_CHUNK_OVERHEAD;
 use pubky_dispatch_core::json::MAX_INT;
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey, ReceiveKey};
 use pubky_dispatch_core::records::{
-    AppCert, AppCertBody, MAX_CERT_BODY_BYTES, MAX_CERT_LIFETIME_MS, MAX_HANDOVER_ENVELOPES,
-    MAX_RECEIVE_KEY_BODY_BYTES, ReceiveKeyBody, ReceiveKeyRecord, SuiteKey,
+    AppCert, AppCertBody, MAX_CAPS, MAX_CERT_BODY_BYTES, MAX_CERT_LIFETIME_MS, MAX_GRANT_PATH,
+    MAX_HANDOVER_ENVELOPES, MAX_RECEIVE_KEY_BODY_BYTES, ReceiveKeyBody, ReceiveKeyRecord, SuiteKey,
 };
 use pubky_dispatch_core::scopes::{MAX_SCOPE_PART, MAX_SCOPES, Permission};
 use pubky_dispatch_core::sig::SignedDoc;
@@ -313,5 +313,15 @@ fn test_spec_bounds_size_caps() {
         table_row("| `max_receive_key_body_bytes` | "),
         MAX_RECEIVE_KEY_BODY_BYTES,
         "Dispatch wire 9.2"
+    );
+}
+
+/// The bounds on what an app request asks for (Dispatch wire 3.9 step 3).
+#[test]
+fn test_spec_bounds_app_request_caps() {
+    assert_eq!(stated("`caps` holds at most "), MAX_CAPS);
+    assert_eq!(
+        stated("starts with `/pub/` or `/priv/`, is at most "),
+        MAX_GRANT_PATH
     );
 }

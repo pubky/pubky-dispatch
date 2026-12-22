@@ -19,7 +19,7 @@ use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault};
 use pubky_dispatch_client::{ClientError, StoreError};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::{AppRequestStep, IDENTITY_PATH, IdentityDoc};
+use pubky_dispatch_core::records::{AppRequestStep, IDENTITY_PATH, IdentityDoc, app_record_path};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
     Alert, ApprovalOutcome, ApprovedRequest, GrantOutcome, Protocols, ReceivingApp, Refusal,
@@ -513,6 +513,40 @@ async fn test_link_approval_accepted_again_continues_with_the_new_consent() {
     let grants = rig.host.grants.lock().unwrap().clone();
     let caps = rig.app.auth.caps.split(',').next().unwrap().to_owned();
     assert_eq!(grants, [(rig.link.clone(), caps)]);
+    rig.joins().await;
+}
+
+#[tokio::test]
+async fn test_link_approval_resumed_grants_the_paths_the_user_approved() {
+    let id = App::new(&["notes"], None, [9; 32]).keys.app_id_bytes();
+    let record = format!("{}:rw", app_record_path(&id));
+    let caps = |files: &str| {
+        format!("/pub/social/profile.json:rw,{record}{files},/priv/social/old.json:r")
+    };
+    let asked = caps(",/pub/social/files/:rw");
+    let (rig, mut signer) = Rig::with(App::new(&["notes"], Some(asked), [9; 32])).await;
+    // The paths travel in the link's own capabilities, and the review shows each of them.
+    let mut review = signer.review_link(&rig.link).unwrap();
+    let shown: Vec<_> = review.grant_paths.iter().map(|p| p.path.clone()).collect();
+    assert_eq!(
+        shown,
+        [
+            "/pub/social/profile.json",
+            "/pub/social/files/",
+            "/priv/social/old.json"
+        ]
+    );
+    review.decline(&["/pub/social/files/"]).unwrap();
+    rig.no_publication();
+    let outcome = signer.approve_link(review, &rig.host).await.unwrap();
+    assert_eq!(outcome, ApprovalOutcome::Pending);
+    assert_eq!(rig.host.granted(), 0);
+    let mut signer = rig.restart(signer).await;
+    assert_eq!(rig.resume(&mut signer).await, [ApprovalOutcome::Completed]);
+    assert_eq!(
+        *rig.host.grants.lock().unwrap(),
+        [(rig.link.clone(), caps(""))]
+    );
     rig.joins().await;
 }
 

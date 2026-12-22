@@ -25,6 +25,17 @@ pub const IDENTITY_PATH: &str = "/pub/pubky-dispatch/v1/identity.json";
 /// grant may cover (Dispatch wire 3.13).
 pub const SIGNER_BACKUP_PATH: &str = "/priv/pubky-dispatch/v1/signer-backup.json";
 
+/// The Dispatch's own Homeserver folders, without their last `/`. `identity.json`, the signer's
+/// backup and every app's record and backups lie in them (Dispatch spec 3.4, 4.1).
+const DISPATCH_FOLDERS: [&str; 2] = ["/pub/pubky-dispatch", "/priv/pubky-dispatch"];
+
+/// The most capabilities an app request names (Dispatch wire 3.9 step 3).
+pub const MAX_CAPS: usize = 32;
+
+/// The longest path of a grant beside the app's own two, in characters (Dispatch wire 3.9
+/// step 3).
+pub const MAX_GRANT_PATH: usize = 255;
+
 /// The members of an app request, which refuses any other (Dispatch wire 1.1, 3.9).
 const APP_REQUEST_MEMBERS: [&str; 10] = [
     "v",
@@ -62,7 +73,8 @@ pub struct AuthRequest {
     pub client_id: String,
     /// The client key (`cpk`), which the Pubky grant is bound to.
     pub client_key: [u8; 32],
-    /// The capabilities, exactly as the auth request carries them.
+    /// The capabilities, exactly as the auth request carries them: the app's record, its backup
+    /// folder if it keeps one, and any further path it asks for, as [`check_caps`] allows.
     pub caps: String,
     /// The auth request's 32-byte secret.
     pub secret: [u8; 32],
@@ -168,7 +180,8 @@ pub struct AppRequest {
 }
 
 impl AppRequest {
-    /// Sign a request with the app's signing key.
+    /// Sign a request with the app's signing key. Its capabilities pass [`check_caps`], as the
+    /// signer checks them, so an app learns here that a path it asks for would be refused.
     ///
     /// # Errors
     ///
@@ -179,6 +192,7 @@ impl AppRequest {
             return invalid("Dispatch wire 3.9: signing_key isn't the app's");
         }
         body.check()?;
+        check_caps(&body.caps, &body.app_id)?;
         let signed = keys.sign_doc(labels::sig::APP_REQUEST, &[], body.to_json()?);
         let hash = signed.doc_hash()?;
         Ok(Self { body, signed, hash })
@@ -236,44 +250,101 @@ impl AppRequest {
     }
 }
 
+/// What an app may do at a path of its grant (Dispatch spec 3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PathAccess {
+    /// Read only: `path:r`.
+    #[serde(rename = "r")]
+    Read,
+    /// Read and write: `path:rw`.
+    #[serde(rename = "rw")]
+    ReadWrite,
+}
+
 /// Whether `path`, a capability's path, covers `target`: it is that path, or a folder it lies
-/// in.
-fn covers(path: &str, target: &str) -> bool {
+/// in, as the Homeserver reads a capability (Dispatch wire 3.9 step 3).
+pub fn path_covers(path: &str, target: &str) -> bool {
     path == target || (path.ends_with('/') && target.starts_with(path))
 }
 
-/// Step 3 of Dispatch wire 3.9: `caps` names exactly the app's own paths, each `path:rw`,
-/// joined by `,`, each once. Its record always; its backup folder optionally; and the paths
-/// `extra_paths` its protocol adds for it. No path may cover `identity.json` or the signer's
-/// backup.
+/// The rules of Dispatch wire 3.9 step 3 on one path of a grant beside the app's record and
+/// backup folder, whether a protocol adds it or the app asks for it itself.
+///
+/// # Errors
+///
+/// The rule the path breaks, in words that never repeat the path.
+pub fn check_grant_path(path: &str) -> std::result::Result<(), &'static str> {
+    if !path.starts_with("/pub/") && !path.starts_with("/priv/") {
+        return Err("a path outside /pub/ and /priv/");
+    }
+    if path.len() > MAX_GRANT_PATH {
+        return Err("a path longer than 255 characters");
+    }
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b':' | b'\\'))
+    {
+        return Err("a path with a character it can't hold");
+    }
+    if path.contains("//") || path.split('/').any(|part| matches!(part, "." | "..")) {
+        return Err("a path with an empty, '.' or '..' segment");
+    }
+    // The Dispatch's folder itself, whatever lies in it, and every folder it lies in: so no
+    // grant covers identity.json, the signer's backup or another app's files.
+    if DISPATCH_FOLDERS.iter().any(|folder| {
+        path_covers(path, folder)
+            || path
+                .strip_prefix(folder)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }) {
+        return Err("a path that lies in or covers the Dispatch's own folders");
+    }
+    Ok(())
+}
+
+/// Step 3 of Dispatch wire 3.9, which the app and the signer both apply: `caps` names the
+/// app's record, read and write; its backup folder, optionally, the same way; and further
+/// paths, each read and write or read only, that pass [`check_grant_path`]. No path is named
+/// twice and none covers another, so a path the user declines is off the grant.
+///
+/// Gives the further paths with their access, in the order `caps` names them. Which of them a
+/// protocol adds, and that protocol's rule on them, is the signer's to know.
 ///
 /// # Errors
 ///
 /// [`crate::Error::Invalid`] naming the rule that fails. The message never repeats a path.
-pub fn check_caps(caps: &str, app_id: &[u8; 16], extra_paths: &[&str]) -> Result<()> {
+pub fn check_caps<'a>(caps: &'a str, app_id: &[u8; 16]) -> Result<Vec<(&'a str, PathAccess)>> {
+    let refuse = |rule: &str| Error::Invalid(format!("Dispatch wire 3.9 step 3: {rule}"));
     let (record, backup) = (app_record_path(app_id), app_backup_path(app_id));
     let mut seen: Vec<&str> = Vec::new();
+    let mut further = Vec::new();
     for cap in caps.split(',') {
-        let Some(path) = cap.strip_suffix(":rw") else {
-            return invalid("Dispatch wire 3.9 step 3: a capability that isn't path:rw");
+        let (path, access) = match cap.rsplit_once(':') {
+            Some((path, "rw")) => (path, PathAccess::ReadWrite),
+            Some((path, "r")) => (path, PathAccess::Read),
+            _ => return Err(refuse("a capability that isn't path:rw or path:r")),
         };
-        if seen.contains(&path) {
-            return invalid("Dispatch wire 3.9 step 3: a path named twice");
+        if seen.len() == MAX_CAPS {
+            return Err(refuse("more than 32 capabilities"));
         }
-        if covers(path, IDENTITY_PATH) || covers(path, SIGNER_BACKUP_PATH) {
-            return invalid(
-                "Dispatch wire 3.9 step 3: a path that covers identity.json or the signer's backup",
-            );
+        if seen
+            .iter()
+            .any(|other| path_covers(other, path) || path_covers(path, other))
+        {
+            return Err(refuse("a path named twice, or one that covers another"));
         }
-        if path != record && path != backup && !extra_paths.contains(&path) {
-            return invalid("Dispatch wire 3.9 step 3: a path that isn't one of the app's own");
+        if path != record && path != backup {
+            check_grant_path(path).map_err(refuse)?;
+            further.push((path, access));
+        } else if access != PathAccess::ReadWrite {
+            return Err(refuse("the app's record or backup folder not as path:rw"));
         }
         seen.push(path);
     }
     if !seen.contains(&record.as_str()) {
-        return invalid("Dispatch wire 3.9 step 3: caps doesn't name the app's record");
+        return Err(refuse("caps doesn't name the app's record"));
     }
-    Ok(())
+    Ok(further)
 }
 
 /// What the signer holds to check an app request, for steps 1 and 3 to 6 of Dispatch wire 3.9.
@@ -286,8 +357,6 @@ pub struct SignerView<'a> {
     pub listed: &'a [AppCert],
     /// The app limit the Dispatch announced.
     pub app_limit: u64,
-    /// The paths the app's protocol adds to its own, which the user allows for it.
-    pub extra_paths: &'a [&'a str],
     /// Whether the signer knows a scope, by its protocol's names.
     pub knows_scope: &'a dyn Fn(&str) -> bool,
 }
@@ -310,7 +379,7 @@ pub enum AppRequestStep {
     Request,
     /// Step 2: the request doesn't bind the auth request it travels with.
     AuthBinding,
-    /// Step 3: the capabilities aren't exactly the app's own paths.
+    /// Step 3: the capabilities leave out the app's record, or name a path an app can't have.
     Capabilities,
     /// Step 4: the App ID was revoked, departed or removed.
     RemovedApp,
@@ -386,7 +455,7 @@ pub fn check_app_request(
             "the request doesn't bind the auth request",
         ));
     }
-    check_caps(&body.caps, &body.app_id, view.extra_paths).map_err(|error| AppRequestRefused {
+    check_caps(&body.caps, &body.app_id).map_err(|error| AppRequestRefused {
         step: Step::Capabilities,
         error,
     })?;
@@ -479,7 +548,6 @@ mod tests {
             identity,
             listed: &listed,
             app_limit: limit,
-            extra_paths: &[],
             knows_scope: &knows,
         };
         check_app_request(signed, auth, &view).map(|(_, a)| a)
@@ -593,29 +661,136 @@ mod tests {
         assert_eq!(step(check(r.signed(), &auth(), &doc(false), &[], 0)), "6");
     }
 
-    #[test]
-    fn test_app_request_caps_rule() {
+    /// Every `caps` that step 3 refuses for the app of these tests, each breaking one rule.
+    fn refused_caps() -> Vec<String> {
         let id = app().app_id_bytes();
-        let (record, backup) = (app_record_path(&id), app_backup_path(&id));
-        let extra = "/pub/sample/profile.json";
-        check_caps(&format!("{record}:rw"), &id, &[]).unwrap();
-        check_caps(&format!("{backup}:rw,{record}:rw"), &id, &[]).unwrap();
-        check_caps(&format!("{record}:rw,{extra}:rw"), &id, &[extra]).unwrap();
-        for caps in [
-            format!("{record}:rw,{extra}:rw"),
-            format!("{record}:rw,/pub/pubky-dispatch/:rw"),
-            format!("{record}:rw,/:rw"),
-            format!("{record}:rw,{IDENTITY_PATH}:rw"),
-            format!("{record}:rw,{record}:rw"),
-            format!("{record}:r"),
+        let record = format!("{}:rw", app_record_path(&id));
+        let backup = app_backup_path(&id);
+        let other = other_app().app_id_bytes();
+        let mut refused = vec![
+            // No record, or one of the app's own two not read and write.
+            String::new(),
             format!("{backup}:rw"),
-            format!("{}:rw", app_record_path(&other_app().app_id_bytes())),
+            "/pub/sample/profile.json:rw".into(),
+            format!("{}:rw", app_record_path(&other)),
+            format!("{}:r", app_record_path(&id)),
+            format!("{record},{backup}:r"),
+            // Not a list of `path:rw` or `path:r`.
+            format!("{record},"),
+            format!("{record}, /pub/sample/a:rw"),
+        ];
+        for further in [
+            "/pub/sample/a",
+            "/pub/sample/a:",
+            "/pub/sample/a:w",
+            "/pub/sample/a:wr",
+            "/pub/sample/a:rwe",
+            "/pub/sample/a:RW",
+            // A path named twice, or covered.
+            "/pub/sample/a:rw,/pub/sample/a:rw",
+            "/pub/sample/a:rw,/pub/sample/a:r",
+            "/pub/sample/:r,/pub/sample/a:rw",
+            "/pub/sample/a/b:rw,/pub/sample/a/:rw",
         ] {
-            let error = check_caps(&caps, &id, &[]).unwrap_err().to_string();
-            assert!(error.contains("step 3"), "{caps}: {error}");
+            refused.push(format!("{record},{further}"));
         }
-        // A protocol path that covers identity.json is refused all the same.
-        assert!(check_caps(&format!("{record}:rw,/pub/:rw"), &id, &["/pub/"]).is_err());
+        let long = format!("/pub/{}", "a".repeat(MAX_GRANT_PATH - 4));
+        for path in [
+            // The Dispatch's own folders: what lies in them, the folders and what covers them.
+            IDENTITY_PATH,
+            SIGNER_BACKUP_PATH,
+            &app_record_path(&other),
+            &app_backup_path(&other),
+            &format!("{backup}one.json"),
+            backup.trim_end_matches('/'),
+            "/pub/pubky-dispatch/v1/apps/",
+            "/pub/pubky-dispatch/v2/a.json",
+            "/priv/pubky-dispatch/v1/",
+            "/pub/pubky-dispatch/",
+            "/priv/pubky-dispatch/",
+            "/pub/pubky-dispatch",
+            "/priv/pubky-dispatch",
+            "/pub/",
+            "/priv/",
+            "/",
+            // Not a path the Homeserver keeps files at, or not written its one way.
+            "",
+            "/pub",
+            "pub/sample/a",
+            "/other/a",
+            "/pub/sample//a",
+            "/pub//pubky-dispatch/v1/identity.json",
+            "/pub/./pubky-dispatch/v1/identity.json",
+            "/pub/sample/../pubky-dispatch/v1/identity.json",
+            "/pub/sample/..",
+            "/pub/sample/a b",
+            "/pub/sample/a:rw",
+            "/pub/sample/a\\b",
+            "/pub/sample/a\n",
+            "/pub/sample/\u{e9}",
+            "/pub/sample/\u{202e}a",
+            &long,
+        ] {
+            for access in ["r", "rw"] {
+                refused.push(format!("{record},{path}:{access}"));
+            }
+        }
+        refused
+    }
+
+    #[test]
+    fn test_app_request_caps_name_the_apps_own_paths_and_further_ones() {
+        let id = app().app_id_bytes();
+        let record = format!("{}:rw", app_record_path(&id));
+        let backup = format!("{}:rw", app_backup_path(&id));
+        assert_eq!(check_caps(&record, &id).unwrap(), []);
+        assert_eq!(check_caps(&format!("{backup},{record}"), &id).unwrap(), []);
+        // The further paths come back with their access, in the order named.
+        let caps = format!(
+            "/pub/sample/:rw,{record},/priv/sample/moved.json:r,{backup},/pub/sample.v1/a%2F:rw"
+        );
+        assert_eq!(
+            check_caps(&caps, &id).unwrap(),
+            [
+                ("/pub/sample/", PathAccess::ReadWrite),
+                ("/priv/sample/moved.json", PathAccess::Read),
+                ("/pub/sample.v1/a%2F", PathAccess::ReadWrite),
+            ]
+        );
+        // Names that only start alike cover nothing of each other, or of the Dispatch's.
+        for paths in [
+            "/pub/pubky-dispatch.v1/:rw,/pub/pubky-dispatch-notes:rw,/priv/pubky-dispatc:rw",
+            "/pub/sample/a:rw,/pub/sample/ab:rw,/pub/sample/a/:rw,/priv/sample/a:r",
+        ] {
+            check_caps(&format!("{record},{paths}"), &id).unwrap();
+        }
+        // Both bounds, at their last allowed value.
+        let longest = format!("/pub/{}", "a".repeat(MAX_GRANT_PATH - 5));
+        check_caps(&format!("{record},{longest}:rw"), &id).unwrap();
+        let most: Vec<String> = (1..MAX_CAPS).map(|i| format!("/pub/a/{i}:r")).collect();
+        let most = format!("{record},{}", most.join(","));
+        assert_eq!(check_caps(&most, &id).unwrap().len(), MAX_CAPS - 1);
+        assert!(check_caps(&format!("{most},/pub/b:r"), &id).is_err());
+    }
+
+    #[test]
+    fn test_app_request_caps_refusals_on_both_sides() {
+        for caps in refused_caps() {
+            let mut auth = auth();
+            auth.caps = caps.clone();
+            // The app can't sign such a request.
+            let body = AppRequestBody::new(&app(), vec!["scope-a".into()], &auth);
+            let error = AppRequest::sign(&app(), body.clone()).unwrap_err();
+            assert!(error.to_string().contains("step 3"), "{caps}: {error}");
+            // The signer refuses one from an app that signed it all the same.
+            let label = labels::sig::APP_REQUEST;
+            let signed = app().sign_doc(label, &[], body.to_json().unwrap());
+            assert!(AppRequest::verify(&signed).unwrap().binds(&auth));
+            for listed in [false, true] {
+                let refused = check(&signed, &auth, &doc(listed), &[], 32);
+                assert_eq!(step(refused), "3", "{caps}");
+            }
+        }
     }
 
     #[test]

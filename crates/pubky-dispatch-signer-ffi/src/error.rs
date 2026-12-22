@@ -601,7 +601,8 @@ failure_kinds! {
         /// Step 2: the request doesn't bind the auth request it travels with (Dispatch wire
         /// 3.9).
         AuthBinding,
-        /// Step 3: the capabilities aren't exactly the app's own paths (Dispatch wire 3.9).
+        /// Step 3: the capabilities leave out the app's record, or name a path an app can't
+        /// have (Dispatch wire 3.9).
         Capabilities,
         /// Step 4: the App ID was revoked, departed or removed, for good (Dispatch wire 3.9).
         RemovedApp,
