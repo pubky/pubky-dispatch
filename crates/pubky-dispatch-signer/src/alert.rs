@@ -80,6 +80,10 @@ impl FirstEnrollmentStop {
                 code: ErrorCode::RateLimited,
                 ..
             } => None,
+            // Before a service key is pinned the service's own `503 unavailable`, its answer
+            // to every request while it has no trusted time (Dispatch wire 7.3), can't be
+            // told from an intermediary's: like a lost connection, both are asked again.
+            ClientError::BadServiceSignature { status: 500.. } => None,
             ClientError::BadServiceSignature { .. }
             | ClientError::InvalidResponse(_)
             | ClientError::BodyUnread { .. }

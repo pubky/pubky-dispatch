@@ -862,8 +862,12 @@ mod tests {
             db.store().clone(),
             Arc::new(FileKeyStore::open(dir).expect("keys")),
             MarkStore::open(dir).expect("marks"),
+            // No time source runs here, so the wall clock is taken as trusted.
             Arc::new(time::TrustedTime::new(
-                Default::default(),
+                time::TrustedTimeConfig {
+                    required: false,
+                    ..Default::default()
+                },
                 Arc::new(time::SystemClock),
             )),
             Default::default(),

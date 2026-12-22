@@ -949,7 +949,7 @@ async fn test_key_recovery_rule_1_needs_a_serving_account() {
             }),
             "account error" => world.dispatch.fail_next(DispatchFault::Error {
                 path: "/account".into(),
-                code: ErrorCode::Unavailable,
+                code: ErrorCode::RateLimited,
                 current: serde_json::Value::Null,
             }),
             _ => world.dispatch.fail_next(DispatchFault::Error {
@@ -964,6 +964,59 @@ async fn test_key_recovery_rule_1_needs_a_serving_account() {
             refused(KeyRecoveryStop::NotServing),
             "{case}"
         );
+    }
+}
+
+/// Whether `error` is the service's `503 unavailable`, as it answers without trusted time:
+/// checked, or unchecked where the call has no service key yet.
+fn unavailable_for_now(error: &SignerError) -> bool {
+    dispatch_error(error, |error| {
+        error.code() == Some(ErrorCode::Unavailable)
+            || matches!(error, ClientError::BadServiceSignature { status: 503 })
+    })
+}
+
+#[tokio::test]
+async fn test_key_recovery_service_unavailable_is_asked_again_not_lost() {
+    // The service answers `503 unavailable` for a while, as without trusted time: the survey
+    // of a recovery, and that of a provider loss, answer that error and never that the
+    // account isn't served, which can lead the user to declare the provider lost (Dispatch
+    // wire 7.3). The next call goes on.
+    for path in ["/account", "/apps"] {
+        let world = World::new();
+        let (first, _) = world.enrolled().await;
+        drop(first);
+        world
+            .homeserver
+            .files
+            .lock()
+            .unwrap()
+            .remove(SIGNER_BACKUP_PATH);
+        let fault = || DispatchFault::Error {
+            path: path.into(),
+            code: ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        };
+        let store = Arc::new(MemoryStore::new());
+        world.dispatch.fail_next(fault());
+        let error = survey(&world, &store).await.unwrap_err();
+        assert!(unavailable_for_now(&error), "{path}: {error:?}");
+        survey(&world, &store).await.unwrap();
+        // The service the copy names is read first, then the one the user picks: here the
+        // same one, whose second read fails.
+        let loss = || {
+            Signer::survey_provider_loss_with_key(
+                world.env(store.clone()),
+                world.keyring(),
+                DISPATCH_ORIGIN,
+            )
+        };
+        let shown = loss().await.unwrap();
+        world.dispatch.fail_next(fault());
+        world.dispatch.fail_next(fault());
+        let error = loss().await.unwrap_err();
+        assert!(unavailable_for_now(&error), "{path}: {error:?}");
+        assert_eq!(loss().await.unwrap(), shown);
     }
 }
 
@@ -1517,10 +1570,7 @@ async fn test_key_recovery_at_a_rotated_enrollment_key_keeps_an_unfinished_surve
         code: ErrorCode::Unavailable,
         current: serde_json::Value::Null,
     });
-    assert_eq!(
-        signer.resume().await.unwrap_err(),
-        refused(KeyRecoveryStop::NotServing)
-    );
+    assert!(unavailable_for_now(&signer.resume().await.unwrap_err()));
     assert!(
         store.get(&ns, b"flow").unwrap().as_ref() == Some(&pending),
         "unresolved enrollment was discarded when the original account could not complete its survey"
@@ -2745,12 +2795,11 @@ async fn test_key_recovery_over_unusable_records_keeps_their_revocations() {
         code: ErrorCode::Unavailable,
         current: serde_json::Value::Null,
     });
-    assert_eq!(
+    let error =
         Signer::restore_over_unusable(world.env(memory.clone()), world.keyring(), confirm())
             .await
-            .unwrap_err(),
-        refused(KeyRecoveryStop::NotServing)
-    );
+            .unwrap_err();
+    assert!(unavailable_for_now(&error), "{error:?}");
     assert_eq!(survey(&world, &memory).await.unwrap(), shown);
     let mut signer = Signer::restore_over_unusable(world.env(memory), world.keyring(), confirm())
         .await
@@ -3630,6 +3679,27 @@ async fn test_key_recovery_pending_answers_its_own_service_failing_for_now() {
             });
         },
         |error| dispatch_error(error, |error| matches!(error, ClientError::Transport(_))),
+        || {},
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_key_recovery_pending_waits_for_its_own_service_unavailable() {
+    // The service answers `GET /apps` with `503 unavailable`, as without trusted time: the
+    // recovery is kept, as when that service isn't reached, and the backup is taken once it
+    // answers (Dispatch wire 7.3).
+    let world = World::new();
+    answered_then_taken(
+        &world,
+        || {
+            world.dispatch.fail_next(DispatchFault::Error {
+                path: "/apps".into(),
+                code: ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+        },
+        unavailable_for_now,
         || {},
     )
     .await;

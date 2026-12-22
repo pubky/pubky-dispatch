@@ -56,6 +56,7 @@ use pubky_dispatch_client::ClientError;
 use pubky_dispatch_client::client::answers::AppsAnswer;
 use pubky_dispatch_client::store::OwnedStoreHandle;
 use pubky_dispatch_core::enc::{hash, lp, random_bytes, u64be};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{
     AccountAssociation, AccountObservation, AppCert, AppRecord, CLOCK_TOLERANCE_MS, Enrollment,
     EnrollmentAnswer, EnrollmentBody, IDENTITY_PATH, IdentityBody, IdentityDoc, IdentityPolicy,
@@ -427,6 +428,19 @@ fn stop(stop: KeyRecoveryStop) -> SignerError {
     Refusal::KeyRecovery(stop).into()
 }
 
+/// Whether the service gave no answer about the account for now: it wasn't reached, or it
+/// answered `503 unavailable`, as it answers every request while it has no trusted time
+/// (Dispatch wire 7.3, 7.6). A server error no pinned key signed is the same: before a key is
+/// pinned the service's own can't be told from an intermediary's. The same call is made
+/// again; it is never [`KeyRecoveryStop::NotServing`], which can lead the user to declare the
+/// provider lost.
+fn no_answer_for_now(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Transport(_) | ClientError::BadServiceSignature { status: 500.. }
+    ) || error.code() == Some(ErrorCode::Unavailable)
+}
+
 impl Signer {
     /// Survey a recovery with the identity key alone, in place (Dispatch spec 12.8): when the
     /// restore from the backup refuses ([`Refusal::NoBackup`], [`Refusal::UnreadableBackup`],
@@ -502,10 +516,11 @@ impl Signer {
     /// the service named by the newest copy no longer serves the account
     /// ([`KeyRecoveryStop::NotServing`]).
     ///
-    /// If the survey cannot reach the service named by the copy, it returns a transport
-    /// error in [`SignerError::Dispatch`]. A temporary outage and an unreachable former
-    /// service give the same error. Offer to retry there, or let the user supply the current
-    /// origin if they know the account moved.
+    /// If the service named by the copy can't be reached, or answers `503 unavailable` or a
+    /// server error that can't be checked, the survey returns that error in
+    /// [`SignerError::Dispatch`]. A temporary outage and an unreachable former service give
+    /// the same error. Offer to retry there, or let the user supply the current origin if
+    /// they know the account moved.
     ///
     /// The supplied service's copy must verify and name `origin` and the key that signed
     /// its answers. No copy the install reads may be newer. The survey identifies the
@@ -935,7 +950,7 @@ impl Signer {
         let answer = match read {
             Ok(answer) => answer,
             Err(SignerError::Dispatch(error))
-                if held == Held::Unusable && !matches!(error, ClientError::Transport(_)) =>
+                if held == Held::Unusable && !no_answer_for_now(&error) =>
             {
                 return Err(stop(KeyRecoveryStop::NotServing));
             }
@@ -1143,7 +1158,7 @@ impl Signer {
             .await
         {
             Ok(observation) => observation,
-            Err(error @ ClientError::Transport(_)) => return Err(error.into()),
+            Err(error) if no_answer_for_now(&error) => return Err(error.into()),
             Err(_) => return Err(stop(KeyRecoveryStop::NotServing)),
         };
         let body = observation.body();
@@ -1173,7 +1188,7 @@ impl Signer {
             .await
         {
             Ok(answer) => answer,
-            Err(error @ ClientError::Transport(_)) => return Err(error.into()),
+            Err(error) if no_answer_for_now(&error) => return Err(error.into()),
             Err(ClientError::Dispatch { .. }) => return Err(stop(KeyRecoveryStop::NotServing)),
             Err(_) => return Err(stop(KeyRecoveryStop::DispatchCopy)),
         };
@@ -1953,13 +1968,13 @@ impl Signer {
             .await
         {
             Ok(observation) => observation,
-            Err(error @ ClientError::Transport(_)) => return Err(error.into()),
+            Err(error) if no_answer_for_now(&error) => return Err(error.into()),
             Err(_) => return Err(stop(KeyRecoveryStop::NotServing)),
         };
         observation.enrollment_intent()?;
         let picked = match self.apps_of(to, &observation).await? {
             Ok(answer) => Some(answer),
-            Err(error @ ClientError::Transport(_)) => return Err(error.into()),
+            Err(error) if no_answer_for_now(&error) => return Err(error.into()),
             Err(_) => None,
         };
         if let Some(copy) = picked.as_ref().and_then(|(_, answer)| copy_of(answer)) {

@@ -85,6 +85,14 @@ async fn test_first_enrollment_distinguishes_a_bound_refusal_from_an_unread_body
         (
             DispatchFault::Error {
                 path: "/account".into(),
+                code: ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            },
+            None,
+        ),
+        (
+            DispatchFault::Error {
+                path: "/account".into(),
                 code: ErrorCode::BadRequest,
                 current: serde_json::Value::Null,
             },

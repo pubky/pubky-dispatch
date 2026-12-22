@@ -145,8 +145,7 @@ pub struct Service {
     /// Per-identity deduplication of locked erasure-settlement runs (Dispatch spec 6.1,
     /// Dispatch wire 7.3).
     erasure_settlement: marking::ErasureSettlement,
-    /// Requests refused because they depend on the service's time and trusted time is
-    /// missing (Dispatch spec 10.1).
+    /// Requests refused because trusted time is missing (Dispatch spec 10.1).
     time_refusals: std::sync::atomic::AtomicU64,
     changes: Arc<ChangeHub>,
     /// Where entry IDs come from: random, opaque to senders (Dispatch wire 1.7).
@@ -466,9 +465,7 @@ impl Service {
             metrics::counter!("pubky_dispatch_mark_refusals_total", "reason" => reason)
                 .increment(0);
         }
-        for call in ["ops", "append", "directory", "put_peers"] {
-            metrics::counter!("pubky_dispatch_time_refusals_total", "call" => call).increment(0);
-        }
+        metrics::counter!("pubky_dispatch_time_refusals_total").increment(0);
         let ServiceStore { store, keeper } = instance;
         let marks = match &store.lock_freshness {
             Some(freshness) => marks.gated(freshness.clone()),
@@ -699,17 +696,13 @@ impl Service {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The refusal of a request that depends on the service's time while trusted time is
-    /// missing (Dispatch spec 10.1), counted by `call` apart from every other `503`.
-    pub(super) fn refused_without_trusted_time(
-        &self,
-        call: &'static str,
-        message: &'static str,
-    ) -> ApiError {
-        metrics::counter!("pubky_dispatch_time_refusals_total", "call" => call).increment(1);
+    /// The refusal of a request while trusted time is missing (Dispatch spec 10.1), counted
+    /// apart from every other `503`.
+    fn refused_without_trusted_time(&self) -> ApiError {
+        metrics::counter!("pubky_dispatch_time_refusals_total").increment(1);
         self.time_refusals
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ApiError::unavailable(message)
+        ApiError::unavailable("7.3: the service has no trusted time")
     }
 
     /// How many counts of its rate limits and of failed authentications the service keeps
@@ -762,11 +755,10 @@ impl Service {
     }
 
     async fn serve(&self, request: DispatchRequest) -> DispatchResponse {
-        // One reading gives both the time base and whether it is trusted, so nothing that
-        // waits for trusted time runs on a base read without it.
+        // One reading gives both the time base and whether it is trusted, so no request runs
+        // on a base read without trusted time.
         let reading = self.time.read();
         let base_ms = reading.base_ms;
-        let due = reading.trusted.then_some(base_ms);
         // The request as received, which every answer to it signs (Dispatch wire 7.1).
         let received = Received::read(&request, &self.origin);
         let asked = received.asked();
@@ -777,6 +769,16 @@ impl Service {
                 &ApiError::unavailable("the service is shutting down"),
             );
         };
+        // Without trusted time every request ends here (Dispatch spec 10.1, Dispatch wire
+        // 7.3): a time stamped or reserved from the wall clock alone could run ahead of true
+        // time without bound, and stamped time never goes back.
+        if !reading.trusted {
+            return self.service_error(
+                asked,
+                AnswerTime::TimeBase(base_ms, Uncompared::Unavailable),
+                &self.refused_without_trusted_time(),
+            );
+        }
         // A signed request header sent more than once, or present with a value empty or not
         // printable ASCII, is refused before the account is looked up and before any
         // signature work: the service never chooses between two signed values, nor reads one
@@ -1029,7 +1031,6 @@ impl Service {
                 &request,
                 base_ms,
                 mark_floor_ms,
-                due,
                 asked,
                 &class,
                 caller.as_ref(),
@@ -1328,7 +1329,6 @@ impl Service {
         request: &DispatchRequest,
         base_ms: u64,
         mark_floor_ms: Option<u64>,
-        due: Option<u64>,
         asked: Asked<'_>,
         class: &RequestClass,
         caller: Option<&Claimed>,
@@ -1465,23 +1465,23 @@ impl Service {
                 &unavailable(),
             )
         };
-        // Step 4, with trusted time only, for a caller that has verified: a bounded batch of
-        // the claims whose time has passed goes, by the time base (Dispatch wire 7.3), and the
-        // sweeps of 9.1 run (`sweeps.rs`). It comes before the endpoint, so a refusal doesn't
-        // undo it; an unauthenticated request, or the public read, pays for none of it. A
-        // claim a request reads or writes goes when it is due, whatever the batch reached.
-        // Chain stub retention comes last (`retention.rs`). What they delete counts toward
-        // the account's count like any other write (Dispatch wire 7.3, "The state").
+        // Step 4, for a caller that has verified: a bounded batch of the claims whose time has
+        // passed goes, by the time base (Dispatch wire 7.3), and the sweeps of 9.1 run
+        // (`sweeps.rs`). It comes before the endpoint, so a refusal doesn't undo it; an
+        // unauthenticated request, or the public read, pays for none of it. A claim a request
+        // reads or writes goes when it is due, whatever the batch reached. Chain stub
+        // retention comes last (`retention.rs`). What they delete counts toward the
+        // account's count like any other write (Dispatch wire 7.3, "The state").
         // A failing or bounded account cannot cover maintenance in the state it is
         // recovering from. Its authorized recovery or erasure makes its own changes.
-        if let (Some(base), Some(_)) = (due, caller)
+        if caller.is_some()
             && !matches!(
                 judged.judgement.decision.verdict,
                 verdict::Verdict::Failing { .. } | verdict::Verdict::Bounded { .. }
             )
         {
-            let swept = match self.step_four(&mut txn, base).await {
-                Ok(()) => self.retain_chain(&mut txn, &signer, healthy, base).await,
+            let swept = match self.step_four(&mut txn, base_ms).await {
+                Ok(()) => self.retain_chain(&mut txn, &signer, healthy, base_ms).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = swept {
@@ -1516,7 +1516,7 @@ impl Service {
                 verified,
                 other,
                 prepared,
-                due,
+                base_ms,
                 time_ms,
             )
             .await
@@ -1735,7 +1735,7 @@ impl Service {
         verified: Option<&batch::VerifiedApp>,
         other: Option<&AppCert>,
         prepared: Option<&Prepared>,
-        due: Option<u64>,
+        base_ms: u64,
         time_ms: u64,
     ) -> Result<AccountOutcome, Refused> {
         let call = &request.route.call;
@@ -1803,7 +1803,7 @@ impl Service {
                         held,
                         verified,
                         writer.as_ref(),
-                        due,
+                        base_ms,
                         time_ms,
                     )
                     .await
@@ -1828,7 +1828,15 @@ impl Service {
             }
             Call::GetClaim(claim_key) => {
                 return self
-                    .get_claim(txn, signer, held, writer.as_ref(), claim_key, due, time_ms)
+                    .get_claim(
+                        txn,
+                        signer,
+                        held,
+                        writer.as_ref(),
+                        claim_key,
+                        base_ms,
+                        time_ms,
+                    )
                     .await
                     .map_err(Refused::with_head);
             }
@@ -1856,7 +1864,6 @@ impl Service {
                     &request.body,
                     query,
                     invite_code,
-                    due.is_some(),
                     time_ms,
                 )
                 .await
@@ -1889,16 +1896,8 @@ impl Service {
                 };
                 let headers = request.signed_headers();
                 let invite_code = headers.text(header::INVITE_CODE);
-                self.directory(
-                    txn,
-                    signer,
-                    held,
-                    reader,
-                    invite_code,
-                    due.is_some(),
-                    time_ms,
-                )
-                .await
+                self.directory(txn, signer, held, reader, invite_code, time_ms)
+                    .await
             }
             Call::PutPeers => {
                 let deliverer = match (writer.as_ref(), other) {
@@ -1930,7 +1929,6 @@ impl Service {
                     deliverer,
                     delivered,
                     invite_code,
-                    due.is_some(),
                     time_ms,
                 )
                 .await
@@ -1966,17 +1964,8 @@ impl Service {
                         "7.4.12: only the app itself leaves",
                     )));
                 };
-                self.leave(
-                    txn,
-                    signer,
-                    held,
-                    caller,
-                    app_id,
-                    &request.body,
-                    due.is_some(),
-                    time_ms,
-                )
-                .await
+                self.leave(txn, signer, held, caller, app_id, &request.body, time_ms)
+                    .await
             }
             Call::RecoveryUpload => {
                 // An own app uploads (Dispatch wire 7.4.14); a staged service's uploads, in a
@@ -2059,30 +2048,13 @@ impl Service {
                     .await
             }
             Call::Revoke(app_id) => {
-                self.revoke(
-                    txn,
-                    signer,
-                    held,
-                    app_id,
-                    &request.body,
-                    due.is_some(),
-                    time_ms,
-                )
-                .await
+                self.revoke(txn, signer, held, app_id, &request.body, time_ms)
+                    .await
             }
             Call::PutIdentity => {
                 let afresh = matches!(routed.route, verdict::Route::StartAfresh);
                 return self
-                    .put_identity(
-                        txn,
-                        signer,
-                        request,
-                        held,
-                        judged,
-                        afresh,
-                        due.is_some(),
-                        time_ms,
-                    )
+                    .put_identity(txn, signer, request, held, judged, afresh, time_ms)
                     .await
                     .map(AccountOutcome::ready)
                     .map_err(|error| Refused {

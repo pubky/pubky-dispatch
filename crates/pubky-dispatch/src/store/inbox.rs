@@ -278,8 +278,8 @@ impl AccountTxn {
     }
 
     /// Release what every reader it waits for has passed (Dispatch wire 9.1), for the App IDs
-    /// `current` current now and the ones of them in `lagging`, marked lagging (empty
-    /// without trusted time, so entries then wait for every current target, 7.4.4):
+    /// `current` current now and the ones of them in `lagging`, marked lagging (Dispatch
+    /// wire 7.4.4):
     /// - an entry goes once every current target that isn't lagging has its cursor, in the
     ///   generation the account serves, at or past it. An entry with no current target
     ///   stays: a departure turns it into an unreadable item ([`Self::convert_unreadable`]),

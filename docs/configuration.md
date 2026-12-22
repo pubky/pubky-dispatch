@@ -42,7 +42,7 @@ The operator listener.
 It serves:
 
 - `GET /health/live`: `200` while the process runs.
-- `GET /health/ready`: `200` when every readiness check passes, `503` otherwise, with a JSON body `{ "ready", "checks", "trusted_time" }`. Missing trusted time is reported, but doesn't make the service unready: it still serves everything that doesn't depend on time. With `"trusted_time": false` it refuses, with `503 unavailable`, what does (Dispatch spec 10.1): a batch whose outcome depends on the service's time, and an append, a directory read or a peer delivery that only an invite code admits. `pubky_dispatch_time_refusals_total` counts them.
+- `GET /health/ready`: `200` when every readiness check passes, `503` otherwise, with a JSON body `{ "ready", "checks", "trusted_time" }`. Without trusted time (`"trusted_time": false`) the service isn't ready: it refuses every API request with `503 unavailable` ([Without trusted time](#without-trusted-time)), and `pubky_dispatch_time_refusals_total` counts them.
 - `GET /metrics`: metrics in the Prometheus text format.
 
 The listener isn't authenticated. Keep it on a private network.
@@ -83,13 +83,13 @@ Limits, quotas and rates, under their Dispatch wire 9.2 names, with the wire for
 
 `max_deny` is not a setting: the deny list holds at most 10,000 entries at every service, so a user's deny list always fits the service they recover at (Dispatch wire 9.2). A file that names it is refused as an unknown key.
 
-**Chain stub retention** (Dispatch wire 7.4.4 "Checkpoints", 9.1) is on by default. At each request to an account with trusted time from a verified caller, the service signs a checkpoint and drops the chain stubs behind it that no current app needs. A stub goes once every current app's cursor has passed it or once it is `cursor_hold_ms` old (30 days). It is never cut inside a batch, the head never goes, and nothing goes while the account's state is behind its mark. A checkpoint is signed once `checkpoint_behind` stubs (1,000) may go past the last one, at the newest of them, or, with `checkpoint_at_head`, at the head once that many chain items were added since. The batch records whose proofs are gone go with their stubs. The settings:
+**Chain stub retention** (Dispatch wire 7.4.4 "Checkpoints", 9.1) is on by default. At each request to an account from a verified caller, the service signs a checkpoint and drops the chain stubs behind it that no current app needs. A stub goes once every current app's cursor has passed it or once it is `cursor_hold_ms` old (30 days). It is never cut inside a batch, the head never goes, and nothing goes while the account's state is behind its mark. A checkpoint is signed once `checkpoint_behind` stubs (1,000) may go past the last one, at the newest of them, or, with `checkpoint_at_head`, at the head once that many chain items were added since. The batch records whose proofs are gone go with their stubs. The settings:
 
 - `chain_retention = false` keeps every stub and signs no checkpoint;
 - `checkpoint_behind` and `cursor_hold_ms` set the two thresholds;
 - `retention_per_request` (1,000) bounds the work: one request reads at most that many stubs, without their documents, and drops and deletes at most that many. It must be at least `checkpoint_behind` and 8, a batch's most items, so a batch at the start of a request's read is always whole in it.
 
-Retention catches up a bounded amount at a time. At an account with a long chain, the first request with trusted time signs a checkpoint once 1,000 of its oldest stubs may go. It then drops those stubs, and each later request drops the next ones, oldest first, once `checkpoint_behind` more may go, until it reaches stubs a current app still needs. Those are the stubs past the lowest cursor of a listed app that isn't revoked or departed, and every stub while a registered app hasn't moved its cursor, as long as they are younger than 30 days. What goes is each stub's envelope and chain hash, and the item's document where it was still kept. Current records, claims and key bundle parts keep their own operations and proofs, so they read the same. An app reading from behind the oldest kept stub gets pages that carry the checkpoint and show no stub before it, and it continues as Dispatch wire 7.4.4 says: from the checkpoint, or in reconcile mode.
+Retention catches up a bounded amount at a time. At an account with a long chain, the first request signs a checkpoint once 1,000 of its oldest stubs may go. It then drops those stubs, and each later request drops the next ones, oldest first, once `checkpoint_behind` more may go, until it reaches stubs a current app still needs. Those are the stubs past the lowest cursor of a listed app that isn't revoked or departed, and every stub while a registered app hasn't moved its cursor, as long as they are younger than 30 days. What goes is each stub's envelope and chain hash, and the item's document where it was still kept. Current records, claims and key bundle parts keep their own operations and proofs, so they read the same. An app reading from behind the oldest kept stub gets pages that carry the checkpoint and show no stub before it, and it continues as Dispatch wire 7.4.4 says: from the checkpoint, or in reconcile mode.
 
 A configuration that raised `checkpoint_behind` above 1,000 must raise `retention_per_request` with it: the service refuses to start otherwise, naming `retention_per_request`.
 
@@ -101,15 +101,35 @@ Trusted time (Dispatch spec 10.1, Dispatch wire 7.3).
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `required` | `true` | without trusted time, refuse what depends on time with `503 unavailable`; turn off only for development, where the wall clock is taken as trusted |
+| `required` | `true` | without trusted time, refuse every request with `503 unavailable`. With `false` the service takes its wall clock as trusted, right or wrong: see [Without trusted time](#without-trusted-time) before turning it off |
 | `drift_ppm` | `100` | the monotonic clock's drift bound, in parts per million |
 | `max_sample_age_ms` | `86400000` (24 hours) | the oldest sample that still gives trusted time |
-| `max_uncertainty_ms` | `300000` (5 minutes) | the largest uncertainty trusted time may have |
-| `max_disagreement_ms` | `300000` (5 minutes) | how far the wall clock may be from trusted time before the service uses trusted time and alerts |
+| `max_uncertainty_ms` | `300000` (5 minutes) | the largest uncertainty trusted time may have; at most 5 minutes |
+| `max_disagreement_ms` | `300000` (5 minutes) | how far the wall clock may be from trusted time before the service uses trusted time and alerts; at most 5 minutes |
 | `sample_interval_ms` | `900000` (15 minutes) | how often the service samples its time source; at most an hour |
-| `retry_interval_ms` | `60000` | how long it waits after a failed sample |
+| `retry_interval_ms` | `10000` | how long it waits after a failed sample |
 
-Without trusted time the service serves reads and everything else that doesn't depend on time, and refuses the rest. The `pubky_dispatch_trusted_time_available` metric shows whether it has trusted time, and `pubky_dispatch_time_disagreement_alerts_total` counts the times its wall clock disagreed with trusted time.
+The `pubky_dispatch_trusted_time_available` metric shows whether the service has trusted time, and `pubky_dispatch_time_disagreement_alerts_total` counts the times its wall clock disagreed with trusted time.
+
+#### Without trusted time
+
+**What stops.** Every API request is answered `503 unavailable`: sending and receiving messages, reads, record writes, claims, approvals and revocations. Webhooks wait too, and one that waits longer than a minute is dropped. `GET /health/ready` answers `503` and `GET /health/live` stays `200`, so an orchestrator takes the service out of rotation without restarting it. Nothing is lost: apps and signers send the same requests again later. A user can't revoke an app at this service until it has trusted time again.
+
+**When.** In two cases:
+
+- the service starts while too few of its time servers answer. With working servers the first sample is taken within seconds, and requests are refused only until then;
+- the service has had no sample for `max_sample_age_ms`, 24 hours by default. Until then a running service keeps trusted time by itself, so a shorter outage of the time servers stops nothing.
+
+**How many servers must answer.** `trusted_time.roughtime.min_agreeing` of them, and their answers must agree: by default 2 of the 3 configured servers. One failing server stops nothing; a second one does, 24 hours later or at the next start.
+
+**The way out.**
+
+1. Don't restart a service that still has trusted time while its servers fail: the restart gives up a sample that is still good. Check `pubky_dispatch_trusted_time_available` first.
+2. See which servers fail in `pubky_dispatch_roughtime_answers_total` and the log, and check that outgoing UDP to their ports is open.
+3. Once you know servers that do answer, put them under `trusted_time.roughtime.servers`, beside the failing ones or in their place, and restart. The service asks again every `retry_interval_ms` and serves from the first sample on.
+4. As a last resort set `trusted_time.required = false` and restart. The service then follows the machine's wall clock, and a wrong clock dates messages, expiries and claims wrongly for good, since an account's time never goes back. After a provider loss, apps count a fixed 30 minutes in which the lost service may still have authorized an attempt (Dispatch spec 12.6). That is long enough only for services with trusted time. Turn it on again as soon as the servers answer.
+
+**Don't suspend the machine, and don't restore it from a memory snapshot, while the service runs.** Trusted time is the last sample plus the time counted by the machine's monotonic clock, and that clock may stand still meanwhile. The service then runs behind true time, without noticing, until its next sample, up to `sample_interval_ms` later. Stop the service first and start it afterwards, so that it takes a new sample before it serves.
 
 #### `[trusted_time.roughtime]`
 
@@ -148,7 +168,7 @@ When a server's samples keep failing for `alert_after_ms`, the service raises on
 - the gauge `pubky_dispatch_roughtime_server_alert{server}` set to 1;
 - `pubky_dispatch_roughtime_alerts_total{server}` counted.
 
-The alert clears when the server is verified again. A refused server most often rotated its long-term key: check its published key and update the pinned one. Act on the alert while the other servers still agree, before agreement is lost. A Prometheus rule:
+The alert clears when the server is verified again. A refused server most often rotated its long-term key: check its published key and update the pinned one. Act on the alert while the other servers still agree: once fewer than `min_agreeing` do, the service stops serving when its last sample is `max_sample_age_ms` old, or at its next start. A Prometheus rule:
 
 ```yaml
 - alert: PubkyDispatchRoughtimeServerFailing
@@ -157,7 +177,9 @@ The alert clears when the server is verified again. A refused server most often 
     summary: "Roughtime server {{ $labels.server }} has failed for over an hour"
 - alert: PubkyDispatchNoTrustedTime
   expr: pubky_dispatch_trusted_time_available == 0
-  for: 5m
+  for: 1m
+  annotations:
+    summary: "The service has no trusted time and refuses every request"
 - alert: PubkyDispatchStateBehindMark
   expr: increase(pubky_dispatch_mark_refusals_total[5m]) > 0
   annotations:
@@ -296,7 +318,7 @@ The service keeps its state in two places, and they are backed up differently.
 
 One process serves: the service runs as a single active process on its database and its key store, and nothing else writes to either. It enforces this at start: it takes an exclusive lock on `<keys.path>/lock` before it reads the key store, and a session-level advisory lock in the database, held on a connection of its own, before it migrates or serves anything. A second process on the same key store refuses to start at once.
 
-**Embedding the service.** Remove the call to `Service::with_lock_freshness` (now available only in tests or with `test-util`), the call to `Store::hold_instance_lock` and its keeper. `Service::start` takes the database lock itself. For migrations or custom settings, call `Store::lock_for_service`, run any migrations under the lock as the executable does, pass the returned store to `Service::new`, then apply settings and call `Service::started`. `Service::start` checks that the database has this build's schema and refuses to start otherwise; on the other path `Store::migrate` checks the same, or call `Store::check_schema` if you migrate by other means. If your keeper still holds the lock, either path waits 25 seconds and returns `StoreError::InUse` for your own session. Direct writes through a `Store` bypass the guard. Never commit transactions, run migrations or create accounts through your own store while the service serves that database. If the keeper cannot confirm the lock while serving, another process may hold it. The keeper immediately exits the whole host process with status 1 without running destructors so no request or background task can commit again. Run the service in a process you can restart. Share one `Arc<Service>` and keep its Tokio runtime running while serving. For file keys, take `FileKeyStore::lock_dir` before opening the directory and hold it while serving.
+**Embedding the service.** Remove the call to `Service::with_lock_freshness` (now available only in tests or with `test-util`), the call to `Store::hold_instance_lock` and its keeper. `Service::start` takes the database lock itself. For migrations or custom settings, call `Store::lock_for_service`, run any migrations under the lock as the executable does, pass the returned store to `Service::new`, then apply settings and call `Service::started`. Run `TrustedTime::run_sampler` with your time source from the start, since the service refuses every request until it has a sample ([Without trusted time](#without-trusted-time)). `Service::start` checks that the database has this build's schema and refuses to start otherwise; on the other path `Store::migrate` checks the same, or call `Store::check_schema` if you migrate by other means. If your keeper still holds the lock, either path waits 25 seconds and returns `StoreError::InUse` for your own session. Direct writes through a `Store` bypass the guard. Never commit transactions, run migrations or create accounts through your own store while the service serves that database. If the keeper cannot confirm the lock while serving, another process may hold it. The keeper immediately exits the whole host process with status 1 without running destructors so no request or background task can commit again. Run the service in a process you can restart. Share one `Arc<Service>` and keep its Tokio runtime running while serving. For file keys, take `FileKeyStore::lock_dir` before opening the directory and hold it while serving.
 
 Before closing the database or stopping Tokio, await `service.shutdown()`. It refuses new requests, lets accepted ones and the work they started end with the lock still confirmed, closes the service's own connections, then stops the lock keeper and waits for it. A lock lost during that wait ends the process, as it does while serving. Drop or finish the request futures you hold first: an accepted request left unpolled holds the shutdown up. If you still own the reserved `ServiceStore`, await its `shutdown()` instead. The service (or the `ServiceStore` before it) alone owns the keeper. Dropping it without `shutdown()`, a cancelled `Service::start` included, refuses new work and keeps the lock until the work already accepted has ended; a lock check that fails meanwhile stops the keeper rather than the process.
 
@@ -437,5 +459,5 @@ It reads the configuration file as the service does (it needs `server.origin`, `
 | `pubky_dispatch_roughtime_server_failing_ms{server}` | gauge | how long the server's samples have been failing; 0 when healthy |
 | `pubky_dispatch_roughtime_server_alert{server}` | gauge | 1 while the server has failed for `alert_after_ms`, 0 otherwise |
 | `pubky_dispatch_roughtime_alerts_total{server}` | counter | alerts raised for the server |
-| `pubky_dispatch_time_refusals_total{call}` | counter | requests refused with `503 unavailable` because they depend on the service's time and trusted time is missing (Dispatch spec 10.1), by call: `ops`, `append`, `directory`, `put_peers` |
+| `pubky_dispatch_time_refusals_total` | counter | requests refused with `503 unavailable` because the service has no trusted time (Dispatch spec 10.1) |
 | `pubky_dispatch_mark_refusals_total{reason}` | counter | requests answered with the recovery notice (Dispatch wire 7.3, 7.6), by its reason: `behind`, `fork`, `mark_lost`; any increase means state signed for an account was lost, or its mark bounds it (No restore and continue, above) |

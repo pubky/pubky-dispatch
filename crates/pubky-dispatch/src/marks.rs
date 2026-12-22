@@ -4540,7 +4540,10 @@ mod tests {
         let (dir, marks) = open();
         let keys = Arc::new(FileKeyStore::open(dir.path()).expect("keys"));
         let time = Arc::new(TrustedTime::new(
-            TrustedTimeConfig::default(),
+            TrustedTimeConfig {
+                required: false,
+                ..TrustedTimeConfig::default()
+            },
             Arc::new(ManualClock::new(1000)),
         ));
         let service = Service::new(

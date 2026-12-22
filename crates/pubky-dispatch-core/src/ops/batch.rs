@@ -648,30 +648,6 @@ pub fn batch_effect(ops: &[SignedOp], held: &impl Held, cursor: bool) -> BatchEf
     }
 }
 
-/// Whether a batch depends on the service's time, so that without trusted time it is `503
-/// unavailable` (Dispatch wire 7.3): it carries an `attempt` or a `server_time_in` condition,
-/// or an outcome that only an attempt's orphan age or its owner's certificate expiry allows,
-/// which `outcome_depends` judges for each claim entry and its writer (see
-/// [`crate::claims::entry_depends_on_time`]).
-pub fn depends_on_time(
-    ops: &[SignedOp],
-    outcome_depends: &dyn Fn(&crate::claims::ClaimFields, Option<&[u8; 16]>) -> bool,
-) -> bool {
-    ops.iter().any(|op| {
-        let body = op.body();
-        body.conditions
-            .iter()
-            .any(|c| matches!(c, Condition::ServerTimeIn { .. }))
-            || match &body.kind {
-                OpKind::Claim(fields) => {
-                    fields.kind == crate::claims::ClaimType::Attempt
-                        || outcome_depends(fields, body.app_id.as_ref())
-                }
-                _ => false,
-            }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,41 +1085,6 @@ mod tests {
                 }
             );
         }
-    }
-
-    #[test]
-    fn test_depends_on_time() {
-        let never = |_: &ClaimFields, _: Option<&[u8; 16]>| false;
-        assert!(depends_on_time(
-            &batch(vec![claim(ClaimType::Attempt)]),
-            &never
-        ));
-        assert!(!depends_on_time(
-            &batch(vec![claim(ClaimType::Failed)]),
-            &never
-        ));
-        let always = |_: &ClaimFields, _: Option<&[u8; 16]>| true;
-        assert!(depends_on_time(
-            &batch(vec![claim(ClaimType::Failed)]),
-            &always
-        ));
-        let a = app();
-        let windowed = sign_batch(
-            &a,
-            &identity().public(),
-            Some(a.app_id_bytes()),
-            1,
-            [7; 16],
-            vec![(
-                vec![Condition::ServerTimeIn {
-                    start: None,
-                    end: None,
-                }],
-                OpKind::DenyPut { pubky: [1; 32] },
-            )],
-        )
-        .unwrap();
-        assert!(depends_on_time(&windowed, &never));
     }
 
     #[test]
