@@ -491,8 +491,9 @@ async fn test_take_over_lost_answer_then_retry_wins() {
 
 #[tokio::test]
 async fn test_take_over_ambiguous_answers_delete_nothing() {
-    // A refusal of the caller, a rate limit, and a 409 whose copy is missing, older or forged
-    // decide nothing: the take-over is kept, and the delivery sent again wins.
+    // A refusal of the caller, a rate limit, a service that can't answer for now, and a 409
+    // whose copy is missing, older or forged decide nothing: the take-over is kept, and the
+    // delivery sent again wins.
     let world = World::new();
     let mut s = setup(&world).await;
     s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
@@ -500,6 +501,7 @@ async fn test_take_over_ambiguous_answers_delete_nothing() {
     let faults = [
         (ErrorCode::BadSignature, json!(null)),
         (ErrorCode::RateLimited, json!(null)),
+        (ErrorCode::Unavailable, json!(null)),
         (ErrorCode::StaleIdentity, json!(null)),
         (ErrorCode::StaleIdentity, current(&s.handed)),
         (ErrorCode::StaleIdentity, forged),

@@ -2714,6 +2714,62 @@ async fn test_provider_loss_in_place_refused_delivery_is_refused_for_good() {
 }
 
 #[tokio::test]
+async fn test_provider_loss_in_place_keeps_the_lost_generations_key_through_an_outage() {
+    // The service changed its key, still serves the lost generation under the earlier one,
+    // and has no trusted time for a while: it answers every request with `503 unavailable`
+    // under the new key, before it looks at the account. That doesn't show the new key
+    // serving the account, so the refusal the earlier key signs afterwards is still read as
+    // one (Dispatch spec 10.1, 12.5, Dispatch wire 7.4.2).
+    use pubky_dispatch_core::http::ErrorCode;
+    let world = World::new();
+    let (first, store) = world.enrolled().await;
+    let lost = first.identity_doc().unwrap().unwrap();
+    drop(first);
+    let mut env = world.env(store);
+    env.transport = other_key_at(&world, &["/account", "/enroll"], true);
+    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+    let unavailable = || {
+        for path in ["/identity", "/apps"] {
+            world.dispatch.fail_next(Fault::ErrorSignedWith {
+                path: path.into(),
+                code: ErrorCode::Unavailable,
+                secret: OTHER_KEY,
+            });
+        }
+    };
+    let waits = |error: &SignerError| {
+        matches!(
+            error,
+            SignerError::Dispatch(pubky_dispatch_client::ClientError::BadServiceSignature {
+                status: 503
+            })
+        )
+    };
+    unavailable();
+    let error = signer
+        .declare_provider_loss(DISPATCH_ORIGIN, confirmed())
+        .await
+        .unwrap_err();
+    assert!(waits(&error), "{error:?}");
+    for _ in 0..3 {
+        unavailable();
+        let error = signer.resume().await.unwrap_err();
+        assert!(waits(&error), "{error:?}");
+        assert_eq!(
+            signer.status(),
+            SignerStatus::Recovering {
+                origin: DISPATCH_ORIGIN.into()
+            }
+        );
+    }
+    world.dispatch.fail_next(refusal_400());
+    let error = signer.resume().await.unwrap_err();
+    assert!(is_dispatch_400(&error), "{error:?}");
+    assert_eq!(signer.status(), refused_at(DISPATCH_ORIGIN));
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), lost.hash());
+}
+
+#[tokio::test]
 async fn test_provider_loss_in_place_restored_and_refused_is_refused_for_good() {
     let world = World::new();
     let (signer, _, lost, _) = in_place_stopped_before_its_delivery(&world).await;

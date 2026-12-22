@@ -1248,7 +1248,7 @@ impl Inner {
             .shared
             .claims
             .get(claim_key)
-            .is_some_and(|claim| claim.deletable(Some(now), MAX_CLAIM_AGE_MS))
+            .is_some_and(|claim| claim.deletable(now, MAX_CLAIM_AGE_MS))
         {
             self.shared.claims.remove(claim_key);
             self.shared.entries.remove(claim_key);

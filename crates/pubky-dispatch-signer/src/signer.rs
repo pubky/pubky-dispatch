@@ -1755,7 +1755,9 @@ impl Signer {
     }
 
     /// Whether the service the signer goes to answers `GET /apps` under the key the version
-    /// in flight names, the key its records hold for it: an error it signs counts too.
+    /// in flight names, the key its records hold for it: an error it signs counts too, but
+    /// for `503 unavailable`, which it signs with that key before it looks at the account, as
+    /// while it has no trusted time (Dispatch wire 7.3).
     async fn version_key_signs(&self) -> Result<bool> {
         let service = self.service()?;
         let target = Target {
@@ -1767,7 +1769,12 @@ impl Signer {
         let read = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
             .apps()
             .await;
-        Ok(matches!(read, Ok(_) | Err(ClientError::Dispatch { .. })))
+        Ok(match read {
+            Ok(_) => true,
+            Err(error) => error
+                .code()
+                .is_some_and(|code| code != ErrorCode::Unavailable),
+        })
     }
 
     /// Where the clients of the enrolled Dispatch go. While a recovery declared in place, after

@@ -1,10 +1,9 @@
 //! The operator listener: health checks and metrics.
 //!
 //! - `GET /health/live` answers `200` while the process runs.
-//! - `GET /health/ready` answers `200` when every readiness check passes, and `503`
-//!   otherwise, with each check's result in a JSON body. Trusted time is reported but never
-//!   makes the service unready: without it the service still serves everything that
-//!   doesn't depend on time (Dispatch wire 7.3).
+//! - `GET /health/ready` answers `200` when every readiness check passes and the service has
+//!   trusted time, and `503` otherwise, with each check's result in a JSON body. Without
+//!   trusted time the service refuses every request (Dispatch wire 7.3).
 //! - `GET /metrics` renders the metrics in the Prometheus text format.
 //!
 //! The listener isn't authenticated. Keep it on a private network.
@@ -95,11 +94,14 @@ async fn ready(State(state): State<AdminState>) -> impl IntoResponse {
         };
         checks.insert(check.name().to_string(), result);
     }
-    state.time.record_gauges();
+    // Read last, once for the answer and the metrics: a sample can get too old while the
+    // checks run.
+    let trusted_time = state.time.record_gauges().trusted;
+    ready &= trusted_time;
     let body = Readiness {
         ready,
         checks,
-        trusted_time: state.time.peek().trusted,
+        trusted_time,
     };
     let status = if ready {
         StatusCode::OK
@@ -125,7 +127,7 @@ async fn render_metrics(State(state): State<AdminState>) -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time::{ManualClock, TrustedTimeConfig};
+    use crate::time::{ManualClock, TimeSample, TrustedTimeConfig};
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use tower::ServiceExt;
@@ -143,10 +145,24 @@ mod tests {
         }
     }
 
-    fn state() -> AdminState {
-        let clock = Arc::new(ManualClock::new(1_767_225_600_000));
+    const START_MS: u64 = 1_767_225_600_000;
+
+    /// A listener whose service has no time sample yet.
+    fn unsampled() -> AdminState {
+        let clock = Arc::new(ManualClock::new(START_MS));
         let time = Arc::new(TrustedTime::new(TrustedTimeConfig::default(), clock));
         AdminState::new(time, None)
+    }
+
+    /// A listener whose service has trusted time.
+    fn state() -> AdminState {
+        let state = unsampled();
+        let sample = TimeSample {
+            utc_ms: START_MS,
+            uncertainty_ms: 0,
+        };
+        state.time.note(sample, 0);
+        state
     }
 
     async fn get_json(router: Router, path: &str) -> (StatusCode, serde_json::Value) {
@@ -175,7 +191,65 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["ready"], true);
         assert_eq!(body["checks"]["database"], "ok");
-        // Without a sample there is no trusted time, which is reported but not unready.
+        assert_eq!(body["trusted_time"], true);
+    }
+
+    #[tokio::test]
+    async fn test_admin_ready_needs_trusted_time() {
+        // Without a sample every request is refused, so the service isn't ready; the process
+        // is alive all the same. The sample makes it ready.
+        let state = unsampled().with_check(Arc::new(Fixed("database", Ok(()))));
+        let (status, body) = get_json(router(state.clone()), "/health/ready").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["checks"]["database"], "ok");
+        assert_eq!(body["trusted_time"], false);
+        let (status, _) = get_json(router(state.clone()), "/health/live").await;
+        assert_eq!(status, StatusCode::OK);
+        let sample = TimeSample {
+            utc_ms: START_MS,
+            uncertainty_ms: 0,
+        };
+        state.time.note(sample, 0);
+        let (status, body) = get_json(router(state), "/health/ready").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ready"], true);
+    }
+
+    /// A check that takes `ms`, on the service's clock.
+    struct Slow(Arc<ManualClock>, u64);
+
+    impl ReadinessCheck for Slow {
+        fn name(&self) -> &str {
+            "database"
+        }
+
+        fn check(&self) -> CheckFuture<'_> {
+            Box::pin(async move {
+                self.0.advance_ms(self.1);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admin_ready_reads_trusted_time_after_the_checks() {
+        // The sample gets too old while a check runs: the answer says so, as the metrics it
+        // records then do.
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let config = TrustedTimeConfig::default();
+        let slow = Slow(clock.clone(), config.max_sample_age_ms + 1);
+        let time = Arc::new(TrustedTime::new(config, clock));
+        let sample = TimeSample {
+            utc_ms: START_MS,
+            uncertainty_ms: 0,
+        };
+        time.note(sample, 0);
+        let state = AdminState::new(time, None).with_check(Arc::new(slow));
+        let (status, body) = get_json(router(state), "/health/ready").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["checks"]["database"], "ok");
         assert_eq!(body["trusted_time"], false);
     }
 

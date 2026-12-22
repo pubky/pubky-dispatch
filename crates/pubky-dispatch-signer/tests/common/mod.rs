@@ -680,6 +680,56 @@ impl World {
     }
 }
 
+/// The secret of the key [`other_key_at`] signs with.
+pub const OTHER_KEY: [u8; 32] = [82; 32];
+
+/// The world's service, with the successful answers at the paths ending in one of `paths`,
+/// an enrollment's or an account discovery's, signed with [`OTHER_KEY`], and naming it where
+/// `named`, as a service changing its key does (Dispatch spec 12.5, Dispatch wire 7.4.1).
+pub fn other_key_at(
+    world: &World,
+    paths: &'static [&'static str],
+    named: bool,
+) -> Arc<MockTransport> {
+    use pubky_dispatch_client::client::SentRequest;
+    use pubky_dispatch_core::enc::b64;
+    use pubky_dispatch_core::http::{ResponseParts, header, sign_response};
+
+    let dispatch = world.dispatch.clone();
+    let key = IdentityKey::from_secret(OTHER_KEY);
+    Arc::new(MockTransport::with_handler(move |request| {
+        let mut response = dispatch.handle(request)?;
+        let signed_here = paths
+            .iter()
+            .any(|path| request.path_and_query.ends_with(path));
+        if !signed_here || response.status != 200 {
+            return Ok(response);
+        }
+        if named {
+            let mut answer: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            answer["service_key"] = b64(&key.public()).into();
+            response.body = serde_json::to_vec(&answer).unwrap();
+        }
+        let signature = sign_response(
+            &key,
+            &ResponseParts {
+                status: response.status,
+                request: SentRequest::of(request).received(true),
+                server_time: response.header(header::SERVER_TIME).unwrap(),
+                head: None,
+                body: &response.body,
+            },
+        );
+        let signed = response
+            .headers
+            .iter_mut()
+            .find(|h| h.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE))
+            .unwrap();
+        signed.value = b64(&signature);
+        Ok(response)
+    }))
+}
+
 /// The occurrence of `alert` the signer holds, as a host that showed it clears it; for an
 /// alert not held, a number no occurrence has, whose clear changes nothing.
 pub fn occurrence(signer: &Signer, alert: &Alert) -> AlertOccurrence {

@@ -577,14 +577,11 @@ impl Claim {
         }
     }
 
-    /// Whether the service deletes the claim at a request (Dispatch wire 7.3 step 4): only with
-    /// trusted time, so `time_base` is `None` without it, and by the time base, never by the
-    /// stamped service time.
-    pub fn deletable(&self, time_base: Option<u64>, max_claim_age_ms: u64) -> bool {
-        match (time_base, self.deletable_from(max_claim_age_ms)) {
-            (Some(now), Some(from)) => now >= from,
-            _ => false,
-        }
+    /// Whether the service deletes the claim at a request (Dispatch wire 7.3 step 4): by the
+    /// time base, never by the stamped service time.
+    pub fn deletable(&self, time_base: u64, max_claim_age_ms: u64) -> bool {
+        self.deletable_from(max_claim_age_ms)
+            .is_some_and(|from| time_base >= from)
     }
 
     /// The claim view at `now` (Dispatch wire 6.8): the `state` of claim proofs, the `claim` of
@@ -1212,33 +1209,6 @@ fn row_unknown(
     Ok(())
 }
 
-/// Whether a claim entry's outcome depends on the service's time, so that it is `503
-/// unavailable` without trusted time (Dispatch wire 7.3, Dispatch spec 10.1): an `attempt`, and an
-/// outcome by an app other than the attempt's owner while the owner is current, which only
-/// the attempt's orphan age or its owner's certificate expiry allows. `owner_current` judges
-/// "current" without certificate expiry: listed or renewed and still open, neither revoked nor
-/// departed.
-pub fn entry_depends_on_time(
-    claim: Option<&Claim>,
-    entry: &ClaimEntry,
-    writer: &[u8; 16],
-    owner_current: &dyn Fn(&[u8; 16]) -> bool,
-) -> bool {
-    let outcome_by_other = || {
-        claim
-            .and_then(|c| c.attempts.iter().find(|a| a.attempt_id == entry.attempt_id))
-            .is_some_and(|a| &a.owner != writer && !a.from_upload && owner_current(&a.owner))
-    };
-    match entry.kind {
-        EntryKind::Attempt { .. } => true,
-        EntryKind::Done {
-            basis: Basis::Evidence,
-            ..
-        } => false,
-        EntryKind::Done { .. } | EntryKind::Failed | EntryKind::Unknown => outcome_by_other(),
-    }
-}
-
 /// Whether an app still keeps its evidence for an obligation, its SETTLED and tombstone
 /// proofs (Dispatch wire 6.8 "Pinned deadline and evidence").
 ///
@@ -1636,14 +1606,11 @@ mod tests {
         let tomb = apply(Some(&c), &done(1, 1, Basis::Owner), &cx(A, START));
         let from = START + 1_000 + RECONCILIATION_MS;
         assert_eq!(tomb.deletable_from(MAX_CLAIM_AGE_MS), Some(from));
-        assert!(!tomb.deletable(Some(from - 1), MAX_CLAIM_AGE_MS));
-        assert!(tomb.deletable(Some(from), MAX_CLAIM_AGE_MS));
-        assert!(
-            !tomb.deletable(None, MAX_CLAIM_AGE_MS),
-            "never without trusted time"
-        );
+        assert!(!tomb.deletable(from - 1, MAX_CLAIM_AGE_MS));
+        assert!(tomb.deletable(from, MAX_CLAIM_AGE_MS));
         // A live claim with an open attempt is never deleted by age.
         assert_eq!(c.deletable_from(MAX_CLAIM_AGE_MS), None);
+        assert!(!c.deletable(u64::MAX, MAX_CLAIM_AGE_MS));
         // A failed claim pinned to "none" goes 400 days after its last entry.
         let none = apply(None, &attempt(0, 1), &cx(A, START));
         let failed = apply(
@@ -1732,33 +1699,6 @@ mod tests {
             }),
             400
         );
-    }
-
-    #[test]
-    fn test_entry_depends_on_time() {
-        let c = apply(None, &attempt(0, 1), &cx(A, START));
-        assert!(entry_depends_on_time(
-            None,
-            &attempt(0, 1),
-            &A,
-            &all_current
-        ));
-        let failed = entry(1, 1, EntryKind::Failed);
-        assert!(!entry_depends_on_time(Some(&c), &failed, &A, &all_current));
-        assert!(entry_depends_on_time(Some(&c), &failed, &B, &all_current));
-        assert!(!entry_depends_on_time(
-            Some(&c),
-            &failed,
-            &B,
-            &only_b_current
-        ));
-        let evidence = done(1, 1, Basis::Evidence);
-        assert!(!entry_depends_on_time(
-            Some(&c),
-            &evidence,
-            &B,
-            &all_current
-        ));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use pubky_dispatch_core::{
     http::{self as wire_http, RequestTarget},
     ops::{
         BatchEffect, BatchRecord, OpKind, OpsRequest, Refusal, RetryCheck, SignedOp, batch_effect,
-        check_batch, depends_on_time, ops_hash, retry_check,
+        check_batch, ops_hash, retry_check,
     },
     records::{AppCert, AppRecord, IdentityDoc, ReceiveKeyRecord},
     sig::SignedDoc,
@@ -244,7 +244,7 @@ async fn load_state(
     ops: &[SignedOp],
     writer: Option<&[u8; 16]>,
     cursor: bool,
-    due: Option<(u64, u64)>,
+    (base_ms, max_claim_age_ms): (u64, u64),
     now: u64,
 ) -> Result<OpsState, StoreError> {
     let head = txn.head().clone();
@@ -302,18 +302,16 @@ async fn load_state(
     let claim_keys: Vec<[u8; 32]> = needs.claims.iter().copied().collect();
     state.claims = txn.claims(&claim_keys).await?.into_iter().collect();
     // A claim the batch names that is due goes now, whatever step 4's batch reached
-    // (Dispatch wire 7.3 step 4): `due` is the trusted time base and `max_claim_age_ms`.
-    if let Some((base, max_age)) = due {
-        let gone: Vec<[u8; 32]> = state
-            .claims
-            .iter()
-            .filter(|(_, claim)| claim.deletable(Some(base), max_age))
-            .map(|(key, _)| *key)
-            .collect();
-        for key in gone {
-            txn.delete_claim(&key).await?;
-            state.claims.remove(&key);
-        }
+    // (Dispatch wire 7.3 step 4), by the time base and `max_claim_age_ms`.
+    let gone: Vec<[u8; 32]> = state
+        .claims
+        .iter()
+        .filter(|(_, claim)| claim.deletable(base_ms, max_claim_age_ms))
+        .map(|(key, _)| *key)
+        .collect();
+    for key in gone {
+        txn.delete_claim(&key).await?;
+        state.claims.remove(&key);
     }
     let pubkys: Vec<[u8; 32]> = needs.pubkys.iter().copied().collect();
     state.peers = txn
@@ -451,12 +449,10 @@ pub(super) struct CurrentApps {
     pub changed: bool,
 }
 
-/// How a request releases inbox entries (Dispatch wire 7.4.4, 9.1): lagging marks count only
-/// with trusted time; an unreadable item counts `overhead`.
+/// How a request releases inbox entries (Dispatch wire 7.4.4, 9.1): an unreadable item counts
+/// `overhead`.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Release {
-    /// The request has trusted time.
-    pub trusted: bool,
     /// `entry_overhead_bytes` (9.2).
     pub overhead: u64,
     /// `quota_bytes` (9.2), which the lagging apps' shares divide.
@@ -466,16 +462,11 @@ pub(super) struct Release {
 }
 
 impl Release {
-    /// The apps of `current` marked lagging, which entries don't wait for: none without
-    /// trusted time.
+    /// The apps of `current` marked lagging, which entries don't wait for.
     async fn lagging(
-        &self,
         txn: &mut AccountTxn,
         current: &[[u8; 16]],
     ) -> Result<Vec<[u8; 16]>, StoreError> {
-        if !self.trusted {
-            return Ok(Vec::new());
-        }
         let marked = txn.lagging_apps().await?;
         Ok(marked
             .into_iter()
@@ -489,7 +480,7 @@ impl Release {
         txn: &mut AccountTxn,
         current: &[[u8; 16]],
     ) -> Result<(), StoreError> {
-        let lagging = self.lagging(txn, current).await?;
+        let lagging = Self::lagging(txn, current).await?;
         txn.delete_passed_entries(current, &lagging).await?;
         Ok(())
     }
@@ -519,8 +510,8 @@ impl Release {
     }
 
     /// Set lagging marks, at a request that brings the pressure: an append, before its quota
-    /// check, or a change of the current apps `current` (Dispatch wire 7.4.4). With trusted
-    /// time only, and with `mark_lagging` on. An app whose unread bytes exceed its share,
+    /// check, or a change of the current apps `current` (Dispatch wire 7.4.4), and only with
+    /// `mark_lagging` on. An app whose unread bytes exceed its share,
     /// `quota` divided among the current apps, is marked, but only while another current app
     /// is reading: unmarked, and within its share. When none is, none is marked, and the
     /// marks set before end, so entries wait and the quota refuses senders (A14); so no state
@@ -531,7 +522,7 @@ impl Release {
         txn: &mut AccountTxn,
         current: &[[u8; 16]],
     ) -> Result<(), StoreError> {
-        if !self.trusted || !self.mark_lagging || current.is_empty() {
+        if !self.mark_lagging || current.is_empty() {
             return Ok(());
         }
         let share = self.quota / u64::try_from(current.len()).unwrap_or(u64::MAX).max(1);
@@ -550,7 +541,7 @@ impl Release {
             return Ok(());
         }
         txn.set_lagging(&over, true).await?;
-        let lagging = self.lagging(txn, current).await?;
+        let lagging = Self::lagging(txn, current).await?;
         txn.delete_passed_entries(current, &lagging).await?;
         Ok(())
     }
@@ -612,10 +603,9 @@ fn held_part(part: &StoredBundlePart) -> Result<HeldPart, StoreError> {
 }
 
 impl Service {
-    /// How a request releases inbox entries, `trusted` when it has trusted time.
-    pub(super) fn release(&self, trusted: bool) -> Release {
+    /// How a request releases inbox entries.
+    pub(super) fn release(&self) -> Release {
         Release {
-            trusted,
             overhead: self.limits.entry_overhead_bytes,
             quota: self.limits.quota_bytes,
             mark_lagging: self.limits.mark_lagging,
@@ -750,7 +740,7 @@ impl Service {
         held: Option<&IdentityDoc>,
         verified: Option<&VerifiedApp>,
         writer: Option<&AppCert>,
-        due: Option<u64>,
+        base_ms: u64,
         time_ms: u64,
     ) -> Result<Answer, Stop> {
         let identity = txn.head().identity_key;
@@ -763,8 +753,10 @@ impl Service {
                 &parsed_here
             }
         };
-        self.run_batch(txn, signer, held, parsed, writer, identity, due, time_ms)
-            .await
+        self.run_batch(
+            txn, signer, held, parsed, writer, identity, base_ms, time_ms,
+        )
+        .await
     }
 
     /// Authenticate an own app under the lock (Dispatch wire 7.2 "Own app"), after its request
@@ -802,7 +794,7 @@ impl Service {
         parsed: &OpsRequest,
         writer: Option<&AppCert>,
         identity: [u8; 32],
-        due: Option<u64>,
+        base_ms: u64,
         time_ms: u64,
     ) -> Result<Answer, Stop> {
         let cert = writer;
@@ -855,35 +847,15 @@ impl Service {
             &ops,
             caller_app.as_ref(),
             parsed.cursor().is_some(),
-            due.map(|base| (base, self.limits.max_claim_age_ms)),
+            (base_ms, self.limits.max_claim_age_ms),
             time_ms,
         )
         .await
         .map_err(|e| storage(&e))?;
-        // Step 7: no-ops, time and rates.
+        // Step 7: no-ops and rates.
         let effect = batch_effect(&ops, &before, parsed.cursor().is_some());
         if effect == BatchEffect::NoOp {
             return self.write_answer(txn, signer, &[]).await;
-        }
-        let outcome_depends = |fields: &pubky_dispatch_core::claims::ClaimFields,
-                               writer: Option<&[u8; 16]>| {
-            let (Ok(entry), Some(writer)) = (fields.check(), writer) else {
-                return false;
-            };
-            pubky_dispatch_core::claims::entry_depends_on_time(
-                before.claims.get(&entry.claim_key),
-                &entry,
-                writer,
-                &|app| before.is_current(app),
-            )
-        };
-        if !self.time.read().trusted && depends_on_time(&ops, &outcome_depends) {
-            return Err(self
-                .refused_without_trusted_time(
-                    "ops",
-                    "7.3: the batch depends on the service's time, and trusted time is missing",
-                )
-                .into());
         }
         if let (
             BatchEffect::Apply {
@@ -910,7 +882,7 @@ impl Service {
         // An app record, a receive key or a renewed certificate can make an app reachable
         // or stop it being so (Dispatch wire 7.4.10).
         after.settle_directory(&before);
-        let release = self.release(due.is_some());
+        let release = self.release();
         if effect == BatchEffect::Unchanged {
             // Not a no-op when it moves the cursor, which may drop parts (Dispatch wire 6.4).
             save_apps(txn, &before, &after, release)
