@@ -115,6 +115,7 @@ mod relay;
 mod relay_fixtures;
 mod renewal;
 mod restore;
+mod role;
 mod runtime;
 mod signer;
 #[cfg(feature = "test-fixtures")]
@@ -153,6 +154,7 @@ pub use protocol::*;
 pub use relay_fixtures::*;
 pub use renewal::*;
 pub use restore::*;
+pub use role::*;
 pub use signer::*;
 #[cfg(feature = "test-fixtures")]
 pub use signer_fixtures::*;

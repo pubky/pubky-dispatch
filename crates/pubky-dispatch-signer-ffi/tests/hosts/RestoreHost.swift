@@ -96,8 +96,30 @@ func checkRestore() async {
             let reopened = try await service.openSigner(vault: vault, store: FileStore(first))
             verify(try reopened.status() == .signing, "the refused store still opens and signs")
             try await signerEnd(reopened)
+
+            // With the backup gone, the key alone goes on, and the app no copy of whose
+            // certificate is found is cut off.
+            let own = try await service.restoreOwn(vault: vault, store: FileStore(empty),
+                                                   signerId: oldInstall, confirmation: .byOwnAction)
+            let ownInstall = try own.signer.installId()
+            verify(try own.signer.status() == .signing && ownInstall != oldInstall,
+                   "the app goes on by itself while its own install is named")
+            verify(own.cutOff == [appId] && !own.recordsReplaced, "and learns which app must connect again")
+            try await signerEnd(own.signer)
+            var named: Data?
+            do {
+                _ = try await service.restoreOwn(vault: vault, store: FileStore(first),
+                                                 signerId: oldInstall, confirmation: .byOwnAction)
+            } catch SignerFfiError.NotNamed(let install) {
+                named = install
+            }
+            verify(named == ownInstall, "another install keeps the role")
+            let takenOver = try await service.takeOverSigning(vault: vault, store: FileStore(first),
+                                                              confirmation: .byOwnAction)
+            verify(try takenOver.signer.status() == .signing, "until the user takes over")
+            try await signerEnd(takenOver.signer)
         }
-        check(completed == 11, "every restore check ran")
+        check(completed == 15, "every restore check ran")
     } catch {
         check(false, "unexpected signer restore failure")
     }
