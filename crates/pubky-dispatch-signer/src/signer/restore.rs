@@ -1109,10 +1109,19 @@ impl Signer {
         };
         let mut serving = None;
         let mut read = None;
-        let answer = match RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
+        let apps = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
             .apps()
-            .await
+            .await;
+        // Asked before the answers a backup written mid-recovery allows for below: the
+        // recovery the user confirmed doesn't wait for that backup's service either.
+        if let (Err(error), Some(confirmed)) = (&apps, key_confirmed)
+            && self
+                .unchecked_backup(&view, error, local.as_ref(), confirmed)
+                .await?
         {
+            return Err(Refusal::StaleBackup.into());
+        }
+        let answer = match apps {
             Ok(answer) => answer,
             // A backup written mid-recovery names the service the recovery went to, which
             // holds a staged account and no document until it takes that version, or which
@@ -1148,16 +1157,7 @@ impl Signer {
                     None => return Err(error.into()),
                 }
             }
-            Err(error) => {
-                if let Some(confirmed) = key_confirmed
-                    && self
-                        .unchecked_backup(&view, &error, local.as_ref(), confirmed)
-                        .await?
-                {
-                    return Err(Refusal::StaleBackup.into());
-                }
-                return Err(error.into());
-            }
+            Err(error) => return Err(error.into()),
         };
         Box::pin(self.restore_from_copy(view, answer, local, serving, read)).await
     }
