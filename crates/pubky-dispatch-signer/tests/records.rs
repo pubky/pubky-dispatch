@@ -378,8 +378,8 @@ async fn test_records_damaged_wait_for_an_unreadable_homeserver_file() {
 
 #[tokio::test]
 async fn test_records_holding_an_alarm_or_a_removal_are_never_set_up_over() {
-    // The state still reads and shows no version, but holds what stops a signer or what no
-    // signer may forget: a set-up leaves it (Dispatch spec 4.3, 12.2, 12.8).
+    // The state still reads and has no newest version, but holds a recovery's base, what stops
+    // a signer or what no signer may forget: a set-up leaves it (Dispatch spec 4.3, 12.2, 12.8).
     use pubky_dispatch_signer::{Alert, Source};
 
     let world = World::new();
@@ -392,7 +392,11 @@ async fn test_records_holding_an_alarm_or_a_removal_are_never_set_up_over() {
         version: 1,
     };
     let apps = serde_json::to_value([[7u8; 16]]).unwrap();
+    let elsewhere = World::new();
+    let signed = elsewhere.enrolled().await.0.identity_doc().unwrap();
+    let base = serde_json::to_value(signed.unwrap().signed()).unwrap();
     for (member, value) in [
+        ("recovery_base", base),
         ("alerts", serde_json::to_value([&alarm]).unwrap()),
         ("dispatch_unconfirmed", true.into()),
         ("managed_by", serde_json::to_value([9u8; 16]).unwrap()),

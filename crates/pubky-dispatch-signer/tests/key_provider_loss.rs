@@ -1111,17 +1111,21 @@ async fn test_key_provider_loss_on_another_copys_version_takes_a_new_signer_id()
 
 #[tokio::test]
 async fn test_key_provider_loss_once_another_install_was_named_takes_a_new_signer_id() {
-    // The records saw another install take over, whose version no source shows any more: the
-    // version left names this install, which its records no longer show as the signer.
+    // The records saw another install's backup, which is gone by now: the version left is the
+    // one this install signed itself, but it no longer signs.
     let world = World::new();
     let (mut old, store) = world.enrolled().await;
     let install = old.install_id();
     let doc = old.identity_doc().unwrap().unwrap();
     let other = world.other_install_version(&doc, [9; 16]);
-    world.dispatch.deliver_identity(&other).unwrap();
+    world
+        .homeserver
+        .set(SIGNER_BACKUP_PATH, backup_holding(&world, &other));
     old.set_record_max_age(Some(1)).await.unwrap_err();
     assert_eq!(old.status(), SignerStatus::ManagedBy { install: [9; 16] });
+    assert_eq!(old.identity_doc().unwrap().unwrap().hash(), doc.hash());
     drop(old);
+    remove_file(&world, SIGNER_BACKUP_PATH);
     let (service, router) = picked_service(&world);
     let mut signer = lost_with_key(&world, &store, &router, &[]).await.unwrap();
     assert_ne!(signer.install_id(), install);
