@@ -404,7 +404,7 @@ pub(super) fn restored_alerts(state: &SignerState) -> Vec<Alert> {
         .filter(|alert| {
             !matches!(
                 alert,
-                Alert::FirstEnrollmentHeld { .. }
+                Alert::FirstEnrollmentHeld
                     | Alert::RecordsBehind { .. }
                     | Alert::ManagedByOtherInstall { .. }
                     | Alert::RenewalsStopped { .. }
@@ -1025,12 +1025,14 @@ impl Signer {
 
     /// Restore this install's records from the signer backup on the Homeserver, in place:
     /// when they are behind a newer version of its own ([`Alert::RecordsBehind`]), or when
-    /// another install signs and the user has this one take over (Dispatch spec 12.8, Dispatch
-    /// wire 3.13). Returns the version this install delivers as the signer. A backup written
-    /// mid-recovery, holding the recovery's version, restores as that recovery in progress
-    /// (Dispatch spec 12.6 step 1): its version is delivered first, and when the service it
-    /// names doesn't take it, the restore returns it, the recovery to be resumed or declared
-    /// again ([`crate::SignerStatus::Recovering`], [`crate::SignerStatus::RecoveryRefused`]).
+    /// another install signs, or set the identity up before this one's first version
+    /// ([`Alert::FirstEnrollmentHeld`]), and the user has this one take over (Dispatch spec
+    /// 12.8, Dispatch wire 3.13). Returns the version this install delivers as the signer. A
+    /// backup written mid-recovery, holding the recovery's version, restores as that recovery
+    /// in progress (Dispatch spec 12.6 step 1): its version is delivered first, and when the
+    /// service it names doesn't take it, the restore returns it, the recovery to be resumed or
+    /// declared again ([`crate::SignerStatus::Recovering`],
+    /// [`crate::SignerStatus::RecoveryRefused`]).
     ///
     /// # Errors
     ///
@@ -1062,10 +1064,7 @@ impl Signer {
         if let (Some(key), Some(Flow::KeyRecover { .. })) = (&key, &self.flow) {
             return Box::pin(self.restore_or_key_recovery(key.clone())).await;
         }
-        check_local_restore(
-            &self.state,
-            self.flow.as_ref().is_some_and(Flow::blocks_restore),
-        )?;
+        check_local_restore(&self.state, self.flow_blocks_restore())?;
         let local = RestoreLocal::intact(self.state.clone())?;
         match (self.restore_records(Some(local), key.is_some()).await, key) {
             (Err(error), Some(key)) if backup_refused(&error) => {

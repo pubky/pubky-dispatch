@@ -17,8 +17,12 @@ enum Mode {
 /// A shared [`StateStore`] with async methods.
 ///
 /// By default it calls the store inline. With the `tokio` feature, [`StoreHandle::new`] runs
-/// each call through `tokio::task::spawn_blocking`, so a slow host store never blocks the
+/// each call of its methods through `tokio::task::spawn_blocking`, so these never block the
 /// async executor; that needs a tokio runtime.
+///
+/// This doesn't cover a protocol's callbacks: they read [`StoreHandle::store`] directly, on
+/// the async task, so a slow [`StateStore::get`] or [`StateStore::scan`] does block the
+/// executor there ([`StateStore`], "Where the calls run").
 #[derive(Clone)]
 pub struct StoreHandle {
     store: Arc<dyn StateStore>,
@@ -63,7 +67,7 @@ impl StoreHandle {
         }
     }
 
-    /// Whether calls run on tokio's blocking pool.
+    /// Whether the calls of its methods run on tokio's blocking pool.
     pub fn runs_blocking(&self) -> bool {
         match self.mode {
             Mode::Inline => false,
@@ -72,7 +76,7 @@ impl StoreHandle {
         }
     }
 
-    /// The store.
+    /// The store itself: a call on it runs on the calling thread, whatever the handle.
     pub fn store(&self) -> &Arc<dyn StateStore> {
         &self.store
     }

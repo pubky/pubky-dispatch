@@ -643,8 +643,11 @@ impl App {
     ///
     /// [`Refusal::Usage`] for a label that starts with `pubky-dispatch/`, of any version,
     /// which only the Dispatch's formats use (Dispatch spec 13.2 "Labels");
-    /// [`Refusal::Stopped`], [`Refusal::Left`] or [`Refusal::Gone`].
+    /// [`Refusal::Stopped`], [`Refusal::Left`] or [`Refusal::Gone`];
+    /// [`Refusal::NotNow`] after a failed or interrupted save until a call such as
+    /// [`App::receive`] reloads the stored state.
     pub fn sign_protocol(&self, label: &str, fields: &[&[u8]]) -> Result<[u8; 64], AppError> {
+        self.require_loaded()?;
         self.refuse_when_stopped()?;
         if is_dispatch_label(label) {
             return Err(Refusal::Usage(
