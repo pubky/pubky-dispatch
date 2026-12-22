@@ -452,7 +452,9 @@ pub enum KeyRecoveryStop {
     /// The service the newest copy names, or the one the user gave, doesn't serve the
     /// account: it holds none, only its mark, or a staged or recovering one, or answers with
     /// an error it signs. Where the account moved since that copy, the user gives the service
-    /// that serves it ([`crate::Signer::survey_key_recovery_new_at`]).
+    /// that serves it ([`crate::Signer::survey_key_recovery_new_at`]). Where the first setup
+    /// never finished and the Homeserver holds no document and no backup, the way on is
+    /// [`crate::Signer::create`] with the same key, on an empty store.
     NotServing,
     /// The service's copy is missing, doesn't verify, or names another origin or service key
     /// than the one that answered.

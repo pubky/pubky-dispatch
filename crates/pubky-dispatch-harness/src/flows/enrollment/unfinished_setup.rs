@@ -7,7 +7,8 @@ use crate::Backend;
 use pubky_dispatch_client::ClientError;
 use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{
-    Alert, KeyRecoveryConfirmed, Refusal, SignerError, SignerStatus, UserConfirmed,
+    Alert, KeyRecoveryConfirmed, KeyRecoveryStop, Refusal, RestoredSigner, SignerError,
+    SignerStatus, UserAction, UserConfirmed,
 };
 
 type Installs = Result<(Signer, Signer), Box<dyn std::error::Error>>;
@@ -349,6 +350,156 @@ async fn restored_version_loses(world: &World) -> FlowResult {
         })
     );
     Box::pin(one_signs(world, &alice, &mut new, &mut restoring)).await
+}
+
+#[tokio::test]
+async fn test_unfinished_setup_role_calls_scripted() {
+    check_role_calls(Backend::Scripted).await;
+}
+
+#[tokio::test]
+async fn test_unfinished_setup_role_calls_service() {
+    check_role_calls(Backend::Service).await;
+}
+
+async fn check_role_calls(backend: Backend) {
+    for own in [true, false] {
+        check_run(backend, async |world: &World| {
+            Box::pin(role_call_restores(world, own)).await
+        })
+        .await;
+        check_run(backend, async |world: &World| {
+            Box::pin(role_call_loses(world, own)).await
+        })
+        .await;
+        check_run(backend, async |world: &World| {
+            Box::pin(role_call_with_nothing_left(world, own)).await
+        })
+        .await;
+    }
+}
+
+/// `Signer::restore_own` with the signer ID `own`, or else `Signer::take_over_signing`.
+async fn sign_here(
+    world: &World,
+    alice: &TestIdentity,
+    store: &Arc<MemoryStore>,
+    own: Option<[u8; 16]>,
+) -> Result<Result<RestoredSigner, SignerError>, Box<dyn std::error::Error>> {
+    let env = world.signer_env(alice, store.clone())?;
+    let (keyring, action) = (world.keyring(alice)?, UserAction::started());
+    Ok(match own {
+        Some(id) => Box::pin(Signer::restore_own(env, keyring, id, action)).await,
+        None => Box::pin(Signer::take_over_signing(env, keyring, action)).await,
+    })
+}
+
+/// The app's own call goes on with the first version its install never delivered, and only
+/// with that install's; the user's take-over with any install's.
+async fn role_call_restores(world: &World, own: bool) -> FlowResult {
+    let alice = world.identity("alice")?;
+    world.add_dispatch(ORIGIN, &[&alice]).await?;
+    let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
+    let mut first = Signer::create(env, world.keyring(&alice)?, ORIGIN).await?;
+    world.unreachable("PUT", "/identity");
+    assert!(Box::pin(first.resume()).await.is_err());
+    let install = first.install_id();
+    let store = Arc::new(MemoryStore::new());
+    if own {
+        let refused = sign_here(world, &alice, &store, Some([9; 16])).await?;
+        assert_eq!(refused.unwrap_err(), SignerError::NotNamed { install });
+    }
+    let restored = sign_here(world, &alice, &store, own.then_some(install)).await?;
+    let mut new = restored?.signer;
+    let doc = new.identity_doc()?.ok_or("missing restored version")?;
+    assert_eq!((doc.version(), doc.generation()), (2, 1));
+    let stopped = Box::pin(first.resume()).await;
+    let install = new.install_id();
+    assert_eq!(stopped, Err(SignerError::NotNamed { install }));
+    Box::pin(one_signs(world, &alice, &mut new, &mut first)).await
+}
+
+/// Another install's own first version arrives while the call's delivery of the lost one is on
+/// its way: the call ends as managed by it, and the user's take-over goes on from its backup.
+async fn role_call_loses(world: &World, own: bool) -> FlowResult {
+    let alice = world.identity("alice")?;
+    let (mut lost, mut other) = Box::pin(two_installs(world, &alice)).await?;
+    for install in [&mut other, &mut lost] {
+        world.unreachable("PUT", "/identity");
+        assert!(Box::pin(install.resume()).await.is_err());
+    }
+    let (kept, install) = (lost.install_id(), other.install_id());
+    let store = Arc::new(MemoryStore::new());
+    world.hold_back_next("PUT", "/identity");
+    let call = sign_here(world, &alice, &store, own.then_some(kept));
+    let wins = async {
+        while world.held_back_now() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let won = Box::pin(other.resume()).await;
+        world.let_go();
+        won
+    };
+    let both = futures_util::future::join(Box::pin(call), wins);
+    let raced = tokio::time::timeout(std::time::Duration::from_secs(15), both).await;
+    world.let_go();
+    let (refused, won) = raced?;
+    won?;
+    let managed = SignerError::NotNamed { install };
+    assert_eq!(refused?.unwrap_err(), managed);
+    let env = world.signer_env(&alice, store.clone())?;
+    let signer = Signer::open(env, world.keyring(&alice)?).await?;
+    assert_eq!(signer.alerts(), [Alert::ManagedByOtherInstall { install }]);
+    drop(signer);
+    let refused = sign_here(world, &alice, &store, Some(kept)).await?;
+    assert_eq!(refused.unwrap_err(), managed);
+    let enrolled = world.enrollments_sent();
+    let mut new = sign_here(world, &alice, &store, None).await??.signer;
+    // Going on with the key alone would enroll.
+    assert_eq!(world.enrollments_sent(), enrolled);
+    let install = new.install_id();
+    let stopped = Box::pin(other.set_record_max_age(Some(60))).await;
+    assert_eq!(stopped.err(), Some(SignerError::NotNamed { install }));
+    Box::pin(one_signs(world, &alice, &mut new, &mut other)).await
+}
+
+/// With no backup and nothing published, neither call has anything to go on from, at each try.
+/// `Signer::create` with the same key takes the account on.
+async fn role_call_with_nothing_left(world: &World, own: bool) -> FlowResult {
+    let alice = world.identity("alice")?;
+    world.add_dispatch(ORIGIN, &[&alice]).await?;
+    let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
+    let mut first = Signer::create(env, world.keyring(&alice)?, ORIGIN).await?;
+    world.unreachable("PUT", "/identity");
+    assert!(Box::pin(first.resume()).await.is_err());
+    let kept = own.then_some(first.install_id());
+    let found = Arc::new(MemoryStore::new());
+    let env = world.signer_env(&alice, found.clone())?;
+    let mut signer = Signer::create(env, world.keyring(&alice)?, ORIGIN).await?;
+    assert_eq!(
+        Box::pin(signer.resume()).await,
+        Err(Refusal::FirstAccountPresent.into())
+    );
+    drop(signer);
+    world.files().remove(alice.public(), SIGNER_BACKUP_PATH);
+    let empty = Arc::new(MemoryStore::new());
+    // Only the store whose first setup found the account knows a service to ask.
+    for (store, stop) in [
+        (&found, KeyRecoveryStop::NotServing),
+        (&empty, KeyRecoveryStop::NoCopy),
+    ] {
+        for _ in 0..2 {
+            let refused = sign_here(world, &alice, store, kept).await?;
+            assert_eq!(refused.unwrap_err(), Refusal::KeyRecovery(stop).into());
+        }
+    }
+    let env = world.signer_env(&alice, empty)?;
+    let mut new = Signer::create(env, world.keyring(&alice)?, ORIGIN).await?;
+    Box::pin(new.resume()).await?;
+    let install = new.install_id();
+    let stopped = Box::pin(first.resume()).await;
+    assert_eq!(stopped, Err(SignerError::NotNamed { install }));
+    Box::pin(one_signs(world, &alice, &mut new, &mut first)).await
 }
 
 #[tokio::test]

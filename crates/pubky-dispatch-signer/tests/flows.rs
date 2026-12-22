@@ -20,8 +20,7 @@ use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
 use pubky_dispatch_client::{ClientError, StoreError};
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{
-    IdentityBody, IdentityDoc, IdentityPolicy, Inbox, Limits, SIGNER_BACKUP_PATH, SignerBackup,
-    SignerRecords,
+    IdentityDoc, Limits, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords,
 };
 use pubky_dispatch_signer::{
     Alert, Refusal, Signer, SignerError, SignerStatus, Source, UserConfirmed,
@@ -597,23 +596,6 @@ async fn test_first_setup_finds_a_finished_account_by_the_document_its_service_h
     assert_eq!(world.sent_docs().len(), sent);
 }
 
-/// The first version of another install, `signer`, naming the service at `origin` whose key
-/// `secret` makes.
-fn other_first_version(
-    world: &World,
-    signer: [u8; 16],
-    origin: &str,
-    secret: [u8; 32],
-) -> IdentityDoc {
-    let body = IdentityBody::first(
-        world.key.public(),
-        signer,
-        Inbox::new(origin, IdentityKey::from_secret(secret).public()),
-        IdentityPolicy::default(),
-    );
-    IdentityDoc::sign(&world.key, body).unwrap()
-}
-
 /// The next answer to a delivery is signed with a key the signer doesn't know.
 fn next_delivery_unsigned(world: &World) {
     world
@@ -1165,28 +1147,6 @@ async fn test_signer_another_installs_backup_stops_signing_before_the_delivery()
     // Nothing was written or delivered (Dispatch wire 3.13 "Another install's backup").
     assert_eq!(world.dispatch.identity_doc().unwrap().version(), 1);
     assert_eq!(world.backup().identity_doc().body().signer, other);
-}
-
-/// The first version `install` signed at the account created at `created`, with its backup on
-/// the Homeserver.
-fn first_version_backup(world: &World, install: [u8; 16], created: u64) -> IdentityDoc {
-    let doc = other_first_version(world, install, DISPATCH_ORIGIN, SERVICE_SECRET);
-    let records = SignerRecords::new(
-        IdentityKey::from_secret(SECRET),
-        doc.clone(),
-        created,
-        &[],
-        &[],
-        Limits::default(),
-        &[],
-        None,
-    )
-    .unwrap();
-    let backup = SignerBackup::seal(&world.key, &records).unwrap();
-    world
-        .homeserver
-        .set(SIGNER_BACKUP_PATH, serde_json::to_vec(&backup).unwrap());
-    doc
 }
 
 #[tokio::test]
