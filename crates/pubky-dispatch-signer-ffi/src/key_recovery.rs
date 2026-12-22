@@ -91,8 +91,8 @@ pub enum BackupFoundView {
     Missing,
     /// One that doesn't open or verify.
     Unreadable,
-    /// One that opens and holds `version`, which the service's copy doesn't match: its
-    /// certificates and revoked App IDs still count.
+    /// One that opens and holds `version`, which the service's copy doesn't match, or, for a
+    /// provider loss, any that opens: its certificates and revoked App IDs still count.
     Stale {
         /// The version it holds.
         version: u64,
@@ -147,7 +147,8 @@ impl From<KeyRecoveryKind> for KeyRecoveryKindView {
 pub struct KeyRecoverySurveyView {
     /// The service the recovery goes to.
     pub origin: String,
-    /// Whether the user gave `origin` for this survey.
+    /// Whether the user gave `origin` for a recovery at the service. A provider loss always
+    /// goes to the service the user gave, and has false here.
     pub origin_supplied: bool,
     /// The version of the copy of `identity.json` the recovery builds on: the service's, or
     /// for a provider loss the highest one found. 0 when a provider loss found none.
@@ -767,7 +768,10 @@ impl SignerEnvironment {
     ///
     /// It takes whatever the store holds for the identity: no records, usable ones in any
     /// state, or unusable ones. Shut down an open signer for this identity on the store first:
-    /// while one holds its records, this is refused with `StoreErrorKind::InUse`.
+    /// while one holds its records, this is refused with `StoreErrorKind::InUse`. When the
+    /// key was imported again for this, or the host can't tell whether the store sealed a
+    /// hand-over, use a fresh store and never open the old one: where the hand-over took
+    /// effect, that open finishes deleting the identity key, the vault's included.
     ///
     /// Refused with `KeyRecoveryStop::NotServing` when the service at `origin` answers the
     /// account discovery with something else than an account state, where another service is
@@ -854,6 +858,7 @@ impl KeyProviderLoss {
     /// recovery on the store: [`SignerEnvironment::open_signer`] opens it at
     /// `SignerStatus::Recovering`, and [`Signer::resume`] goes on with it. When nothing was
     /// kept, a store that held no records answers `RefusalKind::NotSetUp` then: survey again.
+    /// That open is safe on the store the survey's own rule allows.
     pub async fn declare(
         &self,
         dropped: Vec<Vec<u8>>,
