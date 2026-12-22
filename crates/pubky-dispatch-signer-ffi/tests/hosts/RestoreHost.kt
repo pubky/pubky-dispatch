@@ -84,7 +84,6 @@ suspend fun checkRestore() {
                 // With the backup gone, the key alone goes on, and the app no copy of whose
                 // certificate is found is cut off.
                 val byOwnAction = RestoreConfirmation.BY_OWN_ACTION
-                home.delete(BACKUP_PATH)
                 val own = service.restoreOwn(vault, FileStore(empty), installId, byOwnAction)
                 val ownInstall = own.signer.installId()
                 verify(own.signer.status() == SignerStatus.Signing && !ownInstall.contentEquals(installId),

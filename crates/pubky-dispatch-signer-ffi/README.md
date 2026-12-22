@@ -127,10 +127,12 @@ to open the hand-over the store holds.
 ## Optional built-in SQLite store
 
 Enabling the `sqlite-store` Cargo feature compiles in `pubky-dispatch-store-sqlite` and exports
-nine additional entry points so hosts do not have to implement `HostStore` themselves:
+eleven additional entry points so hosts do not have to implement `HostStore` themselves:
 
 - `SignerEnvironment.createSignerSqlite(vault, storeDir, storeKeyVault, origin)`
 - `SignerEnvironment.openSignerSqlite(vault, storeDir, storeKeyVault)`
+- `SignerEnvironment.restoreOwnSqlite(vault, storeDir, storeKeyVault, signerId, confirmation)`
+- `SignerEnvironment.takeOverSigningSqlite(vault, storeDir, storeKeyVault, confirmation)`
 - `SignerEnvironment.restoreSignerSqlite(vault, storeDir, storeKeyVault, confirmation)`
 - `SignerEnvironment.restoreSignerOverUnusableSqlite(vault, storeDir, storeKeyVault, confirmation)`
 - `SignerEnvironment.surveyKeyRecoveryNewSqlite(vault, storeDir, storeKeyVault, origin)`

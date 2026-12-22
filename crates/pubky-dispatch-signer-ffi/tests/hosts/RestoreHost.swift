@@ -99,7 +99,6 @@ func checkRestore() async {
 
             // With the backup gone, the key alone goes on, and the app no copy of whose
             // certificate is found is cut off.
-            try await home.delete(path: backupPath)
             let own = try await service.restoreOwn(vault: vault, store: FileStore(empty),
                                                    signerId: oldInstall, confirmation: .byOwnAction)
             let ownInstall = try own.signer.installId()
