@@ -25,7 +25,7 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     Alert, AppFate, BackupFound, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey,
-    RecordsDiscarded, Refusal, Signer, SignerError, SignerStatus, UserConfirmed,
+    RecordsDiscarded, Refusal, Signer, SignerError, SignerStatus, Source, UserConfirmed,
 };
 
 fn confirmed() -> UserConfirmed {
@@ -1778,6 +1778,55 @@ async fn test_key_recovery_at_a_rotated_enrollment_key_keeps_an_unfinished_surve
             .any(|alert| matches!(alert, Alert::ServiceKeyNotFollowed { .. }))
     );
     signs_on(&world, &mut signer).await;
+}
+
+#[tokio::test]
+async fn test_key_recovery_answers_a_held_alarm_while_its_service_is_unreadable() {
+    // The enrollment is answered under a new service key, and the discovery that would show
+    // the change fails for now. The alarm this install holds is still the answer, with the
+    // recovery kept, and the discovery's next success ends it.
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH);
+    let shown = signer.survey_key_recovery().await.unwrap();
+    world.dispatch.fail_next(DispatchFault::LoseAnswer {
+        path: "/enroll".into(),
+    });
+    signer
+        .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+        .await
+        .unwrap_err();
+    drop(signer);
+    let alarm = Alert::Equivocation {
+        source: Source::Homeserver,
+        version: 1,
+    };
+    edit_state(&world, &store, |state| {
+        let number = state["next_alert_number"].as_u64().unwrap();
+        let alerts = state["alerts"].as_array_mut().unwrap();
+        alerts.push(serde_json::to_value(&alarm).unwrap());
+        let numbers = state["alert_numbers"].as_array_mut().unwrap();
+        numbers.push(number.into());
+        state["next_alert_number"] = (number + 1).into();
+    });
+    let mut env = world.env(store);
+    env.transport = other_key_at(&world, &["/enroll", "/account"], true);
+    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+    world.dispatch.fail_next(DispatchFault::Error {
+        path: "/account".into(),
+        code: ErrorCode::Unavailable,
+        current: serde_json::Value::Null,
+    });
+    let held = SignerError::Alarm(alarm);
+    assert_eq!(signer.resume().await.unwrap_err(), held);
+    assert!(signer.pending_key_recovery().is_some());
+    assert_eq!(signer.resume().await.unwrap_err(), held);
+    assert_eq!(signer.pending_key_recovery(), None);
 }
 
 #[tokio::test]
@@ -6107,16 +6156,17 @@ fn pending_digest(world: &World, store: &dyn StateStore) -> Option<serde_json::V
 }
 
 #[tokio::test]
-async fn test_key_recovery_pending_before_the_first_version_keeps_no_refused_confirmation() {
+async fn test_key_recovery_pending_before_the_first_version_ends_once_refused() {
     // A first creation's answer was lost and the account exists: its restore starts a
     // recovery in place, before this install's first version, and that recovery's answer is
     // lost too. The backup is then back, and the user confirms a survey showing it matching,
     // with X dropped. The restore's read then fails or reads otherwise once: the service
     // answers `429`, or its copy one version back (`ServiceBehind`), or the backup is gone
-    // for that one read (`SurveyChanged`). The call is refused, and nothing of that
-    // confirmation is kept, so a later `resume()`, in this process or after reopening,
-    // doesn't drop X over the matching backup: the pending recovery is the one confirmed
-    // before.
+    // for that one read (`SurveyChanged`). The call is refused and the recovery ends, as it
+    // does after the first version, with nothing of that confirmation kept: a later
+    // `resume()`, in this process or after reopening, doesn't drop X over the matching backup,
+    // and the install is where its first setup found the account. A restore then takes the
+    // backup.
     for case in ["rate limit", "older reply", "backup missing once"] {
         let world = World::new();
         let store = Arc::new(MemoryStore::new());
@@ -6153,7 +6203,6 @@ async fn test_key_recovery_pending_before_the_first_version_keeps_no_refused_con
             .await
             .unwrap_err();
         assert!(first.pending_key_recovery().is_some());
-        let before = pending_digest(&world, store.as_ref()).unwrap();
         world.homeserver.set(SIGNER_BACKUP_PATH, backup);
         let shown = first.survey_key_recovery().await.unwrap();
         assert_eq!(shown.backup, BackupFound::Matches);
@@ -6193,24 +6242,21 @@ async fn test_key_recovery_pending_before_the_first_version_keeps_no_refused_con
             .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[x]))
             .await
             .unwrap_err();
-        assert_eq!(pending_digest(&world, store.as_ref()), Some(before.clone()));
-        // The pending recovery runs as confirmed before; that survey no longer holds, in this
-        // process and after reopening.
-        assert_eq!(
-            first.resume().await.unwrap_err(),
-            refused(KeyRecoveryStop::SurveyChanged),
-            "{case}"
-        );
+        let ended = |signer: &Signer| {
+            assert_eq!(signer.pending_key_recovery(), None, "{case}");
+            assert_eq!(signer.status(), SignerStatus::FirstAccountPresent, "{case}");
+        };
+        ended(&first);
+        let present: SignerError = Refusal::FirstAccountPresent.into();
+        assert_eq!(first.resume().await.unwrap_err(), present, "{case}");
         drop(first);
         let mut reopened = Signer::open(world.env(store.clone()), world.keyring())
             .await
             .unwrap();
-        assert_eq!(
-            reopened.resume().await.unwrap_err(),
-            refused(KeyRecoveryStop::SurveyChanged),
-            "{case}"
-        );
-        assert_eq!(pending_digest(&world, store.as_ref()), Some(before));
+        ended(&reopened);
+        assert_eq!(reopened.resume().await.unwrap_err(), present, "{case}");
+        reopened.restore(confirmed()).await.unwrap();
+        signs_on(&world, &mut reopened).await;
         assert!(!world.dispatch.app(&x).departed);
         assert!(
             world

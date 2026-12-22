@@ -1,10 +1,12 @@
 //! Disposition of an ordinary existing enrollment before the recovery signs its version
 //! (Dispatch spec 12.8, Dispatch account binding 3).
 
+use pubky_dispatch_core::http::ErrorCode;
+
 use super::{
-    AccountObservation, Enrollment, EnrollmentAnswer, Flow, Held, KeyEnrollmentStep,
-    KeyRecoveryStop, RecordsFault, Refusal, RequestClient, Result, Signer, SignerError, Target,
-    UserConfirmed, gate, stop,
+    AccountObservation, ClientError, Enrollment, EnrollmentAnswer, Flow, Held, KeyEnrollmentStep,
+    KeyRecoveryStop, RecordsFault, RecoveryEnrollment, Refusal, RequestClient, Result, Signer,
+    SignerError, Target, UserConfirmed, gate, stop,
 };
 
 impl Signer {
@@ -20,7 +22,9 @@ impl Signer {
     /// Stop a pending ordinary key recovery on the holder's confirmation (Dispatch spec 12.8).
     /// Where its enrollment may already have been sent, retry that exact enrollment to
     /// obtain its result. The call signs no identity document. With the result already
-    /// recorded, or before the first possible send, it needs no network.
+    /// recorded, or before the first possible send, it needs no network. Where the service
+    /// shows that it changed its key, or that the account the recovery selected is gone, there
+    /// is no result to wait for, and it stops too.
     ///
     /// # Errors
     ///
@@ -44,19 +48,19 @@ impl Signer {
         let (observed, signed) = enrollment.existing(&self.state.identity, &origin)?;
         let held = if fresh { Held::Fresh } else { Held::InPlace };
         if matches!(step, KeyEnrollmentStep::Sending) {
-            let answer = self.key_enrollment_answer(&observed, &signed, held).await?;
-            if answer.service_key != observed.body().service_key {
-                return Err(stop(KeyRecoveryStop::NotServing));
+            match self.key_enrollment_answer(&observed, &signed, held).await {
+                Ok(answer) => {
+                    if !self.enrollment_settled(&observed, &answer).await? {
+                        return Err(stop(KeyRecoveryStop::NotServing));
+                    }
+                }
+                Err(SignerError::Dispatch(error)) => {
+                    if !self.selected_account_gone(&observed, &error).await? {
+                        return Err(error.into());
+                    }
+                }
+                Err(error) => return Err(error),
             }
-        }
-        if held == Held::InPlace && self.state.before_first_version() {
-            // The original signed creation was retired when the holder selected this
-            // serving account. A fresh survey still needs that authenticated selection.
-            let flow = Flow::FirstAccountPresent {
-                origin,
-                observation: observed.carried().clone(),
-            };
-            return self.commit(self.state.clone(), Some(flow)).await;
         }
         self.clear_key_recovery(held).await
     }
@@ -65,13 +69,10 @@ impl Signer {
     /// recovery with the key alone at the serving account"): before the first possible send
     /// of its enrollment, or once that enrollment's success from the selected service key is
     /// recorded, its exact bytes sent again to learn it. An outcome still unknown is the
-    /// error, with nothing else committed. An answer under another key can't stop it. An
-    /// account the service says it doesn't host is refused as the recovery refuses it: with
-    /// the selected account's erasure shown completed, the recovery ends there, as it would
-    /// itself, with this one send; with none shown, nothing else is committed, since a
-    /// service whose mark is lost answers so too (Dispatch account binding 2-3). An answer
-    /// under another key is returned with the `false`, for the recovery that goes on to take
-    /// rather than send its enrollment again.
+    /// error, with nothing else committed. An answer under another key can't stop it. A
+    /// refused enrollment is refused as the recovery refuses it, with this one send
+    /// ([`Signer::enrollment_refused`]). An answer under another key is returned with the
+    /// `false`, for the recovery that goes on to take rather than send its enrollment again.
     pub(crate) async fn key_recovery_may_stop(
         &mut self,
     ) -> Result<(bool, Option<EnrollmentAnswer>)> {
@@ -93,16 +94,87 @@ impl Signer {
         match self.key_enrollment_answer(&observed, &signed, held).await {
             Ok(answer) if answer.service_key == observed.body().service_key => Ok((true, None)),
             Ok(answer) => Ok((false, Some(answer))),
-            Err(SignerError::Dispatch(error)) if error.is_not_hosted() => {
-                let refused = stop(KeyRecoveryStop::NotServing);
-                Err(if self.selected_account_erased(&observed).await? {
-                    self.end_key_recovery(held, refused).await
-                } else {
-                    refused
-                })
+            Err(SignerError::Dispatch(error)) => {
+                Err(self.enrollment_refused(&observed, held, error).await)
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// What the refusal `error` of the pending enrollment leaves. Where the service shows
+    /// that the account it selected is gone, no answer can come any more, and the recovery
+    /// ends. Otherwise it stays pending, also when the service says it doesn't host the
+    /// identity, since one whose mark is lost answers so too (Dispatch account binding 2-3).
+    pub(super) async fn enrollment_refused(
+        &mut self,
+        observed: &AccountObservation,
+        held: Held,
+        error: ClientError,
+    ) -> SignerError {
+        let not_serving = stop(KeyRecoveryStop::NotServing);
+        match self.selected_account_gone(observed, &error).await {
+            Ok(true) => self.end_key_recovery(held, not_serving).await,
+            Ok(false) if error.is_not_hosted() => not_serving,
+            Ok(false) => error.into(),
+            Err(unread) => unread,
+        }
+    }
+
+    /// Whether `answer`, the success of the exact enrollment at the account creation in
+    /// `observed`, lets the recovery end (Dispatch spec 12.8): it is under the service key the
+    /// recovery selected, or the service changed that key since (Dispatch spec 12.5), which
+    /// its account discovery then shows by naming the answer's key. The recovery's survey is
+    /// bound to the selected key, so it can't succeed there again.
+    pub(super) async fn enrollment_settled(
+        &self,
+        observed: &AccountObservation,
+        answer: &EnrollmentAnswer,
+    ) -> Result<bool> {
+        let selected = observed.body();
+        if answer.service_key == selected.service_key {
+            return Ok(true);
+        }
+        let now = self.discovery(&selected.origin, None).await??;
+        Ok(now.body().service_key == answer.service_key)
+    }
+
+    /// Whether the service that refused the enrollment with `error` shows that the account
+    /// selected in `observed` is gone: its erasure completed since, or a later account took its
+    /// place. A service that lost the later one too can answer with its recovery notice
+    /// (Dispatch wire 7.6). The selected key's own refusal is checked with that key. One that
+    /// key didn't sign proves nothing: only a discovery that verifies under another key shows
+    /// that the service changed its key (Dispatch spec 12.5) and may have signed the refusal
+    /// with it. A zero mark can also answer not hosted: the refusal alone never shows this
+    /// (Dispatch account binding 2-3).
+    async fn selected_account_gone(
+        &self,
+        observed: &AccountObservation,
+        error: &ClientError,
+    ) -> Result<bool> {
+        let selected = observed.body();
+        let pinned = match error {
+            ClientError::Dispatch {
+                status: 404 | 409, ..
+            }
+            | ClientError::Dispatch {
+                code: ErrorCode::RecoveryRequired,
+                ..
+            } => Some(selected.service_key),
+            ClientError::BadServiceSignature { status: 404 | 409 } => None,
+            _ => return Ok(false),
+        };
+        let now = self.discovery(&selected.origin, pinned).await??;
+        let now = now.body();
+        if pinned.is_none() && now.service_key == selected.service_key {
+            return Ok(false);
+        }
+        let erased = now.store_id == selected.store_id
+            && now.erased_at > selected.erased_at
+            && now.erased_at >= selected.created;
+        // A later creation, also where the service lost that account and only its mark is left:
+        // the selected account is served no more (Dispatch account binding 1).
+        let replaced = now.created > selected.created;
+        Ok(erased || replaced)
     }
 
     /// Persist possible dispatch before HTTP and a verified success before another survey.
@@ -162,7 +234,39 @@ impl Signer {
         self.commit(self.state.clone(), flow).await
     }
 
-    pub(super) async fn clear_key_recovery(&mut self, held: Held) -> Result<()> {
+    /// End a recovery with the key alone refused before its version was signed, with
+    /// `refused`, as a stop ends it: records made for it on a store that held none are
+    /// deleted, and this signer reads as not set up from then on. In place the records stay as
+    /// they were, also before the install's first version: a recovery kept there would refuse
+    /// every survey after this one once its service can't serve what it selected. Over unusable
+    /// records, nothing was written.
+    pub(super) async fn end_key_recovery(
+        &mut self,
+        held: Held,
+        refused: SignerError,
+    ) -> SignerError {
+        let ended = self.clear_key_recovery(held).await;
+        ended.err().unwrap_or(refused)
+    }
+
+    /// Remove the pending recovery. Before the first version, a fresh survey still needs the
+    /// authenticated selection of the serving account: the original signed creation was retired
+    /// when the holder selected it.
+    async fn clear_key_recovery(&mut self, held: Held) -> Result<()> {
+        if held == Held::InPlace
+            && self.state.before_first_version()
+            && let Some(Flow::KeyRecover {
+                origin,
+                enrollment: RecoveryEnrollment::Ready { observation, .. },
+                ..
+            }) = self.flow.clone()
+        {
+            let flow = Flow::FirstAccountPresent {
+                origin,
+                observation,
+            };
+            return self.commit(self.state.clone(), Some(flow)).await;
+        }
         match held {
             Held::Fresh => {
                 self.delete_records().await?;

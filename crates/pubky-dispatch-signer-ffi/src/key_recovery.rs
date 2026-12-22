@@ -282,7 +282,9 @@ impl Signer {
 
     /// Stop a recovery with the key alone that hasn't signed its version yet, on the user's
     /// confirmation (Dispatch spec 12.8). Where its enrollment may have been sent, the same
-    /// enrollment is sent again for its result. Nothing is signed.
+    /// enrollment is sent again for its result. Where the service shows that it changed its
+    /// key, or that the account the recovery selected is gone, there is no result to wait for,
+    /// and the recovery stops too. Nothing is signed.
     ///
     /// Refused with `RefusalKind::NoPendingKeyRecovery` once the recovery signed its version
     /// or while another flow is pending. An answer that can't be verified, or none, leaves the
