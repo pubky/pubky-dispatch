@@ -52,7 +52,7 @@ pub(crate) const RELAY_LOOKUPS: usize = 2;
 /// threads a release needs are all held by host callbacks that never answer, the release
 /// waits for one; a shutdown waiting for it answers [`SignerFfiError::Closing`] after 30
 /// seconds, and the close stays joinable.
-const BLOCKING_THREADS: usize = 2 * SIGNER_CALLS + RELAY_LOOKUPS + 2;
+pub(crate) const BLOCKING_THREADS: usize = 2 * SIGNER_CALLS + RELAY_LOOKUPS + 2;
 
 /// How long work that calls the host waits for a blocking thread to take it up
 /// ([`blocking`]).
@@ -259,6 +259,11 @@ async fn run_call_within_unless<T: Send + 'static>(
             _ => return Err(SignerFfiError::RuntimeUnavailable),
         },
     };
+    #[cfg(test)]
+    if let Ok(Some((placed, go))) = PLACE_GATE.try_with(Clone::clone) {
+        placed.notify_one();
+        go.notified().await;
+    }
     let Some(work) = work.into_inner() else {
         return Err(SignerFfiError::RuntimeUnavailable);
     };
@@ -301,6 +306,16 @@ pub(crate) async fn on_thread_of_its_own<T: Send + 'static>(
 /// tests don't each hold some and wait for the rest.
 #[cfg(test)]
 pub(crate) static CALLS_FILLED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Told once a signer call has its place, and what it then waits for.
+#[cfg(test)]
+pub(crate) type PlaceGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Set by a test around a signer call, to hold it between its place and its thread.
+    pub(crate) static PLACE_GATE: Option<PlaceGate>;
+}
 
 /// The failure of work that didn't reach its end.
 fn stopped(failed: tokio::task::JoinError) -> SignerFfiError {

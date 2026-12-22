@@ -260,6 +260,15 @@ fn probe(name: &str, stack: usize) -> Option<()> {
             let survey = env.survey_key_recovery_new(vault.boxed(), store.boxed(), None);
             assert_eq!(refusal(block_on(survey)), RefusalKind::KeyRecovery);
         })),
+        "survey_provider_loss_with_key" => measured(Box::new(move || {
+            let survey =
+                env.survey_provider_loss_with_key(vault.boxed(), store.boxed(), ORIGIN.into());
+            // No service here to answer the account discovery.
+            assert!(matches!(
+                block_on(survey),
+                Err(SignerFfiError::Service { .. })
+            ));
+        })),
         "drop_signer" => {
             let signer = on_thread("set-up", SET_UP_STACK, move || {
                 block_on(env.create_signer(vault.boxed(), store.boxed(), ORIGIN.into())).unwrap()
@@ -442,6 +451,18 @@ fn sqlite_probe(name: &str, host: &Host, stack: usize) -> Option<()> {
             );
             assert_eq!(refusal(block_on(survey)), RefusalKind::KeyRecovery);
         })),
+        "survey_provider_loss_with_key_sqlite" => measured(Box::new(move || {
+            let survey = env.survey_provider_loss_with_key_sqlite(
+                vault.boxed(),
+                store_dir,
+                key_vault.boxed(),
+                ORIGIN.into(),
+            );
+            assert!(matches!(
+                block_on(survey),
+                Err(SignerFfiError::Service { .. })
+            ));
+        })),
         "shutdown_sqlite_signers" => measured(Box::new(move || {
             block_on(shutdown_sqlite_signers(store_dir)).unwrap();
         })),
@@ -522,6 +543,7 @@ fn exports() -> Vec<&'static str> {
         "restore_own",
         "take_over_signing",
         "survey_key_recovery_new",
+        "survey_provider_loss_with_key",
         "signer_call",
         "shutdown",
         "drop_signer",
@@ -538,6 +560,7 @@ fn exports() -> Vec<&'static str> {
             "restore_own_sqlite",
             "take_over_signing_sqlite",
             "survey_key_recovery_new_sqlite",
+            "survey_provider_loss_with_key_sqlite",
             "shutdown_sqlite_signers",
             "checkpoint_sqlite_store",
         ]);
@@ -556,6 +579,7 @@ fn exports() -> Vec<&'static str> {
             "take_over_signing_with_the_key_alone",
             "recover",
             "recover_over_unusable",
+            "declare",
         ]);
         if cfg!(feature = "sqlite-store") {
             names.extend([
@@ -571,8 +595,8 @@ fn exports() -> Vec<&'static str> {
 /// An export that needs a signing install backed up through the scripted service first, on a
 /// thread of `stack` bytes; the set-up and the clean-up run out of the measure. Each ends
 /// well: a restore, from the signer backup or over records it proves unusable, a recovery
-/// with the identity key alone, a review of an app's request, and the calls that approve by a
-/// sign-in link.
+/// with the identity key alone, a provider loss declared with it, a review of an app's
+/// request, and the calls that approve by a sign-in link.
 #[cfg(feature = "test-fixtures")]
 fn fixture_probe(name: &str, stack: usize) -> Option<()> {
     use crate::restore::tests::{CONFIRMED, DISCARDED, Home, Vault as Seeded, damage, enrolled};
@@ -652,6 +676,19 @@ fn fixture_probe(name: &str, stack: usize) -> Option<()> {
                     block_on(recovery.recover(Vec::new(), CONFIRMED))
                 };
                 signing(recovered.unwrap());
+            }));
+        }
+        "declare" => {
+            let loss = on_thread("set-up", SET_UP_STACK, move || {
+                let survey = service.survey_provider_loss_with_key(
+                    Box::new(Seeded),
+                    MemoryHost::default().boxed(),
+                    ORIGIN.into(),
+                );
+                block_on(survey).unwrap()
+            });
+            measured(Box::new(move || {
+                signing(block_on(loss.declare(Vec::new(), CONFIRMED)).unwrap());
             }));
         }
         #[cfg(feature = "sqlite-store")]
