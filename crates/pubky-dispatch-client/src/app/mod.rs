@@ -4067,7 +4067,8 @@ impl App {
         self.state.receive_keys.keys().copied().collect()
     }
 
-    /// The alarm that stopped the app, if any.
+    /// The alarm that stopped the app, if any: the one status that says the app is stopped,
+    /// and why. `None` again once it ended ([`Alarm`]).
     pub fn alarm(&self) -> Option<&Alarm> {
         self.state.alarm.as_ref()
     }
@@ -5512,9 +5513,10 @@ impl App {
     /// could break. The app keeps the alarm and stops, as for one it found itself: every
     /// later call is refused, for every protocol of the app, not only the one that raised
     /// it, until the user resolves it, by moving to another provider or declaring a provider
-    /// loss. The store keeps it: only a restore or a fresh join, on a store without it,
-    /// starts again without it. So a protocol raises it only on evidence the service
-    /// signed, never on a doubt of its own.
+    /// loss. It ends as any other does ([`Alarm`]), told to every protocol
+    /// ([`AppEvent::AlarmEnded`]). So a protocol raises it only on evidence signed by the
+    /// service followed now, at its generation, never on a doubt of its own: what an earlier
+    /// generation's service signed is resolved.
     ///
     /// `reason` names the rule broken, without content: it is kept and shown, cut to
     /// [`MAX_REGRESSION_REASON_BYTES`], 256 bytes, at a character boundary. Returns the

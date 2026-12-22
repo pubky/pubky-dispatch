@@ -1043,6 +1043,17 @@ impl App {
         Ok(())
     }
 
+    /// Refuse a call that follows the own identity once nothing can come of it: the app
+    /// left, or a compromise makes it leave (Dispatch spec 3.6). An app stopped on any other
+    /// alarm passes: what ends the alarm is what the call looks for (Dispatch spec 10.1).
+    pub(crate) fn refuse_to_follow(&self) -> Result<(), AppError> {
+        if self.state.leave.is_some() || matches!(self.state.alarm, Some(Alarm::Compromise { .. }))
+        {
+            return self.refuse_when_halted();
+        }
+        Ok(())
+    }
+
     /// Refuse a call while the app is stopped on an alarm or left. A gone app passes: the
     /// read and the provider follow report it as stopped, without asking the service.
     pub(crate) fn refuse_when_halted(&self) -> Result<(), AppError> {

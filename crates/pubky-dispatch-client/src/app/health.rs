@@ -269,7 +269,20 @@ impl App {
         Ok(next)
     }
 
+    /// Commit the step in which the app follows a later generation. It ends what held the
+    /// app at the generation left: a recovery notice (Dispatch spec 12.6) and an alarm
+    /// (Dispatch spec 10.1), each told in the same commit.
     pub(super) async fn commit_followed_generation(&mut self, mut tx: Tx) -> Result<(), AppError> {
+        if let Some(alarm) = self.state.alarm.clone() {
+            tx.delete(super::key::ALARM)?;
+            self.keep_duty(
+                &mut tx,
+                Duty::AlarmEnded {
+                    alarm,
+                    generation: self.state.meta.generation,
+                },
+            )?;
+        }
         if let Some(old) = self.state.health.notice {
             self.keep_duty(
                 &mut tx,
@@ -283,6 +296,7 @@ impl App {
             tx.delete(super::display::PENDING)?;
         }
         self.commit(tx).await?;
+        self.state.alarm = None;
         self.state.health = ServiceHealth::default();
         self.state.display_read = None;
         self.pending_health = None;

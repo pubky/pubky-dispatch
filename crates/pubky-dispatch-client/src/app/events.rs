@@ -1,5 +1,6 @@
 //! What the app tells its host: [`AppEvent`]s, collected in each call's report. Alarms
-//! (Dispatch spec 3.6, 4.3, 10.1) are also kept in the store until the user resolves them.
+//! (Dispatch spec 3.6, 4.3, 10.1) are also kept in the store until they end
+//! ([`super::Alarm`]).
 //!
 //! Events carry facts, never wording, and never message content: a host words them.
 //!
@@ -15,7 +16,7 @@
 //! shared record a view first shows divergent after a provider loss (Dispatch spec 12.6); a
 //! renewed certificate the app's protocols can't run with, not taken (Dispatch spec 3.2); the
 //! account taken as erased (Dispatch spec 12.7); a recovery notice raised or cleared (Dispatch
-//! spec 12.6); what a restore in place left behind; the messages a restore holds for their
+//! spec 12.6); an alarm ended (Dispatch spec 10.1); what a restore in place left behind; the messages a restore holds for their
 //! protocol to release or withdraw (Dispatch spec 12.4); and restored lists not yet verified,
 //! or left out of a backup, at a restore and at a provider loss (Dispatch spec 7, 12.4,
 //! 12.6). Each carries a stable [`EventId`] and is kept in the
@@ -225,6 +226,18 @@ pub enum AppEvent {
     },
     /// An alarm stopped the app.
     Alarm(Alarm),
+    /// The alarm that stopped the app ended: the app follows a later generation, which its
+    /// newest `identity.json` names (Dispatch spec 10.1). Told to every protocol, in the
+    /// commit that ends it, so one that paused for the alarm goes on.
+    #[non_exhaustive]
+    AlarmEnded {
+        /// The durable host event.
+        id: EventId,
+        /// The alarm that ended.
+        alarm: Alarm,
+        /// The generation the app follows now.
+        generation: u64,
+    },
     /// A message passed every check and its effect was committed with the cursor move.
     MessageReceived {
         /// The original verified feed observation for this delivery (Dispatch wire 7.5).
@@ -1271,6 +1284,7 @@ impl AppEvent {
             Self::Parked { id, .. } => *id,
             Self::RecoveryRequired { id, .. }
             | Self::RecoveryNoticeCleared { id, .. }
+            | Self::AlarmEnded { id, .. }
             | Self::EffectRefused { id, .. }
             | Self::EffectUncertain { id, .. }
             | Self::ReleasedDuplicate { id, .. }
@@ -1495,6 +1509,10 @@ pub(crate) enum Duty {
     RecoveryNoticeCleared {
         generation: u64,
     },
+    AlarmEnded {
+        alarm: Alarm,
+        generation: u64,
+    },
     Parked {
         seq: u64,
         stored_id: u64,
@@ -1716,6 +1734,11 @@ impl Duty {
             Self::RecoveryNoticeCleared { generation } => {
                 AppEvent::RecoveryNoticeCleared { id, generation }
             }
+            Self::AlarmEnded { alarm, generation } => AppEvent::AlarmEnded {
+                id,
+                alarm,
+                generation,
+            },
             Self::Parked {
                 seq,
                 stored_id,

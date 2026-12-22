@@ -24,7 +24,7 @@ use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc, VersionOrder};
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::App;
-use super::error::{Alarm, AppError};
+use super::error::{Alarm, AppError, Refusal};
 use super::state::{CachedDoc, Floor, Reader, SourceReads, Tx, key};
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
@@ -103,6 +103,9 @@ impl App {
     /// sample during or after the read invalidates it. A missing, older or unavailable
     /// copy and a failed read leave the current version without a new confirmation.
     ///
+    /// An app stopped on an alarm reads it too: a later generation ends the alarm (Dispatch
+    /// spec 10.1), at the next [`App::receive`] or [`App::follow_provider`].
+    ///
     /// # Errors
     ///
     /// The alarm a copy raises (equivocation, a removed app listed again); a copy that
@@ -110,7 +113,10 @@ impl App {
     pub async fn refresh_identity(&mut self) -> Result<IdentityRefresh, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            self.refuse_when_stopped()?;
+            self.refuse_to_follow()?;
+            if self.state.gone.is_some() {
+                return Err(Refusal::Gone.into());
+            }
             let identity = self.state.meta.identity;
             let start = self.clock.sample();
             let read = read_homeserver(self.env.homeserver.as_ref(), &identity).await;

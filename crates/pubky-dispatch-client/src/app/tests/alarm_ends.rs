@@ -1,0 +1,590 @@
+//! How an alarm ends (Dispatch spec 10.1): in the step in which the app follows a later
+//! generation its own `identity.json` names, and in no other way.
+
+use std::sync::Arc;
+
+use pubky_dispatch_core::keys::ReceiveKey;
+use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::records::{
+    IDENTITY_PATH, ReceiveKeyBody, ReceiveKeyRecord, RemovedApp, RenewedCert,
+};
+use pubky_dispatch_core::scopes::Permission;
+use pubky_dispatch_core::sig::SignedDoc;
+
+use super::moves::{
+    LossProtocol, NEXT, Router, freeze_for, has, join, join_on, load_loss, lost_world,
+    lost_world_beside, next_key, note_at, publish_at,
+};
+use super::*;
+use crate::app::provider::{MoveRecord, MoveStep, keys};
+use crate::app::state::key;
+use crate::app::{
+    Alarm, AppError, AppEvent, IdentityRefresh, ProviderStatus, Refusal, UserConfirmed,
+};
+use crate::store::{Fault as StoreFault, FaultStore};
+use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault};
+
+const STOPPED: AppError = AppError::Refused(Refusal::Stopped);
+
+/// The service key of alice's account.
+fn service_secret() -> [u8; 32] {
+    seed("service/alice")
+}
+
+/// The requests sent to `origin` so far.
+fn asked(router: &Router, origin: &str) -> usize {
+    router
+        .log()
+        .iter()
+        .filter(|line| line.contains(origin))
+        .count()
+}
+
+/// The sample protocol finds the service at fault, and the app stops.
+async fn stop(app: &mut App) -> Alarm {
+    let alarm = app
+        .raise_rollback("sample", "a record went back")
+        .await
+        .unwrap();
+    assert_eq!(app.alarm(), Some(&alarm));
+    alarm
+}
+
+/// The ends told in `events`: the alarm and the generation followed.
+fn ends(events: &[AppEvent]) -> Vec<(Alarm, u64)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::AlarmEnded {
+                alarm, generation, ..
+            } => Some((alarm.clone(), *generation)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The signer declares generation 1 lost at the same origin under the same service key,
+/// which serves generation 2 from an empty state.
+fn lose_in_place(w: &World, router: &Router) -> Arc<ScriptedDispatch> {
+    let again =
+        ScriptedDispatch::recovering(&w.alice, service_secret(), Arc::clone(&w.clock), 2, 1)
+            .unwrap();
+    assert_eq!(again.service_key(), w.dispatch.service_key());
+    router.add(ORIGIN, &again);
+    publish_at(
+        w,
+        &again,
+        Inbox::new(ORIGIN, again.service_key()),
+        2,
+        Some(1),
+    );
+    again
+}
+
+/// The account goes on at [`NEXT`] under generation 2, with no freeze the app saw.
+fn move_on(w: &World, router: &Router) -> Arc<ScriptedDispatch> {
+    let next = w.dispatch.import_into_at(next_key().to_bytes(), NEXT);
+    router.add(NEXT, &next);
+    publish_at(w, &next, Inbox::new(NEXT, next.service_key()), 2, None);
+    next
+}
+
+/// A loss declared at the same origin, under the same key, ends the alarm in the commit
+/// that follows it. Until then the app asks that service nothing.
+#[tokio::test]
+async fn test_alarm_ends_at_a_loss_declared_in_place() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    w.note(me, "before");
+    app.receive(None).await.unwrap();
+    let alarm = stop(&mut app).await;
+
+    let before = asked(&router, ORIGIN);
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    assert_eq!(app.follow_provider().await.unwrap_err(), STOPPED);
+    assert_eq!(app.check_for_move().await.unwrap_err(), STOPPED);
+    assert_eq!(asked(&router, ORIGIN), before, "{:?}", router.log());
+
+    let again = lose_in_place(&w, &router);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(ends(&report.events), [(alarm.clone(), 2)]);
+    assert!(has(&report.events, |e| matches!(
+        e,
+        AppEvent::ProviderLost {
+            lost_generation: 1,
+            generation: 2
+        }
+    )));
+    assert_eq!(app.alarm(), None);
+    assert_eq!(app.cursor().generation, 2);
+
+    // As after any loss: reconcile first, then attempts and reads as ever.
+    assert!(app.reconcile_mode());
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.refresh_identity().await.unwrap();
+    assert_eq!(app.may_attempt(false), Ok(()));
+    let seq = note_at(&w, &again, me, "after");
+    let report = app.receive(None).await.unwrap();
+    assert!(has(&report.events, |e| matches!(
+        e,
+        AppEvent::MessageReceived { seq: at, .. } if *at == seq
+    )));
+
+    // The store holds no alarm, and tells its end until the host acknowledges it.
+    drop(app);
+    let mut app = App::load(
+        router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        me,
+    )
+    .await
+    .unwrap();
+    assert_eq!(app.alarm(), None);
+    let kept = app.unacknowledged_events().await.unwrap();
+    assert_eq!(ends(&kept), [(alarm, 2)]);
+    app.ack_events(kept.iter().filter_map(AppEvent::id).next_back().unwrap())
+        .await
+        .unwrap();
+    assert!(app.pending_duty_events().await.unwrap().is_empty());
+}
+
+/// A loss recovered at another service ends the alarm too, and every protocol is told,
+/// not only the one that raised it.
+#[tokio::test]
+async fn test_alarm_ends_at_a_loss_at_another_service() {
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let chat = Arc::new(LossProtocol {
+        name: Some("chat"),
+        ..LossProtocol::default()
+    });
+    let lost = lost_world_beside(
+        Arc::clone(&store),
+        &[Permission::ReplyAdd],
+        false,
+        false,
+        vec![chat],
+    )
+    .await;
+    let mut app = load_loss(&lost, store).await.unwrap();
+    let alarm = stop(&mut app).await;
+    let before = asked(&lost.router, ORIGIN);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(ends(&report.events), [(alarm, 2)]);
+    assert_eq!(app.alarm(), None);
+    assert_eq!(asked(&lost.router, ORIGIN), before);
+    let kept = app.pending_duty_events().await.unwrap();
+    let told = kept
+        .iter()
+        .find(|kept| matches!(kept.event, AppEvent::AlarmEnded { .. }))
+        .unwrap();
+    assert_eq!(told.owners, ["sample", "chat"]);
+}
+
+/// A move to another service ends the alarm, whether the app had begun the move before it
+/// stopped or never saw the freeze. The steps the move owed at the service left are not
+/// made.
+#[tokio::test]
+async fn test_alarm_ends_at_a_move() {
+    for began in [false, true] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join(&w, &router).await;
+        let me = app.app_id();
+        let mut staged = None;
+        if began {
+            w.dispatch.freeze(&freeze_for(&w, &next_key(), 2)).unwrap();
+            staged = Some(w.dispatch.import_into(next_key().to_bytes()));
+            // The read of the old feed to its end breaks off, so the move still owes it.
+            w.dispatch.fail_next(Fault::Unreachable {
+                path: "/feed".into(),
+                after: 1,
+            });
+            app.receive(None).await.unwrap_err();
+            let mv: MoveRecord = app.reader().get(keys::MOVE).await.unwrap().unwrap();
+            assert_eq!(mv.step, MoveStep::Seen);
+        }
+        let alarm = stop(&mut app).await;
+        let before = asked(&router, ORIGIN);
+        assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+        let next = staged.unwrap_or_else(|| w.dispatch.import_into_at(next_key().to_bytes(), NEXT));
+        router.add(NEXT, &next);
+        publish_at(&w, &next, Inbox::new(NEXT, next.service_key()), 2, None);
+        let seq = note_at(&w, &next, me, "after");
+        // Any call that follows the identity ends it, not only a read.
+        assert_eq!(
+            app.check_for_move().await.unwrap(),
+            ProviderStatus::Followed { generation: 2 }
+        );
+        assert_eq!(app.alarm(), None);
+        assert_eq!(app.may_attempt(false), Ok(()));
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(ends(&report.events), [(alarm, 2)]);
+        assert!(has(&report.events, |e| matches!(
+            e,
+            AppEvent::MessageReceived { seq: at, .. } if *at == seq
+        )));
+        assert_eq!(asked(&router, ORIGIN), before, "{:?}", router.log());
+    }
+}
+
+/// A new service key at the same origin is a later generation too.
+#[tokio::test]
+async fn test_alarm_ends_at_a_key_change_in_place() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let alarm = stop(&mut app).await;
+    let changed = w.dispatch.change_key_into(next_key().to_bytes());
+    router.add(ORIGIN, &changed);
+    publish_at(
+        &w,
+        &changed,
+        Inbox::new(ORIGIN, changed.service_key()),
+        2,
+        None,
+    );
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(ends(&report.events), [(alarm, 2)]);
+    assert_eq!(app.alarm(), None);
+}
+
+/// Nothing but a later generation of the verified newest document ends the alarm: not a
+/// newer version at the same generation, an older version naming a later one, a document
+/// that doesn't verify, a Homeserver that doesn't answer, or the time and a restart. The
+/// service serves the app well all the while, and is asked nothing.
+#[tokio::test]
+async fn test_alarm_stays_without_a_verified_later_generation() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let alarm = stop(&mut app).await;
+    let before = asked(&router, ORIGIN);
+
+    // The app sees the second of two versions only.
+    w.next_doc(|_| {});
+    let newer = w.next_doc(|body| body.data_epoch += 1);
+    // The new epoch's keys would be the service's to serve: they wait.
+    assert!(matches!(
+        app.refresh_identity().await.unwrap(),
+        IdentityRefresh::Newer { .. }
+    ));
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    assert_eq!(app.own_identity().version(), newer.version());
+
+    let mut older = newer.body().clone();
+    older.version -= 1;
+    older.generation = 2;
+    older.inbox = Inbox::new(NEXT, next_key().verifying_key().to_bytes());
+    let older = IdentityDoc::sign(&w.alice, older).unwrap();
+    w.homeserver.publish(&older).unwrap();
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    assert_eq!(
+        app.refresh_identity().await.unwrap(),
+        IdentityRefresh::Older {
+            served: older.version()
+        }
+    );
+
+    let mut forged = newer.body().clone();
+    forged.version += 1;
+    forged.generation = 2;
+    forged.inbox = Inbox::new(NEXT, next_key().verifying_key().to_bytes());
+    let forged = IdentityDoc::sign(&w.alice, forged).unwrap();
+    let forged = SignedDoc {
+        body: forged.signed().body.clone(),
+        sig: newer.signed().sig.clone(),
+    };
+    w.homeserver.put(
+        w.alice.public(),
+        IDENTITY_PATH,
+        serde_json::to_vec(&forged).unwrap(),
+    );
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    assert!(app.refresh_identity().await.is_err());
+
+    w.homeserver.set_down(true);
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    w.homeserver.set_down(false);
+    w.homeserver.publish(&newer).unwrap();
+    w.clock.advance_ms(30 * 86_400_000);
+    let mut app = App::load(
+        router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        me,
+    )
+    .await
+    .unwrap();
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    assert_eq!(app.alarm(), Some(&alarm));
+    assert_eq!(app.may_attempt(false), Err(Refusal::Stopped));
+    assert_eq!(app.own_identity().version(), newer.version());
+    assert!(ends(&app.unacknowledged_events().await.unwrap()).is_empty());
+    assert_eq!(asked(&router, ORIGIN), before, "{:?}", router.log());
+}
+
+/// An alarm at the service followed next is a new one: that service must extend what the
+/// app verified before it stopped. It ends at the generation after.
+#[tokio::test]
+async fn test_alarm_at_the_next_service_stands_on_its_own() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    // The next service took the account over from before the last entry the app read.
+    let next = w.dispatch.import_into_at(next_key().to_bytes(), NEXT);
+    w.note(me, "missing in the import");
+    app.receive(None).await.unwrap();
+    let first = stop(&mut app).await;
+    router.add(NEXT, &next);
+    publish_at(&w, &next, Inbox::new(NEXT, next.service_key()), 2, None);
+
+    let error = app.receive(None).await.unwrap_err();
+    let AppError::Alarm(second) = error else {
+        panic!("{error:?}");
+    };
+    assert!(matches!(second, Alarm::Rollback { .. }), "{second:?}");
+    assert_eq!(app.alarm(), Some(&second));
+    let told = app.take_events();
+    assert_eq!(ends(&told), [(first, 2)]);
+    assert!(has(&told, |e| *e == AppEvent::Alarm(second.clone())));
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    assert_eq!(app.may_attempt(false), Err(Refusal::Stopped));
+
+    // The signer declares that generation lost, in place.
+    let again =
+        ScriptedDispatch::recovering(&w.alice, next_key().to_bytes(), Arc::clone(&w.clock), 3, 2)
+            .unwrap();
+    router.add(NEXT, &again);
+    publish_at(
+        &w,
+        &again,
+        Inbox::new(NEXT, again.service_key()),
+        3,
+        Some(2),
+    );
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(ends(&report.events), [(second, 3)]);
+    assert_eq!(app.alarm(), None);
+}
+
+/// Two bodies of the own `identity.json` at one version stop the app; the document of a
+/// later generation, which names the authority to go on with, ends that alarm.
+#[tokio::test]
+async fn test_alarm_of_an_equivocation_ends_at_a_later_generation() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let doc = w.next_doc(|_| {});
+    app.receive(None).await.unwrap();
+    let mut body = doc.body().clone();
+    body.data_epoch += 1;
+    let other = IdentityDoc::sign(&w.alice, body).unwrap();
+    w.dispatch.deliver_identity(&other).unwrap();
+    let alarm = Alarm::Equivocation {
+        version: doc.version(),
+    };
+    assert_eq!(
+        app.receive(None).await.unwrap_err(),
+        AppError::Alarm(alarm.clone())
+    );
+    w.homeserver.publish(&doc).unwrap();
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    lose_in_place(&w, &router);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(ends(&report.events), [(alarm, 2)]);
+    assert_eq!(app.alarm(), None);
+}
+
+/// A compromise never ends: the app left, and needs a new approval.
+#[tokio::test]
+async fn test_alarm_of_a_compromise_outlasts_a_later_generation() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let thief = ReceiveKey::from_secret(1, [42; 32]);
+    let record = ReceiveKeyRecord::sign(
+        &app_keys("wallet"),
+        app.cert(),
+        ReceiveKeyBody::new(app.cert(), &thief),
+    )
+    .unwrap();
+    w.dispatch
+        .app_op(
+            &app_keys("wallet"),
+            OpKind::ReceiveKeyPut {
+                record: record.signed().clone(),
+            },
+        )
+        .unwrap();
+    app.receive(None).await.unwrap_err();
+    assert!(matches!(app.alarm(), Some(Alarm::Compromise { .. })));
+    lose_in_place(&w, &router);
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    assert_eq!(app.follow_provider().await.unwrap_err(), STOPPED);
+    assert_eq!(app.refresh_identity().await.unwrap_err(), STOPPED);
+    assert!(matches!(app.alarm(), Some(Alarm::Compromise { .. })));
+    assert!(ends(&app.unacknowledged_events().await.unwrap()).is_empty());
+}
+
+/// The alarm ends with the commit that follows the later generation: one that failed
+/// leaves the app stopped, and one whose answer was lost ends it once.
+#[tokio::test]
+async fn test_alarm_ends_with_the_commit_that_follows() {
+    for applied in [false, true] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let store = Arc::new(FaultStore::new(
+            Arc::clone(&w.store) as Arc<dyn StateStore>,
+            StoreFault::None,
+        ));
+        let mut app = join_on(
+            &w,
+            &router,
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            w.protocol.clone(),
+            &[Permission::ReplyAdd],
+        )
+        .await;
+        let alarm = stop(&mut app).await;
+        move_on(&w, &router);
+        if applied {
+            store.apply_put_once_as_unknown(key::META.as_bytes());
+        } else {
+            store.fail_put_once(key::META.as_bytes());
+        }
+        app.receive(None).await.unwrap_err();
+        if !applied {
+            assert_eq!(app.alarm(), Some(&alarm));
+            assert!(app.reader().exists(key::ALARM).await.unwrap());
+        }
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(ends(&report.events), [(alarm, 2)]);
+        assert_eq!(app.alarm(), None);
+        assert!(!app.reader().exists(key::ALARM).await.unwrap());
+        assert_eq!(app.cursor().generation, 2);
+    }
+}
+
+/// The document the Homeserver's event stream names is taken while stopped, and followed at
+/// the next read. A document that removes the app is met as ever.
+#[tokio::test]
+async fn test_alarm_stopped_app_takes_its_newest_document() {
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let lost = lost_world(Arc::clone(&store)).await;
+    let mut app = load_loss(&lost, store).await.unwrap();
+    let alarm = stop(&mut app).await;
+    assert!(matches!(
+        app.refresh_identity().await.unwrap(),
+        IdentityRefresh::Newer { .. }
+    ));
+    assert_eq!(app.alarm(), Some(&alarm));
+    assert_eq!(app.may_attempt(false), Err(Refusal::Stopped));
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(ends(&report.events), [(alarm, 2)]);
+
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    stop(&mut app).await;
+    let at = w.clock.now_ms();
+    w.next_doc(|body| {
+        body.apps.retain(|listed| listed.app_id != me);
+        body.removed.push(RemovedApp {
+            app_id: me,
+            distrust_from: at,
+        });
+    });
+    let report = app.receive(None).await.unwrap();
+    assert!(report.stopped);
+    assert!(has(&report.events, |e| *e == AppEvent::Removed));
+    assert_eq!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
+}
+
+/// A renewal and a new data epoch learned of while stopped ask the service nothing: the app
+/// takes both at the service it goes on at.
+#[tokio::test]
+async fn test_alarm_stopped_app_takes_a_renewal_where_it_goes_on() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let old = app.cert().clone();
+    w.clock.advance_ms(1000);
+    let renewed = cert_for(
+        &w.alice,
+        &app_keys("wallet"),
+        w.clock.now_ms(),
+        &["sample-a"],
+    );
+    w.dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: me,
+            cert: renewed.signed().clone(),
+        })
+        .unwrap();
+    let report = app.receive(None).await.unwrap();
+    assert!(has(&report.events, |e| matches!(e, AppEvent::RenewalSeen)));
+    stop(&mut app).await;
+    let before = asked(&router, ORIGIN);
+    w.next_doc(|body| {
+        body.data_epoch += 1;
+        body.apps.retain(|listed| listed.app_id != me);
+        body.apps.push(ListedApp {
+            app_id: me,
+            cert: renewed.hash(),
+        });
+        body.renewed.push(RenewedCert {
+            app_id: me,
+            cert: old.hash(),
+            until: None,
+        });
+    });
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    assert_eq!(asked(&router, ORIGIN), before, "{:?}", router.log());
+    assert_eq!(app.cert().hash(), old.hash());
+    move_on(&w, &router);
+    app.receive(None).await.unwrap();
+    app.receive(None).await.unwrap();
+    assert_eq!(app.alarm(), None);
+    assert_eq!(app.cert().hash(), renewed.hash());
+    assert_eq!(asked(&router, ORIGIN), before, "{:?}", router.log());
+}
+
+/// An app that stopped before its registration was answered doesn't send it again: that
+/// asks the service it stopped at.
+#[tokio::test]
+async fn test_alarm_stopped_app_sends_no_owed_registration() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
+    w.dispatch.fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    App::join(
+        router.env(&w, Arc::clone(&store)),
+        w.protocol.clone(),
+        World::config(),
+        w.approve(&app_keys("wallet"), &["sample-a"]),
+    )
+    .await
+    .map(|_| ())
+    .unwrap_err();
+    let mut app = App::load(
+        router.env(&w, store),
+        w.protocol.clone(),
+        World::config(),
+        app_keys("wallet").app_id_bytes(),
+    )
+    .await
+    .unwrap();
+    stop(&mut app).await;
+    let before = asked(&router, ORIGIN);
+    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    assert_eq!(asked(&router, ORIGIN), before, "{:?}", router.log());
+}

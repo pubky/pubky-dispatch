@@ -109,6 +109,11 @@ A signed `not_hosted` reply prompts the app to recheck its signed provider docum
 If the document still names this service, repeated unavailable reads count toward
 the outage reported by `provider_health`.
 
+An alarm other than `Alarm::Compromise` ends once the app follows a later generation of
+its `identity.json`. A host whose read loop ended on `Refusal::Stopped` keeps it
+running at the usual pause, and stops showing the alarm at `AppEvent::AlarmEnded`. A
+protocol that paused for an alarm resumes there.
+
 A separate display process that can exit during a peek needs a durable original
 transport reply. Reserve the signed page with `App::begin_display_read`, render
 with `App::display_preview` and pass the retained receipt to the state owner on

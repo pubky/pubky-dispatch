@@ -1,6 +1,7 @@
 //! The app layer's flow tests, against the scripted Dispatch of [`crate::testing`], its
 //! Homeserver, and a neutral sample protocol. Keys come from the test seeds.
 
+mod alarm_ends;
 mod awaiting_key;
 mod consumed;
 mod feed_wait;
