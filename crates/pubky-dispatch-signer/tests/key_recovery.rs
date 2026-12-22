@@ -3278,6 +3278,145 @@ async fn test_key_recovery_at_a_given_service_past_a_backup_naming_a_former_one(
     }
 }
 
+/// How the former service answers for the account.
+#[derive(Clone, Copy, Debug)]
+enum FormerAnswer {
+    /// It can't be reached.
+    Unreachable,
+    /// Its origin is someone else's, whose answer carries no signature.
+    Parked,
+    /// `503 staged`, signed.
+    Staged,
+    /// `503 recovery_required`, signed, naming the generation the recovery there left.
+    RecoveryRequired,
+}
+
+/// A recovery with the key alone at a service the user gave, [`CURRENT`], past a backup that
+/// holds the version that started a recovery at [`FORMER`], which answers `answer`. The
+/// Homeserver's copy is there only if `published`.
+async fn past_a_mid_recovery_backup(answer: FormerAnswer, published: bool) {
+    let world = World::new();
+    let moved = moved_twice(&world).await;
+    let newest = moved.current.identity_doc().unwrap();
+    let backup = moved.former_files.0.clone();
+    world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+    if !published {
+        world.homeserver.files.lock().unwrap().remove(IDENTITY_PATH);
+    }
+    let refuse = |code, current| {
+        moved.former.fail_next(DispatchFault::Error {
+            path: "/apps".into(),
+            code,
+            current,
+        });
+    };
+    match answer {
+        FormerAnswer::Unreachable => moved.router.remove(FORMER),
+        FormerAnswer::Parked => {
+            let answers = MockTransport::with_handler(|_| Ok(unsigned(404)));
+            moved.router.add(FORMER, Arc::new(answers));
+        }
+        FormerAnswer::Staged => refuse(ErrorCode::Staged, serde_json::Value::Null),
+        FormerAnswer::RecoveryRequired => {
+            let notice = pubky_dispatch_core::http::RecoveryNotice {
+                generation: moved.first.generation(),
+                reason: pubky_dispatch_core::http::NoticeReason::Behind,
+                permanent: false,
+            };
+            refuse(ErrorCode::RecoveryRequired, notice.to_current());
+        }
+    }
+    let store = Arc::new(MemoryStore::new());
+    let shown = Signer::survey_key_recovery_new_at(
+        routed(&world, &store, &moved.router),
+        world.keyring(),
+        CURRENT,
+    )
+    .await
+    .unwrap();
+    let version = moved.at_former.version();
+    assert_eq!(shown.backup, BackupFound::Stale { version });
+    let signer = Signer::restore_new(
+        routed(&world, &store, &moved.router),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{answer:?}, {published}: {error:?}"));
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(doc.inbox(), newest.inbox(), "{answer:?}, {published}");
+    assert_eq!(doc.generation(), newest.generation());
+    assert_eq!(doc.version(), newest.version() + 1);
+    assert_eq!(doc.body().signer, signer.install_id());
+}
+
+#[tokio::test]
+async fn test_key_recovery_at_a_given_service_past_a_mid_recovery_backup_unchecked() {
+    // The former service's origin answers without a signature. The user gave the service that
+    // serves the account now, and confirmed the recovery there: it goes on, also where the
+    // Homeserver lost its copy (Dispatch spec 12.8, Dispatch wire 3.13).
+    for published in [false, true] {
+        past_a_mid_recovery_backup(FormerAnswer::Parked, published).await;
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_at_a_given_service_past_a_mid_recovery_backup_holding_no_copy() {
+    // The former service can't be reached, holds the account staged, or awaits a recovery:
+    // restoring the backup would count each as no copy and take the old recovery up again
+    // there, in place of the one the user confirmed at the service that serves the account
+    // now (Dispatch spec 12.8, Dispatch wire 3.13).
+    for answer in [
+        FormerAnswer::Unreachable,
+        FormerAnswer::Staged,
+        FormerAnswer::RecoveryRequired,
+    ] {
+        for published in [false, true] {
+            past_a_mid_recovery_backup(answer, published).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_key_only_surveys_wait_out_an_outage_after_the_discovery() {
+    // The service stops answering between its account discovery and `GET /apps`, whose server
+    // error an intermediary gives: the discovery asked again gets no answer, so nothing shows
+    // that the account is refused. Both surveys return the error, and the same call goes
+    // through once the service answers (Dispatch spec 12.8).
+    let world = World::new();
+    let (first, _) = world.enrolled().await;
+    drop(first);
+    for loss in [false, true] {
+        let survey = async || {
+            let env = world.env(Arc::new(MemoryStore::new()));
+            if loss {
+                Signer::survey_provider_loss_with_key(env, world.keyring(), DISPATCH_ORIGIN).await
+            } else {
+                Signer::survey_key_recovery_new(env, world.keyring()).await
+            }
+        };
+        world.dispatch.fail_next(DispatchFault::ErrorSignedWith {
+            path: "/apps".into(),
+            code: ErrorCode::Unavailable,
+            secret: [0x77; 32],
+        });
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/account".into(),
+            after: 1,
+        });
+        let error = survey().await.unwrap_err();
+        assert!(
+            dispatch_error(&error, |error| matches!(
+                error,
+                ClientError::BadServiceSignature { status: 503 }
+            )),
+            "{loss}: {error:?}"
+        );
+        survey().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn test_key_recovery_only_the_local_copy_names_the_current_service() {
     let world = World::new();

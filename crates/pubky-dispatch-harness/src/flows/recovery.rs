@@ -12,6 +12,8 @@
 //! chain. What an upload merges is in [`super::upload`].
 
 #[cfg(test)]
+mod key_change;
+#[cfg(test)]
 mod member;
 #[cfg(test)]
 pub(super) use member::{app_env, join_member};

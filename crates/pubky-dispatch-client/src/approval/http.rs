@@ -21,8 +21,9 @@ pub trait InboxHttp: Sync {
     ///
     /// # Errors
     ///
-    /// Return [`Error::Timeout`] on timeout or [`Error::Unavailable`] if the
-    /// client cannot prepare the request.
+    /// Return [`Error::Timeout`] on timeout, [`Error::InvalidInbox`] for a relay
+    /// the client never contacts, which ends its delivery, or
+    /// [`Error::Unavailable`] if the client cannot prepare the request now.
     fn request(
         &self,
         method: Method,
@@ -275,6 +276,8 @@ mod tests {
                 Ok(self.0.request(method, url))
             }
         }
+        // A workspace build gives this client TLS, which needs a provider even for plain HTTP.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Resolving(
             Client::builder()
                 .redirect(inbox_http::redirect::Policy::none())

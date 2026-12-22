@@ -690,6 +690,18 @@ impl RealDispatch {
         .await
     }
 
+    /// The operator changes the service key with the service's own step, the service stopped
+    /// for it (Dispatch spec 12.5). Returns the new key. An account keeps the key it has until
+    /// it follows.
+    #[cfg(test)]
+    pub(crate) async fn change_service_key(&mut self) -> Result<[u8; 32], HarnessError> {
+        self.while_stopped(async |_, _, key_dir| {
+            let lock = FileKeyStore::lock_dir(key_dir).map_err(setup)?;
+            FileKeyStore::change_key(key_dir, &lock).map_err(setup)
+        })
+        .await
+    }
+
     #[cfg(test)]
     pub(crate) async fn restore_database(
         &mut self,
@@ -925,17 +937,6 @@ impl RealDispatch {
                 generation,
             };
             retire::run(&options).await.map(|_| ()).map_err(setup)
-        })
-        .await
-    }
-
-    /// The operator changes the service key, the service stopped as the step requires
-    /// (Dispatch spec 12.5). Returns the new key.
-    #[cfg(test)]
-    pub(crate) async fn change_service_key(&mut self) -> Result<[u8; 32], HarnessError> {
-        self.while_stopped(async |_, _, key_dir| {
-            let lock = FileKeyStore::lock_dir(key_dir).map_err(setup)?;
-            FileKeyStore::change_key(key_dir, &lock).map_err(setup)
         })
         .await
     }

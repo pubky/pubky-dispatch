@@ -974,7 +974,7 @@ impl App {
 
     /// The recovery record's time: the first item of the new sequence, checked against the
     /// chain view (Dispatch spec 12.6 step 1). Without one, the service time stamped on the
-    /// registration's answer, which is never before the declaration.
+    /// registration's answer, which is never before the declaration. A time of 0 is none.
     ///
     /// # Errors
     ///
@@ -984,7 +984,7 @@ impl App {
         loss: &LossRecord,
         tx: &mut super::state::Tx,
     ) -> Result<u64, AppError> {
-        let registered = self.client.last_server_time();
+        let registered = self.client.last_server_time().filter(|at| *at > 0);
         let fallback = || {
             registered.ok_or_else(|| {
                 AppError::from(ClientError::InvalidResponse(
@@ -992,6 +992,7 @@ impl App {
                 ))
             })
         };
+        let dated = |at: u64| if at > 0 { Ok(at) } else { fallback() };
         let generation = self.state.meta.generation;
         let query = FeedQuery {
             after: Some(Position { generation, seq: 0 }),
@@ -1050,7 +1051,7 @@ impl App {
                         match roster::opening(first, second, &self.state.own_doc, loss, pinned) {
                             Ok(Some((doc, at))) => {
                                 self.keep_recovery_opening(&doc, tx).await?;
-                                return Ok(at);
+                                return dated(at);
                             }
                             Ok(None) => {}
                             Err(alarm) => return Err(self.raise(alarm).await),
@@ -1070,7 +1071,7 @@ impl App {
         else {
             return fallback();
         };
-        Ok(at)
+        dated(at)
     }
 
     /// Step 3: upload what the app holds, before its first record write at the new service
@@ -1601,6 +1602,37 @@ mod tests {
         app.receive(None).await.unwrap();
         let info = app.recovery_info().await.unwrap().unwrap();
         assert_eq!(info.loss.declared_at_ms, declared);
+    }
+
+    #[tokio::test]
+    async fn test_loss_service_time_of_zero_is_no_time() {
+        // The last time the service stamped before this step is 0, and the feed shows no
+        // recovery record: a loss dated by it would have closed its window long ago, so the
+        // step fails as with no time at all (Dispatch spec 12.6 step 1).
+        use crate::app::tests::moves::{empty_first_page, load_loss, loss_registration_unanswered};
+        let (lost, store, _) = loss_registration_unanswered(60_000).await;
+        let mut app = load_loss(&lost, store).await.unwrap();
+        let loss = app.loss_record().await.unwrap().unwrap();
+        let now = crate::clock::Clock::now_ms(lost.w.clock.as_ref());
+        lost.w.clock.set_ms(0);
+        let first = FeedQuery {
+            after: Some(Position {
+                generation: app.state.meta.generation,
+                seq: 0,
+            }),
+            limit: Some(1),
+            wait: None,
+        };
+        app.client.feed(first).await.unwrap();
+        assert_eq!(app.client.last_server_time(), Some(0));
+        lost.w.clock.set_ms(now);
+        empty_first_page(&lost);
+        let mut tx = app.tx().unwrap();
+        let error = app.recovery_time(&loss, &mut tx).await.unwrap_err();
+        assert!(
+            matches!(error, AppError::Dispatch(ClientError::InvalidResponse(_))),
+            "{error:?}"
+        );
     }
 
     #[test]

@@ -433,17 +433,19 @@ fn stop(stop: KeyRecoveryStop) -> SignerError {
     Refusal::KeyRecovery(stop).into()
 }
 
-/// Whether the service gave no answer about the account for now, so the same call is made
-/// again: it wasn't reached, or it answered `503 unavailable`, as it answers every request
-/// while it has no trusted time (Dispatch wire 7.3, 7.6). A server error the signer can't
-/// check is the same, also with a key pinned: the service signs that `503` with its newest
-/// key, whichever key the account is served under (Dispatch spec 12.5). It is never a
-/// [`KeyRecoveryStop`], which can lead the user to declare the provider lost.
+/// Whether the service wasn't reached, or answered `503 unavailable`, as it answers every
+/// request while it has no trusted time (Dispatch wire 7.3, 7.6): the same call is made again.
+/// It is never a [`KeyRecoveryStop`], which can lead the user to declare the provider lost.
+fn unavailable(error: &ClientError) -> bool {
+    matches!(error, ClientError::Transport(_)) || error.code() == Some(ErrorCode::Unavailable)
+}
+
+/// Whether an account discovery or an enrollment got no answer for now ([`unavailable`]). The
+/// service signs both with its newest key, so a server error the signer can't check is the
+/// same there, also with an earlier key pinned (Dispatch spec 12.5). At `GET /apps` it isn't:
+/// see [`Signer::apps_refused`].
 fn no_answer_for_now(error: &ClientError) -> bool {
-    matches!(
-        error,
-        ClientError::Transport(_) | ClientError::BadServiceSignature { status: 500.. }
-    ) || error.code() == Some(ErrorCode::Unavailable)
+    unavailable(error) || matches!(error, ClientError::BadServiceSignature { status: 500.. })
 }
 
 impl Signer {
@@ -518,11 +520,11 @@ impl Signer {
     /// the service named by the newest copy no longer serves the account
     /// ([`KeyRecoveryStop::NotServing`]).
     ///
-    /// If the service named by the copy can't be reached, or answers `503 unavailable` or a
-    /// server error that can't be checked, the survey returns that error in
-    /// [`SignerError::Dispatch`]. A temporary outage and an unreachable former service give
-    /// the same error. Offer to retry there, or let the user supply the current origin if
-    /// they know the account moved.
+    /// If the service named by the copy can't be reached, or answers `503 unavailable`, or its
+    /// account discovery with a server error that can't be checked, the survey returns that
+    /// error in [`SignerError::Dispatch`]. A temporary outage and an unreachable former
+    /// service give the same error. Offer to retry there, or let the user supply the current
+    /// origin if they know the account moved.
     ///
     /// The supplied service's copy must verify and name `origin` and the key that signed
     /// its answers. No copy the install reads may be newer. The survey identifies the
@@ -1172,11 +1174,16 @@ impl Signer {
             .await
         {
             Ok(answer) => answer,
-            Err(error) if no_answer_for_now(&error) || unchecked(&error) => {
-                return Err(error.into());
+            Err(error) => {
+                let error = self
+                    .apps_refused(error, &target, seen.iter().copied())
+                    .await?;
+                return Err(match error {
+                    error if unavailable(&error) || unchecked(&error) => error.into(),
+                    ClientError::Dispatch { .. } => stop(KeyRecoveryStop::NotServing),
+                    _ => stop(KeyRecoveryStop::DispatchCopy),
+                });
             }
-            Err(ClientError::Dispatch { .. }) => return Err(stop(KeyRecoveryStop::NotServing)),
-            Err(_) => return Err(stop(KeyRecoveryStop::DispatchCopy)),
         };
         // Rule 2: the copy verifies, at that origin, under the key that signed the answers.
         let copy = answer
@@ -1850,6 +1857,51 @@ impl Signer {
         )
     }
 
+    /// What the failure `error` of `GET /apps` at `target` says, under the key the account
+    /// discovery just verified with. A server error that key didn't sign may be the refusal of
+    /// an account that hasn't followed a service key change, signed with the key it still has
+    /// (Dispatch spec 12.5, Dispatch wire 7.3). So the account is read again under each other
+    /// key one of `copies` names for the service: a refusal that key signed is the service's
+    /// answer. Where none is, a discovery that still verifies under the same key shows that the
+    /// service answers, and `error` stands: that answer never verifies here.
+    ///
+    /// # Errors
+    ///
+    /// `error` where the discovery doesn't verify so any more: no answer for now.
+    async fn apps_refused<'a>(
+        &self,
+        error: ClientError,
+        target: &Target<'_>,
+        copies: impl Iterator<Item = &'a IdentityDoc>,
+    ) -> Result<ClientError> {
+        if !matches!(error, ClientError::BadServiceSignature { status: 500.. }) {
+            return Ok(error);
+        }
+        let earlier: std::collections::BTreeSet<[u8; 32]> = copies
+            .map(IdentityDoc::inbox)
+            .filter(|inbox| inbox.url == target.origin)
+            .map(|inbox| inbox.service_key)
+            .filter(|key| Some(*key) != target.pinned)
+            .collect();
+        for key in earlier {
+            let target = Target {
+                pinned: Some(key),
+                ..*target
+            };
+            let read = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
+                .apps()
+                .await;
+            match read {
+                Ok(_) | Err(ClientError::BadServiceSignature { .. }) => {}
+                Err(refused) => return Ok(refused),
+            }
+        }
+        match self.discovery(target.origin, None).await? {
+            Ok(now) if Some(now.body().service_key) == target.pinned => Ok(error),
+            _ => Err(error.into()),
+        }
+    }
+
     /// Read `GET /apps` at `origin` using the observed service key and account creation.
     /// Client construction can fail in the outer result. The inner result holds the creation
     /// time and app list, the request's `ClientError`, or `ClientError::Usage` if the
@@ -1962,8 +2014,22 @@ impl Signer {
         observation.enrollment_intent()?;
         let picked = match self.apps_of(to, &observation).await? {
             Ok(answer) => Some(answer),
-            Err(error) if no_answer_for_now(&error) => return Err(error.into()),
-            Err(_) => None,
+            Err(error) => {
+                let target = Target {
+                    origin: to,
+                    pinned: Some(observation.body().service_key),
+                    created: observation.body().created,
+                    identity,
+                };
+                let error = self.apps_refused(error, &target, held.iter()).await?;
+                if unavailable(&error) {
+                    return Err(error.into());
+                }
+                // The service is there to enroll at. Whatever else it answers, also what the
+                // signer can't check, as for an account that hasn't followed a service key
+                // change, shows no copy: the loss builds on the others.
+                None
+            }
         };
         if let Some(copy) = picked.as_ref().and_then(|(_, answer)| copy_of(answer)) {
             pending.insert(copy.inbox().url.clone());
