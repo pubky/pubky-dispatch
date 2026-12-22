@@ -29,6 +29,7 @@ pub(in crate::app) fn records<'a>(
         .map(|c| collection_prefix(&c.id(&selected.identity(), naming)));
     let mut rows = Vec::new().into_iter();
     let mut after = None;
+    let mut last_page = false;
     let mut installed = None;
     let mut done = false;
     std::iter::from_fn(move || {
@@ -47,10 +48,13 @@ pub(in crate::app) fn records<'a>(
                     }
                 },
             };
-            let Some((row, _)) = rows.next() else {
+            let Some((row, value)) = rows.next() else {
+                if last_page {
+                    break;
+                }
                 match store.scan(ns, index.as_bytes(), after.as_deref(), SCAN_PAGE) {
                     Ok(page) => {
-                        done = page.is_empty();
+                        last_page = page.len() < usize::try_from(SCAN_PAGE).unwrap_or(usize::MAX);
                         after = page.last().map(|(row, _)| row.clone());
                         rows = page.into_iter();
                     }
@@ -61,8 +65,17 @@ pub(in crate::app) fn records<'a>(
                 }
                 continue;
             };
-            let record = record_key(&row, index)
-                .and_then(|key| read(store, ns, &key, (installed, selected), naming, &members));
+            let record = record_key(&row, index).and_then(|key| {
+                read(
+                    store,
+                    ns,
+                    &key,
+                    decode(&value)?,
+                    (installed, selected),
+                    naming,
+                    &members,
+                )
+            });
             match record {
                 Ok(None) => continue,
                 Ok(Some(record)) => return Some(Ok(record)),
@@ -112,6 +125,7 @@ fn read(
     store: &dyn StateStore,
     ns: &str,
     key: &[u8; 32],
+    live_permanent: bool,
     (installed, selected): (&AppCert, &AppCert),
     naming: &pubky_dispatch_core::ident::NamingKey,
     members: &[Collection],
@@ -120,8 +134,8 @@ fn read(
         .get(ns, record_key_of(key).as_bytes())?
         .ok_or_else(store_corrupt)?;
     let held: HeldRecord = decode(&bytes)?;
-    if members.iter().any(|c| c.name != held.collection) {
-        return Err(store_corrupt());
+    for member in members {
+        held.check_index(&member.name, live_permanent)?;
     }
     let scope = &held.policy.read_scope;
     if !installed.holds_scope(scope) || !selected.holds_scope(scope) {

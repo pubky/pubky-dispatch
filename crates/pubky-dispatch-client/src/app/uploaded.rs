@@ -31,7 +31,7 @@
 //!
 //! [`SharedRecord::divergent`]: super::records::SharedRecord::divergent
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use pubky_dispatch_core::enc::{b64, unb64_array};
 use pubky_dispatch_core::http::ErrorCode;
@@ -409,16 +409,6 @@ impl App {
             tx.delete(&mark)?;
         }
         Ok(())
-    }
-
-    /// The records [`App::is_divergent`] says yes for.
-    pub(crate) async fn divergent_keys(&self) -> Result<BTreeSet<[u8; 32]>, AppError> {
-        self.reader()
-            .scan::<()>(DIVERGENT_PREFIX)
-            .await?
-            .into_iter()
-            .map(|(rest, ())| unb64_array(&rest).map_err(|_| StoreError::Corrupt.into()))
-            .collect()
     }
 
     /// Whether the latest view the app read of record `key` shows divergent uploads, not
