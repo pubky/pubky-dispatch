@@ -6,6 +6,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+#[cfg(feature = "approval-inbox")]
+#[allow(dead_code)]
+#[path = "common/relay.rs"]
+mod relay;
 
 use std::sync::{Arc, Mutex};
 
@@ -428,23 +432,89 @@ async fn test_later_version_backup_is_never_written_over() {
 
 #[tokio::test]
 async fn test_later_version_backup_stops_a_first_setup() {
-    // The backup of an identity whose document isn't on the Homeserver.
+    // The backup of an identity whose document isn't on the Homeserver, and a service that
+    // holds no account of it: nothing is signed, sent or kept for a first version.
     for how in RECORDS.into_iter().chain(["suite"]) {
         let world = World::new();
         let (signer, _) = world.enrolled().await;
         drop(signer);
-        let backup = later_backup(&world, how);
         let fresh = World::new();
-        fresh.homeserver.set(SIGNER_BACKUP_PATH, backup.clone());
+        fresh
+            .homeserver
+            .set(SIGNER_BACKUP_PATH, later_backup(&world, how));
         let store = empty();
-        let mut signer = Signer::create(fresh.env(store), fresh.keyring(), DISPATCH_ORIGIN).await;
-        if let Ok(signer) = &mut signer {
+        let mut signer = Signer::create(fresh.env(store.clone()), fresh.keyring(), DISPATCH_ORIGIN)
+            .await
+            .unwrap();
+        let before = (held(&fresh), snapshot(&fresh, &store));
+        for _ in 0..2 {
             assert_eq!(signer.resume().await.unwrap_err(), REFUSED, "{how}");
-        } else {
-            assert_eq!(signer.map(|_| ()).unwrap_err(), REFUSED, "{how}");
+            let after = (held(&fresh), snapshot(&fresh, &store));
+            assert_eq!(after, before, "{how}");
         }
-        assert_eq!(fresh.homeserver.file(SIGNER_BACKUP_PATH), Some(backup));
-        assert!(fresh.published().is_none(), "{how}");
-        assert!(fresh.sent_docs().is_empty(), "{how}");
+        assert_eq!(signer.status(), SignerStatus::Enrolling, "{how}");
+    }
+}
+
+#[cfg(feature = "approval-inbox")]
+#[tokio::test]
+async fn test_later_version_backup_leaves_no_link_approval_behind() {
+    // Met where the approval's own version would be signed, or before it, where a version of
+    // this install still owes its backup.
+    for owed in [false, true] {
+        let world = World::new();
+        let (mut signer, store) = world.enrolled().await;
+        if owed {
+            *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
+            signer.set_record_max_age(Some(60)).await.unwrap_err();
+            world.homeserver.failing_path.lock().unwrap().take();
+        }
+        let readable = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+        world
+            .homeserver
+            .set(SIGNER_BACKUP_PATH, later_backup(&world, "member"));
+        let app = App::new(&["notes"], None, [9; 32]);
+        let (relay, host) = (relay::Relay::start(), relay::Host::new());
+        let link = relay.link(&app, Some(&world.key.id()));
+        let before = (held(&world), snapshot(&world, &store));
+        for _ in 0..2 {
+            let review = signer.review_link(&link).unwrap();
+            let refused = signer.approve_link(review, &host).await;
+            assert_eq!(refused.unwrap_err(), REFUSED, "{owed}");
+            let after = (held(&world), snapshot(&world, &store));
+            assert_eq!(after, before, "{owed}");
+        }
+        assert_eq!((relay.count("POST"), host.granted()), (0, 0), "{owed}");
+
+        // The same link is accepted once the backup is one this version reads.
+        world.homeserver.set(SIGNER_BACKUP_PATH, readable);
+        let review = signer.review_link(&link).unwrap();
+        signer.approve_link(review, &host).await.unwrap();
+        assert_eq!(host.granted(), 1, "{owed}");
+    }
+}
+
+#[tokio::test]
+async fn test_later_version_backup_stops_an_erasure_before_it_starts() {
+    // At an account that answers the recovery notice too, whose `GET /apps` ends the checks
+    // before the copies.
+    for notice in [false, true] {
+        let world = World::new();
+        let (mut signer, store) = world.enrolled().await;
+        let seq = world.dispatch.seq();
+        signer.set_record_max_age(Some(60)).await.unwrap();
+        world
+            .homeserver
+            .set(SIGNER_BACKUP_PATH, later_backup(&world, "member"));
+        if notice {
+            world.dispatch.restore_to(seq);
+        }
+        let before = (held(&world), snapshot(&world, &store));
+        let refused = signer.close_account(confirmed()).await;
+        assert_eq!(refused.unwrap_err(), REFUSED, "{notice}");
+        assert_eq!(signer.status(), SignerStatus::Signing, "{notice}");
+        let after = (held(&world), snapshot(&world, &store));
+        assert_eq!(after, before, "{notice}");
+        assert!(!world.dispatch.erased(), "{notice}");
     }
 }

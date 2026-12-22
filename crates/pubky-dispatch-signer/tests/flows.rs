@@ -335,6 +335,37 @@ async fn test_first_enrollment_set_up_elsewhere_holds_at_a_changed_store_or_afte
 }
 
 #[tokio::test]
+async fn test_first_enrollment_holds_before_it_signs_where_the_homeserver_shows_a_set_up() {
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    // The chosen service holds no account, but another install set the identity up: no
+    // creation is signed or sent, and the user restores.
+    let earlier = World::new();
+    let (_signer, _) = earlier.enrolled().await;
+    for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+        let world = World::new();
+        let kept = earlier.homeserver.file(path).unwrap();
+        world.homeserver.set(path, kept.clone());
+        let store = Arc::new(MemoryStore::new());
+        let mut signer = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                signer.resume().await,
+                Err(Refusal::FirstEnrollmentHeld.into()),
+                "{path}"
+            );
+        }
+        assert_eq!(signer.status(), SignerStatus::FirstEnrollmentHeld);
+        assert_eq!(world.distinct_requests("POST", "/v1/enroll"), 0);
+        assert_eq!(world.homeserver.file(path), Some(kept));
+        // Its restore isn't refused for the setup in progress.
+        let refused = signer.restore(UserConfirmed::shown_and_confirmed()).await;
+        assert_ne!(refused.unwrap_err(), Refusal::FlowInProgress.into());
+    }
+}
+
+#[tokio::test]
 async fn test_first_enrollment_hold_stays_after_its_alert_is_dismissed() {
     let world = World::new();
     let store = Arc::new(MemoryStore::new());
@@ -1078,39 +1109,40 @@ async fn test_signer_a_new_version_survives_a_crash_at_every_commit() {
 }
 
 #[tokio::test]
-async fn test_signer_an_unreadable_backup_before_the_first_version_is_refused_with_an_alert() {
-    let world = World::new();
-    let garbage = b"not a backup".to_vec();
-    world.homeserver.set(SIGNER_BACKUP_PATH, garbage.clone());
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    // Every attempt is the same typed refusal, never the staged Dispatch's `503`.
-    for _ in 0..2 {
-        let error = signer.resume().await.unwrap_err();
-        assert_eq!(error, SignerError::Refused(Refusal::UnreadableBackup));
+async fn test_signer_an_unreadable_file_before_the_first_version_is_refused_before_it_signs() {
+    use pubky_dispatch_core::records::IDENTITY_PATH;
+    let garbage = b"not a document".to_vec();
+    for (path, refusal, alerts) in [
+        (IDENTITY_PATH, Refusal::HomeserverCopyUnreadable, vec![]),
+        (
+            SIGNER_BACKUP_PATH,
+            Refusal::UnreadableBackup,
+            vec![Alert::UnreadableBackupBeforeEnrollment],
+        ),
+    ] {
+        let world = World::new();
+        world.homeserver.set(path, garbage.clone());
+        let store = Arc::new(MemoryStore::new());
+        let mut signer = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
+            .await
+            .unwrap();
+        // Every attempt is the same typed refusal, never the staged Dispatch's `503`.
+        for _ in 0..2 {
+            assert_eq!(signer.resume().await, Err(refusal.clone().into()));
+        }
+        assert_eq!(signer.alerts(), alerts);
+        assert_eq!(signer.status(), SignerStatus::Enrolling);
+        // Nothing written over the file, nothing signed or sent.
+        assert_eq!(world.homeserver.file(path), Some(garbage.clone()));
+        assert!(world.homeserver.writes.lock().unwrap().is_empty());
+        assert_eq!(world.distinct_requests("POST", "/v1/enroll"), 0);
+        // Once the user removes it, the enrollment goes on from where it stopped.
+        world.homeserver.files.lock().unwrap().remove(path);
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Signing);
+        assert_eq!(world.backup().identity_doc().version(), 1);
+        assert_eq!(world.distinct_requests("POST", "/v1/enroll"), 1);
     }
-    assert!(
-        signer
-            .alerts()
-            .contains(&Alert::UnreadableBackupBeforeEnrollment)
-    );
-    assert_eq!(signer.status(), SignerStatus::Enrolling);
-    // Nothing written over the backup, nothing delivered.
-    assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH), Some(garbage));
-    assert!(world.sent_docs().is_empty());
-    // Once the user removes it, the enrollment goes on from where it stopped.
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
-    signer.resume().await.unwrap();
-    assert_eq!(signer.status(), SignerStatus::Signing);
-    assert_eq!(world.backup().identity_doc().version(), 1);
-    assert_eq!(world.distinct_requests("POST", "/v1/enroll"), 1);
 }
 
 #[tokio::test]

@@ -21,14 +21,13 @@
 //! holds no secret: a restore opens it with the identity key it already holds.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::{AppCert, IdentityBody, IdentityDoc, Limits, RemovedApp, StoredPart, fmt};
 use crate::enc::{b64, kid, serde_b64, unb64, unb64_array, zbase32_encode};
 use crate::envelope::{self, MAX_FRAMED_JSON_LEN, Recipient};
 use crate::error::{Error, Result, invalid};
-use crate::json::{holds_unread, parse_json};
+use crate::json::{Names, parse_json};
 use crate::keys::IdentityKey;
 use crate::labels;
 use crate::sig::{self, SignedDoc};
@@ -83,8 +82,8 @@ struct RecordsIn {
     v: u64,
     kind: String,
     identity: String,
-    #[serde(skip_serializing)]
-    identity_secret: Option<String>,
+    #[serde(default, deserialize_with = "secret_text", skip_serializing)]
+    identity_secret: Option<Zeroizing<String>>,
     identity_doc: SignedDoc,
     account_created: String,
     revoked_apps: Vec<String>,
@@ -97,12 +96,11 @@ struct RecordsIn {
     pending_distrust: Vec<RemovedApp>,
 }
 
-impl Drop for RecordsIn {
-    fn drop(&mut self) {
-        if let Some(secret) = &mut self.identity_secret {
-            secret.zeroize();
-        }
-    }
+/// The secret's text, wiped when dropped, also where a later member fails to read.
+fn secret_text<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Zeroizing<String>>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.map(Zeroizing::new))
 }
 
 /// The plaintext as the signer writes it: the members in the order of Dispatch wire 3.12, the
@@ -225,7 +223,7 @@ impl SignerRecords {
     /// check that failed; the text never quotes the plaintext.
     pub fn parse(json: &[u8], identity: &[u8; 32]) -> Result<Self> {
         let wire = read_plaintext(json, HANDOVER_KIND, identity)?;
-        let Some(text) = wire.identity_secret.as_deref() else {
+        let Some(text) = &wire.identity_secret else {
             return invalid("Dispatch wire 3.12 check 1: no identity_secret");
         };
         let secret =
@@ -394,20 +392,18 @@ impl SignerRecords {
 /// `identity` is `identity`, and it holds no member this version doesn't read, which its next
 /// backup would drop (Dispatch wire 3.12, 3.13).
 fn read_plaintext(json: &[u8], kind: &str, identity: &[u8; 32]) -> Result<RecordsIn> {
-    let mut members: Value = parse_json(json).map_err(|e| at_check(1, e))?;
-    let secret = members
-        .as_object_mut()
-        .and_then(|members| members.remove("identity_secret"));
-    if let Some(Value::String(mut secret)) = secret {
-        secret.zeroize();
-    }
+    // The names alone first: a later version's hand-over holds the identity secret where this
+    // version may not look for it, so none of its text is copied.
+    let Names::Object(mut members) = parse_json(json).map_err(|e| at_check(1, e))? else {
+        return invalid("Dispatch wire 3.12 check 1: not a JSON object");
+    };
     // Before every other rule: a later version may change any other member.
-    match members.get("v").and_then(Value::as_u64) {
-        Some(1) => {}
-        Some(2..) => return later("Dispatch wire 3.12 check 1: v is above 1"),
+    match members.get("v") {
+        Some(Names::Integer(1)) => {}
+        Some(Names::Integer(2..)) => return later("Dispatch wire 3.12 check 1: v is above 1"),
         _ => return invalid("Dispatch wire 3.12 check 1: v isn't 1"),
     }
-    let wire: RecordsIn = parse_json(json).map_err(|e| at_check(1, e))?;
+    let wire: RecordsIn = serde_json::from_slice(json).map_err(|e| at_check(1, e.into()))?;
     if wire.kind != kind {
         return Err(Error::Invalid(format!(
             "Dispatch wire 3.12 check 1: kind isn't {kind}"
@@ -416,7 +412,12 @@ fn read_plaintext(json: &[u8], kind: &str, identity: &[u8; 32]) -> Result<Record
     if crate::enc::pubky_key(&wire.identity).ok().as_ref() != Some(identity) {
         return invalid("Dispatch wire 3.12 check 1: another identity");
     }
-    if holds_unread(&members, &serde_json::to_value(&wire)?) {
+    // Only a hand-over's is read (Dispatch wire 3.13), and it is never written back here.
+    if kind == HANDOVER_KIND {
+        members.remove("identity_secret");
+    }
+    let read: Names = serde_json::from_value(serde_json::to_value(&wire)?)?;
+    if Names::Object(members).holds_unread(&read) {
         return later("Dispatch wire 3.12 check 1: a member this version doesn't read");
     }
     Ok(wire)
@@ -1163,6 +1164,8 @@ impl DeliveryKind {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     #[test]
@@ -1319,6 +1322,11 @@ mod tests {
                     "{backup} {nth}: {error}"
                 );
             }
+        }
+        // A backup holds no identity secret (Dispatch wire 3.13).
+        for secret in [Value::Null, b64(&identity().secret_bytes()).into()] {
+            let read = read_edited(true, &|v| v["identity_secret"] = secret.clone());
+            assert!(matches!(read, Err(Error::LaterVersion(_))));
         }
     }
 

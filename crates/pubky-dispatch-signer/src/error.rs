@@ -386,9 +386,9 @@ pub enum Refusal {
     /// binding 3).
     #[error("refused: first enrollment cannot be restarted at this service")]
     FirstEnrollmentUnavailable,
-    /// The identity was set up elsewhere while this install's signed first creation was
-    /// pending ([`crate::Alert::FirstEnrollmentHeld`]). The user can restore the signer
-    /// (Dispatch account binding 3 and spec 12.8).
+    /// The identity was set up elsewhere, before this install signed a first creation or while
+    /// that was pending ([`crate::Alert::FirstEnrollmentHeld`]). The user can restore the
+    /// signer (Dispatch account binding 3 and spec 12.8).
     #[error("refused: this identity was set up elsewhere during first enrollment")]
     FirstEnrollmentHeld,
     /// First discovery found an account or its mark before this install signed a creation.
@@ -406,9 +406,9 @@ pub enum Refusal {
     UnreadableBackup,
     /// A later version of the signer wrote what this call would build on or write over: the
     /// signer backup, a hand-over or a copy of `identity.json`. The version this one signs, or
-    /// its backup, would drop what it doesn't read, so nothing is signed or sent for the
-    /// identity and nothing is written over it (Dispatch spec 12.8). The host tells the user
-    /// to update the app: the updated one makes the same call.
+    /// its backup, would drop what it doesn't read, so no version is signed or sent and nothing
+    /// is written over it (Dispatch spec 12.8). Only a revocation still goes to the Dispatch.
+    /// The host tells the user to update the app: the updated one makes the same call.
     #[error("refused: a later version of the signer wrote this; update the app")]
     WrittenByLaterVersion,
     /// A flow is in progress, or a restore's version naming this install is owed or in flight,
@@ -433,9 +433,9 @@ pub enum Refusal {
     HomeserverCopyMissing,
     /// The Homeserver's `identity.json` doesn't verify, which the signer's own steps never
     /// leave. At a provider loss it is refused as [`Refusal::HomeserverCopyMissing`] is, with
-    /// the same way past it. Found before a new first creation takes an expired one's place,
-    /// nothing is signed: [`crate::Signer::resume`] goes on once the user removed the file or
-    /// it verifies again (Dispatch account binding 3).
+    /// the same way past it. Found before a first creation is signed, or a new one for one that
+    /// expired, nothing is signed: [`crate::Signer::resume`] goes on once the user removed the
+    /// file or it verifies again (Dispatch account binding 3).
     #[error("refused: the Homeserver's identity.json doesn't verify")]
     HomeserverCopyUnreadable,
     /// The Dispatch holds a newer `identity.json` that this install didn't sign, which it

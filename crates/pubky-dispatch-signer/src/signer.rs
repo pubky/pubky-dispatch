@@ -147,9 +147,9 @@ pub enum SignerStatus {
     /// Set up, but no Dispatch has accepted a first `identity.json` yet: [`Signer::resume`]
     /// finishes the enrollment.
     Enrolling,
-    /// The identity was set up elsewhere while this install's signed first creation was
-    /// pending ([`Alert::FirstEnrollmentHeld`]). Offer a confirmed [`Signer::restore`]
-    /// (Dispatch account binding 3, Dispatch spec 12.8).
+    /// The identity was set up elsewhere, before this install signed a first creation or while
+    /// that was pending ([`Alert::FirstEnrollmentHeld`]). Offer a confirmed
+    /// [`Signer::restore`] (Dispatch account binding 3, Dispatch spec 12.8).
     FirstEnrollmentHeld,
     /// The selected service already held an account or its mark before this install signed
     /// a creation. Offer a confirmed [`Signer::restore`] (Dispatch spec 12.8).
@@ -1962,7 +1962,8 @@ impl Signer {
     /// With neither, a file that can't be read: [`Refusal::UnreadableBackup`], with its
     /// alert, or [`Refusal::HomeserverCopyUnreadable`]. It may be another install's, so
     /// nothing is signed over it, and [`Signer::resume`] goes on once it is gone or readable
-    /// again. Otherwise the Homeserver's error, the vault's or the store's.
+    /// again. [`Refusal::WrittenByLaterVersion`] for a backup of a later version. Otherwise the
+    /// Homeserver's error, the vault's or the store's.
     async fn set_up_at_homeserver(&mut self) -> Result<bool> {
         let document = self
             .env
@@ -2017,6 +2018,11 @@ impl Signer {
                 observation: observation.carried().clone(),
             };
             return self.commit(self.state.clone(), Some(flow)).await;
+        }
+        // Before anything is signed or sent: the first version's backup would replace the one
+        // there.
+        if self.set_up_at_homeserver().await? {
+            return self.hold_first_enrollment().await;
         }
         self.keep_first_enrollment(origin, nonce, policy, &observation)
             .await

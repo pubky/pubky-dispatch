@@ -6,12 +6,12 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::{CLOCK_TOLERANCE_MS, Inbox, check_tag, decode, encode, fmt, open_value};
 use crate::enc::{hash, serde_b64};
 use crate::error::{Error, Result, invalid};
-use crate::json::{MAX_INT, holds_unread};
+use crate::json::{MAX_INT, Names};
 use crate::keys::IdentityKey;
 use crate::labels;
 use crate::sig::SignedDoc;
@@ -464,27 +464,37 @@ impl IdentityDoc {
     /// whitespace (Dispatch wire 1.1). A member it leaves out when absent or empty may be
     /// written as `null` or empty.
     fn holds_unread_members(&self) -> Result<bool> {
-        let signed: Value = serde_json::from_slice(&self.signed.body_bytes()?)?;
-        let read: Value = serde_json::from_slice(&self.body.to_json()?)?;
-        let (Value::Object(signed), Value::Object(read)) = (&signed, &read) else {
+        let signed: Names = serde_json::from_slice(&self.signed.body_bytes()?)?;
+        let read: Names = serde_json::from_slice(&self.body.to_json()?)?;
+        let (Names::Object(signed), Names::Object(read)) = (signed, read) else {
             return Ok(true);
         };
-        Ok(signed.iter().any(|(name, value)| match read.get(name) {
-            Some(known) => holds_unread(value, known),
-            // A name it leaves out can only be `null` or empty here: else it would read it.
-            None => !self.left_out_when_empty(read, name),
-        }))
+        for (name, value) in &signed {
+            let unread = match read.get(name) {
+                Some(known) => value.holds_unread(known),
+                // A name it leaves out can only be `null` or empty here: else it would read it.
+                None => !self.left_out_when_empty(name)?,
+            };
+            if unread {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// Whether this version reads the top-level member `name` and left it out of `read`, its
-    /// own encoding of this body: the reader is asked, not a list kept beside it. A name it
-    /// reads, given a value of no type it takes, fails to read or reads otherwise; an unknown
-    /// one is passed over.
-    fn left_out_when_empty(&self, read: &Map<String, Value>, name: &str) -> bool {
-        let mut probe = read.clone();
-        probe.insert(name.to_owned(), Value::String("\u{0}".to_owned()));
-        serde_json::from_value::<IdentityBody>(Value::Object(probe))
-            .map_or(true, |probed| probed != self.body)
+    /// Whether this version reads the top-level member `name`, which its own encoding of this
+    /// body leaves out: the reader is asked, not a list kept beside it. A name it reads, given
+    /// a value of no type it takes, fails to read or reads otherwise; an unknown one is passed
+    /// over.
+    fn left_out_when_empty(&self, name: &str) -> Result<bool> {
+        let mut probe = serde_json::to_value(&self.body)?;
+        if let Some(members) = probe.as_object_mut() {
+            members.insert(name.to_owned(), Value::String("\u{0}".to_owned()));
+        }
+        Ok(
+            serde_json::from_value::<IdentityBody>(probe)
+                .map_or(true, |probed| probed != self.body),
+        )
     }
 
     /// The signed document, in its exact bytes.

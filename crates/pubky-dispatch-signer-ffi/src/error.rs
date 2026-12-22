@@ -526,8 +526,8 @@ failure_kinds! {
         /// binding (Dispatch account binding 3). What to do: [signer host guide, 2.1 First set-up
         /// and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstEnrollmentUnavailable,
-        /// The identity was set up elsewhere while this install's signed first creation was
-        /// pending (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
+        /// The identity was set up elsewhere, before this install signed a first creation or
+        /// while that was pending (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstEnrollmentHeld,
         /// First discovery found an account or its mark before this install signed a creation
         /// (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1
@@ -630,8 +630,8 @@ failure_kinds! {
     /// The signer alert behind an alarm or a held claim. Its details are in signer status
     /// (Dispatch spec 4.3).
     pub enum AlertKind for Alert {
-        /// The identity was set up elsewhere while this install's signed first creation was
-        /// pending (Dispatch account binding 3).
+        /// The identity was set up elsewhere, before this install signed a first creation or
+        /// while that was pending (Dispatch account binding 3).
         FirstEnrollmentHeld,
         /// A copy of `identity.json` older than the newest one a service accepted from this
         /// signer: a rollback (Dispatch spec 4.3, Dispatch wire 3.3).
