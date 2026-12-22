@@ -22,6 +22,7 @@
 //! Ed25519 signing seed then its 32-byte X25519 bundle secret. The bindings only read that
 //! vault, and wipe what it loaded once the keys are built.
 
+use crate::environment::HostEnv;
 use crate::signer::{
     CallKey, Opening, SignerWork, StoreCall, app_id, bind_signer, open_entry, validate_origin,
 };
@@ -105,8 +106,8 @@ impl fmt::Debug for ReceivingAppInfo {
 /// The key a take-over runs with: the identity it takes over, the identity's vault, empty
 /// until it has won, and the take-over with the receiving app's keys (Dispatch wire 3.12).
 pub(crate) struct ReceivingKey {
-    /// The identity's public key, which the built-in store's key must not be the seed of.
-    #[cfg(feature = "sqlite-store")]
+    /// The identity's public key, whose files the take-over writes, and which the built-in
+    /// store's key must not be the seed of.
     pub(crate) identity: [u8; 32],
     /// The host's identity vault, as the signer's.
     vault: Arc<dyn SecretVault>,
@@ -293,7 +294,6 @@ impl StoreCall for Receiving {
     fn call_key(&mut self, vault: Box<dyn HostVault>) -> Result<CallKey, SignerFfiError> {
         let taking = self.taking()?;
         Ok(CallKey::Receiving(ReceivingKey {
-            #[cfg(feature = "sqlite-store")]
             identity: self.identity,
             vault: native_vault(vault),
             taking,
@@ -367,7 +367,7 @@ fn read_app_keys(vault: &dyn HostVault) -> Result<AppKeys, KeyFailure> {
 
 /// The take-over `call`, on the host's `store`.
 pub(crate) async fn bind_receiving(
-    environment: impl FnOnce(StoreHandle) -> SignerEnv,
+    environment: impl FnOnce(StoreHandle) -> HostEnv,
     store: Box<dyn HostStore>,
     vault: Box<dyn HostVault>,
     call: Receiving,
@@ -381,7 +381,7 @@ pub(crate) async fn bind_receiving(
 /// The take-over `call`, on the built-in store in `store_dir`.
 #[cfg(feature = "sqlite-store")]
 pub(crate) async fn bind_receiving_sqlite(
-    environment: impl FnOnce(StoreHandle) -> SignerEnv + Send + 'static,
+    environment: impl FnOnce(StoreHandle) -> HostEnv + Send + 'static,
     store_dir: String,
     store_key_vault: Box<dyn HostVault>,
     vault: Box<dyn HostVault>,

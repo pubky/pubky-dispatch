@@ -17,7 +17,7 @@ use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
-    Alert, Protocols, Refusal, Signer, SignerError, SignerStatus, UserConfirmed,
+    Alert, Protocols, Refusal, Signer, SignerError, SignerStatus, UserAction, UserConfirmed,
 };
 
 /// The service the signer recovers at.
@@ -1466,6 +1466,133 @@ async fn test_provider_loss_restored_mid_recovery_in_place_declares_again() {
     assert_eq!(recovered.generation(), lost.generation() + 1);
     assert_eq!(recovered.body().recovery_from, Some(lost.generation()));
     assert!(recovered.version() > refused.version());
+}
+
+#[tokio::test]
+async fn test_provider_loss_restored_mid_recovery_is_returned_by_each_call() {
+    // The backup holds a recovery's version, which its service refuses, or which it can't be
+    // reached for: the call that goes on by itself and the take-over return the signer with
+    // that recovery in progress, and so does the call made again. The loss is then declared
+    // again elsewhere (Dispatch spec 12.6 step 1, 12.8).
+    for (own, refuses) in [(true, true), (true, false), (false, true), (false, false)] {
+        let label = format!("own {own}, refuses {refuses}");
+        let world = World::new();
+        let (signer, service, router, lost, _) = refused_after_its_backup(&world).await;
+        let install = signer.install_id();
+        drop(signer);
+        let origin = NEW_ORIGIN.to_owned();
+        let status = if refuses {
+            service.fail_next(Fault::Error {
+                path: "/identity".into(),
+                code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+                current: serde_json::Value::Null,
+            });
+            SignerStatus::RecoveryRefused { origin }
+        } else {
+            router.remove(NEW_ORIGIN);
+            SignerStatus::Recovering { origin }
+        };
+        let store = Arc::new(MemoryStore::new());
+        let mut install_ids = Vec::new();
+        for call in ["first", "again"] {
+            let mut env = world.env_with(store.clone(), notes());
+            env.transport = router.clone();
+            let action = UserAction::started();
+            let restored = if own {
+                Signer::restore_own(env, world.keyring(), install, action).await
+            } else {
+                Signer::take_over_signing(env, world.keyring(), action).await
+            };
+            let restored = restored.unwrap_or_else(|error| panic!("{label}, {call}: {error:?}"));
+            assert_eq!(restored.signer.status(), status, "{label}, {call}");
+            assert_eq!(restored.cut_off, Vec::<[u8; 16]>::new(), "{label}, {call}");
+            install_ids.push(restored.signer.install_id());
+        }
+        assert_eq!(install_ids[0], install_ids[1], "{label}");
+
+        let third = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
+        let mut signer = reopened(&world, store, &router, notes()).await;
+        let recovered = signer
+            .declare_provider_loss(THIRD_ORIGIN, confirmed())
+            .await
+            .unwrap();
+        assert_eq!(recovered.body().recovery_from, Some(lost.generation()));
+        signs_again(&world, &mut signer, &third).await;
+    }
+}
+
+#[tokio::test]
+async fn test_provider_loss_ended_by_a_newer_signer_is_no_signer_to_return() {
+    // The recovery's version was never answered. Another install restored from its backup and
+    // signs at the new service, or a copy of this one goes on there, and this install found
+    // that in an earlier run. The records still say that a provider loss is in progress, but
+    // no call returns a signer that doesn't sign for it (Dispatch spec 4.3, 12.8).
+    for other in [true, false] {
+        for own in [true, false] {
+            let label = format!("other {other}, own {own}");
+            let world = World::new();
+            let store = Arc::new(MemoryStore::new());
+            let (mut signer, service, router) =
+                lost_with_an_app_in(&world, notes(), store.clone()).await;
+            let install = signer.install_id();
+            service.fail_next(Fault::Unreachable {
+                path: "/identity".into(),
+                after: 0,
+            });
+            let stopped = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+            assert!(matches!(stopped, Err(SignerError::Dispatch(_))), "{label}");
+            drop(signer);
+            let env = |store: &Arc<MemoryStore>| {
+                let mut env = world.env_with(store.clone(), notes());
+                env.transport = router.clone();
+                env
+            };
+            let elsewhere = Arc::new(MemoryStore::new());
+            if other {
+                let action = UserAction::started();
+                let taken = Signer::take_over_signing(env(&elsewhere), world.keyring(), action);
+                assert_ne!(taken.await.unwrap().signer.install_id(), install);
+            } else {
+                replace(&world, &elsewhere, &snapshot(&world, &store));
+                let mut copy = reopened(&world, elsewhere, &router, notes()).await;
+                copy.resume().await.unwrap();
+                copy.set_record_max_age(Some(60)).await.unwrap();
+            }
+            let held = service.identity_doc().unwrap();
+            let named = held.body().signer;
+            assert_eq!(named == install, !other, "{label}");
+            let mut signer = reopened(&world, store.clone(), &router, notes()).await;
+            signer.resume().await.unwrap_err();
+            let status = if other {
+                SignerStatus::ManagedBy { install: named }
+            } else {
+                SignerStatus::RecordsBehind {
+                    version: held.version(),
+                }
+            };
+            assert_eq!(signer.status(), status, "{label}");
+            drop(signer);
+
+            let action = UserAction::started();
+            let restored = if own {
+                Signer::restore_own(env(&store), world.keyring(), install, action).await
+            } else {
+                Signer::take_over_signing(env(&store), world.keyring(), action).await
+            };
+            if own && other {
+                let refused = restored.unwrap_err();
+                assert_eq!(refused, SignerError::NotNamed { install: named });
+                assert_eq!(service.identity_doc().unwrap().hash(), held.hash());
+                continue;
+            }
+            let restored = restored.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            assert_eq!(restored.signer.status(), SignerStatus::Signing, "{label}");
+            assert_eq!(restored.signer.install_id(), install, "{label}");
+            let newest = service.identity_doc().unwrap();
+            assert_eq!(newest.body().signer, install, "{label}");
+            assert!(newest.version() > held.version(), "{label}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -5943,6 +6070,41 @@ async fn test_provider_loss_declared_again_under_a_homeserver_alarm_revokes_at_i
         "{:?}",
         router.log()
     );
+}
+
+#[tokio::test]
+async fn test_provider_loss_revokes_what_a_copy_raising_the_alarm_removes_first() {
+    // The new service took the recovery's version, and its publication failed. The Homeserver
+    // then shows another body at that version, which removes the app and raises the alarm. The
+    // next run revokes the app at the new service before anything else, with the Homeserver
+    // down (Dispatch spec 12.6 step 1).
+    let world = World::new();
+    let (mut signer, service, _router) = lost_with_an_app(&world, notes()).await;
+    let id = notes_app_id();
+    *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.to_owned());
+    let _ = signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await;
+    *world.homeserver.failing_path.lock().unwrap() = None;
+    let taken = service.identity_doc().unwrap();
+    assert!(taken.listed_cert(&id).is_some());
+    let mut body = taken.body().clone();
+    body.apps.retain(|app| app.app_id != id);
+    body.removed.push(pubky_dispatch_core::records::RemovedApp {
+        app_id: id,
+        distrust_from: START_MS - 3_600_000,
+    });
+    let other = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(other.signed()).unwrap());
+    let raised = signer.resume().await;
+    assert!(
+        matches!(raised, Err(SignerError::Alarm(Alert::Equivocation { .. }))),
+        "{raised:?}"
+    );
+    assert!(service.app(&id).revoked_at.is_none());
+    *world.homeserver.down.lock().unwrap() = true;
+    let _ = signer.resume().await;
+    assert!(service.app(&id).revoked_at.is_some());
 }
 
 #[tokio::test]

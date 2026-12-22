@@ -47,6 +47,7 @@ use super::SignerEnv;
 use super::clients::{RequestClient, Target};
 use super::key_recovery::{Found, KeyRecoveryConfirmed, RestoreConfirmed, verified_removals};
 use super::recovery::lost_generations_key;
+use super::role::check_own;
 use super::{Signer, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
@@ -216,6 +217,9 @@ pub(super) struct RestoreLocal {
     /// The version a damaged flow signed, when it verifies: a source of removals only. It
     /// may never have reached a service, so it is no floor for a backup or a copy.
     pub(super) flow_signed: Option<Box<IdentityDoc>>,
+    /// Whether these are what is left of records that don't read or verify, whose replacement
+    /// raises [`Alert::RecordsReplaced`].
+    pub(super) unusable: bool,
 }
 
 impl RestoreLocal {
@@ -236,6 +240,7 @@ impl RestoreLocal {
             repair_on_install: None,
             first_account_origin: None,
             flow_signed: None,
+            unusable: false,
         };
         for copy in &local.copies {
             if let KeptCopy::Verified(doc) = copy {
@@ -260,7 +265,10 @@ impl RestoreLocal {
         Ok(local)
     }
 
-    fn unusable_for_backup(records: state::ReadRecords, identity: &[u8; 32]) -> Result<Self> {
+    pub(super) fn unusable_for_backup(
+        records: state::ReadRecords,
+        identity: &[u8; 32],
+    ) -> Result<Self> {
         let mut damaged = false;
         let flow = match records.flow {
             Ok(flow) => flow,
@@ -332,6 +340,7 @@ impl RestoreLocal {
         let verified_flow = flow.as_ref().filter(|_| intact_flow);
         let pending = verified_flow.is_some_and(Flow::blocks_restore);
         let mut local = Self::from_state(state, identity);
+        local.unusable = true;
         local.first_account_origin = verified_flow
             .and_then(Flow::first_account_origin)
             .map(str::to_owned);
@@ -383,7 +392,9 @@ impl RestoreLocal {
     }
 }
 
-fn local_damage(error: SignerError) -> Result<()> {
+/// `Ok` where `error` shows records that don't read or verify; else `error` itself, such as a
+/// read the store failed, which says nothing about them.
+pub(super) fn local_damage(error: SignerError) -> Result<()> {
     match error {
         SignerError::StoredData(_)
         | SignerError::Records(
@@ -694,6 +705,11 @@ impl Signer {
     /// key `keyring` holds and whose records this store doesn't hold, as on a new device
     /// (Dispatch spec 12.8, Dispatch wire 3.13). This install gets a signer ID of its own.
     ///
+    /// This takes the role from whichever install signs, and only the user starts it: an app
+    /// that restores by itself calls [`Signer::restore_own`], which checks whose install the
+    /// version it builds on names. Once this returns, the host saves [`Signer::install_id`]
+    /// in the app's own backup (Dispatch spec 12.8).
+    ///
     /// With the user's [`KeyRecoveryConfirmed`] in `confirmed`, a backup that is missing,
     /// unreadable or stale is recovered from with the key alone instead
     /// ([`Signer::survey_key_recovery_new`]), and a recovery a crash left on this store goes
@@ -732,7 +748,7 @@ impl Signer {
             };
         }
         let mut signer = Self::restore_target(env, keyring, store)?;
-        match (signer.restore_records(None, key.is_some()).await, key) {
+        match (signer.restore_records(None, key.is_some(), None).await, key) {
             (Err(error), Some(key)) if backup_refused(&error) => {
                 Box::pin(signer.recover_with_key(Found::Fresh(None), key)).await?;
             }
@@ -755,6 +771,11 @@ impl Signer {
     /// may confirm the missing binding of its high-water document. The alarm stays held.
     /// The same namespace owner is retained through the first atomic replacement and retry.
     /// No record is deleted before the verified replacement is committed.
+    ///
+    /// [`Signer::restore_own`] and [`Signer::take_over_signing`] make the same repair with no
+    /// question asked. A replacement raises [`Alert::RecordsReplaced`]. The host saves the
+    /// [`Signer::install_id`] this returns: a replacement has a new one, a repair in place
+    /// keeps its own.
     ///
     /// Close an open signer for this identity first ([`Signer::close`]): while one owns its
     /// records, this call is refused with `StoreError::InUse`.
@@ -798,39 +819,67 @@ impl Signer {
             (local, _) => local?,
         };
         let mut signer = Self::restore_target(env, keyring, store)?;
-        if let Some(flow) = local.repair_on_install.take() {
-            let state = local.state.take().ok_or(Refusal::FlowInProgress)?;
-            if matches!(*flow, Flow::Enroll { .. }) {
-                return Box::pin(signer.repair_first_origin(state, *flow)).await;
-            }
-            return Box::pin(signer.restore_renewal(state, *flow)).await;
+        if signer.repair_signed_step(&mut local, None).await? {
+            return Ok(signer);
         }
-        let restored = if idle
+        let key_confirmed = confirmed.0.is_some();
+        let restored = signer.restore_over(local, idle, key_confirmed, None).await;
+        match (restored, confirmed.0) {
+            (Err(error), Some(key)) if backup_refused(&error) => {
+                let records = state::read(&signer.store, &identity).await?;
+                let local = Some(Box::new(RestoreLocal::unusable(records, &identity)?));
+                Box::pin(signer.recover_with_key(Found::Fresh(local), key)).await?;
+            }
+            (result, _) => drop(result?),
+        }
+        Ok(signer)
+    }
+
+    /// Repair the unusable records `local` was read from as this install's own, where a step
+    /// it signed can go on: a first creation or a renewal. `false` where there is none. A
+    /// renewal goes on only while its own install is named; for a first creation, `own` says
+    /// which may be, as [`Signer::restore_records`] takes it.
+    pub(super) async fn repair_signed_step(
+        &mut self,
+        local: &mut RestoreLocal,
+        own: Option<[[u8; 16]; 2]>,
+    ) -> Result<bool> {
+        let Some(flow) = local.repair_on_install.take() else {
+            return Ok(false);
+        };
+        let state = local.state.take().ok_or(Refusal::FlowInProgress)?;
+        if matches!(*flow, Flow::Enroll { .. }) {
+            Box::pin(self.repair_first_origin(state, *flow, own)).await?;
+        } else {
+            Box::pin(self.restore_renewal(state, *flow)).await?;
+        }
+        Ok(true)
+    }
+
+    /// Restore over the unusable records `local` was read from, with `idle` whether no flow
+    /// was among them, and `key_confirmed` and `own` as [`Signer::restore_records`] takes
+    /// them. `false` where a held alarm keeps the records: only their account is repaired.
+    pub(super) async fn restore_over(
+        &mut self,
+        mut local: RestoreLocal,
+        idle: bool,
+        key_confirmed: bool,
+        own: Option<[[u8; 16]; 2]>,
+    ) -> Result<bool> {
+        if idle
             && let Some(state) = local.state.take_if(|state| {
                 state
                     .newest
                     .as_ref()
                     .is_some_and(|newest| newest.account.is_none())
                     && matches!(gate::refusal(state), Some(SignerError::Alarm(_)))
-            }) {
-            Box::pin(signer.repair_alarmed_account(state)).await
-        } else {
-            Box::pin(signer.restore_records(Some(local), confirmed.0.is_some()))
-                .await
-                .map(drop)
-        };
-        match (restored, confirmed.0) {
-            (Err(error), Some(key)) if backup_refused(&error) => {
-                let local = RestoreLocal::unusable(
-                    state::read(&signer.store, &identity).await?,
-                    &identity,
-                )?;
-                let local = Some(Box::new(local));
-                Box::pin(signer.recover_with_key(Found::Fresh(local), key)).await?;
-            }
-            (result, _) => result?,
+            })
+        {
+            Box::pin(self.repair_alarmed_account(state)).await?;
+            return Ok(false);
         }
-        Ok(signer)
+        Box::pin(self.restore_records(Some(local), key_confirmed, own)).await?;
+        Ok(true)
     }
 
     /// Restore only the missing original account of this install's own signed document.
@@ -876,14 +925,13 @@ impl Signer {
         Ok(())
     }
 
-    async fn restore_renewal(mut self, mut state: SignerState, flow: Flow) -> Result<Self> {
+    async fn restore_renewal(&mut self, mut state: SignerState, flow: Flow) -> Result<()> {
         // The records as read are what this repair's commit replaces: their alerts keep their
         // numbers.
         self.state.clone_from(&state);
         Box::pin(self.bind_renewal_predecessor(&mut state, &flow)).await?;
         self.commit(state, Some(flow)).await?;
-        Box::pin(self.resume()).await?;
-        Ok(self)
+        Box::pin(self.resume()).await
     }
 
     /// Recover the binding of the exact predecessor from its sealed backup. The original
@@ -1034,6 +1082,9 @@ impl Signer {
     /// declared again ([`crate::SignerStatus::Recovering`],
     /// [`crate::SignerStatus::RecoveryRefused`]).
     ///
+    /// The user starts it, also where the records are only behind: two copies of one install
+    /// that restored by themselves would take the role from each other in turns.
+    ///
     /// # Errors
     ///
     /// [`Refusal::Erased`] once the account is erased; [`Refusal::FlowInProgress`] while a
@@ -1062,11 +1113,14 @@ impl Signer {
             return Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into());
         }
         if let (Some(key), Some(Flow::KeyRecover { .. })) = (&key, &self.flow) {
-            return Box::pin(self.restore_or_key_recovery(key.clone())).await;
+            return Box::pin(self.restore_or_key_recovery(key.clone(), None)).await;
         }
         check_local_restore(&self.state, self.flow_blocks_restore())?;
         let local = RestoreLocal::intact(self.state.clone())?;
-        match (self.restore_records(Some(local), key.is_some()).await, key) {
+        match (
+            self.restore_records(Some(local), key.is_some(), None).await,
+            key,
+        ) {
             (Err(error), Some(key)) if backup_refused(&error) => {
                 Box::pin(self.recover_with_key(Found::InPlace, key)).await
             }
@@ -1081,10 +1135,13 @@ impl Signer {
     /// service or key than the newest copy the install reads, as a backup from before a move
     /// does. The service that copy names failing for now fails the recovery too: that error
     /// is returned, and the restore tried again.
-    async fn restore_records(
+    ///
+    /// With `own`, the version restored must name one of those installs ([`check_own`]).
+    pub(super) async fn restore_records(
         &mut self,
         local: Option<RestoreLocal>,
         key_confirmed: bool,
+        own: Option<[[u8; 16]; 2]>,
     ) -> Result<IdentityDoc> {
         let identity = self.state.identity;
         let bytes = self
@@ -1157,7 +1214,7 @@ impl Signer {
                 return Err(error.into());
             }
         };
-        Box::pin(self.restore_from_copy(view, answer, local, serving, read)).await
+        Box::pin(self.restore_from_copy(view, answer, local, serving, read, own)).await
     }
 
     /// Restore the opened backup against the answer authenticated for its original account.
@@ -1168,6 +1225,7 @@ impl Signer {
         mut local: Option<RestoreLocal>,
         serving: Option<[u8; 32]>,
         read: Option<Option<IdentityDoc>>,
+        own: Option<[[u8; 16]; 2]>,
     ) -> Result<IdentityDoc> {
         let identity = self.state.identity;
         let doc = view.identity_doc.clone();
@@ -1184,6 +1242,9 @@ impl Signer {
         let (first, verified) = self
             .check_restore(&view, answer.identity.as_ref(), local.as_ref(), read)
             .await?;
+        // Only now, as the backup of a delivery that lost can name any install: this is the
+        // version the next one builds on, which the Dispatch takes only while it holds it.
+        check_own(own, doc.body().signer)?;
         // The backup on the Homeserver is the one restored from: where it lacks a removal
         // another source shows, it is behind the records until one sealed from them is
         // confirmed written, and nothing is written over a copy meanwhile (Dispatch spec 12.8).
@@ -1403,6 +1464,9 @@ impl Signer {
         let (service_origin, service_created) = (service.origin.clone(), service.created);
         let mut state = self.taken_records(view, answer, service, tombstones, cleanup);
         if let Some(local) = local {
+            if local.unusable {
+                state.alert(Alert::RecordsReplaced);
+            }
             if let Some(epoch) = local.epoch_through {
                 if epochs_bound && epoch > doc.data_epoch().saturating_add(1) {
                     return Err(Refusal::StaleBackup.into());

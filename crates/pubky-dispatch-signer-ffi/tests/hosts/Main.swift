@@ -143,6 +143,7 @@ struct Main {
         await checkAlerts()
         await checkRenewal()
         await checkApproval()
+        await checkLinkApproval()
         await checkUpkeep()
         await checkRestore()
         await checkKeyRecovery()

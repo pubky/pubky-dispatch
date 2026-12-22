@@ -144,6 +144,8 @@ pub struct Host {
     client: Client,
     /// Requests to the relay fail before they are sent.
     pub offline: Mutex<bool>,
+    /// The host never contacts this relay.
+    pub forbids_relay: Mutex<bool>,
     /// Every grant asked for, as its link and capabilities.
     pub grants: Mutex<Vec<(String, String)>>,
     /// Answers a grant; `None` never answers.
@@ -154,10 +156,13 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Self {
+        // A workspace build gives this client TLS, which needs a provider even for plain HTTP.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let none = inbox_http::redirect::Policy::none();
         Self {
             client: Client::builder().redirect(none).build().unwrap(),
             offline: Mutex::new(false),
+            forbids_relay: Mutex::new(false),
             grants: Mutex::default(),
             grant: Mutex::new(Box::new(|| Some(GrantOutcome::Done))),
             stuck: tokio::sync::Notify::new(),
@@ -175,6 +180,9 @@ impl Host {
 
 impl InboxHttp for Host {
     async fn request(&self, method: Method, url: Url) -> Result<RequestBuilder, Error> {
+        if *self.forbids_relay.lock().unwrap() {
+            return Err(Error::InvalidInbox);
+        }
         if *self.offline.lock().unwrap() {
             return Err(Error::Unavailable);
         }

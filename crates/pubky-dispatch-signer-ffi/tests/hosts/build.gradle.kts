@@ -27,6 +27,7 @@ kotlin {
             "AlertsHost.kt",
             "RenewalHost.kt",
             "ApprovalHost.kt",
+            "LinkApprovalHost.kt",
             "UpkeepHost.kt",
             "RestoreHost.kt",
             "KeyRecoveryHost.kt",

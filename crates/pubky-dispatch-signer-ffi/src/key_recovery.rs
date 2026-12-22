@@ -7,6 +7,7 @@
 //! handle surveyed, built from it inside the bindings, and the signer refuses it when what it
 //! reads differs (`KeyRecoveryStop::SurveyChanged`).
 
+use crate::environment::HostEnv;
 use crate::signer::{
     Opener, Opening, SignerRef, SignerWork, StoreCall, Surveyed, bind_on_host, settle_after,
 };
@@ -307,7 +308,8 @@ impl KeyRecovery {
     /// it and confirmed it, with `dropped` the 16-byte App IDs of listed apps the user chose to
     /// revoke too (Dispatch spec 12.8). Returns the version this install delivers as the
     /// signer. `confirmation` is `UserConfirmation::ShownAndConfirmed`, the host's word that
-    /// the user saw this survey and confirmed it.
+    /// the user saw this survey and confirmed it, or, with nothing dropped, that their action
+    /// that started a restore with no usable backup confirmed it (Dispatch spec 12.8).
     ///
     /// A backup the service's copy matches, found by the time the recovery runs, is restored from
     /// instead, as [`Signer::restore`] does, and `dropped` isn't applied then. A recovery with the
@@ -457,7 +459,7 @@ impl HostVault for SharedVault {
 }
 
 /// A signer environment, built around the store once a call has opened it.
-pub(crate) type Environment = Box<dyn FnOnce(StoreHandle) -> SignerEnv + Send + 'static>;
+pub(crate) type Environment = Box<dyn FnOnce(StoreHandle) -> HostEnv + Send + 'static>;
 
 /// The store a survey read, which its recovery takes.
 enum SurveyedStore {
@@ -694,7 +696,8 @@ impl NewKeyRecovery {
     /// it and confirmed it, with `dropped` the 16-byte App IDs of listed apps the user chose
     /// to revoke too (Dispatch spec 12.8). Returns the open signer. `confirmation` is
     /// `UserConfirmation::ShownAndConfirmed`, the host's word that the user saw this survey and
-    /// confirmed it.
+    /// confirmed it, or, with nothing dropped, that their action that started a restore with no
+    /// usable backup confirmed it (Dispatch spec 12.8).
     ///
     /// A backup the service's copy matches, found by the time the recovery runs, is restored from
     /// instead, and `dropped` isn't applied then. A recovery with the key alone already in progress
