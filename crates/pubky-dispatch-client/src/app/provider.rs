@@ -742,7 +742,7 @@ impl App {
     /// Whether a stopped read has something to follow now, without waiting on anyone.
     async fn provider_change_due(&self) -> Result<bool, AppError> {
         let me = self.state.meta.app_id;
-        if self.state.alarm.is_some() {
+        if self.state.alarm.is_some() || self.state.pause.is_some() {
             return Ok(false);
         }
         if Self::own_unlisted_in(&self.state.own_doc, &me) {
@@ -1769,6 +1769,13 @@ impl App {
             return Ok(true);
         }
         let batch = Batch::from_body(mv.batch.clone())?;
+        // The key it registers, which a rotation since may have followed.
+        let carried = self.state.receive_keys.values().find(|held| {
+            batch.ops().iter().any(|op| {
+                matches!(&op.body().kind, OpKind::ReceiveKeyPut { record } if *record == held.record)
+            })
+        });
+        let carried = carried.cloned();
         let proofs = match self.submit(&batch).await {
             Ok(submitted) => {
                 // The next service accepted the record the re-registration carries: it is
@@ -1781,21 +1788,30 @@ impl App {
                 submitted.proofs
             }
             // A registration the service refuses as it stands, an older own key current
-            // there included, is reported; the app reads on with what the service holds.
+            // there included, is reported; the app reads on with what the service holds. A
+            // key no service registered yet lost its place to the one the answer names, as
+            // at a rotation (Dispatch spec 3.6).
             Err(AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::Conflict,
+                current: answer,
                 ..
-            })) => Vec::new(),
+            })) => {
+                if answer.get("receive_key").is_some_and(|key| !key.is_null())
+                    && let Some(held) = carried.filter(|held| !held.registered)
+                {
+                    self.registration_conflict(held.key.n, &held, &answer)
+                        .await?;
+                }
+                return Ok(true);
+            }
             Err(error) => return Err(error),
         };
-        if let (Some(proof), Some((n, _))) = (proofs.get(1), current) {
-            let seq = proof.envelope().seq;
+        if let Some(held) = carried {
+            let at = proofs
+                .get(1)
+                .map(|proof| (proof.envelope().seq, proof.envelope().server_time));
             let mut tx = self.tx()?;
-            if let Some(held) = self.state.receive_keys.get_mut(&n) {
-                held.reg_seq = Some(seq);
-                held.reg_time_ms = Some(proof.envelope().server_time);
-                tx.put(&key::receive_key(n), held)?;
-            }
+            self.note_registered(held.key.n, at, &mut tx)?;
             self.commit(tx).await?;
         }
         Ok(true)

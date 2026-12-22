@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use pubky_dispatch_core::keys::ReceiveKey;
 
+use super::held_cursor::declare_loss;
+use super::moves::{self, NEXT, Router};
 use super::shared_flows::{items, value};
 use super::*;
 use crate::app::{
@@ -497,10 +499,15 @@ async fn test_pause_check_leaves_the_backup_of_a_removed_app() {
             distrust_from: START,
         });
     });
-    let mut loaded = w.load(me).await;
+    let mut loaded = load_through(&w, me, w.dispatch.transport()).await;
     assert!(loaded.receive(None).await.unwrap().stopped);
+    drop(loaded);
+    // Its entry is gone with it: nothing is read before its backup.
+    let transport = w.dispatch.transport();
+    let mut loaded = load_through(&w, me, Arc::clone(&transport)).await;
     loaded.backup().await.unwrap();
     loaded.backup_layered().await.unwrap();
+    assert_eq!(requests(&transport, "GET", "directory"), 0);
     assert_eq!(loaded.pause(), None);
 }
 
@@ -625,4 +632,287 @@ async fn test_pause_of_the_old_copy_that_is_loaded_and_writes() {
     assert_paused(old.backup().await);
     assert_eq!(old.pause().map(|pause| pause.n), Some(1));
     assert_eq!(new.pause(), None);
+}
+
+/// The wallet of a world reached through `router`, its own key 2 registered.
+async fn rotated_twice(w: &World, router: &Router) -> App {
+    let mut app = moves::join(w, router).await;
+    for n in 1..=2 {
+        w.clock.advance_ms(1_000);
+        assert!(app.rotate().await.unwrap());
+        app.receive(None).await.unwrap();
+        assert_eq!(app.receive_key_numbers().last(), Some(&n));
+    }
+    app
+}
+
+/// `app` loaded from the world's store, reached through `router`.
+async fn load_at(w: &World, router: &Router, app: [u8; 16]) -> App {
+    App::load(
+        router.env(w, Arc::clone(&w.store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        app,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_pause_before_the_first_write_after_a_provider_loss() {
+    // The next service holds no registration of the lost one, so the copy that registers
+    // first there goes on, whatever the number of its key (Dispatch spec 12.6): the other
+    // one pauses at its first write, in memory or loaded since.
+    for load in [false, true] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = rotated_twice(&w, &router).await;
+        let me = app.app_id();
+        let next = declare_loss(&w, &router);
+        router.remove(NEXT);
+        app.refresh_identity().await.unwrap();
+        assert!(app.receive(None).await.is_err());
+        assert_eq!(app.pause(), None);
+        next.app_op(
+            &app_keys("wallet"),
+            OpKind::AppPut {
+                record: app.record().clone(),
+            },
+        )
+        .unwrap();
+        other_copy_registers(&next, &app.cert().clone(), 1);
+        router.add(NEXT, &next);
+        if load {
+            drop(app);
+            app = load_at(&w, &router, me).await;
+        }
+        let applied = next.applied().len();
+        assert_paused(app.backup().await);
+        assert_eq!(app.pause().map(|pause| pause.n), Some(1), "load {load}");
+        assert_eq!(next.applied().len(), applied);
+    }
+}
+
+#[tokio::test]
+async fn test_pause_at_a_move_with_a_rotation_unanswered() {
+    // A rotation neither service answered isn't a key the app registered: another copy's
+    // under the same number at the next service took its place, whether the
+    // re-registration there or the look after a load meets it.
+    for load in [false, true] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = moves::join(&w, &router).await;
+        let me = app.app_id();
+        w.dispatch.fail_next(Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        });
+        assert!(app.rotate().await.is_err());
+        let n_key = moves::next_key();
+        w.dispatch
+            .freeze(&moves::freeze_for(&w, &n_key, 2))
+            .unwrap();
+        let next = w.dispatch.import_into(n_key.to_bytes());
+        router.add(NEXT, &next);
+        app.receive(None).await.unwrap();
+        let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+        moves::publish_at(&w, &next, inbox, 2, None);
+        // The app follows, and its first write at the next service doesn't get there.
+        next.fail_next(Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        });
+        assert!(app.receive(None).await.is_err());
+        assert_eq!(app.pause(), None);
+        other_copy_registers(&next, &app.cert().clone(), 1);
+        let applied = next.applied().len();
+        if load {
+            drop(app);
+            app = load_at(&w, &router, me).await;
+            assert_paused(app.backup().await);
+        } else {
+            assert!(app.receive(None).await.unwrap().stopped);
+        }
+        assert_eq!(app.pause().map(|pause| pause.n), Some(1), "load {load}");
+        assert_eq!(next.applied().len(), applied, "load {load}");
+    }
+}
+
+#[tokio::test]
+async fn test_pause_not_set_by_a_move_while_a_restore_registers_its_key() {
+    // The restored app's own key goes unanswered at the old service, and the copy left
+    // behind registers under its number at the next one: the restore goes above it.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut old = moves::join(&w, &router).await;
+    let backup = old.backup().await.unwrap();
+    assert!(old.rotate().await.unwrap());
+    let mut app = App::restore(
+        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    app.refresh_identity().await.unwrap();
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.receive(None).await.is_err());
+    assert_eq!(app.receive_key_numbers().last(), Some(&2));
+    let n_key = moves::next_key();
+    w.dispatch
+        .freeze(&moves::freeze_for(&w, &n_key, 2))
+        .unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    let _ = app.receive(None).await;
+    let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+    moves::publish_at(&w, &next, inbox, 2, None);
+    next.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.receive(None).await.is_err());
+    other_copy_registers(&next, &app.cert().clone(), 2);
+    for _ in 0..3 {
+        let _ = app.receive(None).await;
+        assert_eq!(app.pause(), None);
+    }
+    assert!(!app.receive(None).await.unwrap().stopped);
+    assert_eq!(next.app(&app.app_id()).receive_n, Some(3));
+    assert_eq!(app.receive_key_numbers().last(), Some(&3));
+    assert_eq!(taken(&app), vec![1, 2]);
+}
+
+#[tokio::test]
+async fn test_pause_not_set_by_a_registration_a_device_went_above() {
+    // Another device of the app took the unknown registration for the restore's own and
+    // registered its key above it: the device sync that brings that key covers it, and the
+    // host is still told.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.set_multi_device(true).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let at_ms = w.clock.now_ms();
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 1);
+    assert!(app.receive(None).await.unwrap().stopped);
+    let mut device = restore_elsewhere(&w, &backup).await;
+    device.receive(None).await.unwrap();
+    assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
+    app.take_device_keys(device.device_keys()).await.unwrap();
+    assert_eq!(app.pause(), None);
+    assert_eq!(elsewhere(&app.take_events()), vec![(1, Some(at_ms))]);
+    let (note, _) = w.note(app.app_id(), "to both");
+    let report = app.receive(None).await.unwrap();
+    assert!(super::flows::received(&report.events, note));
+    assert_eq!(app.pause(), None);
+}
+
+#[tokio::test]
+async fn test_pause_not_set_by_a_restore_cut_off_at_its_key_check() {
+    // The key check and the key it registers are one commit: after a stop there, the
+    // restored app still registers a key of its own, above one the copy left behind made
+    // meanwhile.
+    let w = World::new();
+    let mut old = w.join("wallet").await;
+    let backup = old.backup().await.unwrap();
+    assert!(old.rotate().await.unwrap());
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
+    let mut app = App::restore(
+        w.env_on(store.clone()),
+        w.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    app.refresh_identity().await.unwrap();
+    store.fail_put_once(crate::app::state::key::receive_key(2).as_bytes());
+    let failed = app.receive(None).await;
+    assert!(matches!(failed, Err(AppError::Store(_))), "{failed:?}");
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 2);
+    for _ in 0..2 {
+        app.receive(None).await.unwrap();
+        assert_eq!(app.pause(), None);
+    }
+    assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(3));
+    assert_eq!(app.receive_key_numbers().last(), Some(&3));
+}
+
+#[tokio::test]
+async fn test_restore_key_shown_as_current_counts_as_registered() {
+    // The backup holds a rotation whose answer was lost, and the key check finds its key
+    // current: the app made it and the service holds it.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.rotate().await.is_err());
+    let backup = app.backup().await.unwrap();
+    let mut restored = restore_elsewhere(&w, &backup).await;
+    assert!(!restored.state.receive_keys[&1].registered);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "feed".into(),
+        after: 0,
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert!(restored.state.receive_keys[&1].registered);
+    assert!(!restored.restore_key_open());
+}
+
+#[tokio::test]
+async fn test_pause_before_a_received_effect_is_kept_after_a_load() {
+    let w = World::new();
+    let mut app = join_through(&w, w.dispatch.transport()).await;
+    let me = app.app_id();
+    // An earlier one keeps nothing back.
+    w.note(me, "one");
+    app.receive(None).await.unwrap();
+    let cert = app.cert().clone();
+    drop(app);
+    let (note, _) = w.note(me, "two");
+    other_copy_registers(&w.dispatch, &cert, 1);
+    let transport = w.dispatch.transport();
+    let mut loaded = load_through(&w, me, Arc::clone(&transport)).await;
+    let report = loaded.receive(None).await.unwrap();
+    assert!(report.stopped);
+    assert!(!super::flows::received(&report.events, note));
+    assert_eq!(loaded.pause().map(|pause| pause.n), Some(1));
+    assert_eq!(writes(&transport), 0);
+    // The next read would stop at once: nothing to wait for.
+    assert_eq!(loaded.feed_wait(0).wait().await, Woken::ReadLater);
+    drop(loaded);
+    let loaded = load_through(&w, me, transport).await;
+    assert!(loaded.state.pending_effect.is_none());
+}
+
+#[tokio::test]
+async fn test_pause_of_a_read_is_reported_with_a_provider_loss_unfinished() {
+    // The recovery still has a step to run after the read: the paused read isn't run again
+    // for it, and keeps what it compared.
+    let store = Arc::new(MemoryStore::new());
+    let lost = moves::lost_world(Arc::clone(&store) as Arc<dyn StateStore>).await;
+    let mut app = moves::load_loss(&lost, store as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    app.refresh_identity().await.unwrap();
+    lost.next.fail_next(Fault::Unreachable {
+        path: "feed".into(),
+        after: 0,
+    });
+    assert!(app.receive(None).await.is_err());
+    assert_eq!(lost.next.app(&app.app_id()).receive_n, Some(1));
+    app.check_own_key().await.unwrap();
+    other_copy_registers(&lost.next, &app.cert().clone(), 2);
+    let report = app.receive(None).await.unwrap();
+    assert!(report.stopped);
+    assert_eq!(app.pause().map(|pause| pause.n), Some(2));
+    assert_eq!(elsewhere(&report.events).len(), 1);
+    assert!(report.held_cursor.is_some());
 }

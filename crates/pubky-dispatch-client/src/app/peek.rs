@@ -7,8 +7,8 @@
 //! scopes; the message not processed already, which it only looks up; the protocol's body
 //! check, without the effect (Dispatch wire 5.1 check 10); and the page's chain, checked on a
 //! copy of the app's chain view. A message that passes is shown; one already
-//! processed shows nothing; anything else, or every message after the app found itself
-//! compromised, shows a generic notification.
+//! processed shows nothing; anything else shows a generic notification, as does every message
+//! while the app is stopped on an alarm, or paused, when the peek is refused.
 //!
 //! A peek commits nothing. It forwards a verified own recovery observation to the owning
 //! app before its next action. It doesn't move the cursor, write

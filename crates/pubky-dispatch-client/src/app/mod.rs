@@ -1284,6 +1284,7 @@ impl App {
                 record: key_record.signed().clone(),
                 reg_seq: None,
                 reg_time_ms: None,
+                registered: false,
                 pending: Vec::new(),
             };
             let state = AppState {
@@ -1471,6 +1472,7 @@ impl App {
         if let Some(held) = self.state.receive_keys.get_mut(&0) {
             held.reg_seq = Some(key_seq);
             held.reg_time_ms = Some(key_proof.envelope().server_time);
+            held.registered = true;
             held.pending.clear();
         }
         self.state.cursor = Cursor {
@@ -3314,6 +3316,7 @@ impl App {
                     n_floor,
                     key_checked: false,
                     own_key_n: None,
+                    key_open: true,
                     reconcile: true,
                     key_current: None,
                 }),

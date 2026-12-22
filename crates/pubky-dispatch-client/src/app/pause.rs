@@ -8,12 +8,14 @@
 //! - in its feed ([`App::own_registration`]);
 //! - in a `409 conflict` answering its own registration ([`App::registered_elsewhere`]);
 //! - in its own entry in the directory: at the next service after a move, and once before the
-//!   first write or backup after a load ([`App::check_own_key`]);
-//! - at a device sync that doesn't know a key another device was said to have made.
+//!   first write or backup after a load or a provider loss ([`App::check_own_key`]);
+//! - at a device sync that neither knows a key another device was said to have made nor
+//!   brings one above it.
 //!
 //! Only one above the app's own newest registered key is that sign: below it, this copy is
-//! the one that took over. A restore takes what it finds as the app's own until its own key
-//! is registered ([`App::shows_another_copy`]).
+//! the one that took over. A key whose registration went unanswered doesn't count, and after
+//! a provider loss none does until the next service registers one. A restore takes what it
+//! finds as the app's own until its own key is registered ([`App::shows_another_copy`]).
 //!
 //! The pause is kept in the store (`pause`) with a duty event that tells the host
 //! ([`AppEvent::RegisteredElsewhere`]). Only a restore on this device ends it, whose commit
@@ -66,17 +68,7 @@ impl App {
     /// Whether a restore still has to register its own receive key: until then it takes
     /// every registration it meets as the app's own (Dispatch spec 3.6, 12.4).
     pub(crate) fn restore_key_open(&self) -> bool {
-        self.state.restore.as_ref().is_some_and(|restore| {
-            !restore.key_checked
-                || restore.own_key_n.is_none_or(|own| {
-                    restore.key_current == Some(false)
-                        && self
-                            .state
-                            .receive_keys
-                            .get(&own)
-                            .is_some_and(|held| !held.pending.is_empty())
-                })
-        })
+        self.state.restore.as_ref().is_some_and(|r| r.key_open)
     }
 
     /// Whether the registration `n`, whose key no device of the app made, shows that another
@@ -88,7 +80,7 @@ impl App {
                 .state
                 .receive_keys
                 .values()
-                .filter(|held| held.pending.is_empty())
+                .filter(|held| held.registered)
                 .all(|held| held.key.n < n)
     }
 
@@ -157,7 +149,8 @@ impl App {
         self.pause_on(shown, tx).await
     }
 
-    /// Whether the app still has to look at its own directory entry since it was loaded.
+    /// Whether the app still has to look at its own directory entry since it was loaded, or
+    /// since a provider loss changed the service it follows.
     /// Never for one that can't be left behind or has nothing to compare: a join not
     /// answered yet, a restore whose own key isn't registered, devices that share the app's
     /// keys, and an app that is stopped, leaving or gone.
@@ -191,8 +184,8 @@ impl App {
         Ok(())
     }
 
-    /// Before the first write or backup after a load, read the app's own directory entry
-    /// once: a copy left behind learns that it is paused before it changes anything
+    /// Before the first write or backup after a load or a provider loss, read the app's own
+    /// directory entry once: a copy left behind learns that it is paused before it changes anything
     /// (Dispatch spec 3.6). Every remote write calls it, before the write is noted as sent.
     ///
     /// # Errors

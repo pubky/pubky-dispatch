@@ -4392,7 +4392,7 @@ fn diagnostic(error: &impl std::fmt::Display) -> String {
 
 /// Whether an error is the app's own (an alarm, the store, its pause) rather than the
 /// network's or the Dispatch's, which the outbox retries.
-fn is_local(error: &AppError) -> bool {
+pub(super) fn is_local(error: &AppError) -> bool {
     matches!(
         error.unkept(),
         AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused)

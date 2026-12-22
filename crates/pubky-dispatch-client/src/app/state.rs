@@ -283,6 +283,9 @@ pub(crate) struct HeldKey {
     /// The service time of its registration's chain item, once known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reg_time_ms: Option<u64>,
+    /// Whether the service followed is known to hold its registration. A provider loss
+    /// starts over at the next service, which holds none (Dispatch spec 12.6 step 1).
+    pub(crate) registered: bool,
     /// The registration batch sent and not yet answered, its exact body.
     #[serde(with = "serde_b64_vec", default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending: Vec<u8>,
@@ -693,6 +696,10 @@ pub(crate) struct RestoreState {
     /// `n` of the key the restored app registered itself, or one above `n_floor` when its key
     /// was current; `None` until the check.
     pub(crate) own_key_n: Option<u64>,
+    /// Whether the restored app still has to register a key of its own. Until then it takes
+    /// every registration it doesn't know as its own (Dispatch spec 3.6). It ends when the
+    /// key check finds the restored key current, or when the key it registers is registered.
+    pub(crate) key_open: bool,
     /// Reconcile mode: no new attempts until the protocol's reconciliation ends it.
     pub(crate) reconcile: bool,
     /// Whether the key check found the restored receive key the current one, set with

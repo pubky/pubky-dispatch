@@ -229,7 +229,7 @@ async fn restored_on(w: &World, router: &Router, backup: &crate::app::AppBackup)
 
 /// A provider loss of generation 1, declared at a new service at `NEXT`; the old service
 /// still answers.
-fn declare_loss(w: &World, router: &Router) -> Arc<ScriptedDispatch> {
+pub(super) fn declare_loss(w: &World, router: &Router) -> Arc<ScriptedDispatch> {
     let n_key = moves::next_key();
     let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
         .unwrap();

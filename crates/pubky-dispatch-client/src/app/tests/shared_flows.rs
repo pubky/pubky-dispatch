@@ -1352,6 +1352,35 @@ async fn test_send_own_identity_goes_to_recent_peers_after_a_removal() {
 }
 
 #[tokio::test]
+async fn test_pause_before_the_own_identity_goes_to_recent_peers() {
+    // The delivery owed is all the loaded app has to send: it meets the pause as any write
+    // does, and the delivery isn't counted as judged.
+    let s = Setup::new();
+    let phone = s.join("phone").await.app_id();
+    let mut app = s.join("wallet").await;
+    app.send(s.note("hello")).await.unwrap();
+    app.receive(None).await.unwrap();
+    let me = app.app_id();
+    let ns = crate::store::client_namespace(&me);
+    remove_app(&s, phone);
+    other_copy_registers(&s.w.dispatch, &app.cert().clone(), 1);
+    drop(app);
+    let mut app = App::load(s.env(), s.protocol.clone(), World::config(), me)
+        .await
+        .unwrap();
+    app.refresh_identity().await.unwrap();
+    let judged = s.w.store.get(&ns, b"peers_doc").unwrap();
+    s.peer.lock().requests.clear();
+    assert_eq!(
+        *app.flush_outbox().await.unwrap_err().unkept(),
+        AppError::Refused(Refusal::Paused)
+    );
+    assert_eq!(app.pause().map(|pause| pause.n), Some(1));
+    assert!(s.peer.routes().is_empty(), "{:?}", s.peer.routes());
+    assert_eq!(s.w.store.get(&ns, b"peers_doc").unwrap(), judged);
+}
+
+#[tokio::test]
 async fn test_send_held_messages_stay_queued_while_a_removal_reaches_the_held_peer() {
     // A hold covers message tries only: the identity after a removal still reaches the held
     // peer, and the held message waits until the user releases or withdraws it (Dispatch spec
@@ -14099,6 +14128,30 @@ async fn test_record_deletion_zero_base_leaves_only_that_observation_behind() {
                 .any(|event| matches!(event, AppEvent::RestoreLeftBehind { owed_calls: 1, .. }))
         );
     }
+}
+
+#[tokio::test]
+async fn test_pause_before_a_put_back_is_kept_after_a_load() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (s, _writer, reader, _) = Box::pin(scoped_deletion_backup(true)).await;
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.publish_records.store(true, SeqCst);
+    let me = reader.app_id();
+    let ns = crate::store::client_namespace(&me);
+    let hold = reader.state.put_backs.values().next().unwrap().store_key();
+    let kept = s.w.store.get(&ns, hold.as_bytes()).unwrap();
+    assert!(kept.is_some());
+    other_copy_of("phone", &s.w.dispatch, &reader.cert().clone(), 1);
+    drop(reader);
+    let mut app = App::load(s.env(), s.protocol.clone(), World::config(), me)
+        .await
+        .unwrap();
+    let applied = s.w.dispatch.applied().len();
+    assert!(app.receive(None).await.unwrap().stopped);
+    assert_eq!(app.pause().map(|pause| pause.n), Some(1));
+    assert_eq!(s.w.dispatch.applied().len(), applied);
+    // Nothing of the try was noted as sent.
+    assert_eq!(s.w.store.get(&ns, hold.as_bytes()).unwrap(), kept);
 }
 
 #[tokio::test]

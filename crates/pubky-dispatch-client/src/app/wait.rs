@@ -269,7 +269,8 @@ impl App {
     /// [`Woken::ReadNow`] at once after a failed call, whose state the next read loads
     /// again, and for an app not registered yet. It is [`Woken::ReadLater`] at once after a
     /// read that stopped or whose listing waits for a key, until a read gets further, and
-    /// for an app removed, gone, departed, stopped on an alarm or no longer current here.
+    /// for an app removed, gone, departed, paused, stopped on an alarm or no longer current
+    /// here.
     pub fn feed_wait(&self, seconds: u32) -> FeedWait {
         FeedWait {
             held: self.held_wait(seconds),
@@ -277,6 +278,11 @@ impl App {
     }
 
     fn held_wait(&self, seconds: u32) -> Result<Held, Woken> {
+        // Before the reload a failed call asks for: the pause is in the store already, and
+        // only a restore ends it.
+        if self.state.pause.is_some() {
+            return Err(Woken::ReadLater);
+        }
         if self.reload
             || self
                 .client

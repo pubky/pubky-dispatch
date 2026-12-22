@@ -860,8 +860,6 @@ impl App {
                     limit: Some(self.config.page()),
                     wait: wait.take(),
                 };
-                // A write of this read may have found the app left behind.
-                self.refuse_paused()?;
                 let result = self.client.feed(query).await;
                 let page = self.take(result).await?;
                 let scanned = page.scanned_through;
@@ -2433,6 +2431,8 @@ impl App {
         // brought one; a retry of an entry stored locally may come before it, and reads
         // one, so an effect is never kept while the service can't be reached.
         self.fresh_service_time().await?;
+        // Before the effect is kept, which says it may have been sent.
+        self.check_own_key().await?;
         let batch = self.sign_ops(effect.ops, cursor_to)?;
         let pending = PendingEffect {
             body: batch.body().to_vec(),

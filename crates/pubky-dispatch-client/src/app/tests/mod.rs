@@ -112,12 +112,22 @@ pub(crate) fn taken(app: &App) -> Vec<u64> {
 /// Another copy of the wallet registers key `n` at `dispatch`, made there and signed with the
 /// app's signing key: the `seq` of its chain item.
 pub(crate) fn other_copy_registers(dispatch: &ScriptedDispatch, cert: &AppCert, n: u64) -> u64 {
+    other_copy_of("wallet", dispatch, cert, n)
+}
+
+/// [`other_copy_registers`] for alice's app `name`.
+pub(crate) fn other_copy_of(
+    name: &str,
+    dispatch: &ScriptedDispatch,
+    cert: &AppCert,
+    n: u64,
+) -> u64 {
     let key = pubky_dispatch_core::keys::ReceiveKey::from_secret(n, [47; 32]);
     let record =
-        ReceiveKeyRecord::sign(&app_keys("wallet"), cert, ReceiveKeyBody::new(cert, &key)).unwrap();
+        ReceiveKeyRecord::sign(&app_keys(name), cert, ReceiveKeyBody::new(cert, &key)).unwrap();
     dispatch
         .app_op(
-            &app_keys("wallet"),
+            &app_keys(name),
             OpKind::ReceiveKeyPut {
                 record: record.signed().clone(),
             },
