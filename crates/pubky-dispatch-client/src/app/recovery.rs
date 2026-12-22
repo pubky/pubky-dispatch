@@ -598,10 +598,14 @@ impl App {
         view.write_all(&mut tx)?;
         self.state.chain = Some(view);
         // Registrations at the old service mean nothing at the new one; the retired keys go
-        // once the cursor passes the new key's registration there.
+        // once the cursor passes the new key's registration there. Until that one is
+        // answered, any other key the new service shows is another copy's, so the app looks
+        // at its entry there before its first write (Dispatch spec 3.6).
+        self.own_key_checked = false;
         for (old_n, held) in self.state.receive_keys.iter_mut() {
             held.reg_seq = None;
             held.reg_time_ms = None;
+            held.registered = false;
             held.pending.clear();
             tx.put(&key::receive_key(*old_n), held)?;
         }
@@ -610,6 +614,7 @@ impl App {
             record: record.signed().clone(),
             reg_seq: None,
             reg_time_ms: None,
+            registered: false,
             pending: Vec::new(),
         };
         tx.put(&key::receive_key(n), &held)?;
@@ -655,6 +660,7 @@ impl App {
             n_floor: n,
             key_checked: true,
             own_key_n: Some(n),
+            key_open: false,
             reconcile: true,
             key_current: None,
         });
@@ -905,11 +911,12 @@ impl App {
     /// A `409 conflict` names the key registered there (Dispatch spec 3.6): this very key is
     /// a registration answered before. Another device's key is adopted: this device drops
     /// its own, and its record goes alone, signed once and kept, since the conflict applied
-    /// nothing. A key no device of the app made is a compromise: the app stops and leaves.
+    /// nothing. A key another copy of the app registered first pauses this one (Dispatch
+    /// spec 3.6).
     async fn loss_register(&mut self, loss: &mut LossRecord) -> Result<(), AppError> {
         // The record the new service accepted, if it did: the batch applied, now or at an
         // earlier try whose answer was lost (Dispatch spec 4.2).
-        let (proofs, accepted) = loop {
+        let (proofs, accepted, registered) = loop {
             let batch = Batch::from_body(loss.batch.clone())?;
             let carried = super::renewal::delivered_record(&batch)?;
             let registers = batch
@@ -917,13 +924,13 @@ impl App {
                 .iter()
                 .any(|op| matches!(op.body().kind, OpKind::ReceiveKeyPut { .. }));
             let current = match self.submit(&batch).await {
-                Ok(submitted) => break (submitted.proofs, Some(carried)),
+                Ok(submitted) => break (submitted.proofs, Some(carried), registers),
                 // The record alone: the service holds it, or a later one of the app's
                 // (Dispatch spec 4.2).
                 Err(AppError::Dispatch(ClientError::Dispatch {
                     code: ErrorCode::Conflict,
                     ..
-                })) if !registers => break (Vec::new(), None),
+                })) if !registers => break (Vec::new(), None, false),
                 Err(AppError::Dispatch(ClientError::Dispatch {
                     code: ErrorCode::Conflict,
                     current,
@@ -934,7 +941,7 @@ impl App {
             let named = self.conflict_receive_key(&current).await?;
             let ours = self.state.receive_keys.get(&loss.key_n).map(|h| h.key.kid);
             if Some(named.kid()) == ours {
-                break (Vec::new(), Some(carried));
+                break (Vec::new(), Some(carried), true);
             }
             self.registered_elsewhere(loss.key_n, &named).await?;
             loss.key_n = named.n();
@@ -956,12 +963,11 @@ impl App {
         if let Some(record) = &accepted {
             self.note_accepted(record, &mut tx)?;
         }
-        if let Some(proof) = proofs.get(1)
-            && let Some(held) = self.state.receive_keys.get_mut(&loss.key_n)
-        {
-            held.reg_seq = Some(proof.envelope().seq);
-            held.reg_time_ms = Some(proof.envelope().server_time);
-            tx.put(&key::receive_key(loss.key_n), held)?;
+        if registered {
+            let at = proofs
+                .get(1)
+                .map(|proof| (proof.envelope().seq, proof.envelope().server_time));
+            self.note_registered(loss.key_n, at, &mut tx)?;
         }
         loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
         loss.batch.clear();
@@ -1329,6 +1335,7 @@ impl App {
                 (until - now).div_ceil(1000)
             ))));
         }
+        self.check_own_key().await?;
         let result = self.client.recovery_upload_body(body, false).await;
         match self.take(result).await {
             Ok(answer) => {

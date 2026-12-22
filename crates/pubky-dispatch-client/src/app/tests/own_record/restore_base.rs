@@ -2198,10 +2198,10 @@ async fn test_restore_key_check_runs_again_when_unverified_entry_later_verifies(
         "key check must remain pending when the own directory entry did not verify"
     );
     assert_eq!(restored.state.restore.as_ref().unwrap().key_current, None);
-    assert!(restored.restore_question().is_empty());
+    assert!(taken(&restored).is_empty());
 
     // Second read: the directory entry verifies again, showing key n = 2. The key check
-    // now runs, asks about the unaccounted registration n = 2, and registers n = 3.
+    // now runs, takes the registration n = 2 as the app's own, and registers n = 3.
     w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = saved_key;
     w.clock.advance_ms(1_000);
     restored.receive(None).await.unwrap();
@@ -2210,16 +2210,16 @@ async fn test_restore_key_check_runs_again_when_unverified_entry_later_verifies(
         restored.state.restore.as_ref().unwrap().key_current,
         Some(false)
     );
-    assert_eq!(restored.restore_question(), vec![2]);
+    assert_eq!(taken(&restored), vec![2]);
     assert!(restored.state.receive_keys.contains_key(&3));
 }
 
 #[tokio::test]
 async fn test_restore_end_for_a_protocol_waits_for_the_key_check() {
     // The first read after the restore found the own directory entry unverified, so the
-    // key check is still to run and nothing is asked yet: the protocol's call is refused for
-    // now, and the key check at a later read asks about the registration since the backup
-    // (Dispatch spec 3.6 "After a restore", 12.4 step 2.4).
+    // key check is still to run: the protocol's call is refused for now, and the key check
+    // at a later read takes the registration since the backup (Dispatch spec 3.6 "After a
+    // restore", 12.4 step 2.4).
     let w = World::new();
     let (app, backup) = backed_up(&w).await;
     let id = app.app_id();
@@ -2237,7 +2237,6 @@ async fn test_restore_end_for_a_protocol_waits_for_the_key_check() {
     let mut restored = restored_publishing(&w, &backup).await;
     restored.receive(None).await.unwrap();
     assert!(!restored.state.restore.as_ref().unwrap().key_checked);
-    assert!(restored.restore_question().is_empty());
     let error = restored.end_reconcile_for(PROTO).await.unwrap_err();
     assert!(
         matches!(error, AppError::Refused(Refusal::NotNow(_))),
@@ -2248,15 +2247,7 @@ async fn test_restore_end_for_a_protocol_waits_for_the_key_check() {
     w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = saved_key;
     w.clock.advance_ms(1_000);
     restored.receive(None).await.unwrap();
-    assert_eq!(restored.restore_question(), vec![2]);
-    assert!(matches!(
-        restored.end_reconcile_for(PROTO).await,
-        Err(AppError::Refused(Refusal::RestoreQuestionOpen))
-    ));
-    restored
-        .confirm_restored_registrations(UserConfirmed::new())
-        .await
-        .unwrap();
+    assert_eq!(taken(&restored), vec![2]);
     assert!(restored.end_reconcile_for(PROTO).await.unwrap());
     assert!(!restored.reconcile_mode());
     assert!(restored.state.restore.is_none());

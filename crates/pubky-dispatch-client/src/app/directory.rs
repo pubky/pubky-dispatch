@@ -1440,6 +1440,7 @@ impl App {
             return Ok(());
         }
         let doc = self.peer_identity(pubky, false).await?;
+        self.check_own_key().await?;
         let client = self.peer_client(pubky, &doc)?;
         match client.put_peers(own.signed(), invite_code).await {
             Ok(answer) => {
@@ -1581,7 +1582,7 @@ impl App {
             *units += 1;
             match self.deliver_own_identity(&pubky, None, false).await {
                 Ok(()) => {}
-                Err(error @ (AppError::Alarm(_) | AppError::Store(_))) => return Err(error),
+                Err(error) if super::send::is_local(&error) => return Err(error),
                 // A Dispatch that can't be reached now gets it at a later call.
                 Err(_) => failed.push(rest),
             }

@@ -1723,7 +1723,7 @@ async fn test_delivery_origin_reload_and_both_restore_modes_preserve_snapshot() 
                 .await
                 .unwrap();
             drop(wallet);
-            let in_place =
+            let mut in_place =
                 App::restore(p.env(&p.alice, store), protocol.clone(), config(), &backup)
                     .await
                     .unwrap();
