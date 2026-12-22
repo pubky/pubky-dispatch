@@ -5,7 +5,7 @@
 use super::*;
 use crate::Backend;
 use pubky_dispatch_client::ClientError;
-use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+use pubky_dispatch_core::records::{IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::{
     Alert, KeyRecoveryConfirmed, Refusal, SignerError, SignerStatus, UserConfirmed,
 };
@@ -301,6 +301,206 @@ async fn restored(world: &World, returns: Returns) -> FlowResult {
         })
     );
     Box::pin(one_signs(world, &alice, &mut new, &mut first)).await
+}
+
+#[tokio::test]
+async fn test_unfinished_setup_restored_version_loses_scripted() {
+    check_run(Backend::Scripted, restored_version_loses).await;
+}
+
+#[tokio::test]
+async fn test_unfinished_setup_restored_version_loses_service() {
+    check_run(Backend::Service, restored_version_loses).await;
+}
+
+async fn check_run(backend: Backend, flow: impl AsyncFn(&World) -> FlowResult) {
+    let result = Box::pin(crate::run_here(backend, async |world: &World| {
+        Box::pin(flow(world)).await
+    }))
+    .await;
+    assert!(matches!(result, Ok(Some(_))), "{result:?}");
+}
+
+/// A restore delivers the first version from the backup of the install that created the
+/// account, which another install took on before that backup was written: the other install's
+/// own first version wins, and the restore ends as managed by it.
+async fn restored_version_loses(world: &World) -> FlowResult {
+    let alice = world.identity("alice")?;
+    let (mut first, mut new) = Box::pin(two_installs(world, &alice)).await?;
+    for install in [&mut new, &mut first] {
+        world.unreachable("PUT", "/identity");
+        assert!(Box::pin(install.resume()).await.is_err());
+    }
+    drop(first);
+    let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
+    let mut restoring = Signer::create(env, world.keyring(&alice)?, ORIGIN).await?;
+    assert_eq!(
+        Box::pin(restoring.resume()).await,
+        Err(Refusal::FirstAccountPresent.into())
+    );
+    world.unreachable("PUT", "/identity");
+    let confirmed = UserConfirmed::shown_and_confirmed();
+    assert!(Box::pin(restoring.restore(confirmed)).await.is_err());
+    Box::pin(new.resume()).await?;
+    assert_eq!(
+        Box::pin(restoring.resume()).await,
+        Err(SignerError::NotNamed {
+            install: new.install_id()
+        })
+    );
+    Box::pin(one_signs(world, &alice, &mut new, &mut restoring)).await
+}
+
+#[tokio::test]
+async fn test_unfinished_setup_after_a_service_key_change() {
+    check_run(Backend::Service, taken_on_under_a_new_key).await;
+    check_run(Backend::Service, taken_on_with_a_delivery_under_way).await;
+}
+
+/// An unfinished account is taken on after its service changed its key, and its document
+/// names the new one. The install that created it ends as managed.
+async fn taken_on_under_a_new_key(world: &World) -> FlowResult {
+    let alice = world.identity("alice")?;
+    let (mut first, mut new) = Box::pin(two_installs(world, &alice)).await?;
+    let key = world.change_service_key(ORIGIN).await?;
+    Box::pin(new.resume()).await?;
+    let doc = new.identity_doc()?.ok_or("missing first version")?;
+    assert_eq!(doc.inbox().service_key, key);
+    assert_eq!(
+        Box::pin(first.resume()).await,
+        Err(SignerError::NotNamed {
+            install: new.install_id()
+        })
+    );
+    Box::pin(one_signs(world, &alice, &mut new, &mut first)).await
+}
+
+/// [`taken_on_under_a_new_key`], where the install that created the account wrote its backup
+/// after the other one enrolled, and delivers its version, naming the earlier key, last.
+async fn taken_on_with_a_delivery_under_way(world: &World) -> FlowResult {
+    let alice = world.identity("alice")?;
+    let (mut first, mut new) = Box::pin(two_installs(world, &alice)).await?;
+    world.change_service_key(ORIGIN).await?;
+    for install in [&mut new, &mut first] {
+        world.unreachable("PUT", "/identity");
+        assert!(Box::pin(install.resume()).await.is_err());
+    }
+    // The version that won isn't known until it is published.
+    assert!(matches!(
+        Box::pin(first.resume()).await,
+        Err(SignerError::Dispatch(
+            ClientError::BadServiceSignature { .. }
+        ))
+    ));
+    Box::pin(new.resume()).await?;
+    assert_eq!(
+        Box::pin(first.resume()).await,
+        Err(SignerError::NotNamed {
+            install: new.install_id()
+        })
+    );
+    Box::pin(one_signs(world, &alice, &mut new, &mut first)).await
+}
+
+#[tokio::test]
+async fn test_finished_setup_is_found_after_a_service_key_change() {
+    for files_left in [true, false] {
+        let result = Box::pin(crate::run_here(Backend::Service, async |world: &World| {
+            Box::pin(finished_under_an_earlier_key(world, files_left)).await
+        }))
+        .await;
+        assert!(
+            matches!(result, Ok(Some(_))),
+            "files left {files_left}: {result:?}"
+        );
+    }
+}
+
+/// An account whose first setup is finished still answers under the key its document names
+/// once its service changed that: a new install finds the account, with the document and the
+/// backup on the Homeserver or gone, and signs nothing for it.
+async fn finished_under_an_earlier_key(world: &World, files_left: bool) -> FlowResult {
+    let alice = world.identity("alice")?;
+    world.add_dispatch(ORIGIN, &[&alice]).await?;
+    let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
+    let mut pending = Signer::create(env, world.keyring(&alice)?, ORIGIN).await?;
+    world.unreachable("POST", "/v1/enroll");
+    assert!(Box::pin(pending.resume()).await.is_err());
+    let mut other = Box::pin(enroll(world, &alice, ORIGIN)).await?;
+    let served = other.identity_doc()?.ok_or("missing first version")?;
+    world.change_service_key(ORIGIN).await?;
+    if !files_left {
+        for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+            world.files().remove(alice.public(), path);
+        }
+    }
+    let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
+    let mut new = Signer::create(env, world.keyring(&alice)?, ORIGIN).await?;
+    for _ in 0..2 {
+        assert_eq!(
+            Box::pin(new.resume()).await,
+            Err(Refusal::FirstAccountPresent.into())
+        );
+        assert_eq!(new.status(), SignerStatus::FirstAccountPresent);
+        assert_eq!(new.identity_doc()?, None);
+        let held = Box::pin(pending.resume()).await;
+        assert!(held.is_err(), "{held:?}");
+        assert_eq!(pending.identity_doc()?, None);
+    }
+    assert_eq!(pending.status(), SignerStatus::FirstEnrollmentHeld);
+    Box::pin(other.set_record_max_age(Some(60))).await?;
+    let next = other.identity_doc()?.ok_or("missing second version")?;
+    assert_eq!(next.version(), served.version() + 1);
+    assert_eq!(next.inbox().service_key, served.inbox().service_key);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_unfinished_setup_of_a_provider_loss_scripted() {
+    check_run(Backend::Scripted, taken_on_from_a_provider_loss).await;
+}
+
+#[tokio::test]
+async fn test_unfinished_setup_of_a_provider_loss_service() {
+    check_run(Backend::Service, taken_on_from_a_provider_loss).await;
+}
+
+/// A provider loss enrolled at another service and stopped, and the Homeserver lost its
+/// files: nothing there tells the account from a first setup's, so a new install takes it on
+/// (docs/known-issues.md). Only one signs: the version of the install that declared the loss
+/// starts the next generation, so it takes over if that install comes back.
+async fn taken_on_from_a_provider_loss(world: &World) -> FlowResult {
+    const NEXT: &str = "https://next.example";
+    let alice = world.identity("alice")?;
+    world.add_dispatch(ORIGIN, &[&alice]).await?;
+    world.add_dispatch(NEXT, &[&alice]).await?;
+    let mut declaring = Box::pin(enroll(world, &alice, ORIGIN)).await?;
+    world.lose_dispatch(ORIGIN);
+    world.unreachable("PUT", "/identity");
+    let confirmed = UserConfirmed::shown_and_confirmed();
+    assert!(
+        Box::pin(declaring.declare_provider_loss(NEXT, confirmed))
+            .await
+            .is_err()
+    );
+    for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+        world.files().remove(alice.public(), path);
+    }
+    let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
+    let mut new = Signer::create(env, world.keyring(&alice)?, NEXT).await?;
+    Box::pin(new.resume()).await?;
+    let first = new.identity_doc()?.ok_or("missing first version")?;
+    assert_eq!((first.version(), first.generation()), (1, 1));
+    Box::pin(declaring.resume()).await?;
+    assert_eq!(
+        Box::pin(new.set_record_max_age(Some(60))).await,
+        Err(SignerError::NotNamed {
+            install: declaring.install_id()
+        })
+    );
+    let next = declaring.identity_doc()?.ok_or("missing next version")?;
+    assert_eq!(next.generation(), 2);
+    Box::pin(one_signs(world, &alice, &mut declaring, &mut new)).await
 }
 
 #[tokio::test]
