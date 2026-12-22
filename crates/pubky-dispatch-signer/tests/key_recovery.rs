@@ -86,19 +86,7 @@ async fn racer_won_and_lost(world: &World) -> [u8; 16] {
 
 /// A backup holding `doc` and `revoked`, of the account the backup on the Homeserver names.
 fn backup_holding(world: &World, doc: &IdentityDoc, revoked: &[[u8; 16]]) -> Vec<u8> {
-    let records = pubky_dispatch_core::records::SignerRecords::new(
-        pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
-        doc.clone(),
-        world.backup().account_created(),
-        revoked,
-        &[],
-        pubky_dispatch_core::records::Limits::default(),
-        &[],
-        None,
-    )
-    .unwrap();
-    let backup = pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
-    serde_json::to_vec(&backup).unwrap()
+    backup_of(world, doc, world.backup().account_created(), revoked)
 }
 
 #[tokio::test]

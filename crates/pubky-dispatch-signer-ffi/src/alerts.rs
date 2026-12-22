@@ -329,6 +329,10 @@ pub enum AlertFacts {
     /// After a restore, the signer backup couldn't be written once its delivery won
     /// (Dispatch wire 3.13).
     BackupNotWritten,
+    /// This install's records didn't read or verify and were replaced. A removal that hasn't
+    /// reached the Dispatch, an approval its app hasn't collected and an alert not seen may be
+    /// lost (Dispatch spec 12.8).
+    RecordsReplaced,
     /// The Dispatch refused to store the hand-over to this app for good (Dispatch wire 7.4.17).
     HandOverRefused {
         /// The new signer's App ID (Dispatch wire 7.4.17).
@@ -504,6 +508,7 @@ impl From<&Alert> for AlertFacts {
                 at_dispatch: *at_dispatch,
             },
             Alert::BackupNotWritten => Self::BackupNotWritten,
+            Alert::RecordsReplaced => Self::RecordsReplaced,
             Alert::HandOverRefused { to_app } => Self::HandOverRefused {
                 to_app: to_app.to_vec(),
             },
@@ -845,6 +850,7 @@ mod tests {
                 },
             ),
             (A::BackupNotWritten, F::BackupNotWritten),
+            (A::RecordsReplaced, F::RecordsReplaced),
             (
                 A::HandOverRefused { to_app: app_id },
                 F::HandOverRefused {

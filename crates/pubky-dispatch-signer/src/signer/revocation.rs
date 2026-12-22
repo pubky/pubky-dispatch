@@ -45,24 +45,25 @@ use crate::error::{RecordsFault, Refusal, Result, SignerError};
 use crate::state::{self, Flow, RefusedRequest, RenewBatch, Revoking, SignerState, TakenAt};
 
 /// The host's word that it showed the user what a step does and the user confirmed it: a
-/// revocation cuts an app off for good (design note, section 5). For a restore from the
-/// signer backup, the user's own restore of the app or sign-in can be that confirmation,
-/// with no separate question ([`Signer::restore_new`], Dispatch spec 12.8).
+/// revocation cuts an app off for good (design note, section 5). For a restore, the user's
+/// own action that starts it stands for that, with no separate question
+/// ([`UserConfirmed::by_own_action`], Dispatch spec 12.8).
 #[derive(Clone, Copy, Debug)]
 pub struct UserConfirmed(());
 
 impl UserConfirmed {
     /// Made by the host only once the user has seen the consequence and confirmed it, or,
-    /// for a restore, has taken the action [`Signer::restore_new`] names.
+    /// for [`Signer::restore_new`] and [`Signer::restore`], has started that restore.
     #[must_use]
     pub fn shown_and_confirmed() -> Self {
         Self(())
     }
 
-    /// Made by the host for [`Signer::restore_own`] once the user restored the app or signed
-    /// in to the identity in it, and for [`Signer::take_over_signing`] once the user started
-    /// it. That action confirms what the call does, a recovery with the key alone included,
-    /// with no separate question (Dispatch spec 12.8).
+    /// Made by the host for [`Signer::restore_own`], once the user restored the app or signed
+    /// in to the identity in it, or over this install's own records that don't read or verify,
+    /// and for [`Signer::take_over_signing`], once the user started it. No separate question
+    /// is asked for what the call does, a recovery with the key alone and the replacement of
+    /// such records included (Dispatch spec 12.8).
     #[must_use]
     pub fn by_own_action() -> Self {
         Self(())

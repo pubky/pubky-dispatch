@@ -14,48 +14,11 @@ use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router, ScriptedDis
 use pubky_dispatch_core::enc::{b64, unb64};
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::AppRequestStep;
-use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     CertChange, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal, Signer, SignerError,
     SignerRecord, UserConfirmed,
 };
 use serde_json::Value;
-
-fn namespace(world: &World) -> String {
-    signer_namespace(&world.key.public())
-}
-
-fn snapshot(world: &World, store: &MemoryStore) -> Vec<KeyValue> {
-    store.scan(&namespace(world), b"", None, 10).unwrap()
-}
-
-// Every caller drops the signer and its credentials before changing the stored bytes.
-fn replace(world: &World, store: &MemoryStore, records: &[KeyValue]) {
-    let ns = namespace(world);
-    let mut batch = WriteBatch::new();
-    batch.delete(&ns, b"state").unwrap();
-    batch.delete(&ns, b"flow").unwrap();
-    for (key, value) in records {
-        batch.put(&ns, key.clone(), value.clone()).unwrap();
-    }
-    store.commit(batch).unwrap();
-}
-
-fn change(records: &[KeyValue], key: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<KeyValue> {
-    let mut records = records.to_vec();
-    let (_, bytes) = records.iter_mut().find(|(at, _)| at == key).unwrap();
-    let mut value: Value = serde_json::from_slice(bytes).unwrap();
-    edit(&mut value);
-    *bytes = serde_json::to_vec(&value).unwrap();
-    records
-}
-
-fn break_signature(value: &mut Value) {
-    let signature = value.get_mut("sig").unwrap();
-    let mut bytes = unb64(signature.as_str().unwrap()).unwrap();
-    bytes[0] ^= 1;
-    *signature = Value::String(b64(&bytes));
-}
 
 async fn assert_stored_failure(world: &World, store: &Arc<MemoryStore>, records: &[KeyValue]) {
     replace(world, store, records);
@@ -469,31 +432,6 @@ async fn test_records_enrollment_and_delivery_copies_fail_before_retry() {
     world.assert_no_version_sent_twice();
 }
 
-async fn interrupted_renewal(world: &World) -> (Arc<MemoryStore>, Vec<KeyValue>) {
-    let (mut signer, store) = world.enrolled().await;
-    let app = App::new(&["notes"], None, [9; 32]);
-    world.approve(&mut signer, &app).await;
-    world.dispatch.fail_next(Fault::Unanswered {
-        path: "/ops".into(),
-        after: 0,
-    });
-    assert!(matches!(
-        signer
-            .renew(
-                app.keys.app_id_bytes(),
-                CertChange {
-                    scopes: None,
-                    expires_at: Some(START_MS + 400 * 86_400_000),
-                }
-            )
-            .await,
-        Err(SignerError::Dispatch(_))
-    ));
-    drop(signer);
-    let original = snapshot(world, &store);
-    (store, original)
-}
-
 fn damaged_renewal_batch(records: &[KeyValue]) -> Vec<KeyValue> {
     change(records, b"flow", |flow| {
         let bytes = &mut flow["Renew"]["batches"][0]["bytes"];
@@ -755,16 +693,6 @@ async fn test_records_handover_authentication_does_not_classify_wrong_app_keys_a
 
 fn discard_confirmed() -> RecordsDiscarded {
     RecordsDiscarded::shown_and_confirmed()
-}
-
-fn unreadable_state(records: &[KeyValue]) -> Vec<KeyValue> {
-    let mut records = records.to_vec();
-    records
-        .iter_mut()
-        .find(|(key, _)| key == b"state")
-        .unwrap()
-        .1 = b"{".to_vec();
-    records
 }
 
 #[tokio::test]
@@ -1055,12 +983,6 @@ async fn test_records_confirmed_restore_reopens_the_atomic_replacement() {
         assert_eq!(world.backup().identity_doc().signed(), doc.signed());
         world.assert_no_version_sent_twice();
     }
-}
-
-fn damaged_certificate(records: &[KeyValue]) -> Vec<KeyValue> {
-    change(records, b"state", |state| {
-        break_signature(&mut state["certs"][0])
-    })
 }
 
 async fn assert_confirmed_refusal(

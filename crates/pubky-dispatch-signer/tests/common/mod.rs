@@ -11,19 +11,23 @@ use pubky_dispatch_client::StoreError;
 use pubky_dispatch_client::TransportError;
 use pubky_dispatch_client::clock::TestClock;
 use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, StoreHandle, WriteBatch};
-use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, ScriptedDispatch};
+use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, MockTransport};
+use pubky_dispatch_core::enc::{b64, unb64};
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::records::{
     AppCert, AppRecord, AppRecordBody, AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH,
-    IdentityDoc, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords, app_record_path,
+    IdentityDoc, Limits, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords, app_record_path,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
+use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
-    AddOutcome, Alert, AlertOccurrence, GrantPath, Homeserver, IdentityKeyring, IdentitySecret,
-    Protocol, Protocols, ScopeDef, SecretVault, Signer, SignerEnv, SignerStatus, VaultError,
+    AddOutcome, Alert, AlertOccurrence, CertChange, GrantPath, Homeserver, IdentityKeyring,
+    IdentitySecret, Protocol, Protocols, ScopeDef, SecretVault, Signer, SignerEnv, SignerError,
+    SignerStatus, VaultError,
 };
+use serde_json::Value;
 
 pub const SECRET: [u8; 32] = [11; 32];
 pub const SERVICE_SECRET: [u8; 32] = [22; 32];
@@ -192,6 +196,7 @@ impl Homeserver for TestHomeserver {
 pub struct FlakyStore {
     pub inner: Arc<MemoryStore>,
     pub failing: Mutex<bool>,
+    pub failing_reads: Mutex<bool>,
 }
 
 impl FlakyStore {
@@ -199,16 +204,24 @@ impl FlakyStore {
         Arc::new(Self {
             inner,
             failing: Mutex::new(false),
+            failing_reads: Mutex::new(false),
         })
     }
 
     pub fn fail(&self, failing: bool) {
         *self.failing.lock().unwrap() = failing;
     }
+
+    pub fn fail_reads(&self, failing: bool) {
+        *self.failing_reads.lock().unwrap() = failing;
+    }
 }
 
 impl StateStore for FlakyStore {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if *self.failing_reads.lock().unwrap() {
+            return Err(StoreError::Unavailable);
+        }
         self.inner.get(ns, key)
     }
     fn scan(
@@ -708,7 +721,6 @@ pub fn env_answering_enrollments_with_a_new_key(
 ) -> SignerEnv {
     use pubky_dispatch_client::client::SentRequest;
     use pubky_dispatch_client::transport::{Header, Response};
-    use pubky_dispatch_core::enc::b64;
     use pubky_dispatch_core::http::{ResponseParts, header, sign_response};
     use pubky_dispatch_core::records::EnrollmentAnswer;
 
@@ -744,4 +756,104 @@ pub fn env_answering_enrollments_with_a_new_key(
         })
     }));
     env
+}
+
+/// The signer backup of the account created at `created`, holding `doc` and `revoked`.
+pub fn backup_of(world: &World, doc: &IdentityDoc, created: u64, revoked: &[[u8; 16]]) -> Vec<u8> {
+    let records = SignerRecords::new(
+        IdentityKey::from_secret(SECRET),
+        doc.clone(),
+        created,
+        revoked,
+        &[],
+        Limits::default(),
+        &[],
+        None,
+    )
+    .unwrap();
+    serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap()
+}
+
+/// The namespace that holds the records of the world's identity.
+pub fn namespace(world: &World) -> String {
+    signer_namespace(&world.key.public())
+}
+
+/// The signer's records in `store`, byte for byte.
+pub fn snapshot(world: &World, store: &MemoryStore) -> Vec<KeyValue> {
+    store.scan(&namespace(world), b"", None, 10).unwrap()
+}
+
+/// Put `records` in `store`. Every caller drops the signer and its credentials first.
+pub fn replace(world: &World, store: &MemoryStore, records: &[KeyValue]) {
+    let ns = namespace(world);
+    let mut batch = WriteBatch::new();
+    batch.delete(&ns, b"state").unwrap();
+    batch.delete(&ns, b"flow").unwrap();
+    for (key, value) in records {
+        batch.put(&ns, key.clone(), value.clone()).unwrap();
+    }
+    store.commit(batch).unwrap();
+}
+
+/// `records` with the JSON value at `key` edited.
+pub fn change(records: &[KeyValue], key: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<KeyValue> {
+    let mut records = records.to_vec();
+    let (_, bytes) = records.iter_mut().find(|(at, _)| at == key).unwrap();
+    let mut value: Value = serde_json::from_slice(bytes).unwrap();
+    edit(&mut value);
+    *bytes = serde_json::to_vec(&value).unwrap();
+    records
+}
+
+/// Break the signature of the signed document `value`.
+pub fn break_signature(value: &mut Value) {
+    let signature = value.get_mut("sig").unwrap();
+    let mut bytes = unb64(signature.as_str().unwrap()).unwrap();
+    bytes[0] ^= 1;
+    *signature = Value::String(b64(&bytes));
+}
+
+/// A signer stopped while it renews an app's certificate, and its records.
+pub async fn interrupted_renewal(world: &World) -> (Arc<MemoryStore>, Vec<KeyValue>) {
+    let (mut signer, store) = world.enrolled().await;
+    let app = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut signer, &app).await;
+    world.dispatch.fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    assert!(matches!(
+        signer
+            .renew(
+                app.keys.app_id_bytes(),
+                CertChange {
+                    scopes: None,
+                    expires_at: Some(START_MS + 400 * 86_400_000),
+                }
+            )
+            .await,
+        Err(SignerError::Dispatch(_))
+    ));
+    drop(signer);
+    let original = snapshot(world, &store);
+    (store, original)
+}
+
+/// `records` whose state no longer reads.
+pub fn unreadable_state(records: &[KeyValue]) -> Vec<KeyValue> {
+    let mut records = records.to_vec();
+    records
+        .iter_mut()
+        .find(|(key, _)| key == b"state")
+        .unwrap()
+        .1 = b"{".to_vec();
+    records
+}
+
+/// `records` whose first kept certificate no longer verifies.
+pub fn damaged_certificate(records: &[KeyValue]) -> Vec<KeyValue> {
+    change(records, b"state", |state| {
+        break_signature(&mut state["certs"][0])
+    })
 }

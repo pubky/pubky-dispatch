@@ -225,11 +225,11 @@ pub enum BackupFound {
 /// survey, with the listed apps they chose to drop (Dispatch spec 12.8). This is the host's
 /// attestation, not verification that a user interface was shown.
 ///
-/// Where a restore finds the signer backup missing or unreadable, or still stale at a second
-/// try, the user's action that started it (restoring the app, signing in, or starting the
-/// take-over) confirms the survey: the host asks nothing more and drops no app. Not after a
-/// transport, Homeserver or store failure, nor while the service doesn't serve the account:
-/// the host retries those.
+/// The user's action that started a restore (restoring the app, signing in, or starting the
+/// take-over) confirms the survey too, with no app dropped, where the signer backup can't be
+/// used: [`Signer::restore_own`] and [`Signer::take_over_signing`] then go on by themselves.
+/// It confirms nothing after a transport, Homeserver or store failure, nor while the service
+/// doesn't serve the account: those are retried.
 #[derive(Clone, Debug)]
 pub struct KeyRecoveryConfirmed {
     digest: [u8; 32],
@@ -586,6 +586,16 @@ impl Signer {
             )
             .await?
             .survey)
+    }
+
+    /// The survey over the unusable records `local` was read from.
+    pub(super) async fn survey_over(&self, local: &RestoreLocal) -> Result<KeyRecoverySurvey> {
+        let kept = fresh_records(self.state.identity, self.state.install, Some(local));
+        let first = local.first_account_origin.as_deref();
+        let plan = self
+            .key_plan(&kept, &copies_of(local), None, first, None)
+            .await?;
+        Ok(plan.survey)
     }
 
     /// Go on with the recovery with the key alone a crash left on a store that held no
@@ -1745,7 +1755,8 @@ impl Signer {
     /// names a certificate this install doesn't hold, or there is none; before it otherwise.
     ///
     /// Close an open signer for this identity first ([`Signer::close`]): while one owns its
-    /// records, this call is refused with `StoreError::InUse`.
+    /// records, this call is refused with `StoreError::InUse`. Once this returns, the host
+    /// saves [`Signer::install_id`] in the app's own backup.
     ///
     /// # Errors
     ///
@@ -2464,6 +2475,9 @@ fn fresh_records(
             .filter(|cert| AppCert::verify(cert, &identity).is_ok())
             .cloned()
             .collect();
+    }
+    if local.unusable {
+        state.alert(Alert::RecordsReplaced);
     }
     // The removals of a version a damaged flow signed, kept as the records' own: as removed
     // App IDs and their times, never as a copy a service must have reached.

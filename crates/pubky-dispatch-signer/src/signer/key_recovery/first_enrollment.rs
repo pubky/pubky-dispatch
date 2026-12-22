@@ -29,10 +29,10 @@ impl Signer {
     /// Recover the local routing field without sending or replacing the signed creation
     /// (Dispatch account binding 3, Dispatch spec 12.8).
     pub(in crate::signer) async fn repair_first_origin(
-        mut self,
+        &mut self,
         state: SignerState,
         mut flow: Flow,
-    ) -> Result<Self> {
+    ) -> Result<()> {
         let sources = self.read_published().await?;
         let view = sources
             .opened
@@ -67,8 +67,7 @@ impl Signer {
         origin.clone_from(expected);
         // The records as read are what this commit replaces: their alerts keep their numbers.
         self.state.clone_from(&state);
-        self.commit(state, Some(flow)).await?;
-        Ok(self)
+        self.commit(state, Some(flow)).await
     }
 
     /// Read the ordinary recovery at the original service while the first signed creation

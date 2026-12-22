@@ -464,6 +464,12 @@ pub enum Alert {
     /// wire 3.13). The backup on the Homeserver is the one restored from; the next version's
     /// backup write replaces it.
     BackupNotWritten,
+    /// This install's records didn't read or verify, and a restore or a recovery replaced them
+    /// (Dispatch spec 12.8). What only they held may be lost: a removal that hasn't reached the
+    /// Dispatch, an approval its app hasn't collected, and an alert the user hasn't seen. The
+    /// host tells the user, who checks the app list and approves an app again where needed.
+    /// Nothing waits for that.
+    RecordsReplaced,
     /// The Dispatch refused to store the hand-over to this app for good (Dispatch wire 7.4.17),
     /// as when it isn't current there. An earlier send may still be stored, so the hand-over
     /// stays in progress: it takes effect if that app takes over, and the user aborts it
@@ -539,6 +545,7 @@ impl Alert {
             | Self::ServiceKeyTaken { .. }
             | Self::ServiceKeyNotFollowed { .. }
             | Self::BackupNotWritten
+            | Self::RecordsReplaced
             | Self::KeyNotInstalled
             | Self::TakeOverRefused
             | Self::TakenBack { .. }
