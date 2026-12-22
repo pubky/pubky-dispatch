@@ -37,8 +37,7 @@ mod rules;
 pub use batch::{
     BATCH_PROOFS_MS, BatchEffect, BatchRecord, ConditionState, CursorMove, Entry, Held,
     MAX_BATCH_ENTRIES, OpsRequest, Position, RetryCheck, batch_effect, check_batch,
-    check_conditions, check_cursor, depends_on_time, ops_hash, random_batch_id, retry_check,
-    sign_batch, unchanged,
+    check_conditions, check_cursor, ops_hash, random_batch_id, retry_check, sign_batch, unchanged,
 };
 pub use body::{
     BatchRef, Condition, IdInputs, InviteCodePut, KeyBundlePut, MAX_OP_BYTES, OpBody, OpKind,

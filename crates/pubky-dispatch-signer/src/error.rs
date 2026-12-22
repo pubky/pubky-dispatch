@@ -465,11 +465,15 @@ pub enum KeyRecoveryStop {
     NoCopy,
     /// The service the newest copy names, or the one the user gave, doesn't serve the
     /// account: it holds none, only its mark, or a staged or recovering one, or answers with
-    /// an error it signs. Where the account moved since that copy, the user gives the service
-    /// that serves it ([`crate::Signer::survey_key_recovery_new_at`]).
+    /// an error it signs, except `503 unavailable`, which is the call's own error: the
+    /// service answers later. Where the account moved since that copy, the user gives the
+    /// service that serves it ([`crate::Signer::survey_key_recovery_new_at`]).
     NotServing,
     /// The service's copy is missing, doesn't verify, or names another origin or service key
-    /// than the one that answered.
+    /// than the one that answered; or its account discovery verified and its answer about the
+    /// account doesn't, as for an account that hasn't followed a service key change; or a
+    /// pending recovery's service answers under another key than the one the recovery enrolls
+    /// with.
     DispatchCopy,
     /// A copy newer than the service's was seen, at `seen_version`: on the Homeserver, in the
     /// signer backup or in this install's records, or this install's own epochs show one.

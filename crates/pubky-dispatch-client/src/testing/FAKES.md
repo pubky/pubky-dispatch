@@ -40,7 +40,8 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   and on a recovery upload's deny entries, an invite code's uses and the pending connect
   requests; no inbox or storage quota.
 - **Trusted time** (Dispatch wire 7.3, Dispatch spec 10.1): the test clock is trusted and may go
-  back; a batch that depends on time is never `503 unavailable`.
+  back, so no request is refused for want of trusted time; a test scripts that `503
+  unavailable` as any other refusal.
 - **Proof states** (Dispatch wire 6.5) are built by the Dispatch from each operation and the
   state after it, as the core has no function for that; a claim's is the core's claim
   view.
@@ -172,7 +173,7 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
     it still open, is the one listed, where the service counts every listed App ID that
     isn't revoked or departed; so after a renewal an app hasn't taken and that has closed,
     it drops stubs the service keeps for that app;
-  - it has no trusted-time gate and no key mark, so nothing holds its sweep back for them.
+  - it has no key mark, so nothing holds its sweep back for one.
   Retention is on by default, for every test: none reaches 1,000 chain items unless it
   means to. `set_retention(None)` keeps every stub, and a test may still script a
   checkpoint and the stubs dropped by hand. The harness comparison is what shows the two
@@ -221,8 +222,7 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   revocation"); a code planted for a faulty export never expires. Codes that expired or
   ran out go at the first request a minute of the Dispatch's clock after the last sweep,
   or at once when the clock is behind that sweep's mark, as at the service; until then `invite_uses_left` still shows a spent code at 0. Unlike
-  the service, any request sweeps, a signer's or a caller's that doesn't verify included,
-  and none waits for trusted time, the Dispatch's clock being trusted.
+  the service, any request sweeps, a signer's or a caller's that doesn't verify included.
 - **Lists**: `flagged` is always empty.
 - **Connect requests** (Dispatch wire 7.4.7), in `dispatch/inbox.rs` `connect` and
   `dispatch/shared.rs`: as at the service (`crates/pubky-dispatch/src/service/connect.rs`), in its

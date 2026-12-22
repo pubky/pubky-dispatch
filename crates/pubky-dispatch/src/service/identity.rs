@@ -109,7 +109,6 @@ impl Service {
         held: Option<&IdentityDoc>,
         judged: &Judged,
         afresh: bool,
-        trusted: bool,
         time_ms: u64,
     ) -> Result<Answer, ApiError> {
         let identity_key = txn.head().identity_key;
@@ -120,7 +119,7 @@ impl Service {
         })?;
         if afresh {
             return self
-                .start_afresh(txn, held, judged, &doc, trusted, time_ms)
+                .start_afresh(txn, held, judged, &doc, time_ms)
                 .await?
                 .into_recovery_answer(&doc);
         }
@@ -205,13 +204,13 @@ impl Service {
             // A provider loss at this service: the account starts afresh (Dispatch wire 3.3,
             // 7.4.2).
             Ok(Delivery::New(Some(GenerationChange::ProviderLoss))) => self
-                .recover_in_place(txn, held, &doc, trusted, time_ms)
+                .recover_in_place(txn, held, &doc, time_ms)
                 .await?
                 .into_recovery_answer(&doc),
             // A key change to the key the service changed to: the sequence and chain continue
             // under the next generation (Dispatch spec 12.5; Dispatch wire 3.3).
             Ok(Delivery::New(Some(GenerationChange::KeyRotation))) => self
-                .change_key(txn, held, &doc, trusted, time_ms)
+                .change_key(txn, held, &doc, time_ms)
                 .await?
                 .into_recovery_answer(&doc),
             // The move to a staged account isn't served.
@@ -237,7 +236,7 @@ impl Service {
                 self.chain_recovery(txn, signer, recovery_from, time_ms)
                     .await?;
                 let mut answer = self
-                    .chain_delivery(txn, signer, Delivered::new(None, &doc), trusted, time_ms)
+                    .chain_delivery(txn, signer, Delivered::new(None, &doc), time_ms)
                     .await?
                     .into_answer()?;
                 answer.starts_generation = true;
@@ -267,7 +266,7 @@ impl Service {
             }
             Ok(Delivery::New(None)) => {
                 let mut answer = self
-                    .chain_delivery(txn, signer, Delivered::new(held, &doc), trusted, time_ms)
+                    .chain_delivery(txn, signer, Delivered::new(held, &doc), time_ms)
                     .await?
                     .into_answer()?;
                 // An account's first document starts its first generation (Dispatch wire 7.3,
@@ -291,7 +290,6 @@ impl Service {
         held: Option<&IdentityDoc>,
         judged: &Judged,
         doc: &IdentityDoc,
-        trusted: bool,
         time_ms: u64,
     ) -> Result<AppliedIdentity, ApiError> {
         let refused = || match judged.judgement.decision.verdict {
@@ -359,7 +357,7 @@ impl Service {
                 "3.3: apps lists an App ID the service revoked or saw depart",
             ));
         }
-        self.start_recovered_generation(txn, held, doc, &new_signer, trusted, time_ms)
+        self.start_recovered_generation(txn, held, doc, &new_signer, time_ms)
             .await
     }
 
@@ -380,7 +378,6 @@ impl Service {
         txn: &mut AccountTxn,
         held: Option<&IdentityDoc>,
         doc: &IdentityDoc,
-        trusted: bool,
         time_ms: u64,
     ) -> Result<AppliedIdentity, ApiError> {
         let temporary = || ApiError::unavailable("7.6: a temporary failure");
@@ -421,8 +418,7 @@ impl Service {
             joining: &held_revoked,
             ..Delivered::new(held, doc)
         };
-        self.chain_delivery(txn, &current, delivered, trusted, time_ms)
-            .await
+        self.chain_delivery(txn, &current, delivered, time_ms).await
     }
 
     /// A provider loss at this service (Dispatch wire 3.3, 3.7, 7.4.2): `doc`, at the next
@@ -436,7 +432,6 @@ impl Service {
         txn: &mut AccountTxn,
         held: Option<&IdentityDoc>,
         doc: &IdentityDoc,
-        trusted: bool,
         time_ms: u64,
     ) -> Result<AppliedIdentity, ApiError> {
         let temporary = || ApiError::unavailable("7.6: a temporary failure");
@@ -465,7 +460,7 @@ impl Service {
             .keys
             .signer_for(&doc.inbox().service_key)
             .ok_or_else(temporary)?;
-        self.start_recovered_generation(txn, held, doc, &new_signer, trusted, time_ms)
+        self.start_recovered_generation(txn, held, doc, &new_signer, time_ms)
             .await
     }
 
@@ -477,7 +472,6 @@ impl Service {
         held: Option<&IdentityDoc>,
         doc: &IdentityDoc,
         signer: &ServiceSigner,
-        trusted: bool,
         time_ms: u64,
     ) -> Result<AppliedIdentity, ApiError> {
         let temporary = || ApiError::unavailable("7.6: a temporary failure");
@@ -507,7 +501,7 @@ impl Service {
         .map_err(|e| store_error(&e))?;
         self.chain_recovery(txn, signer, recovery_from, time_ms)
             .await?;
-        self.chain_delivery(txn, signer, Delivered::new(None, doc), trusted, time_ms)
+        self.chain_delivery(txn, signer, Delivered::new(None, doc), time_ms)
             .await
     }
 
@@ -535,7 +529,6 @@ impl Service {
         txn: &mut AccountTxn,
         signer: &ServiceSigner,
         delivered: Delivered<'_>,
-        trusted: bool,
         time_ms: u64,
     ) -> Result<AppliedIdentity, ApiError> {
         let Delivered {
@@ -573,7 +566,7 @@ impl Service {
             .into_signed();
         // An app it no longer makes current stops holding entries at once (Dispatch wire
         // 7.4.2, 9.1). Read the old app set before retaining the new document's exclusions.
-        let release = self.release(trusted);
+        let release = self.release();
         // The App IDs `joining`, those the enrollments held for the generation a key change
         // in place begins, are kept for good from the delivery: the old app set is read
         // before they join, so `apps_version` and the shares move for an app they make
