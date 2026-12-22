@@ -6,8 +6,8 @@ use crate::vault::native_keyring;
 use crate::{HostVault, SignerEnvironment, SignerFfiError, runtime};
 use pubky_dispatch_client::store::{StoreError, StoreHandle};
 use pubky_dispatch_signer::{
-    IdentityKeyring, KeyError, RecordsDiscarded, RestoreConfirmed, Signer as NativeSigner,
-    SignerEnv, SignerStatus as NativeStatus,
+    IdentityKeyring, KeyError, KeyRecoveryConfirmed, RecordsDiscarded, RestoreConfirmed,
+    Signer as NativeSigner, SignerEnv, SignerStatus as NativeStatus,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -549,6 +549,9 @@ pub(crate) enum Opener {
     /// A signer restored over records the restore proves unusable
     /// ([`NativeSigner::restore_over_unusable`]).
     RestoreOverUnusable(RecordsDiscarded),
+    /// A signer that recovers from a provider loss with the identity key alone, whatever
+    /// records the store holds ([`NativeSigner::declare_provider_loss_with_key`]).
+    ProviderLoss(KeyRecoveryConfirmed),
 }
 
 /// A call that takes the store's records for the identity and the identity key: one that
@@ -702,7 +705,10 @@ impl StoreCall for Opener {
 
     #[cfg(feature = "sqlite-store")]
     fn starts_store(&self) -> bool {
-        matches!(self, Self::Create(_) | Self::RestoreNew(_))
+        matches!(
+            self,
+            Self::Create(_) | Self::RestoreNew(_) | Self::ProviderLoss(_)
+        )
     }
 
     fn run(self, env: SignerEnv, keyring: IdentityKeyring) -> SignerWork<'static, NativeSigner> {
@@ -739,6 +745,11 @@ impl Opener {
             }
             Self::RestoreOverUnusable(confirmed) => {
                 Box::pin(NativeSigner::restore_over_unusable(env, keyring, confirmed)).await?
+            }
+            Self::ProviderLoss(confirmed) => {
+                let declared =
+                    NativeSigner::declare_provider_loss_with_key(env, keyring, confirmed);
+                Box::pin(declared).await?
             }
         })
     }
@@ -2142,14 +2153,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_signer_ten_closers_at_once_release_everything() {
+    async fn test_signer_closers_for_every_thread_release_everything() {
         // As many closers at once as the pool has threads, all running before any closes:
         // each then waits for its own release, which needs a thread of the pool, and every
         // release runs.
         let _alone = runtime::CALLS_FILLED.lock().await;
         let environment = offline();
         let mut signers = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..runtime::BLOCKING_THREADS {
             let host = MemoryHost::default();
             let signer = environment
                 .create_signer(vault(), host.boxed(), ORIGIN.into())
