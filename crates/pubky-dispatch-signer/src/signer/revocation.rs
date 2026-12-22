@@ -85,8 +85,9 @@ impl Signer {
     /// does the backup of a later declaration. The backup isn't written again for it. One asked
     /// for before that write is in the backup written.
     ///
-    /// Before the revocation goes, a backup or a Dispatch's copy that is read and shows a
-    /// take-over or records behind stops it. A backup that can't be read, is missing or
+    /// A backup or Dispatch copy showing a take-over or records behind stops this send.
+    /// On [`SignerError::NotNamed`] or [`Refusal::RecordsBehind`], a kept revocation may
+    /// not yet be in force at the Dispatch. A backup that can't be read, is missing or
     /// doesn't open, and a Dispatch's copy that can't be read or doesn't verify for the
     /// identity, add nothing. With neither copy read, this install goes on with its records
     /// alone (Dispatch spec 12.2), so an install another one took over from can still send a
@@ -499,7 +500,7 @@ impl Signer {
     /// install's own: it is left for [`Signer::resume`], never taken as records behind.
     ///
     /// - A backup or a Dispatch's copy that is read and shows a take-over or records behind
-    ///   stops the revocation, alarm or not. A take-over shows at the Dispatch first, as a
+    ///   stops this send, alarm or not. A take-over shows at the Dispatch first, as a
     ///   newer copy (Dispatch wire 3.13).
     /// - A backup that can't be read, is missing or doesn't open adds nothing. Nor does a
     ///   Dispatch's copy that can't be read, whatever the Dispatch answered instead, a signed
