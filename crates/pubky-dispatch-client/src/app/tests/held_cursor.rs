@@ -4,19 +4,24 @@ use std::sync::Arc;
 
 use super::*;
 use crate::app::{AppEvent, HeldCursor, UserConfirmed};
+use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
 
 /// `app` restored from `backup` into a store of its own, its newest identity.json
 /// confirmed.
 async fn restored(w: &World, backup: &crate::app::AppBackup) -> App {
-    let mut app = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        backup,
-    )
-    .await
-    .unwrap();
+    restored_into(w, Arc::new(MemoryStore::new()), backup).await
+}
+
+/// `app` restored from `backup` into `store`, its newest identity.json confirmed.
+async fn restored_into(
+    w: &World,
+    store: Arc<dyn StateStore>,
+    backup: &crate::app::AppBackup,
+) -> App {
+    let mut app = App::restore(w.env_on(store), w.protocol.clone(), World::config(), backup)
+        .await
+        .unwrap();
     app.end_reconcile(UserConfirmed::new()).await.ok();
     // The newest identity.json, confirmed after the restore, as the host does before any
     // attempt: only then does a page settle the verdict.
@@ -674,6 +679,126 @@ async fn test_held_cursor_restore_verdict_survives_a_load() {
         Some(HeldCursor::Ahead { .. })
     ));
     assert_eq!(ahead_told(&report.events), Some((position + 2, position)));
+}
+
+/// A backup, and a note after it whose effect moves the cursor. With `ahead`, the app the
+/// backup came from passed an earlier note after the backup and moved its cursor past it.
+/// Returns the backup and the verdict of a restore from it.
+async fn backup_before_an_effect(w: &World, ahead: bool) -> (crate::app::AppBackup, HeldCursor) {
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    app.receive(None).await.unwrap();
+    app.flush_cursor().await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let mut verdict = HeldCursor::Clean;
+    if ahead {
+        w.note(me, "passed since");
+        app.receive(None).await.unwrap();
+        app.flush_cursor().await.unwrap();
+        let position = backup.cursor.seq;
+        let held = w.dispatch.app(&me).cursor;
+        assert!(held > position);
+        verdict = HeldCursor::Ahead { held, position };
+    }
+    w.note(me, "new");
+    (backup, verdict)
+}
+
+/// The app as `store` holds it.
+async fn load_on(w: &World, store: Arc<dyn StateStore>) -> Result<App, crate::app::AppError> {
+    App::load(
+        w.env_on(store),
+        w.protocol.clone(),
+        World::config(),
+        app_keys("wallet").app_id_bytes(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_held_cursor_restore_verdict_of_a_page_with_an_effect_survives_a_load() {
+    // Dispatch spec 12.4 "The held cursor": the page settles the verdict before its items
+    // are handled, so the move an item's effect carries comes after it.
+    for ahead in [false, true] {
+        let w = World::new();
+        let (backup, verdict) = backup_before_an_effect(&w, ahead).await;
+        let store = Arc::new(MemoryStore::new());
+        let effects = w.effects();
+        let mut restored = restored_into(&w, Arc::clone(&store) as _, &backup).await;
+        restored.receive(None).await.unwrap();
+        assert!(w.effects() > effects, "ahead: {ahead}");
+        assert_eq!(restored.restore_held_cursor(), Some(verdict));
+        drop(restored);
+        let mut loaded = load_on(&w, Arc::clone(&store) as _).await.unwrap();
+        assert_eq!(loaded.restore_held_cursor(), Some(verdict));
+        loaded.receive(None).await.unwrap();
+        assert_eq!(loaded.restore_held_cursor(), Some(verdict));
+    }
+}
+
+#[tokio::test]
+async fn test_held_cursor_restore_verdict_survives_an_effect_whose_answer_is_lost() {
+    // The read stops on the item whose effect was sent, and the next one goes on from it.
+    for reload in [false, true] {
+        let w = World::new();
+        let (backup, verdict) = backup_before_an_effect(&w, false).await;
+        let store = Arc::new(MemoryStore::new());
+        let mut restored = restored_into(&w, Arc::clone(&store) as _, &backup).await;
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        assert!(restored.receive(None).await.is_err());
+        assert_eq!(restored.restore_held_cursor(), Some(verdict));
+        if reload {
+            drop(restored);
+            restored = load_on(&w, Arc::clone(&store) as _).await.unwrap();
+        }
+        restored.receive(None).await.unwrap();
+        assert_eq!(
+            restored.restore_held_cursor(),
+            Some(verdict),
+            "reload: {reload}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_held_cursor_restore_stopped_at_each_commit_of_its_first_page_keeps_its_verdict() {
+    // A stop anywhere in the read that settles the verdict, between the page and its first
+    // item included, tells the same once the app is loaded and reads on.
+    for ahead in [false, true] {
+        let mut stops = 0;
+        for n in 1.. {
+            let w = World::new();
+            let (backup, verdict) = backup_before_an_effect(&w, ahead).await;
+            let store = Arc::new(MemoryStore::new());
+            drop(restored_into(&w, Arc::clone(&store) as _, &backup).await);
+            let fault = Arc::new(FaultStore::new(
+                Arc::clone(&store) as Arc<dyn StateStore>,
+                StoreFault::StopAfter(n),
+            ));
+            let read = async {
+                let mut app = load_on(&w, Arc::clone(&fault) as _).await?;
+                app.refresh_identity().await?;
+                app.receive(None).await
+            }
+            .await;
+            let stopped = fault.stopped();
+            assert_eq!(read.is_err(), stopped, "ahead: {ahead}, commit {n}");
+            let mut loaded = load_on(&w, Arc::clone(&store) as _).await.unwrap();
+            loaded.refresh_identity().await.unwrap();
+            loaded.receive(None).await.unwrap();
+            assert_eq!(
+                loaded.restore_held_cursor(),
+                Some(verdict),
+                "ahead: {ahead}, commit {n}"
+            );
+            if !stopped {
+                break;
+            }
+            stops += 1;
+        }
+        assert!(stops > 1, "the read commits {stops} times");
+    }
 }
 
 #[tokio::test]

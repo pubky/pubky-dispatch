@@ -303,9 +303,6 @@ struct Read {
     /// still handed a `missed` item that follows it, which owes the same listing (Dispatch
     /// wire 7.4.4).
     run: std::collections::BTreeSet<String>,
-    /// The restore's check of the held cursor as this page settled it, taken once the
-    /// page's commit is done.
-    restore_cursor: Option<super::held_cursor::RestoreCursor>,
     /// The service keys of earlier generations kept in this read, from own copies the
     /// chain carries, not yet committed ([`App::own_identity_copy`]).
     kept_keys: BTreeMap<u64, [u8; 32]>,
@@ -341,7 +338,6 @@ impl Read {
             held_after: false,
             left: std::collections::BTreeSet::new(),
             run: std::collections::BTreeSet::new(),
-            restore_cursor: None,
             kept_keys: BTreeMap::new(),
             restore_paged: false,
             pause: None,
@@ -1175,8 +1171,12 @@ impl App {
         let mut stopped = None;
         let mut list_through = None;
         if let Some(check) = compared.restore {
+            // Kept before any item of the page is handled: a move an item's effect sends
+            // follows the report, so it takes nothing from the verdict (Dispatch spec 12.4
+            // "The held cursor" condition 1).
             read.tx.put(key::RESTORE_CURSOR, &check)?;
-            read.restore_cursor = Some(check);
+            self.commit_read(&mut read).await?;
+            self.state.restore_cursor = Some(check);
         }
         if let Some((held, position)) = compared.gap {
             // The gap ahead is handled as a `missed` item at the page's start: the
@@ -1557,9 +1557,6 @@ impl App {
         }
         self.put_told(&mut read.tx)?;
         self.commit(read.tx).await?;
-        if let Some(check) = read.restore_cursor {
-            self.state.restore_cursor = Some(check);
-        }
         if read.restore_paged {
             self.state.restore_page_owed = false;
         }
