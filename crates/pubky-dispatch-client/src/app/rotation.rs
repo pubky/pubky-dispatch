@@ -194,11 +194,14 @@ impl App {
                 })) => {
                     if !retried && let Some(next) = self.number_after(&held, &current) {
                         let mut tx = self.tx()?;
-                        // First what can fail: memory changes only with the commit.
+                        // Memory is ahead of the store until the commit, which sets `reload`
+                        // itself while it runs.
+                        let reload = std::mem::replace(&mut self.reload, true);
                         self.put_new_key(next, &mut tx)?;
                         // The number may even be this key's own, cut off by a reduction: the
                         // next registration tells ([`App::note_registered`]).
                         self.let_go(n, true, &mut tx)?;
+                        self.reload = reload;
                         self.commit(tx).await?;
                         n = next;
                         retried = true;
@@ -302,12 +305,14 @@ impl App {
             tx.put(key::RESTORE, restore)?;
             // One tried above it was refused, and never was registered: the service takes
             // only the number after its highest (Dispatch wire 6.2). One whose batch is
-            // still to be answered stays: nothing refused it yet.
+            // still to be answered stays: nothing refused it yet. So does each on an app with
+            // several devices: another one may have made it.
+            let multi = self.state.device.multi_device;
             let refused: Vec<u64> = self
                 .state
                 .receive_keys
                 .range(n.saturating_add(1)..)
-                .filter(|(_, held)| !held.registered && held.pending.is_empty())
+                .filter(|(_, held)| !multi && !held.registered && held.pending.is_empty())
                 .map(|(above, _)| *above)
                 .collect();
             for above in refused {
@@ -957,6 +962,7 @@ impl App {
             if put.is_err() {
                 // A batch over its size: memory may be ahead of the store.
                 self.reload = true;
+                self.save_needs_reload = true;
             }
             put?;
             self.commit(tx).await?;
