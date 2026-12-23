@@ -221,6 +221,94 @@ async fn test_new_accounts_asked_for_at_once_stay_within_the_limit() {
 }
 
 #[tokio::test]
+async fn test_new_accounts_count_in_the_minute_the_lock_was_taken() {
+    let limits = Limits {
+        new_accounts_per_source_per_min: 1,
+        ..Limits::default()
+    };
+    let Some(replay) = replay_with(limits).await else {
+        return;
+    };
+    let (before, after) = ("2026-01-01T00:00:59.900Z", "2026-01-01T00:01:00.100Z");
+    set_time(&replay.clock, before);
+    let (first, waiting, last) = (identity(1), identity(2), identity(3));
+    let new = enrollment(&replay, &waiting, 1, ms(before)).await;
+    let held = replay
+        .db
+        .store()
+        .lock_identity(&waiting.id())
+        .await
+        .expect("lock");
+    // It comes with the limit unused, and waits for its lock while another account uses the
+    // limit up and the minute ends.
+    let (answer, ()) = tokio::join!(
+        replay
+            .service
+            .handle(sent_from(SHARED, &waiting, &new, ms(before))),
+        async {
+            replay.db.until_waiting(1).await;
+            let new = enrollment(&replay, &first, 1, ms(before)).await;
+            let answer = replay
+                .service
+                .handle(sent_from(SHARED, &first, &new, ms(before)))
+                .await;
+            assert_eq!(answer.status, 200);
+            set_time(&replay.clock, after);
+            drop(held);
+        }
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+
+    // So the new minute's one account is taken.
+    let new = enrollment(&replay, &last, 1, ms(after)).await;
+    let request = sent_from(SHARED, &last, &new, ms(after));
+    let sent = Sent::of(&request);
+    assert_limited(&replay.service.handle(request).await, &sent, &replay, 60);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_new_accounts_same_enrollment_twice_at_once_gets_one_account() {
+    // The one account its address may create in the minute, asked for twice: both wait for the
+    // identity's lock, one creates the account, and the other answers it.
+    let limits = Limits {
+        new_accounts_per_source_per_min: 1,
+        ..Limits::default()
+    };
+    let Some(replay) = replay_with(limits).await else {
+        return;
+    };
+    set_time(&replay.clock, T);
+    let key = identity(1);
+    let new = enrollment(&replay, &key, 1, ms(T)).await;
+    let held = replay
+        .db
+        .store()
+        .lock_identity(&key.id())
+        .await
+        .expect("lock");
+    let (first, second, ()) = tokio::join!(
+        replay.service.handle(sent_from(SHARED, &key, &new, ms(T))),
+        replay.service.handle(sent_from(SHARED, &key, &new, ms(T))),
+        async {
+            replay.db.until_waiting(2).await;
+            drop(held);
+        }
+    );
+    for answer in [&first, &second] {
+        let body = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, 200, "{body}");
+    }
+    assert_eq!(first.body, second.body);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_new_accounts_limit_lets_a_lost_accounts_owner_in() {
     // The service lost the second identity's account and kept its mark. Its owner enrolls
     // from an address whose new accounts are used up: the enrollment takes the mark over,

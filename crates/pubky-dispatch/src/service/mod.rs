@@ -1070,17 +1070,20 @@ impl Service {
     ) -> Option<ApiError> {
         if request.route.call == Call::GetIdentity {
             let source = request.source?;
-            if self
+            return self
                 .reads_per_source
-                .count(&(account.to_string(), source), base_ms)
-                >= self.limits.identity_reads_per_source_per_min
-            {
-                return Some(ApiError::rate_limited(
-                    "9.4: public identity.json reads from this network source",
-                    crate::ratelimit::retry_after_s(base_ms),
-                ));
-            }
-            return None;
+                .check(
+                    &(account.to_string(), source),
+                    self.limits.identity_reads_per_source_per_min,
+                    base_ms,
+                )
+                .err()
+                .map(|retry_after| {
+                    ApiError::rate_limited(
+                        "9.4: public identity.json reads from this network source",
+                        retry_after,
+                    )
+                });
         }
         self.failed_auth
             .check(request.source, base_ms)
