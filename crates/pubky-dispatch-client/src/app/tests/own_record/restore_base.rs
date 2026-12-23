@@ -929,19 +929,22 @@ async fn test_restore_of_a_key_never_sent_still_rotates() {
     // The backup holds key 1, which never reached the service. The restore asks for number 2,
     // the service's next is 1, and its refusal names key 0. So key 2 was never registered,
     // and goes: kept as the newest, it would put every later rotation one number too high.
-    let w = World::new();
-    let mut app = w.join_publishing("wallet").await;
-    let id = app.app_id();
-    app.receive(None).await.unwrap();
-    app.new_key(1).await.unwrap();
-    let backup = app.backup().await.unwrap();
-    drop(app);
-    let mut restored = restored_publishing(&w, &backup).await;
-    restored.receive(None).await.unwrap();
-    assert_eq!(w.dispatch.app(&id).receive_n, Some(1));
-    for n in 2..4 {
-        assert!(restored.rotate().await.unwrap(), "{n}");
-        assert_eq!(w.dispatch.app(&id).receive_n, Some(n));
+    for multi_device in [false, true] {
+        let w = World::new();
+        let mut app = w.join_publishing("wallet").await;
+        app.set_multi_device(multi_device).await.unwrap();
+        let id = app.app_id();
+        app.receive(None).await.unwrap();
+        app.new_key(1).await.unwrap();
+        let backup = app.backup().await.unwrap();
+        drop(app);
+        let mut restored = restored_publishing(&w, &backup).await;
+        restored.receive(None).await.unwrap();
+        assert_eq!(w.dispatch.app(&id).receive_n, Some(1));
+        for n in 2..4 {
+            assert!(restored.rotate().await.unwrap(), "{n}");
+            assert_eq!(w.dispatch.app(&id).receive_n, Some(n));
+        }
     }
 }
 
