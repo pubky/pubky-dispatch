@@ -254,6 +254,39 @@ async fn test_restore_again_repairs_a_damaged_store() {
 }
 
 #[tokio::test]
+async fn test_restore_again_repairs_a_call_owed_to_a_protocol_not_registered() {
+    // The store holds a call for a protocol this app doesn't register, beside the one it does.
+    // Every read refuses such a store, and a load doesn't look: the restore repairs it.
+    let w = World::new();
+    let (me, backup) = backed_up(&w).await;
+    let mut app = restore(&w, &backup).await;
+    first_read(&mut app).await;
+    let now = w.clock.now_ms();
+    w.dispatch.push_missed(1, now - 3_600_000, now);
+    *w.protocol.failing.lock().unwrap() = 1;
+    app.receive(None).await.unwrap();
+    let owed = app.reader().scan_raw(key::OWED_PREFIX).await.unwrap();
+    let [(rest, held)] = owed.as_slice() else {
+        panic!("{} owed calls", owed.len());
+    };
+    let mut call: serde_json::Value = serde_json::from_slice(held).unwrap();
+    call["d"]["to"].as_array_mut().unwrap().push("gone".into());
+    drop(app);
+    put_row(
+        &w,
+        &me,
+        &format!("{}{rest}", key::OWED_PREFIX),
+        &serde_json::to_vec(&call).unwrap(),
+    );
+    let mut app = restore(&w, &backup).await;
+    assert!(!app.already_restored());
+    first_read(&mut app).await;
+    for (_, owed) in app.owed_calls().await.unwrap() {
+        assert!(!owed.to.contains(&"gone".to_string()), "{:?}", owed.to);
+    }
+}
+
+#[tokio::test]
 async fn test_restore_again_over_a_store_that_cant_be_read_changes_nothing() {
     let w = World::new();
     let (me, backup) = backed_up(&w).await;

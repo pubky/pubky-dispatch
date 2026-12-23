@@ -2597,11 +2597,12 @@ impl App {
                 }
             }
             // A load reads only part of the store. What it leaves unread and damaged could
-            // fail every read of the feed, so it is found here and the restore repairs it.
-            let owed = Self::kept_for_protocol(&reader, protocols).await?;
-            if owed.is_none_or(|owed| owed.lost_duties > 0 || owed.lost_owed > 0)
-                || !reader.reads_whole().await?
-            {
+            // fail every read of the feed, so it is found here and the restore repairs it:
+            // the owed calls as each read takes them, one owed to a protocol not registered
+            // here included, which the restore leaves out.
+            Self::owed_calls_in(&reader, protocols).await?;
+            let kept = Self::kept_for_protocol(&reader, protocols).await?;
+            if kept.is_none_or(|kept| kept.lost_duties > 0) || !reader.reads_whole().await? {
                 return Ok(None);
             }
             let mut app =
