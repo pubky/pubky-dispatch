@@ -1333,11 +1333,10 @@ impl App {
 
     /// `POST /recovery/upload` at the service followed; its head goes to the chain view. A
     /// refusal the service may lift, `503` (unavailable or staged) or `429 rate_limited`,
-    /// fails the step, which is sent again at a later call, after the wait a `429`'s
-    /// `retry_after` asks: the recovery doesn't move on past an upload that may still land,
+    /// fails the step, which is sent again at a later call, after the wait the
+    /// answer's `retry_after` asks: the recovery doesn't move on past an upload that may still land,
     /// such as the one that ends staged admission (Dispatch wire 7.6, 7.4.14). So does a refusal
-    /// whose code this client doesn't know, final for no bytes, an unknown `429` read as
-    /// `rate_limited`. Any other refusal is final: reported, and the recovery goes on.
+    /// whose code this client doesn't know, final for no bytes. Any other refusal is final: reported, and the recovery goes on.
     async fn upload_here(&mut self, body: Vec<u8>) -> Result<inventory::UploadReply, AppError> {
         let now = self.now();
         if let Some(until) = self.loss_upload_wait.filter(|until| now < *until) {

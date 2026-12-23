@@ -243,12 +243,17 @@ impl ClientError {
     /// Whether the same request may succeed later, by the Retry column of Dispatch spec 6.4,
     /// for an error answer of the Dispatch; `None` for every other failure. An answer with a
     /// code this client doesn't know says so by its status: `429`, `408`, `425` and `5xx` ask
-    /// to try again later, and any other `4xx` is a refusal that is final for no bytes, `None`
-    /// (Dispatch wire 7.6).
+    /// to try again later, after its `retry_after` where it gives one, and any other `4xx` is
+    /// a refusal that is final for no bytes, `None` (Dispatch wire 7.6).
     pub fn retry(&self) -> Option<Retry> {
         match self {
             ClientError::Dispatch { code, .. } => Some(code.retry()),
-            ClientError::UnknownCode { status: 429, .. } => Some(Retry::AfterRetryAfter),
+            ClientError::UnknownCode { status: 429, .. }
+            | ClientError::UnknownCode {
+                status: 408 | 425 | 500..,
+                retry_after: Some(_),
+                ..
+            } => Some(Retry::AfterRetryAfter),
             ClientError::UnknownCode {
                 status: 408 | 425 | 500..,
                 ..
