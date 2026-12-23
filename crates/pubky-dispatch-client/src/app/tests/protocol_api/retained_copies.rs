@@ -207,3 +207,48 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_its_message() {
     })
     .await;
 }
+
+/// A call about everything the app still has to send checks each queued message with its
+/// sent copy, whichever message is damaged.
+#[tokio::test]
+async fn test_outbox_damaged_copy_is_refused_by_every_call_about_the_queue() {
+    Box::pin(async {
+        for sent in [false, true] {
+            let p = Pair::new();
+            let protocol = ApiProtocol::new(Mode::Plain);
+            let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+            let mut shop = p.join(&p.bob, "shop", &protocol).await;
+            shop.invite(&p.alice.identity().public()).await.unwrap();
+            let msg_id = send_accepted(&mut wallet, &p.bob, "damaged").await;
+            // Asked for again and not delivered: in the outbox beside its sent copy.
+            p.bob.dispatch().fail_next(Fault::Unreachable {
+                path: "inbox".into(),
+                after: 0,
+            });
+            assert!(matches!(
+                wallet.resend(&msg_id).await.unwrap(),
+                Delivery::Queued { .. }
+            ));
+            p.bob.dispatch().lock().faults.clear();
+            let key = format!("{}/{msg_id}", if sent { "sent" } else { "out" });
+            damage(&mut wallet, &key).await;
+            let before = wallet.reader().scan_raw("").await.unwrap();
+            let appends = p.bob.dispatch().entries_from(&p.alice.identity().public());
+
+            assert_corrupt(wallet.queued_messages("sample").await, &key);
+            assert_corrupt(wallet.held_messages("sample").await, &key);
+            assert_corrupt(wallet.restore_held_messages("sample").await, &key);
+            assert_corrupt(wallet.flush_outbox().await, &key);
+            let carol = p.carol.identity().public();
+            assert_corrupt(wallet.withdraw_queued(&carol).await, &key);
+
+            assert_eq!(wallet.reader().scan_raw("").await.unwrap(), before, "{key}");
+            assert_eq!(
+                p.bob.dispatch().entries_from(&p.alice.identity().public()),
+                appends,
+                "{key}"
+            );
+        }
+    })
+    .await;
+}
