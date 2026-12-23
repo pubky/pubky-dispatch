@@ -235,6 +235,17 @@ impl Shown {
         newer
     }
 
+    /// Whether a read at `now` that shows `view` shows another claim than the held one, started
+    /// since the service deleted that: a read found it deleted, or the service may have deleted
+    /// it by now and `view` lacks an attempt of it.
+    fn started_again(&self, view: &ClaimView, now: u64) -> bool {
+        self.deleted
+            || self.view().is_ok_and(|held| {
+                lacks_attempt_of(view, &held)
+                    && self.deletable_from(&held).is_some_and(|from| now >= from)
+            })
+    }
+
     /// The times of a read at `now`, whose view was taken before ([`KeptClaim::take`]).
     fn note_read(&mut self, read: &ClaimRead, now: u64) {
         if !finished_or_failed(&read.view) && self.view == read.view.to_value() {
@@ -299,13 +310,14 @@ impl KeptClaim {
         self.shown.view()
     }
 
-    /// Take `view`, which the service of `generation` showed, in a `read` of the claim or an
-    /// entry, unless the held one is of a later step. Returns what the times of the answer that
-    /// showed `view` go to.
+    /// Take `view`, which the service of `generation` showed in a read of the claim at `read_at`,
+    /// or in an entry, unless the held one is of a later step. Returns what the times of the
+    /// answer that showed `view` go to.
     ///
     /// A claim starts anew, whatever its step, at the service after a provider loss, and at a
-    /// read once one found it deleted; an entry may still be of the deleted one. What then
-    /// still counts of the claim before stays in `earlier`.
+    /// read once the service deleted the one before ([`Shown::started_again`]); an entry may
+    /// still be of the deleted one. What then still counts of the claim before stays in
+    /// `earlier`.
     ///
     /// Once this app has seen a claim SETTLED, never let a non-SETTLED view (such as a
     /// recreated FREE claim at a later step) replace it (Dispatch spec 6.3, 10.2; Dispatch
@@ -315,7 +327,7 @@ impl KeptClaim {
     fn take<'a>(
         &'a mut self,
         view: &ClaimView,
-        read: bool,
+        read_at: Option<u64>,
         generation: u64,
         mut loss: Option<&'a mut SinceLoss>,
     ) -> Option<&'a mut Shown> {
@@ -329,7 +341,9 @@ impl KeptClaim {
             .is_some_and(|loss| loss.view_lost() && generation > loss.lost);
         if let Some(loss) = &mut loss {
             loss.seen.claim = loss.seen.claim.max(generation);
-            loss.seen.beside.take_if(|beside| read && beside.deleted);
+            let again =
+                |beside: &mut Shown| read_at.is_some_and(|now| beside.started_again(view, now));
+            loss.seen.beside.take_if(again);
         }
         if held_settled && !settled {
             let loss = loss.filter(|_| lost)?;
@@ -337,14 +351,15 @@ impl KeptClaim {
             beside.hold(view);
             return Some(beside);
         }
-        if (lost || self.shown.deleted)
-            && settled
-            && let Some(held) = held.as_ref().filter(|_| held_settled)
+        if settled
+            && held_settled
+            && let Some(held) = &held
+            && (lost || lacks_attempt_of(view, held))
         {
             let time = self.shown.evidence_time_ms();
             self.earlier.get_or_insert_default().settled(held, time);
         }
-        if lost || read && self.shown.deleted {
+        if lost || read_at.is_some_and(|now| self.shown.started_again(view, now)) {
             if !settled && let Some(held) = &held {
                 self.earlier.get_or_insert_default().left(held, view);
             }
@@ -719,6 +734,14 @@ fn followed(kept: &KeptClaim, now: u64) -> bool {
         .then(|| kept.shown.deletable_from(&view))
         .flatten();
     deletable.is_none_or(|from| now < from) || kept.unresolved(&view)
+}
+
+/// Whether `view` lacks an attempt that `held` shows: it is of an earlier step, or of another
+/// claim under the same key, since a claim keeps its attempts.
+fn lacks_attempt_of(view: &ClaimView, held: &ClaimView) -> bool {
+    held.attempts
+        .iter()
+        .any(|a| view.attempt(&a.attempt_id).is_none())
 }
 
 fn finished_or_failed(view: &ClaimView) -> bool {
@@ -1106,8 +1129,9 @@ impl App {
         // A kept SETTLED view keeps its entry and observation times too, while the returned
         // entries and writers are kept either way.
         let generation = self.state.meta.generation;
-        if let Some(shown) = kept.take(&read.view, true, generation, loss.as_mut()) {
-            shown.note_read(&read, self.service_now());
+        let now = self.service_now();
+        if let Some(shown) = kept.take(&read.view, Some(now), generation, loss.as_mut()) {
+            shown.note_read(&read, now);
         }
         for (entry, item) in read.entries.iter().zip(&answer.entries) {
             // Read before, by the checks of the answer.
@@ -1678,7 +1702,7 @@ impl App {
         let mut loss = self.since_loss(&claim_key, Some(tx)).await?;
         // A kept SETTLED view keeps its `last_entry_ms` too, while the entry, `own_deadline`
         // and the writer are recorded either way.
-        if let Some(shown) = kept.take(&view, false, proof.envelope().generation, loss.as_mut()) {
+        if let Some(shown) = kept.take(&view, None, proof.envelope().generation, loss.as_mut()) {
             shown.note_entry(proof.envelope().server_time);
         }
         if view.status == ClaimStatus::Settled {
@@ -1893,7 +1917,7 @@ mod tests {
             let anew = of([2; 16], status, outcome);
             for (generation, newest) in [(2, 2), (3, 3), (2, 3)] {
                 assert!(
-                    kept.take(&anew, false, generation, Some(&mut loss))
+                    kept.take(&anew, None, generation, Some(&mut loss))
                         .is_some()
                 );
                 assert_eq!((loss.seen.claim, loss.seen.view), (newest, newest));
@@ -1913,7 +1937,7 @@ mod tests {
                 seen: SeenAt::default(),
             };
             let settled = view(Some(pinned * DAY), ClaimStatus::Settled, Outcome::Done);
-            kept.take(&settled, false, generation, Some(&mut loss));
+            kept.take(&settled, None, generation, Some(&mut loss));
             assert_eq!(kept.view().unwrap(), settled);
             let until = Some(90 * DAY + RECONCILIATION_MS);
             assert_eq!(kept.keep_until(&settled, Some(&loss)), until);
