@@ -46,6 +46,8 @@ pub use key::{
     AddOutcome, ExportReason, IdentityKeyring, IdentitySecret, KeyError, SecretVault, VaultError,
 };
 pub use protocol::{GrantPath, Protocol, ProtocolError, Protocols, ScopeDef, ScopeTerms};
+/// What an app may do at an [`AskedPath`].
+pub use pubky_dispatch_core::records::PathAccess;
 pub use signer::{
     AbortOutcome, AppFate, AppReview, AppStanding, AppSummary, ApprovalConsent, ApprovedRequest,
     AskedPath, BackupFound, CertChange, FirstEnrollmentRestore, HighWater, KeyRecoveryConfirmed,

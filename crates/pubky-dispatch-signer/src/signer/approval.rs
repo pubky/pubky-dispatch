@@ -103,7 +103,7 @@
 
 use pubky_dispatch_core::records::{
     AppCert, AppCertBody, AppRequest, AppRequestStep, Approval, ApprovalClaim, Approve,
-    AuthRequest, ListedApp, PathAccess, SignerView, check_app_request, check_caps,
+    AuthRequest, ListedApp, PathAccess, SignerView, check_app_request,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -387,7 +387,7 @@ impl Signer {
             app_limit: self.service()?.limits.app_limit,
             knows_scope: &knows,
         };
-        let (request, approve) =
+        let (request, approve, paths) =
             check_app_request(request, auth, &view).map_err(|refused| Refusal::AppRequest {
                 step: refused.step,
                 reason: refused.error.to_string(),
@@ -395,15 +395,15 @@ impl Signer {
         let body = request.body();
         // A protocol adds its paths for reading and writing: one asked for read only is the
         // app's own choice (Dispatch wire 3.9 step 3).
-        let grant_paths: Vec<AskedPath> = check_caps(&body.caps, &body.app_id)?
+        let grant_paths: Vec<AskedPath> = paths
             .into_iter()
             .map(|(path, access)| AskedPath {
-                path: path.to_owned(),
-                access,
                 purpose: added
                     .iter()
                     .find(|p| p.path == path && access == PathAccess::ReadWrite)
                     .map(|p| p.purpose.clone()),
+                path,
+                access,
             })
             .collect();
         let protocols = self.env.protocols.clone();
