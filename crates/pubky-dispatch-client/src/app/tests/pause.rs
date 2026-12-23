@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::http::{ErrorCode, NoticeReason, RecoveryNotice};
 use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::ops::{BATCH_PROOFS_MS, KeyBundlePut};
 use pubky_dispatch_core::records::{CLOCK_TOLERANCE_MS, RenewedCert, seal_bundle_parts};
@@ -13,7 +13,7 @@ use super::shared_flows::{items, value};
 use super::*;
 use crate::app::{
     AppBackup, AppError, AppEvent, Delivery, HeldCursor, LeaveMode, LeaveReport, OutgoingMessage,
-    RecordTarget, RecoveryStep, Refusal, UserConfirmed, Woken,
+    ProviderStatus, RecordTarget, RecoveryStep, Refusal, UserConfirmed, Woken,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
@@ -1049,6 +1049,49 @@ fn removes_a_scope_at(w: &World, next: &ScriptedDispatch, app: &App) -> AppCert 
         next.deliver_identity(&listed.unwrap()).unwrap();
     }
     renewed
+}
+
+#[tokio::test]
+async fn test_restore_key_a_loss_registered_is_stored_after_a_failed_feed_read() {
+    // The next service takes the restored app's registration, and answers the feed read that
+    // dates the loss with `recovery_required`, which ends the call with no error. The step
+    // runs again and stores that the key is registered.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut old = moves::join(&w, &router).await;
+    let backup = old.backup().await.unwrap();
+    let me = old.app_id();
+    let next = declare_loss(&w, &router);
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let env = router.env(&w, Arc::clone(&store));
+    let mut app = App::restore(env, w.protocol.clone(), World::config(), &backup)
+        .await
+        .unwrap();
+    app.refresh_identity().await.unwrap();
+    let notice = RecoveryNotice {
+        generation: 2,
+        reason: NoticeReason::Behind,
+        permanent: false,
+    };
+    next.fail_next(Fault::Error {
+        path: "/feed".into(),
+        code: ErrorCode::RecoveryRequired,
+        current: notice.to_current(),
+    });
+    let status = app.follow_provider().await.unwrap();
+    assert!(
+        matches!(status, ProviderStatus::RecoveryRequired { .. }),
+        "{status:?}"
+    );
+    assert_eq!(next.app(&me).receive_n, Some(1));
+    app.follow_provider().await.unwrap();
+    drop(app);
+    let env = router.env(&w, store);
+    let app = App::load(env, w.protocol.clone(), World::config(), me)
+        .await
+        .unwrap();
+    assert!(!app.state.restore.as_ref().unwrap().key_open);
+    assert!(app.state.receive_keys[&1].registered);
 }
 
 #[tokio::test]
