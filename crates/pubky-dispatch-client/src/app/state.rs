@@ -36,6 +36,18 @@ pub const SCHEMA_VERSION: u32 = 3;
 /// The prefix of the protocol's own keys in the app's namespace.
 pub const PROTOCOL_PREFIX: &[u8] = b"p/";
 
+/// The prefixes whose values aren't records: the protocols' own ([`PROTOCOL_PREFIX`]), the
+/// list membership rows, and the pages of a provider loss's lists and uploads
+/// (`STATE.md`).
+const RAW_PREFIXES: [&[u8]; 6] = [
+    PROTOCOL_PREFIX,
+    b"lc/kept/",
+    b"lc/deny/",
+    b"lc/r/",
+    b"loss-list-parts/",
+    b"loss-data/",
+];
+
 #[derive(Serialize)]
 struct Out<'a, T> {
     v: u32,
@@ -124,6 +136,9 @@ pub(crate) mod key {
     /// The app's pause ([`super::super::Pause`], Dispatch spec 3.6).
     pub(crate) const PAUSE: &str = "pause";
     pub(crate) const RESTORE: &str = "restore";
+    /// The hash of the backup the store was restored from last (`rfrom`,
+    /// [`super::super::App::already_restored`]); none in a store no restore wrote.
+    pub(crate) const RESTORED_FROM: &str = "rfrom";
     pub(crate) const RESTORE_CURSOR: &str = "hcur";
     /// After a restore, until a read reached the end of the feed with the restore's own key
     /// registered (`rpage`, [`super::App::end_reconcile_for`]).
@@ -1039,6 +1054,18 @@ impl Reader {
                 return Ok(());
             }
         }
+    }
+
+    /// Whether every record of the namespace reads as one of this schema version, whatever it
+    /// holds. The other values ([`RAW_PREFIXES`]) are read, and only the store judges them.
+    pub(crate) async fn reads_whole(&self) -> Result<bool, AppError> {
+        let mut whole = true;
+        self.scan_bytes_each("", |key, value| {
+            whole &= RAW_PREFIXES.iter().any(|raw| key.starts_with(raw))
+                || decode::<serde::de::IgnoredAny>(&value).is_ok();
+        })
+        .await?;
+        Ok(whole)
     }
 
     /// Every entry under `prefix`, the key's rest after the prefix, as text.

@@ -14,7 +14,7 @@ use super::super::protocol::{
     DenyListChange, LocalWrite, MAX_STEP_LOCAL_BYTES, MissedEntries, Protocol, ResendNeeded,
     ResendReason, StoreFailure, local_writes_bytes,
 };
-use super::super::state::{self, key};
+use super::super::state::{self, Reader, key};
 use super::{App, AppError, DenyCheck, Read};
 
 /// `owed/<generation>/<seq>`: a protocol call about a feed item (`Protocol::resend_needed`,
@@ -364,10 +364,18 @@ impl App {
     /// Read and validate the complete retained-call set before it supplies ordering,
     /// readiness or callbacks. Valid remaining owners need not include completed ones.
     pub(crate) async fn owed_calls(&self) -> Result<Vec<(String, Owed)>, AppError> {
-        let owed = self.reader().scan::<Owed>(key::OWED_PREFIX).await?;
+        Self::owed_calls_in(&self.reader(), &self.protocols).await
+    }
+
+    /// [`App::owed_calls`] of a store no app is open on yet.
+    pub(crate) async fn owed_calls_in(
+        reader: &Reader,
+        protocols: &super::super::ProtocolSet,
+    ) -> Result<Vec<(String, Owed)>, AppError> {
+        let owed = reader.scan::<Owed>(key::OWED_PREFIX).await?;
         for (rest, call) in &owed {
             call.check_place(rest)?;
-            call.check_owners(&self.protocols)?;
+            call.check_owners(protocols)?;
             call.call.kept_op_body()?;
         }
         Ok(owed)

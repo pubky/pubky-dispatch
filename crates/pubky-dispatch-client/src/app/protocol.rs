@@ -1597,7 +1597,9 @@ pub trait Protocol: Send + Sync {
     /// backup without a layer.
     ///
     /// It runs at every restore and at every [`super::App::backup_layered`], so it has no
-    /// side effects: it returns the writes, and the app commits them or doesn't.
+    /// side effects: it returns the writes, and the app commits them or doesn't. A restore
+    /// that goes on with a store the same backup was restored into before
+    /// ([`super::App::already_restored`]) restores nothing and doesn't call it.
     ///
     /// `restoring` gives the identity, the App ID, the certificate and `blind` under the
     /// naming key of the backup, the ones the restored app goes on with
