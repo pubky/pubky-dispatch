@@ -23,7 +23,6 @@ use crate::app::provider::{MoveRecord, MoveStep, keys};
 use crate::app::state::{JoinStep, key};
 use crate::app::{
     Alarm, AppError, AppEvent, DeviceKeys, HeldKeyOut, IdentityRefresh, ProviderStatus, Refusal,
-    UserConfirmed,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault, Item};
@@ -126,7 +125,7 @@ async fn test_alarm_ends_at_a_loss_declared_in_place() {
 
     // As after any loss: reconcile first, then attempts and reads as ever.
     assert!(app.reconcile_mode());
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.end_reconcile_all().await.unwrap();
     app.refresh_identity().await.unwrap();
     assert_eq!(app.may_attempt(false), Ok(()));
     let seq = note_at(&w, &again, me, "after");

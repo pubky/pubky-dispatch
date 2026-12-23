@@ -2,12 +2,13 @@
 
 use pubky_dispatch_core::chain::{ItemType, SignedHead};
 use pubky_dispatch_core::ops::{OpKind, Position, SignedOp};
+use pubky_dispatch_core::records::AppRecord;
 use serde::{Deserialize, Serialize};
 
 use super::{FeedPosition, ListProgress, position, serde_b64};
 use crate::app::renewal::Listed;
 use crate::app::{App, AppError};
-use crate::client::answers::{FeedItem, FeedQuery, OwnDirectory};
+use crate::client::answers::{FeedItem, FeedQuery, OwnDirectory, OwnEntry};
 
 pub(super) const READER_RENEWAL: &str = "record_reader_renewal";
 
@@ -19,7 +20,9 @@ pub(in crate::app) struct PageReader {
 }
 
 /// A search for the account's signed renewal is independent of delivery to the
-/// protocol. The normal feed cursor stays before its outstanding listing.
+/// protocol. The normal feed cursor stays before its outstanding listing. It looks from
+/// the cursor on, and at the feed's end once more from the feed's start: an app restored
+/// from a backup made after its cursor passed the renewal's `cert.put` finds it only there.
 #[derive(Serialize, Deserialize)]
 struct RenewalSearch {
     #[serde(with = "serde_b64")]
@@ -28,6 +31,7 @@ struct RenewalSearch {
     #[serde(with = "serde_b64")]
     cert: [u8; 32],
     after: u64,
+    from_start: bool,
 }
 
 impl App {
@@ -66,10 +70,7 @@ impl App {
             && head.generation == self.state.meta.generation
             && directory.identity.generation() == head.generation
             && directory.identity.listed_cert(&me) == Some(cert)
-            && directory
-                .apps
-                .iter()
-                .any(|entry| entry.app_id == me && entry.record.cert().hash() == cert)
+            && self.record_cert(&own.entry)? == Some(cert)
             && match page {
                 Some(expected) => expected == head,
                 None => self.current_directory_head(head, upload).await?,
@@ -85,6 +86,23 @@ impl App {
         self.record_page_reader = None;
         self.last_collection_read = None;
         Ok(Some(own))
+    }
+
+    /// The certificate of the app's record at the service: the one its own entry shows, or,
+    /// once the app went on over an entry whose record doesn't verify, the one the service
+    /// accepted (Dispatch spec 4.2).
+    fn record_cert(&self, shown: &OwnEntry) -> Result<Option<[u8; 32]>, AppError> {
+        if let Some(record) = shown.record.verified() {
+            return Ok(Some(record.cert().hash()));
+        }
+        let went_on = self.state.unread_entry.is_some_and(|entry| entry.went_on);
+        match &self.state.accepted {
+            Some(accepted) if went_on && shown.record.is_unreadable() => {
+                let accepted = AppRecord::verify(accepted, &self.state.meta.identity)?;
+                Ok(Some(accepted.cert().hash()))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// An empty enumeration has no record page to qualify its ending. Its
@@ -124,17 +142,38 @@ impl App {
 
     /// Acquire only the listed account-signed certificate, even when every
     /// protocol is held before its listing. Its normal ordered feed still owes
-    /// all entries, including any messages before the renewal.
+    /// all entries, including any messages before the renewal. A restore's first read comes
+    /// before any listing: it takes the base a record under that certificate builds on.
     pub(super) async fn follow_page_reader(&mut self, own: OwnDirectory) -> Result<(), AppError> {
-        let me = self.app_id();
-        let listed = own.directory.identity.listed_cert(&me);
-        if matches!(self.take_directory_cert(own).await?, Listed::NotCurrentHere) {
+        self.listing_record_unread = own.entry.record.is_unreadable();
+        if self.restore_read_due() {
             return Ok(());
         }
-        let Some(cert) = listed.filter(|hash| {
-            *hash != self.state.cert.hash() && self.state.own_doc.listed_cert(&me) == Some(*hash)
-        }) else {
+        let Listed::Entry(entry) = self.take_directory_cert(own).await? else {
             return Ok(());
+        };
+        // The listing waits for this record, so its cause is kept also while nothing else
+        // had the base to settle: the read then goes on over the entry
+        // ([`App::go_on_from_held_record`]).
+        if self.listing_record_unread {
+            self.settle_base(&entry).await?;
+        }
+        self.look_for_listed_renewal().await?;
+        Ok(())
+    }
+
+    /// Look through one more page of the feed for the certificate the newest own
+    /// `identity.json` lists for the app, and take it when it is there. Whether there is
+    /// more to look through.
+    pub(in crate::app) async fn look_for_listed_renewal(&mut self) -> Result<bool, AppError> {
+        let me = self.app_id();
+        let Some(cert) = self
+            .state
+            .own_doc
+            .listed_cert(&me)
+            .filter(|hash| *hash != self.state.cert.hash())
+        else {
+            return Ok(false);
         };
         let generation = self.state.meta.generation;
         let service = self.state.meta.service_key;
@@ -144,11 +183,14 @@ impl App {
             0
         };
         let prior = self.reader().get::<RenewalSearch>(READER_RENEWAL).await?;
-        let after = prior
+        let (after, from_start) = prior
             .filter(|search| {
                 search.service == service && search.generation == generation && search.cert == cert
             })
-            .map_or(delivered, |search| search.after.max(delivered));
+            .map_or((delivered, delivered == 0), |search| {
+                let from = if search.from_start { 0 } else { delivered };
+                (search.after.max(from), search.from_start)
+            });
         let result = self
             .client
             .feed(FeedQuery {
@@ -167,7 +209,7 @@ impl App {
             || page.freeze.is_some()
             || page.scanned_through < after
         {
-            return Ok(());
+            return Ok(false);
         }
         let mut tx = self.tx()?;
         for member in &page.items {
@@ -201,21 +243,25 @@ impl App {
                 }
                 tx.delete(READER_RENEWAL)?;
                 self.commit(tx).await?;
-                return Ok(());
+                return Ok(false);
             }
         }
-        if page.scanned_through > after {
-            tx.put(
-                READER_RENEWAL,
-                &RenewalSearch {
-                    service,
-                    generation,
-                    cert,
-                    after: page.scanned_through,
-                },
-            )?;
+        let ahead = page.more && page.scanned_through > after;
+        let search = RenewalSearch {
+            service,
+            generation,
+            cert,
+            after: if ahead || from_start {
+                page.scanned_through
+            } else {
+                0
+            },
+            from_start: from_start || !ahead,
+        };
+        if search.after != after || search.from_start != from_start {
+            tx.put(READER_RENEWAL, &search)?;
             self.commit(tx).await?;
         }
-        Ok(())
+        Ok(ahead || !from_start)
     }
 }

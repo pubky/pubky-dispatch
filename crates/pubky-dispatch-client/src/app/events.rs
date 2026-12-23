@@ -642,24 +642,17 @@ pub enum AppEvent {
         /// Whether a change of the record's accepted kinds is held aside.
         accepts_changed: bool,
     },
-    /// After a restore, a read couldn't take the record the Dispatch holds for the app as the
-    /// base the next record builds on (Dispatch spec 4.2): `cause` says why. Until a read
-    /// takes one, every change of the app's record and [`super::App::publish_record`] are
+    /// After a restore or a load, a read couldn't take the record the Dispatch holds for the
+    /// app as the base the next record builds on (Dispatch spec 4.2): `cause` says why.
+    /// Information, which asks nothing of the user. Until a read takes one, every change of
+    /// the app's record and [`super::App::publish_record`] are
     /// refused with [`super::Refusal::NotNow`], no record is sent, a registration at a
     /// service the app follows included, and no renewal is taken but over a record under a
     /// later certificate with the app's keys; each read looks again. With
-    /// [`RecordBaseCause::EntryUnverified`] the user may instead go on from the record this
-    /// installation holds: the host shows the event and, once the user agrees, passes its
-    /// `id` to [`super::App::build_on_held_record`]. The go-ahead holds for the entry this
-    /// event was told for (Dispatch spec 4.2, 12.4). A duty event, for every protocol, told
-    /// again with a new event when the cause changes, when a read shows another entry that
-    /// doesn't verify, at a load or a rebuild after a failed store write once this event is
-    /// acknowledged, and at a rebuild after a go-ahead given or lost in this process (as at
-    /// another generation): each newer event replaces the one before, whose ID is then
-    /// refused. A load never restores a go-ahead, but while this event isn't acknowledged
-    /// it tells no new one: it hands this event to the host again, and its `id` still
-    /// answers it. A host that wants its user asked after every restart asks before it
-    /// passes the `id`.
+    /// [`RecordBaseCause::EntryUnverified`] the app goes on by itself once a second read
+    /// finds the entry so too. A duty event, for every protocol, told again when the cause
+    /// changes, and at a load while the record is still held back and this event is
+    /// acknowledged.
     #[non_exhaustive]
     RecordBaseUnread {
         /// The duty event's ID.
@@ -713,8 +706,9 @@ pub enum AppEvent {
     /// once while the host hasn't taken it, however many steps of a call find it.
     Removed,
     /// Continuity since the verified position couldn't be verified: the app continued
-    /// from the checkpoint as a recovery decision and is in reconcile mode (Dispatch spec
-    /// 8.3).
+    /// from the checkpoint and is in reconcile mode, which each
+    /// protocol's own reconciliation ends ([`super::App::end_reconcile_for`], Dispatch spec
+    /// 8.3). Information, which asks nothing of the user.
     ContinuityUnverified {
         /// The last `seq` the app had verified.
         verified_seq: u64,
@@ -1360,19 +1354,18 @@ pub enum RefusedCall {
     ProviderLost(ProviderLoss),
 }
 
-/// Why a read after a restore didn't take the record the Dispatch holds for the app as the
-/// base the next record builds on ([`AppEvent::RecordBaseUnread`], Dispatch spec 4.2).
+/// Why a read after a restore or a load didn't take the record the Dispatch holds for the
+/// app as the base the next record builds on ([`AppEvent::RecordBaseUnread`], Dispatch spec 4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum RecordBaseCause {
     /// The app's entry in the Dispatch's directory doesn't verify, its record or its receive
-    /// key record (Dispatch spec 8.1): the read couldn't tell what it holds, nor whether the
-    /// restored receive key is current. Each read looks again. If it never verifies, the
-    /// user may go on from the record this installation holds
-    /// ([`super::App::build_on_held_record`], with the ID of the event that told it): the
-    /// next change then replaces that entry. The go-ahead is for that entry alone: a read
-    /// that shows another entry that doesn't verify ends it, the cause is told again, and
-    /// the user is asked again (Dispatch spec 4.2, 12.4).
+    /// key record (Dispatch spec 8.1). The app reads it again at the end of that read's feed.
+    /// If it still doesn't verify, the app goes on without it: it signs the record it holds
+    /// again, later, and registers a fresh receive key in place of a key record that doesn't
+    /// verify, each part by itself (Dispatch spec 4.2, 12.4). It does so once, until a read shows an entry that
+    /// verifies. An address that a newer build of the app withdrew in a record this one
+    /// can't read can come back with it.
     EntryUnverified,
     /// The record is under a renewal of the certificate the app presents, with its keys,
     /// that the protocols refuse, judged at each read ([`AppEvent::CertificateRefused`]): a

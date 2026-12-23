@@ -495,7 +495,9 @@ async fn unowned_dropped_then_written_again(kept: bool) {
     )
     .await
     .unwrap();
-    a.end_reconcile(UserConfirmed::new()).await.ok();
+    a.receive(None).await.unwrap();
+    a.end_reconcile_all().await.unwrap();
+    b.take_device_keys(a.device_keys()).await.unwrap();
     let room = object(json!({ "room": 1 }));
     let deadline = p.w.clock.now_ms() + HOUR;
     p.w.clock.advance_ms(1);
@@ -611,7 +613,9 @@ async fn test_renewal_member_second_device_builds_on_the_first() {
         )
         .await
         .unwrap();
-        a.end_reconcile(UserConfirmed::new()).await.ok();
+        a.receive(None).await.unwrap();
+        a.end_reconcile_all().await.unwrap();
+        b.take_device_keys(a.device_keys()).await.unwrap();
         let room = object(json!({ "room": 1 }));
         p.w.clock.advance_ms(1);
         b.set_protocol_member("chat", Some(room.clone()), None)
@@ -672,7 +676,6 @@ async fn test_renewal_member_other_device_change_is_told() {
     )
     .await
     .unwrap();
-    b.end_reconcile(UserConfirmed::new()).await.ok();
     p.w.clock.advance_ms(1000);
     a.set_protocol_member("chat", None, None).await.unwrap();
     p.w.clock.advance_ms(1000);
@@ -703,7 +706,7 @@ async fn test_renewal_member_other_device_change_waits_for_earlier_message() {
     .await
     .unwrap();
     read(&mut b, 1).await;
-    b.end_reconcile(UserConfirmed::new()).await.unwrap();
+    b.end_reconcile_all().await.unwrap();
 
     *p.tasks.failing_missed.lock().unwrap() = u32::MAX;
     let now = p.w.clock.now_ms();
@@ -900,7 +903,6 @@ async fn test_renewal_member_remote_deadline_is_not_carried() {
     )
     .await
     .unwrap();
-    b.end_reconcile(UserConfirmed::new()).await.ok();
     p.w.clock.advance_ms(1000);
     let deadline = p.w.clock.now_ms() + HOUR;
     a.set_protocol_member("chat", Some(object(json!({ "room": 5 }))), Some(deadline))

@@ -68,13 +68,6 @@ fn other_device_delivers(w: &World, id: [u8; 16], tasks: serde_json::Value) -> A
     later
 }
 
-/// The app's entry at the Dispatch shows a receive key record that doesn't verify with
-/// the record's certificate, so the whole entry doesn't (Dispatch spec 8.1).
-fn unverifiable_entry(w: &World, id: [u8; 16]) {
-    let record = w.held(id);
-    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = record;
-}
-
 fn directory_unreachable(w: &World) {
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/directory".into(),
@@ -109,47 +102,6 @@ async fn test_own_record_load_builds_the_first_change_on_the_later_record_at_the
     );
     assert!(record.updated_at() > later.updated_at());
     assert_eq!(w.held(id).as_ref(), Some(app.record()));
-}
-
-#[tokio::test]
-async fn test_own_record_load_with_an_entry_that_does_not_verify_waits_for_the_go_ahead() {
-    // After the load the app's entry at the Dispatch doesn't verify: the first change is
-    // refused and the cause told, as after a restore, until the user goes on from the
-    // record held.
-    let w = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let app = joined(&w, &store).await;
-    let id = app.app_id();
-    drop(app);
-    unverifiable_entry(&w, id);
-    let mut app = loaded(&w, &store, id).await;
-    let puts = w.app_puts();
-    let refused = app
-        .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
-        .await;
-    assert!(
-        matches!(&refused, Err(AppError::Refused(Refusal::NotNow(how))) if how.contains("build_on_held_record")),
-        "{refused:?}"
-    );
-    assert_eq!(w.app_puts(), puts);
-    let told: Vec<_> = app
-        .unacknowledged_events()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|event| match event {
-            AppEvent::RecordBaseUnread { cause, .. } => Some(cause),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(told, [RecordBaseCause::EntryUnverified]);
-    let told = base_unread_told(&mut app).await;
-    app.build_on_held_record(told).await.unwrap();
-    w.clock.advance_ms(1_000);
-    app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
-        .await
-        .unwrap();
-    assert_eq!(w.app_puts(), puts + 1);
 }
 
 #[tokio::test]

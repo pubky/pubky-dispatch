@@ -76,13 +76,16 @@ impl App {
     /// copy of the app took over (Dispatch spec 3.6): one above the app's newest registered
     /// key, unless a restore still has to register its own, which goes above it.
     pub(crate) fn shows_another_copy(&self, n: u64) -> bool {
-        !self.restore_key_open()
-            && self
-                .state
-                .receive_keys
-                .values()
-                .filter(|held| held.registered)
-                .all(|held| held.key.n < n)
+        !self.restore_key_open() && self.above_registered(n)
+    }
+
+    /// Whether `n` is above the app's newest registered receive key.
+    pub(crate) fn above_registered(&self, n: u64) -> bool {
+        self.state
+            .receive_keys
+            .values()
+            .filter(|held| held.registered)
+            .all(|held| held.key.n < n)
     }
 
     /// Put the pause for the registration `n` of the key `kid` in `tx`, with the duty event
@@ -185,21 +188,15 @@ impl App {
             && self.state.gone.is_none()
     }
 
-    /// Judge the app's key in `own`, the first answer with its own entry since the load. An
-    /// entry that doesn't verify shows no key: the feed and a conflict still show it.
+    /// Judge the app's key in `own`, the first answer with its own entry since the load, also
+    /// when that verifies beside a record that doesn't. One that doesn't verify shows no key:
+    /// the feed and a conflict still show it.
     pub(crate) async fn check_shown_key(&mut self, own: &OwnDirectory) -> Result<(), AppError> {
         if !self.own_key_unchecked() {
             return Ok(());
         }
-        let me = self.state.meta.app_id;
-        if let Some(shown) = own
-            .directory
-            .apps
-            .iter()
-            .find(|app| app.app_id == me)
-            .and_then(|app| app.receive_key.clone())
-        {
-            self.judge_directory_key(&shown).await?;
+        if let Some(shown) = own.entry.receive_key.verified() {
+            self.judge_directory_key(shown).await?;
         }
         self.own_key_checked = true;
         Ok(())

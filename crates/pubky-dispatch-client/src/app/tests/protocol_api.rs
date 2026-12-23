@@ -2600,6 +2600,9 @@ async fn test_peer_removal_precedes_replayed_grants_until_the_feed_catches_up() 
         assert!(!client.admits(&peer).await.unwrap());
         assert!(!client.reader().exists(&marker).await.unwrap());
     }
+    // Both are devices of the app: the one that restored shares the key it registered.
+    app.set_multi_device(true).await.unwrap();
+    app.take_device_keys(restored.device_keys()).await.unwrap();
     sibling.invite(&peer).await.unwrap();
     for client in [&mut app, &mut restored] {
         client.receive(None).await.unwrap();

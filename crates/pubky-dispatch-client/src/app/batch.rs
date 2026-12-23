@@ -922,8 +922,9 @@ impl App {
     }
 
     /// [`App::refuse_before_upload`] for one batch: only the loss's own registration batch
-    /// (Dispatch spec 12.6 step 1), and the re-registration of a key change in place that
-    /// the recovery goes on through, go before the upload. Every other write waits, a received
+    /// (Dispatch spec 12.6 step 1), a restore's own key, registered there above another
+    /// copy's, and the re-registration of a key change in place that the recovery goes on
+    /// through, go before the upload. Every other write waits, a received
     /// message's effect, a cursor move, a receive key rotation and the record of a renewal
     /// included.
     pub(crate) async fn refuse_before_upload_of(
@@ -933,6 +934,8 @@ impl App {
         if let Some(loss) = self.loss_record().await?
             && loss.step <= RecoveryStep::Upload
             && batch.is_none_or(|batch| batch.body() != loss.batch.as_slice())
+            && !(loss.step == RecoveryStep::Upload
+                && batch.is_some_and(|batch| self.registers_restore_key(batch)))
             && !self.reregisters_after_key_change(batch).await?
         {
             return Err(Refusal::NotNow(

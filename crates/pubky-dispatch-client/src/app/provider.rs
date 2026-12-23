@@ -49,7 +49,7 @@ use super::identity;
 use super::kept::{Ended, KeptBatchDrop};
 use super::state::{Tx, key};
 use super::{App, OpBatch, push};
-use crate::client::answers::{FeedQuery, RecoveryUpload};
+use crate::client::answers::{FeedQuery, OwnEntry, RecoveryUpload};
 use crate::client::{Batch, Credentials, DispatchClient};
 use crate::error::{ClientError, StoreError};
 
@@ -675,14 +675,31 @@ impl App {
                     Ok(None) => {}
                     Err(_) => return Ok(TakeOver::Done(Err(error))),
                 }
-                let meta = &self.state.meta;
-                let doc = &self.state.own_doc;
-                if doc.generation() > meta.generation
-                    || doc.inbox() != &Inbox::new(&meta.origin, meta.service_key)
-                {
+                if self.identity_elsewhere() {
                     return Ok(TakeOver::ReadAgain);
                 }
                 let me = self.state.meta.app_id;
+                if !unverified
+                    && self.state.own_doc.listed_cert(&me) == Some(self.state.cert.hash())
+                {
+                    // A signer delivers a version to the service before it publishes it
+                    // (Dispatch wire 3.8): the service's own copy may be the one that explains
+                    // the refusal. Without it the newest isn't known either.
+                    let public = self.client.public_identity().await;
+                    match self.take_unbound(public).await {
+                        Ok(public) => self.take_own_copy(public.identity).await?,
+                        Err(AppError::Dispatch(_) | AppError::Transport(_)) => {
+                            return Ok(TakeOver::Done(Err(error)));
+                        }
+                        // An alarm or a store failure is this app's own, never hidden
+                        // behind the service's refusal.
+                        Err(other) => return Err(other),
+                    };
+                    if self.identity_elsewhere() {
+                        return Ok(TakeOver::ReadAgain);
+                    }
+                }
+                let doc = &self.state.own_doc;
                 if !doc.lists_removed(&me)
                     && doc
                         .listed_cert(&me)
@@ -731,6 +748,15 @@ impl App {
             }
             _ => Ok(TakeOver::Done(Err(error))),
         }
+    }
+
+    /// Whether the newest own `identity.json` names a later generation, or another service,
+    /// than the app follows.
+    fn identity_elsewhere(&self) -> bool {
+        let meta = &self.state.meta;
+        let doc = &self.state.own_doc;
+        doc.generation() > meta.generation
+            || doc.inbox() != &Inbox::new(&meta.origin, meta.service_key)
     }
 
     pub(super) fn stopped_report(&self) -> ReceiveReport {
@@ -1432,8 +1458,6 @@ impl App {
         }
         self.state.meta.origin = doc.inbox().url.clone();
         self.state.meta.service_key = doc.inbox().service_key;
-        // Before the generation changes in memory: a go-ahead was for the service left.
-        self.go_ahead_ends();
         self.state.meta.generation = doc.generation();
         self.rebuild_client()?;
         self.state.cursor.generation = doc.generation();
@@ -1687,11 +1711,13 @@ impl App {
         }
         if self.base_unsettled() {
             match Box::pin(self.take_listed_cert()).await {
-                Ok(
-                    super::renewal::Listed::Key(_)
-                    | super::renewal::Listed::NoEntry
-                    | super::renewal::Listed::Unverified,
-                ) => {}
+                // The registration comes before any feed here, so the second read of an entry
+                // that doesn't verify and what follows from it do too.
+                Ok(super::renewal::Listed::Entry(_)) => {
+                    if !Box::pin(self.go_on_from_held_record()).await? {
+                        return Ok(Registering::NotHere);
+                    }
+                }
                 // A newer own identity.json the directory brought removes the app or names
                 // another generation: nothing is registered here, and the read follows it.
                 Ok(super::renewal::Listed::NotCurrentHere) => return Ok(Registering::NotHere),
@@ -1702,7 +1728,7 @@ impl App {
                 // app and refuses the certificate presented: propagate it so the caller handles
                 // it rather than settling the base as empty.
                 Err(error) if self.holds_no_record(&error) => {
-                    Box::pin(self.settle_base(None, None)).await?;
+                    Box::pin(self.settle_base(&OwnEntry::default())).await?;
                     self.base_read = true;
                 }
                 Err(error) => return Err(error),
@@ -1786,9 +1812,9 @@ impl App {
             .values()
             .next_back()
             .map(|held| (held.key.n, held.key.kid));
-        let (shown, head) = match self.own_directory_key().await {
-            Ok(super::rotation::DirectoryKey::Key(shown, head)) => (shown, Some(*head)),
-            Ok(super::rotation::DirectoryKey::NotCurrentHere) => return Ok(false),
+        let (shown, head) = match self.own_directory_entry().await {
+            Ok(Some(own)) => (own.entry.receive_key.into_verified(), Some(own.head)),
+            Ok(None) => return Ok(false),
             Err(error) if self.holds_no_record(&error) => (None, None),
             Err(error) => return Err(error),
         };

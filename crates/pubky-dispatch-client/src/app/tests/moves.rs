@@ -16,7 +16,7 @@ use super::*;
 use crate::app::{
     AppBackup, AppError, AppEvent, ClaimOp, Collection, Evidence, LocalWrite, LossActions,
     MAX_STEP_LOCAL_BYTES, ObligationDeadline, ParkReason, ProviderLoss, ProviderStatus, PushRelay,
-    Refusal, RefusedCall, UserConfirmed, Woken,
+    Refusal, RefusedCall, Woken,
 };
 use crate::error::{ClientError, StoreError};
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -2022,7 +2022,7 @@ async fn test_loss_recovers_at_the_new_generation() {
     let seq = note_at(&lost.w, &lost.next, me, "after the loss");
     let report = app.receive(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    app.end_reconcile_all().await.unwrap();
     assert!(!app.reconcile_mode());
     // Nothing is asked again.
     app.receive(None).await.unwrap();
@@ -4719,14 +4719,17 @@ async fn restore_owed_lists(layered: bool) {
     restored.follow_provider().await.unwrap();
     assert_eq!(count(), 1);
     drop(restored);
-    let stale = App::restore(
+    // Restored again, the backup is already there: the finished loss stays finished.
+    let again = App::restore(
         lost.router.env(&lost.w, fresh.clone()),
         loss_set(&lost.protocol, &lost.others),
         World::config(),
         &backup,
     )
-    .await;
-    assert!(matches!(stale, Err(AppError::Refused(Refusal::NotNow(_)))));
+    .await
+    .unwrap();
+    assert!(again.already_restored());
+    drop(again);
     let mut current = load_loss(&lost, fresh).await.unwrap();
     assert!(current.recovery_info().await.unwrap().unwrap().steps_done);
     current.follow_provider().await.unwrap();
@@ -6344,7 +6347,7 @@ async fn test_loss_writes_wait_for_the_upload() {
         matches!(error, AppError::Refused(crate::app::Refusal::NotNow(_))),
         "{error:?}"
     );
-    let error = app.end_reconcile(UserConfirmed::new()).await.unwrap_err();
+    let error = app.end_reconcile_all().await.unwrap_err();
     assert!(
         matches!(error, AppError::Refused(crate::app::Refusal::NotNow(_))),
         "{error:?}"
@@ -8575,6 +8578,27 @@ async fn test_not_current_while_listed_with_its_own_certificate_is_final() {
 }
 
 #[tokio::test]
+async fn test_not_current_keeps_the_refusal_when_the_service_document_has_no_answer() {
+    // The app can't read the service's own document, so the refusal stands for now
+    // (Dispatch wire 7.2).
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    w.dispatch.fail_next(Fault::Error {
+        path: "feed".into(),
+        code: ErrorCode::NotCurrent,
+        current: json!({}),
+    });
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    let error = app.receive(None).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NotCurrent), "{error:?}");
+    assert!(app.state.gone.is_none());
+}
+
+#[tokio::test]
 async fn test_not_current_from_a_service_the_identity_left_follows_the_move() {
     let w = World::new();
     let router = Router::of(&w);
@@ -9125,7 +9149,7 @@ async fn test_loss_claim_changed_by_an_upload_after_an_entry_here_is_read() {
         .await
         .unwrap();
     if app.reconcile_mode() {
-        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        app.end_reconcile_all().await.unwrap();
     }
     app.write_claim(
         ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
@@ -9156,7 +9180,7 @@ async fn test_loss_claim_step_before_its_last_entry_is_a_rollback() {
         .await
         .unwrap();
     if app.reconcile_mode() {
-        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        app.end_reconcile_all().await.unwrap();
     }
     app.write_claim(
         ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
@@ -9245,7 +9269,7 @@ async fn gapped_after_a_loss() -> (Lost, App) {
         .await
         .unwrap();
     if app.reconcile_mode() {
-        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        app.end_reconcile_all().await.unwrap();
     }
     app.write_claim(
         ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
@@ -10184,9 +10208,9 @@ async fn test_loss_after_a_restore_takes_the_listed_certificate_before_registeri
 }
 
 #[tokio::test]
-async fn test_loss_after_a_restore_waits_on_an_entry_that_does_not_verify() {
-    // At the next service the app's entry doesn't verify: the restored app registers
-    // nothing there on the record it holds, and says why, until the user goes on from it.
+async fn test_loss_after_a_restore_registers_over_an_entry_that_does_not_verify() {
+    // At the next service the app's entry doesn't verify, at two reads: the restored app
+    // signs the record it holds again and registers with it, in the same call.
     let w = World::new();
     let router = Router::of(&w);
     let mut app = join_on(
@@ -10222,10 +10246,14 @@ async fn test_loss_after_a_restore_waits_on_an_entry_that_does_not_verify() {
         },
     )
     .unwrap();
-    next.lock().apps.get_mut(&me).unwrap().receive_key = Some(record);
-    let store = Arc::new(MemoryStore::new());
+    {
+        let mut next = next.lock();
+        let entry = next.apps.get_mut(&me).unwrap();
+        entry.shown_record = backup.receive_keys.last().map(|held| held.record.clone());
+        entry.shown_key = Some(record.clone());
+    }
     let mut restored = App::restore(
-        router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
+        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
         w.protocol.clone(),
         World::config(),
         &backup,
@@ -10233,56 +10261,20 @@ async fn test_loss_after_a_restore_waits_on_an_entry_that_does_not_verify() {
     .await
     .unwrap();
     restored.refresh_identity().await.unwrap();
-    let waits = restored.receive(None).await;
-    assert!(
-        matches!(&waits, Err(AppError::Refused(Refusal::NotNow(how))) if how.contains("build_on_held_record")),
-        "{waits:?}"
-    );
-    assert_eq!(next.app(&me).receive_n, None);
-    // The user goes on, and the app stops before the registration goes: the go-ahead isn't
-    // kept, so the read after the restart waits again, its event still pending.
-    let unread = |events: Vec<AppEvent>| {
-        events
-            .into_iter()
-            .filter(|e| matches!(e, AppEvent::RecordBaseUnread { .. }))
-            .count()
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.cursor().generation, 2);
+    let held = next.app(&me);
+    assert!(held.receive_n.is_some());
+    assert_eq!(held.record.as_ref(), Some(restored.record()));
+    let updated_at = |record| {
+        pubky_dispatch_core::records::AppRecord::verify(record, &w.alice.public())
+            .unwrap()
+            .updated_at()
     };
-    assert_eq!(unread(restored.unacknowledged_events().await.unwrap()), 1);
-    let told = base_unread_told(&mut restored).await;
-    restored.build_on_held_record(told).await.unwrap();
-    drop(restored);
-    let mut restored = App::load(
-        router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        me,
-    )
-    .await
-    .unwrap();
-    let waits = restored.receive(None).await;
-    assert!(
-        matches!(&waits, Err(AppError::Refused(Refusal::NotNow(how))) if how.contains("build_on_held_record")),
-        "{waits:?}"
-    );
-    assert_eq!(unread(restored.unacknowledged_events().await.unwrap()), 1);
-    // The same call goes on from there: the next read sends the registration. The scripted
-    // service itself can't apply it over the entry this test broke; what is shown is that
-    // the request goes. The event still pending names the entry the read shows.
-    restored.build_on_held_record(told).await.unwrap();
-    w.clock.advance_ms(1_000);
-    let ops = |router: &Router| {
-        router
-            .log()
-            .iter()
-            .filter(|line| line.contains(NEXT) && line.contains("/ops"))
-            .count()
-    };
-    let before = ops(&router);
-    let _ = restored.receive(None).await;
-    assert!(
-        ops(&router) > before,
-        "the registration went to the next service"
-    );
+    assert!(updated_at(restored.record()) > updated_at(&record));
+    let told = restored.unacknowledged_events().await.unwrap();
+    let unread = |e: &&AppEvent| matches!(e, AppEvent::RecordBaseUnread { .. });
+    assert_eq!(told.iter().filter(unread).count(), 1);
 }
 
 #[tokio::test]
@@ -10894,7 +10886,7 @@ async fn test_move_after_a_restore_ends_when_the_next_service_removes_the_app() 
 #[tokio::test]
 async fn test_move_reregister_directory_read_takes_newer_identity_doc() {
     // When a non-restored app moves (`base_unsettled()` is false), `read_before_registering`
-    // skips its read and `reregister`'s own directory read (`own_directory_key`) is the only
+    // skips its read and `reregister`'s own directory read (`own_directory_entry`) is the only
     // read at the next service. A newer `identity.json` there that removes the app, omits it
     // (standing "none"), or names a later generation is taken and stops the registration
     // before `mv.batch` is sent (Dispatch spec 12.5 step 4, Dispatch wire 7.4.10).
@@ -11064,11 +11056,10 @@ async fn test_unlisted_app_in_feed_stops_as_not_current() {
 }
 
 #[tokio::test]
-async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends() {
-    // Restored over an entry that doesn't verify, the user acknowledges the cause and goes
-    // on. A move then takes the app to the next service, whose entry doesn't verify either:
-    // the go-ahead was for the service left, so it ends at the switch, the cause is handed to
-    // the host again, and nothing is registered there until the user goes on again.
+async fn test_move_over_an_entry_that_does_not_verify_registers_no_second_fresh_key() {
+    // Restored over an entry that doesn't verify, the app went on. A move then takes it to
+    // the next service, whose entry doesn't verify either: it registers there as it is,
+    // with no other fresh key and no other notice.
     let w = World::new();
     let router = Router::of(&w);
     let mut app = join_on(
@@ -11086,7 +11077,7 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
     {
         let mut dispatch = w.dispatch.lock();
         let entry = dispatch.apps.get_mut(&me).unwrap();
-        entry.receive_key = entry.record.clone();
+        entry.shown_key = entry.record.clone();
     }
     let mut restored = App::restore(
         router.env(&w, Arc::new(MemoryStore::new())),
@@ -11101,17 +11092,7 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
         restored.state.base_unread,
         Some(crate::app::RecordBaseCause::EntryUnverified)
     );
-    let told = base_unread_told(&mut restored).await;
-    let last = restored
-        .unacknowledged_events()
-        .await
-        .unwrap()
-        .iter()
-        .filter_map(AppEvent::id)
-        .max_by_key(|id| id.counter())
-        .unwrap();
-    restored.ack_events(last).await.unwrap();
-    restored.build_on_held_record(told).await.unwrap();
+    let keys = restored.receive_key_numbers();
     restored.take_events();
 
     w.clock.advance_ms(1_000);
@@ -11128,25 +11109,15 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
     );
     for _ in 0..3 {
         w.clock.advance_ms(1_000);
-        let _ = restored.receive(None).await;
+        restored.receive(None).await.unwrap();
     }
     assert_eq!(restored.cursor().generation, 2);
-    let handed: Vec<_> = restored
-        .take_events()
-        .into_iter()
-        .filter(|e| matches!(e, AppEvent::RecordBaseUnread { .. }))
-        .collect();
-    assert!(
-        has(&handed, |e| matches!(
-            e,
-            AppEvent::RecordBaseUnread {
-                cause: crate::app::RecordBaseCause::EntryUnverified,
-                ..
-            }
-        )),
-        "{handed:?}"
-    );
-    assert_eq!(ops_at_next(&router), 0);
+    assert_eq!(restored.receive_key_numbers().last(), keys.last());
+    assert_eq!(next.app(&me).record.as_ref(), Some(restored.record()));
+    assert!(!has(&restored.take_events(), |e| matches!(
+        e,
+        AppEvent::RecordBaseUnread { .. }
+    )));
 }
 
 /// [`lost_world`], then `changes` service key changes in place at the recovering service
