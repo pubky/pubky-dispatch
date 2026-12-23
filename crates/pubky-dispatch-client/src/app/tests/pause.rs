@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
-use pubky_dispatch_core::ops::BATCH_PROOFS_MS;
+use pubky_dispatch_core::ops::{BATCH_PROOFS_MS, KeyBundlePut};
+use pubky_dispatch_core::records::{CLOCK_TOLERANCE_MS, RenewedCert, seal_bundle_parts};
 
 use super::held_cursor::declare_loss;
 use super::moves::{self, NEXT, Router};
@@ -12,7 +13,7 @@ use super::shared_flows::{items, value};
 use super::*;
 use crate::app::{
     AppBackup, AppError, AppEvent, Delivery, HeldCursor, LeaveMode, LeaveReport, OutgoingMessage,
-    RecordTarget, Refusal, UserConfirmed, Woken,
+    RecordTarget, RecoveryStep, Refusal, UserConfirmed, Woken,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
@@ -944,6 +945,110 @@ async fn test_restore_after_a_loss_registers_its_key_before_it_uploads() {
     assert_eq!(app.pause(), None);
     assert!(old.receive(None).await.unwrap().stopped);
     assert_eq!(old.pause().map(|pause| pause.n), Some(2));
+}
+
+#[tokio::test]
+async fn test_restore_after_a_loss_uploads_while_the_service_takes_no_key() {
+    // As above, but the app's own registration doesn't arrive, and then a renewal removes a
+    // scope: the service takes no key before the renewed record, which waits for the upload.
+    // The recovery goes on without the key, and the reads after it deliver both.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut old = App::join(
+        router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        w.approve(&app_keys("wallet"), &["sample-a", "sample-b"]),
+    )
+    .await
+    .unwrap();
+    let backup = old.backup().await.unwrap();
+    let next = declare_loss(&w, &router);
+    old.refresh_identity().await.unwrap();
+    old.receive(None).await.unwrap();
+    let me = old.app_id();
+    assert_eq!(next.app(&me).receive_n, Some(1));
+    let mut app = App::restore(
+        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    app.refresh_identity().await.unwrap();
+    // Refused with its record, the record alone, then the key.
+    next.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 2,
+    });
+    assert!(app.follow_provider().await.is_err());
+    let step = app.loss_record().await.unwrap().map(|loss| loss.step);
+    assert_eq!(step, Some(RecoveryStep::Upload));
+
+    w.clock.advance_ms(1_000);
+    let renewed = removes_a_scope_at(&w, &next, &old);
+    assert!(next.app(&me).receive_key.is_none());
+    let from = router.log().len();
+    for _ in 0..4 {
+        w.clock.advance_ms(1_000);
+        let _ = app.receive(None).await;
+    }
+    let uploaded = format!("POST {NEXT}");
+    let log = router.log().split_off(from);
+    assert!(
+        log.iter()
+            .any(|line| line.starts_with(&uploaded) && line.contains("/recovery/upload")),
+        "{log:?}"
+    );
+    let step = app.loss_record().await.unwrap().map(|loss| loss.step);
+    assert!(matches!(step, None | Some(RecoveryStep::Done)), "{step:?}");
+    assert_eq!(app.cert().hash(), renewed.hash());
+    assert!(!app.restore_key_open());
+    assert_eq!(next.app(&me).receive_n, Some(2));
+    assert_eq!(app.receive_key_numbers().last(), Some(&2));
+    assert_eq!(app.pause(), None);
+}
+
+/// The signer renews the certificate of `app` at `next` for `sample-a` alone, lists it, and
+/// ends the earlier one (Dispatch wire 3.8 "Reductions").
+fn removes_a_scope_at(w: &World, next: &ScriptedDispatch, app: &App) -> AppCert {
+    let me = app.app_id();
+    let earlier = app.cert().hash();
+    let now = w.clock.now_ms();
+    let renewed = cert_for(&w.alice, &app_keys("wallet"), now, &["sample-a"]);
+    let has_keys = |scope: &str| SampleProtocol::default().has_keys(scope);
+    let epoch = next.identity_doc().unwrap().data_epoch();
+    let mut batch = vec![OpKind::CertPut {
+        target_app_id: me,
+        cert: renewed.signed().clone(),
+    }];
+    for part in seal_bundle_parts(&w.alice, &renewed, 1, epoch, &has_keys).unwrap() {
+        batch.push(OpKind::KeyBundlePut(KeyBundlePut {
+            target_app_id: me,
+            bundle: part.bundle,
+            first_epoch: part.first_epoch,
+            last_epoch: part.last_epoch,
+        }));
+    }
+    next.signer_batch(batch).unwrap();
+    for until in [None, Some(now + CLOCK_TOLERANCE_MS)] {
+        let listed = w.signer.sign_next(|body| {
+            body.apps.retain(|listed| listed.app_id != me);
+            body.apps.push(ListedApp {
+                app_id: me,
+                cert: renewed.hash(),
+            });
+            body.renewed.retain(|entry| entry.app_id != me);
+            body.renewed.push(RenewedCert {
+                app_id: me,
+                cert: earlier,
+                until,
+            });
+        });
+        next.deliver_identity(&listed.unwrap()).unwrap();
+    }
+    renewed
 }
 
 #[tokio::test]

@@ -678,19 +678,23 @@ impl App {
     /// the certificate the own `identity.json` lists, which the backup may not hold
     /// ([`App::take_listed_cert_ahead`]).
     pub(crate) async fn register_restore_key(&mut self) -> Result<(), AppError> {
-        if !self.restore_key_open() {
-            return Ok(());
+        match self.try_restore_key().await {
+            Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
+            answered => return answered,
         }
-        let mut answered = self.register_own_key().await;
-        if let Err(error) = &answered
-            && error.code() == Some(ErrorCode::BadRequest)
-        {
-            // Boxed, as `App::receive_inner` says: every read awaits this.
-            Box::pin(self.take_listed_cert_ahead()).await?;
-            answered = self.register_own_key().await;
-        }
-        let registered = answered?;
-        if !registered {
+        // Boxed, as `App::receive_inner` says: every read awaits this.
+        Box::pin(self.take_listed_cert_ahead()).await?;
+        self.try_restore_key().await
+    }
+
+    /// [`App::register_restore_key`] under the certificate the app presents, once.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::BadRequest`] while the service takes no key under that certificate;
+    /// [`Refusal::NotNow`] when the number was taken meanwhile; a failed call or commit.
+    pub(super) async fn try_restore_key(&mut self) -> Result<(), AppError> {
+        if self.restore_key_open() && !self.register_own_key().await? {
             return Err(Refusal::NotNow(
                 "the number of its receive key was taken meanwhile".into(),
             )

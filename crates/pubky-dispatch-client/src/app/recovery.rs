@@ -763,7 +763,12 @@ impl App {
             RecoveryStep::Upload => {
                 // A restore whose key another copy's took the place of registers its own
                 // above it first, so that copy pauses before this one uploads or sends again.
-                self.register_restore_key().await?;
+                // A service that takes no key yet waits for the record of a renewal, which
+                // goes only after the upload: the read after the recovery registers the key.
+                match self.try_restore_key().await {
+                    Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
+                    answered => answered?,
+                }
                 (loss.claim_entries_left_out, loss.unverified) = self.loss_upload(loss).await?;
                 loss.step = RecoveryStep::Lists;
             }
