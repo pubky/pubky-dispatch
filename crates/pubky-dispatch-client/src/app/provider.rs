@@ -668,14 +668,26 @@ impl App {
                     Ok(None) => {}
                     Err(_) => return Ok(TakeOver::Done(Err(error))),
                 }
-                let meta = &self.state.meta;
-                let doc = &self.state.own_doc;
-                if doc.generation() > meta.generation
-                    || doc.inbox() != &Inbox::new(&meta.origin, meta.service_key)
-                {
+                if self.identity_elsewhere() {
                     return Ok(TakeOver::ReadAgain);
                 }
                 let me = self.state.meta.app_id;
+                if !unverified
+                    && self.state.own_doc.listed_cert(&me) == Some(self.state.cert.hash())
+                {
+                    // A signer delivers a version to the service before it publishes it
+                    // (Dispatch wire 3.8): the service's own copy may be the one that explains
+                    // the refusal. Without it the newest isn't known either.
+                    let public = self.client.public_identity().await;
+                    match self.take_unbound(public).await {
+                        Ok(public) => self.take_own_copy(public.identity).await?,
+                        Err(_) => return Ok(TakeOver::Done(Err(error))),
+                    };
+                    if self.identity_elsewhere() {
+                        return Ok(TakeOver::ReadAgain);
+                    }
+                }
+                let doc = &self.state.own_doc;
                 if !doc.lists_removed(&me)
                     && doc
                         .listed_cert(&me)
@@ -724,6 +736,15 @@ impl App {
             }
             _ => Ok(TakeOver::Done(Err(error))),
         }
+    }
+
+    /// Whether the newest own `identity.json` names a later generation, or another service,
+    /// than the app follows.
+    fn identity_elsewhere(&self) -> bool {
+        let meta = &self.state.meta;
+        let doc = &self.state.own_doc;
+        doc.generation() > meta.generation
+            || doc.inbox() != &Inbox::new(&meta.origin, meta.service_key)
     }
 
     pub(super) fn stopped_report(&self) -> ReceiveReport {

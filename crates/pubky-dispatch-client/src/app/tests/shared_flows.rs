@@ -24024,6 +24024,41 @@ async fn test_restore_finds_its_certificate_behind_its_cursor() {
 }
 
 #[tokio::test]
+async fn test_app_refused_for_a_renewal_not_published_yet_is_not_gone() {
+    // The signer delivers a renewal to the service before it publishes it, and a record the
+    // app kept under the earlier certificate goes before its feed: the refusal isn't final
+    // while the service's own document lists the renewal (Dispatch wire 3.8, 7.2).
+    let s = Setup::new();
+    let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
+    wallet.receive(None).await.unwrap();
+    s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    let mut member = serde_json::Map::new();
+    member.insert("v".into(), serde_json::json!(1));
+    let _ = wallet
+        .set_protocol_member("sample", Some(member), None)
+        .await;
+    assert!(wallet.state.pending_record.is_some());
+    s.w.clock.advance_ms(1_000);
+    let earlier = wallet.cert().clone();
+    let published = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+    let renewed = renewed_cert(&s, "wallet", &["sample-a"]);
+    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+    s.w.homeserver.publish(&published).unwrap();
+    // The refusal; then the feed, the record waiting for its certificate; then the renewal.
+    assert!(wallet.receive(None).await.is_err());
+    assert!(wallet.state.gone.is_none());
+    for _ in 0..2 {
+        assert!(!wallet.receive(None).await.unwrap().stopped);
+    }
+    assert_eq!(wallet.cert().hash(), renewed.hash());
+    assert!(wallet.state.pending_record.is_none());
+}
+
+#[tokio::test]
 async fn test_restore_delivers_the_record_its_backup_owed_as_it_is() {
     // The backup holds the listed certificate and its record: the restore sends that very
     // record, again after a lost request, and tells no certificate taken.
