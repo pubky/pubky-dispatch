@@ -540,6 +540,7 @@ async fn test_inbox_retry_comes_before_the_query() {
 async fn test_inbox_own_app_rate_refusal_flags_nobody() {
     let limits = Limits {
         sender_per_min: 0,
+        flag_after: 3,
         ..Limits::default()
     };
     let Some(replay) = replay_with(limits).await else {
@@ -599,6 +600,7 @@ async fn test_inbox_stale_key_only_after_admission() {
 async fn test_inbox_no_flag_or_rate_before_admission() {
     let limits = Limits {
         sender_per_min: 0,
+        flag_after: 3,
         ..Limits::default()
     };
     let Some(replay) = replay_with(limits).await else {
@@ -662,6 +664,7 @@ async fn test_inbox_flags_keep_the_most_frequent() {
     let limits = Limits {
         sender_per_min: 0,
         max_flags: 2,
+        flag_after: 3,
         ..Limits::default()
     };
     let Some(replay) = replay_with(limits).await else {

@@ -151,7 +151,8 @@ pub struct Limits {
     pub notify_per_min: u32,
     /// Connect requests per sender identity per minute.
     pub connect_per_min: u32,
-    /// Refusals after which a sender shows as flagged (Dispatch wire 9.4).
+    /// Refusals after which a sender shows as flagged; 0, the default, counts none and flags
+    /// nobody (Dispatch wire 9.4).
     pub flag_after: u32,
 }
 
@@ -205,7 +206,7 @@ impl Default for Limits {
             mark_lagging: true,
             notify_per_min: 20,
             connect_per_min: 5,
-            flag_after: 3,
+            flag_after: 0,
         }
     }
 }
@@ -284,7 +285,7 @@ impl Limits {
         if !(1..=MAX_INT).contains(&self.entry_overhead_bytes) {
             return fail("entry_overhead_bytes", "must be between 1 and 2^53 - 1");
         }
-        let nonzero: [(&'static str, u64); 33] = [
+        let nonzero: [(&'static str, u64); 32] = [
             ("max_record_keys", self.max_record_keys),
             ("max_claims", self.max_claims),
             ("max_attempts_per_claim", self.max_attempts_per_claim),
@@ -332,7 +333,6 @@ impl Limits {
             ("retention_per_request", self.retention_per_request),
             ("notify_per_min", u64::from(self.notify_per_min)),
             ("connect_per_min", u64::from(self.connect_per_min)),
-            ("flag_after", u64::from(self.flag_after)),
         ];
         if let Some((name, _)) = nonzero.into_iter().find(|(_, value)| *value == 0) {
             return fail(name, "must be at least 1");
@@ -416,7 +416,7 @@ mod tests {
         assert!(limits.mark_lagging);
         assert_eq!(limits.notify_per_min, 20);
         assert_eq!(limits.connect_per_min, 5);
-        assert_eq!(limits.flag_after, 3);
+        assert_eq!(limits.flag_after, 0);
         assert_eq!(limits.validate(), Ok(()));
     }
 

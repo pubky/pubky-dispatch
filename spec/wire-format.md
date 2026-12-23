@@ -2244,7 +2244,7 @@ The answer has four required arrays in this order, including an empty array for 
 |---|---|---|
 | `peers` | `array<object>` | One row per peer with either admission reason, in strictly increasing ASCII order of the encoded Pubky ID. A denied peer with either reason still has a row. |
 | `deny` | `array<pubky>` | The deny list (spec 7) |
-| `flagged` | `array<object>` | `{ "pubky", "hits": int }`: senders that hit rate limits at least 3 times (spec 7) |
+| `flagged` | `array<object>` | `{ "pubky", "hits": int }`: senders that hit their own rate limits at least `flag_after` times (9.4; spec 7); always empty where flags are off, the default |
 | `invite_codes` | `array<object>` | the live invite codes, `{ "code_hash", "expires_at": time, "max_uses": int, "uses": int, "written_by": app-id }`, so an app can compare them with the codes it registered after a move (spec 12.5 step 4) |
 
 Each peer row carries `pubky` (Pubky ID), `kept` (boolean) and `reply`, in that order. `kept` is true when an app explicitly keeps the peer. Without a reply grant, `reply` is JSON null. A row with `kept: false` and `reply: null` is invalid.
@@ -2833,6 +2833,7 @@ Spec 6.3. For every kind of state the service keeps, how long it keeps it, which
 | `trusted_time.max_disagreement_ms` | 300000 | the most the wall clock may differ from trusted time before the service uses trusted time and alerts (5 minutes, the most it may be set to) | not yet |
 | `notify_per_min` | 20 | appends with `notify` per sender identity per minute | not yet |
 | `connect_per_min` | 5 | connect requests per sender identity per minute | not yet |
+| `flag_after` | 0 | refusals by a sender's own rates after which it shows in `flagged` (9.4); 0 turns flags off | not yet |
 
 "Not yet": a limit services don't announce yet (the reference prototype: none of these); until a service does, clients assume its default. A service that announces one names it as here, as a `limits` member (Appendix A5).
 
@@ -2883,7 +2884,7 @@ Spec 6.3. For every kind of state the service keeps, how long it keeps it, which
 
 - **Windows** are fixed minutes of service time, and fixed hours for recovery uploads; the failed-authentication limit and the limit on new accounts, kept across accounts, use fixed minutes of the time base (7.2). A limit of n a window takes n requests in a window and refuses the next. `retry_after` in the body and the `Retry-After` header give the seconds to the next window.
 - **Claimed-caller monitoring** keeps at most 256 distinct `(account, Dispatch-Identity, optional Dispatch-App)` tuples per service per current minute. Retained callers keep counting; new tuples beyond the cap are omitted from per-caller monitoring only. This never refuses requests and does not change per-source enforcement or the aggregate failed-authentications counter (7.2).
-- **Flags.** Each refusal by a rate of the sender's own counts a hit for the sender identity: an append's (per sender identity, per sender app, notifying) and a connect request's `connect_per_min`. A rate the whole account shares, `stranger_per_min`, counts none, and no other refusal does; nor does any refusal of an append from one of the account's own apps, which is no sender of another identity; one with at least 3 hits (`flag_after`) shows in `GET /allow` `flagged` (7.4.6). The service never blocks a sender on its own (spec 7); apps apply the spam rule (5.1). Operation refusals aren't flagged.
+- **Flags** are off by default: with `flag_after` 0 the service counts no hits, and `GET /allow` answers `flagged` empty, whatever it counted before. Where an operator turns them on, each refusal by a rate of the sender's own counts a hit for the sender identity: an append's (per sender identity, per sender app, notifying) and a connect request's `connect_per_min`. A rate the whole account shares, `stranger_per_min`, counts none, and no other refusal does; nor does any refusal of an append from one of the account's own apps, which is no sender of another identity; a sender with at least `flag_after` hits shows in `GET /allow` `flagged` (7.4.6). The service never blocks a sender on its own (spec 7); apps apply the spam rule (5.1). Operation refusals aren't flagged.
 - **Where they apply.** For an append, after admission, the listing and the size checks, before the targets and the quota (7.4.3). For a batch, after the retry and generation checks, before the conditions (6.4). For a new account, after every check that can refuse the enrollment, before anything is written; a source already at its limit may be refused earlier, once the enrollment has verified. One network can stand for many users, as behind a mobile carrier's shared address, so an operator lowers this limit with care. Every limit keyed by a caller, an app, an invite code or an account applies only to a request that has verified. Before that only the failed-authentication limit applies, by network source (7.2), and the public read's limits (7.4.15), the one call without authentication.
 
 ### 9.5 The 429 answers of each call
