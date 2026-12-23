@@ -7,6 +7,7 @@ mod load_base;
 mod load_base_cases;
 mod restore_base;
 mod restore_publication;
+mod unread_entry;
 
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::labels;
@@ -1978,7 +1979,7 @@ async fn test_own_record_other_device_never_writes_back_a_record_deleted_to_leav
     let backup = a.backup().await.unwrap();
     let mut b = restored_publishing(&w, &backup).await;
     b.receive(None).await.unwrap();
-    b.end_reconcile(UserConfirmed::new()).await.unwrap();
+    b.end_reconcile_all().await.unwrap();
     a.take_device_keys(b.device_keys()).await.unwrap();
     // A missing copy waits for a read, and the read writes it back after its feed.
     w.homeserver.remove(w.alice.public(), &path);
@@ -2217,7 +2218,6 @@ async fn test_own_record_kept_record_after_another_device_left_writes_nothing_ba
     let backup = a.backup().await.unwrap();
     let mut b = restored_publishing(&w, &backup).await;
     b.receive(None).await.unwrap();
-    b.end_reconcile(UserConfirmed::new()).await.ok();
     a.receive(None).await.unwrap();
     w.clock.advance_ms(1_000);
     w.dispatch.fail_next(Fault::Unreachable {

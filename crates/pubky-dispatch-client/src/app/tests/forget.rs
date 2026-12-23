@@ -400,10 +400,6 @@ async fn test_forget_processed_stays_forgotten_across_a_reload_and_a_restore() {
     )
     .await
     .unwrap();
-    restored
-        .end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .ok();
     let again = s.again(me, &kept);
     let other_again = s.again(me, &other);
     let report = restored.receive(None).await.unwrap();

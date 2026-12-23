@@ -185,7 +185,6 @@ async fn test_pause_refuses_every_remote_call_and_keeps_local_reads() {
     assert_paused(app.leave(LeaveMode::TwoStep).await);
     assert_paused(app.backup().await);
     assert_paused(app.backup_layered().await);
-    assert_paused(app.end_reconcile(UserConfirmed::new()).await);
     assert_paused(app.end_reconcile_for("sample").await);
     assert_eq!(app.may_attempt(false), Err(Refusal::Paused));
     assert_eq!(app.may_attempt(true), Err(Refusal::Paused));
@@ -445,8 +444,8 @@ async fn test_pause_check_takes_a_rotation_whose_answer_was_lost_for_its_own() {
 
 #[tokio::test]
 async fn test_pause_check_lets_writes_go_over_an_entry_that_does_not_verify() {
-    // An entry that doesn't verify shows no key: the write goes, and the feed still gives
-    // the sign.
+    // A receive key record that doesn't verify shows no key: the write goes, and the feed
+    // still gives the sign.
     let w = World::new();
     let me = left_behind(&w).await;
     {

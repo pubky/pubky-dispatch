@@ -10,7 +10,6 @@ use super::*;
 use crate::app::{
     AppBackup, AppError, AppEvent, BackupRefusal, DeferCustody, Need, ParkReason, Peeked,
     ProtocolLayer, RETRY_EVENT_READS, ReceiveContext, Refusal, RestoreContext, StoreFailure,
-    UserConfirmed,
 };
 use crate::error::StoreError;
 use crate::store::{Fault as StoreFault, FaultStore, MAX_BATCH_BYTES, MAX_VALUE_BYTES};
@@ -3632,11 +3631,11 @@ async fn test_restore_cutoff_registration_unanswered_is_sent_before_the_feed() {
 }
 
 #[tokio::test]
-async fn test_restore_cut_off_key_ending_reconcile_keeps_the_restore_rule() {
+async fn test_restore_cut_off_key_holds_reconcile_until_it_is_registered() {
     // The registration of the restore's own key isn't answered yet: the restore isn't
-    // checked, so the protocol's call is refused for now, and the user's end of reconcile
-    // mode keeps the restore's rule, so the next read takes the registrations since the
-    // backup it meets as the app's own (Dispatch spec 3.6, 12.4).
+    // checked, so the protocol's call is refused for now. The next read registers it and
+    // takes the registrations since the backup as the app's own, and then the mode ends
+    // (Dispatch spec 3.6, 12.4).
     let w = World::new();
     let (restored, inner, me) = cut_off_mid_restore(&w).await;
     drop(restored);
@@ -3659,12 +3658,10 @@ async fn test_restore_cut_off_key_ending_reconcile_keeps_the_restore_rule() {
         "{error:?}"
     );
     assert!(app.reconcile_mode());
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
-    assert!(!app.reconcile_mode());
-    assert!(app.state.restore.is_some());
     app.receive(None).await.unwrap();
+    assert!(app.end_reconcile_for("sample").await.unwrap());
+    assert!(app.state.restore.is_none());
     assert_eq!(app.pause(), None);
-    assert!(!app.restore_key_open());
     assert_eq!(app.receive_key_numbers().last(), Some(&4));
     assert_eq!(taken(&app), vec![1, 2, 3]);
 }
@@ -3677,10 +3674,7 @@ async fn test_restore_end_reconcile_store_failure_keeps_reconcile_mode() {
     let mut app = w.join("wallet").await;
     let backup = app.backup().await.unwrap();
     drop(app);
-    let store = Arc::new(FaultStore::new(
-        Arc::new(MemoryStore::new()),
-        StoreFault::None,
-    ));
+    let store = Arc::new(MemoryStore::new());
     let mut restored = App::restore(
         w.env_on(store.clone()),
         w.protocol.clone(),
@@ -3689,13 +3683,19 @@ async fn test_restore_end_reconcile_store_failure_keeps_reconcile_mode() {
     )
     .await
     .unwrap();
-    store.fail_put_once(crate::app::state::key::RESTORE.as_bytes());
+    restored.receive(None).await.unwrap();
+    let id = restored.app_id();
+    drop(restored);
+    let store = Arc::new(FaultStore::new(store, StoreFault::FailBefore(1)));
+    let mut restored = App::load(w.env_on(store), w.protocol.clone(), World::config(), id)
+        .await
+        .unwrap();
     assert!(matches!(
-        restored.end_reconcile(UserConfirmed::new()).await,
+        restored.end_reconcile_for("sample").await,
         Err(AppError::Store(StoreError::Unavailable))
     ));
     assert!(restored.reconcile_mode());
     assert!(restored.may_attempt(false).is_err());
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(restored.end_reconcile_for("sample").await.unwrap());
     assert!(!restored.reconcile_mode());
 }

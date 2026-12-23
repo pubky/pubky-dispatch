@@ -60,7 +60,7 @@ use super::state::{Cursor, HeldKey, KnownKid, RestoreState, key};
 use super::writer_certs::WriterCertCache;
 use super::{App, KeptOp, SharedEvidence};
 use crate::client::Batch;
-use crate::client::answers::{FeedItem, FeedQuery, RecoveryUpload, UploadedOp};
+use crate::client::answers::{EntryPart, FeedItem, FeedQuery, RecoveryUpload, UploadedOp};
 use crate::error::{ClientError, StoreError};
 
 /// How long after a declared loss an attempt at the old service may be dated, by that
@@ -533,8 +533,6 @@ impl App {
         // Follow the new service: a new sequence and chain, read from their start.
         self.state.meta.origin = doc.inbox().url.clone();
         self.state.meta.service_key = doc.inbox().service_key;
-        // Before the generation changes in memory: a go-ahead was for the service left.
-        self.go_ahead_ends();
         self.state.meta.generation = generation;
         self.rebuild_client()?;
         // The kept writes, judged against the old chain view before it goes (Dispatch spec
@@ -647,10 +645,8 @@ impl App {
             n_floor: n,
             key_checked: true,
             key_open: false,
-            reconcile: true,
             key_current: false,
         });
-        restore.reconcile = true;
         tx.put(key::RESTORE, restore)?;
         // Every protocol reconciles again, whichever ended an earlier reconcile mode.
         tx.delete(key::RECONCILED)?;
@@ -936,14 +932,19 @@ impl App {
                 })) => current,
                 Err(error) => return Err(error),
             };
-            let named = self.conflict_receive_key(&current).await?;
-            let named = named.ok_or_else(Self::no_key_named)?;
-            if ours.as_ref() == Some(named.signed()) {
-                let refused = current.get("record").is_some();
-                break (Vec::new(), (!refused).then_some(carried), true);
+            match self.conflict_receive_key(&current).await? {
+                EntryPart::Verified(named) => {
+                    if ours.as_ref() == Some(named.signed()) {
+                        let refused = current.get("record").is_some();
+                        break (Vec::new(), (!refused).then_some(carried), true);
+                    }
+                    self.registered_elsewhere(loss.key_n, &named).await?;
+                    loss.key_n = named.n();
+                }
+                // As another device's key: the record goes alone.
+                EntryPart::Unreadable => self.end_registration(loss.key_n).await?,
+                EntryPart::Missing => return Err(Self::no_key_named()),
             }
-            self.registered_elsewhere(loss.key_n, &named).await?;
-            loss.key_n = named.n();
             let record = self.sign_ops(
                 vec![(
                     Vec::<Condition>::new(),
@@ -970,6 +971,8 @@ impl App {
                 .get(1)
                 .map(|proof| (proof.envelope().seq, proof.envelope().server_time));
             self.note_registered(loss.key_n, at, &mut tx)?;
+            // The one any rotation was due for.
+            self.rotation_done(&mut tx)?;
         }
         self.reload = reload;
         loss.batch.clear();

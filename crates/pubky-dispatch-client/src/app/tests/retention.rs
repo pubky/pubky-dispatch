@@ -429,9 +429,7 @@ async fn device_left_behind(multi_device: bool) -> (World, App, App) {
     )
     .await
     .unwrap();
-    b.end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    b.close_reconcile().await.unwrap();
     b.set_multi_device(multi_device).await.unwrap();
     read_a_note(&w, &mut [&mut b]).await;
     a.take_device_keys(b.device_keys()).await.unwrap();
@@ -457,9 +455,7 @@ async fn test_retention_a_device_behind_its_apps_shared_cursor_reconciles() {
     b.receive(None).await.unwrap();
     assert_eq!(b.alarm(), None);
     assert!(b.reconcile_mode());
-    b.end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    b.end_reconcile_all().await.unwrap();
     write(&mut a, 2).await;
     b.receive(None).await.unwrap();
     assert_eq!(b.alarm(), None);
@@ -505,9 +501,7 @@ async fn device_with_a_held_mark(multi_device: bool) -> (World, App, App, u64) {
     )
     .await
     .unwrap();
-    b.end_reconcile(crate::app::UserConfirmed::new())
-        .await
-        .unwrap();
+    b.close_reconcile().await.unwrap();
     b.set_multi_device(multi_device).await.unwrap();
     read_a_note(&w, &mut [&mut b]).await;
     b.receive(None).await.unwrap();

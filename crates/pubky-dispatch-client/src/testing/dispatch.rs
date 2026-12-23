@@ -144,6 +144,8 @@ pub struct DispatchApp {
     /// What `GET /directory` shows in place of that record, for a test of an entry that
     /// doesn't verify.
     pub shown_key: Option<SignedDoc>,
+    /// The same in place of the app's record.
+    pub shown_record: Option<SignedDoc>,
     /// The current receive key's number `n`.
     pub receive_n: Option<u64>,
     /// The highest receive-key `n` retired by a scope-removing reduction (Dispatch wire 3.8,
@@ -3447,7 +3449,7 @@ impl Inner {
             .filter_map(|entry| {
                 let app = self.apps.get(&entry.app_id)?;
                 Some(json!({ "app_id": zbase32_encode(&entry.app_id),
-                             "record": app.record.as_ref()?,
+                             "record": app.shown_record.as_ref().or(app.record.as_ref())?,
                              "receive_key": app.shown_key.as_ref().or(app.receive_key.as_ref()) }))
             })
             .collect();

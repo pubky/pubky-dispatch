@@ -2,12 +2,13 @@
 
 use pubky_dispatch_core::chain::{ItemType, SignedHead};
 use pubky_dispatch_core::ops::{OpKind, Position, SignedOp};
+use pubky_dispatch_core::records::AppRecord;
 use serde::{Deserialize, Serialize};
 
 use super::{FeedPosition, ListProgress, position, serde_b64};
 use crate::app::renewal::Listed;
 use crate::app::{App, AppError};
-use crate::client::answers::{FeedItem, FeedQuery, OwnDirectory};
+use crate::client::answers::{FeedItem, FeedQuery, OwnDirectory, OwnEntry};
 
 pub(super) const READER_RENEWAL: &str = "record_reader_renewal";
 
@@ -69,10 +70,7 @@ impl App {
             && head.generation == self.state.meta.generation
             && directory.identity.generation() == head.generation
             && directory.identity.listed_cert(&me) == Some(cert)
-            && directory
-                .apps
-                .iter()
-                .any(|entry| entry.app_id == me && entry.record.cert().hash() == cert)
+            && self.record_cert(&own.entry)? == Some(cert)
             && match page {
                 Some(expected) => expected == head,
                 None => self.current_directory_head(head, upload).await?,
@@ -88,6 +86,23 @@ impl App {
         self.record_page_reader = None;
         self.last_collection_read = None;
         Ok(Some(own))
+    }
+
+    /// The certificate of the app's record at the service: the one its own entry shows, or,
+    /// once the app went on over an entry whose record doesn't verify, the one the service
+    /// accepted (Dispatch spec 4.2).
+    fn record_cert(&self, shown: &OwnEntry) -> Result<Option<[u8; 32]>, AppError> {
+        if let Some(record) = shown.record.verified() {
+            return Ok(Some(record.cert().hash()));
+        }
+        let went_on = self.state.unread_entry.is_some_and(|entry| entry.went_on);
+        match &self.state.accepted {
+            Some(accepted) if went_on && shown.record.is_unreadable() => {
+                let accepted = AppRecord::verify(accepted, &self.state.meta.identity)?;
+                Ok(Some(accepted.cert().hash()))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// An empty enumeration has no record page to qualify its ending. Its
@@ -127,11 +142,23 @@ impl App {
 
     /// Acquire only the listed account-signed certificate, even when every
     /// protocol is held before its listing. Its normal ordered feed still owes
-    /// all entries, including any messages before the renewal.
+    /// all entries, including any messages before the renewal. A restore's first read comes
+    /// before any listing: it takes the base a record under that certificate builds on.
     pub(super) async fn follow_page_reader(&mut self, own: OwnDirectory) -> Result<(), AppError> {
-        if !matches!(self.take_directory_cert(own).await?, Listed::NotCurrentHere) {
-            self.look_for_listed_renewal().await?;
+        self.listing_record_unread = own.entry.record.is_unreadable();
+        if self.restore_read_due() {
+            return Ok(());
         }
+        let Listed::Entry(entry) = self.take_directory_cert(own).await? else {
+            return Ok(());
+        };
+        // The listing waits for this record, so its cause is kept also while nothing else
+        // had the base to settle: the read then goes on over the entry
+        // ([`App::go_on_from_held_record`]).
+        if self.listing_record_unread {
+            self.settle_base(&entry).await?;
+        }
+        self.look_for_listed_renewal().await?;
         Ok(())
     }
 

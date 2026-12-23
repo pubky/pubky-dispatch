@@ -27,7 +27,6 @@ use serde_json::Value;
 use super::error::AppError;
 use super::events::{AppEvent, ParkReason};
 use super::protocol::{EntryReceipt, LocalWrite};
-use crate::client::answers::EntryDigest;
 use crate::error::StoreError;
 use crate::store::{StoreHandle, Write, WriteBatch};
 
@@ -100,8 +99,8 @@ pub(crate) mod key {
     /// The accepted kinds an unsigned edit asked, held aside as the members are.
     pub(crate) const RECORD_HELD_ACCEPTS: &str = "rhelda";
     pub(crate) const RECORD_BASE: &str = "rbase";
-    /// The entry that doesn't verify the base is unread over ([`super::BaseEntry`]).
-    pub(crate) const RECORD_BASE_ENTRY: &str = "rbasee";
+    /// The app's entry at the Dispatch that didn't verify ([`super::UnreadEntry`]).
+    pub(crate) const UNREAD_ENTRY: &str = "rentry";
     /// The protocols a member change the read after a load took is owed to, told in feed
     /// order once each can be (`renewal.rs`, `App::tell_owed_member_changes`).
     pub(crate) const MEMBER_CHANGES_OWED: &str = "mchgo";
@@ -686,7 +685,9 @@ pub(crate) struct PendingRecord {
     pub(crate) body: Vec<u8>,
 }
 
-/// `restore`: an app restored from a backup (Dispatch spec 12.4).
+/// `restore`: an app restored from a backup, or that followed a provider loss (Dispatch spec
+/// 12.4, 12.6). While it is there the app is in reconcile mode: no new attempts until the
+/// protocols' reconciliation ends it, and the record goes with the mode.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RestoreState {
     /// The highest `n` of the backup's receive keys, which tells them from later ones.
@@ -698,29 +699,22 @@ pub(crate) struct RestoreState {
     /// it reads its feed. Until then it takes every registration it doesn't know as its own
     /// (Dispatch spec 3.6, 12.4).
     pub(crate) key_open: bool,
-    /// Reconcile mode: no new attempts until the protocol's reconciliation ends it.
-    pub(crate) reconcile: bool,
     /// Whether that entry showed the backup's receive key as the current one.
     pub(crate) key_current: bool,
 }
 
-/// `rbasee`: the app's entry at the Dispatch that doesn't verify, which a read left the base
-/// unread over ([`super::events::RecordBaseCause::EntryUnverified`]), and the newest
-/// [`super::events::AppEvent::RecordBaseUnread`] told for it. The user's go-ahead answers
-/// that event, and holds for that entry only (Dispatch spec 4.2, 12.4).
-///
-/// Kept only beside `rbase` holding `EntryUnverified`: written in the commit of every event
-/// told for that entry, and deleted in the commit that deletes `rbase` or changes its cause.
-/// A load reads it only beside `EntryUnverified` and ignores it elsewhere. A store written
-/// before it was kept has none: no go-ahead is taken then until a read tells the entry. A
-/// load takes one that doesn't read as none, and that read writes it again.
+/// `rentry`: the app's entry at the Dispatch that didn't verify when it was last read
+/// (Dispatch spec 4.2). Written with `rbase` holding
+/// [`super::events::RecordBaseCause::EntryUnverified`], and deleted once a read shows an entry
+/// that verifies, and only then: an app goes on over such an entry once, whatever later
+/// reads, loads or answers without an entry show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BaseEntry {
-    /// The entry's digest: a local comparison key, never sent.
-    #[serde(with = "serde_b64")]
-    pub(crate) digest: EntryDigest,
-    /// The ID counter of the event told for it.
-    pub(crate) told: u64,
+pub(crate) struct UnreadEntry {
+    /// The kid of the app's newest receive key when the entry was first met.
+    pub(crate) kid: Option<[u8; 8]>,
+    /// Whether a second read found it so too and the app went on from the record it holds
+    /// ([`super::App::go_on_from_held_record`]).
+    pub(crate) went_on: bool,
 }
 
 /// `leave`: a leave in progress or done (Dispatch spec 12.3). Each call's mode decides how

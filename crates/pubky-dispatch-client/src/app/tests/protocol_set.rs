@@ -25,7 +25,6 @@ use super::*;
 use crate::app::{
     AppBackup, AppError, AppEvent, CertificateRefusal, Delivery, MAX_STEP_LOCAL_BYTES, Need,
     OpBatch, OutgoingMessage, ProtocolLayer, ProtocolSet, Refusal, RestoreContext, StoreFailure,
-    UserConfirmed,
 };
 use crate::error::StoreError;
 use crate::testing::Fault;
@@ -1024,7 +1023,6 @@ async fn test_protocol_set_restore_gap_one_protocol_fails_is_told_again_to_each(
     let mut restored = App::restore(p.env(), p.set(), World::config(), &backup)
         .await
         .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     p.send(me, "tasks.item");
     let report = restored.receive(None).await.unwrap();
     assert!(report.stopped, "{report:?}");
@@ -1480,9 +1478,10 @@ async fn stubs_dropped_behind(p: &Pair, writer: &mut App, app: &mut App) {
 }
 
 #[tokio::test]
-async fn test_protocol_set_reconcile_mode_with_continuity_unverified_ends_only_by_the_user() {
-    // With the continuity unverified no protocol ends the reconcile mode: continuing is the
-    // user's recovery decision (Dispatch spec 8.3, 12.4).
+async fn test_protocol_set_unverified_continuity_ends_with_the_last_protocols_end() {
+    // The app was away for longer than the stubs are kept: its unverified continuity ends
+    // with the reconcile mode, once every protocol ended it, and nobody is asked (Dispatch
+    // spec 8.3, 12.4). It stays ended across a load and the next read.
     let p = Pair::new();
     p.w.dispatch.set_retention(Some(crate::testing::Retention {
         checkpoint_behind: 3,
@@ -1490,32 +1489,36 @@ async fn test_protocol_set_reconcile_mode_with_continuity_unverified_ends_only_b
     }));
     let mut writer = p.join_with(&[Permission::ListsManage]).await;
     let request = p.approve("phone", &[Permission::ListsManage]);
+    let store = Arc::new(MemoryStore::new());
     let mut app = App::join(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        p.w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
         p.set(),
         World::config(),
         request,
     )
     .await
     .unwrap();
+    let id = app.app_id();
     stubs_dropped_behind(&p, &mut writer, &mut app).await;
     app.receive(None).await.unwrap();
     assert!(app.chain_gap());
-    for protocol in ["tasks", "chat"] {
-        let error = app.end_reconcile_for(protocol).await.unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                AppError::Refused(Refusal::NotNow(reason)) if reason == "continuity unverified"
-            ),
-            "{error:?}"
-        );
-    }
-    assert!(app.reconcile_mode());
-    assert!(app.chain_gap());
-    app.end_reconcile(UserConfirmed::new()).await.unwrap();
-    assert!(!app.chain_gap());
-    assert!(!app.reconcile_mode());
+    assert!(!app.end_reconcile_for("tasks").await.unwrap());
+    assert!(app.chain_gap() && app.reconcile_mode());
+    assert!(app.may_attempt(false).is_err());
+    assert!(app.end_reconcile_for("chat").await.unwrap());
+    assert!(!app.chain_gap() && !app.reconcile_mode());
+    app.may_attempt(false).unwrap();
+    drop(app);
+    let mut app = App::load(
+        p.w.env_on(store as Arc<dyn StateStore>),
+        p.set(),
+        World::config(),
+        id,
+    )
+    .await
+    .unwrap();
+    app.receive(None).await.unwrap();
+    assert!(!app.chain_gap() && !app.reconcile_mode());
 }
 
 /// A restore, read one item a page, of an app backed up before six messages it left unread
@@ -1590,8 +1593,9 @@ async fn reconcile_held(app: &mut App) {
 #[tokio::test]
 async fn test_protocol_set_restore_ends_reconcile_only_once_the_checkpoint_is_decided() {
     // The first read stops pages before its checkpoint, so the continuity from the backup's
-    // position isn't decided yet: no protocol ends reconcile mode until a read shows the gap
-    // (Dispatch spec 8.3, 12.4 step 2.4).
+    // position isn't decided yet: no protocol ends reconcile mode until a read reached the
+    // end of the feed. The gap that read shows then ends with the mode (Dispatch spec 8.3,
+    // 12.4 step 2.4).
     let p = Pair::new();
     let (_store, _config, mut app) = restored_before_dropped_stubs(&p).await;
     let report = app.receive(None).await.unwrap();
@@ -1600,13 +1604,15 @@ async fn test_protocol_set_restore_ends_reconcile_only_once_the_checkpoint_is_de
     reconcile_held(&mut app).await;
     while app.receive(None).await.unwrap().more {}
     assert!(app.chain_gap());
-    reconcile_held(&mut app).await;
+    app.end_reconcile_all().await.unwrap();
+    assert!(!app.chain_gap() && !app.reconcile_mode());
 }
 
 #[tokio::test]
 async fn test_protocol_set_restore_checkpoint_pending_holds_reconcile_across_a_reload() {
     // The second page of the first read fails: after a reload the checkpoint is still ahead,
-    // and every protocol's call is refused for now (Dispatch spec 8.3, 12.4 step 2.4).
+    // and every protocol's call is refused until a read passed it (Dispatch spec 8.3, 12.4
+    // step 2.4).
     let p = Pair::new();
     let (store, config, mut app) = restored_before_dropped_stubs(&p).await;
     let id = app.app_id();
@@ -1628,7 +1634,8 @@ async fn test_protocol_set_restore_checkpoint_pending_holds_reconcile_across_a_r
     reconcile_held(&mut app).await;
     while app.receive(None).await.unwrap().more {}
     assert!(app.chain_gap());
-    reconcile_held(&mut app).await;
+    app.end_reconcile_all().await.unwrap();
+    assert!(!app.chain_gap() && !app.reconcile_mode());
 }
 
 #[tokio::test]
@@ -2664,7 +2671,6 @@ async fn test_protocol_set_restore_in_place_keeps_the_owners_backup_and_store_gi
         .unwrap();
     let [(_, owed)] = <[_; 1]>::try_from(kept).unwrap();
     assert_eq!(owed.to, ["tasks", "chat"]);
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     read(&mut restored, 1).await;
     assert_eq!(*p.tasks.missed.lock().unwrap(), [seq]);
     assert_eq!(*p.chat.missed.lock().unwrap(), [seq]);
@@ -2772,7 +2778,6 @@ async fn test_protocol_set_restore_in_place_owes_a_call_only_the_store_holds_to_
     let mut restored = App::restore(p.env(), p.set(), World::config(), &backup)
         .await
         .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     read(&mut restored, 4).await;
     assert_eq!(*p.tasks.missed.lock().unwrap(), [seq]);
     assert_eq!(*p.chat.missed.lock().unwrap(), [seq]);
@@ -2804,7 +2809,6 @@ async fn test_protocol_set_fresh_restore_hands_a_call_after_the_backup_to_every_
     let mut restored = App::restore(env, p.set(), World::config(), &backup)
         .await
         .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     read(&mut restored, 4).await;
     assert_eq!(*p.tasks.missed.lock().unwrap(), [seq]);
     assert_eq!(*p.chat.missed.lock().unwrap(), [seq]);
@@ -3019,7 +3023,6 @@ async fn test_protocol_set_restored_gap_waits_behind_a_call_a_protocol_owes() {
     let mut restored = App::restore(env, p.set(), World::config(), &backup)
         .await
         .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     read(&mut restored, 3).await;
     assert!(p.tasks.missed.lock().unwrap().is_empty());
     assert!(p.tasks.gaps.lock().unwrap().is_empty(), "the gap waits");
@@ -4363,7 +4366,6 @@ async fn restored_notice_reads(layered: bool, same_time: bool, same_owner: bool)
     let mut restored = App::load(p.w.env_on(other), p.set(), World::config(), id)
         .await
         .unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     read(&mut restored, 3).await;
     assert_eq!(restored.owed_protocol_calls().await.unwrap(), 0);
     assert_eq!(notice_asks(&restored, "tasks").await, [first_time]);
@@ -4436,7 +4438,6 @@ async fn test_missed_notice_each_higher_cursor_reaches_the_available_owner() {
         .await
         .unwrap();
     *p.chat.failing_missed.lock().unwrap() = 0;
-    restored.end_reconcile(UserConfirmed::new()).await.ok();
     p.w.clock.advance_ms(5000);
     read(&mut restored, 4).await;
     assert_eq!(*p.chat.missed.lock().unwrap(), [position + 4, position + 6]);
