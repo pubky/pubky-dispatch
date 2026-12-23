@@ -17,7 +17,8 @@ use pubky_dispatch_core::enc::{b64, unb64};
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::records::{
     AppCert, AppRecord, AppRecordBody, AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH,
-    IdentityDoc, Limits, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords, app_record_path,
+    IdentityBody, IdentityDoc, IdentityPolicy, Inbox, Limits, SIGNER_BACKUP_PATH, SignerBackup,
+    SignerRecords, app_record_path,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -472,9 +473,7 @@ impl World {
 
     /// Enroll an absent account without delivering its first identity document.
     pub async fn create_staged_account(&self) -> u64 {
-        use pubky_dispatch_core::records::{
-            Enrollment, EnrollmentBody, EnrollmentIntent, IdentityPolicy,
-        };
+        use pubky_dispatch_core::records::{Enrollment, EnrollmentBody, EnrollmentIntent};
         let client = self.signer_client(None);
         let observation = client.observe_account().await.unwrap();
         assert_eq!(observation.body().created, None);
@@ -934,4 +933,43 @@ pub fn damaged_certificate(records: &[KeyValue]) -> Vec<KeyValue> {
     change(records, b"state", |state| {
         break_signature(&mut state["certs"][0])
     })
+}
+
+/// The first version of another install, `signer`, naming the service at `origin` whose key
+/// `secret` makes.
+pub fn other_first_version(
+    world: &World,
+    signer: [u8; 16],
+    origin: &str,
+    secret: [u8; 32],
+) -> IdentityDoc {
+    let body = IdentityBody::first(
+        world.key.public(),
+        signer,
+        Inbox::new(origin, IdentityKey::from_secret(secret).public()),
+        IdentityPolicy::default(),
+    );
+    IdentityDoc::sign(&world.key, body).unwrap()
+}
+
+/// The first version `install` signed at the account created at `created`, with its backup on
+/// the Homeserver.
+pub fn first_version_backup(world: &World, install: [u8; 16], created: u64) -> IdentityDoc {
+    let doc = other_first_version(world, install, DISPATCH_ORIGIN, SERVICE_SECRET);
+    let records = SignerRecords::new(
+        IdentityKey::from_secret(SECRET),
+        doc.clone(),
+        created,
+        &[],
+        &[],
+        Limits::default(),
+        &[],
+        None,
+    )
+    .unwrap();
+    let backup = SignerBackup::seal(&world.key, &records).unwrap();
+    world
+        .homeserver
+        .set(SIGNER_BACKUP_PATH, serde_json::to_vec(&backup).unwrap());
+    doc
 }

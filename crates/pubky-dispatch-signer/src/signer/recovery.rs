@@ -33,9 +33,10 @@
 //! provider loss is the way out of each. It is refused while the records are behind, while
 //! another install signs, and during a hand-over or a take-over.
 
+use pubky_dispatch_core::enc::random_bytes;
 use pubky_dispatch_core::records::{
-    CLOCK_TOLERANCE_MS, Enrollment, EnrollmentBody, IDENTITY_PATH, IdentityBody, IdentityDoc,
-    IdentityPolicy, Inbox,
+    AccountObservation, CLOCK_TOLERANCE_MS, Enrollment, EnrollmentBody, IDENTITY_PATH,
+    IdentityBody, IdentityDoc, IdentityPolicy, Inbox,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -45,7 +46,7 @@ use pubky_dispatch_client::ClientError;
 use super::clients::{RequestClient, Target};
 use super::erasure::withdraw_reminders;
 use super::revocation::UserConfirmed;
-use super::{Signer, gate, restore};
+use super::{Signer, answers_binding, check_discovered_key, gate, restore};
 use crate::alert::{Alert, Source};
 use crate::error::{RecordsFault, Refusal, Result, SignerError};
 use crate::state::{self, DeliverStep, Flow, RecoveryEnrollment, Service, SignerState};
@@ -239,7 +240,7 @@ impl Signer {
             ));
         }
         let enrollment = RecoveryEnrollment::Preparing {
-            nonce: pubky_dispatch_core::enc::random_bytes()?,
+            nonce: random_bytes()?,
             policy: newest.body().policy,
             revoked_apps: revoked,
         };
@@ -524,7 +525,9 @@ impl Signer {
         Self::measured_recovery(state, body)
     }
 
-    /// Continue only this recovery's preparation or original signed enrollment.
+    /// Continue only this recovery's preparation or its signed enrollment. One the service
+    /// answers as expired is renewed for the same account, once in a call, so no answer keeps
+    /// this one signing ([`Signer::renew_expired_recovery`]).
     pub(super) async fn recover(
         &mut self,
         origin: &str,
@@ -540,17 +543,24 @@ impl Signer {
         let observed = observation
             .verify(&self.state.identity, origin)
             .map_err(SignerError::StoredData)?;
-        let answer = self
-            .enroll_for_recovery(origin, enrollment, observed.body().service_key)
-            .await?;
+        let service_key = observed.body().service_key;
+        let mut sent = self
+            .enroll_for_recovery(origin, enrollment, service_key)
+            .await;
+        if matches!(&sent, Err(SignerError::Dispatch(error)) if answers_binding(error, "expired"))
+            && let Some(renewed) = self
+                .renew_expired_recovery(origin, &observed, enrollment)
+                .await?
+        {
+            sent = self
+                .enroll_for_recovery(origin, &renewed, service_key)
+                .await;
+        }
+        let answer = sent?;
         // The enrollment's answer names the key the service signs with from then on: only the
         // one its account discovery showed, which the user confirmed, is followed. Another
         // fails the step, and the recovery is declared again (Dispatch spec 12.6, 12.8).
-        if answer.service_key != observed.body().service_key {
-            return Err(SignerError::InvalidData(pubky_dispatch_core::Error::Invalid(
-                "Dispatch wire 7.4.1: the enrollment's answer names another key than the account discovery".into(),
-            )));
-        }
+        check_discovered_key(&answer, service_key)?;
         let base = self.recovery_base()?;
         let lost = self.lost_generation(base.as_ref())?;
         let until = self.env.clock.now_ms().saturating_add(CLOCK_TOLERANCE_MS);
@@ -671,17 +681,32 @@ impl Signer {
         let observation = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
             .observe_account()
             .await?;
+        self.keep_recovery_enrollment(origin, *nonce, *policy, revoked_apps.clone(), &observation)
+            .await?;
+        Ok(())
+    }
+
+    /// Sign the recovery's enrollment for the account `observation` shows, and keep both
+    /// before anything is sent (Dispatch account binding 3).
+    async fn keep_recovery_enrollment(
+        &mut self,
+        origin: &str,
+        nonce: [u8; 16],
+        policy: IdentityPolicy,
+        revoked_apps: Vec<[u8; 16]>,
+        observation: &AccountObservation,
+    ) -> Result<SignedDoc> {
         let key = gate::recovery_key(&self.keyring, &self.state, &self.store)?;
         let signed = Enrollment::sign(
             &key,
             EnrollmentBody {
                 identity: self.state.identity,
                 origin: origin.to_owned(),
-                nonce: *nonce,
+                nonce,
                 intent: observation.enrollment_intent()?,
-                policy: *policy,
+                policy,
                 identity_doc: None,
-                revoked_apps: Some(revoked_apps.clone()),
+                revoked_apps: Some(revoked_apps),
             },
         )?;
         drop(key);
@@ -692,7 +717,56 @@ impl Signer {
                 enrollment: signed.signed().clone(),
             },
         };
-        self.commit(self.state.clone(), Some(flow)).await
+        self.commit(self.state.clone(), Some(flow)).await?;
+        Ok(signed.signed().clone())
+    }
+
+    /// Replace the recovery's enrollment `signed`, which its service just answered as
+    /// expired, by a new one for the same account, kept before it is sent (Dispatch account
+    /// binding 3). Only one that carries an observation expires, a creation or the takeover of
+    /// a mark: one for an existing account can still be applied, whatever the answer says.
+    /// Only a fresh observation of what the user's declaration selected allows it, `old`:
+    /// under the same key and store, with the same association and creation and no erasure
+    /// completed since, at a service time that shows the old one expired. The old enrollment
+    /// was then never applied and can't be any more. `None` where the observation shows
+    /// anything else: the enrollment stays as it is, and the user declares the loss again.
+    ///
+    /// # Errors
+    ///
+    /// Where the declaration went by the Homeserver's `identity.json`, that copy must still
+    /// allow it ([`Signer::check_homeserver_copy`]): it is gone once another install erased the
+    /// identity, and nothing is signed for it then.
+    async fn renew_expired_recovery(
+        &mut self,
+        origin: &str,
+        old: &AccountObservation,
+        signed: &SignedDoc,
+    ) -> Result<Option<SignedDoc>> {
+        let expired = Enrollment::verify(signed, &self.state.identity, origin)
+            .map_err(SignerError::StoredData)?;
+        if expired.observation().is_none() {
+            return Ok(None);
+        }
+        let old = old.body();
+        let observation = self.discovery(origin, Some(old.service_key)).await??;
+        let now = observation.body();
+        // The service forgets an erasure after a while, so none is no later one.
+        let same = now.store_id == old.store_id
+            && now.association == old.association
+            && now.created == old.created
+            && now.erased_at.is_none_or(|at| Some(at) == old.erased_at);
+        if !same || now.observed_at < old.expires_at {
+            return Ok(None);
+        }
+        if !self.state.homeserver_copy_waived {
+            let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
+            self.check_homeserver_copy(&newest, false).await?;
+        }
+        let policy = expired.body().policy;
+        let revoked_apps = expired.revoked_apps().to_vec();
+        self.keep_recovery_enrollment(origin, random_bytes()?, policy, revoked_apps, &observation)
+            .await
+            .map(Some)
     }
 
     /// The key the service at `origin` served generation `lost` with, as the Homeserver's
@@ -738,7 +812,7 @@ impl Signer {
             .map(|service| service.service_key)
     }
 
-    /// Retry with the original observed key and signed body. A bounded run stops on its
+    /// Retry with the observed key and the signed body as kept. A bounded run stops on its
     /// error without retiring the continuation (Dispatch account binding 3).
     async fn enroll_for_recovery(
         &mut self,
