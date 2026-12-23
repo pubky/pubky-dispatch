@@ -983,6 +983,31 @@ async fn test_claim_evidence_own_entry_is_found_after_a_key_change() {
     assert_eq!(written.proof.envelope().generation, 1);
 }
 
+/// An own entry of a lost service isn't the outcome of the same call at the next one: that one's
+/// steps are its own.
+#[tokio::test]
+async fn test_claim_evidence_own_entry_of_a_lost_service_is_not_a_repeated_one() {
+    let (w, router, mut app, phone) = seen(Wrote::Open).await;
+    let own = ObligationDeadline::NotKnown;
+    let failed = ClaimOp::failed(CLAIM, 1, ATTEMPT);
+    // The wallet's own attempt in place of the phone's.
+    forget(&w.dispatch);
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(DEADLINE));
+    app.write_claim(attempt, vec![], own).await.unwrap();
+    app.write_claim(failed, vec![], own).await.unwrap();
+    assert!(app.write_claim(failed, vec![], own).await.unwrap().repeated);
+
+    let next = lose(&w, &router, &phone);
+    follow(&mut app).await;
+    // Rebuilt there in one step from the wallet's upload, and the next step is the phone's.
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert!(read.view.rebuilt && read.view.step == 1);
+    let attempt = ClaimOp::attempt(CLAIM, 1, ANOTHER, 3600, Some(DEADLINE));
+    next.app_op(&phone, attempt.kind()).unwrap();
+    let error = app.write_claim(failed, vec![], own).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Conflict));
+}
+
 /// Two entries of one claim in one commit: the second builds on what the first left.
 #[tokio::test]
 async fn test_claim_evidence_of_two_entries_in_one_commit_builds_up() {

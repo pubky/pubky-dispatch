@@ -931,10 +931,11 @@ impl App {
         let me = self.state.meta.app_id;
         let identity = self.state.meta.identity;
         let signing = self.state.keys.signing_public();
-        // Of any generation, the newest first: a claim keeps its entries and steps through a move
-        // or a key change. The same attempt: an own entry under another attempt ID, another
-        // device's or an effect's, is not this call's to carry out (Dispatch spec 3.1 "Several
-        // devices").
+        // Of any generation since the newest provider loss, the newest first: a claim keeps its
+        // entries and steps through a move or a key change. The same attempt: an own entry under
+        // another attempt ID, another device's or an effect's, is not this call's to carry out
+        // (Dispatch spec 3.1 "Several devices").
+        let lost: Option<u64> = self.reader().get(LAST_LOSS).await?;
         let entries = self
             .reader()
             .scan::<KeptEntry>(&entries_prefix(&entry.claim_key))
@@ -945,7 +946,8 @@ impl App {
                 return None;
             };
             let held = fields.check().ok()?;
-            let same = held.claim_key == entry.claim_key
+            let same = lost.is_none_or(|lost| op.body().generation > lost)
+                && held.claim_key == entry.claim_key
                 && held.expected_step == entry.expected_step
                 && held.attempt_id == entry.attempt_id;
             same.then_some((kept, op, held))
