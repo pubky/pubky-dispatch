@@ -286,6 +286,7 @@ impl RestoreLocal {
         records: state::ReadRecords,
         identity: &[u8; 32],
     ) -> Result<Self> {
+        records.check_version()?;
         let mut damaged = false;
         let flow = match records.flow {
             Ok(flow) => flow,

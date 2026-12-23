@@ -279,17 +279,33 @@ async fn test_later_version_copy_is_refused_by_every_restore() {
 /// The device's records as a later version of the signer writes them: its number in the
 /// state's header, and whatever else it changed.
 fn later_state(records: &[KeyValue], how: &str) -> Vec<KeyValue> {
+    let mut account = Value::Null;
     let mut records = change(records, b"state", |state| {
         state["v"] = (SCHEMA_VERSION + 1).into();
+        account = state["service"].clone();
         match how {
             "v" => {}
             "identity" => state["identity"] = json!("in another form"),
             _ => drop(state.as_object_mut().unwrap().remove("alerts")),
         }
     });
-    if how == "flow" {
-        records.push((b"flow".to_vec(), b"{\"Later\":{}}".to_vec()));
-    }
+    let flow = match how {
+        "flow" => json!({"Later": {}}),
+        // One this version knows by its name and members, with an account it never keeps.
+        "known flow" => {
+            account["created"] = u64::MAX.into();
+            json!({"Erase": {
+                "account": account,
+                "unpublished": false,
+                "reminded": [],
+                "unanswered": false,
+                "first_404_ms": null,
+                "shown": null,
+            }})
+        }
+        _ => return records,
+    };
+    records.push((b"flow".to_vec(), serde_json::to_vec(&flow).unwrap()));
     records
 }
 
@@ -323,7 +339,7 @@ async fn test_later_version_records_are_replaced_by_no_restore() {
             Signer::survey_provider_loss_with_key(world.env(empty()), world.keyring(), picked);
         let loss = KeyRecoveryConfirmed::shown_and_confirmed(&shown.await.unwrap(), &[]);
 
-        for how in ["v", "members", "identity", "flow"] {
+        for how in ["v", "members", "identity", "flow", "known flow"] {
             let case = format!("{backup}, {how}");
             let later = later_state(&readable, how);
             let store = copy_of(&world, &later);

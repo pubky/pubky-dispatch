@@ -66,7 +66,8 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use super::clients::{RequestClient, Target};
 use super::restore::{
-    KeptCopy, RestoreLocal, backup_unknown, check_local_restore, no_copy, restored_alerts,
+    KeptCopy, RestoreLocal, backup_unknown, check_local_restore, local_damage, no_copy,
+    restored_alerts,
 };
 use super::revocation::UserConfirmed;
 use super::role::check_own;
@@ -593,7 +594,8 @@ impl Signer {
                 }),
             ))) => (Some(state), Vec::new(), Some(origin)),
             Ok(Some(_)) => return Err(Refusal::AlreadySetUp.into()),
-            Err(_) => {
+            Err(error) => {
+                local_damage(error)?;
                 let mut local =
                     RestoreLocal::unusable(state::read(&store, &identity).await?, &identity)?;
                 first = local.first_account_origin.take();
@@ -1868,12 +1870,7 @@ impl Signer {
             .acquire(&state::signer_namespace(&identity))
             .await?;
         let records = state::read(&store, &identity).await?;
-        if matches!(
-            records.state,
-            Err(SignerError::Records(RecordsFault::InvalidHeader))
-        ) {
-            return Err(RecordsFault::InvalidHeader.into());
-        }
+        records.check_version()?;
         let mut signer = Self::restore_target(env, keyring, store)?;
         let found = loss_found(records, identity, signer.state.install);
         signer.state = found.kept.clone();

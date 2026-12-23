@@ -1635,6 +1635,17 @@ pub(crate) struct ReadRecords {
 }
 
 impl ReadRecords {
+    /// Refuse the records of another version of the signer, whatever this one makes of the flow
+    /// beside the state (Dispatch spec 12.8).
+    pub(crate) fn check_version(&self) -> Result<()> {
+        match self.state {
+            Err(SignerError::Records(RecordsFault::InvalidHeader)) => {
+                Err(RecordsFault::InvalidHeader.into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Whether these records, which don't read or verify as a pair, show no more than a first
     /// set-up: no version, alarm or removal in what still reads, and a state of this identity
     /// and format version, where its header says (Dispatch spec 12.8).
