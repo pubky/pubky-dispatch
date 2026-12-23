@@ -457,6 +457,7 @@ async fn test_inbox_stale_key_names_each_app_once() {
 async fn test_inbox_rates_and_flags() {
     let limits = Limits {
         sender_per_min: 1,
+        flag_after: 3,
         ..Limits::default()
     };
     let Some(replay) = replay_with(limits).await else {
@@ -482,6 +483,57 @@ async fn test_inbox_rates_and_flags() {
         1
     );
     replay.db.drop_database().await.expect("drop");
+}
+
+/// The `flagged` list alice's wallet reads (Dispatch wire 7.4.6).
+async fn flagged(replay: &Replay) -> Value {
+    let keys = vectors("keys.json");
+    let path = format!("/v1/{}/allow", alice_id());
+    let request = app_request(app(&keys, "wallet"), "GET", &path, Vec::new(), ms(&at()));
+    let answer = replay.service.handle(request).await;
+    assert_eq!(answer.status, 200);
+    body(&answer)["flagged"].clone()
+}
+
+#[tokio::test]
+async fn test_inbox_burst_of_notifying_appends_flags_nobody_by_default() {
+    // 23 notifying appends from one sender within a minute, with every rate at its default:
+    // 20 are taken and three refused. By default none counts, so the sender isn't flagged;
+    // where the operator set `flag_after` 3, the third refusal flags it. The next append
+    // without `notify` is taken either way: the service never blocks on its own (Dispatch
+    // spec 7; Dispatch wire 9.4).
+    for (flag_after, hits) in [(0, 0), (3, 3)] {
+        let limits = Limits {
+            flag_after,
+            ..Limits::default()
+        };
+        let Some(replay) = replay_with(limits).await else {
+            return;
+        };
+        with_bob(&replay).await;
+        let version = apps_version(&replay).await;
+        for n in 1..=23 {
+            let answer = from_shop(&replay, to_wallet(n, true), Some(version), None).await;
+            assert_eq!(answer.status, if n <= 20 { 200 } else { 429 }, "append {n}");
+        }
+        assert_eq!(
+            sql_value(
+                &replay,
+                "SELECT coalesce(sum(hits), 0)::BIGINT FROM sender_flags WHERE account_id = $1"
+            )
+            .await,
+            hits
+        );
+        let expected = if flag_after == 0 {
+            json!([])
+        } else {
+            json!([{ "pubky": bob()["pubky_id"], "hits": 3 }])
+        };
+        assert_eq!(flagged(&replay).await, expected);
+        let answer = from_shop(&replay, to_wallet(24, false), Some(version), None).await;
+        assert_eq!(answer.status, 200);
+        replay.db.drop_database().await.expect("drop");
+    }
 }
 
 #[tokio::test]
@@ -1551,6 +1603,7 @@ async fn test_inbox_reply_limit_refuses_a_code_admitted_append() {
 async fn test_inbox_flags_only_rate_refusals_of_authenticated_senders() {
     let limits = Limits {
         sender_per_min: 0,
+        flag_after: 3,
         ..Limits::default()
     };
     let Some(replay) = replay_with(limits).await else {
