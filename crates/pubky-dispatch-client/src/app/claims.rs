@@ -291,6 +291,8 @@ pub(crate) struct KeptClaim {
     settled_proof: Option<SignedDoc>,
     /// The deadline the app computes itself.
     own_deadline: ObligationDeadline,
+    /// What still counts of the claims before the one of `shown`.
+    earlier: Option<Earlier>,
 }
 
 impl KeptClaim {
@@ -298,10 +300,13 @@ impl KeptClaim {
         self.shown.view()
     }
 
-    /// Take `view`, which the service of `generation` showed, unless the held one is newer: of
-    /// a later step, or from a service lost since, whose steps the next one doesn't follow. An
-    /// attempt a lost service left unresolved and `view` doesn't show stays in `loss`, unless
-    /// `view` is SETTLED. Returns what the times of the answer that showed `view` go to.
+    /// Take `view`, which the service of `generation` showed, in a `read` of the claim or an
+    /// entry, unless the held one is of a later step. Returns what the times of the answer that
+    /// showed `view` go to.
+    ///
+    /// A claim starts anew, whatever its step, at the service after a provider loss, and at a
+    /// read once one found it deleted; an entry may still be of the deleted one. What then
+    /// still counts of the claim before stays in `earlier`.
     ///
     /// Once this app has seen a claim SETTLED, never let a non-SETTLED view (such as a
     /// recreated FREE claim at a later step) replace it (Dispatch spec 6.3, 10.2; Dispatch
@@ -311,51 +316,68 @@ impl KeptClaim {
     fn take<'a>(
         &'a mut self,
         view: &ClaimView,
+        read: bool,
         generation: u64,
         mut loss: Option<&'a mut SinceLoss>,
     ) -> Option<&'a mut Shown> {
         let settled = view.status == ClaimStatus::Settled;
         let held = self.view().ok();
-        let preserve_settled = !settled
-            && held
-                .as_ref()
-                .is_some_and(|held| held.status == ClaimStatus::Settled);
-        let anew = loss
+        let held_settled = held
+            .as_ref()
+            .is_some_and(|held| held.status == ClaimStatus::Settled);
+        let lost = loss
             .as_ref()
             .is_some_and(|loss| loss.view_lost() && generation > loss.lost);
         if let Some(loss) = &mut loss {
             loss.seen.claim = loss.seen.claim.max(generation);
+            loss.seen.beside.take_if(|beside| read && beside.deleted);
         }
-        if preserve_settled {
-            let loss = loss.filter(|_| anew)?;
+        if held_settled && !settled {
+            let loss = loss.filter(|_| lost)?;
             let beside = loss.seen.beside.get_or_insert_default();
             beside.hold(view);
             return Some(beside);
         }
-        if anew && let Some(loss) = &mut loss {
-            // Its times are those this service showed before, if any: never a lost one's.
+        if (lost || self.shown.deleted)
+            && settled
+            && let Some(held) = held.as_ref().filter(|_| held_settled)
+        {
+            let time = self.shown.evidence_time_ms();
+            self.earlier.get_or_insert_default().settled(held, time);
+        }
+        if lost || read && self.shown.deleted {
+            if !settled && let Some(held) = &held {
+                self.earlier.get_or_insert_default().left(held, view);
+            }
+            // Its times are those this service showed of it before, if any: never those of the
+            // claim before.
+            let beside = loss.as_mut().and_then(|loss| loss.seen.beside.take());
             self.shown = Shown {
                 view: Value::Null,
-                ..loss.seen.beside.take().unwrap_or_default()
+                ..beside.unwrap_or_default()
             };
-            if !settled && let Some(held) = &held {
-                loss.seen.attempts.extend(LostAttempt::left_by(held));
-                loss.seen.possibly_duplicate |= held.attempts.iter().any(|a| {
-                    a.outcome == Outcome::Failed
-                        && a.resolved_by.is_some_and(|by| by != a.owner)
-                        && view.attempt(&a.attempt_id).is_none()
-                });
+        }
+        if self.shown.hold(view) {
+            if let Some(earlier) = &mut self.earlier {
+                earlier
+                    .attempts
+                    .retain(|left| view.attempt(&left.attempt_id).is_none());
+            }
+            if let Some(loss) = loss {
+                loss.seen.view = loss.seen.view.max(generation);
             }
         }
-        if self.shown.hold(view)
-            && let Some(loss) = loss
-        {
-            loss.seen
-                .attempts
-                .retain(|lost| view.attempt(&lost.attempt_id).is_none());
-            loss.seen.view = loss.seen.view.max(generation);
-        }
         Some(&mut self.shown)
+    }
+
+    /// Whether an attempt of a claim before still counts beside the kept `view`, which doesn't
+    /// show it: not once the claim is SETTLED.
+    fn unresolved(&self, view: &ClaimView) -> bool {
+        view.status != ClaimStatus::Settled
+            && self
+                .earlier
+                .as_ref()
+                .is_some_and(|earlier| earlier.possibly_duplicate || !earlier.attempts.is_empty())
     }
 
     /// What a `404` is judged by: what a service since the loss showed, else the kept view.
@@ -365,17 +387,61 @@ impl KeptClaim {
     }
 
     /// Until when the evidence of `view`, the kept one, stays: `None` for good, or while an
-    /// attempt is unresolved. Never before a service since the loss may delete what it showed
-    /// beside it.
+    /// attempt is unresolved. Never before that of the SETTLED evidence it replaced ends, or
+    /// before a service since the loss may delete what it showed beside it.
     fn keep_until(&self, view: &ClaimView, loss: Option<&SinceLoss>) -> Option<u64> {
-        if !finished_or_failed(view) || loss.is_some_and(|loss| loss.unresolved(view)) {
+        if !finished_or_failed(view) || self.unresolved(view) {
+            return None;
+        }
+        let earlier = self.earlier.as_ref();
+        if self.own_deadline == ObligationDeadline::NoDeadline
+            && earlier.is_some_and(|earlier| earlier.settled_pinned)
+        {
             return None;
         }
         let until = keep_until(view, self.own_deadline, self.shown.evidence_time_ms())?;
+        let settled = earlier.and_then(|earlier| earlier.settled_until_ms);
         let beside = loss
             .and_then(|loss| loss.seen.beside.as_ref())
             .and_then(|beside| beside.deletable_from(&beside.view().ok()?));
-        Some(beside.map_or(until, |from| from.max(until)))
+        [Some(until), settled, beside].into_iter().flatten().max()
+    }
+}
+
+/// What still counts of the claims that came before the kept one: at a service lost since, or
+/// before a service deleted the claim and it was started again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Earlier {
+    /// The attempts left open or `unknown` that the kept view doesn't show.
+    attempts: Vec<LeftAttempt>,
+    /// Whether an attempt, which the view that replaced its own didn't show, was `failed` by an
+    /// app other than its owner: the next one is possibly a duplicate (Dispatch wire 6.8).
+    possibly_duplicate: bool,
+    /// Until when the SETTLED evidence that the kept one replaced stays, by its own pin or
+    /// times: the latest.
+    settled_until_ms: Option<u64>,
+    /// Whether that evidence had a deadline pinned: an early pin, for good, where the app
+    /// computes none.
+    settled_pinned: bool,
+}
+
+impl Earlier {
+    /// Keep what `held` leaves in doubt that `view`, of the claim after it, doesn't show.
+    fn left(&mut self, held: &ClaimView, view: &ClaimView) {
+        self.attempts.extend(LeftAttempt::left_by(held));
+        self.possibly_duplicate |= held.attempts.iter().any(|a| {
+            a.outcome == Outcome::Failed
+                && a.resolved_by.is_some_and(|by| by != a.owner)
+                && view.attempt(&a.attempt_id).is_none()
+        });
+    }
+
+    /// Keep the bound of `held`, SETTLED, whose evidence counts from `time`. One without a
+    /// bound yet stays for good.
+    fn settled(&mut self, held: &ClaimView, time: Option<u64>) {
+        let until = keep_until(held, ObligationDeadline::NotKnown, time).unwrap_or(u64::MAX);
+        self.settled_until_ms = self.settled_until_ms.max(Some(until));
+        self.settled_pinned |= held.deadline.is_some();
     }
 }
 
@@ -387,28 +453,22 @@ struct SeenAt {
     claim: u64,
     /// The generation whose service showed the kept view.
     view: u64,
-    /// The attempts a lost service left open or `unknown` that the kept view doesn't show.
-    attempts: Vec<LostAttempt>,
-    /// Whether a lost service showed an attempt, which the view that replaced its own didn't,
-    /// `failed` by an app other than its owner: the next one is possibly a duplicate (Dispatch
-    /// wire 6.8).
-    possibly_duplicate: bool,
     /// What a service since the loss showed of the claim while the kept view is the lost one's
     /// SETTLED one, which stays. That service must hold the claim as it showed it here.
     beside: Option<Shown>,
 }
 
-/// An attempt a lost service left unresolved: it may have been carried out (Dispatch spec 12.6
-/// step 5).
+/// An attempt last shown unresolved: it may have been carried out (Dispatch spec 12.6 step 5;
+/// Dispatch wire 6.8).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct LostAttempt {
+struct LeftAttempt {
     #[serde(with = "serde_b64")]
     attempt_id: [u8; 16],
     /// Marked `unknown`; open otherwise.
     unknown: bool,
 }
 
-impl LostAttempt {
+impl LeftAttempt {
     /// Those of `view`.
     fn left_by(view: &ClaimView) -> impl Iterator<Item = Self> {
         view.attempts.iter().filter_map(|a| {
@@ -437,13 +497,6 @@ impl SinceLoss {
     /// Whether the kept view is the lost service's.
     fn view_lost(&self) -> bool {
         self.seen.view <= self.lost
-    }
-
-    /// Whether an attempt of a lost service still counts beside the kept `view`, which doesn't
-    /// show it: not once the claim is SETTLED.
-    fn unresolved(&self, view: &ClaimView) -> bool {
-        view.status != ClaimStatus::Settled
-            && (self.seen.possibly_duplicate || !self.seen.attempts.is_empty())
     }
 }
 
@@ -654,7 +707,8 @@ fn finished(view: &ClaimView) -> bool {
 /// Whether a claim the app holds is one it reads again after its feed showed the stub of an
 /// operation (Dispatch wire 7.5): any claim it doesn't hold as finished, and whose view it can
 /// read, but one whose every attempt failed past the time the service may delete it (Dispatch
-/// wire 6.8 "Failed claims"), which nothing changes any more.
+/// wire 6.8 "Failed claims"), which nothing changes any more, with no attempt of a claim before
+/// it still counting, which a SETTLED view ends.
 fn followed(kept: &KeptClaim, now: u64) -> bool {
     let Ok(view) = kept.view() else {
         return true;
@@ -665,7 +719,7 @@ fn followed(kept: &KeptClaim, now: u64) -> bool {
     let deletable = finished_or_failed(&view)
         .then(|| kept.shown.deletable_from(&view))
         .flatten();
-    deletable.is_none_or(|from| now < from)
+    deletable.is_none_or(|from| now < from) || kept.unresolved(&view)
 }
 
 fn finished_or_failed(view: &ClaimView) -> bool {
@@ -709,22 +763,6 @@ impl App {
             loss.seen.beside = None;
         }
         Ok(Some(loss))
-    }
-
-    /// Whether a claim the app holds is [`followed`], or has an attempt of a lost service that
-    /// still counts, which a view of a SETTLED one ends.
-    async fn follows(&self, rest: &str, kept: &KeptClaim, now: u64) -> Result<bool, AppError> {
-        if followed(kept, now) {
-            return Ok(true);
-        }
-        let view = kept.view()?;
-        if view.status == ClaimStatus::Settled {
-            return Ok(false);
-        }
-        let claim_key = unb64_array::<32>(rest)
-            .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-        let loss = self.since_loss(&claim_key, None).await?;
-        Ok(loss.is_some_and(|loss| loss.unresolved(&view)))
     }
 
     /// Write what the app keeps of a claim, and where it saw it.
@@ -1067,7 +1105,7 @@ impl App {
         // A kept SETTLED view keeps its entry and observation times too, while the returned
         // entries and writers are kept either way.
         let generation = self.state.meta.generation;
-        if let Some(shown) = kept.take(&read.view, generation, loss.as_mut()) {
+        if let Some(shown) = kept.take(&read.view, true, generation, loss.as_mut()) {
             shown.note_read(&read, self.service_now());
         }
         for (entry, item) in read.entries.iter().zip(&answer.entries) {
@@ -1133,7 +1171,7 @@ impl App {
             let at = self.now();
             let mut tx = self.tx()?;
             for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
-                if !marked.contains(&rest) && self.follows(&rest, &kept, now).await? {
+                if !marked.contains(&rest) && followed(&kept, now) {
                     tx.put(&format!("{REREAD_PREFIX}{rest}"), &at)?;
                 }
             }
@@ -1428,13 +1466,15 @@ impl App {
             divergent: view.divergent,
             ..ClaimDoubt::default()
         };
-        // An attempt a lost service left open is an orphan, as the next one takes it from an
-        // upload (Dispatch spec 12.6 step 3), until the claim is SETTLED.
         let loss = self.since_loss(claim_key, None).await?;
-        let lost = loss.as_ref().is_some_and(SinceLoss::view_lost);
-        if let Some(loss) = loss.filter(|loss| loss.unresolved(&view)) {
-            doubt.next_possibly_duplicate |= loss.seen.possibly_duplicate;
-            for attempt in loss.seen.attempts {
+        let lost = loss.is_some_and(|loss| loss.view_lost());
+        // An attempt a claim before left open is an orphan, as the service after a loss takes it
+        // from an upload (Dispatch spec 12.6 step 3), until the claim is SETTLED.
+        if kept.unresolved(&view)
+            && let Some(earlier) = kept.earlier
+        {
+            doubt.next_possibly_duplicate |= earlier.possibly_duplicate;
+            for attempt in earlier.attempts {
                 if attempt.unknown {
                     doubt.unknown.push(attempt.attempt_id);
                 } else {
@@ -1637,7 +1677,7 @@ impl App {
         let mut loss = self.since_loss(&claim_key, Some(tx)).await?;
         // A kept SETTLED view keeps its `last_entry_ms` too, while the entry, `own_deadline`
         // and the writer are recorded either way.
-        if let Some(shown) = kept.take(&view, proof.envelope().generation, loss.as_mut()) {
+        if let Some(shown) = kept.take(&view, false, proof.envelope().generation, loss.as_mut()) {
             shown.note_entry(proof.envelope().server_time);
         }
         if view.status == ClaimStatus::Settled {
@@ -1764,6 +1804,7 @@ mod tests {
             },
             settled_proof: None,
             own_deadline: ObligationDeadline::At(DAY),
+            earlier: None,
         };
         let mut stored = serde_json::to_value(&kept).unwrap();
         let members = stored.as_object_mut().unwrap();
@@ -1773,6 +1814,7 @@ mod tests {
             names,
             [
                 "deleted",
+                "earlier",
                 "last_entry_ms",
                 "observed_at_ms",
                 "own_deadline",
@@ -1802,6 +1844,7 @@ mod tests {
             },
             settled_proof: None,
             own_deadline: ObligationDeadline::NoDeadline,
+            earlier: None,
         };
         let deletable = 2 * DAY + MAX_CLAIM_AGE_MS;
         assert!(followed(&kept, deletable - 1));
@@ -1848,11 +1891,31 @@ mod tests {
             };
             let anew = of([2; 16], status, outcome);
             for (generation, newest) in [(2, 2), (3, 3), (2, 3)] {
-                assert!(kept.take(&anew, generation, Some(&mut loss)).is_some());
+                assert!(
+                    kept.take(&anew, false, generation, Some(&mut loss))
+                        .is_some()
+                );
                 assert_eq!((loss.seen.claim, loss.seen.view), (newest, newest));
                 assert_eq!(kept.shown.view, anew.to_value());
             }
-            assert_eq!(loss.seen.attempts.len(), left, "{status:?}");
+            let earlier = kept.earlier.unwrap_or_default();
+            assert_eq!(earlier.attempts.len(), left, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn test_claims_settled_after_each_loss_is_kept_to_the_latest_bound() {
+        let mut kept = KeptClaim::default();
+        for (generation, pinned) in [(1, 90), (2, 30), (3, 10)] {
+            let mut loss = SinceLoss {
+                lost: generation - 1,
+                seen: SeenAt::default(),
+            };
+            let settled = view(Some(pinned * DAY), ClaimStatus::Settled, Outcome::Done);
+            kept.take(&settled, false, generation, Some(&mut loss));
+            assert_eq!(kept.view().unwrap(), settled);
+            let until = Some(90 * DAY + RECONCILIATION_MS);
+            assert_eq!(kept.keep_until(&settled, Some(&loss)), until);
         }
     }
 
