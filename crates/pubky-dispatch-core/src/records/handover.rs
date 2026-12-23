@@ -75,8 +75,10 @@ impl std::fmt::Debug for SignerRecords {
     }
 }
 
-/// The plaintext as it is read, but for a hand-over's `identity_secret` ([`SecretIn`]). It is
-/// written back only to tell a member it lacks ([`read_plaintext`]).
+/// The members both plaintexts have, as they are read. They are written back only to tell a
+/// member they lack ([`read_plaintext`]). Each form has one more, which is read apart
+/// ([`SecretIn`], [`PrevIn`]): in the other form it is a member this version doesn't read,
+/// whatever its value (Dispatch wire 3.12, 3.13).
 #[derive(Serialize, Deserialize)]
 struct RecordsIn {
     v: u64,
@@ -89,17 +91,21 @@ struct RecordsIn {
     limits: Limits,
     bundle_parts: Vec<StoredPart>,
     #[serde(default)]
-    prev: Option<String>,
-    #[serde(default)]
     pending_distrust: Vec<RemovedApp>,
 }
 
-/// The one member only a hand-over's plaintext has. It is read apart from the others: in a
-/// backup it is a member this version doesn't read, whatever its value (Dispatch wire 3.13).
+/// The member only a hand-over's plaintext has (Dispatch wire 3.12).
 #[derive(Deserialize)]
 struct SecretIn {
     #[serde(default, deserialize_with = "secret_text")]
     identity_secret: Option<Zeroizing<String>>,
+}
+
+/// The member only a backup's plaintext has (Dispatch wire 3.13).
+#[derive(Deserialize)]
+struct PrevIn {
+    #[serde(default)]
+    prev: Option<String>,
 }
 
 /// The secret's text, wiped when dropped, also where a later member fails to read.
@@ -241,7 +247,7 @@ impl SignerRecords {
         if &key.public() != identity {
             return invalid("Dispatch wire 3.12 check 1: identity_secret isn't the identity key's");
         }
-        Self::from_wire(&wire, key)
+        Self::from_wire(&wire, key, None)
     }
 
     /// Read a backup's records from their JSON, the parts concatenated, with `key`, the
@@ -254,11 +260,14 @@ impl SignerRecords {
     /// As [`SignerRecords::parse`].
     pub fn parse_backup(json: &[u8], key: &IdentityKey) -> Result<Self> {
         let wire = read_plaintext(json, BACKUP_KIND, &key.public())?;
-        Self::from_wire(&wire, key.clone())
+        let read: PrevIn = serde_json::from_slice(json).map_err(|e| at_check(1, e.into()))?;
+        let prev = read.prev.as_deref().map(unb64_array::<32>).transpose()?;
+        Self::from_wire(&wire, key.clone(), prev)
     }
 
-    /// Check 2 and the records, from a plaintext whose check 1 held for `key`'s identity.
-    fn from_wire(wire: &RecordsIn, key: IdentityKey) -> Result<Self> {
+    /// Check 2 and the records, from a plaintext whose check 1 held for `key`'s identity, with
+    /// a backup's `prev`.
+    fn from_wire(wire: &RecordsIn, key: IdentityKey, prev: Option<[u8; 32]>) -> Result<Self> {
         let identity = &key.public();
         let account_created = crate::http::parse_created(&wire.account_created)?;
         let identity_doc =
@@ -282,7 +291,6 @@ impl SignerRecords {
             .map(|text| crate::enc::app_id_decode(text))
             .collect::<Result<Vec<_>>>()?;
         let bundle_parts = listed_parts(&identity_doc, &wire.bundle_parts, false)?;
-        let prev = wire.prev.as_deref().map(unb64_array::<32>).transpose()?;
         let revoked_apps = as_set(&revoked_apps);
         let pending_distrust =
             pending_distrust(&identity_doc, &revoked_apps, &wire.pending_distrust);
@@ -300,27 +308,33 @@ impl SignerRecords {
     }
 
     /// The records' JSON as a hand-over's plaintext, compact, with the members in the order of
-    /// Dispatch wire 3.12, `prev` only when present. It holds the identity secret, so it is
+    /// Dispatch wire 3.12, without `prev`, a backup's. It holds the identity secret, so it is
     /// zeroized when dropped.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] if it can't be written.
     pub fn to_json(&self) -> Result<Zeroizing<Vec<u8>>> {
-        self.write(HANDOVER_KIND, Some(self.key.secret_bytes()))
+        self.write(HANDOVER_KIND, Some(self.key.secret_bytes()), None)
     }
 
     /// The records' JSON as a backup's plaintext (Dispatch wire 3.13): as [`Self::to_json`],
-    /// with `kind` `pubky-dispatch.signer_backup` and without `identity_secret`.
+    /// with `kind` `pubky-dispatch.signer_backup`, without `identity_secret`, and with `prev`
+    /// when there is one.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] if it can't be written.
     pub fn to_backup_json(&self) -> Result<Zeroizing<Vec<u8>>> {
-        self.write(BACKUP_KIND, None)
+        self.write(BACKUP_KIND, None, self.prev)
     }
 
-    fn write(&self, kind: &str, identity_secret: Option<[u8; 32]>) -> Result<Zeroizing<Vec<u8>>> {
+    fn write(
+        &self,
+        kind: &str,
+        identity_secret: Option<[u8; 32]>,
+        prev: Option<[u8; 32]>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let out = RecordsOut {
             v: 1,
             kind,
@@ -336,7 +350,7 @@ impl SignerRecords {
             certs: self.certs.iter().map(AppCert::signed).collect(),
             limits: &self.limits,
             bundle_parts: &self.bundle_parts,
-            prev: self.prev.map(|hash| b64(&hash)),
+            prev: prev.map(|hash| b64(&hash)),
             pending_distrust: &self.pending_distrust,
         };
         serde_json::to_vec(&out).map(Zeroizing::new).map_err(|_| {
@@ -419,10 +433,12 @@ fn read_plaintext(json: &[u8], kind: &str, identity: &[u8; 32]) -> Result<Record
     if crate::enc::pubky_key(&wire.identity).ok().as_ref() != Some(identity) {
         return invalid("Dispatch wire 3.12 check 1: another identity");
     }
-    // Only a hand-over's is read (Dispatch wire 3.13), by its caller.
-    if kind == HANDOVER_KIND {
-        members.remove("identity_secret");
-    }
+    // The one member only this form has is read by the caller (Dispatch wire 3.12, 3.13).
+    members.remove(if kind == HANDOVER_KIND {
+        "identity_secret"
+    } else {
+        "prev"
+    });
     let read: Names = serde_json::from_value(serde_json::to_value(&wire)?)?;
     if Names::Object(members).holds_unread(&read) {
         return later("Dispatch wire 3.12 check 1: a member this version doesn't read");
@@ -1376,6 +1392,14 @@ mod tests {
                 assert!(matches!(read, Err(Error::Invalid(_))), "{read:?}");
             }
         }
+        // The other way round for `prev`, which only a backup has.
+        for prev in [Value::Null, 1.into(), b64(&[4; 32]).into()] {
+            let edit = |v: &mut Value| v["prev"] = prev.clone();
+            let read = read_edited(false, &edit);
+            assert!(matches!(read, Err(Error::LaterVersion(_))), "{read:?}");
+        }
+        let read = read_edited(true, &|v| v["prev"] = 1.into());
+        assert!(matches!(read, Err(Error::Invalid(_))), "{read:?}");
     }
 
     #[test]
@@ -1565,19 +1589,8 @@ mod tests {
         assert_eq!(*back.to_json().unwrap(), *json);
         assert!(!format!("{back:?}").contains(&b64(&identity().secret_bytes())));
 
-        let with_prev = records(Some([4; 32]));
-        let json = with_prev.to_json().unwrap();
-        assert!(
-            std::str::from_utf8(&json)
-                .unwrap()
-                .ends_with(&format!(r#","prev":"{}"}}"#, b64(&[4; 32])))
-        );
-        assert_eq!(
-            SignerRecords::parse(&json, &identity().public())
-                .unwrap()
-                .prev(),
-            Some([4; 32])
-        );
+        // `prev` is a backup's only (Dispatch wire 3.12).
+        assert_eq!(records(Some([4; 32])).to_json().unwrap(), json);
     }
 
     #[test]
