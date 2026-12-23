@@ -293,7 +293,10 @@ fn encode<T: Serialize>(kind: &str, body: &T) -> Result<Vec<u8>> {
 /// [`crate::error::json_reason`] keeps the rule it names.
 fn reason(error: Error) -> String {
     match error {
-        Error::Invalid(why) | Error::Signature(why) | Error::Crypto(why) => why,
+        Error::Invalid(why)
+        | Error::Signature(why)
+        | Error::Crypto(why)
+        | Error::LaterVersion(why) => why,
     }
 }
 

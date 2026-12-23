@@ -420,8 +420,12 @@ impl From<AppRequestRefused> for Error {
     }
 }
 
+/// The further paths of a grant with their access, as [`check_caps`] gives them, owned.
+type FurtherPaths = Vec<(String, PathAccess)>;
+
 /// The signer's checks of an app request, in order, refusing at the first failure (Dispatch
-/// wire 3.9 steps 1 to 6).
+/// wire 3.9 steps 1 to 6). Gives the request, what approving it does, and the further paths
+/// its capabilities name, as [`check_caps`] gives them.
 ///
 /// # Errors
 ///
@@ -431,7 +435,7 @@ pub fn check_app_request(
     signed: &SignedDoc,
     auth: &AuthRequest,
     view: &SignerView<'_>,
-) -> std::result::Result<(AppRequest, Approve), AppRequestRefused> {
+) -> std::result::Result<(AppRequest, Approve, FurtherPaths), AppRequestRefused> {
     use AppRequestStep as Step;
     let refuse = |step: Step, why: &str| AppRequestRefused {
         step,
@@ -455,7 +459,7 @@ pub fn check_app_request(
             "the request doesn't bind the auth request",
         ));
     }
-    check_caps(&body.caps, &body.app_id).map_err(|error| AppRequestRefused {
+    let paths = check_caps(&body.caps, &body.app_id).map_err(|error| AppRequestRefused {
         step: Step::Capabilities,
         error,
     })?;
@@ -489,7 +493,11 @@ pub fn check_app_request(
             Approve::New
         }
     };
-    Ok((request, approve))
+    let paths = paths
+        .into_iter()
+        .map(|(path, access)| (path.to_owned(), access))
+        .collect();
+    Ok((request, approve, paths))
 }
 
 #[cfg(test)]
@@ -550,7 +558,7 @@ mod tests {
             app_limit: limit,
             knows_scope: &knows,
         };
-        check_app_request(signed, auth, &view).map(|(_, a)| a)
+        check_app_request(signed, auth, &view).map(|(_, a, _)| a)
     }
 
     /// The step that refused, which the rule's text names with the same number.
@@ -590,6 +598,30 @@ mod tests {
         assert_eq!(
             check(r.signed(), &auth(), &doc(true), &[], 32).unwrap(),
             Approve::Renew
+        );
+    }
+
+    #[test]
+    fn test_app_request_checks_give_the_further_paths() {
+        let mut auth = auth();
+        auth.caps = format!("{},/pub/sample/:rw,/priv/sample/one.json:r", auth.caps);
+        let body = AppRequestBody::new(&app(), vec!["scope-a".into()], &auth);
+        let request = AppRequest::sign(&app(), body).unwrap();
+        let identity = doc(false);
+        let view = SignerView {
+            revoked: &[],
+            identity: &identity,
+            listed: &[],
+            app_limit: 32,
+            knows_scope: &knows,
+        };
+        let (_, _, paths) = check_app_request(request.signed(), &auth, &view).unwrap();
+        assert_eq!(
+            paths,
+            [
+                ("/pub/sample/".to_owned(), PathAccess::ReadWrite),
+                ("/priv/sample/one.json".to_owned(), PathAccess::Read),
+            ]
         );
     }
 

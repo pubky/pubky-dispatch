@@ -110,7 +110,8 @@ impl Signer {
     ///
     /// [`Refusal::AlreadySetUp`] when the store holds records for the identity;
     /// [`crate::KeyError::Occupied`] when `vault` holds another identity's secret;
-    /// [`SignerError::InvalidData`] for a hand-over that fails check 1 or 2, or names another
+    /// [`Refusal::WrittenByLaterVersion`] for a hand-over a later version of the signer sealed;
+    /// [`SignerError::InvalidData`] for one that fails check 1 or 2, or names another
     /// Dispatch; [`Refusal::StaleHandOver`] when check 3 fails; [`Refusal::TakeOverCancelled`]
     /// when the delivery lost; otherwise the Dispatch's, the store's or the vault's error, the
     /// take-over kept for [`Signer::resume_take_over`]. An error after the take-over has won,

@@ -296,6 +296,7 @@ fn at_step(step: u8, error: Error) -> Error {
         Error::Invalid(why) => Error::Invalid(prefix(why)),
         Error::Signature(why) => Error::Signature(prefix(why)),
         Error::Crypto(why) => Error::Crypto(prefix(why)),
+        Error::LaterVersion(why) => Error::LaterVersion(prefix(why)),
     }
 }
 

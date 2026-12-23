@@ -489,19 +489,26 @@ async fn test_provider_loss_waits_once_the_identity_was_erased_elsewhere() {
 
 #[tokio::test]
 async fn test_provider_loss_stops_once_another_install_published() {
-    // Another install signed a newer version meanwhile: this one no longer signs for the
-    // identity, and nothing more is sent.
-    let (world, _, mut signer) = expired_recovery(Arc::new(MemoryStore::new())).await;
-    let mine = signer.identity_doc().unwrap().unwrap();
-    let theirs = world.other_install_version(&mine, [7; 16]);
-    let theirs = serde_json::to_vec(theirs.signed()).unwrap();
-    world.homeserver.set(IDENTITY_PATH, theirs);
-    let install = [7; 16];
-    assert_eq!(
-        signer.resume().await,
-        Err(SignerError::NotNamed { install })
-    );
-    assert_eq!(enrollments(&world).len(), 1);
+    // Another install signed a newer version meanwhile, which its document or its backup alone
+    // shows: this one no longer signs for the identity, and nothing more is sent.
+    for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+        let (world, _, mut signer) = expired_recovery(Arc::new(MemoryStore::new())).await;
+        let mine = signer.identity_doc().unwrap().unwrap();
+        let theirs = world.other_install_version(&mine, [7; 16]);
+        let file = if path == IDENTITY_PATH {
+            serde_json::to_vec(theirs.signed()).unwrap()
+        } else {
+            backup_of(&world, &theirs, world.backup().account_created(), &[])
+        };
+        world.homeserver.set(path, file);
+        let install = [7; 16];
+        assert_eq!(
+            signer.resume().await,
+            Err(SignerError::NotNamed { install }),
+            "{path}"
+        );
+        assert_eq!(enrollments(&world).len(), 1, "{path}");
+    }
 }
 
 #[tokio::test]

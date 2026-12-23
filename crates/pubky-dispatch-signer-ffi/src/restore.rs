@@ -79,7 +79,7 @@ impl SignerEnvironment {
     /// tried again before the store's next acquisition (`release_owed_locks`). A shutdown of
     /// the store stops a restore still running, at the point it has reached, which leaves
     /// what a crash there would. The refusals of the backup itself (`NoBackup`,
-    /// `UnreadableBackup`, `StaleBackup`) and what to do:
+    /// `UnreadableBackup`, `StaleBackup`, `WrittenByLaterVersion`) and what to do:
     /// [signer host guide, 2.13](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
     pub async fn restore_signer(
         &self,
@@ -184,7 +184,8 @@ impl Signer {
     /// `Recovering` or `RecoveryRefused`.
     ///
     /// Refused with `RefusalKind::Erased`, `FlowInProgress`, `HandingOver`, `TakingOver`,
-    /// `NoBackup`, `UnreadableBackup` or `StaleBackup`; otherwise as `resume`. A signer call,
+    /// `NoBackup`, `UnreadableBackup`, `StaleBackup` or `WrittenByLaterVersion`; otherwise as
+    /// `resume`. A signer call,
     /// which waits its turn behind the call the signer is running: never awaited from inside
     /// a host callback of this signer
     /// ([signer host guide, 2.4](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#24-the-homeserver-and-the-store)).

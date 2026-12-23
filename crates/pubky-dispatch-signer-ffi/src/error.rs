@@ -527,8 +527,8 @@ failure_kinds! {
         /// for (Dispatch account binding 3). What to do: [signer host guide, 2.1 First set-up
         /// and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstEnrollmentUnavailable,
-        /// The identity was set up elsewhere while this install's signed first creation was
-        /// pending (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
+        /// The identity was set up elsewhere, before this install signed a first creation or
+        /// while that was pending (Dispatch account binding 3, Dispatch spec 12.8). What to do: [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         FirstEnrollmentHeld,
         /// First discovery found an account an install set up, or left with its backup written,
         /// or its mark, before this install signed a creation (Dispatch account binding 3,
@@ -542,6 +542,11 @@ failure_kinds! {
         /// What to do: at a restore, [signer host guide, 2.13 Backup and restore](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore);
         /// before the first delivery, [signer host guide, 2.1 First set-up and enrollment](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#21-first-set-up-and-enrollment).
         UnreadableBackup,
+        /// A later version of the signer wrote what this call would build on or write over: the
+        /// signer backup, a hand-over or a copy of `identity.json`. Nothing was signed; the user
+        /// updates the app (Dispatch spec 12.8). What to do: [signer host guide, 2.13 Backup and
+        /// restore](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
+        WrittenByLaterVersion,
         /// A flow is in progress, or a restore's version naming this install is owed or in
         /// flight, which resuming finishes first (Dispatch wire 2.1, 3.13). What to do:
         /// [signer host guide, 2.9 Provider loss and recovery](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#29-provider-loss-and-recovery).
@@ -586,8 +591,6 @@ failure_kinds! {
         ServiceBehind { .. },
         /// What the survey shows changed since the user confirmed it (Dispatch spec 12.8).
         SurveyChanged,
-        /// The service's copy carries members this signer doesn't read (Dispatch spec 12.8).
-        UnknownMembers,
     }
 }
 
@@ -629,8 +632,8 @@ failure_kinds! {
     /// The signer alert behind an alarm or a held claim. Its details are in signer status
     /// (Dispatch spec 4.3).
     pub enum AlertKind for Alert {
-        /// The identity was set up elsewhere while this install's signed first creation was
-        /// pending (Dispatch account binding 3).
+        /// The identity was set up elsewhere, before this install signed a first creation or
+        /// while that was pending (Dispatch account binding 3).
         FirstEnrollmentHeld,
         /// A copy of `identity.json` older than the newest one a service accepted from this
         /// signer: a rollback (Dispatch spec 4.3, Dispatch wire 3.3).
@@ -1004,7 +1007,10 @@ pub enum CoreFailure {
 impl From<&pubky_dispatch_core::Error> for CoreFailure {
     fn from(error: &pubky_dispatch_core::Error) -> Self {
         match error {
-            pubky_dispatch_core::Error::Invalid(_) => Self::Invalid,
+            // A later version's records are the refusal `WrittenByLaterVersion` before they
+            // get here.
+            pubky_dispatch_core::Error::Invalid(_)
+            | pubky_dispatch_core::Error::LaterVersion(_) => Self::Invalid,
             pubky_dispatch_core::Error::Signature(_) => Self::Signature,
             pubky_dispatch_core::Error::Crypto(_) => Self::Crypto,
         }
@@ -1251,6 +1257,7 @@ impl From<Refusal> for SignerFfiError {
             | Refusal::FirstAccountPresent
             | Refusal::NotSetUp
             | Refusal::UnreadableBackup
+            | Refusal::WrittenByLaterVersion
             | Refusal::FlowInProgress
             | Refusal::Recovering
             | Refusal::HomeserverCopyMissing
@@ -1627,6 +1634,7 @@ mod tests {
             (R::FirstAccountPresent, K::FirstAccountPresent),
             (R::NotSetUp, K::NotSetUp),
             (R::UnreadableBackup, K::UnreadableBackup),
+            (R::WrittenByLaterVersion, K::WrittenByLaterVersion),
             (R::FlowInProgress, K::FlowInProgress),
             (R::Recovering, K::Recovering),
             (R::HomeserverCopyMissing, K::HomeserverCopyMissing),
@@ -1739,10 +1747,6 @@ mod tests {
             (
                 KeyRecoveryStop::SurveyChanged,
                 KeyRecoveryStopKind::SurveyChanged,
-            ),
-            (
-                KeyRecoveryStop::UnknownMembers,
-                KeyRecoveryStopKind::UnknownMembers,
             ),
         ] {
             check_refusal(

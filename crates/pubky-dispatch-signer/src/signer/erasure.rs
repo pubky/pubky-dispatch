@@ -98,10 +98,12 @@ impl Signer {
     pub async fn close_account(&mut self, _confirmed: UserConfirmed) -> Result<()> {
         // An account that answers the notice lets the erasure through (Dispatch wire 7.3, Table
         // 2), and its `GET /apps` answers the notice too: the erasure starts on the checks
-        // before that read, and its first step checks the other copies and the gate
-        // ([`Signer::still_erasing`]) before anything is deleted or sent.
+        // before that read and on the other copies, which its first step checks again with the
+        // gate ([`Signer::still_erasing`]) before anything is deleted or sent.
         match self.ready().await {
-            Err(SignerError::Dispatch(error)) if answers_the_notice(&error) => {}
+            Err(SignerError::Dispatch(error)) if answers_the_notice(&error) => {
+                self.copies_before_bound_erasure().await?;
+            }
             ready => ready?,
         }
         let flow = Flow::Erase {
