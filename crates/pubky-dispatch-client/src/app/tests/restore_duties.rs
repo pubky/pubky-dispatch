@@ -9,7 +9,7 @@ use super::*;
 use crate::app::events::{CertificateRefusal, ClaimAttempt, Duty, KeptRefusal};
 use crate::app::records::DeleteBase;
 use crate::app::state::key;
-use crate::app::{AppBackup, AppError, AppEvent, ParkReason};
+use crate::app::{Alarm, AppBackup, AppError, AppEvent, ParkReason};
 
 /// One duty event of every kind a backup carries.
 fn carried_duties() -> Vec<Duty> {
@@ -138,6 +138,10 @@ fn carried_duties() -> Vec<Duty> {
             protocol: "sample".into(),
             msg_ids: vec!["held-a".into(), "held-b".into()],
         },
+        Duty::AlarmEnded {
+            alarm: Alarm::Equivocation { version: 2 },
+            generation: 2,
+        },
         Duty::RegisteredElsewhere {
             n: 1,
             at_ms: Some(2),
@@ -177,7 +181,8 @@ fn kind(duty: &Duty) -> u8 {
         Duty::RecordEditsHeld { .. } => 24,
         Duty::MessagesHeldAtRestore { .. } => 25,
         Duty::RecordBaseUnread { .. } => 26,
-        Duty::RegisteredElsewhere { .. } => 27,
+        Duty::AlarmEnded { .. } => 27,
+        Duty::RegisteredElsewhere { .. } => 28,
     }
 }
 
@@ -188,7 +193,7 @@ fn test_restore_duties_lists_place_every_kind() {
         .chain(own_duties().iter())
         .map(kind)
         .collect();
-    let every: std::collections::BTreeSet<u8> = (0..=27).filter(|n| *n != 6).collect();
+    let every: std::collections::BTreeSet<u8> = (0..=28).filter(|n| *n != 6).collect();
     assert_eq!(placed, every);
 }
 
