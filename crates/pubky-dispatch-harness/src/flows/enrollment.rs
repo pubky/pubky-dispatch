@@ -150,6 +150,8 @@ pub(crate) fn status(signer: &Signer) -> Result<serde_json::Value, Box<dyn std::
 mod changed_creation;
 #[cfg(test)]
 mod first_answer;
+#[cfg(test)]
+mod unfinished_setup;
 
 #[cfg(test)]
 mod tests {

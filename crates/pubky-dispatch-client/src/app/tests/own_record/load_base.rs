@@ -247,7 +247,7 @@ async fn test_own_record_load_that_resumes_a_restores_first_read_keeps_the_resto
     // change is refused until a read, and makes no directory read of its own.
     let w = World::new();
     let store = Arc::new(MemoryStore::new());
-    let app = joined(&w, &store).await;
+    let mut app = joined(&w, &store).await;
     let id = app.app_id();
     let backup = app.backup().await.unwrap();
     drop(app);

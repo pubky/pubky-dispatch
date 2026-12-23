@@ -16,7 +16,8 @@ use serde_json::Map;
 
 use super::*;
 use crate::app::{
-    AppError, AppEvent, LeaveMode, PUBLISHED_CHECK_MS, Publication, Refusal, UserConfirmed,
+    AppError, AppEvent, LeaveMode, LeaveReport, PUBLISHED_CHECK_MS, Publication, Refusal,
+    UserConfirmed,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
@@ -1483,53 +1484,6 @@ async fn test_own_record_later_publication_is_checked_for_the_accepted_record() 
     assert_eq!(w.published(app.app_id()), Some(bytes_of(later.signed())));
 }
 
-/// A key of the app's own that no device of it made is registered: a compromise.
-fn register_foreign_key(w: &World, app: &App) {
-    use pubky_dispatch_core::keys::ReceiveKey;
-    use pubky_dispatch_core::records::{ReceiveKeyBody, ReceiveKeyRecord};
-    let foreign = ReceiveKey::from_secret(1, [42; 32]);
-    let record = ReceiveKeyRecord::sign(
-        &app_keys("wallet"),
-        app.cert(),
-        ReceiveKeyBody::new(app.cert(), &foreign),
-    )
-    .unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::ReceiveKeyPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
-}
-
-/// Dispatch spec 3.6, 12.3: on a compromise a publishing app leaves at once. Its Homeserver
-/// down, the delete fails, and the app leaves at the Dispatch all the same, in the read that
-/// raised the alarm, and publishes nothing after.
-#[tokio::test]
-async fn test_own_record_compromise_leave_goes_with_the_homeserver_down() {
-    use crate::app::Alarm;
-    let w = World::new();
-    let mut app = w.join_publishing("wallet").await;
-    let id = app.app_id();
-    register_foreign_key(&w, &app);
-    w.homeserver.set_down(true);
-    let error = app.receive(None).await.unwrap_err();
-    assert!(
-        matches!(error, AppError::Alarm(Alarm::Compromise { n: 1, .. })),
-        "{error:?}"
-    );
-    assert!(
-        w.dispatch.app(&id).departed,
-        "the leave waited on the delete"
-    );
-    let writes = w.record_writes(id);
-    w.homeserver.set_down(false);
-    app.receive(None).await.unwrap_err();
-    assert_eq!(w.record_writes(id), writes);
-}
-
 /// An immediate leave goes on when the delete fails, reporting it; a two-step leave waits
 /// for the delete, and calls `leave` once it is made (Dispatch spec 12.3).
 #[tokio::test]
@@ -1560,6 +1514,161 @@ async fn test_own_record_only_a_two_step_leave_waits_for_the_delete() {
             .iter()
             .any(|e| matches!(e, AppEvent::RecordPublishFailed { .. }))
     );
+}
+
+/// The wallet left behind: a copy restored elsewhere took the renewed certificate, registered
+/// a key and published its record under it. The left one's App ID, when its certificate
+/// expires, and what the other copy published.
+async fn left_behind_a_renewal(w: &World) -> ([u8; 16], u64, Vec<u8>) {
+    let mut old = w.join_publishing("wallet").await;
+    let me = old.app_id();
+    old.receive(None).await.unwrap();
+    let expires = old.cert().expires_at();
+    let backup = old.backup().await.unwrap();
+    w.clock.advance_ms(200 * 24 * 3_600_000);
+    super::flows::renew_listed(w, &old);
+    drop(old);
+    let mut other = restored_publishing(w, &backup).await;
+    for _ in 0..2 {
+        other.receive(None).await.unwrap();
+    }
+    other.rotate().await.unwrap();
+    assert!(other.cert().expires_at() > expires);
+    let published = w.published(me).unwrap();
+    assert_eq!(published, bytes_of(other.record()));
+    (me, expires, published)
+}
+
+/// Dispatch spec 3.6, 12.3: a copy left behind learns of its pause from the leave itself, and
+/// the next immediate leave ends on its device: neither the other copy's app nor its record
+/// is touched.
+#[tokio::test]
+async fn test_own_record_leave_of_a_paused_app_ends_on_its_device() {
+    let w = World::new();
+    let (me, expires, published) = left_behind_a_renewal(&w).await;
+    // The service judges the renewed certificate it holds, not the one this copy still has.
+    w.clock.set_ms(expires + 1);
+    let transport = w.dispatch.transport();
+    let env = w
+        .signer
+        .env_with(w.store.clone() as Arc<dyn StateStore>, transport.clone());
+    let mut app = App::load(env, w.protocol.clone(), publishing(), me)
+        .await
+        .unwrap();
+    let now = LeaveMode::Immediate(UserConfirmed::new());
+    for mode in [now, LeaveMode::TwoStep] {
+        let refused = app.leave(mode).await;
+        assert_eq!(refused, Err(AppError::Refused(Refusal::Paused)));
+    }
+    let requests = transport.requests().len();
+    assert_eq!(app.leave(now).await.unwrap(), LeaveReport::Done);
+    assert_eq!(transport.requests().len(), requests);
+    assert!(app.receive_key_numbers().is_empty());
+    assert_eq!(app.finish_leave().await.unwrap(), LeaveReport::Done);
+    drop(app);
+    let loaded = App::load(w.env(), w.protocol.clone(), publishing(), me).await;
+    assert!(matches!(
+        loaded.map(|_| ()),
+        Err(AppError::Refused(Refusal::Left))
+    ));
+    assert!(!w.dispatch.app(&me).departed);
+    assert_eq!(w.published(me), Some(published));
+}
+
+/// Dispatch spec 12.3: a service that shows the app no entry and refuses its leave, for an
+/// expired certificate or because it isn't current, doesn't keep it from leaving, with
+/// either mode. A record under a certificate that isn't its own stays.
+#[tokio::test]
+async fn test_own_record_leave_the_service_refuses_keeps_another_copys_record() {
+    let now = LeaveMode::Immediate(UserConfirmed::new());
+    for code in [ErrorCode::CertExpired, ErrorCode::NotCurrent] {
+        for mode in [now, LeaveMode::TwoStep] {
+            let w = World::new();
+            let (me, _, published) = left_behind_a_renewal(&w).await;
+            let mut app = w.load_publishing_on(w.store.clone(), me).await;
+            for path in ["directory", "leave"] {
+                w.dispatch.fail_next(Fault::Error {
+                    path: path.into(),
+                    code,
+                    current: json!(null),
+                });
+            }
+            let report = app.leave(mode).await.unwrap();
+            if mode == LeaveMode::TwoStep {
+                assert_eq!(report, LeaveReport::AwaitingRemoval);
+                // The removal may never come: an immediate leave ends the wait.
+                assert_eq!(app.leave(now).await.unwrap(), LeaveReport::Done);
+            }
+            assert!(app.receive_key_numbers().is_empty(), "{code:?} {mode:?}");
+            assert_eq!(w.published(me), Some(published));
+        }
+    }
+}
+
+/// An app that is the only copy deletes its record and its keys, also with an expired
+/// certificate, which the service refuses the leave for.
+#[tokio::test]
+async fn test_own_record_leave_with_an_expired_certificate_deletes_the_own_record() {
+    let w = World::new();
+    let app = w.join_publishing("wallet").await;
+    let me = app.app_id();
+    w.clock.set_ms(app.cert().expires_at() + 1);
+    drop(app);
+    let mut app = w.load_publishing_on(w.store.clone(), me).await;
+    let report = app
+        .leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    assert_eq!(report, LeaveReport::Done);
+    assert_eq!(w.published(me), None);
+    assert!(app.receive_key_numbers().is_empty());
+}
+
+/// Dispatch spec 4.2: after a load, a copy whose service shows it no entry of its own, for
+/// its expired certificate or because it isn't current, writes no record back.
+#[tokio::test]
+async fn test_own_record_not_written_back_while_the_app_is_not_shown_current() {
+    for code in [ErrorCode::CertExpired, ErrorCode::NotCurrent] {
+        let w = World::new();
+        let mut app = w.join_publishing("wallet").await;
+        let me = app.app_id();
+        app.receive(None).await.unwrap();
+        drop(app);
+        w.homeserver.remove(w.alice.public(), &app_record_path(&me));
+        let writes = w.record_writes(me);
+        let mut app = w.load_publishing_on(w.store.clone(), me).await;
+        w.dispatch.fail_next(Fault::Error {
+            path: "directory".into(),
+            code,
+            current: json!(null),
+        });
+        let outcome = app.publish_owed(true, false).await.unwrap();
+        assert_eq!(outcome, Publication::AwaitingRead, "{code:?}");
+        assert_eq!(w.record_writes(me), writes);
+        // It stays owed, and goes once the service shows the app.
+        app.receive(None).await.unwrap();
+        assert_eq!(w.published(me), Some(bytes_of(app.record())));
+    }
+}
+
+/// Dispatch spec 3.6, 4.2: a copy under a renewed certificate the app doesn't hold is never
+/// written over, however old it says it is.
+#[tokio::test]
+async fn test_own_record_under_a_renewed_certificate_is_never_written_over() {
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let keys = app_keys("wallet");
+    let renewed = cert_for(&w.alice, &keys, w.clock.now_ms(), &["sample-a"]);
+    let at = record_of(&app).updated_at() - 1;
+    let body = AppRecordBody::new(&renewed, w.protocol.accepts(&renewed), at);
+    let other = bytes_of(AppRecord::sign(&keys, body).unwrap().signed());
+    w.homeserver.put(
+        w.alice.public(),
+        &app_record_path(&app.app_id()),
+        other.clone(),
+    );
+    assert_eq!(app.publish_record().await.unwrap(), Publication::Superseded);
+    assert_eq!(w.published(app.app_id()), Some(other));
 }
 
 /// The wallet restored on a store of its own from `backup`.
@@ -1710,7 +1819,7 @@ async fn test_own_record_restore_never_publishes_a_record_never_delivered() {
 #[tokio::test]
 async fn test_own_record_restore_without_an_accepted_record_publishes_once_the_dispatch_shows_it() {
     let w = World::new();
-    let app = w.join_publishing("wallet").await;
+    let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
     let mut backup = serde_json::to_value(app.backup().await.unwrap()).unwrap();
     backup.as_object_mut().unwrap().remove("accepted").unwrap();
@@ -1735,7 +1844,7 @@ async fn test_own_record_restore_without_an_accepted_record_publishes_once_the_d
 #[tokio::test]
 async fn test_own_record_restore_publishing_needs_a_writer() {
     let w = World::new();
-    let app = w.join_publishing("wallet").await;
+    let mut app = w.join_publishing("wallet").await;
     let backup = app.backup().await.unwrap();
     drop(app);
     let env = AppEnv {
@@ -2066,33 +2175,6 @@ async fn test_own_record_immediate_leave_after_a_failed_two_step_one_goes_ahead(
         app.take_events()
             .iter()
             .any(|e| matches!(e, AppEvent::RecordPublishFailed { .. }))
-    );
-}
-
-/// Dispatch spec 3.6, 12.3: a leave after a compromise goes without the delete, also a
-/// two-step one asked for once the compromise's own leave failed.
-#[tokio::test]
-async fn test_own_record_two_step_leave_after_a_compromise_goes_without_the_delete() {
-    use crate::app::Alarm;
-    let w = World::new();
-    let mut app = w.join_publishing("wallet").await;
-    let id = app.app_id();
-    register_foreign_key(&w, &app);
-    w.homeserver.set_down(true);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/leave".into(),
-        after: 0,
-    });
-    let error = app.receive(None).await.unwrap_err();
-    assert!(
-        matches!(error, AppError::Alarm(Alarm::Compromise { n: 1, .. })),
-        "{error:?}"
-    );
-    assert!(!w.dispatch.app(&id).departed);
-    let outcome = app.leave(LeaveMode::TwoStep).await;
-    assert!(
-        w.dispatch.app(&id).departed,
-        "the leave waited on the delete: {outcome:?}"
     );
 }
 
@@ -3260,6 +3342,7 @@ async fn test_take_listed_renewal_removal_with_an_epoch_rise_stops_the_read() {
         });
         body.data_epoch += 1;
     });
+    w.dispatch.lock().directory_to_removed = true;
     // The key fetch the epoch rise makes fails, after the look took the document.
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/keys".into(),

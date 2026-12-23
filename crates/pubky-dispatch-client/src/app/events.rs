@@ -1,5 +1,6 @@
 //! What the app tells its host: [`AppEvent`]s, collected in each call's report. Alarms
-//! (Dispatch spec 3.6, 4.3, 10.1) are also kept in the store until the user resolves them.
+//! (Dispatch spec 3.6, 4.3, 10.1) are also kept in the store until they end
+//! ([`super::Alarm`]).
 //!
 //! Events carry facts, never wording, and never message content: a host words them.
 //!
@@ -15,7 +16,7 @@
 //! shared record a view first shows divergent after a provider loss (Dispatch spec 12.6); a
 //! renewed certificate the app's protocols can't run with, not taken (Dispatch spec 3.2); the
 //! account taken as erased (Dispatch spec 12.7); a recovery notice raised or cleared (Dispatch
-//! spec 12.6); what a restore in place left behind; the messages a restore holds for their
+//! spec 12.6); an alarm ended (Dispatch spec 10.1); what a restore in place left behind; the messages a restore holds for their
 //! protocol to release or withdraw (Dispatch spec 12.4); and restored lists not yet verified,
 //! or left out of a backup, at a restore and at a provider loss (Dispatch spec 7, 12.4,
 //! 12.6). Each carries a stable [`EventId`] and is kept in the
@@ -225,6 +226,18 @@ pub enum AppEvent {
     },
     /// An alarm stopped the app.
     Alarm(Alarm),
+    /// The alarm that stopped the app ended: the app follows a later generation, which its
+    /// newest `identity.json` names (Dispatch spec 10.1). Told to every protocol, in the
+    /// commit that ends it, so one that paused for the alarm goes on.
+    #[non_exhaustive]
+    AlarmEnded {
+        /// The durable host event.
+        id: EventId,
+        /// The alarm that ended.
+        alarm: Alarm,
+        /// The generation the app follows now.
+        generation: u64,
+    },
     /// A message passed every check and its effect was committed with the cursor move.
     MessageReceived {
         /// The original verified feed observation for this delivery (Dispatch wire 7.5).
@@ -513,11 +526,21 @@ pub enum AppEvent {
         /// The registration's `n`.
         n: u64,
     },
-    /// After a restore, a registration the app can't account for: the user is asked
-    /// whether the app ran on this device after the backup (Dispatch spec 12.4).
-    RestoreQuestion {
-        /// The registrations' numbers.
-        n: Vec<u64>,
+    /// Another copy of the app registered a receive key (Dispatch spec 3.6). The app
+    /// can't tell the user's other device from someone else holding a copy of its state, so
+    /// the host tells the user that another device uses this app, and that they can remove
+    /// the app in their signer if that wasn't them. It asks nothing.
+    ///
+    /// Told once when it pauses this copy ([`super::App::pause`]), and once after a restore
+    /// that found registrations made after its backup, which goes on.
+    RegisteredElsewhere {
+        /// The event's ID, acknowledged with [`super::App::ack_events`].
+        id: EventId,
+        /// The key's `n`: after a restore, that of the first one.
+        n: u64,
+        /// The service time the registration was accepted at, from which the user can have
+        /// the signer distrust the app; `None` when the app didn't read its feed item.
+        at_ms: Option<u64>,
     },
     /// Entries stored locally wait for scope keys the app doesn't hold yet
     /// ([`ParkReason::AwaitingKey`], Dispatch spec 3.5, 8.2): the data epochs they wait for,
@@ -663,9 +686,9 @@ pub enum AppEvent {
     },
     /// The Dispatch holds the app's record and its Homeserver write failed: it stays owed,
     /// and goes again at the next read or with the next change (Dispatch spec 4.2). Or the
-    /// delete of an immediate leave, or of a leave after a compromise, failed: the app left
-    /// all the same, and the record stays on the Homeserver until the signer's clean-up
-    /// deletes it (Dispatch spec 12.2 step 4, 12.3).
+    /// delete of an immediate leave failed: the app left all the same, and the record stays
+    /// on the Homeserver until the signer's clean-up deletes it (Dispatch spec 12.2 step 4,
+    /// 12.3).
     RecordPublishFailed {
         /// Why the write failed.
         error: String,
@@ -1271,6 +1294,7 @@ impl AppEvent {
             Self::Parked { id, .. } => *id,
             Self::RecoveryRequired { id, .. }
             | Self::RecoveryNoticeCleared { id, .. }
+            | Self::AlarmEnded { id, .. }
             | Self::EffectRefused { id, .. }
             | Self::EffectUncertain { id, .. }
             | Self::ReleasedDuplicate { id, .. }
@@ -1282,6 +1306,7 @@ impl AppEvent {
             | Self::MessageUndelivered { id, .. }
             | Self::DeliveryUnknown { id, .. }
             | Self::MessagesHeldAtRestore { id, .. }
+            | Self::RegisteredElsewhere { id, .. }
             | Self::RecordJobDropped { id, .. }
             | Self::PutBackWaits { id, .. }
             | Self::PutBackRefused { id, .. }
@@ -1495,6 +1520,10 @@ pub(crate) enum Duty {
     RecoveryNoticeCleared {
         generation: u64,
     },
+    AlarmEnded {
+        alarm: Alarm,
+        generation: u64,
+    },
     Parked {
         seq: u64,
         stored_id: u64,
@@ -1563,6 +1592,11 @@ pub(crate) enum Duty {
     },
     DeliveryUnknown {
         msg_id: String,
+    },
+    RegisteredElsewhere {
+        n: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<u64>,
     },
     MessagesHeldAtRestore {
         /// The protocol told, so no two protocols' events read alike.
@@ -1716,6 +1750,11 @@ impl Duty {
             Self::RecoveryNoticeCleared { generation } => {
                 AppEvent::RecoveryNoticeCleared { id, generation }
             }
+            Self::AlarmEnded { alarm, generation } => AppEvent::AlarmEnded {
+                id,
+                alarm,
+                generation,
+            },
             Self::Parked {
                 seq,
                 stored_id,
@@ -1812,6 +1851,9 @@ impl Duty {
                 AppEvent::MessageUndelivered { id, msg_id, resend }
             }
             Self::DeliveryUnknown { msg_id } => AppEvent::DeliveryUnknown { id, msg_id },
+            Self::RegisteredElsewhere { n, at_ms } => {
+                AppEvent::RegisteredElsewhere { id, n, at_ms }
+            }
             Self::MessagesHeldAtRestore { msg_ids, .. } => {
                 AppEvent::MessagesHeldAtRestore { id, msg_ids }
             }

@@ -275,6 +275,7 @@ impl App {
 
     /// Ask the signer for a full bundle, once until one arrives (Dispatch spec 3.5).
     async fn request_full_bundle(&mut self) -> Result<(), AppError> {
+        self.check_own_key().await?;
         let result = self.client.request_full_bundle().await;
         let requested = self.take(result).await?;
         self.state.bundle.full_requested_ms = Some(requested);

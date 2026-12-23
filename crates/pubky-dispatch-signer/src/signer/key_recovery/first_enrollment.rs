@@ -7,8 +7,8 @@ use super::{
     UserConfirmed, gate, marks_of,
 };
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
-use crate::signer::answers_binding;
 use crate::signer::role::check_own;
+use crate::signer::{answers_binding, observed_key};
 use crate::state::{Flow, SignerState};
 
 /// The current account and recovery the holder can choose on the installation that still
@@ -119,7 +119,7 @@ impl Signer {
         if original.hash() != shown.original {
             return Err(Refusal::FirstEnrollmentUnavailable.into());
         }
-        match Box::pin(self.enroll(origin, original.signed(), original.body().policy)).await {
+        match Box::pin(self.enroll(&original, observed_key(&original)?)).await {
             Ok(()) => return Box::pin(self.resume()).await,
             Err(SignerError::Dispatch(error)) if answers_binding(&error, "changed") => {
                 self.keep_first_enrollment_held().await?;
