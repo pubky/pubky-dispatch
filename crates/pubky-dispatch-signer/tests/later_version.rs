@@ -15,19 +15,22 @@ mod relay;
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{KeyValue, MemoryStore};
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault};
 use pubky_dispatch_core::envelope::{Recipient, seal_framed};
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::labels::sig;
+use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
-    ACCOUNT_OBSERVATION_VALIDITY_MS, AppCert, IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH,
-    SignerBackup, SignerHandover,
+    ACCOUNT_OBSERVATION_VALIDITY_MS, AppCert, AppRecord, AppRecordBody, DEFAULT_CERT_LIFETIME_MS,
+    IDENTITY_PATH, IdentityDoc, Limits, RenewedCert, SIGNER_BACKUP_PATH, SignerBackup,
+    SignerHandover, SignerRecords,
 };
 use pubky_dispatch_signer::state::SCHEMA_VERSION;
 use pubky_dispatch_signer::{
-    KeyRecoveryConfirmed, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal, Signer,
-    SignerError, SignerStatus, UserAction, UserConfirmed,
+    Alert, CertChange, KeyRecoveryConfirmed, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal,
+    RenewalSkip, Signer, SignerError, SignerStatus, UserAction, UserConfirmed,
 };
 use serde_json::{Value, json};
 
@@ -720,4 +723,266 @@ async fn test_later_version_backup_stops_the_renewal_of_a_provider_loss() {
     world.homeserver.set(SIGNER_BACKUP_PATH, readable);
     signer.resume().await.unwrap();
     assert_eq!(signer.status(), SignerStatus::Signing);
+}
+
+/// The Dispatch permission a later version of the signer gave.
+const LATER_PERMISSION: &str = "claims.admin";
+
+/// An app with a certificate a later version of the signer issued, beside an ordinary one.
+struct LaterCert {
+    signer: Signer,
+    store: Arc<MemoryStore>,
+    /// The app whose certificate names [`LATER_PERMISSION`].
+    app: App,
+    /// That certificate, listed, delivered with the app's record and in the backup.
+    cert: AppCert,
+    /// The other app.
+    other: App,
+}
+
+/// Two apps joined, then the first one renewed by a later version of this signer, on the same
+/// records: its certificate also names [`LATER_PERMISSION`]. The app has taken it.
+async fn later_certificate(world: &World) -> LaterCert {
+    let (mut signer, store) = world.enrolled().await;
+    let (app, old) = joined(world, &mut signer, 3).await;
+    let (other, other_cert) = joined(world, &mut signer, 23).await;
+    drop(signer);
+    world.clock.advance_ms(60_000);
+    let now = world.clock.now_ms();
+
+    let mut body = old.body().clone();
+    body.permissions.push(LATER_PERMISSION.into());
+    body.issued_at = now;
+    body.expires_at = now + DEFAULT_CERT_LIFETIME_MS;
+    let signed = world
+        .key
+        .sign_doc(sig::APP_CERT, &[], body.to_json().unwrap());
+    let cert = AppCert::verify(&signed, &world.key.public()).unwrap();
+    world
+        .dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: cert.app_id(),
+            cert: signed.clone(),
+        })
+        .unwrap();
+    let listed = world.dispatch.identity_doc().unwrap();
+    let mut body = listed.body().clone();
+    body.version += 1;
+    body.apps
+        .iter_mut()
+        .find(|entry| entry.app_id == cert.app_id())
+        .unwrap()
+        .cert = cert.hash();
+    body.renewed.push(RenewedCert {
+        app_id: cert.app_id(),
+        cert: old.hash(),
+        until: None,
+    });
+    let doc = IdentityDoc::sign(&world.key, body).unwrap();
+    world.dispatch.deliver_identity(&doc).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(doc.signed()).unwrap());
+    let record = AppRecord::sign(&app.keys, AppRecordBody::new(&cert, Vec::new(), now)).unwrap();
+    world
+        .dispatch
+        .app_op(
+            &app.keys,
+            OpKind::AppPut {
+                record: record.signed().clone(),
+            },
+        )
+        .unwrap();
+    publish_record(world, &app, &cert);
+
+    hold_as_own(world, &store, &doc, Some(listed.hash()));
+    let records = change(&snapshot(world, &store), b"state", |state| {
+        let certs = state["certs"].as_array_mut().unwrap();
+        certs.push(serde_json::to_value(&signed).unwrap());
+    });
+    replace(world, &store, &records);
+    let records = SignerRecords::new(
+        world.key.clone(),
+        doc.clone(),
+        world.backup().account_created(),
+        &[],
+        &[old, cert.clone(), other_cert],
+        Limits::default(),
+        &[],
+        Some(listed.hash()),
+    )
+    .unwrap();
+    let backup = SignerBackup::seal(&world.key, &records).unwrap();
+    world
+        .homeserver
+        .set(SIGNER_BACKUP_PATH, serde_json::to_vec(&backup).unwrap());
+
+    let mut signer = Signer::open(world.env(store.clone()), world.keyring())
+        .await
+        .unwrap();
+    // Everything but a renewal of that app goes on: this closes the renewal the app took.
+    signer.run_due().await.unwrap();
+    LaterCert {
+        signer,
+        store,
+        app,
+        cert,
+        other,
+    }
+}
+
+/// `signer` holds `cert` as it was signed, lists it, and keeps it in its backup.
+fn assert_carried(world: &World, signer: &Signer, cert: &AppCert) {
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(doc.listed_cert(&cert.app_id()), Some(cert.hash()));
+    for certs in [
+        signer.certificates().unwrap(),
+        world.backup().certs().to_vec(),
+    ] {
+        let held = certs.iter().find(|held| held.hash() == cert.hash());
+        assert_eq!(held.unwrap().signed(), cert.signed());
+    }
+}
+
+/// Every renewal of `app`, extended, reduced or asked for by the app again, is refused, with
+/// nothing sent or written.
+async fn assert_renewals_refused(world: &World, signer: &mut Signer, app: &App) {
+    let id = app.keys.app_id_bytes();
+    let before = held(world);
+    let doc = signer.identity_doc().unwrap().unwrap();
+    for change in [
+        CertChange::default(),
+        CertChange {
+            scopes: Some(vec!["notes".into()]),
+            expires_at: None,
+        },
+        CertChange {
+            scopes: None,
+            expires_at: Some(world.clock.now_ms() + 86_400_000),
+        },
+    ] {
+        let refused = signer.renew(id, change.clone()).await;
+        assert_eq!(refused.unwrap_err(), REFUSED, "{change:?}");
+    }
+    let refused = signer.review(&app.request, &app.auth);
+    assert_eq!(refused.unwrap_err(), REFUSED);
+    assert_eq!(held(world), before);
+    assert_eq!(signer.identity_doc().unwrap().unwrap(), doc);
+}
+
+#[tokio::test]
+async fn test_later_version_permission_holds_back_the_renewal_of_its_app_only() {
+    let world = World::new();
+    let LaterCert {
+        mut signer,
+        store: _store,
+        app,
+        cert,
+        other,
+    } = later_certificate(&world).await;
+    let (id, other_id) = (app.keys.app_id_bytes(), other.keys.app_id_bytes());
+    assert_carried(&world, &signer, &cert);
+    assert_renewals_refused(&world, &mut signer, &app).await;
+
+    // Past half its lifetime the run leaves it as it is and says so, and renews the other.
+    world
+        .clock
+        .advance_ms(DEFAULT_CERT_LIFETIME_MS / 2 + 86_400_000);
+    let listed = signer
+        .identity_doc()
+        .unwrap()
+        .unwrap()
+        .listed_cert(&other_id);
+    signer.run_due().await.unwrap();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_ne!(doc.listed_cert(&other_id), listed);
+    assert_carried(&world, &signer, &cert);
+    let skipped = Alert::RenewalSkipped {
+        app_id: id,
+        reason: RenewalSkip::WrittenByLaterVersion {
+            permissions: vec![LATER_PERMISSION.into()],
+        },
+    };
+    assert!(signer.alerts().contains(&skipped), "{:?}", signer.alerts());
+
+    // Reducing the other app rotates, and this one gets the new keys for its certificate.
+    let reduced = signer
+        .renew(
+            other_id,
+            CertChange {
+                scopes: Some(vec!["notes".into()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reduced.data_epoch(), doc.data_epoch() + 1);
+    let parts = world.dispatch.bundle_parts_of(&id);
+    assert!(
+        parts
+            .iter()
+            .any(|part| part.last_epoch == reduced.data_epoch())
+    );
+    assert_carried(&world, &signer, &cert);
+
+    // The user can still remove it.
+    let removed = signer.revoke(id, None, confirmed()).await.unwrap();
+    assert_eq!(removed.listed_cert(&id), None);
+}
+
+#[tokio::test]
+async fn test_later_version_permission_is_carried_through_every_restore() {
+    for backup in ["current", "missing"] {
+        let world = World::new();
+        let LaterCert {
+            signer,
+            store: _store,
+            app,
+            cert,
+            other: _other,
+        } = later_certificate(&world).await;
+        drop(signer);
+        let store = empty();
+        let confirmed: pubky_dispatch_signer::RestoreConfirmed = if backup == "missing" {
+            // The key alone: the certificate comes from the app's own record.
+            let files = &world.homeserver.files;
+            files.lock().unwrap().remove(SIGNER_BACKUP_PATH);
+            let shown = Signer::survey_key_recovery_new(world.env(store.clone()), world.keyring())
+                .await
+                .unwrap();
+            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]).into()
+        } else {
+            confirmed().into()
+        };
+        let mut signer = Signer::restore_new(world.env(store), world.keyring(), confirmed)
+            .await
+            .unwrap();
+        assert_carried(&world, &signer, &cert);
+        assert_renewals_refused(&world, &mut signer, &app).await;
+    }
+}
+
+#[tokio::test]
+async fn test_later_version_permission_is_carried_through_a_hand_over() {
+    let world = World::new();
+    let LaterCert {
+        signer: mut old,
+        store: _store,
+        app,
+        cert,
+        other: _other,
+    } = later_certificate(&world).await;
+    old.hand_over_to(cert.app_id(), confirmed()).await.unwrap();
+    let target = ReceivingApp {
+        keys: app.keys.clone(),
+        cert: cert.clone(),
+        origin: DISPATCH_ORIGIN.to_owned(),
+        service_key: world.dispatch.service_key(),
+    };
+    let vault = Arc::new(Vault(Mutex::new(None)));
+    let mut new = Signer::receive_hand_over(world.env(empty()), &target, vault)
+        .await
+        .unwrap();
+    assert_carried(&world, &new, &cert);
+    assert_renewals_refused(&world, &mut new, &app).await;
 }

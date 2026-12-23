@@ -48,6 +48,12 @@ pub enum RenewalSkipFacts {
         /// The permissions a renewal would give it now (Dispatch spec 3.2).
         now: Vec<String>,
     },
+    /// A later version of the signer issued the certificate, with Dispatch permissions this one
+    /// doesn't know: the user updates the app (Dispatch spec 12.8, Dispatch wire 3.1).
+    WrittenByLaterVersion {
+        /// Those permissions, as the certificate names them (Dispatch wire 3.1).
+        permissions: Vec<String>,
+    },
     /// The certificate's scopes now fail a scope rule (Dispatch spec 3.2).
     ScopesRefused {
         /// The protocol whose rule refused them, or `None` for the Dispatch's own scope rule
@@ -75,6 +81,9 @@ impl From<&RenewalSkip> for RenewalSkipFacts {
             RenewalSkip::PermissionsChanged { held, now } => Self::PermissionsChanged {
                 held: held.clone(),
                 now: now.clone(),
+            },
+            RenewalSkip::WrittenByLaterVersion { permissions } => Self::WrittenByLaterVersion {
+                permissions: permissions.clone(),
             },
             RenewalSkip::ScopesRefused { protocol, reason } => Self::ScopesRefused {
                 protocol: protocol.clone(),
@@ -865,6 +874,14 @@ mod tests {
                 F::PermissionsChanged {
                     held: vec!["read".into()],
                     now: vec!["write".into()],
+                },
+            ),
+            (
+                R::WrittenByLaterVersion {
+                    permissions: vec!["claims.admin".into()],
+                },
+                F::WrittenByLaterVersion {
+                    permissions: vec!["claims.admin".into()],
                 },
             ),
             (

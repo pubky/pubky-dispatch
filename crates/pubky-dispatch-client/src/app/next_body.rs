@@ -228,8 +228,8 @@ impl CertBody {
                 dropped.push(name);
             }
         }
-        let covers = old.scopes().iter().all(|s| holds(cert.scopes(), s))
-            && old.permissions().iter().all(|p| cert.has_permission(*p));
+        let covers =
+            old.scopes().iter().all(|s| holds(cert.scopes(), s)) && cert.covers_permissions(&old);
         for (name, member) in carried {
             if !protocols.contains(&name) {
                 if covers {
@@ -266,4 +266,58 @@ fn sign(
     body.expires_at = expires_at;
     check_json(&body.to_json()?)?;
     AppRecord::sign(keys, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pubky_dispatch_core::keys::IdentityKey;
+    use pubky_dispatch_core::labels::sig;
+    use pubky_dispatch_core::records::AppCertBody;
+
+    use super::*;
+    use crate::testing::{ProtocolSpec, TestProtocol};
+
+    /// A certificate naming `permissions`, as a later version of the signer may issue it.
+    fn cert(permissions: &[&str], issued_at: u64) -> AppCert {
+        let identity = IdentityKey::from_secret([1; 32]);
+        let keys = AppKeys::from_secrets([2; 32], [3; 32]);
+        let mut body = AppCertBody::new(
+            identity.public(),
+            keys.signing_public(),
+            keys.bundle_public(),
+            vec!["tasks".into(), "other".into()],
+            &[],
+            issued_at,
+            10_000,
+        );
+        body.permissions = permissions.iter().map(|name| (*name).to_owned()).collect();
+        let signed = identity.sign_doc(sig::APP_CERT, &[], body.to_json().unwrap());
+        AppCert::verify(&signed, &identity.public()).unwrap()
+    }
+
+    #[test]
+    fn test_judged_drops_an_unregistered_member_with_an_unknown_permission() {
+        let spec = ProtocolSpec {
+            name: "tasks".into(),
+            ..ProtocolSpec::default()
+        };
+        let protocols = ProtocolSet::new(vec![Arc::new(TestProtocol::new(spec))]).unwrap();
+        let old = cert(&["claims.read", "later.name"], 1_000);
+        for (permissions, kept) in [
+            (&["claims.read", "later.name"][..], true),
+            (&["later.name", "claims.read", "reply.add"][..], true),
+            (&["claims.read"][..], false),
+        ] {
+            let mut body = AppRecordBody::new(&old, Vec::new(), 1_000);
+            body.protocols.insert("other".into(), Map::new());
+            let held = NextBody(body, Box::new(old.clone()));
+            let new = cert(permissions, 2_000);
+            let asks = RecordExpiries::new();
+            let judging = CertBody::judged(held, &new, &protocols, &asks, |_| true);
+            assert_eq!(judging.body.0.protocols.contains_key("other"), kept);
+            assert_eq!(judging.dropped.is_empty(), kept, "{permissions:?}");
+        }
+    }
 }

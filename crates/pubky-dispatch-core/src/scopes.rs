@@ -8,6 +8,8 @@
 //! The Dispatch permissions are the Dispatch's own: a certificate lists them, and the Dispatch
 //! enforces exactly that list, never deriving permissions from scopes.
 
+use std::collections::BTreeSet;
+
 use crate::error::{Result, invalid};
 
 /// The most scopes one certificate holds (Dispatch wire 3.1, "Scope names").
@@ -179,28 +181,53 @@ impl std::fmt::Display for Permission {
     }
 }
 
-/// Read a certificate's `permissions`: only Dispatch permissions, each once, in the fixed order
-/// (Dispatch wire 3.1, "Dispatch permissions"). Any subset in that order is well formed, the empty
-/// list included.
+/// Read a certificate's `permissions` and return the Dispatch permissions it holds (Dispatch
+/// wire 3.1, "Dispatch permissions"): each name once, and the Dispatch permissions in the fixed
+/// order. Any subset in that order is well formed, the empty list included.
+///
+/// A name this version doesn't know, which a later version may define, is left out of the
+/// result: it grants nothing here. It may stand anywhere in the list, since its place in a
+/// later order can't be judged. [`check_issued_permissions`] is the rule for a list that is
+/// about to be signed.
 ///
 /// # Errors
 ///
-/// [`crate::Error::Invalid`] for a name that isn't a Dispatch permission, a name twice, or names
-/// out of the fixed order. Every reader refuses such a list, the Dispatch included.
+/// [`crate::Error::Invalid`] for a name twice, known or not, or Dispatch permissions out of the
+/// fixed order. Every reader refuses such a list, the Dispatch included. The message never
+/// repeats a name, which is the refused document's text.
 pub fn check_permissions(names: &[String]) -> Result<Vec<Permission>> {
-    let mut out: Vec<Permission> = Vec::with_capacity(names.len());
+    let mut out: Vec<Permission> = Vec::with_capacity(Permission::ALL.len());
+    let mut seen = BTreeSet::new();
     for name in names {
+        if !seen.insert(name.as_str()) {
+            return invalid("Dispatch wire 3.1: permissions: a name listed twice");
+        }
         let Some(permission) = Permission::from_name(name) else {
-            return invalid(
-                "Dispatch wire 3.1: permissions: a name that isn't a Dispatch permission",
-            );
+            continue;
         };
-        if out.last().is_some_and(|last| *last >= permission) {
-            return invalid("Dispatch wire 3.1: permissions: not each once in the fixed order");
+        if out.last().is_some_and(|last| *last > permission) {
+            return invalid("Dispatch wire 3.1: permissions: not in the fixed order");
         }
         out.push(permission);
     }
     Ok(out)
+}
+
+/// Check the `permissions` of a certificate about to be signed (Dispatch wire 3.1): as
+/// [`check_permissions`], and no name but the Dispatch permissions. A signer never issues a
+/// name it doesn't know.
+///
+/// # Errors
+///
+/// [`crate::Error::Invalid`] naming the part of the rule that failed.
+pub fn check_issued_permissions(names: &[String]) -> Result<Vec<Permission>> {
+    if names
+        .iter()
+        .any(|name| Permission::from_name(name).is_none())
+    {
+        return invalid("Dispatch wire 3.1: permissions: a name that isn't a Dispatch permission");
+    }
+    check_permissions(names)
 }
 
 /// The names of `permissions`, as a certificate lists them.
@@ -328,13 +355,51 @@ mod tests {
     #[test]
     fn test_check_permissions_refuses_malformed_lists() {
         for (names, rule) in [
-            (owned(&["claims.admin"]), "isn't a Dispatch permission"),
-            (owned(&["Claims.read"]), "isn't a Dispatch permission"),
-            (owned(&["claims.read", "claims.read"]), "fixed order"),
+            (owned(&["claims.read", "claims.read"]), "twice"),
+            (
+                owned(&["claims.read", "claims.write", "claims.read"]),
+                "twice",
+            ),
             (owned(&["reply.add", "claims.read"]), "fixed order"),
+            (owned(&["claims.admin", "claims.admin"]), "twice"),
+            (
+                owned(&["claims.admin", "claims.read", "claims.admin"]),
+                "twice",
+            ),
+            (
+                owned(&["reply.add", "claims.admin", "claims.read"]),
+                "fixed order",
+            ),
         ] {
+            for check in [check_permissions, check_issued_permissions] {
+                let error = check(&names).unwrap_err().to_string();
+                assert!(!error.contains("claims."), "never quotes a name: {error}");
+            }
             let error = check_permissions(&names).unwrap_err().to_string();
             assert!(error.contains(rule), "{names:?}: {error}");
         }
+    }
+
+    #[test]
+    fn test_check_permissions_ignores_unknown_names() {
+        use Permission::{ClaimsRead, ReplyAdd};
+        for (names, held) in [
+            (owned(&["claims.admin"]), vec![]),
+            (owned(&["Claims.read"]), vec![]),
+            (owned(&[""]), vec![]),
+            (
+                owned(&["zz", "claims.read", "claims.admin", "reply.add", "aa"]),
+                vec![ClaimsRead, ReplyAdd],
+            ),
+        ] {
+            assert_eq!(check_permissions(&names).unwrap(), held, "{names:?}");
+            let error = check_issued_permissions(&names).unwrap_err().to_string();
+            assert!(error.contains("isn't a Dispatch permission"), "{error}");
+        }
+        let known = owned(&["claims.read", "reply.add"]);
+        assert_eq!(
+            check_issued_permissions(&known).unwrap(),
+            [ClaimsRead, ReplyAdd]
+        );
     }
 }
