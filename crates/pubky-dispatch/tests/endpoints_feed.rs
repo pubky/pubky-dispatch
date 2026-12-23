@@ -1810,21 +1810,6 @@ async fn test_feed_live_mark_store_loss_refuses_cached_account() {
     assert!(header_text(&response, header::HEAD).is_none());
 }
 
-async fn until_account_lock_waits(replay: &Replay) {
-    let mut connection = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("connect");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory')")
-                .fetch_one(&mut connection).await.expect("waiting");
-            if waiting { break; }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.expect("request passed lookup and waits for identity lock");
-    connection.close().await.expect("close");
-}
-
 #[tokio::test]
 async fn test_feed_account_erased_again_uses_remaining_mark_verdict() {
     let Some(replay) = replay().await else { return };
@@ -1845,7 +1830,7 @@ async fn test_feed_account_erased_again_uses_remaining_mark_verdict() {
         ms(&revoke_time()),
     );
     let (answer, ()) = tokio::join!(Box::pin(replay.service.handle(request)), async {
-        until_account_lock_waits(&replay).await;
+        replay.db.until_waiting(1).await;
         replay
             .marks
             .record_erasure(&alice_id(), erased_at)
@@ -1922,7 +1907,7 @@ async fn test_feed_account_lost_between_lookup_and_lock_uses_mark() {
         ms(&revoke_time()),
     );
     let (answer, ()) = tokio::join!(Box::pin(replay.service.handle(request)), async {
-        until_account_lock_waits(&replay).await;
+        replay.db.until_waiting(1).await;
         sqlx::query("DELETE FROM accounts WHERE id = $1")
             .bind(alice_id())
             .execute(txn.conn())
@@ -2023,7 +2008,7 @@ async fn test_feed_withdrawn_erasure_is_rechecked_after_waiting_for_lock() {
         ms(&revoke_time()),
     );
     let (answer, ()) = tokio::join!(Box::pin(replay.service.handle(request)), async {
-        until_account_lock_waits(&replay).await;
+        replay.db.until_waiting(1).await;
         replay
             .marks
             .withdraw_erasure(&alice_id(), erased_at, None)
@@ -2553,7 +2538,7 @@ async fn signer_waiting_for_later_mark(lost_sql: bool) {
     );
     let sent = Sent::of(&query);
     let (answer, ()) = tokio::join!(Box::pin(replay.service.handle(query)), async {
-        until_account_lock_waits(&replay).await;
+        replay.db.until_waiting(1).await;
         if lost_sql {
             sqlx::query("DELETE FROM accounts WHERE id = $1")
                 .bind(alice_id())

@@ -165,6 +165,45 @@ async fn test_provider_loss_renews_an_expired_enrollment() {
     );
 }
 
+/// A provider loss at a service that takes no new account from this network for now (Dispatch
+/// wire 9.4): the recovery stays as it is, and the next call goes on, with a renewed
+/// enrollment where the signed one expired meanwhile.
+#[tokio::test]
+async fn test_provider_loss_refused_for_now_goes_on_by_itself() {
+    for (wait_ms, sent) in [(60_000, 1), (ACCOUNT_OBSERVATION_VALIDITY_MS, 2)] {
+        let mut world = World::new();
+        let store = Arc::new(MemoryStore::new());
+        let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
+            .await
+            .unwrap();
+        signer.resume().await.unwrap();
+        drop(signer);
+        let service = service(&world, [1; 16]);
+        reach(&mut world, &service);
+        let mut signer = open(&world, store).await;
+        service.fail_next(Fault::Error {
+            path: ENROLL.into(),
+            code: ErrorCode::RateLimited,
+            current: serde_json::Value::Null,
+        });
+        let refused = signer
+            .declare_provider_loss(NEW_ORIGIN, confirmed())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, SignerError::Dispatch(error) if error.code() == Some(ErrorCode::RateLimited)),
+            "{refused:?}"
+        );
+        assert!(matches!(signer.status(), SignerStatus::Recovering { .. }));
+        assert_eq!(enrollments(&world).len(), 1);
+        world.clock.advance_ms(wait_ms);
+        signer.run_due().await.unwrap();
+        assert_eq!(enrollments(&world).len(), sent);
+        recovered(&world, &service, &signer);
+        assert!(signer.alerts().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn test_provider_loss_goes_on_after_its_renewals_commit_failed() {
     for (fault, error) in [

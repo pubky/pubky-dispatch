@@ -778,27 +778,7 @@ async fn test_purge_between_the_check_before_the_lock_and_the_lock_is_not_curren
             at,
         ),
         async {
-            let mut watcher = sqlx::PgConnection::connect_with(replay.db.options())
-                .await
-                .expect("conn");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            loop {
-                let waiting: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-                     AND datname = current_database()",
-                )
-                .fetch_one(&mut watcher)
-                .await
-                .expect("count");
-                if waiting > 0 {
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the batch never waited"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            replay.db.until_waiting(1).await;
             assert_eq!(txn.purge_apps(&[wallet]).await.expect("purge"), [wallet]);
             txn.commit().await.expect("commit");
         }

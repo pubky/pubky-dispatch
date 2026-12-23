@@ -23,6 +23,7 @@ use crate::{
     http::{
         DispatchRequest, DispatchResponse,
         error::{ApiError, ErrorCode},
+        source::NetworkSource,
     },
     limits::{Limits, fixed},
     marks::{AccountMark, MarkWrite},
@@ -63,6 +64,23 @@ pub fn read_enrollment(
         ),
         _ => ApiError::bad_request("3.7: the enrollment breaks a rule"),
     })
+}
+
+/// Whether `enrollment` creates an account where the service holds neither an account nor a
+/// mark of the identity: the creations the limit on new accounts counts (Dispatch wire 9.4).
+/// One that takes over a mark, a lost account's or an older one's, isn't.
+fn creates_new(enrollment: &Enrollment, judged: &super::marking::Judged) -> bool {
+    matches!(enrollment.body().intent, EnrollmentIntent::Create { .. })
+        && judged.account.is_none()
+        && matches!(judged.mark, verdict::MarkInput::Missing)
+}
+
+/// The refusal of a new account past its network source's limit (Dispatch wire 9.4).
+fn too_many_new_accounts(retry_after: u64) -> ApiError {
+    ApiError::rate_limited(
+        "9.4: too many new accounts from this network source",
+        retry_after,
+    )
 }
 
 /// What an enrollment's answer names, and the service time it is answered at.
@@ -108,7 +126,7 @@ impl Service {
             Err(error) => return refuse(&error),
         };
         match self
-            .answer_enrollment(&enrollment, &identity_text, base_ms)
+            .answer_enrollment(&enrollment, &identity_text, request.source, base_ms)
             .await
         {
             Ok(Enrolled {
@@ -199,10 +217,22 @@ impl Service {
         &self,
         enrollment: &Enrollment,
         identity_text: &str,
+        source: Option<NetworkSource>,
         base_ms: u64,
     ) -> Result<Enrolled, (ApiError, AnswerTime)> {
         let unavailable = || ApiError::unavailable("7.6: a temporary failure");
         let at_base = AnswerTime::TimeBase(base_ms, Uncompared::Enrollment);
+        // Before the look-up: read after it, the limit could be full of the very account that
+        // the look-up came too early to see.
+        let full = source.and_then(|source| {
+            self.new_accounts
+                .check(
+                    &source,
+                    self.limits.new_accounts_per_source_per_min,
+                    base_ms,
+                )
+                .err()
+        });
         // An account that the first row of Table 1 erases again goes first, so the enrollment
         // makes a new account and answers nothing from the old one; a leftover mark goes too.
         let (found, judged) = self
@@ -222,8 +252,14 @@ impl Service {
         let routed = verdict::answer(&judged.judgement, &RequestClass::Enroll, self.current_key());
         match routed.route {
             Route::CreateAccount | Route::TakeOverMark => {
+                // Refused before the lock too, so a flood past the limit takes none.
+                if let Some(retry_after) = full
+                    && creates_new(enrollment, &judged)
+                {
+                    return Err(at(too_many_new_accounts(retry_after)));
+                }
                 if let Some(created) = self
-                    .create_account(enrollment, identity_text, enrollment_hash)
+                    .create_account(enrollment, identity_text, enrollment_hash, source)
                     .await
                     .inspect(|_| self.erasure_settlement.clear(identity_text))
                     .map_err(at)?
@@ -267,6 +303,7 @@ impl Service {
         enrollment: &Enrollment,
         identity_text: &str,
         enrollment_hash: [u8; 32],
+        network: Option<NetworkSource>,
     ) -> Result<Option<Enrolled>, ApiError> {
         let unavailable = || ApiError::unavailable("7.6: a temporary failure");
         let mark_failure = |failure: crate::marks::MarkStoreError, what: &'static str| {
@@ -359,7 +396,7 @@ impl Service {
                 },
             );
         }
-        let now = self.authorize_creation(enrollment, &judged, store_id)?;
+        let (now, base_ms) = self.authorize_creation(enrollment, &judged, store_id)?;
         if self.marks.identity().await.map_err(|_| unavailable())? != store_id {
             return Err(unavailable());
         }
@@ -391,6 +428,19 @@ impl Service {
             return Err(unavailable());
         }
         let created_at_ms = now;
+        // Past every check that can refuse the creation, and before anything is written. By
+        // the time read under the lock: the request may have waited for it into another minute.
+        if creates_new(enrollment, &judged)
+            && let Some(network) = network
+        {
+            self.new_accounts
+                .take(
+                    network,
+                    self.limits.new_accounts_per_source_per_min,
+                    base_ms,
+                )
+                .map_err(too_many_new_accounts)?;
+        }
         if let Some(held) = judged.mark() {
             let marked = self
                 .marks
@@ -492,18 +542,20 @@ impl Service {
     }
 
     /// Fresh creation authority uses the service's trusted time and the same locked
-    /// store/erasure/creation tuple as discovery (Dispatch account binding 2.2 and 3).
+    /// store/erasure/creation tuple as discovery (Dispatch account binding 2.2 and 3). The
+    /// trusted time the account is created at, and the time base of the same reading.
     fn authorize_creation(
         &self,
         enrollment: &Enrollment,
         judged: &super::marking::Judged,
         store_id: [u8; 16],
-    ) -> Result<u64, ApiError> {
+    ) -> Result<(u64, u64), ApiError> {
         let unavailable = || {
             ApiError::unavailable("account binding: current state or trusted time is unavailable")
         };
         let observation = enrollment.observation().ok_or_else(binding_changed)?;
-        let now = self.time.read().trusted_ms.ok_or_else(unavailable)?;
+        let time = self.time.read();
+        let now = time.trusted_ms.ok_or_else(unavailable)?;
         match observation.validity(now) {
             ObservationValidity::Future => return Err(unavailable()),
             ObservationValidity::Expired => {
@@ -541,9 +593,7 @@ impl Service {
             return Err(unavailable());
         }
         let allowed = match enrollment.body().intent {
-            EnrollmentIntent::Create { .. } => {
-                judged.account.is_none() && matches!(judged.mark, verdict::MarkInput::Missing)
-            }
+            EnrollmentIntent::Create { .. } => creates_new(enrollment, judged),
             EnrollmentIntent::Takeover { created, .. } => {
                 binding.association() == AccountAssociation::Mark
                     && judged
@@ -555,7 +605,7 @@ impl Service {
         if !allowed {
             return Err(binding_changed());
         }
-        Ok(now)
+        Ok((now, time.base_ms))
     }
 
     /// An enrollment at an account that exists (Dispatch wire 3.7, 7.3 Table 3), under the

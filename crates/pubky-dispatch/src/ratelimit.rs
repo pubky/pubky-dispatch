@@ -38,10 +38,11 @@ impl<K: Eq + Hash> Default for MinuteWindows<K> {
     }
 }
 
-/// The seconds from `now_ms` to the start of the next minute, at least 1.
-pub fn retry_after_s(now_ms: u64) -> u64 {
-    let into_minute = now_ms % MINUTE_MS;
-    (MINUTE_MS - into_minute).div_ceil(1000).max(1)
+/// The seconds from `now_ms` to the end of window number `window` of `window_ms` each, at
+/// least 1. By the window that refuses, which may be later than the one of `now_ms`.
+fn retry_after_s(window: u64, window_ms: u64, now_ms: u64) -> u64 {
+    let next = window.saturating_add(1).saturating_mul(window_ms);
+    next.saturating_sub(now_ms).div_ceil(1000).max(1)
 }
 
 impl<K: Eq + Hash> MinuteWindows<K> {
@@ -79,13 +80,23 @@ impl<K: Eq + Hash> MinuteWindows<K> {
         *count = count.saturating_add(1);
     }
 
+    /// Whether `key` has one of `limit` left in the current minute, taking none: refused
+    /// with the seconds to the next window.
+    pub fn check(&self, key: &K, limit: u32, now_ms: u64) -> Result<(), u64> {
+        let window = self.at(now_ms);
+        if window.counts.get(key).copied().unwrap_or(0) >= limit {
+            return Err(retry_after_s(window.minute, MINUTE_MS, now_ms));
+        }
+        Ok(())
+    }
+
     /// Take one of `limit` for `key` in the current minute, or refuse with the seconds to
     /// the next window; a refusal doesn't count.
     pub fn take(&self, key: K, limit: u32, now_ms: u64) -> Result<(), u64> {
-        let mut window = self.at(now_ms);
+        let window = &mut *self.at(now_ms);
         let count = window.counts.entry(key).or_insert(0);
         if *count >= limit {
-            return Err(retry_after_s(now_ms));
+            return Err(retry_after_s(window.minute, MINUTE_MS, now_ms));
         }
         *count += 1;
         Ok(())
@@ -179,8 +190,7 @@ impl<K: Eq + Hash> KeyedWindows<K> {
             *count = 0;
         }
         if *count >= limit {
-            let next = at.saturating_add(1).saturating_mul(self.window_ms);
-            return Err(next.saturating_sub(now_ms).div_ceil(1000).max(1));
+            return Err(retry_after_s(*at, self.window_ms, now_ms));
         }
         *count += 1;
         Ok(())
@@ -249,12 +259,9 @@ impl FailedAuthentications {
     /// once it has used up its failures this minute. A request whose source the service
     /// can't tell isn't limited here.
     pub fn check(&self, source: Option<NetworkSource>, base_ms: u64) -> Result<(), u64> {
-        match source {
-            Some(source) if self.per_source.count(&source, base_ms) >= self.limit => {
-                Err(retry_after_s(base_ms))
-            }
-            _ => Ok(()),
-        }
+        source.map_or(Ok(()), |source| {
+            self.per_source.check(&source, self.limit, base_ms)
+        })
     }
 
     /// Count a failed authentication of a request from `source`, claiming `caller`.
@@ -317,16 +324,23 @@ mod tests {
     fn test_minute_windows_time_going_back_stays_in_window() {
         let windows = MinuteWindows::default();
         assert_eq!(windows.take("k", 1, T0 + 120_000), Ok(()));
-        // An earlier time doesn't open a fresh window.
-        assert!(windows.take("k", 1, T0 + 60_000).is_err());
+        // An earlier time doesn't open a fresh window, and waits for the end of the one it
+        // counts in, not of its own minute.
+        for (earlier, seconds) in [(119_900, 61), (60_000, 120)] {
+            assert_eq!(windows.take("k", 1, T0 + earlier), Err(seconds));
+            assert_eq!(windows.check(&"k", 1, T0 + earlier), Err(seconds));
+        }
     }
 
     #[test]
-    fn test_retry_after_rounds_up_to_the_next_minute() {
-        assert_eq!(retry_after_s(T0), 60);
-        assert_eq!(retry_after_s(T0 + 59_001), 1);
-        assert_eq!(retry_after_s(T0 + 59_999), 1);
-        assert_eq!(retry_after_s(T0 + 30_500), 30);
+    fn test_minute_windows_retry_after_rounds_up_to_the_next_minute() {
+        let windows = MinuteWindows::default();
+        assert_eq!(windows.check(&"k", 1, T0), Ok(()));
+        assert_eq!(windows.take("k", 1, T0), Ok(()));
+        for (into, seconds) in [(0, 60), (30_500, 30), (59_001, 1), (59_999, 1)] {
+            assert_eq!(windows.take("k", 1, T0 + into), Err(seconds));
+            assert_eq!(windows.check(&"k", 1, T0 + into), Err(seconds));
+        }
     }
 
     #[test]

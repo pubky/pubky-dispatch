@@ -404,6 +404,40 @@ impl TestDatabase {
         &self.store
     }
 
+    /// Wait until `n` requests or sessions wait for a lock: for an identity's turn in this
+    /// store, or for any lock in the database.
+    ///
+    /// # Panics
+    ///
+    /// When fewer do for 10 seconds, or the database can't be asked. For tests only.
+    #[allow(clippy::expect_used, clippy::panic)]
+    pub async fn until_waiting(&self, n: i64) {
+        let mut watcher = PgConnection::connect_with(&self.options)
+            .await
+            .expect("connect");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let sessions: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&mut watcher)
+            .await
+            .expect("activity");
+            let turns = i64::try_from(self.store.turns.waiting()).unwrap_or(i64::MAX);
+            let waiting = sessions.saturating_add(turns);
+            if waiting >= n {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{waiting} waiting for a lock, not {n}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        watcher.close().await.expect("close");
+    }
+
     /// The disposable store without a lock, for tests that simulate concurrent service runs.
     pub fn service_store(&self) -> super::ServiceStore {
         let mut store = self.store.clone();
