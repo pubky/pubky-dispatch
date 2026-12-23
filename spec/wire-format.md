@@ -797,6 +797,9 @@ It names no identity: the user picks the identity in the signer. Unknown members
 4. The App ID isn't one the signer revoked or saw depart, which it keeps for good (spec 12.2), and isn't in `removed`.
 5. The App ID isn't listed, unless the request names exactly the `signing_key` and `bundle_key` it is listed with: approving it then renews the app's certificate (3.8). A listed App ID is never given other keys.
 6. A new App ID fits the app limit (3.7).
+7. No scope that its protocol gives to one app at a time (spec 3.3) is in the certificate the newest `identity.json` lists for another app, unless the certificate listed for this App ID names that scope too. The scopes are compared as whole strings. A listed certificate the signer doesn't hold isn't judged. The refusal names the scope and the App ID that holds it.
+
+The signer checks a request again, all of the above, when it signs the approval, against the version it then builds on, so of two requests reviewed for one such scope only the first approved gets it. A renewal the user asks for without a request (3.8) follows step 7 too.
 
 The app applies step 3 before it signs its request, but for each protocol's own rule on its paths, which is the signer's to apply.
 

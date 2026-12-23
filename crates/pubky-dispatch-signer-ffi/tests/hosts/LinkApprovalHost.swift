@@ -52,7 +52,7 @@ func checkLinkApproval() async {
                 _ = try await first.reviewLink(link: "pubkyauth://signin_grant?secret=hidden")
                 check(false, "a malformed link was accepted")
             } catch let failure as SignerFfiError {
-                guard case .Refused(let kind, _, _, _, _, _, _, _, _, _, _, _) = failure else {
+                guard case .Refused(let kind, _, _, _, _, _, _, _, _, _, _, _, _) = failure else {
                     check(false, "a malformed link gave no refusal")
                     return
                 }

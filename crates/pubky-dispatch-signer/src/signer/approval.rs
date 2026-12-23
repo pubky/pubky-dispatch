@@ -348,18 +348,27 @@ impl Signer {
     /// Check an app request and the auth request it travels with, in the order of Dispatch wire
     /// 3.9: the request verifies, its scopes follow the scope rule and are owned by registered
     /// protocols, whose own rules they pass (step 1); it binds the auth request (step 2); the
-    /// capabilities name the app's record and only paths an app may ask for (step 3);
-    /// the App ID was never revoked or removed (step 4), isn't listed, or is listed with
+    /// capabilities name the app's record and only paths an app may ask for, and those a
+    /// protocol added pass its rule on them (step 3); the App ID was never revoked or removed (step 4), isn't listed, or is listed with
     /// exactly the keys the request names, which makes it a renewal ([`AppReview::renews`],
-    /// step 5), and a new App ID fits the app limit (step 6). The paths a protocol added pass
-    /// its rule on them, and the review declines none of the paths asked for.
+    /// step 5), a new App ID fits the app limit (step 6), and no scope only one app at a time
+    /// may hold is another listed app's (step 7). The review declines none of the paths asked
+    /// for.
+    ///
+    /// The protocols' rule on their paths is judged after step 6, and step 7 last: a request
+    /// refused with [`Refusal::ScopeTaken`] passed every other check here.
+    ///
+    /// Step 7 judges the certificates this signer holds: where it doesn't hold the one listed
+    /// for another app, as after a recovery with the identity key alone, it doesn't refuse a
+    /// scope that app may hold.
     ///
     /// # Errors
     ///
     /// [`Refusal::Scopes`], [`Refusal::UnknownScopes`] or [`Refusal::ProtocolRule`] for the
     /// scopes, and [`Refusal::ProtocolRule`] for grant paths a protocol's rule refuses;
     /// [`Refusal::AppRequest`] with the step that failed, a listed App ID with other
-    /// keys included; [`Refusal::NotSetUp`] before the first version.
+    /// keys included; [`Refusal::ScopeTaken`] with the app that holds the scope;
+    /// [`Refusal::NotSetUp`] before the first version.
     pub fn review(&self, request: &SignedDoc, auth: &AuthRequest) -> Result<AppReview> {
         let identity = self.state.identity;
         let verified = AppRequest::verify(request).map_err(|error| Refusal::AppRequest {
@@ -409,6 +418,9 @@ impl Signer {
         let protocols = self.env.protocols.clone();
         let asked: Vec<&str> = added_paths(&grant_paths).collect();
         protocols.check_grant_paths(&body.app_id, &body.scopes, &asked)?;
+        // Last, so no app is named as holding a scope for a request refused anyway: removing
+        // that app is for good (Dispatch wire 3.9 step 7).
+        protocols.check_one_app(&doc, &listed, &body.app_id, &body.scopes)?;
         let renews = approve == Approve::Renew;
         let shown = ApprovalConsent {
             identity,
@@ -450,7 +462,8 @@ impl Signer {
     /// covers confirmation, preserving the user's choice across restart, and claim delivery.
     ///
     /// The request and consent are checked again against the current records and protocol
-    /// tables. Changed terms require a fresh user confirmation. A request
+    /// tables. Changed terms require a fresh user confirmation, and of two apps reviewed for a
+    /// scope only one may hold, the second approved is refused ([`Refusal::ScopeTaken`]). A request
     /// that renews ([`AppReview::renews`]) is a renewal with the scopes asked for and the
     /// default lifetime, as [`Signer::renew`] makes it (Dispatch wire 3.8): `cert.put` and the
     /// full key bundle at the Dispatch, then the renewing version. The approval answering it

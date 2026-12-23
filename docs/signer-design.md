@@ -109,6 +109,9 @@ pub trait Protocol: Send + Sync {
     /// Its own rule on which of its grant paths one grant may cover, such as two
     /// that go only together (spec 3.4). Every set passes by default.
     fn check_grant_paths(&self, app_id: &[u8; 16], scopes: &[&str], allowed: &[&str]) -> Result<(), String>;
+    /// Whether only one current app at a time may hold this scope of its own
+    /// (spec 3.3). No scope is by default.
+    fn one_app(&self, scope: &str) -> bool;
 }
 ```
 
@@ -119,6 +122,7 @@ pub trait Protocol: Send + Sync {
   - a grant names the app's record, and beside it only the app's backup folder, the paths its protocols add and those it asks for itself: all of these outside the Dispatch's own folders, none covering another, so a declined one is off the grant. The core's `check_caps` checks this for the app, when it signs its request, and for the signer;
   - no grant covering `identity.json` or the signer's backup;
   - the app limit.
+- **Scopes for one app at a time** (spec 3.3, wire 3.9 step 7): `review` refuses a request naming one that another listed app's certificate names, with `ScopeTaken`. `approve` reviews the request again before it signs, and `renew` makes the same check for new scopes. Nothing is stored for it: the check reads the newest `identity.json` and the certificates in the records.
 - **Unknown scopes:** a scope no registered protocol owns is refused in a request (wire 3.9 step 1). A received hand-over or a restored backup whose certificates hold one is refused, naming those scopes so the host can tell the user which protocol support is missing. A certificate already in the records that holds one blocks only the steps that need that app's keys, instead of guessing (decision 2): a rotation gives that app no part and raises `RotationSkipped`, naming the app and the scopes, and its next bundle catches it up; the renewal past half its lifetime skips it, raising `RenewalSkipped`; a renewal may remove such a scope, which counts as keyed and so rotates, but may not keep it.
 
 ## 4. State
@@ -376,7 +380,7 @@ async fn resume_take_over(env: SignerEnv, identity: [u8; 32], keys: &AppKeys, va
 - `Alarm(Alert)`, for a rollback or an equivocation;
 - `InvalidData`, for network data that doesn't verify.
 
-`Refusal` covers a review whose terms changed before approval (`ApprovalChanged`), a revoked App ID, an App ID listed with other keys (one listed with the same keys is a renewal, wire 3.9 step 5), the app limit, a grant that isn't the app's own paths, a declined path the user may not decline, an unknown scope, a flow in progress, a hand-over in progress, a move in progress, `service_keys` over 256, the import limit, and a version over the size a delivery may carry.
+`Refusal` covers a review whose terms changed before approval (`ApprovalChanged`), a revoked App ID, an App ID listed with other keys (one listed with the same keys is a renewal, wire 3.9 step 5), the app limit, a grant that isn't the app's own paths, a declined path the user may not decline, an unknown scope, a scope for one app at a time that another app holds (`ScopeTaken`), a flow in progress, a hand-over in progress, a move in progress, `service_keys` over 256, the import limit, and a version over the size a delivery may carry.
 
 There are no panics on network input, and all arithmetic is checked.
 
