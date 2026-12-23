@@ -147,9 +147,9 @@ pub enum SignerStatus {
     /// Set up, but no Dispatch has accepted a first `identity.json` yet: [`Signer::resume`]
     /// finishes the enrollment.
     Enrolling,
-    /// The identity was set up elsewhere while this install's signed first creation was
-    /// pending ([`Alert::FirstEnrollmentHeld`]). Offer a confirmed [`Signer::restore`]
-    /// (Dispatch account binding 3, Dispatch spec 12.8).
+    /// The identity was set up elsewhere, before this install signed a first creation or while
+    /// that was pending ([`Alert::FirstEnrollmentHeld`]). Offer a confirmed
+    /// [`Signer::restore`] (Dispatch account binding 3, Dispatch spec 12.8).
     FirstEnrollmentHeld,
     /// The selected service already held an account an install set up, or left with its backup
     /// written, or its mark, before this install signed a creation. Offer a confirmed
@@ -269,50 +269,78 @@ impl std::fmt::Debug for Signer {
 impl Signer {
     /// Set up the signer of a new identity, whose key `keyring` holds, to enroll at the Dispatch
     /// at `origin`: commit this install's signer ID and enrollment nonce before discovery
-    /// (Dispatch spec 4.3, account binding 2-3). Nothing is sent: [`Signer::resume`] enrolls,
+    /// (Dispatch spec 4.3, account binding 2-3). Nothing is sent to the Dispatch, and the
+    /// Homeserver is read only over records that don't read or verify: [`Signer::resume`] enrolls,
     /// delivers the first `identity.json` and publishes it. Where an earlier install of this
     /// identity was lost before its first version was delivered, that goes on with the account
     /// it left (Dispatch account binding 3).
     ///
+    /// Records of a first set-up that don't read or verify are replaced where there is surely
+    /// nothing to restore: what still reads of them shows no more than that set-up, and the
+    /// Homeserver holds no `identity.json` and no signer backup. Whoever holds the key goes on
+    /// with the set-up (Dispatch spec 12.8).
+    ///
     /// # Errors
     ///
-    /// [`Refusal::AlreadySetUp`] when the store holds signer records for this identity,
-    /// [`SignerError::InvalidData`] for an origin that isn't a Dispatch origin, or a key, store
-    /// or random generator failure.
+    /// [`Refusal::AlreadySetUp`] when the store holds signer records for this identity;
+    /// [`SignerError::InvalidData`] for an origin that isn't a Dispatch origin; or a key,
+    /// store, Homeserver or random generator failure. Over records that don't read or verify,
+    /// nothing is written, and each has its way on:
+    ///
+    /// - [`Refusal::UnreadableBackup`] or [`Refusal::HomeserverCopyUnreadable`] for a file
+    ///   there that can't be read, which may be another install's: this call again, once the
+    ///   user removed it, sure that no other install signs, or it reads again;
+    /// - [`RecordsFault::InvalidHeader`] for records of another version of the signer: the
+    ///   user updates the app, and the updated one opens them;
+    /// - otherwise the error [`Signer::open`] gives: [`Signer::restore_own`] and
+    ///   [`Signer::take_over_signing`] restore from the version that shows. Where they answer
+    ///   [`Refusal::FlowInProgress`] or [`crate::KeyRecoveryStop::NoCopy`], as over records of
+    ///   another identity ([`RecordsFault::OtherIdentity`]) or ones that hold an alarm or a
+    ///   removal, those calls, then this one, go on on a separate, empty store.
     pub async fn create(env: SignerEnv, keyring: IdentityKeyring, origin: &str) -> Result<Self> {
-        let identity = keyring.public_key();
-        let mut store = env
-            .store
-            .acquire(&state::signer_namespace(&identity))
-            .await?;
-        if state::set_up(&store, &identity).await? {
-            return Err(Refusal::AlreadySetUp.into());
-        }
-        let install = random_bytes::<16>()?;
-        let policy = IdentityPolicy::default();
-        let mut state = SignerState::new(identity, install);
         if !pubky_dispatch_core::records::is_origin(origin) {
             return Err(
                 pubky_dispatch_core::Error::Invalid("invalid Dispatch origin".into()).into(),
             );
         }
+        let identity = keyring.public_key();
+        let store = env
+            .store
+            .acquire(&state::signer_namespace(&identity))
+            .await?;
+        let set_up = state::set_up(&store, &identity).await;
+        let mut signer = Self::restore_target(env, keyring, store)?;
+        match set_up {
+            Ok(false) => {}
+            Ok(true) => return Err(Refusal::AlreadySetUp.into()),
+            Err(error) if signer.only_a_first_set_up(&error).await? => {}
+            Err(error) => return Err(error),
+        }
         let flow = Flow::Enroll {
             origin: origin.to_owned(),
             nonce: random_bytes()?,
             enrollment: None,
-            policy,
+            policy: IdentityPolicy::default(),
         };
-        state::save(&mut store, &mut state, Some(&flow)).await?;
-        Ok(Self {
-            store,
-            env,
-            keyring,
-            state,
-            flow: Some(flow),
-            unsure: false,
-            left: RunDue::default(),
-            run: Arc::default(),
-        })
+        state::save(&mut signer.store, &mut signer.state, Some(&flow)).await?;
+        signer.flow = Some(flow);
+        Ok(signer)
+    }
+
+    /// Whether a new set-up may replace the records this store holds, which don't read or
+    /// verify as `damage` says: nothing shows more than a first set-up, neither what still
+    /// reads of them nor the Homeserver. `false` for any other error, such as a read the store
+    /// failed.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Signer::shown_at_homeserver`].
+    async fn only_a_first_set_up(&self, damage: &SignerError) -> Result<bool> {
+        if !restore::is_local_damage(damage) {
+            return Ok(false);
+        }
+        let records = state::read(&self.store, &self.state.identity).await?;
+        Ok(records.show_only_a_first_set_up() && !self.shown_at_homeserver().await?)
     }
 
     /// The signer whose records the store holds for the identity `keyring` holds the key of.
@@ -761,8 +789,9 @@ impl Signer {
     }
 
     /// This install's signer ID (Dispatch spec 4.3). The host keeps it in the app's own
-    /// backup, for [`Signer::restore_own`], and saves it whenever a call returns a signer, also
-    /// when it is unchanged (Dispatch spec 12.8).
+    /// backup, for [`Signer::restore_own`], and saves it whenever a call returns a signer and
+    /// after [`Signer::restore`], also when that fails, and when it is unchanged (Dispatch
+    /// spec 12.8).
     pub fn install_id(&self) -> [u8; 16] {
         self.state.install
     }
@@ -1153,6 +1182,9 @@ impl Signer {
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn check_copies_steps(&mut self) -> Result<Option<DispatchRead>> {
         let Some(newest) = self.state.newest_doc()? else {
+            // No version to compare the Dispatch's or the Homeserver's copy with, as after a
+            // refused first delivery. The backup still shows another install that took over.
+            self.check_backup_copy().await?;
             return Ok(None);
         };
         let read = self.ensure_signer().await?;
@@ -1406,7 +1438,7 @@ impl Signer {
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the version can't go higher",
             )))?;
-        let mut body = base.body().clone();
+        let mut body = base.next_base()?;
         body.version = version;
         body.signer = state.install;
         change(&mut body);
@@ -1942,8 +1974,18 @@ impl Signer {
     /// With neither, a file that can't be read: [`Refusal::UnreadableBackup`], with its
     /// alert, or [`Refusal::HomeserverCopyUnreadable`]. It may be another install's, so
     /// nothing is signed over it, and [`Signer::resume`] goes on once it is gone or readable
-    /// again. Otherwise the Homeserver's error, the vault's or the store's.
+    /// again. [`Refusal::WrittenByLaterVersion`] for a backup of a later version. Otherwise the
+    /// Homeserver's error, the vault's or the store's.
     async fn set_up_at_homeserver(&mut self) -> Result<bool> {
+        let shown = self.shown_at_homeserver().await;
+        if shown == Err(Refusal::UnreadableBackup.into()) {
+            self.unreadable_before_mark().await?;
+        }
+        shown
+    }
+
+    /// What [`Signer::set_up_at_homeserver`] answers, with nothing written.
+    async fn shown_at_homeserver(&self) -> Result<bool> {
         let document = self
             .env
             .homeserver
@@ -1966,7 +2008,7 @@ impl Signer {
             if self.open_backup(&bytes)?.is_some() {
                 return Ok(true);
             }
-            self.unreadable_before_mark().await?;
+            return Err(Refusal::UnreadableBackup.into());
         }
         if document.is_some() {
             return Err(Refusal::HomeserverCopyUnreadable.into());
@@ -2002,6 +2044,10 @@ impl Signer {
     ) -> Result<()> {
         let found = self.discover_account(origin).await?;
         if found.body().association == AccountAssociation::Absent {
+            // The first version's backup would replace the one there.
+            if self.set_up_at_homeserver().await? {
+                return self.hold_first_enrollment().await;
+            }
             return self
                 .keep_first_enrollment(origin, nonce, policy, &found)
                 .await;
@@ -2645,7 +2691,7 @@ impl Signer {
         let Ok(backup) = serde_json::from_slice::<SignerBackup>(bytes) else {
             return Ok(None);
         };
-        Ok(self.keyring.open_backup(&backup)?)
+        self.keyring.open_backup(&backup)
     }
 
     /// Whether `backup`, sealed but not yet written, holds every removal the records hold

@@ -79,7 +79,7 @@ impl SignerEnvironment {
     /// tried again before the store's next acquisition (`release_owed_locks`). A shutdown of
     /// the store stops a restore still running, at the point it has reached, which leaves
     /// what a crash there would. The refusals of the backup itself (`NoBackup`,
-    /// `UnreadableBackup`, `StaleBackup`) and what to do:
+    /// `UnreadableBackup`, `StaleBackup`, `WrittenByLaterVersion`) and what to do:
     /// [signer host guide, 2.13](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
     pub async fn restore_signer(
         &self,
@@ -184,7 +184,8 @@ impl Signer {
     /// `Recovering` or `RecoveryRefused`.
     ///
     /// Refused with `RefusalKind::Erased`, `FlowInProgress`, `HandingOver`, `TakingOver`,
-    /// `NoBackup`, `UnreadableBackup` or `StaleBackup`; otherwise as `resume`. A signer call,
+    /// `NoBackup`, `UnreadableBackup`, `StaleBackup` or `WrittenByLaterVersion`; otherwise as
+    /// `resume`. A signer call,
     /// which waits its turn behind the call the signer is running: never awaited from inside
     /// a host callback of this signer
     /// ([signer host guide, 2.4](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#24-the-homeserver-and-the-store)).
@@ -209,6 +210,7 @@ pub(crate) mod tests {
         VaultAddOutcome, VaultFailure, protocol, test_host::MemoryHost,
     };
     use pubky_dispatch_client::store::{KeyValue, StateStore, WriteBatch};
+    use pubky_dispatch_client::testing::Fault;
     use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
     use pubky_dispatch_signer::state::signer_namespace;
     use std::{collections::BTreeMap, sync::Mutex};
@@ -573,13 +575,47 @@ pub(crate) mod tests {
                 .unwrap();
             let theirs = other.identity_doc().await.unwrap().unwrap();
             stopped(&old, &other).await;
+            let before = old.install_id().unwrap();
             let version = old.restore(CONFIRMED).await.unwrap();
             assert!(version.version > theirs.version);
+            // The open signer answers the ID the restore gave it.
+            let install = old.install_id().unwrap();
+            assert_ne!(install, before);
+            assert_ne!(install, other.install_id().unwrap());
             assert_eq!(old.status().unwrap(), SignerStatus::Signing);
             assert_eq!(
                 old.identity_doc().await.unwrap().unwrap().version,
                 version.version
             );
+            stopped(&other, &old).await;
+            other.shutdown().await.unwrap();
+            old.shutdown().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_restore_in_place_that_fails_after_its_commit_answers_the_new_install_id() {
+        bounded(async {
+            let home = Home::default();
+            let (service, old, _) = enrolled(&home).await;
+            let other = service
+                .restore_signer(Box::new(Vault), MemoryHost::default().boxed(), CONFIRMED)
+                .await
+                .unwrap();
+            stopped(&old, &other).await;
+            let before = old.install_id().unwrap();
+            service.fail_next(Fault::Unreachable {
+                path: "/identity".into(),
+                after: 0,
+            });
+            old.restore(CONFIRMED).await.unwrap_err();
+            // The records hold the new ID already: the open signer answers it, and the version
+            // delivered next names it.
+            let install = old.install_id().unwrap();
+            assert_ne!(install, before);
+            old.resume().await.unwrap();
+            assert_eq!(old.install_id().unwrap(), install);
             stopped(&other, &old).await;
             other.shutdown().await.unwrap();
             old.shutdown().await.unwrap();

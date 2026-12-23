@@ -510,7 +510,7 @@ impl Signer {
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the version can't go higher",
             )))?;
-        let mut body = base.body().clone();
+        let mut body = base.next_base()?;
         body.version = version;
         body.signer = state.install;
         body.generation = generation;
@@ -733,9 +733,11 @@ impl Signer {
     ///
     /// # Errors
     ///
-    /// Where the declaration went by the Homeserver's `identity.json`, that copy must still
-    /// allow it ([`Signer::check_homeserver_copy`]): it is gone once another install erased the
-    /// identity, and nothing is signed for it then.
+    /// The signer backup is read again, as at the declaration: one that shows another install
+    /// that took over or records behind, or that a later version wrote, stops it, and nothing
+    /// is signed. Where the declaration went by the Homeserver's `identity.json`, that copy
+    /// must still allow it ([`Signer::check_homeserver_copy`]): it is gone once another install
+    /// erased the identity, and nothing is signed for it then.
     async fn renew_expired_recovery(
         &mut self,
         origin: &str,
@@ -757,6 +759,11 @@ impl Signer {
             && now.erased_at.is_none_or(|at| Some(at) == old.erased_at);
         if !same || now.observed_at < old.expires_at {
             return Ok(None);
+        }
+        // A removal the backup shows is held apart: the renewed enrollment refuses the App IDs
+        // the original one did (Dispatch account binding 3).
+        if let Some(read) = self.read_backup_copy().await? {
+            self.keep_removals(read).await?;
         }
         if !self.state.homeserver_copy_waived {
             let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;

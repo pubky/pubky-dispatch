@@ -144,7 +144,7 @@ async fn test_key_recovery_new_device_after_a_racer_lost_its_backup() {
 #[tokio::test]
 async fn test_key_recovery_in_place_after_a_racer_lost_its_backup() {
     // The install the racer took over from is not named; its restore finds the backup stale,
-    // and the recovery in place makes it the signer again, as the same install.
+    // and the recovery in place makes it the signer again, under a new signer ID.
     let world = World::new();
     let (mut first, memory) = world.enrolled().await;
     joined(&world, &mut first, 3).await;
@@ -163,7 +163,8 @@ async fn test_key_recovery_in_place_after_a_racer_lost_its_backup() {
         SignerError::Refused(Refusal::StaleBackup)
     );
     let doc = recovered_in_place(&mut signer).await.unwrap();
-    assert_eq!(doc.body().signer, install);
+    assert_eq!(doc.body().signer, signer.install_id());
+    assert_ne!(signer.install_id(), install);
     signs_on(&world, &mut signer).await;
 }
 
@@ -601,7 +602,8 @@ async fn test_key_recovery_in_place_with_records_behind_and_no_backup() {
     );
     let doc = recovered_in_place(&mut signer).await.unwrap();
     assert_eq!(doc.version(), second.version() + 1);
-    assert_eq!(doc.body().signer, install);
+    assert_eq!(doc.body().signer, signer.install_id());
+    assert_ne!(signer.install_id(), install);
     // Its certificate came from the records.
     assert!(doc.listed_cert(&app.keys.app_id_bytes()).is_some());
     signs_on(&world, &mut signer).await;
@@ -3089,24 +3091,24 @@ async fn test_key_recovery_reads_the_copy_as_signed() {
         let expected = match case {
             "service" => {
                 world.dispatch.deliver_identity(&unknown).unwrap();
-                KeyRecoveryStop::UnknownMembers
+                Refusal::WrittenByLaterVersion
             }
             _ => {
                 world.dispatch.deliver_identity(&plain).unwrap();
                 world
                     .homeserver
                     .set(IDENTITY_PATH, serde_json::to_vec(unknown.signed()).unwrap());
-                KeyRecoveryStop::ServiceBehind {
+                Refusal::KeyRecovery(KeyRecoveryStop::ServiceBehind {
                     dispatch_version: plain.version(),
                     seen_version: plain.version(),
-                }
+                })
             }
         };
         assert_eq!(
             survey(&world, &Arc::new(MemoryStore::new()))
                 .await
                 .unwrap_err(),
-            refused(expected),
+            SignerError::Refused(expected),
             "{case}"
         );
     }
@@ -3718,7 +3720,7 @@ async fn test_key_recovery_refuses_an_unknown_member_whatever_its_value() {
                 survey(&world, &Arc::new(MemoryStore::new()))
                     .await
                     .unwrap_err(),
-                refused(KeyRecoveryStop::UnknownMembers),
+                SignerError::Refused(Refusal::WrittenByLaterVersion),
                 "{place} {value}"
             );
         }

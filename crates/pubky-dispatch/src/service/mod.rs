@@ -408,6 +408,7 @@ impl Service {
         let Some(_work) = self.store.begin_work() else {
             return self;
         };
+        self.store.set_up_marks(&self.marks).await;
         let _ = self.sweep_erased_keys().await;
         self.reconcile_erasure_outcomes().await;
         let _ = self.erase_restored_accounts().await;

@@ -537,7 +537,7 @@ impl Signer {
                 // Signed already: the same bytes again.
                 Some(take_back) => take_back,
                 None => {
-                    let mut body = copy.body().clone();
+                    let mut body = copy.next_base()?;
                     body.version = copy
                         .version()
                         .max(self.state.signed_through)

@@ -411,6 +411,7 @@ impl SignerEnvironment {
     /// every other failure is [`TakeOverError::Failed`]: `RefusalKind::AlreadySetUp` for a
     /// store that holds records for the identity, `KeyFailure::Occupied` for a vault holding
     /// another identity's secret, `InvalidData` for a hand-over that fails its checks,
+    /// `RefusalKind::WrittenByLaterVersion` for one a later version of the signer sealed,
     /// `RefusalKind::StaleHandOver` when the Dispatch or the Homeserver moved past the
     /// version handed over, and `RefusalKind::TakeOverCancelled` when the delivery lost.
     /// The take-over is kept in the store only once the hand-over was fetched and passed

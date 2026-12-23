@@ -176,7 +176,8 @@ async fn repair_first_origin(world: &World, retained_alarm: bool) -> FlowResult 
         .await?;
     assert_eq!(signer.status(), SignerStatus::Signing);
     let next = Box::pin(signer.set_record_max_age(Some(7200))).await?;
-    assert_eq!(next.body().signer, install);
+    assert_eq!(next.body().signer, signer.install_id());
+    assert_ne!(signer.install_id(), install);
     assert_eq!(next.generation(), serving.generation());
     assert_eq!(next.version(), serving.version() + 2);
     assert_eq!(world.enrollments_sent(), before);
@@ -280,7 +281,9 @@ async fn resolve_first_alarm(
         ),
         (false, false)
     );
-    assert_eq!(doc.body().signer, install);
+    // The version it builds on is another install's, so it signs as a new one.
+    assert_eq!(doc.body().signer, recovered.install_id());
+    assert_ne!(recovered.install_id(), install);
     assert_eq!(doc.inbox().url, REPLACEMENT);
     assert_eq!(doc.body().recovery_from, Some(serving.generation()));
     assert_eq!(doc.generation(), serving.generation() + 1);
@@ -441,8 +444,8 @@ async fn restore_changed_creation(world: &World, backup: bool, expired: bool) ->
     }
     let next = first.identity_doc()?.ok_or("missing restored document")?;
     assert_eq!(first.status(), SignerStatus::Signing);
-    assert_eq!(first.install_id(), install);
-    assert_eq!(next.body().signer, install);
+    assert_ne!(first.install_id(), install);
+    assert_eq!(next.body().signer, first.install_id());
     assert_eq!(
         (next.generation(), next.version()),
         (predecessor.generation(), predecessor.version() + 1)

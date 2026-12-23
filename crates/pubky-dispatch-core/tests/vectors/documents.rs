@@ -1583,7 +1583,7 @@ fn check_app_request(
             app_limit: 32,
             knows_scope: &knows,
         };
-        records::check_app_request(signed, auth, &view).map(|(_, approve)| approve)
+        records::check_app_request(signed, auth, &view).map(|(_, approve, _)| approve)
     };
     // Listed with exactly these keys, approving renews; unlisted, it is a new app.
     assert_eq!(check(&v3, &auth, &[]).unwrap(), records::Approve::Renew);

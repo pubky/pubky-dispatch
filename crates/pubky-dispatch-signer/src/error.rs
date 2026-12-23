@@ -27,7 +27,7 @@ pub enum SignerError {
     Protocol(#[from] ProtocolError),
     /// Data that didn't verify or parse, such as a document from the network.
     #[error("invalid data: {0}")]
-    InvalidData(#[from] pubky_dispatch_core::Error),
+    InvalidData(#[source] pubky_dispatch_core::Error),
     /// A call to the Dispatch failed. A call that may not have arrived is resent with the same
     /// bytes by [`crate::Signer::resume`].
     #[error(transparent)]
@@ -69,6 +69,15 @@ pub enum SignerError {
     },
 }
 
+impl From<pubky_dispatch_core::Error> for SignerError {
+    fn from(error: pubky_dispatch_core::Error) -> Self {
+        match error {
+            pubky_dispatch_core::Error::LaterVersion(_) => Refusal::WrittenByLaterVersion.into(),
+            error => Self::InvalidData(error),
+        }
+    }
+}
+
 /// Which of the signer's two atomic local records could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignerRecord {
@@ -95,10 +104,12 @@ pub enum RecordsFault {
         /// The decoder's column.
         column: usize,
     },
-    /// The current state header is invalid.
+    /// The state is of another format version than this signer's, such as one a later version
+    /// wrote. Never set up over: the user updates the app, which then opens it.
     #[error("invalid state header")]
     InvalidHeader,
-    /// The state belongs to a different identity than its namespace.
+    /// The state belongs to a different identity than its namespace. Never set up over: this
+    /// identity is restored, or set up on a separate, empty store.
     #[error("state belongs to another identity")]
     OtherIdentity,
     /// A flow is present without the state committed together with it.
@@ -377,9 +388,9 @@ pub enum Refusal {
     /// for (Dispatch account binding 3).
     #[error("refused: no first creation is pending that this service matches")]
     FirstEnrollmentUnavailable,
-    /// The identity was set up elsewhere while this install's signed first creation was
-    /// pending ([`crate::Alert::FirstEnrollmentHeld`]). The user can restore the signer
-    /// (Dispatch account binding 3 and spec 12.8).
+    /// The identity was set up elsewhere, before this install signed a first creation or while
+    /// that was pending ([`crate::Alert::FirstEnrollmentHeld`]). The user can restore the
+    /// signer (Dispatch account binding 3 and spec 12.8).
     #[error("refused: this identity was set up elsewhere during first enrollment")]
     FirstEnrollmentHeld,
     /// First discovery found an account an install set up, or left with its backup written, or
@@ -393,9 +404,18 @@ pub enum Refusal {
     /// The Homeserver holds a signer backup this install can't open: found by a restore, the
     /// way on is a recovery with the key alone, as for [`Refusal::NoBackup`]; found before an
     /// enrollment's first version was delivered, nothing is written or delivered until the
-    /// user deals with it ([`crate::Alert::UnreadableBackupBeforeEnrollment`]).
+    /// user deals with it ([`crate::Alert::UnreadableBackupBeforeEnrollment`]). Found by
+    /// [`crate::Signer::create`] over a first setup's records that don't read, nothing is
+    /// written either: the same call goes on once the file is gone or opens.
     #[error("refused: the Homeserver holds a signer backup this install can't open")]
     UnreadableBackup,
+    /// A later version of the signer wrote what this call would build on or write over: the
+    /// signer backup, a hand-over or a copy of `identity.json`. The version this one signs, or
+    /// its backup, would drop what it doesn't read, so no version is signed or sent and nothing
+    /// is written over it (Dispatch spec 12.8). Only a revocation still goes to the Dispatch.
+    /// The host tells the user to update the app: the updated one makes the same call.
+    #[error("refused: a later version of the signer wrote this; update the app")]
+    WrittenByLaterVersion,
     /// A flow is in progress, or a restore's version naming this install is owed or in flight,
     /// which comes before any other step until its delivery has won or been refused for good
     /// (Dispatch wire 3.13): [`crate::Signer::resume`] finishes it first. While that version
@@ -418,10 +438,11 @@ pub enum Refusal {
     HomeserverCopyMissing,
     /// The Homeserver's `identity.json` doesn't verify, which the signer's own steps never
     /// leave. At a provider loss it is refused as [`Refusal::HomeserverCopyMissing`] is, with
-    /// the same way past it. Found before a first creation is replaced, or before an account
-    /// another install left unfinished is taken on, nothing is signed:
+    /// the same way past it. Found before a first creation is signed or replaced, or before an
+    /// account another install left unfinished is taken on, nothing is signed:
     /// [`crate::Signer::resume`] goes on once the user removed the file or it verifies again
-    /// (Dispatch account binding 3).
+    /// (Dispatch account binding 3). So does [`crate::Signer::create`] over a first setup's
+    /// records that don't read.
     #[error("refused: the Homeserver's identity.json doesn't verify")]
     HomeserverCopyUnreadable,
     /// The Dispatch holds a newer `identity.json` that this install didn't sign, which it
@@ -475,10 +496,6 @@ pub enum KeyRecoveryStop {
     },
     /// What the survey shows changed since the user confirmed it: survey again and confirm.
     SurveyChanged,
-    /// The service's copy carries members this signer doesn't read, which a later version of
-    /// the signer signed: recovering here would drop them. A signer version that reads them
-    /// recovers.
-    UnknownMembers,
 }
 
 /// The signer's result type.

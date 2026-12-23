@@ -104,8 +104,10 @@ pub trait Protocol: Send + Sync {
     /// Dispatch's rules: for example, two paths that go only together (Dispatch spec 3.4, Dispatch
     /// wire 3.9). `app_id` and `scopes`, its own scopes only, are those [`Protocol::grant_paths`]
     /// was given for the app. `allowed` holds the paths this protocol added for it that the
-    /// grant would cover: those the app asks for, less those the user declines, in the order
-    /// the auth request names them. Every set passes by default.
+    /// grant would cover: those the app asks for exactly as added and as `path:rw`, less those
+    /// the user declines, in the order the auth request names them. A path the app asks for
+    /// read only, or a wider or narrower one than the protocol adds, is its own choice, and no
+    /// protocol judges it (Dispatch wire 3.9 step 3). Every set passes by default.
     ///
     /// # Errors
     ///

@@ -6,9 +6,9 @@
 //! The number rule runs on the whole document when it is parsed, before any field is read,
 //! and skips only the opaque members the document names by path.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-use serde::de::{self, DeserializeOwned, DeserializeSeed, Visitor};
+use serde::de::{self, Deserialize, DeserializeOwned, DeserializeSeed, Visitor};
 
 use crate::error::{Error, Result, invalid};
 
@@ -57,6 +57,86 @@ pub fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 pub fn parse_json_as<T: DeserializeOwned>(bytes: &[u8], doc: Doc<'_>) -> Result<T> {
     check_json_as(bytes, doc)?;
     Ok(serde_json::from_slice(bytes)?)
+}
+
+/// The member names of a JSON value, at every depth, and its integers. No other value is kept,
+/// so a document can be looked through before any of its text is copied: it may hold a secret.
+pub(crate) enum Names {
+    /// An object's members.
+    Object(BTreeMap<String, Names>),
+    /// An array's elements, in order.
+    Array(Vec<Names>),
+    /// An integer from 0 up.
+    Integer(u64),
+    /// Any other value.
+    Other,
+}
+
+impl Names {
+    /// Whether this holds a member, at any depth, that `read` lacks: `read` is the same value
+    /// as this version writes it, from the type it reads it into. Both come from the same
+    /// bytes, so each list holds as many entries in both, and only names can differ.
+    pub(crate) fn holds_unread(&self, read: &Self) -> bool {
+        match (self, read) {
+            (Self::Object(signed), Self::Object(read)) => signed
+                .iter()
+                .any(|(name, value)| read.get(name).is_none_or(|known| value.holds_unread(known))),
+            (Self::Array(signed), Self::Array(read)) => signed
+                .iter()
+                .zip(read)
+                .any(|(value, known)| value.holds_unread(known)),
+            _ => false,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Names {
+    fn deserialize<D: de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_any(NamesVisitor)
+    }
+}
+
+struct NamesVisitor;
+
+impl<'de> Visitor<'de> for NamesVisitor {
+    type Value = Names;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Names, E> {
+        Ok(Names::Other)
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Names, E> {
+        Ok(Names::Other)
+    }
+    fn visit_u64<E>(self, value: u64) -> std::result::Result<Names, E> {
+        Ok(Names::Integer(value))
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Names, E> {
+        Ok(Names::Other)
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Names, E> {
+        Ok(Names::Other)
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Names, E> {
+        Ok(Names::Other)
+    }
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Names, A::Error> {
+        let mut elements = Vec::new();
+        while let Some(element) = seq.next_element()? {
+            elements.push(element);
+        }
+        Ok(Names::Array(elements))
+    }
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Names, A::Error> {
+        let mut members = BTreeMap::new();
+        while let Some((name, value)) = map.next_entry()? {
+            members.insert(name, value);
+        }
+        Ok(Names::Object(members))
+    }
 }
 
 /// Check that `bytes` are a strict JSON document without opaque members (Dispatch wire 1.1).

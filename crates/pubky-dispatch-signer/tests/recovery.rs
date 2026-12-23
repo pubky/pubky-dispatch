@@ -1643,9 +1643,10 @@ async fn test_provider_loss_ended_by_a_newer_signer_is_no_signer_to_return() {
             }
             let restored = restored.unwrap_or_else(|error| panic!("{label}: {error:?}"));
             assert_eq!(restored.signer.status(), SignerStatus::Signing, "{label}");
-            assert_eq!(restored.signer.install_id(), install, "{label}");
+            let signing = restored.signer.install_id();
+            assert_ne!(signing, install, "{label}");
             let newest = service.identity_doc().unwrap();
-            assert_eq!(newest.body().signer, install, "{label}");
+            assert_eq!(newest.body().signer, signing, "{label}");
             assert!(newest.version() > held.version(), "{label}");
         }
     }

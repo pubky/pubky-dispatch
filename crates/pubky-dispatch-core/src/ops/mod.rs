@@ -111,7 +111,9 @@ impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
         match error {
             Error::Signature(why) => Self::new(ErrorCode::BadSignature, why),
-            Error::Invalid(why) | Error::Crypto(why) => Self::bad_request(why),
+            Error::Invalid(why) | Error::Crypto(why) | Error::LaterVersion(why) => {
+                Self::bad_request(why)
+            }
         }
     }
 }

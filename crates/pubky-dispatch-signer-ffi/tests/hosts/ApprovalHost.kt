@@ -6,6 +6,7 @@ import pubky.dispatch.signer.*
 
 private const val SAMPLE_EXTRA_PATH = "/pub/sample/extra.json"
 private const val SAMPLE_PAIRED_PATH = "/pub/sample/paired.json"
+private const val SAMPLE_OWN_PATH = "/pub/sample/own.json"
 
 /** Check app request review, declines, consent, approval and claim delivery (Dispatch spec 12.1). */
 suspend fun checkApproval() {
@@ -77,10 +78,13 @@ suspend fun checkApproval() {
                                 summary.permissions == listOf("claims.read", "lists.read") &&
                                 summary.keyed == listOf("sample-a:private-label") &&
                                 !summary.renews &&
-                                summary.grantPaths.size == 2 &&
-                                summary.grantPaths.all {
+                                summary.grantPaths.size == 3 &&
+                                summary.grantPaths.take(2).all {
                                     it.access == PathAccessKind.READ_WRITE && it.purpose != null
                                 } &&
+                                summary.grantPaths[2].path == SAMPLE_OWN_PATH &&
+                                summary.grantPaths[2].access == PathAccessKind.READ &&
+                                summary.grantPaths[2].purpose == null &&
                                 summary.declined.isEmpty(),
                             "review summary matches request",
                         )
@@ -153,7 +157,7 @@ suspend fun checkApproval() {
                     )
                     verify(
                         approved.appId.contentEquals(fixture.appId) &&
-                            approved.caps == "$recordPath:rw,$SAMPLE_EXTRA_PATH:rw" &&
+                            approved.caps == "$recordPath:rw,$SAMPLE_EXTRA_PATH:rw,$SAMPLE_OWN_PATH:r" &&
                             !approved.caps.contains(SAMPLE_PAIRED_PATH) &&
                             approved.claim.isNotEmpty(),
                         "approved request omits declined path and carries claim",

@@ -88,8 +88,8 @@ impl From<&RenewalSkip> for RenewalSkipFacts {
 /// The facts an alert carries (Dispatch spec 4.3).
 #[derive(PartialEq, Eq, uniffi::Enum)]
 pub enum AlertFacts {
-    /// The identity was set up elsewhere while this install's signed first creation was
-    /// pending (Dispatch account binding 3).
+    /// The identity was set up elsewhere, before this install signed a first creation or while
+    /// that was pending (Dispatch account binding 3).
     FirstEnrollmentHeld,
     /// A copy of `identity.json` is older than the newest one a service accepted from this signer
     /// (Dispatch spec 4.3, Dispatch wire 3.3).

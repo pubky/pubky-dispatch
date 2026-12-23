@@ -4880,7 +4880,7 @@ pub(crate) const ITEM_ROOM_BYTES: u64 = 12 * 1024 * 1024;
 pub(crate) const CACHED_RECORD_BYTES: u64 = 1_258_291; // 1.2 MiB
 
 /// What a record's mark takes as stored, at most: [`MAX_SEEN_MARK_BYTES`] in base64
-/// (87,382 bytes), its key, namespace and encoding (256 bytes).
+/// (349,528 bytes), its key, namespace and encoding (256 bytes).
 pub(crate) const KEPT_MARK_BYTES: u64 = (MAX_SEEN_MARK_BYTES as u64).div_ceil(3) * 4 + 256;
 
 // An applied effect's outcome is committed on its own: its local writes, at most

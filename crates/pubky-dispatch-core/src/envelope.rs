@@ -198,6 +198,15 @@ fn take<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
     Some(*head)
 }
 
+/// Whether `envelope` names a version, or a suite of this one, above those this version seals
+/// with (Dispatch wire 4.1).
+pub(crate) fn is_of_later_version(envelope: &[u8]) -> bool {
+    matches!(
+        envelope.strip_prefix(&MAGIC),
+        Some([version, suite, ..]) if (*version, *suite) > (VERSION, SUITE)
+    )
+}
+
 /// Read an envelope's header: opening step 1 (Dispatch wire 4.3).
 ///
 /// Checks the magic, version 1, suite 1, no unknown flag bits, at least one recipient, and
@@ -281,9 +290,10 @@ pub fn check_at_inbox(envelope: &[u8]) -> std::result::Result<Header, SizeRefusa
         ));
     }
     let header = parse_header(envelope).map_err(|error| match error {
-        Error::Invalid(why) | Error::Signature(why) | Error::Crypto(why) => {
-            SizeRefusal::BadRequest(why)
-        }
+        Error::Invalid(why)
+        | Error::Signature(why)
+        | Error::Crypto(why)
+        | Error::LaterVersion(why) => SizeRefusal::BadRequest(why),
     })?;
     if !BUCKETS.contains(&envelope.len()) {
         return Err(SizeRefusal::BadRequest(

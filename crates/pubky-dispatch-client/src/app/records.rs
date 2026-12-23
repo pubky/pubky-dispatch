@@ -4004,7 +4004,12 @@ impl App {
                     data_epoch: put.value_sealed.data_epoch,
                 })
             }
-            Err(CoreError::Crypto(_) | CoreError::Invalid(_) | CoreError::Signature(_)) => {
+            Err(
+                CoreError::Crypto(_)
+                | CoreError::Invalid(_)
+                | CoreError::Signature(_)
+                | CoreError::LaterVersion(_),
+            ) => {
                 return Ok(Err(Refused::invalid(
                     writer,
                     item_hash,

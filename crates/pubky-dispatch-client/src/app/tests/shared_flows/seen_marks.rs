@@ -309,7 +309,7 @@ async fn test_seen_marks_never_refuse_or_shrink_a_backup_at_the_edge() {
 
 #[tokio::test]
 async fn test_seen_marks_restores_in_place_then_backups_neither_fail_nor_shrink() {
-    // About 2,000 bytes left and 20 marks of 64 KiB: the backup leaves them all out. Three
+    // About 2,000 bytes left and 20 marks of 256 KiB: the backup leaves them all out. Three
     // restores in place, then both kinds of backup: none is refused, and the deny entry
     // stays.
     let s = Setup::new();

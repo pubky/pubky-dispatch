@@ -24,7 +24,7 @@ use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     Alert, AlertOccurrence, AppFate, BackupFound, KeyRecoveryConfirmed, KeyRecoveryKind,
     KeyRecoveryStop, KeyRecoverySurvey, ReceivingApp, Refusal, Signer, SignerEnv, SignerError,
-    SignerStatus, UserConfirmed,
+    SignerStatus, UserAction, UserConfirmed,
 };
 
 const NEW_ORIGIN: &str = "https://recovery.example";
@@ -958,7 +958,7 @@ async fn test_key_provider_loss_refuses_a_copy_with_unknown_members() {
     let store = Arc::new(MemoryStore::new());
     assert_eq!(
         survey(&world, &store, &router).await.unwrap_err(),
-        refused(KeyRecoveryStop::UnknownMembers)
+        SignerError::Refused(Refusal::WrittenByLaterVersion)
     );
 }
 
@@ -1054,12 +1054,92 @@ async fn test_key_provider_loss_signs_above_its_records_behind() {
 }
 
 #[tokio::test]
+async fn test_key_provider_loss_on_another_copys_version_takes_a_new_signer_id() {
+    // Two copies of one install hold one signer ID, as after a device backup was put back. One
+    // signed on, then the service died. The other declares the loss, whether its records saw
+    // that version or not: it takes a new signer ID, writes over the first one's backup only
+    // once its version won, and the first one then finds another install named (Dispatch spec
+    // 12.8).
+    for seen in [false, true] {
+        let world = World::new();
+        let (mut first, first_store) = world.enrolled().await;
+        let install = first.install_id();
+        let second_store = records_copy(&world, &first_store);
+        let theirs = first.set_record_max_age(Some(60)).await.unwrap();
+        drop(first);
+        if seen {
+            let env = world.env(second_store.clone());
+            let mut second = Signer::open(env, world.keyring()).await.unwrap();
+            second.run_due().await.unwrap_err();
+            assert!(matches!(
+                second.status(),
+                SignerStatus::RecordsBehind { .. }
+            ));
+        }
+        let backup = world.homeserver.file(SIGNER_BACKUP_PATH);
+        let (service, router) = picked_service(&world);
+        service.fail_next(DispatchFault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        });
+        lost_with_key(&world, &second_store, &router, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH), backup);
+        let env = env_on(&world, &second_store, &router);
+        let mut second = Signer::open(env, world.keyring()).await.unwrap();
+        second.resume().await.unwrap();
+        assert_ne!(second.install_id(), install, "{seen}");
+        assert!(second.identity_doc().unwrap().unwrap().version() > theirs.version());
+        signs_at(&world, &service, &mut second, 1).await;
+
+        let newest = service.identity_doc().unwrap();
+        router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
+        let refused = Signer::restore_own(
+            env_on(&world, &first_store, &router),
+            world.keyring(),
+            install,
+            UserAction::started(),
+        )
+        .await
+        .unwrap_err();
+        let install = second.install_id();
+        assert_eq!(refused, SignerError::NotNamed { install }, "{seen}");
+        assert_eq!(service.identity_doc().unwrap().hash(), newest.hash());
+    }
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_once_another_install_was_named_takes_a_new_signer_id() {
+    // The records saw another install's backup, which is gone by now: the version left is the
+    // one this install signed itself, but it no longer signs.
+    let world = World::new();
+    let (mut old, store) = world.enrolled().await;
+    let install = old.install_id();
+    let doc = old.identity_doc().unwrap().unwrap();
+    let other = world.other_install_version(&doc, [9; 16]);
+    world
+        .homeserver
+        .set(SIGNER_BACKUP_PATH, backup_holding(&world, &other));
+    old.set_record_max_age(Some(1)).await.unwrap_err();
+    assert_eq!(old.status(), SignerStatus::ManagedBy { install: [9; 16] });
+    assert_eq!(old.identity_doc().unwrap().unwrap().hash(), doc.hash());
+    drop(old);
+    remove_file(&world, SIGNER_BACKUP_PATH);
+    let (service, router) = picked_service(&world);
+    let mut signer = lost_with_key(&world, &store, &router, &[]).await.unwrap();
+    assert_ne!(signer.install_id(), install);
+    signs_at(&world, &service, &mut signer, 1).await;
+}
+
+#[tokio::test]
 async fn test_key_provider_loss_with_nothing_but_the_key_keeps_the_revocations() {
     // No copy reads anywhere, but the records still hold an App ID revoked for good: the
     // first document's enrollment names it, so the new service refuses it from the start.
     let world = World::new();
     let (mut old, store) = world.enrolled().await;
     let (app, _) = joined(&world, &mut old, 58).await;
+    let install = old.install_id();
     old.revoke(app.keys.app_id_bytes(), None, confirmed())
         .await
         .unwrap();
@@ -1075,6 +1155,7 @@ async fn test_key_provider_loss_with_nothing_but_the_key_keeps_the_revocations()
     assert_eq!(shown.revoked, vec![app.keys.app_id_bytes()]);
     let mut signer = lost_with_key(&world, &store, &router, &[]).await.unwrap();
     assert!(service.kept_app_ids().contains(&app.keys.app_id_bytes()));
+    assert_ne!(signer.install_id(), install);
     signs_at(&world, &service, &mut signer, START_MS / 1_000).await;
 }
 

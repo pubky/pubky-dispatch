@@ -13,7 +13,7 @@ use pubky_dispatch_client::clock::Clock;
 
 use common::*;
 use pubky_dispatch_client::store::MemoryStore;
-use pubky_dispatch_client::testing::Fault as DispatchFault;
+use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
 use pubky_dispatch_client::transport::{MockTransport, Response};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
@@ -608,6 +608,55 @@ async fn test_erasure_resumed_after_a_restore_elsewhere_deletes_nothing_of_it() 
     assert_eq!(world.published().unwrap().signed(), theirs.signed());
     assert_eq!(erase_requests(&world), 0);
     other.set_record_max_age(Some(60)).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_erasure_after_a_refused_first_delivery_deletes_nothing_of_another_install() {
+    // The Dispatch refused this install's first version, so it has no version of its own to
+    // compare the copies with. Another device restores from its backup and is accepted, before
+    // the erasure or after it stopped at a failed deletion: the backup names the other install,
+    // and nothing is deleted or sent (Dispatch spec 4.3, Dispatch wire 3.13).
+    for started in [false, true] {
+        let world = World::new();
+        let store = Arc::new(MemoryStore::new());
+        let env = world.env(store);
+        let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+            .await
+            .unwrap();
+        world.dispatch.fail_next(DispatchFault::Error {
+            path: "/identity".into(),
+            code: ErrorCode::BadRequest,
+            current: serde_json::Value::Null,
+        });
+        signer.resume().await.unwrap_err();
+        if started {
+            let failing = &world.homeserver.failing_deletes;
+            failing.lock().unwrap().insert(IDENTITY_PATH.into());
+            signer.close_account(confirmed()).await.unwrap_err();
+            failing.lock().unwrap().clear();
+            assert_eq!(signer.status(), SignerStatus::Erasing);
+        }
+        let other = Signer::restore_new(
+            world.env(Arc::new(MemoryStore::new())),
+            world.keyring(),
+            confirmed(),
+        )
+        .await
+        .unwrap();
+        let theirs = other.identity_doc().unwrap().unwrap();
+        assert_eq!(world.published().unwrap().signed(), theirs.signed());
+
+        let stopped = if started {
+            signer.resume().await
+        } else {
+            signer.close_account(confirmed()).await
+        };
+        let install = other.install_id();
+        assert_eq!(stopped, Err(SignerError::NotNamed { install }), "{started}");
+        assert_eq!(world.published().unwrap().signed(), theirs.signed());
+        assert_eq!(erase_requests(&world), 0, "{started}");
+        assert!(!world.dispatch.erased(), "{started}");
+    }
 }
 
 #[tokio::test]
