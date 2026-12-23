@@ -86,7 +86,8 @@ pub enum ClaimFetch {
     /// 7.4.8); the app keeps its view.
     Read(ClaimRead),
     /// The Dispatch returned `404` after the claim's deletion time while this app still
-    /// keeps evidence of the finished claim (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+    /// keeps evidence of the claim (Dispatch spec 6.3, 10.2; Dispatch wire 6.8), whose view may
+    /// still show an attempt unresolved, as for [`super::ClaimLookup::DeletedAfterFinish`].
     DeletedAfterFinish(Box<super::ClaimEvidence>),
     /// The Dispatch holds nothing for the key (`404`) and this app keeps no evidence of it.
     Absent,
