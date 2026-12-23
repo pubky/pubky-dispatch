@@ -589,6 +589,12 @@ impl AppBackup {
             .map_err(|_| AppError::Store(StoreError::Other("the backup can't be written".into())))
     }
 
+    /// The hash of the backup's bytes, which names it in the store it is restored into
+    /// (`rfrom`).
+    fn hash(&self) -> Result<[u8; 32], AppError> {
+        Ok(pubky_dispatch_core::enc::hash(&self.to_bytes()?))
+    }
+
     fn require_version(v: u32) -> Result<u32, &'static str> {
         if v == SCHEMA_VERSION {
             Ok(v)
@@ -681,9 +687,24 @@ enum Restorable {
 /// counting as no layer writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayerCheck {
-    Install,
+    /// A restore, of the backup with this hash ([`AppBackup::hash`]).
+    Install([u8; 32]),
     Full,
     SizesOnly,
+}
+
+impl LayerCheck {
+    fn installs(self) -> bool {
+        matches!(self, Self::Install(_))
+    }
+
+    /// The hash the build writes as the backup's (`rfrom`): a check's takes the same room.
+    fn source(self) -> [u8; 32] {
+        match self {
+            Self::Install(source) => source,
+            Self::Full | Self::SizesOnly => [0; 32],
+        }
+    }
 }
 
 /// What made a backup too large for its restore's one commit.
@@ -913,6 +934,9 @@ pub struct App {
     /// before its first write or backup ([`App::check_own_key`]). A join and a restore
     /// register a key of their own, and need no look.
     own_key_checked: bool,
+    /// The restore that made this app went on with the store as it was
+    /// ([`App::already_restored`]). In memory only.
+    already_restored: bool,
     /// A failed or interrupted save may have left memory and the store out of sync.
     save_needs_reload: bool,
     /// The service time record changed and goes with the next commit.
@@ -1364,6 +1388,7 @@ impl App {
                 reload: false,
                 base_read: true,
                 own_key_checked: true,
+                already_restored: false,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -1577,6 +1602,7 @@ impl App {
                 reload: false,
                 base_read: false,
                 own_key_checked: false,
+                already_restored: false,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -2493,6 +2519,14 @@ impl App {
     /// holds for the app. Nothing is asked about the device the backup came from; for one
     /// the user says is lost or stolen the host revokes the app and joins a new one instead.
     ///
+    /// The host may call it again with the same backup, such as after a crash before it noted
+    /// that the restore was done. When the last restore into the store was of that very backup
+    /// and the app there opens and still runs, the call goes on with it as it is and restores
+    /// nothing ([`App::already_restored`]): no second key is registered and nothing the app
+    /// did since is lost. An app that paused, stopped on an alarm, left or is no longer
+    /// current, and a store that is damaged, are restored as from any backup. To put an app
+    /// that still runs back to the backup, restore it onto an empty store.
+    ///
     /// The app enters reconcile mode. At its next call it takes the certificate its current
     /// `identity.json` lists, read with its own record from the directory, if the backup
     /// predates a renewal, another device's included, and registers a fresh receive key
@@ -2534,8 +2568,9 @@ impl App {
     /// under its naming key ([`RestoreContext`]), and give its writes, which land under its
     /// own prefix, all before it writes anything. The app keeps the names it registers
     /// (`protos`) for later loads. One commit installs every layer. If it returns
-    /// [`StoreError::Unknown`], the host loads the app ([`App::load`]) to learn whether
-    /// the restore was installed. A read failure after installation leaves the layers in place.
+    /// [`StoreError::Unknown`], the host restores the same backup again, or loads the app
+    /// ([`App::load`]) to learn whether the restore was installed. A read failure after
+    /// installation leaves the layers in place.
     ///
     /// What the store holds that the app still owes its protocols stays, a layered
     /// restore's included, for the protocols it registers: the duty events not
@@ -2576,13 +2611,89 @@ impl App {
         Box::pin(async move {
             let protocols: ProtocolSet = protocols.into();
             protocols.validate()?;
+            let source = backup.hash()?;
+            let app_id = backup.meta.app_id;
+            match Self::restored_before(&env, &protocols, &config, app_id, source).await? {
+                Some(app) => Ok(app),
+                None => Self::restore_now(env, protocols, config, backup, source).await,
+            }
+        })
+        .await
+    }
+
+    /// The app its store holds, when the last restore into it was of the very backup `source`
+    /// names, it opens and it still runs: restoring that backup again has nothing to do
+    /// (Dispatch spec 12.4). `None` when there is something to restore: another backup or
+    /// none was restored last, the app stopped, for which the user restores it on purpose,
+    /// or the store is damaged, which the restore repairs as far as it can.
+    ///
+    /// # Errors
+    ///
+    /// A store that can't be used now, over which nothing is restored.
+    async fn restored_before(
+        env: &AppEnv,
+        protocols: &ProtocolSet,
+        config: &AppConfig,
+        app_id: [u8; 16],
+        source: [u8; 32],
+    ) -> Result<Option<App>, AppError> {
+        let reader = Reader {
+            ns: client_namespace(&app_id),
+            store: env.store.clone(),
+        };
+        let opened = async {
+            let last = reader.get::<String>(key::RESTORED_FROM).await?;
+            if last != Some(pubky_dispatch_core::enc::b64(&source)) {
+                return Ok(None);
+            }
+            // Read before the load, whose upkeep may write.
+            for stopped in [key::PAUSE, key::ALARM, key::LEAVE, provider::keys::GONE] {
+                if reader.exists(stopped).await? {
+                    return Ok(None);
+                }
+            }
+            // A load reads only part of the store. What it leaves unread and damaged could
+            // fail every read of the feed, so it is found here and the restore repairs it.
+            let owed = Self::kept_for_protocol(&reader, protocols).await?;
+            if owed.is_none_or(|owed| owed.lost_duties > 0 || owed.lost_owed > 0)
+                || !reader.reads_whole().await?
+            {
+                return Ok(None);
+            }
+            let mut app =
+                Self::load(env.clone(), protocols.clone(), config.clone(), app_id).await?;
+            app.already_restored = true;
+            Ok(Some(app))
+        }
+        .await;
+        match opened {
+            Err(AppError::Store(error))
+                if !matches!(error, StoreError::Corrupt | StoreError::TooLarge { .. }) =>
+            {
+                Err(AppError::Store(error))
+            }
+            // It doesn't open: the restore replaces it, or says why it can't.
+            Err(_) => Ok(None),
+            opened => opened,
+        }
+    }
+
+    /// [`App::restore`] of the backup `source` names, whatever the store holds.
+    async fn restore_now(
+        env: AppEnv,
+        protocols: ProtocolSet,
+        config: AppConfig,
+        backup: &AppBackup,
+        source: [u8; 32],
+    ) -> Result<App, AppError> {
+        Box::pin(async move {
             let again = (env.clone(), protocols.clone(), config.clone());
             let restorable = match Self::restore_commit(
                 env.clone(),
                 protocols.clone(),
                 config.clone(),
                 backup,
-                LayerCheck::Install,
+                LayerCheck::Install(source),
             )
             .await?
             {
@@ -2602,7 +2713,7 @@ impl App {
                         protocols,
                         config,
                         &authenticated,
-                        LayerCheck::Install,
+                        LayerCheck::Install(source),
                     )
                     .await?
                 }
@@ -2626,7 +2737,7 @@ impl App {
                                 protocols,
                                 config,
                                 &without,
-                                LayerCheck::Install,
+                                LayerCheck::Install(source),
                             )
                             .await?
                             else {
@@ -2698,7 +2809,8 @@ impl App {
                 });
             }
             drop(app);
-            Self::restore(env, protocols, config, &backup).await
+            let source = backup.hash()?;
+            Self::restore_now(env, protocols, config, &backup, source).await
         })
         .await
     }
@@ -2718,7 +2830,8 @@ impl App {
             own_record::check_publisher(&env, &config)?;
             // An install too large for its one commit is told apart by the same backup built
             // onto an empty store, which carries nothing of an earlier installation.
-            let alone = (layer_check == LayerCheck::Install)
+            let alone = layer_check
+                .installs()
                 .then(|| (on_empty_store(&env), protocols.clone(), config.clone()));
             let meta = backup.meta.clone();
             let invalid = |why: &str| AppError::InvalidData(format!("the backup: {why}"));
@@ -2860,7 +2973,7 @@ impl App {
                 old.get(key::NAMING_PART).await?.ok_or_else(corrupt)?
             } else if let Some(part) = backup.carried_naming_part(&cert)? {
                 part
-            } else if layer_check == LayerCheck::Install {
+            } else if layer_check.installs() {
                 return Ok(Restorable::NeedsNamingPart {
                     cert: Box::new(cert),
                     accepted_cert: accepted_cert.map(Box::new),
@@ -3240,7 +3353,7 @@ impl App {
             for registered in protocols.iter() {
                 let mut restoring =
                     RestoreContext::new(meta.identity, meta.app_id, &backup.naming, &cert);
-                if same_installation && layer_check == LayerCheck::Install {
+                if same_installation && layer_check.installs() {
                     restoring.previous = Some(context::PreviousInstallation {
                         local: LocalView::new(
                             meta.identity,
@@ -3511,6 +3624,7 @@ impl App {
                 reload: false,
                 base_read: true,
                 own_key_checked: true,
+                already_restored: false,
                 save_needs_reload: false,
                 service_time_dirty: false,
                 alarm_dirty: false,
@@ -3646,7 +3760,7 @@ impl App {
             // spec 7, 12.4). Only the installation itself takes them: a backup's own checks
             // build its restore onto an empty store.
             let mut held_denies = Vec::new();
-            if same_installation && layer_check == LayerCheck::Install {
+            if same_installation && layer_check.installs() {
                 for (id, _) in app.reader().scan_raw("lc/deny/").await? {
                     pubky_dispatch_core::enc::pubky_key(&id).map_err(|_| corrupt())?;
                     held_denies.push(id);
@@ -3763,6 +3877,12 @@ impl App {
                     )?;
                 }
                 records::owe_listing(&mut tx, &protocols_names)?;
+                // The backup named in the commit that restores it, so the same one restored
+                // again finds it done (Dispatch spec 12.4).
+                tx.put(
+                    key::RESTORED_FROM,
+                    &pubky_dispatch_core::enc::b64(&layer_check.source()),
+                )?;
                 // The entries it brings back are told to the protocol again, in steps after
                 // the restore commits (Dispatch spec 12.4).
                 parked::Retell::start(&app.state, &mut tx)?;
@@ -4154,6 +4274,15 @@ impl App {
     /// only way while continuity is unverified.
     pub fn reconcile_mode(&self) -> bool {
         self.state.restore.as_ref().is_some_and(|r| r.reconcile) || self.chain_gap()
+    }
+
+    /// Whether the [`App::restore`] that made this app found its backup already restored into
+    /// the store and went on with the store as it was (Dispatch spec 12.4): nothing was
+    /// restored now and no [`Protocol::restore_layer`] was called. A protocol that does more
+    /// of its own once a restore returns does here what it does after [`App::load`] instead.
+    /// `false` after every other constructor.
+    pub fn already_restored(&self) -> bool {
+        self.already_restored
     }
 
     /// Whether the app's verified chain currently has a continuity gap (Dispatch spec 8.3).

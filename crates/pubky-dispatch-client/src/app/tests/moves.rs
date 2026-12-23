@@ -4719,14 +4719,17 @@ async fn restore_owed_lists(layered: bool) {
     restored.follow_provider().await.unwrap();
     assert_eq!(count(), 1);
     drop(restored);
-    let stale = App::restore(
+    // Restored again, the backup is already there: the finished loss stays finished.
+    let again = App::restore(
         lost.router.env(&lost.w, fresh.clone()),
         loss_set(&lost.protocol, &lost.others),
         World::config(),
         &backup,
     )
-    .await;
-    assert!(matches!(stale, Err(AppError::Refused(Refusal::NotNow(_)))));
+    .await
+    .unwrap();
+    assert!(again.already_restored());
+    drop(again);
     let mut current = load_loss(&lost, fresh).await.unwrap();
     assert!(current.recovery_info().await.unwrap().unwrap().steps_done);
     current.follow_provider().await.unwrap();

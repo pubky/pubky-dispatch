@@ -1115,6 +1115,8 @@ async fn test_record_members_restore_in_place_tells_what_it_holds_once() {
     let mut app = hold_at_reload(&p, app, "chat", member(9)).await;
     assert_eq!(told_held(&mut app).await, [vec!["chat"]]);
     let backup = app.backup().await.unwrap();
+    p.w.clock.advance_ms(1);
+    let another = app.backup().await.unwrap();
     drop(app);
 
     let mut app = App::restore(p.env(), p.set(), World::config(), &backup)
@@ -1124,7 +1126,7 @@ async fn test_record_members_restore_in_place_tells_what_it_holds_once() {
     app.clear_held_record_edit("chat").await.unwrap();
     drop(app);
 
-    let mut app = App::restore(p.env(), p.set(), World::config(), &backup)
+    let mut app = App::restore(p.env(), p.set(), World::config(), &another)
         .await
         .unwrap();
     assert_eq!(

@@ -21541,6 +21541,8 @@ async fn test_record_put_back_in_place_restore_coalesces_only_identical_receipts
     let observation = replacement_at(&reader, &key).unwrap().observation.clone();
     ack_all(&mut reader).await;
     let older = reader.backup_layered().await.unwrap();
+    s.w.clock.advance_ms(1);
+    let another = reader.backup_layered().await.unwrap();
     s.protocol.publish_records.store(false, SeqCst);
     s.protocol.observe_deletes.store(true, SeqCst);
     reader
@@ -21577,7 +21579,7 @@ async fn test_record_put_back_in_place_restore_coalesces_only_identical_receipts
     restored.commit(tx).await.unwrap();
     drop(restored);
     assert!(
-        App::restore(s.env(), s.protocol.clone(), World::config(), &older)
+        App::restore(s.env(), s.protocol.clone(), World::config(), &another)
             .await
             .is_err()
     );

@@ -1431,11 +1431,14 @@ async fn test_protocol_set_reconcile_mode_ends_once_every_protocol_ends_it() {
 
 #[tokio::test]
 async fn test_protocol_set_reconcile_mode_started_again_asks_every_protocol_again() {
-    // `tasks` ended the reconcile mode of a checked restore; a restore in place starts it
-    // again, so `chat` ending it doesn't end it: `tasks` reconciles again too (Dispatch spec
-    // 12.4 step 2.4).
+    // `tasks` ended the reconcile mode of a checked restore; a restore in place, of another
+    // backup, starts it again, so `chat` ending it doesn't end it: `tasks` reconciles again
+    // too (Dispatch spec 12.4 step 2.4).
     let p = Pair::new();
-    let (_app, backup) = with_state(&p).await;
+    let (mut app, backup) = with_state(&p).await;
+    p.w.clock.advance_ms(1);
+    let another = app.backup_layered().await.unwrap();
+    drop(app);
     let env = p.w.env_on(Arc::clone(&p.store) as Arc<dyn StateStore>);
     let mut app = App::restore(env.clone(), p.set(), World::config(), &backup)
         .await
@@ -1444,7 +1447,7 @@ async fn test_protocol_set_reconcile_mode_started_again_asks_every_protocol_agai
     read(&mut app, 1).await;
     assert!(!app.end_reconcile_for("tasks").await.unwrap());
     drop(app);
-    let mut app = App::restore(env, p.set(), World::config(), &backup)
+    let mut app = App::restore(env, p.set(), World::config(), &another)
         .await
         .unwrap();
     app.refresh_identity().await.unwrap();
@@ -2075,8 +2078,13 @@ async fn restored_loss_answers(add_protocol: bool) {
     both_answered(&lost, &app).await;
     drop(app);
 
-    let stale = App::restore(env.clone(), protocols.clone(), World::config(), &backup).await;
-    assert!(matches!(stale, Err(AppError::Refused(Refusal::NotNow(_)))));
+    // The backup restored last is already there. An earlier one predates the finished loss.
+    let again = App::restore(env.clone(), protocols.clone(), World::config(), &backup).await;
+    if add_protocol {
+        assert!(matches!(again, Err(AppError::Refused(Refusal::NotNow(_)))));
+    } else {
+        assert!(again.unwrap().already_restored());
+    }
     let mut app = App::load(env, protocols, World::config(), id)
         .await
         .unwrap();

@@ -504,12 +504,14 @@ async fn test_restore_duties_in_place_keeps_one_copy_of_a_duty_the_store_holds()
 
 #[tokio::test]
 async fn test_restore_duties_second_restore_after_acknowledgement_delivers_again_once() {
-    // Delivered at least once: each restore of the backup tells its duties again, once.
+    // Delivered at least once: each restore of a backup tells its duties again, once.
     let w = World::new();
     let mut app = w.join("wallet").await;
     let duty = Duty::KeptBatchDropped { batch_id: [5; 16] };
     keep(&mut app, vec![duty.clone()]).await;
     let backup = app.backup().await.unwrap();
+    w.clock.advance_ms(1);
+    let another = app.backup().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let env = || w.env_on(Arc::clone(&store) as Arc<dyn StateStore>);
     let mut first = App::restore(env(), w.protocol.clone(), World::config(), &backup)
@@ -520,7 +522,7 @@ async fn test_restore_duties_second_restore_after_acknowledgement_delivers_again
     first.ack_events(events[0].id().unwrap()).await.unwrap();
     assert!(kept(&first).await.is_empty());
     drop(first);
-    let mut second = App::restore(env(), w.protocol.clone(), World::config(), &backup)
+    let mut second = App::restore(env(), w.protocol.clone(), World::config(), &another)
         .await
         .unwrap();
     assert_eq!(kept(&second).await, vec![duty]);
