@@ -348,12 +348,15 @@ impl Signer {
     /// Check an app request and the auth request it travels with, in the order of Dispatch wire
     /// 3.9: the request verifies, its scopes follow the scope rule and are owned by registered
     /// protocols, whose own rules they pass (step 1); it binds the auth request (step 2); the
-    /// capabilities name the app's record and only paths an app may ask for (step 3);
-    /// the App ID was never revoked or removed (step 4), isn't listed, or is listed with
+    /// capabilities name the app's record and only paths an app may ask for, and those a
+    /// protocol added pass its rule on them (step 3); the App ID was never revoked or removed (step 4), isn't listed, or is listed with
     /// exactly the keys the request names, which makes it a renewal ([`AppReview::renews`],
     /// step 5), a new App ID fits the app limit (step 6), and no scope only one app at a time
-    /// may hold is another listed app's (step 7). The paths a protocol added pass its rule on
-    /// them, and the review declines none of the paths asked for.
+    /// may hold is another listed app's (step 7). The review declines none of the paths asked
+    /// for.
+    ///
+    /// The protocols' rule on their paths is judged after step 6, and step 7 last: a request
+    /// refused with [`Refusal::ScopeTaken`] passed every other check here.
     ///
     /// Step 7 judges the certificates this signer holds: where it doesn't hold the one listed
     /// for another app, as after a recovery with the identity key alone, it doesn't refuse a
@@ -399,9 +402,6 @@ impl Signer {
                 reason: refused.error.to_string(),
             })?;
         let body = request.body();
-        self.env
-            .protocols
-            .check_one_app(&doc, &listed, &body.app_id, &body.scopes)?;
         // A protocol adds its paths for reading and writing: one asked for read only is the
         // app's own choice (Dispatch wire 3.9 step 3).
         let grant_paths: Vec<AskedPath> = paths
@@ -418,6 +418,9 @@ impl Signer {
         let protocols = self.env.protocols.clone();
         let asked: Vec<&str> = added_paths(&grant_paths).collect();
         protocols.check_grant_paths(&body.app_id, &body.scopes, &asked)?;
+        // Last, so no app is named as holding a scope for a request refused anyway: removing
+        // that app is for good (Dispatch wire 3.9 step 7).
+        protocols.check_one_app(&doc, &listed, &body.app_id, &body.scopes)?;
         let renews = approve == Approve::Renew;
         let shown = ApprovalConsent {
             identity,

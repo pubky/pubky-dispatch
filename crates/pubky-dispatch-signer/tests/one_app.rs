@@ -9,18 +9,23 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
+use pubky_dispatch_client::ClientError;
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault};
 use pubky_dispatch_core::keys::AppKeys;
+use pubky_dispatch_core::records::app_record_path;
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
-    CertChange, Protocol, Protocols, Refusal, ScopeDef, Signer, SignerError, UserConfirmed,
+    CertChange, GrantPath, Protocol, Protocols, Refusal, ScopeDef, Signer, SignerError,
+    UserConfirmed,
 };
 
 const DAY_MS: u64 = 86_400_000;
+const LIST: &str = "/pub/desk/list.json";
+const ITEMS: &str = "/pub/desk/items/";
 
 /// A protocol whose sub-scopes of `desk_queue` tell the identity's desks apart: only one app
-/// at a time may hold each, unless `shared`.
+/// at a time may hold each, unless `shared`. It adds two grant paths, which go together.
 struct Desk {
     shared: bool,
 }
@@ -37,6 +42,21 @@ impl Protocol for Desk {
     }
     fn permissions(&self, _: &[&str]) -> Vec<Permission> {
         Vec::new()
+    }
+    fn grant_paths(&self, _: &[u8; 16], _: &[&str]) -> Vec<GrantPath> {
+        [LIST, ITEMS]
+            .iter()
+            .map(|path| GrantPath {
+                path: (*path).into(),
+                purpose: "the desk's list".into(),
+            })
+            .collect()
+    }
+    fn check_grant_paths(&self, _: &[u8; 16], _: &[&str], allowed: &[&str]) -> Result<(), String> {
+        if allowed.contains(&LIST) != allowed.contains(&ITEMS) {
+            return Err("the list and its items go together".into());
+        }
+        Ok(())
     }
     fn one_app(&self, scope: &str) -> bool {
         !self.shared && scope.starts_with("desk_queue:")
@@ -67,6 +87,16 @@ async fn open(world: &World, store: Arc<dyn StateStore>) -> Signer {
 fn app(seed: u8, scopes: &[&str], secret: u8) -> App {
     let keys = AppKeys::from_secrets([seed; 32], [seed + 1; 32]);
     App::with_keys(keys, scopes, None, [secret; 32])
+}
+
+/// [`app`], whose request asks for `paths` beside the app's record.
+fn app_with_paths(seed: u8, scopes: &[&str], paths: &[&str], secret: u8) -> App {
+    let keys = AppKeys::from_secrets([seed; 32], [seed + 1; 32]);
+    let mut caps = format!("{}:rw", app_record_path(&keys.app_id_bytes()));
+    for path in paths {
+        caps.push_str(&format!(",{path}:rw"));
+    }
+    App::with_keys(keys, scopes, Some(caps), [secret; 32])
 }
 
 fn id(app: &App) -> [u8; 16] {
@@ -120,6 +150,29 @@ async fn test_one_app_scope_is_refused_to_another_app_at_the_review() {
 }
 
 #[tokio::test]
+async fn test_one_app_scope_is_judged_after_the_rule_on_grant_paths() {
+    let world = World::new();
+    let (mut signer, _) = enrolled(&world, false).await;
+    let front = app(3, &["desk_queue:front"], 9);
+    world.approve(&mut signer, &front).await;
+
+    // Removing the app that holds the scope wouldn't help this request, so none is named.
+    let half = app_with_paths(5, &["desk_queue:front"], &[LIST], 10);
+    let error = signer.review(&half.request, &half.auth).unwrap_err();
+    assert_eq!(
+        error,
+        SignerError::Refused(Refusal::ProtocolRule {
+            protocol: "desk".into(),
+            reason: "the list and its items go together".into(),
+        })
+    );
+
+    let whole = app_with_paths(5, &["desk_queue:front"], &[LIST, ITEMS], 11);
+    let error = signer.review(&whole.request, &whole.auth).unwrap_err();
+    assert_eq!(error, taken("desk_queue:front", &front));
+}
+
+#[tokio::test]
 async fn test_one_app_scope_goes_to_the_first_of_two_apps_reviewed() {
     let world = World::new();
     let (mut signer, _) = enrolled(&world, false).await;
@@ -130,15 +183,36 @@ async fn test_one_app_scope_goes_to_the_first_of_two_apps_reviewed() {
     let first_review = signer.review(&first.request, &first.auth).unwrap();
     let second_review = signer.review(&second.request, &second.auth).unwrap();
     let hash = second_review.request_hash();
-    let approved = signer.approve(first_review).await.unwrap();
-    world.join(&first, &approved);
+    signer.approve(first_review).await.unwrap();
 
+    // The first app holds it once it is listed, before it has joined.
     let before = signer.identity_doc().unwrap().unwrap();
     let error = signer.approve(second_review).await.unwrap_err();
     assert_eq!(error, taken("desk_queue:front", &first));
     // Nothing was signed for it.
     assert!(!signer.holds_claim(&hash).unwrap());
     assert_eq!(signer.certificates().unwrap().len(), 1);
+    let after = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(after.body_hash(), before.body_hash());
+}
+
+#[tokio::test]
+async fn test_one_app_scope_goes_to_the_first_of_two_renewals_reviewed() {
+    let world = World::new();
+    let (mut signer, _) = enrolled(&world, false).await;
+    world.approve(&mut signer, &app(3, &["desk"], 9)).await;
+    world.approve(&mut signer, &app(5, &["desk"], 10)).await;
+
+    let asked = ["desk", "desk_queue:front"];
+    let (first, second) = (app(3, &asked, 11), app(5, &asked, 12));
+    let first_review = signer.review(&first.request, &first.auth).unwrap();
+    let second_review = signer.review(&second.request, &second.auth).unwrap();
+    assert!(first_review.renews && second_review.renews);
+    signer.approve(first_review).await.unwrap();
+
+    let before = signer.identity_doc().unwrap().unwrap();
+    let error = signer.approve(second_review).await.unwrap_err();
+    assert_eq!(error, taken("desk_queue:front", &first));
     let after = signer.identity_doc().unwrap().unwrap();
     assert_eq!(after.body_hash(), before.body_hash());
 }
@@ -185,10 +259,14 @@ async fn test_one_app_scope_is_free_once_its_app_is_revoked() {
         path: "/revoke".into(),
         after: 0,
     });
-    signer
+    let error = signer
         .revoke(id(&front), None, confirmed())
         .await
         .unwrap_err();
+    assert!(
+        matches!(error, SignerError::Dispatch(ClientError::Transport(_))),
+        "{error:?}"
+    );
     let error = signer.review(&next.request, &next.auth).unwrap_err();
     assert_eq!(error, taken("desk_queue:front", &front));
 
