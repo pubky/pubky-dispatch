@@ -34,7 +34,7 @@ private func appKeysVault(_ index: UInt8) -> MemoryVault {
 
 /// The refusal `error` carries, directly or as a take-over's failure.
 private func refusalKind(_ error: any Error) -> RefusalKind? {
-    if case .Refused(let kind, _, _, _, _, _, _, _, _, _, _, _)? = error as? SignerFfiError {
+    if case .Refused(let kind, _, _, _, _, _, _, _, _, _, _, _, _)? = error as? SignerFfiError {
         return kind
     }
     if case .Failed(let inner)? = error as? TakeOverError {

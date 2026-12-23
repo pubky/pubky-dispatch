@@ -74,7 +74,7 @@ func checkRenewal() async {
             do {
                 _ = try await signer.renew(appId: Data(count: 16), change: CertChangeView(scopes: nil, expiresAt: nil))
                 check(false, "unknown app was renewed")
-            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _) {
+            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _, _) {
                 verify(kind == .notListed, "unknown app has the not-listed refusal")
             }
 

@@ -44,7 +44,7 @@ func checkApproval() async {
                 _ = try await signer.review(request: fixture.request, auth: fixture.auth, authSecret: otherSecret)
                 check(false, "another auth secret was accepted")
             } catch let failure as SignerFfiError {
-                guard case .Refused(let kind, _, _, _, _, _, _, _, _, let step, let reason, _) = failure,
+                guard case .Refused(let kind, _, _, _, _, _, _, _, _, let step, let reason, _, _) = failure,
                       let reason else {
                     check(false, "another auth secret gave no refusal reason")
                     return
@@ -95,7 +95,7 @@ func checkApproval() async {
                 try review.decline(paths: [recordPath])
                 check(false, "app record path was declined")
             } catch let failure as SignerFfiError {
-                guard case .Refused(let kind, _, _, _, _, _, _, _, _, _, _, let path) = failure,
+                guard case .Refused(let kind, _, _, _, _, _, _, _, _, _, _, let path, _) = failure,
                       let path else {
                     check(false, "the record path's refusal names no path")
                     return
@@ -116,7 +116,7 @@ func checkApproval() async {
                 try review.decline(paths: [sampleExtraPath])
                 check(false, "declining extra alone succeeded")
             } catch let failure as SignerFfiError {
-                guard case .Refused(let kind, _, _, _, _, _, _, _, _, _, let reason, let path) = failure,
+                guard case .Refused(let kind, _, _, _, _, _, _, _, _, _, let reason, let path, _) = failure,
                       let reason else {
                     check(false, "the protocol's refusal gives no reason")
                     return
@@ -145,7 +145,7 @@ func checkApproval() async {
             do {
                 try other.applyConsent(consent: savedConsent)
                 check(false, "mismatched consent was applied")
-            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _) {
+            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _, _) {
                 let declined = try other.declined()
                 verify(kind == .approvalChanged && declined.isEmpty,
                        "mismatched consent reports approval changed")

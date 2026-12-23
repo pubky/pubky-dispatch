@@ -286,6 +286,7 @@ impl RestoreLocal {
         records: state::ReadRecords,
         identity: &[u8; 32],
     ) -> Result<Self> {
+        records.check_version()?;
         let mut damaged = false;
         let flow = match records.flow {
             Ok(flow) => flow,
@@ -405,7 +406,7 @@ impl RestoreLocal {
 }
 
 /// `Ok` where `error` shows records that don't read or verify; else `error` itself, such as a
-/// read the store failed, which says nothing about them.
+/// read the store failed, which says nothing about them, or the records of another version.
 pub(super) fn local_damage(error: SignerError) -> Result<()> {
     if is_local_damage(&error) {
         Ok(())
@@ -414,14 +415,15 @@ pub(super) fn local_damage(error: SignerError) -> Result<()> {
     }
 }
 
-/// Whether `error` shows records that don't read or verify.
+/// Whether `error` shows records that don't read or verify, which a restore replaces. Those
+/// of another version of the signer ([`RecordsFault::InvalidHeader`]) are not damaged: that
+/// version reads them, so nothing here writes over them (Dispatch spec 12.8).
 pub(super) fn is_local_damage(error: &SignerError) -> bool {
     matches!(
         error,
         SignerError::StoredData(_)
             | SignerError::Records(
                 RecordsFault::Undecodable { .. }
-                    | RecordsFault::InvalidHeader
                     | RecordsFault::OtherIdentity
                     | RecordsFault::Incomplete
                     | RecordsFault::Damaged(_),
@@ -743,7 +745,7 @@ impl Signer {
     ///
     /// [`Refusal::AlreadySetUp`] when the store holds records for this identity, but those of
     /// a recovery with the key alone in progress under a key confirmation; otherwise as
-    /// [`Signer::restore`].
+    /// [`Signer::open`] and [`Signer::restore`].
     pub async fn restore_new(
         env: SignerEnv,
         keyring: IdentityKeyring,
@@ -810,8 +812,10 @@ impl Signer {
     /// # Errors
     ///
     /// [`Refusal::AlreadySetUp`] for usable records, [`Refusal::NotSetUp`] for an empty store;
-    /// a host read failure never permits replacement. Intact flows, erasure, hand-over,
-    /// take-over, security alarms and known version or epoch floors still constrain it.
+    /// a host read failure never permits replacement, nor do records of another version of the
+    /// signer ([`RecordsFault::InvalidHeader`]), which the updated app opens. Intact flows,
+    /// erasure, hand-over, take-over, security alarms and known version or epoch floors still
+    /// constrain it.
     /// A completed hand-over refuses with [`SignerError::NotNamed`]. Otherwise as
     /// [`Signer::restore`]. An unknown write requires reopening the actual stored result;
     /// repeating this entry cannot replace a successfully committed usable candidate. With

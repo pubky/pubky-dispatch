@@ -70,15 +70,16 @@ impl SignerEnvironment {
     /// records for the identity is refused with `RefusalKind::AlreadySetUp` and left as it is;
     /// records that don't decode answer `SignerFfiError::Records` (`Undecodable`) first, and
     /// one that stays so is replaced only through
-    /// [`SignerEnvironment::restore_signer_over_unusable`], on its own confirmation. The
-    /// records of a completed hand-over, left when their deletion was interrupted, don't
-    /// count: the restore takes their place (Dispatch spec 12.8). A restore
-    /// that fails after it committed the backup's records leaves them: `open_signer` and
-    /// `resume` go on from them. A failure answers once the host has answered the release of
-    /// the records the restore took; a release it leaves unconfirmed stays owed, and is
-    /// tried again before the store's next acquisition (`release_owed_locks`). A shutdown of
-    /// the store stops a restore still running, at the point it has reached, which leaves
-    /// what a crash there would. The refusals of the backup itself (`NoBackup`,
+    /// [`SignerEnvironment::restore_signer_over_unusable`], on its own confirmation. Those of
+    /// another version of the app answer `RecordsFailure::InvalidHeader`, and nothing
+    /// replaces them: the updated app opens them. The records of a completed hand-over, left
+    /// when their deletion was interrupted, don't count: the restore takes their place
+    /// (Dispatch spec 12.8). A restore that fails after it committed the backup's records
+    /// leaves them: `open_signer` and `resume` go on from them. A failure answers once the host has
+    /// answered the release of the records the restore took; a release it leaves unconfirmed stays
+    /// owed, and is tried again before the store's next acquisition (`release_owed_locks`). A
+    /// shutdown of the store stops a restore still running, at the point it has reached, which
+    /// leaves what a crash there would. The refusals of the backup itself (`NoBackup`,
     /// `UnreadableBackup`, `StaleBackup`, `WrittenByLaterVersion`) and what to do:
     /// [signer host guide, 2.13](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
     pub async fn restore_signer(
@@ -104,8 +105,9 @@ impl SignerEnvironment {
     ///
     /// Shut down an open signer for this identity on the store first: while one holds its
     /// records, this is refused with `StoreErrorKind::InUse`. Usable records are refused with
-    /// `RefusalKind::AlreadySetUp`, a store with none with `RefusalKind::NotSetUp`;
-    /// otherwise as [`SignerEnvironment::restore_signer`].
+    /// `RefusalKind::AlreadySetUp`, a store with none with `RefusalKind::NotSetUp`, and
+    /// records of another version of the app, which the updated app opens, with
+    /// `RecordsFailure::InvalidHeader`; otherwise as [`SignerEnvironment::restore_signer`].
     pub async fn restore_signer_over_unusable(
         &self,
         vault: Box<dyn HostVault>,

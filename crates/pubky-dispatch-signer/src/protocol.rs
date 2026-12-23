@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pubky_dispatch_core::records::{check_grant_path, path_covers};
+use pubky_dispatch_core::records::{AppCert, IdentityDoc, check_grant_path, path_covers};
 use pubky_dispatch_core::scopes::{self, Permission, is_protocol_name, owns_root};
 
 use crate::error::{Refusal, Result};
@@ -120,6 +120,16 @@ pub trait Protocol: Send + Sync {
     ) -> std::result::Result<(), String> {
         let _ = (app_id, scopes, allowed);
         Ok(())
+    }
+
+    /// Whether only one current app at a time may hold `scope`, one of this protocol's own
+    /// scopes as a request names it, sub-scope included: for example, a sub-scope by which
+    /// others tell one of the identity's apps from another (Dispatch spec 3.3). The signer
+    /// then refuses it to an app while the certificate listed for another one names it
+    /// ([`Refusal::ScopeTaken`]). No scope is by default.
+    fn one_app(&self, scope: &str) -> bool {
+        let _ = scope;
+        false
     }
 }
 
@@ -321,6 +331,54 @@ impl Protocols {
         self.owner(scope).is_some_and(|o| o.has_keys)
     }
 
+    /// Whether only one current app at a time may hold `scope`, as its protocol says
+    /// ([`Protocol::one_app`]); `false` for a scope no registered protocol owns.
+    pub fn one_app(&self, scope: &str) -> bool {
+        self.owner(scope)
+            .and_then(|owner| self.protocols.get(owner.protocol))
+            .is_some_and(|protocol| protocol.one_app(scope))
+    }
+
+    /// Check that `app_id` may be given `scopes` beside the other apps `doc`, the newest
+    /// `identity.json`, lists (Dispatch spec 3.3, Dispatch wire 3.9 step 7): a scope only one
+    /// app at a time may hold isn't in the certificate listed for another app, unless the one
+    /// listed for `app_id` names it too, as at a renewal. Scopes are compared whole: a name
+    /// isn't one of its sub-scopes here.
+    ///
+    /// `certs` are the certificates the signer holds. A listed one missing there, as after a
+    /// recovery with the identity key alone, can't be judged and refuses nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ScopeTaken`] for the first such scope, naming the app that holds it.
+    pub(crate) fn check_one_app(
+        &self,
+        doc: &IdentityDoc,
+        certs: &[AppCert],
+        app_id: &[u8; 16],
+        scopes: &[String],
+    ) -> Result<()> {
+        for scope in scopes.iter().filter(|scope| self.one_app(scope)) {
+            let holders: Vec<[u8; 16]> = certs
+                .iter()
+                .filter(|cert| doc.listed_cert(&cert.app_id()) == Some(cert.hash()))
+                .filter(|cert| cert.scopes().contains(scope))
+                .map(AppCert::app_id)
+                .collect();
+            if holders.contains(app_id) {
+                continue;
+            }
+            if let Some(holder) = holders.first() {
+                return Err(Refusal::ScopeTaken {
+                    scope: scope.clone(),
+                    app_id: *holder,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     /// The registered protocols that own some of `scopes`, each once, in the order they were
     /// registered.
     pub fn protocols_of(&self, scopes: &[String]) -> Vec<&str> {
@@ -479,6 +537,10 @@ impl Protocols {
 mod tests {
     use super::*;
     use crate::error::SignerError;
+    use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+    use pubky_dispatch_core::records::{
+        AppCertBody, IdentityBody, IdentityPolicy, Inbox, ListedApp,
+    };
 
     /// A test protocol with neutral scope names.
     struct Alpha;
@@ -682,6 +744,92 @@ mod tests {
             protocols.unowned(&owned(&["alpha", "other", "beta:a", "x:y"])),
             owned(&["other", "x:y"])
         );
+    }
+
+    /// A test protocol whose sub-scopes of `gamma` only one app at a time may hold.
+    struct Gamma;
+
+    impl Protocol for Gamma {
+        fn name(&self) -> &str {
+            "gamma"
+        }
+        fn scopes(&self) -> Vec<ScopeDef> {
+            vec![ScopeDef::keyed("gamma")]
+        }
+        fn check_scopes(&self, _: &[&str]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn permissions(&self, _: &[&str]) -> Vec<Permission> {
+            Vec::new()
+        }
+        fn one_app(&self, scope: &str) -> bool {
+            scope.starts_with("gamma:")
+        }
+    }
+
+    #[test]
+    fn test_protocols_one_app_is_the_owning_protocols_answer() {
+        let protocols = Protocols::new(vec![Arc::new(Alpha), Arc::new(Gamma)]).unwrap();
+        assert!(protocols.one_app("gamma:a"));
+        // A name isn't one of its sub-scopes, a protocol says nothing by default, and a scope
+        // without an owner has no answer.
+        for scope in ["gamma", "alpha", "alpha:a", "other:a", ""] {
+            assert!(!protocols.one_app(scope), "{scope}");
+        }
+    }
+
+    #[test]
+    fn test_protocols_one_app_judges_the_listed_certificates_it_is_given() {
+        let key = IdentityKey::from_secret([1; 32]);
+        let cert = |seed: u8, scopes: &[&str], issued_at: u64| {
+            let keys = AppKeys::from_secrets([seed; 32], [seed + 1; 32]);
+            let body = AppCertBody::new(
+                key.public(),
+                keys.signing_public(),
+                keys.bundle_public(),
+                owned(scopes),
+                &[],
+                issued_at,
+                issued_at + 1_000,
+            );
+            AppCert::issue(&key, body).unwrap()
+        };
+        let earlier = cert(3, &["gamma:a"], 1_000);
+        let first = cert(3, &["gamma:b"], 2_000);
+        let second = cert(5, &["gamma"], 1_000);
+        let mut body = IdentityBody::first(
+            key.public(),
+            [9; 16],
+            Inbox::new("https://dispatch.example", [2; 32]),
+            IdentityPolicy::default(),
+        );
+        body.apps = [&first, &second]
+            .map(|cert| ListedApp {
+                app_id: cert.app_id(),
+                cert: cert.hash(),
+            })
+            .to_vec();
+        let doc = IdentityDoc::sign(&key, body).unwrap();
+        let protocols = Protocols::new(vec![Arc::new(Gamma)]).unwrap();
+        let certs = [earlier, first.clone(), second.clone()];
+        let check = |certs: &[AppCert], app_id: [u8; 16], scopes: &[&str]| {
+            protocols.check_one_app(&doc, certs, &app_id, &owned(scopes))
+        };
+        let taken = SignerError::Refused(Refusal::ScopeTaken {
+            scope: "gamma:b".into(),
+            app_id: first.app_id(),
+        });
+        for app_id in [second.app_id(), [7; 16]] {
+            let error = check(&certs, app_id, &["gamma:c", "gamma:b"]).unwrap_err();
+            assert_eq!(error, taken);
+        }
+        // Its own scope, the scope of an earlier certificate, one covered by a name another
+        // app holds, and that name itself are all free.
+        check(&certs, first.app_id(), &["gamma:b"]).unwrap();
+        check(&certs, second.app_id(), &["gamma:a"]).unwrap();
+        check(&certs, first.app_id(), &["gamma"]).unwrap();
+        // A listed certificate the signer doesn't hold can't be judged.
+        check(&[second], [7; 16], &["gamma:b"]).unwrap();
     }
 
     #[test]
