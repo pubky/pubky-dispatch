@@ -907,18 +907,20 @@ impl App {
         let (proofs, accepted, registered) = loop {
             let batch = Batch::from_body(loss.batch.clone())?;
             let carried = super::renewal::delivered_record(&batch)?;
-            let registers = batch
-                .ops()
-                .iter()
-                .any(|op| matches!(op.body().kind, OpKind::ReceiveKeyPut { .. }));
+            // Not the key held under its number: a device sync may have brought another device's
+            // since, which the service registered under it.
+            let ours = batch.ops().iter().find_map(|op| match &op.body().kind {
+                OpKind::ReceiveKeyPut { record } => Some(record.clone()),
+                _ => None,
+            });
             let current = match self.submit(&batch).await {
-                Ok(submitted) => break (submitted.proofs, Some(carried), registers),
+                Ok(submitted) => break (submitted.proofs, Some(carried), ours.is_some()),
                 // The record alone: the service holds it, or a later one of the app's
                 // (Dispatch spec 4.2).
                 Err(AppError::Dispatch(ClientError::Dispatch {
                     code: ErrorCode::Conflict,
                     ..
-                })) if !registers => break (Vec::new(), None, false),
+                })) if ours.is_none() => break (Vec::new(), None, false),
                 Err(AppError::Dispatch(ClientError::Dispatch {
                     code: ErrorCode::Conflict,
                     current,
@@ -927,8 +929,8 @@ impl App {
                 Err(error) => return Err(error),
             };
             let named = self.conflict_receive_key(&current).await?;
-            let ours = self.state.receive_keys.get(&loss.key_n).map(|h| h.key.kid);
-            if Some(named.kid()) == ours {
+            let named = named.ok_or_else(Self::no_key_named)?;
+            if ours.as_ref() == Some(named.signed()) {
                 break (Vec::new(), Some(carried), true);
             }
             self.registered_elsewhere(loss.key_n, &named).await?;

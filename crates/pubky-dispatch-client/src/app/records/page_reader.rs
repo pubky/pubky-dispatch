@@ -19,7 +19,9 @@ pub(in crate::app) struct PageReader {
 }
 
 /// A search for the account's signed renewal is independent of delivery to the
-/// protocol. The normal feed cursor stays before its outstanding listing.
+/// protocol. The normal feed cursor stays before its outstanding listing. It looks from
+/// the cursor on, and at the feed's end once more from the feed's start: an app restored
+/// from a backup made after its cursor passed the renewal's `cert.put` finds it only there.
 #[derive(Serialize, Deserialize)]
 struct RenewalSearch {
     #[serde(with = "serde_b64")]
@@ -28,6 +30,7 @@ struct RenewalSearch {
     #[serde(with = "serde_b64")]
     cert: [u8; 32],
     after: u64,
+    from_start: bool,
 }
 
 impl App {
@@ -126,15 +129,24 @@ impl App {
     /// protocol is held before its listing. Its normal ordered feed still owes
     /// all entries, including any messages before the renewal.
     pub(super) async fn follow_page_reader(&mut self, own: OwnDirectory) -> Result<(), AppError> {
-        let me = self.app_id();
-        let listed = own.directory.identity.listed_cert(&me);
-        if matches!(self.take_directory_cert(own).await?, Listed::NotCurrentHere) {
-            return Ok(());
+        if !matches!(self.take_directory_cert(own).await?, Listed::NotCurrentHere) {
+            self.look_for_listed_renewal().await?;
         }
-        let Some(cert) = listed.filter(|hash| {
-            *hash != self.state.cert.hash() && self.state.own_doc.listed_cert(&me) == Some(*hash)
-        }) else {
-            return Ok(());
+        Ok(())
+    }
+
+    /// Look through one more page of the feed for the certificate the newest own
+    /// `identity.json` lists for the app, and take it when it is there. Whether there is
+    /// more to look through.
+    pub(in crate::app) async fn look_for_listed_renewal(&mut self) -> Result<bool, AppError> {
+        let me = self.app_id();
+        let Some(cert) = self
+            .state
+            .own_doc
+            .listed_cert(&me)
+            .filter(|hash| *hash != self.state.cert.hash())
+        else {
+            return Ok(false);
         };
         let generation = self.state.meta.generation;
         let service = self.state.meta.service_key;
@@ -144,11 +156,14 @@ impl App {
             0
         };
         let prior = self.reader().get::<RenewalSearch>(READER_RENEWAL).await?;
-        let after = prior
+        let (after, from_start) = prior
             .filter(|search| {
                 search.service == service && search.generation == generation && search.cert == cert
             })
-            .map_or(delivered, |search| search.after.max(delivered));
+            .map_or((delivered, delivered == 0), |search| {
+                let from = if search.from_start { 0 } else { delivered };
+                (search.after.max(from), search.from_start)
+            });
         let result = self
             .client
             .feed(FeedQuery {
@@ -167,7 +182,7 @@ impl App {
             || page.freeze.is_some()
             || page.scanned_through < after
         {
-            return Ok(());
+            return Ok(false);
         }
         let mut tx = self.tx()?;
         for member in &page.items {
@@ -201,21 +216,25 @@ impl App {
                 }
                 tx.delete(READER_RENEWAL)?;
                 self.commit(tx).await?;
-                return Ok(());
+                return Ok(false);
             }
         }
-        if page.scanned_through > after {
-            tx.put(
-                READER_RENEWAL,
-                &RenewalSearch {
-                    service,
-                    generation,
-                    cert,
-                    after: page.scanned_through,
-                },
-            )?;
+        let ahead = page.more && page.scanned_through > after;
+        let search = RenewalSearch {
+            service,
+            generation,
+            cert,
+            after: if ahead || from_start {
+                page.scanned_through
+            } else {
+                0
+            },
+            from_start: from_start || !ahead,
+        };
+        if search.after != after || search.from_start != from_start {
+            tx.put(READER_RENEWAL, &search)?;
             self.commit(tx).await?;
         }
-        Ok(())
+        Ok(ahead || !from_start)
     }
 }

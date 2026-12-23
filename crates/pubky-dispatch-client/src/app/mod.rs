@@ -1041,10 +1041,6 @@ pub struct App {
     /// and the app holds no `cert.put` for, without finding it, device clock
     /// ([`App::take_renewal_listed_elsewhere`]). In memory only.
     renewal_looked_ms: Option<u64>,
-    /// How far ahead in the feed a restore looked for its certificate when the call's time
-    /// was up ([`App::take_listed_cert_ahead`]): the next read looks on from there. In memory
-    /// only.
-    cert_looked_seq: u64,
     /// Where a wait for the feed starts, as the last read left it ([`App::feed_wait`]). In
     /// memory only: a restart waits from the cursor.
     next_wait: wait::NextWait,
@@ -1397,7 +1393,6 @@ impl App {
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
-                cert_looked_seq: 0,
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
@@ -1585,7 +1580,6 @@ impl App {
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
-                cert_looked_seq: 0,
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
@@ -2475,9 +2469,9 @@ impl App {
     ///
     /// The app enters reconcile mode. At its next call it takes the certificate its current
     /// `identity.json` lists, read with its own record from the directory, if the backup
-    /// predates a renewal, another device's included, checks its receive key
-    /// record, and registers a fresh key if it rotated after the backup. It takes the
-    /// registrations made since the backup as its own, and tells the host of them once
+    /// predates a renewal, another device's included, and registers a fresh receive key
+    /// before it reads its feed, also when the backup's is still the current one. It takes
+    /// the registrations made since the backup as its own, and tells the host of them once
     /// ([`AppEvent::RegisteredElsewhere`]).
     ///
     /// The host calls [`App::refresh_identity`] after the restore and before the first
@@ -2658,8 +2652,8 @@ impl App {
     ///
     /// # Errors
     ///
-    /// As [`App::load`], [`App::backup_layered`] and [`App::restore`]; the store then keeps
-    /// what it held.
+    /// As [`App::load`], [`App::backup_layered`] and [`App::restore`]. The store then holds
+    /// the app as it was, with at most the upkeep a load and a backup commit for themselves.
     pub async fn restore_from_store(
         env: AppEnv,
         protocols: impl Into<ProtocolSet>,
@@ -3520,7 +3514,6 @@ impl App {
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
-                cert_looked_seq: 0,
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),

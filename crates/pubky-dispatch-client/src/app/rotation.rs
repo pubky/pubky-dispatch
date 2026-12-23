@@ -33,6 +33,11 @@ use crate::client::Batch;
 use crate::client::answers::OwnDirectory;
 use crate::error::ClientError;
 
+/// Where the receive key numbers end that an app takes from an answer it can't verify
+/// (Dispatch wire 6.2). An app that registered a key every second would reach it after 136
+/// years, and the numbers left above it never run out.
+const UNVERIFIED_N_END: u64 = 1 << 32;
+
 /// What [`App::own_directory_key`] read from the own directory.
 pub(crate) enum DirectoryKey {
     /// The app's current receive key record, if the directory shows one.
@@ -83,8 +88,8 @@ impl App {
     }
 
     /// Register a fresh receive key, `n` one higher than the current one (Dispatch spec 3.6).
-    /// Returns `false` when another device of the app registered first and this device
-    /// discarded its key.
+    /// Returns `false` when another device of the app registered first, or when a key sent
+    /// before, its answer lost, was cut off since: the next call registers above it.
     ///
     /// # Errors
     ///
@@ -162,8 +167,8 @@ impl App {
     /// A `409 conflict` can say the highest `n` registered: in `current.highest_n`, after a
     /// scope-removing reduction cut off the app's receive key, or, for a restore's own key,
     /// as the `n` of the record it names, also when that record doesn't verify (Dispatch spec
-    /// 3.6, 12.4; Dispatch wire 6.2). This device then drops the unregistered `n` and tries
-    /// once more, one above that number. A wrong number only brings another conflict.
+    /// 3.6, 12.4; Dispatch wire 6.2). This device then lets go of `n` ([`App::let_go`]) and
+    /// tries once more, one above that number. A wrong number only brings another conflict.
     async fn register(&mut self, mut n: u64) -> Result<bool, AppError> {
         let mut retried = false;
         loop {
@@ -185,11 +190,16 @@ impl App {
                     current,
                     ..
                 })) => {
-                    if !retried && let Some(next) = self.number_after(&held, &current)? {
+                    if !retried && let Some(next) = self.number_after(&held, &current) {
                         let mut tx = self.tx()?;
-                        tx.delete(&key::receive_key(n))?;
-                        self.state.receive_keys.remove(&n);
+                        // First what can fail: memory changes only with the commit.
                         self.put_new_key(next, &mut tx)?;
+                        // A bare number says nothing of this key: it may even be its own,
+                        // cut off by a reduction.
+                        let never_was = self
+                            .named_receive_key(&current)
+                            .is_some_and(|record| record.n() <= n);
+                        self.let_go(n, !never_was, &mut tx)?;
                         self.commit(tx).await?;
                         n = next;
                         retried = true;
@@ -203,12 +213,9 @@ impl App {
     }
 
     /// The number to register at instead of `held`'s, refused with a `409 conflict` whose
-    /// `current` is given; `None` when it says none, or names `held` itself.
-    fn number_after(
-        &self,
-        held: &HeldKey,
-        current: &serde_json::Value,
-    ) -> Result<Option<u64>, AppError> {
+    /// `current` is given; `None` when it says none, or one no app reaches
+    /// ([`UNVERIFIED_N_END`]), or names `held` itself.
+    fn number_after(&self, held: &HeldKey, current: &serde_json::Value) -> Option<u64> {
         let open = self.restore_key_open();
         let named = current
             .get("receive_key")
@@ -218,28 +225,58 @@ impl App {
             .and_then(|doc| doc.peek::<ReceiveKeyBody>().ok())
             .map(|body| body.n);
         let highest = conflict_highest_n(current).filter(|n| open || *n >= held.key.n);
-        let Some(next) = named.or(highest).map(|n| n.checked_add(1)) else {
-            return Ok(None);
-        };
-        let next =
-            next.ok_or_else(|| AppError::InvalidData("receive key numbers ran out".into()))?;
+        let next = named
+            .or(highest)
+            .filter(|n| *n < UNVERIFIED_N_END)?
+            .checked_add(1)?;
         // A key of the backup no service registered gives way; a registered one never.
-        Ok(Some(next).filter(|next| {
-            *next != held.key.n
-                && self
-                    .state
-                    .receive_keys
-                    .get(next)
-                    .is_none_or(|other| !other.registered)
-        }))
+        let free = self
+            .state
+            .receive_keys
+            .get(&next)
+            .is_none_or(|other| !other.registered);
+        (next != held.key.n && free).then_some(next)
+    }
+
+    /// Whether the key held under `n` isn't one the service is known to have registered.
+    fn holds_unregistered(&self, n: u64) -> bool {
+        self.state
+            .receive_keys
+            .get(&n)
+            .is_some_and(|held| !held.registered)
+    }
+
+    /// The held key `n` isn't the one registered under its number, or not any more, in `tx`
+    /// and memory: its batch isn't sent again. One the service took, or may have taken with
+    /// its answer lost, stays until the feed passes the registration after it
+    /// ([`App::delete_retired_keys`]): senders sealed to it until then (Dispatch spec 3.6).
+    /// Any other was never registered, and goes with its kid, so its number counts for
+    /// nothing. The service takes only the number after its highest (Dispatch wire 6.2), so
+    /// that is one whose number, or a lower one, it shows as another key's, or takes later.
+    fn let_go(&mut self, n: u64, may_be_registered: bool, tx: &mut Tx) -> Result<(), AppError> {
+        let Some(held) = self.state.receive_keys.get_mut(&n) else {
+            return Ok(());
+        };
+        if held.registered || may_be_registered {
+            held.pending.clear();
+            return tx.put(&key::receive_key(n), held);
+        }
+        let kid = held.key.kid;
+        tx.delete(&key::receive_key(n))?;
+        tx.delete(&key::kid(&kid))?;
+        self.state.receive_keys.remove(&n);
+        self.state.known_kids.remove(&kid);
+        Ok(())
     }
 
     /// Note in `tx` and memory that the service followed holds the registration of the held
     /// key `n`, with the `seq` and service time of its chain item when known.
     ///
-    /// A key whose registration this app sent since a restore is the restore's own: from now
-    /// on the app takes no registration it meets as its own (Dispatch spec 3.6, 12.4). A
-    /// restore drops the batches its backup kept, so a key of the backup never counts.
+    /// Every way of registering a key ends here, a rotation's as a move's and a loss's: once
+    /// a key made since a restore is registered, the app takes no registration it meets as
+    /// its own (Dispatch spec 3.6, 12.4). Such a key has a batch to send, since a restore
+    /// drops the ones its backup kept, or, its batch signed again for another service, a
+    /// number above the backup's.
     pub(super) fn note_registered(
         &mut self,
         n: u64,
@@ -254,14 +291,25 @@ impl App {
             held.reg_time_ms = Some(time);
         }
         let sent = !std::mem::take(&mut held.pending).is_empty();
-        held.registered = true;
+        let new = !std::mem::replace(&mut held.registered, true);
         tx.put(&key::receive_key(n), held)?;
-        if sent
-            && let Some(restore) = self.state.restore.as_mut()
+        if let Some(restore) = self.state.restore.as_mut()
             && restore.key_open
+            && (sent || (new && n > restore.n_floor))
         {
             restore.key_open = false;
             tx.put(key::RESTORE, restore)?;
+            // One tried above it was refused, and never was registered ([`App::let_go`]).
+            let refused: Vec<u64> = self
+                .state
+                .receive_keys
+                .range(n.saturating_add(1)..)
+                .filter(|(_, held)| !held.registered)
+                .map(|(above, _)| *above)
+                .collect();
+            for above in refused {
+                self.let_go(above, false, tx)?;
+            }
         }
         Ok(())
     }
@@ -293,7 +341,18 @@ impl App {
         held: &HeldKey,
         current: &serde_json::Value,
     ) -> Result<bool, AppError> {
-        let record = self.conflict_receive_key(current).await?;
+        let Some(record) = self.conflict_receive_key(current).await? else {
+            // Without any `current`, the service applied this very batch before, and its
+            // proofs are gone (Dispatch wire 6.4 step 5): the key was registered, and a
+            // reduction cut it off since. The next registration goes above it.
+            if !current.is_null() {
+                return Err(Self::no_key_named());
+            }
+            let mut tx = self.tx()?;
+            self.let_go(n, true, &mut tx)?;
+            self.commit(tx).await?;
+            return Ok(false);
+        };
         if record.kid() == held.key.kid {
             self.key_registered(n, None).await?;
             return Ok(true);
@@ -315,31 +374,31 @@ impl App {
     }
 
     /// [`App::named_receive_key`]; without one, the own entry in the directory (Dispatch wire
-    /// 6.2).
+    /// 6.2). `None` when neither shows a key.
     pub(crate) async fn conflict_receive_key(
         &mut self,
         current: &serde_json::Value,
-    ) -> Result<ReceiveKeyRecord, AppError> {
-        let record = match self.named_receive_key(current) {
-            Some(record) => Some(record),
-            None => match self.own_directory_key().await? {
-                DirectoryKey::Key(record) => record,
-                DirectoryKey::NotCurrentHere => {
-                    return Err(
-                        Refusal::NotNow("the app is not current at this service".into()).into(),
-                    );
-                }
-            },
-        };
-        record.ok_or_else(|| {
-            AppError::InvalidData(
-                "Dispatch wire 6.2: a registration conflict that names no receive key".into(),
-            )
-        })
+    ) -> Result<Option<ReceiveKeyRecord>, AppError> {
+        if let Some(record) = self.named_receive_key(current) {
+            return Ok(Some(record));
+        }
+        match self.own_directory_key().await? {
+            DirectoryKey::Key(record) => Ok(record),
+            DirectoryKey::NotCurrentHere => {
+                Err(Refusal::NotNow("the app is not current at this service".into()).into())
+            }
+        }
+    }
+
+    pub(super) fn no_key_named() -> AppError {
+        AppError::InvalidData(
+            "Dispatch wire 6.2: a registration conflict that names no receive key".into(),
+        )
     }
 
     /// Another key holds the place this device's key `n` was registered for (Dispatch spec
-    /// 3.6): this device discards its own, never registered. A key one of the app's devices
+    /// 3.6): this device lets go of its own ([`App::let_go`]), which may have been registered
+    /// only if the other's number is higher. A key one of the app's devices
     /// made is adopted; with keys shared across devices, an unknown one waits for the
     /// device sync. A restore whose own key isn't registered pauses on none: whoever made the
     /// key, it registers its own above it at the next read (Dispatch spec 12.4). Any other
@@ -356,8 +415,7 @@ impl App {
         record: &ReceiveKeyRecord,
     ) -> Result<(), AppError> {
         let mut tx = self.tx()?;
-        tx.delete(&key::receive_key(n))?;
-        self.state.receive_keys.remove(&n);
+        self.let_go(n, record.n() > n, &mut tx)?;
         let known = self.state.known_kids.contains_key(&record.kid());
         let awaits_sync = !known && self.state.device.multi_device;
         if !known && !awaits_sync {
@@ -473,6 +531,11 @@ impl App {
             }
             return Ok(RegistrationStep::Continue);
         }
+        // A number is registered once: a key held under it, its registration not answered,
+        // never was.
+        if self.holds_unregistered(n) {
+            self.let_go(n, false, tx)?;
+        }
         let highest = self.current_n().unwrap_or(0);
         let known = self.state.known_kids.contains_key(&record.kid());
         let mut registration = Registration {
@@ -573,19 +636,20 @@ impl App {
         let Some(restore) = self.state.restore.as_ref().filter(|r| !r.key_checked) else {
             return Ok(());
         };
-        let n_floor = restore.n_floor;
+        let (n_floor, key_open) = (restore.n_floor, restore.key_open);
         let mut tx = self.tx()?;
         let mut held_current = false;
         if let Some(record) = current {
             let n = record.n();
-            if let Some(held) = self.state.receive_keys.get_mut(&n)
+            if let Some(held) = self.state.receive_keys.get(&n)
                 && held.key.kid == record.kid()
             {
-                held.registered = true;
-                tx.put(&key::receive_key(n), held)?;
-                // A key above the backup's is the restore's own, or one a device made since and
-                // shared before this read: the app may lack a key between the two.
-                held_current = n <= n_floor;
+                // The restore's own key, its answer lost, is registered. Once it is, the
+                // current key is that one or a later one, whatever its number. One above the
+                // backup's is one a device made since and shared before this read: the app
+                // may lack a key between the two.
+                held_current = key_open && held.pending.is_empty() && n <= n_floor;
+                self.note_registered(n, None, &mut tx)?;
             } else if !self.state.known_kids.contains_key(&record.kid())
                 && !self.state.device.multi_device
             {
@@ -607,8 +671,8 @@ impl App {
     /// until answered.
     ///
     /// A service that cut off the app's keys for a removed scope takes a new one only under
-    /// the certificate the own `identity.json` lists: a backup from before that renewal has
-    /// it still ahead in its feed ([`App::take_listed_cert_ahead`]).
+    /// the certificate the own `identity.json` lists, which the backup may not hold
+    /// ([`App::take_listed_cert_ahead`]).
     pub(crate) async fn register_restore_key(&mut self) -> Result<(), AppError> {
         if !self.restore_key_open() {
             return Ok(());
@@ -617,12 +681,16 @@ impl App {
         if let Err(error) = &answered
             && error.code() == Some(ErrorCode::BadRequest)
         {
-            self.take_listed_cert_ahead().await?;
+            // Boxed, as `App::receive_inner` says: every read awaits this.
+            Box::pin(self.take_listed_cert_ahead()).await?;
             answered = self.register_own_key().await;
         }
         let registered = answered?;
         if !registered {
-            return Err(Refusal::NotNow("another device registered a key meanwhile".into()).into());
+            return Err(Refusal::NotNow(
+                "the number of its receive key was taken meanwhile".into(),
+            )
+            .into());
         }
         Ok(())
     }
@@ -765,6 +833,7 @@ impl App {
             // mean nothing (Dispatch spec 3.6).
             let same_sequence = self.current_sequence(keys.generation);
             let mut held_keys = Vec::new();
+            let mut answered = Vec::new();
             for shared in keys.receive_keys {
                 let n = shared.key.n;
                 // One this device holds already, whose registration only the other one saw.
@@ -774,14 +843,22 @@ impl App {
                     && shared.registered
                     && same_sequence
                 {
+                    // That answers a registration this device still had to send.
                     let mut held = held.clone();
+                    held.pending.clear();
                     held.registered = true;
                     held_keys.push((n, held));
+                    answered.push(n);
                     continue;
                 }
-                // A retired key this device deleted once the cursor passed its successor's
-                // registration doesn't come back from another device (Dispatch spec 3.6).
-                if self.state.receive_keys.contains_key(&n)
+                let registration = self.registration_of(n, &shared.key.kid);
+                let registered = registration.is_some() || (shared.registered && same_sequence);
+                // A number is registered once: a key the service registered takes the place of
+                // one held under its number that never was. A retired key this device deleted
+                // once the cursor passed its successor's registration doesn't come back from
+                // another device (Dispatch spec 3.6).
+                if (self.state.receive_keys.contains_key(&n)
+                    && !(registered && self.holds_unregistered(n)))
                     || held_keys.iter().any(|(m, _)| *m == n)
                     || self.successor_passed(n)
                 {
@@ -794,13 +871,12 @@ impl App {
                         "device sync: a receive key record doesn't verify for its key".into(),
                     ));
                 }
-                let registration = self.registration_of(n, &shared.key.kid);
                 let held = HeldKey {
                     key: shared.key,
                     record: shared.record,
                     reg_seq: registration.and_then(|r| r.seq),
                     reg_time_ms: registration.and_then(|r| r.at_ms),
-                    registered: registration.is_some() || (shared.registered && same_sequence),
+                    registered,
                     pending: Vec::new(),
                 };
                 held_keys.push((n, held));
@@ -838,12 +914,6 @@ impl App {
             for (kid, n) in &kids {
                 tx.put(&key::kid(kid), &KnownKid { n: *n })?;
             }
-            for (n, held) in &held_keys {
-                tx.put(&key::receive_key(*n), held)?;
-                if self.registration_of(*n, &held.key.kid).is_some() {
-                    tx.delete(&key::registration(*n))?;
-                }
-            }
             if rotation_ms > self.state.rotation.last_ms {
                 let rotation = Rotation {
                     last_ms: rotation_ms,
@@ -867,6 +937,15 @@ impl App {
                 Some((n, r)) => Some(self.put_pause(*n, &r.kid, r.at_ms, &mut tx).await?),
                 None => None,
             };
+            for n in answered {
+                self.note_registered(n, None, &mut tx)?;
+            }
+            for (n, held) in &held_keys {
+                tx.put(&key::receive_key(*n), held)?;
+                if self.registration_of(*n, &held.key.kid).is_some() {
+                    tx.delete(&key::registration(*n))?;
+                }
+            }
             self.commit(tx).await?;
             if let Some(pause) = pause {
                 self.take_pause(pause);

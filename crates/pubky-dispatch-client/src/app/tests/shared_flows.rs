@@ -23815,16 +23815,29 @@ async fn backed_up_before_a_reduction(s: &Setup) -> (crate::app::AppBackup, Vec<
     (backup, notes, renewed)
 }
 
-/// `backup` restored on a store of its own, reading one item a page.
-async fn restored_by_items(s: &Setup, backup: &crate::app::AppBackup) -> App {
-    let config = AppConfig {
+fn one_item_a_page() -> AppConfig {
+    AppConfig {
         page_size: 1,
         ..World::config()
-    };
-    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
-    App::restore(s.env_on(store), s.protocol.clone(), config, backup)
+    }
+}
+
+/// `backup` restored on `store`, reading one item a page.
+async fn restored_on(
+    s: &Setup,
+    store: &Arc<dyn StateStore>,
+    backup: &crate::app::AppBackup,
+) -> App {
+    let env = s.env_on(Arc::clone(store));
+    App::restore(env, s.protocol.clone(), one_item_a_page(), backup)
         .await
         .unwrap()
+}
+
+/// `backup` restored on a store of its own, reading one item a page.
+async fn restored_by_items(s: &Setup, backup: &crate::app::AppBackup) -> App {
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    restored_on(s, &store, backup).await
 }
 
 #[tokio::test]
@@ -23917,6 +23930,224 @@ async fn test_restore_after_a_scope_removal_delivers_the_record_its_backup_owed(
         Some(restored.record())
     );
     assert_eq!(s.w.dispatch.app(&restored.app_id()).receive_n, Some(1));
+}
+
+/// How often `events` tell that the app took a certificate.
+fn certificates_taken(events: &[AppEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, AppEvent::CertificateTaken { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn test_restore_reads_a_reduction_the_homeserver_does_not_show_yet() {
+    // The signer delivers a reduction to the service before it publishes it, after the
+    // restore read its entry and before its key was registered. The service then refuses the
+    // key, and the document the app holds is the one before: the app reads the directory
+    // again, takes the renewal and goes on, also when it was loaded again in between
+    // (Dispatch wire 3.8, Dispatch spec 12.4).
+    for loaded in [false, true] {
+        let s = Setup::new();
+        let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
+        let backup = wallet.backup().await.unwrap();
+        let me = wallet.app_id();
+        let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+        let mut restored = restored_on(&s, &store, &backup).await;
+        s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        });
+        assert!(restored.receive(None).await.is_err());
+        assert!(restored.state.restore.as_ref().unwrap().key_checked);
+
+        s.w.clock.advance_ms(1_000);
+        let earlier = wallet.cert().clone();
+        let published = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+        let renewed = renewed_cert(&s, "wallet", &["sample-a"]);
+        let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+        s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+        s.w.homeserver.publish(&published).unwrap();
+
+        if loaded {
+            drop(restored);
+            let env = s.env_on(Arc::clone(&store));
+            restored = App::load(env, s.protocol.clone(), one_item_a_page(), me)
+                .await
+                .unwrap();
+        }
+        let report = restored.receive(None).await.unwrap();
+        assert!(restored.state.gone.is_none(), "{loaded}");
+        assert!(!report.stopped);
+        assert_eq!(restored.cert().hash(), renewed.hash());
+        assert_eq!(certificates_taken(&report.events), 1);
+        assert!(!restored.restore_key_open());
+        assert_eq!(s.w.dispatch.app(&me).receive_n, Some(1));
+    }
+}
+
+#[tokio::test]
+async fn test_restore_finds_its_certificate_behind_its_cursor() {
+    // The backup was made after the app read its renewal's `cert.put` and before the own
+    // `identity.json` listed it: only the feed up to the backup's cursor holds it, so the
+    // look goes on from the feed's start once it met the end, one page a call at worst.
+    for budget_ms in [None, Some(0)] {
+        let s = Setup::new();
+        let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
+        let me = wallet.app_id();
+        s.w.clock.advance_ms(1_000);
+        let earlier = wallet.cert().clone();
+        let renewed = renewed_cert(&s, "wallet", &["sample-a"]);
+        wallet.receive(None).await.unwrap();
+        let backup = wallet.backup().await.unwrap();
+        assert_eq!(backup.cert, *earlier.signed());
+        s.w.note(me, "after the backup");
+        let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+        s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+
+        let mut restored = restored_by_items(&s, &backup).await;
+        let start = restored.cursor();
+        if let Some(budget_ms) = budget_ms {
+            restored.config.call_budget_ms = budget_ms;
+        }
+        let mut looks = 0;
+        while restored.restore_key_open() {
+            assert_eq!(restored.cursor(), start);
+            let _ = restored.receive(None).await;
+            looks += 1;
+            assert!(looks < 40, "the look never ends");
+        }
+        assert_eq!(looks == 1, budget_ms.is_none());
+        assert_eq!(restored.cert().hash(), renewed.hash());
+        assert_eq!(s.w.dispatch.app(&me).receive_n, Some(1));
+    }
+}
+
+#[tokio::test]
+async fn test_restore_delivers_the_record_its_backup_owed_as_it_is() {
+    // The backup holds the listed certificate and its record: the restore sends that very
+    // record, again after a lost request, and tells no certificate taken.
+    let s = Setup::new();
+    let (backup, _, renewed) = backed_up_before_a_reduction(&s).await;
+    let mut wallet = restored_by_items(&s, &backup).await;
+    s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
+        path: "ops".into(),
+        after: 1,
+    });
+    assert!(wallet.receive(None).await.is_err());
+    let backup = wallet.backup().await.unwrap();
+    assert_eq!(backup.cert, *renewed.signed());
+    drop(wallet);
+
+    let mut restored = restored_by_items(&s, &backup).await;
+    let me = restored.app_id();
+    s.w.clock.advance_ms(1_000);
+    s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
+        path: "ops".into(),
+        after: 1,
+    });
+    assert!(restored.receive(None).await.is_err());
+    s.w.clock.advance_ms(1_000);
+    let mut events = restored.receive(None).await.unwrap().events;
+    events.extend(restored.take_events());
+    assert_eq!(certificates_taken(&events), 0, "{events:?}");
+    assert_eq!(s.w.dispatch.app(&me).record, Some(backup.record));
+    assert!(!restored.restore_key_open());
+}
+
+#[tokio::test]
+async fn test_restore_keeps_its_unanswered_key_when_a_reduction_cut_it_off() {
+    // The service took the restore's key 1 and its answer was lost; a sender sealed to it,
+    // and then a reduction cut it off. The app comes back once the service dropped the
+    // answer, or the batch altogether (Dispatch wire 6.4 step 5): the refusal then names no
+    // number, or 1 as the highest one registered. Either way the app registers above it, and
+    // keeps key 1 until the read passes that registration.
+    for batch_dropped in [false, true] {
+        let s = Setup::new();
+        let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
+        let backup = wallet.backup().await.unwrap();
+        let me = wallet.app_id();
+        let mut restored = restored_by_items(&s, &backup).await;
+        s.w.dispatch
+            .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
+        assert!(restored.receive(None).await.is_err());
+        let own = restored.state.receive_keys[&1].key.kid;
+        s.w.note(me, "to the restore's first key");
+        s.w.clock.advance_ms(1_000);
+        let earlier = wallet.cert().clone();
+        let renewed = renewed_cert(&s, "wallet", &["sample-a"]);
+        let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+        s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+        if batch_dropped {
+            s.w.dispatch.lock().batches.clear();
+        } else {
+            s.w.clock
+                .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS);
+            assert!(restored.receive(None).await.is_err());
+        }
+
+        let mut more = restored.receive(None).await.unwrap().more;
+        assert_eq!(s.w.dispatch.app(&me).receive_n, Some(2), "{batch_dropped}");
+        assert_eq!(restored.state.receive_keys[&1].key.kid, own);
+        while more {
+            let report = restored.receive(None).await.unwrap();
+            let unopened = |event: &AppEvent| matches!(event, AppEvent::Unopenable { .. });
+            assert!(!report.events.iter().any(unopened));
+            more = report.more;
+        }
+        assert_eq!(restored.receive_key_numbers(), [2]);
+        assert_eq!(restored.pause(), None);
+    }
+}
+
+#[tokio::test]
+async fn test_restore_of_a_key_never_sent_still_rotates_after_a_reduction() {
+    // The backup holds key 1, which never reached the service, and a reduction cut key 0 off:
+    // the refusal of key 2 only says that 0 was the highest number, which doesn't prove
+    // anything of key 2. That the service then registers key 1 does.
+    let s = Setup::new();
+    let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
+    let me = wallet.app_id();
+    wallet.new_key(1).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    s.w.clock.advance_ms(1_000);
+    let earlier = wallet.cert().clone();
+    let renewed = renewed_cert(&s, "wallet", &["sample-a"]);
+    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+
+    let mut restored = restored_by_items(&s, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert_eq!(s.w.dispatch.app(&me).receive_n, Some(1));
+    assert_eq!(restored.receive_key_numbers().last(), Some(&1));
+    assert!(restored.rotate().await.unwrap());
+    assert_eq!(s.w.dispatch.app(&me).receive_n, Some(2));
+}
+
+#[tokio::test]
+async fn test_rotation_answered_too_late_goes_above_a_key_cut_off() {
+    // A rotation's answer was lost, a reduction cut its key off, and the app comes back once
+    // the service dropped the answer: no key is current, and no refusal names a number.
+    let s = Setup::new();
+    let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
+    let me = wallet.app_id();
+    s.w.dispatch
+        .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
+    assert!(wallet.rotate().await.is_err());
+    s.w.clock.advance_ms(1_000);
+    let earlier = wallet.cert().clone();
+    let renewed = renewed_cert(&s, "wallet", &["sample-a"]);
+    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+    s.w.clock
+        .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS);
+    assert!(!wallet.rotate().await.unwrap());
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+    }
+    assert_eq!(wallet.cert().hash(), renewed.hash());
+    assert_eq!(s.w.dispatch.app(&me).receive_n, Some(2));
+    assert_eq!(wallet.receive_key_numbers().last(), Some(&2));
 }
 
 #[tokio::test]
