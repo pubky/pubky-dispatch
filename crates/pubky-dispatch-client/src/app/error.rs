@@ -9,8 +9,14 @@ use pubky_dispatch_core::http::{ErrorCode, Retry};
 use crate::error::{BatchError, ClientError, StoreError, TransportError};
 
 /// Evidence of misbehaviour that stops the app (Dispatch spec 4.3, 10.1). The app keeps it
-/// in its store and shows it to the user; it makes no new writes through the service until
-/// the user resolves it.
+/// in its store and shows it to the user, and asks nothing more of the service it stopped at.
+///
+/// It reads its own `identity.json` further, at each [`super::App::receive`]. The alarm ends
+/// ([`super::AppEvent::AlarmEnded`]) in the commit in which the app follows a later
+/// generation: the signer declared a provider loss, at the same service or another one, or
+/// moved the identity or changed the service key (Dispatch spec 12.5, 12.6). Later answers
+/// of the same service never end it. A backup carries no alarm: a restored app starts
+/// without one.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum Alarm {
@@ -76,7 +82,8 @@ impl std::fmt::Display for Alarm {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Refusal {
-    /// The app stopped on an alarm; it makes no further reads or writes.
+    /// The app stopped on an alarm ([`super::App::alarm`]): it reads only its own
+    /// `identity.json`, until a later generation ends the alarm ([`Alarm`]).
     Stopped,
     /// Another copy of the app took over: this one is paused ([`super::Pause`], Dispatch spec
     /// 3.6) until a restore on this device.

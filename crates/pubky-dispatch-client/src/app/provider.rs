@@ -21,6 +21,9 @@
 //!   cancelled freeze (the old service's feed page carries none) ends the move.
 //! - **A key change in place**, or a move the app never saw frozen, is followed the same way
 //!   from the switch on.
+//! - **Stopped on an alarm** (Dispatch spec 10.1), the app reads its own `identity.json` from
+//!   the Homeserver and asks the service it stopped at nothing. A later generation is
+//!   followed as a provider loss, or as a move the app never saw frozen, and ends the alarm.
 //! - **Revocation and erasure.** An own `identity.json` that lists the app in `removed`, or a
 //!   `403 not_current` answer from the service and generation the newest one names, while
 //!   it doesn't list the app with another certificate, means the app isn't current. A `404`
@@ -410,7 +413,8 @@ impl App {
     ///
     /// # Errors
     ///
-    /// [`super::Refusal::Stopped`] or [`super::Refusal::Left`]; an alarm a step raised; a
+    /// [`super::Refusal::Stopped`] while an alarm stops the app and its `identity.json` names
+    /// no later generation; [`super::Refusal::Left`]; an alarm a step raised; a
     /// failed call or commit, after which the next call resumes at the step it stopped in.
     pub async fn follow_provider(&mut self) -> Result<ProviderStatus, AppError> {
         // A read stopped part-way may have left the list step deferred: the host's call
@@ -432,7 +436,7 @@ impl App {
     async fn follow_provider_now(&mut self) -> Result<ProviderStatus, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            self.refuse_when_halted()?;
+            self.refuse_to_follow()?;
             let result = self.provider_step().await;
             if let Err(error) = &result
                 && let Some(status) = self.recovery_refusal_status(error)
@@ -460,9 +464,12 @@ impl App {
     pub async fn check_for_move(&mut self) -> Result<ProviderStatus, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            self.refuse_when_halted()?;
-            if self.state.gone.is_some() || self.recovery_required().is_some() {
-                // The follow step owns both a stopped account and a held recovery notice.
+            self.refuse_to_follow()?;
+            if self.state.gone.is_some()
+                || self.state.alarm.is_some()
+                || self.recovery_required().is_some()
+            {
+                // The follow step owns a stopped account, an alarm and a held recovery notice.
                 return self.follow_provider_but_lists().await;
             }
             let error = match self.follow_public_read().await {
@@ -796,12 +803,23 @@ impl App {
             }
             return Ok(ProviderStatus::Gone);
         }
+        // A stopped app reads its own `identity.json` and asks its service nothing (Dispatch
+        // spec 10.1).
+        let stopped = self.state.alarm.is_some();
+        if stopped {
+            self.read_provider_document(None).await?;
+        }
         let me = self.state.meta.app_id;
         if Self::own_unlisted_in(&self.state.own_doc, &me) {
             self.mark_gone(GoneReason::NotCurrent).await?;
             return Ok(ProviderStatus::Gone);
         }
-        if self.recovery_required().is_some() {
+        if stopped {
+            if !self.provider_superseded() {
+                return Err(super::Refusal::Stopped.into());
+            }
+            self.forget_unfollowed_move().await?;
+        } else if self.recovery_required().is_some() {
             self.read_provider_document(None).await?;
             if !self.provider_superseded() {
                 // A bounded signed read can establish service again without writing the cursor.
@@ -1107,6 +1125,19 @@ impl App {
         let next = freeze.body().next_generation;
         let generation = doc.generation();
         generation > next || (generation == next && (lost || doc.inbox() != freeze.next()))
+    }
+
+    /// The steps a move still owes at the service the app stopped at aren't made: the app
+    /// follows the later generation as a move it never saw frozen, so the answer at the next
+    /// service decides each kept batch (Dispatch spec 10.1, 12.5 "Kept batches").
+    async fn forget_unfollowed_move(&mut self) -> Result<(), AppError> {
+        let held = self.reader().get::<MoveRecord>(keys::MOVE).await?;
+        if held.is_some_and(|mv| mv.step < MoveStep::Switched) {
+            let mut tx = self.tx()?;
+            tx.delete(keys::MOVE)?;
+            self.commit(tx).await?;
+        }
+        Ok(())
     }
 
     /// Give the move up for the newer document: the record goes, and the host is told.
@@ -1449,9 +1480,7 @@ impl App {
         // A deletion of an earlier generation waits for no later write of its own: the
         // holds end here (Dispatch spec 10.3).
         self.end_earlier_put_backs(&mut tx).await?;
-        if self.state.pending_record.take().is_some() {
-            tx.delete(key::PENDING_RECORD)?;
-        }
+        self.keep_delivery_signed_again(&mut tx)?;
         // The next service imported the record the old one accepted, so it stays the newest
         // accepted until the re-registration's answer (Dispatch spec 4.2, 12.5).
         // A loss followed before, its kept batch unanswered, goes on at this generation.
@@ -1693,11 +1722,9 @@ impl App {
                 // refusal with a verified head comes from a service that holds a record of the
                 // app and refuses the certificate presented: propagate it so the caller handles
                 // it rather than settling the base as empty.
-                Err(error)
-                    if error.code() == Some(ErrorCode::NotCurrent)
-                        && self.client.latest_server_time().is_none() =>
-                {
+                Err(error) if self.holds_no_record(&error) => {
                     Box::pin(self.settle_base(None, None)).await?;
+                    self.base_read = true;
                 }
                 Err(error) => return Err(error),
             }
@@ -1705,6 +1732,10 @@ impl App {
         if self.not_current_here().is_some() {
             return Ok(Registering::NotHere);
         }
+        // A kept renewal the document followed lists: a record under the earlier certificate
+        // is refused there (Dispatch wire 6.2). The registration carries the one built for
+        // it, since nothing goes before it (Dispatch spec 12.6 step 3).
+        Box::pin(self.take_renewal_to_register()).await?;
         // Signed again whenever its `app.put` isn't the record held: after a read took
         // another, or after a restart that came before the batch signed for it was kept.
         // Once it carries the record held, the same bytes go at every try.
@@ -1730,6 +1761,12 @@ impl App {
             .collect();
         *batch = self.sign_ops(ops, None)?.body().to_vec();
         Ok(Registering::SignedAgain)
+    }
+
+    /// Whether `error`, the last answer, is the `403 not_current` without a verified head of
+    /// a service that holds no record of the app yet (Dispatch wire 7.2).
+    pub(super) fn holds_no_record(&self, error: &AppError) -> bool {
+        error.code() == Some(ErrorCode::NotCurrent) && self.client.latest_server_time().is_none()
     }
 
     /// The app record and the newest receive key record, signed for the generation followed.
@@ -1770,15 +1807,10 @@ impl App {
             .values()
             .next_back()
             .map(|held| (held.key.n, held.key.kid));
-        let shown = match self.own_directory_key().await {
-            Ok(super::rotation::DirectoryKey::Key(shown)) => shown,
+        let (shown, head) = match self.own_directory_key().await {
+            Ok(super::rotation::DirectoryKey::Key(shown, head)) => (shown, Some(*head)),
             Ok(super::rotation::DirectoryKey::NotCurrentHere) => return Ok(false),
-            Err(error)
-                if error.code() == Some(ErrorCode::NotCurrent)
-                    && self.client.latest_server_time().is_none() =>
-            {
-                None
-            }
+            Err(error) if self.holds_no_record(&error) => (None, None),
             Err(error) => return Err(error),
         };
         if let (Some(shown), Some((n, kid))) = (shown, current)
@@ -1791,6 +1823,16 @@ impl App {
                     current: n,
                 });
             }
+        }
+        // The service holds a record of the app, which has no answer to a registration yet:
+        // one before it took the first. Whatever this service answers to the batch below,
+        // the app reads the sequence from its start.
+        if let Some(head) = head
+            && self.state.chain.is_none()
+        {
+            let mut tx = self.tx()?;
+            self.start_feed(None, head, &mut tx)?;
+            self.commit(tx).await?;
         }
         if mv.batch.is_empty() {
             return Ok(true);
@@ -1810,19 +1852,24 @@ impl App {
                 let record = super::renewal::delivered_record(&batch)?;
                 let mut tx = self.tx()?;
                 self.note_accepted(&record, &mut tx)?;
+                // The app's first registration at any service: its feed starts here.
+                if self.state.chain.is_none() {
+                    self.start_feed(submitted.proofs.first(), submitted.head, &mut tx)?;
+                }
                 self.commit(tx).await?;
                 self.took_accepted(record);
                 submitted.proofs
             }
             // A registration the service refuses as it stands, an older own key current
-            // there included, is reported; the app reads on with what the service holds. A
-            // key no service registered yet lost its place to the one the answer names, as
-            // at a rotation (Dispatch spec 3.6).
+            // there included, is reported; the app reads on with what the service holds, and
+            // the read delivers a record still kept. A key no service registered yet lost its
+            // place to the one the answer names, as at a rotation (Dispatch spec 3.6). An app
+            // with no feed yet asks the directory again first, at the next call.
             Err(AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::Conflict,
                 current: answer,
                 ..
-            })) => {
+            })) if self.state.chain.is_some() => {
                 match carried {
                     Some(held)
                         if !held.registered

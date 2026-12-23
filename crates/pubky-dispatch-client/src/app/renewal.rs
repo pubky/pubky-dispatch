@@ -101,11 +101,31 @@ impl App {
             .await
     }
 
+    /// [`App::take_if_listed`], then deliver the record built for the renewal.
     pub(super) async fn take_listed_renewal(
         &mut self,
         renewal: AppCert,
         at: (u64, u64),
     ) -> Result<bool, AppError> {
+        let took = self.take_if_listed(renewal, at).await?;
+        if took {
+            self.deliver_record().await?;
+        }
+        Ok(took)
+    }
+
+    /// The kept renewal taken before the app registers at the service it follows, whose
+    /// registration carries the record built for it.
+    pub(super) async fn take_renewal_to_register(&mut self) -> Result<(), AppError> {
+        if let Some(renewal) = self.state.renewal.clone() {
+            self.take_if_listed(renewal.cert, renewal.at).await?;
+        }
+        Ok(())
+    }
+
+    /// Take `renewal` once the own `identity.json` lists it, with a record built for it and
+    /// kept. Returns whether the certificate changed.
+    async fn take_if_listed(&mut self, renewal: AppCert, at: (u64, u64)) -> Result<bool, AppError> {
         let me = self.state.meta.app_id;
         if self.state.own_doc.listed_cert(&me) != Some(renewal.hash()) {
             return Ok(false);
@@ -156,8 +176,8 @@ impl App {
             true => Box::pin(self.later_under(&renewal)).await?,
             false => None,
         };
-        let took = match (later, over) {
-            (Some(later), _) => Box::pin(self.take_later(renewal, later, Some(at))).await?,
+        match (later, over) {
+            (Some(later), _) => Box::pin(self.take_later(renewal, later, Some(at))).await,
             (None, Some(shown)) => {
                 let previous = AppRecord::verify(&self.state.record, &self.state.meta.identity)?
                     .updated_at()
@@ -165,27 +185,25 @@ impl App {
                 let judged =
                     Box::pin(self.judge_for_cert(&renewal, previous, Some(&shown))).await?;
                 let accepted = Some(shown.signed().clone());
-                Box::pin(self.take_cert(renewal, Taken::Judged(judged), accepted, Some(at))).await?
+                Box::pin(self.take_cert(renewal, Taken::Judged(judged), accepted, Some(at))).await
             }
             (None, None) => {
                 let old = AppRecord::verify(&self.state.record, &self.state.meta.identity)?;
                 let judged =
                     Box::pin(self.judge_for_cert(&renewal, old.updated_at(), None)).await?;
-                Box::pin(self.take_cert(renewal, Taken::Judged(judged), None, Some(at))).await?
+                Box::pin(self.take_cert(renewal, Taken::Judged(judged), None, Some(at))).await
             }
-        };
-        if took {
-            self.deliver_record().await?;
         }
-        Ok(took)
     }
 
     /// The own record the Dispatch's directory holds when it carries `cert`.
     async fn later_under(&mut self, cert: &AppCert) -> Result<Option<AppRecord>, AppError> {
-        Ok(self
-            .shown_record()
-            .await?
-            .filter(|record| record.cert().hash() == cert.hash()))
+        match self.shown_record().await {
+            Ok(shown) => Ok(shown.filter(|record| record.cert().hash() == cert.hash())),
+            // Before the registration at a new service.
+            Err(error) if self.holds_no_record(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The own record the Dispatch's directory holds, when it verifies.
@@ -934,10 +952,8 @@ impl App {
         }
         let delivered = delivered_record(&batch)?;
         let mut tx = self.tx()?;
-        tx.delete(key::PENDING_RECORD)?;
         tx.put(key::CURSOR, &self.state.cursor)?;
         self.note_accepted(&delivered, &mut tx)?;
-        self.state.pending_record = None;
         self.commit(tx).await?;
         self.took_accepted(delivered);
         Ok(true)

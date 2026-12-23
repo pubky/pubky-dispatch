@@ -108,6 +108,7 @@ impl App {
     ///
     /// # Errors
     ///
+    /// [`Refusal::Stopped`] for an app stopped on an alarm (Dispatch spec 10.1);
     /// [`Refusal::Left`] for an app that left; [`Refusal::Paused`] for a paused one;
     /// [`Refusal::Gone`] for one that isn't current any more, or whose account is gone; a
     /// failed feed read. Returns [`Refusal::NotNow`] after a failed or interrupted save
@@ -115,13 +116,7 @@ impl App {
     pub async fn peek(&self) -> Result<PeekReport, AppError> {
         Box::pin(async move {
             self.require_loaded()?;
-            if self.state.leave.is_some() {
-                return Err(Refusal::Left.into());
-            }
-            self.refuse_paused()?;
-            if self.state.gone.is_some() {
-                return Err(Refusal::Gone.into());
-            }
+            self.refuse_when_stopped()?;
             if self
                 .client
                 .own_reads

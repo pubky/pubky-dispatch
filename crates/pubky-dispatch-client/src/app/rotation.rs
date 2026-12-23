@@ -18,6 +18,7 @@
 //!   host is told once ([`AppEvent::RegisteredElsewhere`]). One after that key pauses the app
 //!   as at any time.
 
+use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
@@ -40,8 +41,9 @@ const UNVERIFIED_N_END: u64 = 1 << 32;
 
 /// What [`App::own_directory_key`] read from the own directory.
 pub(crate) enum DirectoryKey {
-    /// The app's current receive key record, if the directory shows one.
-    Key(Option<ReceiveKeyRecord>),
+    /// The app's current receive key record, if the directory shows one, and the answer's
+    /// head.
+    Key(Option<ReceiveKeyRecord>, Box<SignedHead>),
     /// The directory's `identity.json` stopped the app here (removed, unlisted, or another
     /// generation): nothing more to do at this service (Dispatch wire 7.4.10).
     NotCurrentHere,
@@ -383,7 +385,7 @@ impl App {
             return Ok(Some(record));
         }
         match self.own_directory_key().await? {
-            DirectoryKey::Key(record) => Ok(record),
+            DirectoryKey::Key(record, _) => Ok(record),
             DirectoryKey::NotCurrentHere => {
                 Err(Refusal::NotNow("the app is not current at this service".into()).into())
             }
@@ -500,6 +502,7 @@ impl App {
                 .into_iter()
                 .find(|app| app.app_id == me)
                 .and_then(|app| app.receive_key),
+            Box::new(head),
         ))
     }
 
@@ -977,6 +980,16 @@ impl App {
             return Err(Refusal::Gone.into());
         }
         Ok(())
+    }
+
+    /// Refuse a call that follows the own identity once nothing can come of it: the app left,
+    /// or another copy of it took over (Dispatch spec 3.6). An app stopped on an alarm passes:
+    /// what ends the alarm is what the call looks for (Dispatch spec 10.1).
+    pub(crate) fn refuse_to_follow(&self) -> Result<(), AppError> {
+        if self.state.leave.is_some() {
+            return Err(Refusal::Left.into());
+        }
+        Ok(self.refuse_paused()?)
     }
 
     /// Refuse a call while the app is stopped on an alarm, left or paused. A gone app passes:
