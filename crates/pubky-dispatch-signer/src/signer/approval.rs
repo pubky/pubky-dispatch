@@ -351,15 +351,21 @@ impl Signer {
     /// capabilities name the app's record and only paths an app may ask for (step 3);
     /// the App ID was never revoked or removed (step 4), isn't listed, or is listed with
     /// exactly the keys the request names, which makes it a renewal ([`AppReview::renews`],
-    /// step 5), and a new App ID fits the app limit (step 6). The paths a protocol added pass
-    /// its rule on them, and the review declines none of the paths asked for.
+    /// step 5), a new App ID fits the app limit (step 6), and no scope only one app at a time
+    /// may hold is another listed app's (step 7). The paths a protocol added pass its rule on
+    /// them, and the review declines none of the paths asked for.
+    ///
+    /// Step 7 judges the certificates this signer holds: where it doesn't hold the one listed
+    /// for another app, as after a recovery with the identity key alone, it doesn't refuse a
+    /// scope that app may hold.
     ///
     /// # Errors
     ///
     /// [`Refusal::Scopes`], [`Refusal::UnknownScopes`] or [`Refusal::ProtocolRule`] for the
     /// scopes, and [`Refusal::ProtocolRule`] for grant paths a protocol's rule refuses;
     /// [`Refusal::AppRequest`] with the step that failed, a listed App ID with other
-    /// keys included; [`Refusal::NotSetUp`] before the first version.
+    /// keys included; [`Refusal::ScopeTaken`] with the app that holds the scope;
+    /// [`Refusal::NotSetUp`] before the first version.
     pub fn review(&self, request: &SignedDoc, auth: &AuthRequest) -> Result<AppReview> {
         let identity = self.state.identity;
         let verified = AppRequest::verify(request).map_err(|error| Refusal::AppRequest {
@@ -393,6 +399,9 @@ impl Signer {
                 reason: refused.error.to_string(),
             })?;
         let body = request.body();
+        self.env
+            .protocols
+            .check_one_app(&doc, &listed, &body.app_id, &body.scopes)?;
         // A protocol adds its paths for reading and writing: one asked for read only is the
         // app's own choice (Dispatch wire 3.9 step 3).
         let grant_paths: Vec<AskedPath> = paths
@@ -450,7 +459,8 @@ impl Signer {
     /// covers confirmation, preserving the user's choice across restart, and claim delivery.
     ///
     /// The request and consent are checked again against the current records and protocol
-    /// tables. Changed terms require a fresh user confirmation. A request
+    /// tables. Changed terms require a fresh user confirmation, and of two apps reviewed for a
+    /// scope only one may hold, the second approved is refused ([`Refusal::ScopeTaken`]). A request
     /// that renews ([`AppReview::renews`]) is a renewal with the scopes asked for and the
     /// default lifetime, as [`Signer::renew`] makes it (Dispatch wire 3.8): `cert.put` and the
     /// full key bundle at the Dispatch, then the renewing version. The approval answering it

@@ -100,8 +100,10 @@ impl Signer {
     /// # Errors
     ///
     /// [`Refusal::NotListed`] for an app the newest `identity.json` doesn't list; the scope
-    /// refusals of [`crate::Protocols::terms`] for new scopes; [`SignerError::InvalidData`]
-    /// for an expiry the certificate rules refuse; otherwise as [`Signer::resume`].
+    /// refusals of [`crate::Protocols::terms`] for new scopes; [`Refusal::ScopeTaken`] for a
+    /// new scope only one app at a time may hold that another listed app holds, never for one
+    /// this app holds already; [`SignerError::InvalidData`] for an expiry the certificate
+    /// rules refuse; otherwise as [`Signer::resume`].
     ///
     /// When the Dispatch refuses the renewal for good, at a batch or at the delivery, the error
     /// is its refusal and [`Alert::RenewalRefused`] is raised with it: the renewal didn't
@@ -149,15 +151,19 @@ impl Signer {
         let identity = self.state.identity;
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
         let listed = newest.listed_cert(&app_id).ok_or(Refusal::NotListed)?;
-        let old = self
-            .held_certs()?
-            .into_iter()
+        let certs = self.held_certs()?;
+        let old = certs
+            .iter()
             .find(|cert| cert.hash() == listed)
+            .cloned()
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the listed certificate isn't held",
             )))?;
         let scopes = change.scopes.unwrap_or_else(|| old.scopes().to_vec());
         let terms = self.env.protocols.terms(&scopes)?;
+        self.env
+            .protocols
+            .check_one_app(&newest, &certs, &app_id, &scopes)?;
         let now = self.env.clock.now_ms();
         let issued = now.max(old.issued_at().saturating_add(1));
         let expires = match by {
