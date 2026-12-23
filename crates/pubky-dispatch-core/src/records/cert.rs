@@ -59,7 +59,8 @@ pub struct AppCertBody {
     pub bundle_key: [u8; 32],
     /// The protocol's scopes, opaque strings to the Dispatch.
     pub scopes: Vec<String>,
-    /// The Dispatch permissions, by name, in the fixed order.
+    /// The Dispatch permissions, by name, in the fixed order. One that was read may also hold
+    /// names this version doesn't know, which grant nothing (Dispatch wire 3.1).
     pub permissions: Vec<String>,
     /// When the certificate was issued.
     #[serde(with = "fmt::time_ms")]
@@ -98,7 +99,8 @@ impl AppCertBody {
     }
 
     /// Check the rules every reader applies (Dispatch wire 3.1), for the identity it expects,
-    /// and return the permissions.
+    /// and return the Dispatch permissions it holds, without the names this version doesn't
+    /// know.
     ///
     /// # Errors
     ///
@@ -141,8 +143,9 @@ impl AppCertBody {
 /// A verified app certificate (Dispatch wire 3.1): its signature verified with the identity
 /// key, and every rule a reader checks held.
 ///
-/// The Dispatch enforces exactly its `permissions`; a protocol's verifiers also check their own
-/// scope rules and that `permissions` is the list the scopes need, which this type doesn't.
+/// The Dispatch enforces exactly its `permissions`. A protocol decides which scope rules its
+/// readers check and whether they compare `permissions` with its scopes; this type does
+/// neither.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppCert {
     body: AppCertBody,
@@ -157,9 +160,11 @@ impl AppCert {
     /// # Errors
     ///
     /// [`crate::Error::Invalid`] if the body breaks a rule of Dispatch wire 3.1, for the
-    /// identity of `key`.
+    /// identity of `key`, or names a permission this version doesn't know, which a reader
+    /// would ignore.
     pub fn issue(key: &IdentityKey, body: AppCertBody) -> Result<Self> {
         let permissions = body.check(&key.public())?;
+        scopes::check_issued_permissions(&body.permissions)?;
         let json = body.to_json()?;
         check_body_size(&json, MAX_CERT_BODY_BYTES, "Dispatch wire 3.1")?;
         let signed = key.sign_doc(labels::sig::APP_CERT, &[], json);
@@ -240,9 +245,31 @@ impl AppCert {
         &self.body.scopes
     }
 
-    /// The Dispatch permissions.
+    /// The Dispatch permissions it grants: those of its names this version knows.
     pub fn permissions(&self) -> &[Permission] {
         &self.permissions
+    }
+
+    /// The names in its `permissions` this version doesn't know, in the certificate's order:
+    /// a later version's (Dispatch wire 3.1). They grant nothing here. A signer that finds one
+    /// signs no certificate over this one, which would drop it.
+    pub fn unknown_permissions(&self) -> impl Iterator<Item = &str> {
+        self.body
+            .permissions
+            .iter()
+            .map(String::as_str)
+            .filter(|name| Permission::from_name(name).is_none())
+    }
+
+    /// Whether every name in the `permissions` of `other` is in this certificate's too, the
+    /// names this version doesn't know included.
+    pub fn covers_permissions(&self, other: &AppCert) -> bool {
+        let held = &self.body.permissions;
+        other
+            .body
+            .permissions
+            .iter()
+            .all(|name| held.contains(name))
     }
 
     /// When it was issued.
@@ -413,6 +440,49 @@ mod tests {
         let mut unordered = body(&["scope-a"]);
         unordered.permissions = vec!["reply.add".into(), "claims.read".into()];
         assert!(unordered.check(&identity().public()).is_err());
+    }
+
+    #[test]
+    fn test_cert_ignores_unknown_permissions() {
+        let mut later = value();
+        later["permissions"] =
+            serde_json::json!(["later.first", "claims.read", "later.middle", "reply.add"]);
+        let signed = sign_value(&later);
+        let cert = AppCert::verify(&signed, &identity().public()).unwrap();
+        assert_eq!(
+            cert.permissions(),
+            [Permission::ClaimsRead, Permission::ReplyAdd]
+        );
+        for permission in Permission::ALL {
+            assert_eq!(
+                cert.has_permission(permission),
+                [Permission::ClaimsRead, Permission::ReplyAdd].contains(&permission),
+                "{permission}"
+            );
+        }
+        assert_eq!(
+            cert.unknown_permissions().collect::<Vec<_>>(),
+            ["later.first", "later.middle"]
+        );
+        // The document stays the one that was signed.
+        assert_eq!(cert.signed(), &signed);
+        assert_eq!(cert.hash(), signed.doc_hash().unwrap());
+        // One made here names no permission a reader would ignore.
+        let error = AppCert::issue(&identity(), cert.body().clone()).unwrap_err();
+        assert!(
+            error.to_string().contains("isn't a Dispatch permission"),
+            "{error}"
+        );
+        let known = AppCert::issue(&identity(), body(&["scope-a"])).unwrap();
+        assert_eq!(known.unknown_permissions().count(), 0);
+    }
+
+    #[test]
+    fn test_cert_refuses_an_unknown_permission_listed_twice() {
+        let mut twice = value();
+        twice["permissions"] = serde_json::json!(["later.first", "claims.read", "later.first"]);
+        let error = AppCert::verify(&sign_value(&twice), &identity().public()).unwrap_err();
+        assert!(error.to_string().contains("listed twice"), "{error}");
     }
 
     #[test]
