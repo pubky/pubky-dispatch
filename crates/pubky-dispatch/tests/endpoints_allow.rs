@@ -10,7 +10,10 @@
 
 mod support;
 
-use pubky_dispatch::http::{DispatchResponse, Handler};
+use pubky_dispatch::{
+    http::{DispatchResponse, Handler},
+    limits::Limits,
+};
 use pubky_dispatch_core::{
     admission::PeerReason,
     enc::unb64,
@@ -195,8 +198,32 @@ async fn test_allow_every_list_present_and_empty() {
 }
 
 #[tokio::test]
-async fn test_allow_shows_each_list_whole() {
+async fn test_allow_shows_no_flag_while_flags_are_off() {
+    // Hits counted while the operator had flags on stay in the store, and none shows once
+    // `flag_after` is 0 again, the default (Dispatch wire 7.4.6, 9.4).
     let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    sql(
+        &replay,
+        "INSERT INTO sender_flags (account_id, pubky, hits, last_hit_ms) VALUES \
+         ($1, decode(repeat('11', 32), 'hex'), 1000, 0)",
+    )
+    .await;
+    let answer = read_as(&replay, "wallet", &at()).await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(body(&answer)["flagged"], json!([]));
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_allow_shows_each_list_whole() {
+    let limits = Limits {
+        flag_after: 3,
+        ..Limits::default()
+    };
+    let Some(replay) = replay_with(limits).await else {
+        return;
+    };
     replay_chain_through_revoke(&replay).await;
     let keys = vectors("keys.json");
     let wallet_id = app(&keys, "wallet")["app_id"].clone();

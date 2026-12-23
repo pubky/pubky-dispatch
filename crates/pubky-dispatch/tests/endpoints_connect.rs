@@ -365,9 +365,10 @@ async fn test_connect_requests_cap_is_the_operators_at_most() {
 
 #[tokio::test]
 async fn test_connect_request_rates_per_sender_and_with_strangers_deliveries() {
-    // Per sender, `connect_per_min`; each refusal is a hit on its flag.
+    // Per sender, `connect_per_min`; each refusal is a hit on its flag, where flags are on.
     let limits = Limits {
         connect_per_min: 1,
+        flag_after: 3,
         ..Limits::default()
     };
     let Some(replay) = serving(limits, 50).await else {
@@ -1047,6 +1048,7 @@ async fn test_connect_strangers_flood_flags_no_admitted_sender() {
     // for an admitted sender), and own apps read on.
     let limits = Limits {
         stranger_per_min: 3,
+        flag_after: 3,
         ..Limits::default()
     };
     let Some(replay) = serving(limits, 50).await else {
@@ -1096,6 +1098,7 @@ async fn test_connect_flag_rows_stay_bounded_under_fresh_identities() {
     let limits = Limits {
         connect_per_min: 1,
         max_flags: 2,
+        flag_after: 3,
         ..Limits::default()
     };
     let Some(replay) = replay_with(limits).await else {
