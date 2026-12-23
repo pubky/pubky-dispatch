@@ -24140,23 +24140,26 @@ async fn test_restore_of_a_key_never_sent_still_rotates_after_a_reduction() {
     // The backup holds key 1, which never reached the service, and a reduction cut key 0 off:
     // the refusal of key 2 only says that 0 was the highest number, which doesn't prove
     // anything of key 2. That the service then registers key 1 does.
-    let s = Setup::new();
-    let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
-    let me = wallet.app_id();
-    wallet.new_key(1).await.unwrap();
-    let backup = wallet.backup().await.unwrap();
-    s.w.clock.advance_ms(1_000);
-    let earlier = wallet.cert().clone();
-    let renewed = renewed_cert(&s, "wallet", &["sample-a"]);
-    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
-    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+    for multi_device in [false, true] {
+        let s = Setup::new();
+        let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
+        wallet.set_multi_device(multi_device).await.unwrap();
+        let me = wallet.app_id();
+        wallet.new_key(1).await.unwrap();
+        let backup = wallet.backup().await.unwrap();
+        s.w.clock.advance_ms(1_000);
+        let earlier = wallet.cert().clone();
+        let renewed = renewed_cert(&s, "wallet", &["sample-a"]);
+        let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+        s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
 
-    let mut restored = restored_by_items(&s, &backup).await;
-    restored.receive(None).await.unwrap();
-    assert_eq!(s.w.dispatch.app(&me).receive_n, Some(1));
-    assert_eq!(restored.receive_key_numbers().last(), Some(&1));
-    assert!(restored.rotate().await.unwrap());
-    assert_eq!(s.w.dispatch.app(&me).receive_n, Some(2));
+        let mut restored = restored_by_items(&s, &backup).await;
+        restored.receive(None).await.unwrap();
+        assert_eq!(s.w.dispatch.app(&me).receive_n, Some(1));
+        assert_eq!(restored.receive_key_numbers().last(), Some(&1));
+        assert!(restored.rotate().await.unwrap());
+        assert_eq!(s.w.dispatch.app(&me).receive_n, Some(2));
+    }
 }
 
 #[tokio::test]
