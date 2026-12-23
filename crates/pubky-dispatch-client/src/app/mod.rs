@@ -991,6 +991,9 @@ pub struct App {
     /// When the own Dispatch last answered a request of this app value with its time, device
     /// clock: a sign that the app itself isn't offline ([`App::recipient_unread`]).
     answered_ms: Option<u64>,
+    /// The identities whose `identity.json` the public call under way couldn't read from their
+    /// Homeservers, which it asks no second time ([`App::begin_reads`]).
+    failed_reads: directory::FailedReads,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
     /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
@@ -1397,6 +1400,7 @@ impl App {
                 peer_rereads: HashMap::new(),
                 looked_up: Vec::new(),
                 answered_ms: None,
+                failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -1615,6 +1619,7 @@ impl App {
                 peer_rereads: HashMap::new(),
                 looked_up: Vec::new(),
                 answered_ms: None,
+                failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -3625,6 +3630,7 @@ impl App {
                 peer_rereads: HashMap::new(),
                 looked_up: Vec::new(),
                 answered_ms: None,
+                failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,

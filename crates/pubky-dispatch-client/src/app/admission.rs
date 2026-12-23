@@ -621,6 +621,7 @@ impl App {
     /// is full; a failed call.
     pub async fn ask_to_connect(&mut self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.check_own_key().await?;

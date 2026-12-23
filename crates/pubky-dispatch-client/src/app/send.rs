@@ -1225,7 +1225,8 @@ pub(crate) struct OutboxItem {
     failed: Option<(String, u64)>,
     last_error: Option<String>,
     /// Job tries begun while unheld; delivery retries share this count. A hold
-    /// discovered after earlier work does not undo that work or its try.
+    /// discovered after earlier work does not undo that work or its try. A re-send counts its
+    /// own from 0.
     tries: u64,
     queued_ms: u64,
     /// An accepted message is to be sent again, sealed to the current keys (Dispatch spec 11).
@@ -1892,6 +1893,7 @@ impl App {
     /// errors: the message stays queued, or is marked failed for good.
     pub async fn send(&mut self, message: OutgoingMessage) -> Result<(String, Delivery), AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             let msg_id = self.queue(message).await?;
             self.flush_item(&msg_id, None).await?;
             let delivery = self
@@ -2769,6 +2771,7 @@ impl App {
     /// As [`App::flush_outbox`].
     pub async fn flush_message(&mut self, msg_id: &str) -> Result<Option<Delivery>, AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.flush_item(msg_id, None).await?;
@@ -2791,6 +2794,7 @@ impl App {
     /// up; [`Refusal::Usage`] for a message the app doesn't keep; as [`App::send`].
     pub async fn resend(&mut self, msg_id: &str) -> Result<Delivery, AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             if !self.prepare_resend(msg_id).await? {
@@ -2802,6 +2806,27 @@ impl App {
             self.delivery(msg_id)
                 .await?
                 .ok_or_else(|| AppError::InvalidData("the message left the outbox".into()))
+        })
+        .await
+    }
+
+    /// Queue a message sent in the last 30 days to be sent again, without a try: the next
+    /// [`App::flush_outbox`] or [`App::flush_message`] makes it, by the rules of
+    /// [`App::resend`]. A message still waiting for its first acceptance stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::resend`] before its try.
+    pub async fn queue_again(&mut self, msg_id: &str) -> Result<(), AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            if !self.prepare_resend(msg_id).await? {
+                return Err(AppError::Refused(Refusal::WontDeliver(
+                    WontDeliver::GivenUp,
+                )));
+            }
+            Ok(())
         })
         .await
     }
@@ -2833,6 +2858,11 @@ impl App {
         {
             item.resend = true;
             item.sealed = None;
+            // No try was made for this delivery yet, as for one queued from the sent copy.
+            item.tries = 0;
+            item.last_error = None;
+            item.pass = None;
+            item.unread = false;
             // A re-send goes only while the recipient keeps the processed pair, 30 days from
             // the first acceptance (Dispatch spec 11).
             item.replay_until_ms = [
@@ -3067,6 +3097,7 @@ impl App {
     /// A store failure, or an alarm. A message that can't be delivered now stays queued.
     pub async fn flush_outbox(&mut self) -> Result<OutboxReport, AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;

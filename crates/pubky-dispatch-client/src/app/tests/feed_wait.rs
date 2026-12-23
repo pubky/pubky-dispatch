@@ -831,6 +831,70 @@ async fn test_receive_sends_kept_batches_again_oldest_first_within_its_budget() 
     assert!(app.kept_batches().await.unwrap().is_empty());
 }
 
+/// The kept batches go to the own Dispatch alone, four a call: a message one of them queues
+/// waits for a flush, and its recipient is asked for nothing before.
+#[tokio::test]
+async fn test_send_kept_batches_sends_no_message() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let bob = s.w.bob.public();
+    let freeze = s.freeze();
+    let granted = allow_puts(&s.w).len();
+    let message = app.sign_message(note_to_bob(&s, "hello")).unwrap();
+    let msg_id = message.msg_id().to_owned();
+    let mut batch = reply_grant([10; 32]).queue(message);
+    for n in 11..16u8 {
+        s.w.clock.advance_ms(1_000);
+        let error = app.submit_batch(batch).await.unwrap_err();
+        assert!(error.kept_batch().is_some(), "{error:?}");
+        batch = reply_grant([n; 32]);
+    }
+    s.w.dispatch.unfreeze(&freeze).unwrap();
+    let (reads, requests) = (s.reads_of(&bob), s.router.log().len());
+    for sent in [KEPT_RESENDS_PER_READ, 5] {
+        app.send_kept_batches().await.unwrap();
+        let all: Vec<[u8; 32]> = (10..15).map(|n| [n; 32]).collect();
+        assert_eq!(allow_puts(&s.w)[granted..], all[..sent]);
+        assert_eq!(app.kept_batches().await.unwrap().len(), 5 - sent);
+    }
+    assert_eq!(s.reads_of(&bob), reads);
+    let asked = s.router.log().split_off(requests);
+    assert!(
+        !asked.iter().any(|line| line.contains(PEER_ORIGIN)),
+        "{asked:?}"
+    );
+    assert!(matches!(
+        app.delivery(&msg_id).await.unwrap(),
+        Some(crate::app::Delivery::Queued { tries: 0, .. })
+    ));
+    app.flush_outbox().await.unwrap();
+    assert!(matches!(
+        app.delivery(&msg_id).await.unwrap(),
+        Some(crate::app::Delivery::Accepted { .. })
+    ));
+}
+
+/// A kept batch that can't be sent now stays kept and fails nothing; a stopped app sends none.
+#[tokio::test]
+async fn test_send_kept_batches_keeps_one_that_gets_no_answer() {
+    use crate::app::Refusal;
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let lost = s.lose_answers();
+    app.submit_batch(reply_grant([10; 32])).await.unwrap_err();
+    app.send_kept_batches().await.unwrap();
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+    lost.found();
+    app.raise_rollback("sample", "older copy").await.unwrap();
+    let requests = s.router.log().len();
+    assert_eq!(
+        app.send_kept_batches().await.unwrap_err(),
+        AppError::Refused(Refusal::Stopped)
+    );
+    assert_eq!(s.router.log().len(), requests);
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn test_receive_lists_within_its_page_budget_and_goes_on_at_the_next_read() {
     // A `missed` item owes a listing; with one record a page, ten records take ten pages.
@@ -2507,6 +2571,85 @@ async fn test_flush_outbox_dropped_midway_forgets_its_failed_reads() {
     );
 }
 
+/// One send on an old copy, with the recipient's Homeserver down, asks it once and goes on
+/// the copy held. The next send asks again.
+#[tokio::test]
+async fn test_send_on_an_old_copy_asks_a_homeserver_that_is_down_once() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    let reads = s.reads_of(&bob);
+    for send in 1..=2 {
+        let (_, delivery) = app.send(note_to_bob(&s, "again")).await.unwrap();
+        assert!(
+            matches!(delivery, crate::app::Delivery::Accepted { .. }),
+            "{delivery:?}"
+        );
+        assert_eq!(s.reads_of(&bob), reads + send);
+    }
+}
+
+/// A failed read counts for the call it was made in, also for a read that takes no held copy
+/// and for the calls made within that call; a call that fails ends it as one that is done.
+#[tokio::test]
+async fn test_failed_read_counts_until_the_outer_call_ends() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let carol = identity("carol").public();
+    s.w.homeserver.set_down(true);
+    let outer = app.begin_reads();
+    app.peer_identity(&carol, false).await.unwrap_err();
+    app.peer_identity(&carol, true).await.unwrap_err();
+    app.send(note_to(carol, "within")).await.unwrap();
+    app.flush_outbox().await.unwrap();
+    app.peer_identity(&carol, true).await.unwrap_err();
+    assert_eq!(s.reads_of(&carol), 1);
+    drop(outer);
+    for call in 2..=3 {
+        app.ask_to_connect(&carol).await.unwrap_err();
+        assert_eq!(s.reads_of(&carol), call);
+    }
+}
+
+/// A send dropped after its recipient's Homeserver couldn't be read leaves nothing behind: the
+/// next call reads it.
+#[tokio::test]
+async fn test_send_dropped_midway_forgets_its_failed_read() {
+    let s = Setup::new(false);
+    let (mut app, latent) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    // The send stops at its first request to bob's Dispatch, after the failed read.
+    let peer = Gate::over(s.peer.transport());
+    s.router
+        .add(PEER_ORIGIN, Arc::clone(&peer) as Arc<dyn Transport>);
+    latent.pause_after(bob, Arc::clone(&peer));
+    let ids = queue_to(&s, &mut app, &[bob]).await;
+    let reads = s.reads_of(&bob);
+    {
+        let mut send = Box::pin(app.flush_message(&ids[0]));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    assert!(peer.mode().paused);
+    assert_eq!(s.reads_of(&bob), reads + 1);
+    *latent.pauses.lock().unwrap() = None;
+    peer.set(|mode| mode.paused = false);
+    let delivery = app.flush_message(&ids[0]).await.unwrap();
+    assert!(
+        matches!(delivery, Some(crate::app::Delivery::Accepted { .. })),
+        "{delivery:?}"
+    );
+    assert_eq!(s.reads_of(&bob), reads + 2);
+}
+
 /// A recipient whose documents equivocate is refused as in a try of its own, and one whose
 /// document the store can't take has its message given up; the others' messages go.
 #[tokio::test]
@@ -3050,6 +3193,38 @@ fn network(s: &Setup, up: bool) {
         s.router
             .add(origin, if up { dispatch } else { Arc::new(down) });
     }
+}
+
+/// A message queued again counts as never tried, whether the outbox still holds it for its
+/// record job or only the sent copy is left: it goes before those a pass keeps failing on.
+#[tokio::test]
+async fn test_flush_outbox_tries_a_message_queued_again_as_a_new_one() {
+    let s = Setup::new(false);
+    let (mut app, _) = failing_pass(&s, true).await;
+    let (sent, _) = app.send(note_to_bob(&s, "sent")).await.unwrap();
+    let lost = s.lose_answers();
+    let mut message = note_to_bob(&s, "with a job");
+    message.record = Some(crate::app::RecordJob {
+        target: RecordTarget::new(items(), b"n1"),
+        tag: b"sent".to_vec(),
+    });
+    let (owed, _) = app.send(message).await.unwrap();
+    lost.found();
+    assert!(app.outbox_record(&owed).await.is_some());
+    let before = s.peer.received().len();
+    for id in [&owed, &sent] {
+        app.queue_again(id).await.unwrap();
+        assert!(matches!(
+            app.delivery(id).await.unwrap(),
+            Some(crate::app::Delivery::Queued {
+                tries: 0,
+                last_error: None,
+                ..
+            })
+        ));
+    }
+    app.flush_outbox().await.unwrap();
+    assert_eq!(s.peer.received()[before..], [owed, sent]);
 }
 
 /// Three recipients whose Homeserver never answers, each read taking 3.6 s, tried once with
