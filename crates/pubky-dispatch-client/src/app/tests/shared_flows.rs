@@ -2008,6 +2008,21 @@ async fn test_records_without_the_current_key_writes_nothing() {
     );
 }
 
+#[tokio::test]
+async fn test_records_mark_as_large_as_a_record_is_kept() {
+    // A protocol's mark may hold the whole record, up to the value limit (Dispatch wire 9.2).
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let target = s.target("n1");
+    *s.protocol.pad.lock().unwrap() = 255 * 1024;
+    app.put_record(&target, &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    let key = app.record_key(&target).unwrap();
+    let mark = app.record_seen(&key).await.unwrap().unwrap();
+    assert!(mark.len() > 255 * 1024, "{}", mark.len());
+}
+
 fn uncheckable(events: &[AppEvent], key: &[u8; 32]) -> bool {
     events.iter().any(|e| {
         matches!(
@@ -9269,9 +9284,9 @@ async fn test_records_listing_page_of_full_marks_commits_early() {
     let mut wallet = s.join("wallet").await;
     let phone = s.join("phone").await;
     let id = phone.app_id();
-    // 420 records on one page, each listed with a mark near the bound: 87 KiB each as
-    // stored, about 35 MiB in all, more than one commit takes.
-    let names: Vec<String> = (0..420).map(|n| format!("n{n:03}")).collect();
+    // 120 records on one page, each listed with a mark near the bound: 342 KiB each as
+    // stored, about 40 MiB in all, more than one commit takes.
+    let names: Vec<String> = (0..120).map(|n| format!("n{n:03}")).collect();
     for name in &names {
         wallet
             .put_record(&s.target(name), &value(&[name.as_str()]), vec![])
@@ -9313,8 +9328,8 @@ async fn test_records_listing_page_of_full_marks_commits_early() {
         phone.read_record_fresh(target).await.unwrap(),
         RecordRead::Fresh(_)
     ));
-    assert_eq!(phone.list_collection(&items()).await.unwrap().records, 420);
-    for name in [&names[0], &names[419]] {
+    assert_eq!(phone.list_collection(&items()).await.unwrap().records, 120);
+    for name in [&names[0], &names[119]] {
         let key = phone.record_key(&s.target(name)).unwrap();
         assert!(phone.shared_record(&key).await.unwrap().is_some());
         let mark = phone.record_seen(&key).await.unwrap().unwrap();
@@ -13500,7 +13515,7 @@ async fn unread_deletion(
 async fn test_record_deletion_observes_the_signed_source_and_passes_its_cursor() {
     let s = Setup::new();
     let mut original = value(&["trusted"]);
-    original.resize(MAX_SEEN_MARK_BYTES + 30, b' ');
+    original.resize(200 * 1024, b' ');
     let (writer, mut reader, target, hash, ver) = unread_deletion(&s, &original).await;
     read_on(&mut reader).await;
     let receipts = deletion_receipts(&reader).await;

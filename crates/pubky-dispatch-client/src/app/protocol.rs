@@ -399,15 +399,16 @@ pub struct FeedPosition {
 ///   told to all protocols again from one fresh list answer.
 pub const MAX_STEP_LOCAL_BYTES: usize = 4 * 1024 * 1024;
 
-/// The most bytes a [`Protocol::record_seen`] mark takes: 64 KiB, 85.6 KiB as stored in
-/// base64 with its key. The commits that keep marks stay within the 32 MiB batch size: a
-/// feed item or a listed record caches at most one record write with its mark (1.2 MiB
-/// and 85.6 KiB, within a read's 12 MiB room for one item); an applied effect's outcome at
-/// most 7, with its 4 MiB of local writes and what its entry writes (256 KiB): 4 MiB + 7 x
-/// (1.2 MiB + 85.6 KiB) + 256 KiB = 13.2 MiB; and a batch's answer at most 8, with what the
-/// batch kept (under 12 MiB) and 1 MiB more: 12 MiB + 8 x (1.2 MiB + 85.6 KiB) + 1 MiB =
-/// 23.3 MiB. The `const` assertions of `feed.rs`, `records.rs` and `batch.rs` check each.
-pub const MAX_SEEN_MARK_BYTES: usize = 64 * 1024;
+/// The most bytes a [`Protocol::record_seen`] mark takes: 256 KiB, what a record value takes
+/// (Dispatch wire 9.2), so a mark can hold a whole record; 342 KiB as stored in base64 with
+/// its key. The commits that keep marks stay within the 32 MiB batch size: a feed item or a
+/// listed record caches at most one record write with its mark (1.2 MiB and 342 KiB, within
+/// a read's 12 MiB room for one item); an applied effect's outcome at most 7, with its 4 MiB
+/// of local writes and what its entry writes (256 KiB): 4 MiB + 7 x (1.2 MiB + 342 KiB) +
+/// 256 KiB = 15 MiB; and a batch's answer at most 8, with what the batch kept (under 12 MiB)
+/// and 1 MiB more: 12 MiB + 8 x (1.2 MiB + 342 KiB) + 1 MiB = 25.3 MiB. The `const`
+/// assertions of `feed.rs`, `records.rs` and `batch.rs` check each.
+pub const MAX_SEEN_MARK_BYTES: usize = 256 * 1024;
 
 /// The most bytes a [`Protocol::record_regression`] rule takes: 256. A longer one is cut
 /// there.
@@ -1404,7 +1405,7 @@ pub trait Protocol: Send + Sync {
     /// app's own delete. The previous mark is kept by default. A collection whose
     /// record lifetime ends at a delete can select [`Self::mark_ends_at_delete`].
     ///
-    /// A mark is at most [`MAX_SEEN_MARK_BYTES`], 64 KiB. Past it, nothing is silent:
+    /// A mark is at most [`MAX_SEEN_MARK_BYTES`], 256 KiB. Past it, nothing is silent:
     ///
     /// - **The app's own write**, built through [`super::App::put_record`],
     ///   [`super::App::record_op`] or [`super::ReceiveContext::put_record`]: the write is
