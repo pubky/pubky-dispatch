@@ -1210,6 +1210,55 @@ async fn test_own_record_entry_is_gone_on_over_for_a_listing_after_a_load() {
 }
 
 #[tokio::test]
+async fn test_own_record_entry_is_gone_on_over_for_a_listing_of_a_running_app() {
+    // The app reads, and only then its entry stops verifying: the listing a `missed` item
+    // owes meets it, the app goes on over it once, and what comes after is handed over.
+    let w = World::new();
+    let collection = with_a_collection(&w);
+    let (mut app, _) = backed_up(&w).await;
+    let id = app.app_id();
+    // The chain moves on, so the next listing looks at the entry again.
+    let target = RecordTarget::new(collection, b"key");
+    app.put_record(&target, b"{}", vec![]).await.unwrap();
+    assert!(!app.receive(None).await.unwrap().more);
+    unverifiable_record(&w, id);
+    w.dispatch.push_missed(3, START, START + 1);
+    let (note, _) = w.note(id, "after the missed item");
+    let puts = w.app_puts();
+    let mut events = Vec::new();
+    let mut more = true;
+    for _ in 0..4 {
+        w.clock.advance_ms(1_000);
+        let report = app.receive(None).await.unwrap();
+        events.extend(report.events);
+        more = report.more;
+    }
+    assert!(!more);
+    assert!(!app.listing_owed().await.unwrap());
+    assert!(
+        crate::app::tests::flows::received(&events, note),
+        "{events:?}"
+    );
+    assert_eq!(w.app_puts(), puts + 1);
+    assert_eq!(w.held(id).as_ref(), Some(app.record()));
+    // Another listing signs nothing more, and an entry that verifies ends it.
+    w.dispatch.push_missed(3, START, START + 1);
+    for _ in 0..2 {
+        w.clock.advance_ms(1_000);
+        app.receive(None).await.unwrap();
+    }
+    assert!(!app.listing_owed().await.unwrap());
+    assert_eq!(w.app_puts(), puts + 1);
+    verifiable_entry(&w, id);
+    app.receive(None).await.unwrap();
+    assert_eq!(
+        (app.state.base_unread, app.state.unread_entry),
+        (None, None)
+    );
+    assert_eq!(w.app_puts(), puts + 1);
+}
+
+#[tokio::test]
 async fn test_own_record_listing_beside_a_bad_key_leaves_it_to_the_feeds_end() {
     // The record verifies, so nothing of the app's holds the listing: one of more pages than
     // a read takes doesn't bring the going on forward, which waits for the feed's end.

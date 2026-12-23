@@ -149,9 +149,16 @@ impl App {
         if self.restore_read_due() {
             return Ok(());
         }
-        if !matches!(self.take_directory_cert(own).await?, Listed::NotCurrentHere) {
-            self.look_for_listed_renewal().await?;
+        let Listed::Entry(entry) = self.take_directory_cert(own).await? else {
+            return Ok(());
+        };
+        // The listing waits for this record, so its cause is kept also while nothing else
+        // had the base to settle: the read then goes on over the entry
+        // ([`App::go_on_from_held_record`]).
+        if self.listing_record_unread {
+            self.settle_base(&entry).await?;
         }
+        self.look_for_listed_renewal().await?;
         Ok(())
     }
 
