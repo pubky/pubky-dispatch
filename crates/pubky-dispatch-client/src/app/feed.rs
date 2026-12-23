@@ -671,6 +671,26 @@ impl App {
                 .list_collections_if_due(&mut pages, Some(budget))
                 .await?;
         }
+        // The feed waits for the listing, and the listing for the app's own record, which
+        // doesn't verify: that is gone on over here, since no read would reach the feed's end
+        // (Dispatch spec 4.2). The listing goes on with the record accepted.
+        if listing == Listing::Unfinished && self.listing_record_unread {
+            if !Box::pin(self.go_on_from_held_record()).await? {
+                if let Some(stop) = self.not_current_here() {
+                    self.push_once(stop);
+                }
+                return Ok(ReceiveReport {
+                    stopped: true,
+                    cursor: self.cursor(),
+                    ..ReceiveReport::default()
+                });
+            }
+            if self.deliver_pending_record().await? {
+                listing = self
+                    .list_collections_if_due(&mut pages, Some(budget))
+                    .await?;
+            }
+        }
         let waits_for_key = listing == Listing::WaitsForKey;
         let unfinished = listing == Listing::Unfinished;
         let mut listed = listing == Listing::Listed;

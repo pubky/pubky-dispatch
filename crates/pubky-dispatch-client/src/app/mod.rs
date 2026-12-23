@@ -970,6 +970,9 @@ pub struct App {
     listing_waits: bool,
     /// Whether the read under way made its listing for every protocol. In memory only.
     listed_every: bool,
+    /// Whether the last listing step found no own app record in the directory that verifies,
+    /// but one that doesn't (`records/page_reader.rs`). In memory only.
+    listing_record_unread: bool,
     /// How many times an owed reopening failed in the read under way ([`App::receive`]):
     /// after [`records::REOPEN_TRIES_PER_READ`], it is left for the next read. In memory
     /// only.
@@ -1357,6 +1360,7 @@ impl App {
                 listed_before_items: false,
                 listing_waits: false,
                 listed_every: false,
+                listing_record_unread: false,
                 reopen_failures: 0,
                 retained_floor: None,
                 defer_list_step: false,
@@ -1570,6 +1574,7 @@ impl App {
                 listed_before_items: false,
                 listing_waits: false,
                 listed_every: false,
+                listing_record_unread: false,
                 reopen_failures: 0,
                 retained_floor: None,
                 defer_list_step: false,
@@ -3487,6 +3492,7 @@ impl App {
                 listed_before_items: false,
                 listing_waits: false,
                 listed_every: false,
+                listing_record_unread: false,
                 reopen_failures: 0,
                 retained_floor: None,
                 defer_list_step: false,

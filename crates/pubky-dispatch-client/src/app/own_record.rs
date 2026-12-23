@@ -39,7 +39,7 @@
 //! of a protocol's format is an input of one of the Dispatch's, now or later.
 
 use pubky_dispatch_core::labels::is_dispatch_label;
-use pubky_dispatch_core::records::{AppRecord, app_record_path, is_renewal};
+use pubky_dispatch_core::records::{AppRecord, CLOCK_TOLERANCE_MS, app_record_path, is_renewal};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::time::MAX_TIME_MS;
 use serde::{Deserialize, Serialize};
@@ -994,8 +994,9 @@ impl App {
     /// entry is taken, and an app that publishes its record takes a later Homeserver copy
     /// first ([`App::take_published_copy`]). A registration that comes before the feed calls
     /// it there: at the next service after a move or a loss, and for a restore whose key
-    /// waits for its record ([`App::take_listed_cert_ahead`]). A call that fails decides
-    /// nothing, and the next read tries again.
+    /// waits for its record ([`App::take_listed_cert_ahead`]). So does a read whose feed waits
+    /// for a listing that waits for this record. A call that fails decides nothing, and the
+    /// next read tries again.
     ///
     /// The caller delivers the record kept. Returns whether the app is still current at the
     /// service followed.
@@ -1042,7 +1043,7 @@ impl App {
             return Ok(true);
         }
         let record = match unread {
-            true => self.sign_held_again().await?,
+            true => self.sign_held_again(shown.record_ms).await?,
             false => None,
         };
         let mut tx = self.tx()?;
@@ -1065,13 +1066,17 @@ impl App {
         Ok(true)
     }
 
-    /// The record held, signed again with a later `updated_at`, for
-    /// [`App::go_on_from_held_record`]. `None` when it can't be signed as it is, as when the
+    /// The record held, signed again for [`App::go_on_from_held_record`] with an `updated_at`
+    /// later than its own and than `shown`, the time the entry's record names, unless that is
+    /// too far ahead for a reader to use the record (Dispatch wire 3.2). `None` when it can't be signed as it is, as when the
     /// fixed expiry a protocol asked for has passed: that protocol's next change signs it.
-    async fn sign_held_again(&mut self) -> Result<Option<AppRecord>, AppError> {
+    async fn sign_held_again(&mut self, shown: Option<u64>) -> Result<Option<AppRecord>, AppError> {
         let body = NextBody::held(&self.state)?;
+        let latest = self.now().saturating_add(CLOCK_TOLERANCE_MS);
+        let shown = shown.filter(|shown| *shown < latest).unwrap_or_default();
         let expiries = self.record_expiries().await?;
-        let updated_at = self.next_record_time(body.body().updated_at).await?;
+        let previous = body.body().updated_at.max(shown);
+        let updated_at = self.next_record_time(previous).await?;
         match self.sign_record_ungated(body, &expiries, updated_at) {
             Ok(record) => Ok(Some(record)),
             Err(AppError::Refused(_)) => Ok(None),

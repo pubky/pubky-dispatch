@@ -9,9 +9,10 @@ use super::*;
 use crate::app::state::{UnreadEntry, key};
 use crate::app::tests::held_cursor::declare_loss;
 use crate::app::tests::moves::Router;
-use crate::app::{HeldCursor, RecordBaseCause};
+use crate::app::{Collection, HeldCursor, RecordBaseCause, RecordTarget};
 use crate::client::answers::EntryPart;
 use crate::testing::{Retention, ScriptedDispatch};
+use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::records::{AppCert, ReceiveKeyBody, ReceiveKeyRecord};
 
@@ -864,6 +865,27 @@ async fn test_loss_sends_the_record_and_the_key_it_goes_on_with_once() {
 }
 
 #[tokio::test]
+async fn test_loss_to_a_directory_that_never_verifies_still_lists() {
+    // The recovering service never shows a record of the app this build can verify: the
+    // listings owed there end all the same, over the one record the app registered with.
+    let w = World::new();
+    with_a_collection(&w);
+    let router = Router::of(&w);
+    let (mut app, next) = lost_over_a_bad_entry(&w, &router, false).await;
+    let puts = puts_at(&next);
+    for _ in 0..3 {
+        for _ in 0..3 {
+            w.clock.advance_ms(1_000);
+            app.receive(None).await.unwrap();
+        }
+        assert_eq!(app.cursor().generation, 2);
+        assert!(!app.listing_owed().await.unwrap());
+        assert_eq!(puts_at(&next), puts + 1);
+        next.push_missed(3, START, START + 1);
+    }
+}
+
+#[tokio::test]
 async fn test_restore_takes_a_key_its_feed_no_longer_shows() {
     // Another copy registered key 1 since the backup, and the service dropped that part of
     // its chain. The entry shows the key beside a record that doesn't verify, or neither
@@ -1106,4 +1128,171 @@ async fn test_own_record_goes_on_over_no_other_copy_signed_at_the_same_time() {
     app.receive(None).await.unwrap();
     assert_eq!(w.app_puts(), puts);
     not_now(app.publish_record().await, "doesn't verify");
+}
+
+/// A collection the app reads, registered: a restore, and a `missed` item, owe a listing
+/// of it.
+fn with_a_collection(w: &World) -> Collection {
+    let policy = Policy::new("sample-a", &["sample-a"]);
+    let collection = Collection::new("sample.items", policy);
+    let registered = vec![collection.clone()];
+    *w.protocol.collections.lock().unwrap() = registered;
+    collection
+}
+
+#[tokio::test]
+async fn test_restore_lists_beside_an_unread_entry() {
+    // The restore owes a listing, which the feed waits for, and the listing waits for the
+    // app's own record. A record beside a bad key is enough. One that doesn't verify is
+    // gone on over there, once: the listing counts the record the Dispatch accepted, now
+    // and whenever another one is owed, whatever the directory still shows.
+    for (garble, again) in [
+        (unverifiable_entry as fn(&World, [u8; 16]), 0),
+        (unverifiable_record, 1),
+        (unverifiable_parts, 1),
+    ] {
+        let w = World::new();
+        with_a_collection(&w);
+        let (app, backup) = backed_up(&w).await;
+        let id = app.app_id();
+        drop(app);
+        garble(&w, id);
+        let (puts, keys) = (w.app_puts(), registrations(&w));
+        let mut restored = restored_publishing(&w, &backup).await;
+        assert!(restored.listing_owed().await.unwrap());
+        restored.receive(None).await.unwrap();
+        assert!(!restored.listing_owed().await.unwrap());
+        assert_eq!(w.app_puts(), puts + again);
+        assert_eq!(w.held(id).as_ref(), Some(restored.record()));
+        assert!(restored.end_reconcile_for(PROTO).await.unwrap());
+        for _ in 0..3 {
+            w.clock.advance_ms(1_000);
+            w.note(id, "moves the head on");
+            w.dispatch.push_missed(3, START, START + 1);
+            restored.receive(None).await.unwrap();
+            restored.receive(None).await.unwrap();
+            assert!(!restored.listing_owed().await.unwrap());
+        }
+        assert_eq!(w.app_puts(), puts + again);
+        assert_eq!(registrations(&w), keys + 1);
+        w.clock.advance_ms(1_000);
+        let change = member(json!({ "a": 2 }));
+        restored
+            .set_protocol_member(PROTO, change.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(protocol_member(&restored), change);
+    }
+}
+
+#[tokio::test]
+async fn test_own_record_entry_is_gone_on_over_for_a_listing_after_a_load() {
+    // No restore: a `missed` item owes the listing, and the listing is the first to read
+    // the app's entry since the load.
+    let w = World::new();
+    with_a_collection(&w);
+    let (app, _) = backed_up(&w).await;
+    let id = app.app_id();
+    drop(app);
+    unverifiable_record(&w, id);
+    w.dispatch.push_missed(3, START, START + 1);
+    let puts = w.app_puts();
+    let mut app = w.load_publishing_on(w.store.clone(), id).await;
+    for _ in 0..2 {
+        w.clock.advance_ms(1_000);
+        app.receive(None).await.unwrap();
+    }
+    w.clock.advance_ms(1_000);
+    assert!(!app.receive(None).await.unwrap().more);
+    assert!(!app.listing_owed().await.unwrap());
+    assert_eq!(w.app_puts(), puts + 1);
+    assert_eq!(w.held(id).as_ref(), Some(app.record()));
+}
+
+#[tokio::test]
+async fn test_own_record_listing_beside_a_bad_key_leaves_it_to_the_feeds_end() {
+    // The record verifies, so nothing of the app's holds the listing: one of more pages than
+    // a read takes doesn't bring the going on forward, which waits for the feed's end.
+    let w = World::new();
+    let collection = with_a_collection(&w);
+    let (mut app, _) = backed_up(&w).await;
+    let id = app.app_id();
+    for n in 0..=crate::app::LISTING_PAGES_PER_READ {
+        let target = RecordTarget::new(collection.clone(), &n.to_be_bytes());
+        app.put_record(&target, b"{}", vec![]).await.unwrap();
+    }
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    unverifiable_entry(&w, id);
+    w.dispatch.lock().max_page_bytes = 1;
+    let mut restored = restored_publishing(&w, &backup).await;
+    assert!(restored.receive(None).await.unwrap().more);
+    assert!(restored.listing_owed().await.unwrap());
+    let went_on = |app: &App| app.state.unread_entry.unwrap().went_on;
+    assert!(!went_on(&restored));
+    for _ in 0..2 {
+        restored.receive(None).await.unwrap();
+    }
+    assert!(!restored.listing_owed().await.unwrap());
+    assert!(went_on(&restored));
+}
+
+#[tokio::test]
+async fn test_own_record_listing_signs_nothing_once_paused_or_alarmed() {
+    // An app that another copy took over pauses before it goes on for the listing, and one
+    // stopped on an alarm asks its service nothing: neither signs.
+    for paused in [true, false] {
+        let w = World::new();
+        with_a_collection(&w);
+        let mut app = loaded_over_a_bad_entry(&w, unverifiable_record).await;
+        let cert = app.cert().clone();
+        w.note(app.app_id(), "moves the head on");
+        w.dispatch.push_missed(3, START, START + 1);
+        if paused {
+            crate::app::tests::other_copy_registers(&w.dispatch, &cert, 1);
+        } else {
+            let alarm = crate::app::Alarm::Rollback {
+                reason: "test".into(),
+            };
+            let mut tx = app.tx().unwrap();
+            tx.put(key::ALARM, &alarm).unwrap();
+            app.commit(tx).await.unwrap();
+            app.state.alarm = Some(alarm);
+        }
+        let (puts, keys) = (w.app_puts(), registrations(&w));
+        for _ in 0..3 {
+            w.clock.advance_ms(1_000);
+            let _ = app.receive(None).await;
+        }
+        assert_eq!(
+            (app.pause().is_some(), app.state.alarm.is_some()),
+            (paused, !paused)
+        );
+        assert_eq!((w.app_puts(), registrations(&w)), (puts, keys));
+        assert_eq!(app.state.pending_record, None);
+        let went_on = app.state.unread_entry.is_some_and(|entry| entry.went_on);
+        assert!(!went_on);
+    }
+}
+
+#[tokio::test]
+async fn test_own_record_goes_on_later_than_the_time_an_unread_record_names() {
+    // The Dispatch takes only a record later than the one it holds, which this build can't
+    // verify but which names its time. A time readers wouldn't take isn't followed.
+    for (ahead, followed) in [(60_000, true), (3_600_000, false)] {
+        let w = World::new();
+        let (app, backup) = backed_up(&w).await;
+        let id = app.app_id();
+        let mut body = record_of(&app).body().clone();
+        drop(app);
+        let named = w.clock.now_ms() + ahead;
+        body.updated_at = named;
+        let unread = SignedDoc::from_parts(&body.to_json().unwrap(), &[0; 64]);
+        w.dispatch.lock().apps.get_mut(&id).unwrap().shown_record = Some(unread);
+        let puts = w.app_puts();
+        let mut restored = restored_publishing(&w, &backup).await;
+        restored.receive(None).await.unwrap();
+        assert_eq!(w.app_puts(), puts + 1);
+        assert_eq!(record_of(&restored).updated_at() > named, followed);
+    }
 }

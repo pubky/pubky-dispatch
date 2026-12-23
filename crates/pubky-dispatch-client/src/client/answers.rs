@@ -12,8 +12,8 @@ use pubky_dispatch_core::claims::ClaimView;
 use pubky_dispatch_core::enc::{b64, pubky_id};
 use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::{
-    AppCert, AppRecord, Freeze, IdentityDoc, KeyBundle, ReceiveKeyBody, ReceiveKeyRecord,
-    SignerHandover,
+    AppCert, AppRecord, AppRecordBody, Freeze, IdentityDoc, KeyBundle, ReceiveKeyBody,
+    ReceiveKeyRecord, SignerHandover,
 };
 use pubky_dispatch_core::shared::ApplicationRef;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -748,6 +748,8 @@ impl<T> EntryPart<T> {
 pub(crate) struct OwnEntry {
     /// The app's record, which every entry has: one without it doesn't verify.
     pub(crate) record: EntryPart<AppRecord>,
+    /// The time the record names, also when it doesn't verify.
+    pub(crate) record_ms: Option<u64>,
     /// The current receive key record, read with the certificate of the record beside it, or
     /// with the one the app presents when that record doesn't verify.
     pub(crate) receive_key: EntryPart<ReceiveKeyRecord>,
@@ -763,6 +765,10 @@ impl OwnEntry {
 
     fn read(a: &Obj<'_>, cert: &AppCert, account: &[u8; 32]) -> Self {
         let record = EntryPart::read(Directory::read_record(a, cert.app_id(), account));
+        let record_ms = a
+            .doc("record")
+            .and_then(|signed| Ok(signed.peek::<AppRecordBody>()?.updated_at))
+            .ok();
         let cert = record.verified().map_or(cert, AppRecord::cert);
         let signed = a.opt_doc("receive_key");
         let key_n = signed
@@ -778,6 +784,7 @@ impl OwnEntry {
         };
         Self {
             record,
+            record_ms,
             receive_key,
             key_n,
         }
@@ -1792,6 +1799,7 @@ mod tests {
 
         let shown = entry(&bad, &receive_key).1;
         assert!(shown.record.is_unreadable() && shown.receive_key.verified().is_some());
+        assert_eq!(shown.record_ms, None);
 
         let shown = entry(&bad, &Value::Null).1;
         assert!(shown.record.is_unreadable());

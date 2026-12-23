@@ -538,7 +538,9 @@ The other inputs:
 end of a `receive` that reached the end of the feed, and, where a registration comes before
 any feed, right before that (`App::read_before_registering`) or, for a restore the service
 takes no key from before its record carries a listed renewal, before that record
-(`App::take_listed_cert_ahead`). It reads the entry again and judges the
+(`App::take_listed_cert_ahead`). It runs too where a listing owed holds the feed and the
+entry's record doesn't verify; the listing then counts the record in `record/accepted` for
+the one the entry shows (`App::record_cert`). It reads the entry again and judges the
 answer like any other. While the cause is still `EntryUnverified` and not gone on over:
 
 | Step | If it can't be done |
@@ -546,7 +548,7 @@ answer like any other. While the cause is still `EntryUnverified` and not gone o
 | a receive key in the entry that verifies is judged as any registration of the app (Dispatch spec 3.6) | another copy's pauses the app, and nothing is signed |
 | the fresh key is made due when the entry's doesn't verify and the newest key held is still the one of the first read (`kid`), in a commit of its own: a restore registers its own | |
 | an app that publishes its record, and whose entry's record doesn't verify, reads its Homeserver copy and takes a later one, not noted as `accepted` | the copy can't be read, or is another one that can't be taken: the record waits for the next read |
-| the record held is signed again, later than itself, unless the entry's own verifies | a protocol's fixed expiry passed: none is signed, and the protocol's next change replaces the entry |
+| the record held is signed again, later than itself and than the time the entry's names, unless the entry's own verifies | a protocol's fixed expiry passed: none is signed, and the protocol's next change replaces the entry |
 | one commit keeps the record with `went_on`; the delivery, the registration and the publication then go by their ordinary paths | nothing went; the next read does it |
 
 What holds the place of a refused registration is read in one place
