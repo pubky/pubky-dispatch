@@ -304,14 +304,13 @@ impl App {
             tx.put(key::RESTORE, restore)?;
             // One tried above it was refused, and never was registered: the service takes
             // only the number after its highest (Dispatch wire 6.2). One whose batch is
-            // still to be answered stays: nothing refused it yet. So does each on an app with
-            // several devices: another one may have made it.
-            let multi = self.state.device.multi_device;
+            // still to be answered stays: nothing refused it yet. One another device made and
+            // still has to register goes too, and comes again with that device's next sync.
             let refused: Vec<u64> = self
                 .state
                 .receive_keys
                 .range(n.saturating_add(1)..)
-                .filter(|(_, held)| !multi && !held.registered && held.pending.is_empty())
+                .filter(|(_, held)| !held.registered && held.pending.is_empty())
                 .map(|(above, _)| *above)
                 .collect();
             for above in refused {

@@ -1863,6 +1863,38 @@ async fn test_device_sync_keeps_a_later_key_registered_with_the_unanswered_one()
 }
 
 #[tokio::test]
+async fn test_device_sync_lets_go_of_a_key_the_service_refused() {
+    // The backup holds key 1, never sent. The restored device's key 2 is refused, and the
+    // answer to its key 1 lost; another device's sync tells that the service registered that
+    // one. Key 2 never was: it goes, and the next rotation takes its number.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.set_multi_device(true).await.unwrap();
+    app.new_key(1).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let mut device = restore_elsewhere(&w, &backup).await;
+    w.dispatch.fail_next(Fault::LoseAnswerAfter {
+        path: "ops".into(),
+        after: 1,
+    });
+    assert!(device.rotate().await.is_err());
+    let me = app.app_id();
+    assert_eq!(w.dispatch.app(&me).receive_n, Some(1));
+    assert_eq!(device.receive_key_numbers(), [0, 1, 2]);
+    for _ in 0..2 {
+        app.receive(None).await.unwrap();
+        app.take_device_keys(device.device_keys()).await.unwrap();
+    }
+    assert!(app.state.receive_keys[&1].registered);
+
+    device.take_device_keys(app.device_keys()).await.unwrap();
+    assert!(!device.restore_key_open());
+    assert_eq!(device.receive_key_numbers(), [0, 1]);
+    assert!(device.rotate().await.unwrap());
+    assert_eq!(w.dispatch.app(&me).receive_n, Some(2));
+}
+
+#[tokio::test]
 async fn test_restore_key_still_to_be_answered_stays_when_a_lower_one_is_registered() {
     // The directory shows another device's key 1, held from a sync before its registration,
     // while the restored device's own key 2 still waits for its answer: nothing refused key 2.

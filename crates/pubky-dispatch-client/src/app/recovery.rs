@@ -962,6 +962,7 @@ impl App {
         let mut tx = self.tx()?;
         // First what can fail on the network: the notes below change memory.
         loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
+        let reload = std::mem::replace(&mut self.reload, true);
         if let Some(record) = &accepted {
             self.note_accepted(record, &mut tx)?;
         }
@@ -973,6 +974,7 @@ impl App {
             // The one any rotation was due for.
             self.rotation_done(&mut tx)?;
         }
+        self.reload = reload;
         loss.batch.clear();
         self.commit(tx).await?;
         if let Some(record) = accepted {
