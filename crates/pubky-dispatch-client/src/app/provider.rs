@@ -688,7 +688,12 @@ impl App {
                     let public = self.client.public_identity().await;
                     match self.take_unbound(public).await {
                         Ok(public) => self.take_own_copy(public.identity).await?,
-                        Err(_) => return Ok(TakeOver::Done(Err(error))),
+                        Err(AppError::Dispatch(_) | AppError::Transport(_)) => {
+                            return Ok(TakeOver::Done(Err(error)));
+                        }
+                        // An alarm or a store failure is this app's own, never hidden
+                        // behind the service's refusal.
+                        Err(other) => return Err(other),
                     };
                     if self.identity_elsewhere() {
                         return Ok(TakeOver::ReadAgain);

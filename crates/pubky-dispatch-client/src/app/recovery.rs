@@ -757,6 +757,9 @@ impl App {
                 loss.step = RecoveryStep::Upload;
             }
             RecoveryStep::Upload => {
+                // A restore whose key another copy's took the place of registers its own
+                // above it first, so that copy pauses before this one uploads or sends again.
+                self.register_restore_key().await?;
                 (loss.claim_entries_left_out, loss.unverified) = self.loss_upload(loss).await?;
                 loss.step = RecoveryStep::Lists;
             }
