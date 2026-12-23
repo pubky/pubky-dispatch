@@ -122,10 +122,12 @@ pub(crate) mod key {
     pub(crate) const CHAIN: &str = "chain";
     pub(crate) const JOIN: &str = "join";
     pub(crate) const ALARM: &str = "alarm";
+    /// The app's pause ([`super::super::Pause`], Dispatch spec 3.6).
+    pub(crate) const PAUSE: &str = "pause";
     pub(crate) const RESTORE: &str = "restore";
     pub(crate) const RESTORE_CURSOR: &str = "hcur";
     /// After a restore, until a read reached the end of the feed once its key check closed
-    /// the registrations it asks about (`rpage`, [`super::App::end_reconcile_for`]).
+    /// the registrations it takes as its own (`rpage`, [`super::App::end_reconcile_for`]).
     pub(crate) const RESTORE_PAGE: &str = "rpage";
     pub(crate) const LEAVE: &str = "leave";
     pub(crate) const SERVICE_TIME: &str = "service_time";
@@ -281,6 +283,9 @@ pub(crate) struct HeldKey {
     /// The service time of its registration's chain item, once known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) reg_time_ms: Option<u64>,
+    /// Whether the service followed is known to hold its registration. A provider loss
+    /// starts over at the next service, which holds none (Dispatch spec 12.6 step 1).
+    pub(crate) registered: bool,
     /// The registration batch sent and not yet answered, its exact body.
     #[serde(with = "serde_b64_vec", default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending: Vec<u8>,
@@ -296,13 +301,11 @@ pub(crate) struct KnownKid {
 /// What a registration of the own app is, whose key this device doesn't hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RegStatus {
-    /// The app's own key, lost to a restore or deleted on another device: older keys can be
-    /// deleted after it.
+    /// The app's own key, lost to a restore or deleted on another device, or one that shows no
+    /// other copy ([`super::App::shows_another_copy`]): older keys can be deleted after it.
     Own,
     /// A key another device of the app registered; this device waits for device sync.
     AwaitingSync,
-    /// After a restore: a registration the app can't account for (Dispatch spec 12.4).
-    Unaccounted,
 }
 
 /// `reg/<n>`: a registration of the own app whose key this device doesn't hold.
@@ -389,8 +392,9 @@ pub(crate) struct ChainRecord {
     pub(crate) restore: Option<RestorePending>,
 }
 
-/// After a restore, where the app stands before missing chain stubs count as a rollback
-/// again (Dispatch wire 7.4.4).
+/// After a restore, or at the start of a sequence an app reads from further back than its
+/// registration (Dispatch spec 12.5 step 4), where the app stands before missing chain stubs
+/// count as a rollback again (Dispatch wire 7.4.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RestorePending {
     /// No cursor move since the restore was confirmed yet.
@@ -689,10 +693,16 @@ pub(crate) struct RestoreState {
     pub(crate) n_floor: u64,
     /// Whether the app checked its current receive key record since the restore.
     pub(crate) key_checked: bool,
-    /// The end of the registrations the restore asks about, set by its key check: the `n`
-    /// of the key the restored app registered itself, or one above `n_floor` when its key
+    /// The end of the registrations the restore takes as its own, set by its key check: the
+    /// `n` of the key the restored app registered itself, or one above `n_floor` when its key
     /// was current; `None` until the check.
     pub(crate) own_key_n: Option<u64>,
+    /// Whether the restored app still has to register a key of its own. Until then it takes
+    /// every registration it doesn't know as its own (Dispatch spec 3.6). It ends when the
+    /// key check finds a key the app holds current, or when the key it registers, or one above
+    /// it, is registered. While it holds, the restore's checks aren't done. A key that takes
+    /// the number first, whoever made it, has the key check run again.
+    pub(crate) key_open: bool,
     /// Reconcile mode: no new attempts until the protocol's reconciliation ends it.
     pub(crate) reconcile: bool,
     /// Whether the key check found the restored receive key the current one, set with
@@ -729,8 +739,6 @@ pub(crate) struct LeaveState {
     pub(crate) removed_seen_ms: Option<u64>,
     /// When it deleted its keys.
     pub(crate) keys_deleted_ms: Option<u64>,
-    /// The leave follows a compromise: the keys stay for the user.
-    pub(crate) compromise: bool,
 }
 
 /// `service_time`: the highest service time verified, with the key that signed it, and

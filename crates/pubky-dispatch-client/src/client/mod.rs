@@ -1420,15 +1420,9 @@ impl DispatchClient {
                 ),
                 Err(_) => None,
             };
-            match signed_ms {
-                Some(server_time_ms)
-                    if self.clock.now_ms().abs_diff(server_time_ms)
-                        > http::PUBLIC_READ_CACHE_MS
-                            + 2 * pubky_dispatch_core::records::CLOCK_TOLERANCE_MS =>
-                {
-                    Err(ClientError::StaleAnswer { server_time_ms }.into())
-                }
-                _ => {
+            match signed_ms.map_or(Ok(()), |at| self.check_public_time(at)) {
+                Err(stale) => Err(stale.into()),
+                Ok(()) => {
                     *public_time = signed_ms;
                     checked
                 }
@@ -1455,6 +1449,17 @@ impl DispatchClient {
             &response,
         );
         checked
+    }
+
+    /// Check the signed time of a public read's answer against the device clock (Dispatch wire
+    /// 7.1).
+    fn check_public_time(&self, server_time_ms: u64) -> Result<(), ClientError> {
+        let window =
+            http::PUBLIC_READ_CACHE_MS + 2 * pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+        if self.clock.now_ms().abs_diff(server_time_ms) > window {
+            return Err(ClientError::StaleAnswer { server_time_ms });
+        }
+        Ok(())
     }
 
     /// Send a request this client signed, as built by [`DispatchClient::sign_request`], and

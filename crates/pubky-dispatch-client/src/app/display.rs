@@ -136,15 +136,11 @@ impl App {
     /// own requests. A display process may render the reply with [`Self::display_preview`].
     ///
     /// # Errors
-    /// A store failure, an unregistered or departed app, or another own read in flight.
+    /// A store failure, an unregistered, stopped or departed app, or another own read in
+    /// flight.
     pub async fn begin_display_read(&mut self) -> Result<DisplayRead, AppError> {
         self.ready_local().await?;
-        if self.state.leave.is_some() {
-            return Err(Refusal::Left.into());
-        }
-        if self.state.gone.is_some() {
-            return Err(Refusal::Gone.into());
-        }
+        self.refuse_when_stopped()?;
         if self.state.chain.is_none() {
             return Err(Refusal::NotNow("the app isn't registered".into()).into());
         }

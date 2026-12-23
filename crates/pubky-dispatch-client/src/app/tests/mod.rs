@@ -1,6 +1,7 @@
 //! The app layer's flow tests, against the scripted Dispatch of [`crate::testing`], its
 //! Homeserver, and a neutral sample protocol. Keys come from the test seeds.
 
+mod alarm_ends;
 mod awaiting_key;
 mod consumed;
 mod feed_wait;
@@ -15,6 +16,7 @@ mod order_model;
 mod own_record;
 mod parked;
 mod passed;
+mod pause;
 mod protocol_api;
 mod protocol_reads;
 mod protocol_set;
@@ -40,7 +42,8 @@ use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::ops::{Condition, OpKind};
 use pubky_dispatch_core::records::{
-    AppCert, IdentityBody, IdentityDoc, IdentityPolicy, Inbox, ListedApp,
+    AppCert, IdentityBody, IdentityDoc, IdentityPolicy, Inbox, ListedApp, ReceiveKeyBody,
+    ReceiveKeyRecord,
 };
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Value, json};
@@ -82,6 +85,54 @@ pub(crate) async fn base_unread_told(app: &mut App) -> super::EventId {
             _ => None,
         })
         .max_by_key(super::EventId::counter)
+        .unwrap()
+}
+
+/// The registrations told as another copy's, each with its service time.
+pub(crate) fn elsewhere(events: &[super::AppEvent]) -> Vec<(u64, Option<u64>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            super::AppEvent::RegisteredElsewhere { n, at_ms, .. } => Some((*n, *at_ms)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The numbers of the registrations a restore took as the app's own.
+pub(crate) fn taken(app: &App) -> Vec<u64> {
+    app.state
+        .registrations
+        .iter()
+        .filter(|(_, r)| r.status == super::state::RegStatus::Own)
+        .filter(|(_, r)| !app.state.known_kids.contains_key(&r.kid))
+        .map(|(n, _)| *n)
+        .collect()
+}
+
+/// Another copy of the wallet registers key `n` at `dispatch`, made there and signed with the
+/// app's signing key: the `seq` of its chain item.
+pub(crate) fn other_copy_registers(dispatch: &ScriptedDispatch, cert: &AppCert, n: u64) -> u64 {
+    other_copy_of("wallet", dispatch, cert, n)
+}
+
+/// [`other_copy_registers`] for alice's app `name`.
+pub(crate) fn other_copy_of(
+    name: &str,
+    dispatch: &ScriptedDispatch,
+    cert: &AppCert,
+    n: u64,
+) -> u64 {
+    let key = pubky_dispatch_core::keys::ReceiveKey::from_secret(n, [47; 32]);
+    let record =
+        ReceiveKeyRecord::sign(&app_keys(name), cert, ReceiveKeyBody::new(cert, &key)).unwrap();
+    dispatch
+        .app_op(
+            &app_keys(name),
+            OpKind::ReceiveKeyPut {
+                record: record.signed().clone(),
+            },
+        )
         .unwrap()
 }
 

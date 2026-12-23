@@ -93,7 +93,8 @@ impl Signer {
     /// [`SignerError::NotNamed`] when another install signs: the app offers
     /// [`Signer::take_over_signing`]. [`Refusal::KeyRecovery`] with the reason a recovery
     /// with the key alone can't go ahead: [`KeyRecoveryStop::NoCopy`] where nothing shows
-    /// a signer, [`KeyRecoveryStop::NotServing`] to be tried again, and
+    /// a signer, [`KeyRecoveryStop::NotServing`] to be tried again unless the
+    /// first setup never finished, and
     /// [`KeyRecoveryStop::SurveyChanged`] where the copies changed again while this call
     /// surveyed them a second time: make the same call again. A host, store or transport
     /// error, or the service's `503 unavailable`, also to be tried again. Otherwise as
