@@ -2823,6 +2823,7 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
+            self.check_message(msg_id).await?;
             if !self.prepare_resend(msg_id).await? {
                 return Err(AppError::Refused(Refusal::WontDeliver(
                     WontDeliver::GivenUp,
@@ -2838,13 +2839,14 @@ impl App {
 
     /// Prepare either retained copy for a re-send, unless its delivery was given up.
     /// Check before changing an accepted item's jobs or queuing its sent copy, so a repeated
-    /// request neither delivers it nor reports it undelivered again (Dispatch spec 11).
+    /// request neither delivers it nor reports it undelivered again (Dispatch spec 11). The
+    /// caller has checked the message's copies ([`App::copies_of`]).
     async fn prepare_resend(&mut self, msg_id: &str) -> Result<bool, AppError> {
         if given_up(&self.reader(), msg_id, self.now()).await? {
             return Ok(false);
         }
         if !self.ask_resend_of_queued(msg_id).await? {
-            let sent = self.read_sent(msg_id).await?.ok_or_else(|| {
+            let sent = self.reader().get(&sent_key(msg_id)).await?.ok_or_else(|| {
                 AppError::Refused(Refusal::Usage("no sent message with this msg_id".into()))
             })?;
             self.queue_resend(&sent).await?;
@@ -2855,7 +2857,7 @@ impl App {
     /// A message still in the outbox: one already accepted, whose other jobs are owed, is
     /// marked to be sealed and sent again. Returns whether it is in the outbox.
     async fn ask_resend_of_queued(&mut self, msg_id: &str) -> Result<bool, AppError> {
-        let Some(mut item) = self.read_outbox(msg_id).await? else {
+        let Some(mut item) = self.reader().get::<OutboxItem>(&out_key(msg_id)).await? else {
             return Ok(false);
         };
         if let Some(accepted) = item.accepted_at_ms
@@ -2920,13 +2922,14 @@ impl App {
 
     /// Send again what `pubky`'s old Dispatch accepted since `since_ms` (app clock of the
     /// previous check), after a provider loss (Dispatch spec 8.1), but no message whose
-    /// delivery the app gave up while its give-up mark stands.
+    /// delivery the app gave up while its give-up mark stands. Every sent copy, and every
+    /// other copy of the messages to send again, is checked before the first is queued.
     pub(crate) async fn resend_since(
         &mut self,
         pubky: &[u8; 32],
         since_ms: u64,
     ) -> Result<(), AppError> {
-        let mut queued = 0u64;
+        let mut again = Vec::new();
         for (msg_id, sent) in self.reader().scan::<SentStored>(SENT_PREFIX).await? {
             if msg_id != sent.msg_id || !sent.is_own(&self.state.meta, &self.state.cert) {
                 return Err(store_corrupt());
@@ -2938,10 +2941,19 @@ impl App {
                 .max()
                 .unwrap_or(sent.first_ms)
                 .max(sent.first_ms);
-            if sent.to != *pubky || last < since_ms {
-                continue;
+            if sent.to == *pubky && last >= since_ms {
+                again.push(msg_id);
             }
-            if self.prepare_resend(&sent.msg_id).await? {
+        }
+        if again.is_empty() {
+            return Ok(());
+        }
+        let kept = super::batch::kept_queued(&self.reader()).await?;
+        self.copies_of(&again.iter().map(String::as_str).collect(), &kept)
+            .await?;
+        let mut queued = 0u64;
+        for msg_id in &again {
+            if self.prepare_resend(msg_id).await? {
                 queued = queued.saturating_add(1);
             }
         }
@@ -2967,7 +2979,9 @@ impl App {
     ///
     /// A store failure.
     pub async fn delivery(&self, msg_id: &str) -> Result<Option<Delivery>, AppError> {
-        if let Some(item) = self.read_outbox(msg_id).await? {
+        self.check_message(msg_id).await?;
+        let reader = self.reader();
+        if let Some(item) = reader.get::<OutboxItem>(&out_key(msg_id)).await? {
             return Ok(Some(match (&item.failed, item.accepted_at_ms) {
                 (Some((reason, failed_at_ms)), _) => Delivery::Failed {
                     reason: reason.clone(),
@@ -2984,7 +2998,7 @@ impl App {
                 },
             }));
         }
-        if let Some(sent) = self.read_sent(msg_id).await? {
+        if let Some(sent) = reader.get::<SentStored>(&sent_key(msg_id)).await? {
             return Ok(Some(Delivery::Accepted {
                 accepted_at_ms: sent.first_ms,
             }));

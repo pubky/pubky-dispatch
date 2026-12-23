@@ -252,3 +252,171 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_the_queue() {
     })
     .await;
 }
+
+/// What is wrong with the copies of the later of two sent messages.
+#[derive(Clone, Copy, Debug)]
+enum Wrong {
+    /// Its sent copy doesn't say what was signed.
+    Sent,
+    /// Its sent copy names another recipient, so it isn't among those sent again.
+    OtherRecipient,
+    /// Its outbox copy disagrees with its sent copy.
+    Outbox,
+    /// The copy a kept batch queues disagrees with its sent copy.
+    KeptBatch,
+}
+
+#[tokio::test]
+async fn test_resend_after_a_loss_queues_nothing_before_a_damaged_sent_copy() {
+    Box::pin(resend_after_a_loss_with(Wrong::Sent)).await;
+}
+
+#[tokio::test]
+async fn test_resend_after_a_loss_queues_nothing_before_a_damaged_copy_of_another_recipient() {
+    Box::pin(resend_after_a_loss_with(Wrong::OtherRecipient)).await;
+}
+
+#[tokio::test]
+async fn test_resend_after_a_loss_queues_nothing_before_a_copy_the_outbox_disagrees_with() {
+    Box::pin(resend_after_a_loss_with(Wrong::Outbox)).await;
+}
+
+#[tokio::test]
+async fn test_resend_after_a_loss_queues_nothing_before_a_copy_a_kept_batch_disagrees_with() {
+    Box::pin(resend_after_a_loss_with(Wrong::KeptBatch)).await;
+}
+
+/// A re-send after a provider loss checks every copy it is about before its first write: a
+/// good message before the wrong one isn't queued.
+async fn resend_after_a_loss_with(wrong: Wrong) {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    shop.invite(&p.alice.identity().public()).await.unwrap();
+    let mut signed =
+        ["one", "two"].map(|text| wallet.sign_message(Pair::note(&p.bob, text)).unwrap());
+    signed.sort_by(|a, b| a.msg_id().cmp(b.msg_id()));
+    let last = signed[1].msg_id().to_owned();
+    let mut kept = None;
+    if matches!(wrong, Wrong::KeptBatch) {
+        kept_with(&p, &mut wallet, &signed[1]).await;
+        let (id, _) = wallet.kept_batches().await.unwrap().pop().unwrap();
+        let key = format!("opq/{}", pubky_dispatch_core::enc::b64(&id));
+        let mut pending: Value = wallet.reader().get(&key).await.unwrap().unwrap();
+        pending["queued"][0]["origin"] = json!("Reconstructed");
+        wallet.receive(None).await.unwrap();
+        kept = Some((key, pending));
+    }
+    for message in &signed {
+        wallet.queue_signed(message.clone()).await.unwrap();
+        assert!(matches!(
+            wallet.flush_message(message.msg_id()).await.unwrap(),
+            Some(Delivery::Accepted { .. })
+        ));
+    }
+    let (key, value) = match wrong {
+        Wrong::Sent | Wrong::OtherRecipient => {
+            let key = format!("sent/{last}");
+            let mut sent: Value = wallet.reader().get(&key).await.unwrap().unwrap();
+            if matches!(wrong, Wrong::Sent) {
+                sent["kind"] = json!("other.note");
+            } else {
+                sent["to"] = json!(pubky_dispatch_core::enc::b64(&p.carol.identity().public()));
+            }
+            (key, sent)
+        }
+        Wrong::Outbox => {
+            p.bob.dispatch().fail_next(Fault::Unreachable {
+                path: "inbox".into(),
+                after: 0,
+            });
+            wallet.resend(&last).await.unwrap();
+            p.bob.dispatch().lock().faults.clear();
+            let key = format!("out/{last}");
+            let mut item: Value = wallet.reader().get(&key).await.unwrap().unwrap();
+            item["origin"] = json!("Reconstructed");
+            (key, item)
+        }
+        Wrong::KeptBatch => kept.unwrap(),
+    };
+    let mut tx = wallet.tx().unwrap();
+    tx.put(&key, &value).unwrap();
+    wallet.commit(tx).await.unwrap();
+    wallet.take_events();
+    let before = wallet.reader().scan_raw("").await.unwrap();
+
+    let result = wallet.resend_since(&p.bob.identity().public(), 0).await;
+
+    let case = format!("{wrong:?}");
+    assert_corrupt(result, &case);
+    assert_eq!(
+        wallet.reader().scan_raw("").await.unwrap(),
+        before,
+        "{case}"
+    );
+    assert!(wallet.take_events().is_empty(), "{case}");
+}
+
+#[tokio::test]
+async fn test_resend_after_a_loss_queues_every_message_and_tells_it_once() {
+    Box::pin(async {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+        let mut shop = p.join(&p.bob, "shop", &protocol).await;
+        shop.invite(&p.alice.identity().public()).await.unwrap();
+        let mut sent = Vec::new();
+        for text in ["one", "two", "three"] {
+            sent.push(send_accepted(&mut wallet, &p.bob, text).await);
+        }
+        sent.sort();
+        // Bob loses his provider and recovers at another, his kept peers with him.
+        const RECOVERED: &str = "https://bob-recovered.example";
+        let recovered = ScriptedDispatch::recovering(
+            p.bob.identity().key(),
+            [9; 32],
+            Arc::clone(&p.clock),
+            2,
+            1,
+        )
+        .unwrap();
+        p.router.add_dispatch(RECOVERED, &recovered);
+        let doc = p
+            .bob
+            .sign_next(|body| {
+                body.generation = 2;
+                body.inbox = Inbox::new(RECOVERED, recovered.service_key());
+                body.recovery_from = Some(1);
+            })
+            .unwrap();
+        recovered.deliver_identity(&doc).unwrap();
+        recovered
+            .lock()
+            .shared
+            .keep_peer(p.alice.identity().public());
+        p.clock.advance_ms(DOC_CACHE_MS + MINUTE);
+        wallet.take_events();
+
+        let mut told = Vec::new();
+        for text in ["four", "five"] {
+            wallet.send(Pair::note(&p.bob, text)).await.unwrap();
+            told.extend(wallet.take_events().into_iter().filter_map(|e| match e {
+                AppEvent::ResendAfterLoss { identity, messages } => Some((identity, messages)),
+                _ => None,
+            }));
+        }
+        assert_eq!(told, [(p.bob.identity().public(), 3)]);
+        let mut again: Vec<_> = wallet
+            .queued_messages("sample")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.resend)
+            .map(|message| message.msg_id)
+            .collect();
+        again.sort();
+        assert_eq!(again, sent, "each is queued to go again");
+    })
+    .await;
+}
