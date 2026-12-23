@@ -604,37 +604,21 @@ impl App {
                 .as_ref()
                 .is_some_and(|restore| !restore.key_checked)
         {
-            // Whether the answer showed the app's key: an entry that doesn't verify shows
-            // none.
-            let (current, key_read, has_entry) = match self.take_listed_cert().await? {
-                super::renewal::Listed::Key(current) => {
-                    // That was this read's look for a listed renewal: none again just after.
-                    let me = self.state.meta.app_id;
-                    if self
-                        .state
-                        .own_doc
-                        .listed_cert(&me)
-                        .is_some_and(|listed| listed != self.state.cert.hash())
-                    {
-                        self.renewal_looked_ms = Some(self.now());
-                    }
-                    (current, true, true)
+            use super::renewal::Listed;
+            let shown = self.take_listed_cert().await?;
+            if matches!(shown, Listed::Key(_) | Listed::NoEntry) {
+                // That was this read's look for a listed renewal: none again just after.
+                let listed = self.state.own_doc.listed_cert(&self.state.meta.app_id);
+                if listed.is_some_and(|listed| listed != self.state.cert.hash()) {
+                    self.renewal_looked_ms = Some(self.now());
                 }
-                super::renewal::Listed::NoEntry => {
-                    let me = self.state.meta.app_id;
-                    if self
-                        .state
-                        .own_doc
-                        .listed_cert(&me)
-                        .is_some_and(|listed| listed != self.state.cert.hash())
-                    {
-                        self.renewal_looked_ms = Some(self.now());
-                    }
-                    (None, true, false)
-                }
-                super::renewal::Listed::Unverified => (None, false, false),
+            }
+            match shown {
+                Listed::Key(current) => self.check_key_after_restore(current.as_ref()).await?,
+                Listed::NoEntry => self.check_key_after_restore(None).await?,
+                Listed::Unverified => {}
                 // A newer own document the directory brought: the next read follows it.
-                super::renewal::Listed::NotCurrentHere => {
+                Listed::NotCurrentHere => {
                     if let Some(stop) = self.not_current_here() {
                         self.push_once(stop);
                     }
@@ -644,9 +628,7 @@ impl App {
                         ..ReceiveReport::default()
                     });
                 }
-            };
-            self.check_key_after_restore(current, key_read, has_entry)
-                .await?;
+            }
         }
         self.register_restore_key().await?;
         // A renewed certificate is taken before the kept effect goes again: the effect may
@@ -1487,9 +1469,9 @@ impl App {
             let none = std::collections::BTreeSet::new();
             self.step_told(through, &none, &none);
         }
-        // A page processed to its end that reaches the end of the feed, read once the
-        // restore's key check closed the registrations it takes as its own: every one of them
-        // lies before the end and was met, and the chain decided the continuity
+        // A page processed to its end that reaches the end of the feed. The restore's own key
+        // was registered before the feed was read, so every registration the restore takes as
+        // the app's lies before the end and was met, and the chain decided the continuity
         // from the backup's position, which only a page with more to follow defers (Dispatch
         // spec 8.3, 12.4 step 2.4).
         if self.state.restore_page_owed
@@ -1497,7 +1479,6 @@ impl App {
             && list_through.is_none()
             && budget_through.is_none()
             && !page.more
-            && !self.restore_key_open()
         {
             read.tx.delete(key::RESTORE_PAGE)?;
             read.restore_paged = true;
@@ -1550,6 +1531,16 @@ impl App {
         for seq in asked {
             read.tx.delete(&key::asked(seq))?;
             self.state.asked.remove(&seq);
+        }
+        // A restore moves the service's cursor at the end of the read that finished its feed,
+        // or of the later one that settled its own check of that cursor (Dispatch spec 12.4).
+        let check = read
+            .restore_cursor
+            .or(self.state.restore_cursor.filter(|_| read.restore_paged));
+        if (read.restore_paged || !self.state.restore_page_owed)
+            && check.is_some_and(|check| check.verdict.is_some())
+        {
+            self.state.cursor.deferred_since_ms = Some(0);
         }
         read.tx.put(key::CURSOR, &self.state.cursor)?;
         if let Some(chain) = self.state.chain.as_mut() {

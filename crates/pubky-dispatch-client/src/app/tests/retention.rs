@@ -434,6 +434,7 @@ async fn device_left_behind(multi_device: bool) -> (World, App, App) {
         .unwrap();
     b.set_multi_device(multi_device).await.unwrap();
     read_a_note(&w, &mut [&mut b]).await;
+    a.take_device_keys(b.device_keys()).await.unwrap();
     b.receive(None).await.unwrap();
     let b_at = w.dispatch.lock().apps[&b.app_id()].cursor;
     write(&mut a, 5).await;

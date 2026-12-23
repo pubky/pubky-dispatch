@@ -510,18 +510,7 @@ impl App {
             .and_then(|chain| chain.newest)
             .map(|head| head.to_value());
         // Dispatch spec 3.6, 12.6 step 1: `n` higher than every `n` the app registered.
-        let highest = self
-            .state
-            .receive_keys
-            .keys()
-            .chain(self.state.registrations.keys())
-            .chain(self.state.known_kids.values())
-            .copied()
-            .max()
-            .unwrap_or(0);
-        let n = highest
-            .checked_add(1)
-            .ok_or_else(|| AppError::InvalidData("receive key numbers ran out".into()))?;
+        let n = self.unused_key_n()?;
         let fresh = ReceiveKey::generate(n)?;
         let record = ReceiveKeyRecord::sign(
             &self.state.keys,
@@ -657,10 +646,9 @@ impl App {
         let restore = self.state.restore.get_or_insert(RestoreState {
             n_floor: n,
             key_checked: true,
-            own_key_n: Some(n),
             key_open: false,
             reconcile: true,
-            key_current: None,
+            key_current: false,
         });
         restore.reconcile = true;
         tx.put(key::RESTORE, restore)?;
@@ -773,6 +761,14 @@ impl App {
                 loss.step = RecoveryStep::Upload;
             }
             RecoveryStep::Upload => {
+                // A restore whose key another copy's took the place of registers its own
+                // above it first, so that copy pauses before this one uploads or sends again.
+                // A service that takes no key yet waits for the record of a renewal, which
+                // goes only after the upload: the read after the recovery registers the key.
+                match self.try_restore_key().await {
+                    Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
+                    answered => answered?,
+                }
                 (loss.claim_entries_left_out, loss.unverified) = self.loss_upload(loss).await?;
                 loss.step = RecoveryStep::Lists;
             }
@@ -919,18 +915,20 @@ impl App {
         let (proofs, accepted, registered) = loop {
             let batch = Batch::from_body(loss.batch.clone())?;
             let carried = super::renewal::delivered_record(&batch)?;
-            let registers = batch
-                .ops()
-                .iter()
-                .any(|op| matches!(op.body().kind, OpKind::ReceiveKeyPut { .. }));
+            // Not the key held under its number: a device sync may have brought another device's
+            // since, which the service registered under it.
+            let ours = batch.ops().iter().find_map(|op| match &op.body().kind {
+                OpKind::ReceiveKeyPut { record } => Some(record.clone()),
+                _ => None,
+            });
             let current = match self.submit(&batch).await {
-                Ok(submitted) => break (submitted.proofs, Some(carried), registers),
+                Ok(submitted) => break (submitted.proofs, Some(carried), ours.is_some()),
                 // The record alone: the service holds it, or a later one of the app's
                 // (Dispatch spec 4.2).
                 Err(AppError::Dispatch(ClientError::Dispatch {
                     code: ErrorCode::Conflict,
                     ..
-                })) if !registers => break (Vec::new(), None, false),
+                })) if ours.is_none() => break (Vec::new(), None, false),
                 Err(AppError::Dispatch(ClientError::Dispatch {
                     code: ErrorCode::Conflict,
                     current,
@@ -939,8 +937,8 @@ impl App {
                 Err(error) => return Err(error),
             };
             let named = self.conflict_receive_key(&current).await?;
-            let ours = self.state.receive_keys.get(&loss.key_n).map(|h| h.key.kid);
-            if Some(named.kid()) == ours {
+            let named = named.ok_or_else(Self::no_key_named)?;
+            if ours.as_ref() == Some(named.signed()) {
                 let refused = current.get("record").is_some();
                 break (Vec::new(), (!refused).then_some(carried), true);
             }
@@ -961,6 +959,9 @@ impl App {
             self.commit(tx).await?;
         };
         let mut tx = self.tx()?;
+        // First what can fail on the network: the notes below change memory.
+        loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
+        let reload = std::mem::replace(&mut self.reload, true);
         if let Some(record) = &accepted {
             self.note_accepted(record, &mut tx)?;
         }
@@ -970,7 +971,7 @@ impl App {
                 .map(|proof| (proof.envelope().seq, proof.envelope().server_time));
             self.note_registered(loss.key_n, at, &mut tx)?;
         }
-        loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
+        self.reload = reload;
         loss.batch.clear();
         self.commit(tx).await?;
         if let Some(record) = accepted {

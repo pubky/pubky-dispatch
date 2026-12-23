@@ -8,7 +8,7 @@ use super::{
 };
 use crate::enc::{kid, serde_b64, x25519_low_order};
 use crate::error::{Result, invalid};
-use crate::json::{parse_json, reject_unknown_members};
+use crate::json::{MAX_INT, parse_json, reject_unknown_members};
 use crate::keys::{AppKeys, ReceiveKey};
 use crate::labels;
 use crate::sig::SignedDoc;
@@ -69,9 +69,12 @@ impl ReceiveKeyBody {
     }
 
     /// Check the record's fields that don't depend on the certificate (Dispatch wire 3.4):
-    /// `kid` derived from `x25519`, a key not of low order, and `suite_keys`, whose kids
+    /// `n` a number every reader takes (Dispatch wire 1.1), `kid` derived from `x25519`, a key not of low order, and `suite_keys`, whose kids
     /// differ from `kid`.
     fn check_fields(&self) -> Result<()> {
+        if self.n > MAX_INT {
+            return invalid("Dispatch wire 1.1: n is over 2^53 - 1");
+        }
         if kid(&self.x25519) != self.kid {
             return invalid("Dispatch wire 3.4: kid isn't derived from x25519");
         }
@@ -338,24 +341,6 @@ mod tests {
     }
 
     #[test]
-    fn test_receive_key_sign_refuses_a_body_over_the_cap() {
-        // `n` above 2^53 - 1 writes four digits more than the largest record the rules allow
-        // counts, so with four suite keys of the largest size the body passes the cap.
-        let c = cert(&["scope-a"]);
-        let mut body = ReceiveKeyBody::new(&c, &ReceiveKey::from_secret(u64::MAX, [4; 32]));
-        body.suite_keys = Some(
-            (252..=255)
-                .map(|suite| SuiteKey {
-                    suite,
-                    key: vec![0xff; 4096],
-                })
-                .collect(),
-        );
-        let error = ReceiveKeyRecord::sign(&app(), &c, body).unwrap_err();
-        assert!(error.to_string().contains("size cap"), "{error}");
-    }
-
-    #[test]
     fn test_receive_key_sign_takes_four_suite_keys_of_the_largest_size() {
         // The cap holds the largest record the rules allow, so an app signs it; a body over
         // the cap is refused at verification (above).
@@ -376,6 +361,15 @@ mod tests {
             MAX_RECEIVE_KEY_BODY_BYTES
         );
         assert!(ReceiveKeyRecord::verify(record.signed(), &c).is_ok());
+    }
+
+    #[test]
+    fn test_receive_key_sign_refuses_a_number_no_reader_takes() {
+        // Strict JSON refuses it at every reader (Dispatch wire 1.1), so it is never signed.
+        let c = cert(&["scope-a"]);
+        let key = ReceiveKey::from_secret(MAX_INT + 1, [4; 32]);
+        let error = ReceiveKeyRecord::sign(&app(), &c, ReceiveKeyBody::new(&c, &key)).unwrap_err();
+        assert!(error.to_string().contains("wire 1.1"), "{error}");
     }
 
     #[test]

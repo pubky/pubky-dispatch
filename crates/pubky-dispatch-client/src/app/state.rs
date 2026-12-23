@@ -126,8 +126,8 @@ pub(crate) mod key {
     pub(crate) const PAUSE: &str = "pause";
     pub(crate) const RESTORE: &str = "restore";
     pub(crate) const RESTORE_CURSOR: &str = "hcur";
-    /// After a restore, until a read reached the end of the feed once its key check closed
-    /// the registrations it takes as its own (`rpage`, [`super::App::end_reconcile_for`]).
+    /// After a restore, until a read reached the end of the feed with the restore's own key
+    /// registered (`rpage`, [`super::App::end_reconcile_for`]).
     pub(crate) const RESTORE_PAGE: &str = "rpage";
     pub(crate) const LEAVE: &str = "leave";
     pub(crate) const SERVICE_TIME: &str = "service_time";
@@ -689,25 +689,19 @@ pub(crate) struct PendingRecord {
 /// `restore`: an app restored from a backup (Dispatch spec 12.4).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RestoreState {
-    /// The highest `n` the backup knew.
+    /// The highest `n` of the backup's receive keys, which tells them from later ones.
     pub(crate) n_floor: u64,
-    /// Whether the app checked its current receive key record since the restore.
+    /// Whether a read took the app's own directory entry since the restore: until then the
+    /// base its next record builds on isn't known (Dispatch spec 4.2).
     pub(crate) key_checked: bool,
-    /// The end of the registrations the restore takes as its own, set by its key check: the
-    /// `n` of the key the restored app registered itself, or one above `n_floor` when its key
-    /// was current; `None` until the check.
-    pub(crate) own_key_n: Option<u64>,
-    /// Whether the restored app still has to register a key of its own. Until then it takes
-    /// every registration it doesn't know as its own (Dispatch spec 3.6). It ends when the
-    /// key check finds a key the app holds current, or when the key it registers, or one above
-    /// it, is registered. While it holds, the restore's checks aren't done. A key that takes
-    /// the number first, whoever made it, has the key check run again.
+    /// Whether the restored app still has to register a key of its own, which it does before
+    /// it reads its feed. Until then it takes every registration it doesn't know as its own
+    /// (Dispatch spec 3.6, 12.4).
     pub(crate) key_open: bool,
     /// Reconcile mode: no new attempts until the protocol's reconciliation ends it.
     pub(crate) reconcile: bool,
-    /// Whether the key check found the restored receive key the current one, set with
-    /// `key_checked`; `None` before it.
-    pub(crate) key_current: Option<bool>,
+    /// Whether that entry showed the backup's receive key as the current one.
+    pub(crate) key_current: bool,
 }
 
 /// `rbasee`: the app's entry at the Dispatch that doesn't verify, which a read left the base

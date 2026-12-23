@@ -28,7 +28,7 @@ use super::next_body::{CertBody, NextBody};
 use super::own_record::{RecordExpiries, RecordExpiry};
 use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMembers};
 use super::state::{PendingRecord, Tx, key};
-use super::{App, AppError, GoAhead, Publication};
+use super::{App, AppError, GoAhead, Publication, Refusal};
 use crate::client::Batch;
 use crate::client::answers::{EntryDigest, OwnDirectory};
 use crate::error::ClientError;
@@ -1087,6 +1087,56 @@ impl App {
         self.renewal_looked_ms =
             (listed_now.is_some_and(|l| l != self.state.cert.hash())).then_some(now);
         Ok(Some(found))
+    }
+
+    /// Deliver a record under the certificate the own `identity.json` lists, before the
+    /// app's feed is read: after a restore whose key the service takes only then (Dispatch
+    /// spec 3.2, 12.4; Dispatch wire 6.2). The service knows of a renewal before the
+    /// Homeserver shows it (Dispatch wire 3.8), so its directory is read again first. The app
+    /// may present the listed certificate already, its record not delivered when the backup
+    /// was taken: that record goes as it is. Otherwise the feed is looked through for the
+    /// certificate's `cert.put` ([`App::look_for_listed_renewal`]): nothing is passed or
+    /// handed over. A look the call's time doesn't allow to finish goes on at the next read.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NotNow`] when it isn't found or can't be taken, tried again at the next
+    /// read; a failed call or commit.
+    pub(super) async fn take_listed_cert_ahead(&mut self) -> Result<(), AppError> {
+        if matches!(self.take_listed_cert().await?, Listed::NotCurrentHere) {
+            return Err(Refusal::NotNow("the app is not current at this service".into()).into());
+        }
+        if self.holds_listed_cert() {
+            return self.deliver_held_record().await;
+        }
+        let budget = self.begin_budget();
+        while self.look_for_listed_renewal().await? && !self.spent(&budget) {}
+        if self.holds_listed_cert() {
+            return Ok(());
+        }
+        Err(Refusal::NotNow(
+            "the certificate the own identity.json lists for the app can't be taken yet".into(),
+        )
+        .into())
+    }
+
+    fn holds_listed_cert(&self) -> bool {
+        let listed = self.state.own_doc.listed_cert(&self.state.meta.app_id);
+        listed == Some(self.state.cert.hash())
+    }
+
+    /// Deliver the record held as it is signed, once the base it builds on is known.
+    async fn deliver_held_record(&mut self) -> Result<(), AppError> {
+        self.record_base_known()?;
+        if self.state.pending_record.is_none() {
+            let record = AppRecord::verify(&self.state.record, &self.state.meta.identity)?;
+            let mut tx = self.tx()?;
+            let pending = self.stage_own_record(&record, &mut tx)?;
+            self.commit(tx).await?;
+            self.state.pending_record = Some(pending);
+        }
+        self.deliver_record().await?;
+        Ok(())
     }
 
     /// What the Dispatch's directory shows it holds for this app, beside the record `batch`

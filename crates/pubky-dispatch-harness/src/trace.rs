@@ -248,6 +248,8 @@ impl Fault {
 struct HeldBack {
     method: String,
     path: String,
+    /// The method and path text of the request the hold begins with, until one is sent.
+    begins_with: Option<(String, String)>,
     /// Whether only the next such request is held.
     only_next: bool,
     /// Whether a request was held under it yet.
@@ -312,6 +314,20 @@ impl Recorder {
         *lock(&self.held_back) = Some(HeldBack {
             method: method.to_owned(),
             path: path.to_owned(),
+            begins_with: None,
+            only_next: false,
+            taken: false,
+        });
+    }
+
+    /// As [`Recorder::hold_back`], from the next request of `first`'s method and path text on:
+    /// those of the held kind sent before it go through. For a caller that sends the like
+    /// both before and after the step the flow waits for.
+    pub fn hold_back_after(&self, first: (&str, &str), method: &str, path: &str) {
+        *lock(&self.held_back) = Some(HeldBack {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            begins_with: Some((first.0.to_owned(), first.1.to_owned())),
             only_next: false,
             taken: false,
         });
@@ -324,6 +340,7 @@ impl Recorder {
         *lock(&self.held_back) = Some(HeldBack {
             method: method.to_owned(),
             path: path.to_owned(),
+            begins_with: None,
             only_next: true,
             taken: false,
         });
@@ -345,9 +362,16 @@ impl Recorder {
         let Some(held) = held.as_mut() else {
             return false;
         };
-        let matches =
-            request.method == held.method && request.path_and_query.contains(held.path.as_str());
-        if !matches || (held.only_next && held.taken) {
+        let is = |method: &str, path: &str| {
+            request.method == method && request.path_and_query.contains(path)
+        };
+        if let Some((method, path)) = &held.begins_with {
+            if is(method, path) {
+                held.begins_with = None;
+            }
+            return false;
+        }
+        if !is(&held.method, &held.path) || (held.only_next && held.taken) {
             return false;
         }
         held.taken = true;
@@ -1128,6 +1152,29 @@ mod tests {
         );
         // Nothing is held back afterwards.
         assert!(recorder.send(post("/v1/abc/ops")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_held_back_after_a_request_lets_the_like_through_before_it() {
+        let (recorder, inner) = recorder();
+        recorder.hold_back_after(("POST", "/revoke"), "POST", "/ops");
+        assert!(recorder.send(post("/v1/abc/ops")).await.is_ok());
+        assert!(recorder.send(post("/v1/abc/revoke")).await.is_ok());
+        let held = recorder.send(post("/v1/abc/ops"));
+        let other = async {
+            while recorder.held_back_now() == 0 {
+                tokio::task::yield_now().await;
+            }
+            let reached = inner.requests().len();
+            recorder.let_go();
+            reached
+        };
+        let both = futures_util::future::join(held, other);
+        let (held, reached) = tokio::time::timeout(std::time::Duration::from_secs(10), both)
+            .await
+            .expect("the request after the revocation wasn't held");
+        assert_eq!(reached, 2);
+        assert_eq!(held.map(|answer| answer.status), Ok(200));
     }
 
     #[tokio::test]

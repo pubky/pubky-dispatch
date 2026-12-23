@@ -495,7 +495,9 @@ async fn unowned_dropped_then_written_again(kept: bool) {
     )
     .await
     .unwrap();
-    a.end_reconcile(UserConfirmed::new()).await.ok();
+    a.receive(None).await.unwrap();
+    a.end_reconcile(UserConfirmed::new()).await.unwrap();
+    b.take_device_keys(a.device_keys()).await.unwrap();
     let room = object(json!({ "room": 1 }));
     let deadline = p.w.clock.now_ms() + HOUR;
     p.w.clock.advance_ms(1);
@@ -611,7 +613,9 @@ async fn test_renewal_member_second_device_builds_on_the_first() {
         )
         .await
         .unwrap();
-        a.end_reconcile(UserConfirmed::new()).await.ok();
+        a.receive(None).await.unwrap();
+        a.end_reconcile(UserConfirmed::new()).await.unwrap();
+        b.take_device_keys(a.device_keys()).await.unwrap();
         let room = object(json!({ "room": 1 }));
         p.w.clock.advance_ms(1);
         b.set_protocol_member("chat", Some(room.clone()), None)

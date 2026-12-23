@@ -61,21 +61,22 @@ async fn backed_up(w: &World) -> (App, crate::app::AppBackup) {
     (app, backup)
 }
 
-/// The Dispatch's entry of `id` shows a receive key record that doesn't verify with the
-/// record's certificate, so the whole entry doesn't (Dispatch spec 8.1); returns the one it
-/// replaced.
-fn unverifiable_entry(w: &World, id: [u8; 16]) -> Option<SignedDoc> {
+/// The Dispatch's directory shows, in the entry of `id`, a receive key record that doesn't
+/// verify with the record's certificate, so the whole entry doesn't (Dispatch spec 8.1).
+fn unverifiable_entry(w: &World, id: [u8; 16]) {
     let record = w.held(id);
-    let mut inner = w.dispatch.lock();
-    let app = inner.apps.get_mut(&id).unwrap();
-    std::mem::replace(&mut app.receive_key, record)
+    w.dispatch.lock().apps.get_mut(&id).unwrap().shown_key = record;
 }
 
-/// The Dispatch's entry of `id` shows another receive key record that doesn't verify: an
-/// entry that doesn't verify, other than [`unverifiable_entry`]'s.
+/// As [`unverifiable_entry`], with another record: another entry that doesn't verify.
 fn other_unverifiable_entry(w: &World, id: [u8; 16]) {
     let other = record_under(&other_keys_cert(w, &["sample-a"]));
-    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = Some(other.signed().clone());
+    w.dispatch.lock().apps.get_mut(&id).unwrap().shown_key = Some(other.signed().clone());
+}
+
+/// The entry of `id` shows the key the Dispatch holds again.
+fn verifiable_entry(w: &World, id: [u8; 16]) {
+    w.dispatch.lock().apps.get_mut(&id).unwrap().shown_key = None;
 }
 
 /// What the store holds of the base left unread: `rbase` and `rbasee`.
@@ -102,7 +103,7 @@ async fn test_own_record_restore_over_an_entry_that_does_not_verify_leaves_the_b
         [RecordBaseCause::EntryUnverified]
     );
     // No key was read: whether the restored one is current isn't known.
-    assert_eq!(restored.state.restore.as_ref().unwrap().key_current, None);
+    assert!(!restored.state.restore.as_ref().unwrap().key_current);
     let change = member(json!({ "a": 2 }));
     not_now(
         restored
@@ -141,14 +142,14 @@ async fn test_own_record_entry_that_verifies_again_settles_the_base() {
     let (app, backup) = backed_up(&w).await;
     let id = app.app_id();
     drop(app);
-    let shown = unverifiable_entry(&w, id);
+    unverifiable_entry(&w, id);
     let mut restored = restored_publishing(&w, &backup).await;
     restored.receive(None).await.unwrap();
     assert_eq!(
         told(&mut restored).await,
         [RecordBaseCause::EntryUnverified]
     );
-    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = shown;
+    verifiable_entry(&w, id);
     w.clock.advance_ms(1_000);
     restored.receive(None).await.unwrap();
     assert_eq!(restored.state.base_unread, None);
@@ -1142,14 +1143,11 @@ async fn test_own_record_go_ahead_lost_with_a_failed_commit_is_told_again() {
 
 /// Restored over an entry that doesn't verify, on `store`, read, every event acknowledged,
 /// and the user's go-ahead given; the events handed so far taken.
-async fn restored_with_go_ahead(
-    w: &World,
-    store: &Arc<crate::store::FaultStore>,
-) -> (App, Option<SignedDoc>) {
+async fn restored_with_go_ahead(w: &World, store: &Arc<crate::store::FaultStore>) -> App {
     let (app, backup) = backed_up(w).await;
     let id = app.app_id();
     drop(app);
-    let key = unverifiable_entry(w, id);
+    unverifiable_entry(w, id);
     let mut restored = App::restore(
         w.env_on(Arc::clone(store) as Arc<dyn StateStore>),
         w.protocol.clone(),
@@ -1172,7 +1170,7 @@ async fn restored_with_go_ahead(
     }
     restored.build_on_held_record(notice).await.unwrap();
     restored.take_events();
-    (restored, key)
+    restored
 }
 
 fn fault_store() -> Arc<crate::store::FaultStore> {
@@ -1221,7 +1219,7 @@ async fn test_own_record_go_ahead_rows_close_the_gate_and_tell_the_cause() {
     ] {
         let w = World::new();
         let store = fault_store();
-        let (mut app, key) = restored_with_go_ahead(&w, &store).await;
+        let mut app = restored_with_go_ahead(&w, &store).await;
         let id = app.app_id();
         w.clock.advance_ms(1_000);
         let mut app = match row {
@@ -1276,7 +1274,7 @@ async fn test_own_record_go_ahead_rows_close_the_gate_and_tell_the_cause() {
                 {
                     let mut dispatch = w.dispatch.lock();
                     let entry = dispatch.apps.get_mut(&id).unwrap();
-                    entry.receive_key = key;
+                    entry.shown_key = None;
                     entry.record = Some(record_under(&other).signed().clone());
                 }
                 let report = app.receive(None).await.unwrap();
@@ -1572,7 +1570,7 @@ async fn test_own_record_base_entry_goes_with_its_cause() {
     let id = app.app_id();
     drop(app);
     let shown = w.held(id);
-    let receive_key = unverifiable_entry(&w, id);
+    unverifiable_entry(&w, id);
     let store = Arc::new(MemoryStore::new());
     let mut restored = App::restore(
         w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
@@ -1593,7 +1591,7 @@ async fn test_own_record_base_entry_goes_with_its_cause() {
     {
         let mut dispatch = w.dispatch.lock();
         let entry = dispatch.apps.get_mut(&id).unwrap();
-        entry.receive_key = receive_key.clone();
+        entry.shown_key = None;
         entry.record = Some(record_under(&other).signed().clone());
     }
     w.clock.advance_ms(1_000);
@@ -1610,7 +1608,7 @@ async fn test_own_record_base_entry_goes_with_its_cause() {
     w.clock.advance_ms(1_000);
     restored.receive(None).await.unwrap();
     assert!(stored_base(&restored).await.1.is_some());
-    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = receive_key;
+    verifiable_entry(&w, id);
     w.clock.advance_ms(1_000);
     restored.receive(None).await.unwrap();
     assert_eq!(stored_base(&restored).await, (None, None));
@@ -1636,7 +1634,7 @@ async fn test_own_record_receive_key_read_of_another_entry_ends_the_go_ahead() {
     use crate::app::GoAhead;
     let w = World::new();
     let store = fault_store();
-    let (mut app, _) = restored_with_go_ahead(&w, &store).await;
+    let mut app = restored_with_go_ahead(&w, &store).await;
     let id = app.app_id();
     let held = app.state.base_entry.unwrap();
     other_unverifiable_entry(&w, id);
@@ -1679,7 +1677,7 @@ async fn test_own_record_entry_told_by_a_failed_or_unknown_commit_stays_with_its
         let row = format!("unknown {unknown}");
         let w = World::new();
         let store = fault_store();
-        let (mut app, _) = restored_with_go_ahead(&w, &store).await;
+        let mut app = restored_with_go_ahead(&w, &store).await;
         let id = app.app_id();
         let held = app.state.base_entry.unwrap();
         other_unverifiable_entry(&w, id);
@@ -1735,13 +1733,13 @@ async fn test_own_record_go_ahead_lost_while_its_rebuild_fails_is_told_again() {
             let row = format!("acked={acked}, skip={skip}");
             let w = World::new();
             let store = fault_store();
-            let (mut app, _) = if acked {
+            let mut app = if acked {
                 restored_with_go_ahead(&w, &store).await
             } else {
                 let (base, backup) = backed_up(&w).await;
                 let id = base.app_id();
                 drop(base);
-                let key = unverifiable_entry(&w, id);
+                unverifiable_entry(&w, id);
                 let mut restored = App::restore(
                     w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
                     w.protocol.clone(),
@@ -1754,7 +1752,7 @@ async fn test_own_record_go_ahead_lost_while_its_rebuild_fails_is_told_again() {
                 let notice = base_unread_told(&mut restored).await;
                 restored.build_on_held_record(notice).await.unwrap();
                 restored.take_events();
-                (restored, key)
+                restored
             };
             let earlier_max = app
                 .unacknowledged_events()
@@ -1831,7 +1829,7 @@ async fn test_own_record_go_ahead_told_by_a_commit_whose_answer_was_lost_is_told
     // next rebuild finds that event and tells nothing more: one event for one go-ahead.
     let w = World::new();
     let store = fault_store();
-    let (mut app, _) = restored_with_go_ahead(&w, &store).await;
+    let mut app = restored_with_go_ahead(&w, &store).await;
     store.fail_put_once(b"");
     app.set_multi_device(true).await.unwrap_err();
     store.apply_put_once_as_unknown(crate::app::state::key::DUTY_PREFIX.as_bytes());
@@ -1860,14 +1858,14 @@ async fn test_own_record_go_ahead_after_the_cause_returns_is_told_again_at_a_reb
     let (app, backup) = backed_up(&w).await;
     let id = app.app_id();
     drop(app);
-    let key = unverifiable_entry(&w, id);
+    unverifiable_entry(&w, id);
     let mut restored = restored_publishing(&w, &backup).await;
     restored.receive(None).await.unwrap();
     let other = other_keys_cert(&w, &["sample-a"]);
     {
         let mut dispatch = w.dispatch.lock();
         let entry = dispatch.apps.get_mut(&id).unwrap();
-        entry.receive_key = key;
+        entry.shown_key = None;
         entry.record = Some(record_under(&other).signed().clone());
     }
     w.clock.advance_ms(1_000);
@@ -1916,7 +1914,7 @@ async fn test_own_record_go_ahead_ends_before_a_verifying_answer_takes_a_kept_re
     let id = app.app_id();
     let old = app.cert().clone();
     drop(app);
-    let key = unverifiable_entry(&w, id);
+    unverifiable_entry(&w, id);
     let mut restored = restored_publishing(&w, &backup).await;
     restored.receive(None).await.unwrap();
     w.clock.advance_ms(1_000);
@@ -1950,7 +1948,7 @@ async fn test_own_record_go_ahead_ends_before_a_verifying_answer_takes_a_kept_re
     {
         let mut dispatch = w.dispatch.lock();
         let entry = dispatch.apps.get_mut(&id).unwrap();
-        entry.receive_key = key;
+        entry.shown_key = None;
         entry.record = Some(record_under(&other).signed().clone());
     }
     let puts = w.app_puts();
@@ -1969,7 +1967,7 @@ async fn test_own_record_go_ahead_ends_when_the_entry_is_gone() {
     // gate is closed and the cause is told again, so the user is asked again.
     let w = World::new();
     let store = fault_store();
-    let (mut app, _) = restored_with_go_ahead(&w, &store).await;
+    let mut app = restored_with_go_ahead(&w, &store).await;
     let id = app.app_id();
     // The restore's own check still outstanding, as while it waits behind a registration at
     // a service a provider change took the app to.
@@ -2029,226 +2027,272 @@ async fn test_own_record_restore_base_ignores_published_record_ahead_of_clock_to
     assert_eq!(restored_within.record(), future_record.signed());
 }
 
-#[tokio::test]
-async fn test_restore_refuses_receive_key_pending_batch_with_non_receive_key_op() {
-    // A backup whose receive key carries a pending batch containing an operation other than
-    // `receive_key.put`, or undecodable bytes, is refused at restore (Dispatch spec 3.6,
-    // 12.4; Dispatch wire 6.2).
-    let w = World::new();
-    let (app, mut backup) = backed_up(&w).await;
-    let non_rk_batch = app.record_batch(app.record()).unwrap().body().to_vec();
-    drop(app);
-
-    backup.receive_keys[0].pending = non_rk_batch;
-    let err = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        publishing(),
-        &backup,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(err, AppError::InvalidData(ref msg) if msg.contains("receive_key.put")),
-        "expected InvalidData naming receive_key.put, got {err:?}"
-    );
-
-    backup.receive_keys[0].pending = b"not a valid batch".to_vec();
-    let err = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        publishing(),
-        &backup,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(err, AppError::InvalidData(ref msg) if msg.contains("does not decode")),
-        "expected InvalidData for undecodable pending batch, got {err:?}"
-    );
-}
-
-#[tokio::test]
-async fn test_restore_refuses_receive_key_pending_batch_for_another_record_or_multiple_ops() {
-    // A pending batch on receive key `n` must contain exactly one `receive_key.put` whose
-    // record bytes equal `held.record` (Dispatch spec 3.6, 12.4; Dispatch wire 6.2).
-    let w = World::new();
-    let mut app = w.join_publishing("wallet").await;
-    w.clock.advance_ms(1_000);
-    app.new_key(2).await.unwrap();
-    let mut backup = app.backup().await.unwrap();
-    let cert = app.cert().clone();
-
-    let key_other = pubky_dispatch_core::keys::ReceiveKey::generate(9).unwrap();
-    let rec_other = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
-        &app_keys("wallet"),
-        &cert,
-        pubky_dispatch_core::records::ReceiveKeyBody::new(&cert, &key_other),
-    )
-    .unwrap();
-    let other_batch = app
-        .sign_ops(
-            vec![(
-                Vec::new(),
-                pubky_dispatch_core::ops::OpKind::ReceiveKeyPut {
-                    record: rec_other.signed().clone(),
-                },
-            )],
-            None,
-        )
-        .unwrap();
-    let own_record = backup.receive_keys[0].record.clone();
-    let multi_batch = app
-        .sign_ops(
-            vec![
-                (
-                    Vec::new(),
-                    pubky_dispatch_core::ops::OpKind::ReceiveKeyPut {
-                        record: own_record.clone(),
-                    },
-                ),
-                (
-                    Vec::new(),
-                    pubky_dispatch_core::ops::OpKind::ReceiveKeyPut { record: own_record },
-                ),
-            ],
-            None,
-        )
-        .unwrap();
-    drop(app);
-
-    // 1. A `receive_key.put` batch carrying another key's record is refused.
-    let mut mismatched = backup.clone();
-    mismatched.receive_keys[0].pending = other_batch.body().to_vec();
-    let err = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        publishing(),
-        &mismatched,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(err, AppError::InvalidData(ref msg) if msg.contains("does not match")),
-        "expected InvalidData for mismatched receive_key.put record, got {err:?}"
-    );
-
-    // 2. A batch carrying more than one `receive_key.put` op (even when one matches) is refused.
-    backup.receive_keys[0].pending = multi_batch.body().to_vec();
-    let err = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        publishing(),
-        &backup,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(err, AppError::InvalidData(ref msg) if msg.contains("exactly one")),
-        "expected InvalidData for multi-op pending batch, got {err:?}"
-    );
-}
-
-#[tokio::test]
-async fn test_restore_accepts_receive_key_pending_batch_with_receive_key_put() {
-    // Positive path: a backup carrying a genuine pending `receive_key.put` batch restores.
-    let w = World::new();
-    let mut app = w.join_publishing("wallet").await;
-    w.clock.advance_ms(1_000);
-    app.new_key(2).await.unwrap();
-    let backup = app.backup().await.unwrap();
-    assert!(backup.receive_keys.iter().any(|k| !k.pending.is_empty()));
-    drop(app);
-
-    let restored = restored_publishing(&w, &backup).await;
-    assert!(restored.state.receive_keys.contains_key(&2));
-}
-
-#[tokio::test]
-async fn test_restore_key_check_runs_again_when_unverified_entry_later_verifies() {
-    // When the app's own directory entry does not verify on the first read after restore,
-    // the restore's key check stays pending and runs at the first later read where the
-    // entry verifies (Dispatch spec 3.6 "After a restore", 12.4).
-    let w = World::new();
-    let (app, backup) = backed_up(&w).await;
+/// A backup at key 0, another copy of the app having registered key 1 since.
+async fn backed_up_before_key_1(w: &World) -> ([u8; 16], crate::app::AppBackup) {
+    let (app, backup) = backed_up(w).await;
     let id = app.app_id();
-    let cert = app.cert().clone();
-    drop(app);
+    crate::app::tests::other_copy_registers(&w.dispatch, app.cert(), 1);
+    (id, backup)
+}
 
-    // Another copy of the app rotated to receive key n = 2 at the Dispatch.
-    let newer_key = pubky_dispatch_core::keys::ReceiveKey::generate(2).unwrap();
-    let newer_rec = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
-        &app_keys("wallet"),
-        &cert,
-        pubky_dispatch_core::records::ReceiveKeyBody::new(&cert, &newer_key),
-    )
-    .unwrap();
-    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = Some(newer_rec.signed().clone());
-
-    // First read after restore: the entry fails to verify.
-    let saved_key = unverifiable_entry(&w, id);
+#[tokio::test]
+async fn test_restore_over_an_unverifiable_entry_registers_above_the_number_named() {
+    // The own directory entry doesn't verify, so it shows no key: the restore registers one
+    // above the highest it holds and takes the number the refusal gives. The feed is read to
+    // its end, and the protocol ends the mode (Dispatch spec 12.4 "Receive keys").
+    let w = World::new();
+    let (id, backup) = backed_up_before_key_1(&w).await;
+    unverifiable_entry(&w, id);
     let mut restored = restored_publishing(&w, &backup).await;
     restored.receive(None).await.unwrap();
     assert_eq!(
         told(&mut restored).await,
         [RecordBaseCause::EntryUnverified]
     );
-    assert!(
-        !restored.state.restore.as_ref().unwrap().key_checked,
-        "key check must remain pending when the own directory entry did not verify"
-    );
-    assert_eq!(restored.state.restore.as_ref().unwrap().key_current, None);
-    assert!(taken(&restored).is_empty());
-
-    // Second read: the directory entry verifies again, showing key n = 2. The key check
-    // now runs, takes the registration n = 2 as the app's own, and registers n = 3.
-    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = saved_key;
-    w.clock.advance_ms(1_000);
-    restored.receive(None).await.unwrap();
-    assert!(restored.state.restore.as_ref().unwrap().key_checked);
-    assert_eq!(
-        restored.state.restore.as_ref().unwrap().key_current,
-        Some(false)
-    );
-    assert_eq!(taken(&restored), vec![2]);
-    assert!(restored.state.receive_keys.contains_key(&3));
-}
-
-#[tokio::test]
-async fn test_restore_end_for_a_protocol_waits_for_the_key_check() {
-    // The first read after the restore found the own directory entry unverified, so the
-    // key check is still to run: the protocol's call is refused for now, and the key check
-    // at a later read takes the registration since the backup (Dispatch spec 3.6 "After a
-    // restore", 12.4 step 2.4).
-    let w = World::new();
-    let (app, backup) = backed_up(&w).await;
-    let id = app.app_id();
-    let cert = app.cert().clone();
-    drop(app);
-    let newer_key = pubky_dispatch_core::keys::ReceiveKey::generate(2).unwrap();
-    let newer_rec = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
-        &app_keys("wallet"),
-        &cert,
-        pubky_dispatch_core::records::ReceiveKeyBody::new(&cert, &newer_key),
-    )
-    .unwrap();
-    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = Some(newer_rec.signed().clone());
-    let saved_key = unverifiable_entry(&w, id);
-    let mut restored = restored_publishing(&w, &backup).await;
-    restored.receive(None).await.unwrap();
-    assert!(!restored.state.restore.as_ref().unwrap().key_checked);
-    let error = restored.end_reconcile_for(PROTO).await.unwrap_err();
-    assert!(
-        matches!(error, AppError::Refused(Refusal::NotNow(_))),
-        "{error:?}"
-    );
-    assert!(restored.reconcile_mode());
-
-    w.dispatch.lock().apps.get_mut(&id).unwrap().receive_key = saved_key;
-    w.clock.advance_ms(1_000);
-    restored.receive(None).await.unwrap();
-    assert_eq!(taken(&restored), vec![2]);
+    assert_eq!(restored.receive_key_numbers().last(), Some(&2));
+    assert_eq!(taken(&restored), vec![1]);
+    assert_eq!(restored.pause(), None);
+    // The record's base stays unread until an entry verifies; the restore's end doesn't wait.
+    let restore = restored.state.restore.clone().unwrap();
+    assert!(!restore.key_checked && !restore.key_open && !restore.key_current);
     assert!(restored.end_reconcile_for(PROTO).await.unwrap());
     assert!(!restored.reconcile_mode());
     assert!(restored.state.restore.is_none());
+
+    verifiable_entry(&w, id);
+    w.clock.advance_ms(1_000);
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.state.base_unread, None);
+    assert_eq!(restored.receive_key_numbers().last(), Some(&2));
+}
+
+#[tokio::test]
+async fn test_restore_takes_the_number_of_a_named_record_that_does_not_verify() {
+    // The refusal names a record that doesn't verify: only its number is used, once a read.
+    // A wrong one brings another refusal, with nothing handed over; the next read goes on.
+    for (named, registered) in [(1, true), (6, false)] {
+        let w = World::new();
+        let (id, backup) = backed_up_before_key_1(&w).await;
+        unverifiable_entry(&w, id);
+        let mut restored = restored_publishing(&w, &backup).await;
+        let position = restored.cursor();
+        let other = other_keys_cert(&w, &["sample-a"]);
+        let key = pubky_dispatch_core::keys::ReceiveKey::generate(named).unwrap();
+        let record = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
+            &app_keys("wallet"),
+            &other,
+            pubky_dispatch_core::records::ReceiveKeyBody::new(&other, &key),
+        )
+        .unwrap();
+        w.dispatch.fail_next(crate::testing::Fault::Error {
+            path: "ops".into(),
+            code: ErrorCode::Conflict,
+            current: json!({ "receive_key": record.signed() }),
+        });
+        let read = restored.receive(None).await;
+        assert_eq!(read.is_ok(), registered, "{named}: {read:?}");
+        assert_eq!(restored.restore_key_open(), !registered);
+        if !registered {
+            assert_eq!(restored.cursor(), position);
+            restored.receive(None).await.unwrap();
+        }
+        assert_eq!(restored.receive_key_numbers().last(), Some(&2));
+        assert_eq!(taken(&restored), vec![1]);
+        assert_eq!(restored.pause(), None);
+    }
+}
+
+/// The `current` of a refusal that names key `n` in a record that doesn't verify, or, without
+/// one, as the highest number registered.
+fn unverified_number(w: &World, n: u64, in_record: bool) -> serde_json::Value {
+    if !in_record {
+        return json!({ "receive_key": null, "highest_n": n });
+    }
+    let cert = other_keys_cert(w, &["sample-a"]);
+    let key = pubky_dispatch_core::keys::ReceiveKey::generate(n).unwrap();
+    let body = pubky_dispatch_core::records::ReceiveKeyBody::new(&cert, &key);
+    // Without the app's signature: only the app itself can make a record that verifies.
+    let forged = SignedDoc::from_parts(&body.to_json().unwrap(), &[0; 64]);
+    json!({ "receive_key": forged })
+}
+
+#[tokio::test]
+async fn test_restore_takes_no_number_an_app_never_reaches() {
+    // One answer that names a number near the highest the wire format has, unverified: taken,
+    // the app would have no number left, at this service or at the next.
+    use pubky_dispatch_core::json::MAX_INT;
+    for in_record in [true, false] {
+        for named in [MAX_INT - 1, MAX_INT] {
+            let w = World::new();
+            let (id, backup) = backed_up_before_key_1(&w).await;
+            unverifiable_entry(&w, id);
+            let mut restored = restored_publishing(&w, &backup).await;
+            w.dispatch.fail_next(crate::testing::Fault::Error {
+                path: "ops".into(),
+                code: ErrorCode::Conflict,
+                current: unverified_number(&w, named, in_record),
+            });
+            let read = restored.receive(None).await;
+            assert!(read.is_err(), "{in_record} {named}: {read:?}");
+            assert!(restored.unused_key_n().unwrap() < 10, "{in_record} {named}");
+            restored.receive(None).await.unwrap();
+            assert_eq!(restored.receive_key_numbers().last(), Some(&2));
+            assert!(restored.rotate().await.unwrap());
+            assert_eq!(w.dispatch.app(&id).receive_n, Some(3));
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_restore_keeps_no_trace_of_a_number_it_never_registered() {
+    // The number an answer names is wrong: the key made above it is refused, and goes with
+    // its kid, in memory and in the store.
+    for in_record in [true, false] {
+        let w = World::new();
+        let (id, backup) = backed_up_before_key_1(&w).await;
+        unverifiable_entry(&w, id);
+        let env = w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>);
+        let mut restored = App::restore(env.clone(), w.protocol.clone(), publishing(), &backup)
+            .await
+            .unwrap();
+        w.dispatch.fail_next(crate::testing::Fault::Error {
+            path: "ops".into(),
+            code: ErrorCode::Conflict,
+            current: unverified_number(&w, 6, in_record),
+        });
+        assert!(restored.receive(None).await.is_err());
+        assert_eq!(restored.unused_key_n().unwrap(), 2);
+        drop(restored);
+        let mut restored = App::load(env, w.protocol.clone(), publishing(), id)
+            .await
+            .unwrap();
+        assert_eq!(restored.unused_key_n().unwrap(), 2);
+        restored.receive(None).await.unwrap();
+        assert_eq!(restored.receive_key_numbers().last(), Some(&2));
+        assert_eq!(taken(&restored), vec![1]);
+    }
+}
+
+#[tokio::test]
+async fn test_restore_does_not_take_its_own_key_for_the_backups() {
+    // The entry didn't verify when the restore registered its key, and the answer was lost.
+    // The entry then shows that key: whether the backup's was still current isn't known.
+    let w = World::new();
+    let (app, backup) = backed_up(&w).await;
+    let id = app.app_id();
+    drop(app);
+    unverifiable_entry(&w, id);
+    let mut restored = restored_publishing(&w, &backup).await;
+    w.dispatch
+        .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
+    assert!(restored.receive(None).await.is_err());
+    assert!(restored.restore_key_open());
+    verifiable_entry(&w, id);
+    restored.receive(None).await.unwrap();
+    let restore = restored.state.restore.clone().unwrap();
+    assert!(restore.key_checked && !restore.key_open && !restore.key_current);
+    assert_eq!(w.dispatch.app(&id).receive_n, Some(1));
+}
+
+#[tokio::test]
+async fn test_restore_own_key_under_a_number_of_the_backup_is_not_the_backups() {
+    // The backup holds key 1, never registered, and the entry doesn't verify: the restore's
+    // own key takes number 1. Shown later, it doesn't say that the backup's was current.
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let id = app.app_id();
+    app.receive(None).await.unwrap();
+    app.new_key(1).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    unverifiable_entry(&w, id);
+    let mut restored = restored_publishing(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert_eq!(w.dispatch.app(&id).receive_n, Some(1));
+    verifiable_entry(&w, id);
+    w.clock.advance_ms(1_000);
+    restored.receive(None).await.unwrap();
+    let restore = restored.state.restore.clone().unwrap();
+    assert!(restore.key_checked && !restore.key_open && !restore.key_current);
+}
+
+#[tokio::test]
+async fn test_restore_of_a_key_never_sent_still_rotates() {
+    // The backup holds key 1, which never reached the service. The restore asks for number 2,
+    // the service's next is 1, and its refusal names key 0. So key 2 was never registered,
+    // and goes: kept as the newest, it would put every later rotation one number too high.
+    for multi_device in [false, true] {
+        let w = World::new();
+        let mut app = w.join_publishing("wallet").await;
+        app.set_multi_device(multi_device).await.unwrap();
+        let id = app.app_id();
+        app.receive(None).await.unwrap();
+        app.new_key(1).await.unwrap();
+        let backup = app.backup().await.unwrap();
+        drop(app);
+        let mut restored = restored_publishing(&w, &backup).await;
+        restored.receive(None).await.unwrap();
+        assert_eq!(w.dispatch.app(&id).receive_n, Some(1));
+        for n in 2..4 {
+            assert!(restored.rotate().await.unwrap(), "{n}");
+            assert_eq!(w.dispatch.app(&id).receive_n, Some(n));
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_restore_keeps_a_registered_key_when_an_earlier_one_is_named() {
+    // The refusal names an earlier key, as a service that went back does. The number above it
+    // is that of a key the backup holds registered: it stays, and the next read goes on.
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    assert!(app.rotate().await.unwrap());
+    let backup = app.backup().await.unwrap();
+    let mut restored = restored_publishing(&w, &backup).await;
+    let key = pubky_dispatch_core::keys::ReceiveKey::generate(0).unwrap();
+    let earlier = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
+        &app_keys("wallet"),
+        restored.cert(),
+        pubky_dispatch_core::records::ReceiveKeyBody::new(restored.cert(), &key),
+    )
+    .unwrap();
+    let kept = restored.state.receive_keys[&1].key.kid;
+    w.dispatch.fail_next(crate::testing::Fault::Error {
+        path: "ops".into(),
+        code: ErrorCode::Conflict,
+        current: json!({ "receive_key": earlier.signed() }),
+    });
+    assert!(restored.receive(None).await.is_err());
+    assert!(restored.restore_key_open());
+    assert_eq!(restored.state.receive_keys[&1].key.kid, kept);
+    restored.receive(None).await.unwrap();
+    assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
+    assert_eq!(restored.receive_key_numbers().last(), Some(&2));
+    assert_eq!(restored.pause(), None);
+}
+
+#[tokio::test]
+async fn test_restore_drops_the_registration_its_backup_had_still_to_send() {
+    // The backup holds key 2 with its registration not answered. The restored app registers
+    // a key of its own instead, so the copy it came from finds a key it doesn't know.
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    app.receive(None).await.unwrap();
+    w.clock.advance_ms(1_000);
+    app.new_key(1).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let kept = backup.receive_keys.last().unwrap();
+    assert!(!kept.pending.is_empty());
+    let mut restored = restored_publishing(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    // Number 1 was free at the service, so the key that takes it is the restore's.
+    assert_eq!(restored.receive_key_numbers().last(), Some(&1));
+    assert_ne!(restored.state.receive_keys[&1].key.kid, kept.key.kid);
+    assert!(!restored.restore_key_open());
+    // The copy the backup came from sends its own at last, and pauses.
+    assert!(matches!(
+        app.rotate().await,
+        Err(AppError::Refused(Refusal::Paused))
+    ));
+    assert_eq!(app.pause().map(|pause| pause.n), Some(1));
 }

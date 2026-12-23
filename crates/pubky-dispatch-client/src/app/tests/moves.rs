@@ -8575,6 +8575,27 @@ async fn test_not_current_while_listed_with_its_own_certificate_is_final() {
 }
 
 #[tokio::test]
+async fn test_not_current_keeps_the_refusal_when_the_service_document_has_no_answer() {
+    // The app can't read the service's own document, so the refusal stands for now
+    // (Dispatch wire 7.2).
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    w.dispatch.fail_next(Fault::Error {
+        path: "feed".into(),
+        code: ErrorCode::NotCurrent,
+        current: json!({}),
+    });
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    let error = app.receive(None).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NotCurrent), "{error:?}");
+    assert!(app.state.gone.is_none());
+}
+
+#[tokio::test]
 async fn test_not_current_from_a_service_the_identity_left_follows_the_move() {
     let w = World::new();
     let router = Router::of(&w);
@@ -11086,7 +11107,7 @@ async fn test_move_after_a_restore_tells_the_cause_again_when_the_go_ahead_ends(
     {
         let mut dispatch = w.dispatch.lock();
         let entry = dispatch.apps.get_mut(&me).unwrap();
-        entry.receive_key = entry.record.clone();
+        entry.shown_key = entry.record.clone();
     }
     let mut restored = App::restore(
         router.env(&w, Arc::new(MemoryStore::new())),
