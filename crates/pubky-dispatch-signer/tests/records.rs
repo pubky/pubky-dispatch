@@ -322,10 +322,15 @@ async fn test_records_of_another_identity_or_a_later_version_are_never_set_up_ov
         state["v"] = (SCHEMA_VERSION + 1).into();
         state.as_object_mut().unwrap().remove("alerts");
     };
+    let later_identity: Edit = |state| {
+        state["v"] = (SCHEMA_VERSION + 1).into();
+        state["identity"] = "in another form".into();
+    };
     for (edit, expected) in [
         (other_identity, RecordsFault::OtherIdentity),
         (later_version, RecordsFault::InvalidHeader),
         (later_members, RecordsFault::InvalidHeader),
+        (later_identity, RecordsFault::InvalidHeader),
     ] {
         let world = World::new();
         let store = Arc::new(MemoryStore::new());

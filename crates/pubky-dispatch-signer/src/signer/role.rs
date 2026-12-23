@@ -10,7 +10,8 @@
 //! finish what a stopped call left, restore from the signer backup, and, past a backup that is
 //! missing, unreadable or stale, recover with the identity key alone. A failure of the
 //! Homeserver, the Dispatch or the store, or a service that doesn't serve the account, is the
-//! error, and never a reason to go on with the key alone or to replace records.
+//! error, and never a reason to go on with the key alone or to replace records. So are records
+//! of another version of the signer, which the updated app opens.
 
 use pubky_dispatch_core::enc::random_bytes;
 
@@ -101,7 +102,10 @@ impl Signer {
     /// [`KeyRecoveryStop::NotServing`] to be tried again, unless the first setup never
     /// finished, where [`Signer::create`] goes on with it, and
     /// [`KeyRecoveryStop::SurveyChanged`] where the copies changed again while this call
-    /// surveyed them a second time: make the same call again. A host, store or transport
+    /// surveyed them a second time: make the same call again.
+    /// [`crate::RecordsFault::InvalidHeader`] for records of another version of the signer,
+    /// and [`Refusal::WrittenByLaterVersion`] for a backup or an `identity.json` of a later
+    /// one: nothing is changed, and the user updates the app. A host, store or transport
     /// error, or the service's `503 unavailable`, also to be tried again. Otherwise as
     /// [`Signer::restore`].
     pub async fn restore_own(
