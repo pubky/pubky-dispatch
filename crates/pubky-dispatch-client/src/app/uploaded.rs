@@ -350,7 +350,7 @@ impl App {
                     WriteRead::Overtaken(..) => {
                         !self.upload_view_already_held(&view, upload, &tx).await?
                     }
-                    WriteRead::Unordered | WriteRead::Waits => true,
+                    WriteRead::Unordered | WriteRead::NoWrite | WriteRead::Waits => true,
                     _ => false,
                 };
                 if waiting {
