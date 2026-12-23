@@ -830,6 +830,64 @@ async fn test_held_cursor_restore_settles_only_once_its_identity_is_confirmed() 
 }
 
 #[tokio::test]
+async fn test_held_cursor_restore_settled_late_still_moves_the_cursor_after_a_stop() {
+    // Dispatch spec 12.4: a restore moves its cursor at the end of the read that settles its
+    // check. The feed was read to its end before the newest identity.json was confirmed, so
+    // the later read has the check alone to settle, and a stop at any of its commits still
+    // leaves the move owed at once.
+    let mut stops = 0;
+    for n in 1.. {
+        let w = World::new();
+        let mut app = w.join("wallet").await;
+        let me = app.app_id();
+        app.receive(None).await.unwrap();
+        app.flush_cursor().await.unwrap();
+        let backup = app.backup().await.unwrap();
+        drop(app);
+        let store = Arc::new(MemoryStore::new());
+        let mut restored = App::restore(
+            w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+            w.protocol.clone(),
+            World::config(),
+            &backup,
+        )
+        .await
+        .unwrap();
+        restored.receive(None).await.unwrap();
+        assert_eq!(restored.restore_held_cursor(), None);
+        let read_to = restored.cursor().seq;
+        assert!(w.dispatch.app(&me).cursor < read_to, "nothing moved yet");
+        drop(restored);
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            StoreFault::StopAfter(n),
+        ));
+        let read = async {
+            let mut app = load_on(&w, Arc::clone(&fault) as _).await?;
+            app.refresh_identity().await?;
+            app.receive(None).await
+        }
+        .await;
+        let stopped = fault.stopped();
+        assert_eq!(read.is_err(), stopped, "commit {n}");
+        let mut loaded = load_on(&w, Arc::clone(&store) as _).await.unwrap();
+        loaded.refresh_identity().await.unwrap();
+        loaded.receive(None).await.unwrap();
+        assert_eq!(
+            loaded.restore_held_cursor(),
+            Some(HeldCursor::Clean),
+            "commit {n}"
+        );
+        assert!(w.dispatch.app(&me).cursor >= read_to, "commit {n}");
+        if !stopped {
+            break;
+        }
+        stops += 1;
+    }
+    assert!(stops > 1, "the read commits {stops} times");
+}
+
+#[tokio::test]
 async fn test_held_cursor_ahead_hands_the_gap_to_the_protocol_once() {
     // Dispatch spec 8.3 "Ahead": the gap is handled as a `missed` item, from the cursor's
     // time less the clock tolerance, with no end; once for each higher report, across a

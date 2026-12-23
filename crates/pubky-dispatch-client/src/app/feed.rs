@@ -1162,6 +1162,11 @@ impl App {
             // follows the report, so it takes nothing from the verdict (Dispatch spec 12.4
             // "The held cursor" condition 1).
             read.tx.put(key::RESTORE_CURSOR, &check)?;
+            // The move the settled check allows is kept with it: a read that finds the feed
+            // read to its end already has no page left that would owe it again.
+            if check.verdict.is_some() && !self.state.restore_page_owed {
+                self.state.cursor.deferred_since_ms = Some(0);
+            }
             self.commit_read(&mut read).await?;
             self.state.restore_cursor = Some(check);
             read.restore_checked = true;
