@@ -7745,7 +7745,8 @@ async fn test_claims_open_missing_is_doubtful_whatever_its_orphan_after() {
     assert_eq!(doubt.orphaned, vec![ATTEMPT]);
     assert!(doubt.doubtful());
     assert_eq!(app.doubtful_claims().await.unwrap().len(), 1);
-    // Another attempt is taken, so the claim is there again and its attempt isn't orphaned.
+    // Another attempt is taken, so the claim is there again and its attempt isn't orphaned. The
+    // one before may still have been carried out.
     let later = deadline + 60 * DAY_MS;
     app.write_claim(
         ClaimOp::attempt(CLAIM, 0, [7; 16], long, Some(later)),
@@ -7755,7 +7756,7 @@ async fn test_claims_open_missing_is_doubtful_whatever_its_orphan_after() {
     .await
     .unwrap();
     let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
-    assert!(!doubt.doubtful(), "{doubt:?}");
+    assert_eq!(doubt.orphaned, vec![ATTEMPT]);
 }
 
 #[tokio::test]

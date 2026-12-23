@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use pubky_dispatch_core::chain::TransitionProof;
-use pubky_dispatch_core::claims::{Basis, ClaimStatus, MAX_CLAIM_AGE_MS, RECONCILIATION_MS};
+use pubky_dispatch_core::claims::{
+    Basis, ClaimStatus, ClaimView, MAX_CLAIM_AGE_MS, RECONCILIATION_MS,
+};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::ops::SignedOp;
@@ -18,6 +20,7 @@ use super::moves::{
 };
 use super::*;
 use crate::app::{Alarm, AppError, AppEvent, ClaimDoubt, ClaimLookup, ClaimOp, ObligationDeadline};
+use crate::client::answers::ClaimEntryItem;
 use crate::store::client_namespace;
 use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault};
 
@@ -129,7 +132,7 @@ async fn follow(app: &mut App) {
 }
 
 fn forget(dispatch: &ScriptedDispatch) {
-    dispatch.lock().shared.claims.remove(&CLAIM);
+    dispatch.lock().shared.delete_claim(&CLAIM);
 }
 
 async fn load(w: &World, router: &Router, store: &Arc<MemoryStore>) -> App {
@@ -541,9 +544,10 @@ async fn delete(w: &World, app: &mut App, service: &ScriptedDispatch, at: u64) -
     lookup
 }
 
-/// [`delete`], where the app reads the claim then only if `seen`: closed meanwhile, it finds only
-/// the one started again.
+/// [`delete`], where the app, whose feed is read until then, reads the claim only if `seen`:
+/// closed meanwhile, it finds only the one started again.
 async fn delete_if_seen(w: &World, app: &mut App, service: &ScriptedDispatch, at: u64, seen: bool) {
+    app.receive(None).await.unwrap();
     if seen {
         delete(w, app, service, at).await;
     } else {
@@ -555,8 +559,119 @@ async fn delete_if_seen(w: &World, app: &mut App, service: &ScriptedDispatch, at
 /// A third attempt, on a claim started again.
 const AGAIN: [u8; 16] = [9; 16];
 
-/// A claim read again after its deletion is a new one, at whatever step: its service must hold
-/// it by the pin it has now.
+/// How the app first sees a claim started again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Via {
+    Read,
+    /// In its feed.
+    Feed,
+    /// It starts the claim itself.
+    Own,
+}
+
+const EVERY_WAY: [Via; 3] = [Via::Read, Via::Feed, Via::Own];
+
+/// The claim started again with `attempt`, left as `wrote`, and seen `via`. Returns its view, as
+/// the service shows it.
+async fn start_again(
+    w: &World,
+    app: &mut App,
+    service: &ScriptedDispatch,
+    phone: &AppKeys,
+    via: Via,
+    (attempt, wrote, deadline): ([u8; 16], Wrote, Option<u64>),
+) -> ClaimView {
+    if via == Via::Own {
+        let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        let own = evidence.own_deadline;
+        let opened = ClaimOp::attempt(CLAIM, 0, attempt, 3600, deadline);
+        app.write_claim(opened, vec![], own).await.unwrap();
+        let outcome = match wrote {
+            Wrote::Done => Some(ClaimOp::done(CLAIM, 1, attempt, Basis::Owner, None).unwrap()),
+            Wrote::Failed => Some(ClaimOp::failed(CLAIM, 1, attempt)),
+            Wrote::Open | Wrote::Unknown => None,
+        };
+        if let Some(outcome) = outcome {
+            app.write_claim(outcome, vec![], own).await.unwrap();
+        }
+    } else {
+        write_pinned(w, service, phone, attempt, wrote, deadline);
+    }
+    match via {
+        Via::Read => {
+            app.read_claim(&CLAIM).await.unwrap().unwrap();
+        }
+        Via::Feed => {
+            app.receive(None).await.unwrap();
+        }
+        Via::Own => {}
+    }
+    app.client.claim(&CLAIM).await.unwrap().claim
+}
+
+/// The entries the service shows of the claim, with their proofs, to be met later.
+async fn entries_of(app: &App) -> Vec<Entry> {
+    let entries = app.client.claim(&CLAIM).await.unwrap().entries;
+    let read = |item: &ClaimEntryItem| {
+        let op = SignedOp::peek(&item.op).unwrap();
+        (op, TransitionProof::peek(&item.proof).unwrap())
+    };
+    entries.iter().map(read).collect()
+}
+
+/// An entry with its proof.
+type Entry = (SignedOp, TransitionProof);
+
+/// The phone's entry `op` at `service`, with its proof.
+fn enter(service: &ScriptedDispatch, phone: &AppKeys, op: ClaimOp) -> Entry {
+    let batch = service.app_batch(phone, vec![op.kind()]).unwrap();
+    let (status, answer) = service.send_batch(phone.app_id_bytes(), &batch).unwrap();
+    assert_eq!(status, 200, "{answer}");
+    let proof = serde_json::from_value(answer["proofs"][0].clone()).unwrap();
+    let proof = TransitionProof::peek(&proof).unwrap();
+    (SignedOp::peek(&batch[0]).unwrap(), proof)
+}
+
+/// The phone's attempt, pinning `deadline`, and its `done`.
+fn settle(
+    service: &ScriptedDispatch,
+    phone: &AppKeys,
+    attempt: [u8; 16],
+    deadline: Option<u64>,
+) -> [Entry; 2] {
+    let opened = ClaimOp::attempt(CLAIM, 0, attempt, 3600, deadline);
+    let done = ClaimOp::done(CLAIM, 1, attempt, Basis::Owner, None).unwrap();
+    [opened, done].map(|op| enter(service, phone, op))
+}
+
+/// The app meets `entries` only now, as in a page of its feed that was served before.
+async fn meet(app: &mut App, entries: &[Entry]) {
+    let mut tx = app.tx().unwrap();
+    for (op, proof) in entries {
+        app.keep_claim_proof(op, proof, None, &mut tx)
+            .await
+            .unwrap();
+    }
+    app.commit(tx).await.unwrap();
+}
+
+/// The entry the app keeps of the claim's first step, at the newest generation.
+async fn first_entry(app: &App) -> Option<(String, Value)> {
+    let first = format!("/{}", crate::app::state::key::num(0));
+    let mut rows: Vec<(String, Value)> = app.reader().scan("clent/").await.unwrap();
+    rows.retain(|(key, _)| key.ends_with(&first));
+    rows.pop()
+}
+
+/// What the app keeps of its claims, and where it saw them.
+async fn kept_rows(app: &App) -> Vec<(String, Value)> {
+    let mut rows = app.reader().scan("claim/").await.unwrap();
+    rows.extend(app.reader().scan("clseen/").await.unwrap());
+    rows
+}
+
+/// A claim seen again after its deletion is a new one, at whatever step, in a read, in the feed
+/// or by the app's own entry: its service must hold it by the pin it has now.
 #[tokio::test]
 async fn test_claim_evidence_started_again_after_its_deletion_is_held_to_its_own_pin() {
     let early = START + 10 * DAY_MS;
@@ -564,73 +679,215 @@ async fn test_claim_evidence_started_again_after_its_deletion_is_held_to_its_own
     let deleted = early + RECONCILIATION_MS;
     let deletable = later + RECONCILIATION_MS;
     for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
-        // The same attempt written again makes a new claim too, once a read found it gone.
-        for (at, rollback, seen, same) in [
-            (deleted + 2 * DAY_MS, true, true, false),
-            (deleted + 2 * DAY_MS, true, true, true),
-            (deleted + 2 * DAY_MS, true, false, false),
-            (deletable - 1, true, true, false),
-            (deletable, false, true, false),
-        ] {
-            let case = format!("{lost:?}, {at}, seen gone: {seen}, same attempt: {same}");
-            let (w, mut app, phone, service, first) =
-                seen_since(lost, Wrote::Failed, Some(early)).await;
-            delete_if_seen(&w, &mut app, &service, deleted, seen).await;
-            w.clock.advance_ms(DAY_MS);
-            let attempt = if same { first } else { AGAIN };
-            write_pinned(&w, &service, &phone, attempt, Wrote::Open, Some(later));
-            let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
-            assert_eq!(read.view.step, 1, "{case}");
-            let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
-            assert_eq!(held.view == read.view, lost != Some(Wrote::Done), "{case}");
-            if rollback {
-                w.clock.set_ms(at);
-                forget(&service);
-                assert_rollback(&mut app, &case).await;
-            } else {
-                delete(&w, &mut app, &service, at).await;
+        for via in EVERY_WAY {
+            // The same attempt written again makes a new claim too.
+            for (at, rollback, seen, same) in [
+                (deleted + 2 * DAY_MS, true, true, false),
+                (deleted + 2 * DAY_MS, true, true, true),
+                (deleted + 2 * DAY_MS, true, false, false),
+                (deleted + 2 * DAY_MS, true, false, true),
+                (deletable - 1, true, true, false),
+                (deletable, false, true, false),
+            ] {
+                let case = format!("{lost:?}, {via:?}, {at}, seen gone: {seen}, same: {same}");
+                let (w, mut app, phone, service, first) =
+                    seen_since(lost, Wrote::Failed, Some(early)).await;
+                delete_if_seen(&w, &mut app, &service, deleted, seen).await;
+                w.clock.advance_ms(DAY_MS);
+                let attempt = if same { first } else { AGAIN };
+                let again = (attempt, Wrote::Open, Some(later));
+                let shown = start_again(&w, &mut app, &service, &phone, via, again).await;
+                assert_eq!(shown.step, 1, "{case}");
+                let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+                assert_eq!(held.view == shown, lost != Some(Wrote::Done), "{case}");
+                assert_eq!(app.prune_claim_evidence().await.unwrap(), 0, "{case}");
+                if rollback {
+                    w.clock.set_ms(at);
+                    forget(&service);
+                    assert_rollback(&mut app, &case).await;
+                } else {
+                    delete(&w, &mut app, &service, at).await;
+                }
             }
         }
     }
 }
 
 /// Before that time another claim under the same key takes nothing from what the service must
-/// hold.
+/// hold, nor from what is in doubt.
 #[tokio::test]
 async fn test_claim_evidence_started_again_before_its_deletion_time_is_still_held_to_the_first() {
     let early = START + 10 * DAY_MS;
     let later = START + 80 * DAY_MS;
     for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
-        let (w, mut app, phone, service, _) = seen_since(lost, Wrote::Failed, Some(later)).await;
+        for via in EVERY_WAY {
+            for (wrote, again) in [
+                (Wrote::Failed, Wrote::Open),
+                (Wrote::Open, Wrote::Open),
+                (Wrote::Open, Wrote::Failed),
+            ] {
+                let case = format!("{lost:?}, {via:?}, {wrote:?}, {again:?}");
+                let (w, mut app, phone, service, _) = seen_since(lost, wrote, Some(later)).await;
+                app.receive(None).await.unwrap();
+                let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+                forget(&service);
+                w.clock.advance_ms(DAY_MS);
+                let again = (AGAIN, again, Some(early));
+                start_again(&w, &mut app, &service, &phone, via, again).await;
+                let evidence = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+                assert_eq!(evidence.view, held.view, "{case}");
+                w.clock.set_ms(early + RECONCILIATION_MS + DAY_MS);
+                forget(&service);
+                assert_rollback(&mut app, &case).await;
+            }
+        }
+    }
+}
+
+/// Nor is the evidence that a claim is settled taken for that of another one, started too early
+/// and settled with an attempt still open, whose entries a read shows.
+#[tokio::test]
+async fn test_claim_evidence_settled_again_before_its_deletion_time_stays_as_it_is() {
+    for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
+        let (w, mut app, phone, service, _) = seen_since(lost, Wrote::Done, Some(DEADLINE)).await;
+        let held = app.claim_evidence(&CLAIM).await.unwrap();
         forget(&service);
-        write_pinned(&w, &service, &phone, AGAIN, Wrote::Open, Some(early));
+        write_pinned(&w, &service, &phone, AGAIN, Wrote::Unknown, None);
+        let next = ClaimOp::attempt(CLAIM, 2, [7; 16], 3600, None);
+        service.app_op(&phone, next.kind()).unwrap();
+        let done = ClaimOp::done(CLAIM, 3, AGAIN, Basis::Evidence, Some([3; 32])).unwrap();
+        service.app_op(&phone, done.kind()).unwrap();
+        let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(
+            (read.view.status, read.entries.len()),
+            (ClaimStatus::Settled, 4)
+        );
+        assert_eq!(app.claim_evidence(&CLAIM).await.unwrap(), held, "{lost:?}");
+    }
+}
+
+/// The same claim read again keeps the times it has, though the service could have deleted it as
+/// far as the app knows.
+#[tokio::test]
+async fn test_claim_evidence_read_again_keeps_its_times() {
+    for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
+        let (w, mut app, ..) = seen_since(lost, Wrote::Done, None).await;
+        let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(
+            held.keep_until_ms,
+            Some(w.clock.now_ms() + MAX_CLAIM_AGE_MS)
+        );
+        w.clock.advance_ms(10 * DAY_MS);
         app.read_claim(&CLAIM).await.unwrap().unwrap();
-        w.clock.set_ms(early + RECONCILIATION_MS + DAY_MS);
+        let again = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(again, held, "{lost:?}");
+    }
+}
+
+/// A claim that an upload brought back at an earlier step, after a read found it gone, is taken by
+/// the next read, though its attempt is the same one.
+#[tokio::test]
+async fn test_claim_evidence_back_from_an_upload_after_its_deletion_is_taken() {
+    let early = START + 10 * DAY_MS;
+    for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
+        let case = format!("{lost:?}");
+        let (w, mut app, phone, service, attempt) =
+            seen_since(lost, Wrote::Open, Some(early)).await;
+        let claim = service.lock().shared.claims.get(&CLAIM).unwrap().clone();
+        let failed = ClaimOp::failed(CLAIM, 1, attempt);
+        service.app_op(&phone, failed.kind()).unwrap();
+        app.read_claim(&CLAIM).await.unwrap().unwrap();
+        delete(&w, &mut app, &service, early + RECONCILIATION_MS).await;
+        service.lock().shared.claims.insert(CLAIM, claim);
+        let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(read.view.step, 1);
+        let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(held.view == read.view, lost != Some(Wrote::Done), "{case}");
+        // Beside a lost service's view it shows in the pin, told again once it is gone again.
+        let own = ObligationDeadline::At(DEADLINE);
+        app.set_obligation_deadline(&CLAIM, own).await.unwrap();
+        app.take_events();
         forget(&service);
-        assert_rollback(&mut app, &format!("{lost:?}")).await;
+        app.read_claim_with_evidence(&CLAIM).await.unwrap();
+        let alert = AppEvent::ClaimPinDiffers { claim_key: CLAIM };
+        assert_eq!(app.take_events(), [alert], "{case}");
     }
 }
 
 /// Nor do the times of the deleted claim count for the new one: settled, its evidence stays the
-/// full time from there.
+/// full time from there, and a proof the app has of it is of that claim.
 #[tokio::test]
 async fn test_claim_evidence_started_again_after_its_deletion_counts_from_its_own_time() {
     let early = START + 10 * DAY_MS;
     let deleted = early + RECONCILIATION_MS;
     for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
-        for seen in [true, false] {
-            let case = format!("{lost:?}, seen gone: {seen}");
-            let (w, mut app, phone, service, _) =
-                seen_since(lost, Wrote::Failed, Some(early)).await;
-            delete_if_seen(&w, &mut app, &service, deleted, seen).await;
-            w.clock.advance_ms(DAY_MS);
-            write_pinned(&w, &service, &phone, AGAIN, Wrote::Done, None);
-            let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
-            assert!(read.view.tombstone && read.entries.is_empty(), "{case}");
+        // Compacted at once, a settled claim is shown in the feed as stubs only.
+        for via in [Via::Read, Via::Own] {
+            for (wrote, seen) in [
+                (Wrote::Failed, true),
+                (Wrote::Failed, false),
+                (Wrote::Done, true),
+                (Wrote::Done, false),
+            ] {
+                let case = format!("{lost:?}, {via:?}, {wrote:?}, seen gone: {seen}");
+                let (w, mut app, phone, service, _) =
+                    seen_since(lost, Wrote::Failed, Some(early)).await;
+                // More steps than the claim started again has.
+                let next = ClaimOp::attempt(CLAIM, 2, [7; 16], 3600, Some(early));
+                service.app_op(&phone, next.kind()).unwrap();
+                let end = match wrote {
+                    Wrote::Done => ClaimOp::done(CLAIM, 3, [7; 16], Basis::Owner, None).unwrap(),
+                    _ => ClaimOp::failed(CLAIM, 3, [7; 16]),
+                };
+                service.app_op(&phone, end.kind()).unwrap();
+                app.read_claim(&CLAIM).await.unwrap().unwrap();
+                delete_if_seen(&w, &mut app, &service, deleted, seen).await;
+                w.clock.advance_ms(DAY_MS);
+                let again = (AGAIN, Wrote::Done, None);
+                let shown = start_again(&w, &mut app, &service, &phone, via, again).await;
+                assert_eq!(app.prune_claim_evidence().await.unwrap(), 0, "{case}");
+                let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+                let until = deleted + DAY_MS + MAX_CLAIM_AGE_MS;
+                assert_eq!(held.view, shown, "{case}");
+                assert_eq!(held.keep_until_ms, Some(until), "{case}");
+                assert_eq!(held.settled_proof.is_some(), via == Via::Own, "{case}");
+                if let Some(proof) = held.settled_proof {
+                    let proof = TransitionProof::peek(&proof).unwrap();
+                    assert_eq!(proof.body().state, shown.to_value(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A finished claim pinned to "none" and shown without its entries gives no time for its deletion,
+/// so another claim under its key is a new one, which counts from its own time. An entry of an
+/// earlier one still isn't.
+#[tokio::test]
+async fn test_claim_evidence_started_again_after_an_entryless_claim_counts_from_its_own_time() {
+    for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
+        for via in [Via::Read, Via::Own] {
+            let case = format!("{lost:?}, {via:?}");
+            let (w, mut app, phone, service, _) = seen_since(lost, Wrote::Done, None).await;
             let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
-            let until = deleted + DAY_MS + MAX_CLAIM_AGE_MS;
-            assert_eq!(held.view, read.view, "{case}");
+            assert!(held.view.tombstone && held.settled_proof.is_none());
+            // One the app doesn't see.
+            forget(&service);
+            w.clock.advance_ms(DAY_MS);
+            let between = settle(&service, &phone, [7; 16], None);
+            let again_at = START + 100 * DAY_MS;
+            w.clock.set_ms(again_at);
+            forget(&service);
+            let again = (AGAIN, Wrote::Done, None);
+            let shown = start_again(&w, &mut app, &service, &phone, via, again).await;
+            let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+            assert_eq!(held.view, shown, "{case}");
+            let until = again_at + MAX_CLAIM_AGE_MS;
             assert_eq!(held.keep_until_ms, Some(until), "{case}");
+
+            let before = kept_rows(&app).await;
+            meet(&mut app, &between).await;
+            assert_eq!(kept_rows(&app).await, before, "{case}");
         }
     }
 }
@@ -640,26 +897,191 @@ async fn test_claim_evidence_started_again_after_its_deletion_counts_from_its_ow
 async fn test_claim_evidence_entry_from_before_a_deletion_changes_nothing() {
     let early = START + 10 * DAY_MS;
     for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
-        let (w, mut app, _, service, _) = seen_since(lost, Wrote::Failed, Some(early)).await;
-        let own = ObligationDeadline::At(DEADLINE);
-        app.set_obligation_deadline(&CLAIM, own).await.unwrap();
-        let entries = app.client.claim(&CLAIM).await.unwrap().entries;
-        let gone = delete(&w, &mut app, &service, early + RECONCILIATION_MS).await;
-        let opened = SignedOp::peek(&entries[0].op).unwrap();
-        let proof = TransitionProof::peek(&entries[0].proof).unwrap();
-        let mut tx = app.tx().unwrap();
-        app.keep_claim_proof(&opened, &proof, None, &mut tx)
-            .await
-            .unwrap();
-        app.commit(tx).await.unwrap();
-        let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
-        assert_eq!(lookup, gone, "{lost:?}");
+        for wrote in [Wrote::Failed, Wrote::Open] {
+            let case = format!("{lost:?}, {wrote:?}");
+            let (w, mut app, _, service, _) = seen_since(lost, wrote, Some(early)).await;
+            let own = ObligationDeadline::At(DEADLINE);
+            app.set_obligation_deadline(&CLAIM, own).await.unwrap();
+            let entries = entries_of(&app).await;
+            let gone = delete(&w, &mut app, &service, early + RECONCILIATION_MS).await;
+            let before = kept_rows(&app).await;
+            let doubt = app.claim_doubt(&CLAIM).await.unwrap();
+            meet(&mut app, &entries[..1]).await;
+            assert_eq!(kept_rows(&app).await, before, "{case}");
+            assert_eq!(app.claim_doubt(&CLAIM).await.unwrap(), doubt, "{case}");
+            let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
+            assert_eq!(lookup, gone, "{case}");
+            // The early pin is told once, at the deletion.
+            let alert = AppEvent::ClaimPinDiffers { claim_key: CLAIM };
+            let told = app.events.iter().filter(|event| **event == alert).count();
+            assert_eq!(told, 1, "{case}");
+        }
+    }
+}
+
+/// Nor does one the app meets once it read the claim started again, whatever its step: the new
+/// claim's view, its doubt and its entry stay.
+#[tokio::test]
+async fn test_claim_evidence_entry_of_the_claim_before_leaves_the_new_one() {
+    let early = START + 10 * DAY_MS;
+    let later = Some(START + 80 * DAY_MS);
+    for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
+        for seen in [true, false] {
+            let case = format!("{lost:?}, seen gone: {seen}");
+            let (w, mut app, phone, service, _) =
+                seen_since(lost, Wrote::Failed, Some(early)).await;
+            let entries = entries_of(&app).await;
+            assert_eq!(entries.len(), 2);
+            delete_if_seen(&w, &mut app, &service, early + RECONCILIATION_MS, seen).await;
+            let again = (AGAIN, Wrote::Open, later);
+            start_again(&w, &mut app, &service, &phone, Via::Read, again).await;
+            let before = kept_rows(&app).await;
+            let doubt = app.claim_doubt(&CLAIM).await.unwrap();
+            let opened = first_entry(&app).await;
+            assert!(opened.is_some());
+            meet(&mut app, &entries).await;
+            assert_eq!(first_entry(&app).await, opened, "{case}");
+            assert_eq!(kept_rows(&app).await, before, "{case}");
+            assert_eq!(app.claim_doubt(&CLAIM).await.unwrap(), doubt, "{case}");
+            forget(&service);
+            assert_rollback(&mut app, &case).await;
+        }
+    }
+}
+
+/// Nor does an entry of the held claim met out of order: its later view stays, and the later of
+/// two proofs that show it settled.
+#[tokio::test]
+async fn test_claim_evidence_entry_out_of_order_changes_nothing() {
+    for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
+        let case = format!("{lost:?}");
+        let (_, mut app, phone, service, first) =
+            seen_since(lost, Wrote::Failed, Some(DEADLINE)).await;
+        let mut entries = entries_of(&app).await;
+        let evidence = Some([3; 32]);
+        for (op, settled) in [
+            (
+                ClaimOp::attempt(CLAIM, 2, AGAIN, 3600, Some(DEADLINE)),
+                false,
+            ),
+            (
+                ClaimOp::done(CLAIM, 3, first, Basis::Evidence, evidence).unwrap(),
+                true,
+            ),
+            // Finishes the claim, SETTLED before.
+            (ClaimOp::failed(CLAIM, 4, AGAIN), true),
+        ] {
+            let entry = enter(&service, &phone, op);
+            meet(&mut app, std::slice::from_ref(&entry)).await;
+            let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+            if settled {
+                assert_eq!(
+                    held.settled_proof.as_ref(),
+                    Some(entry.1.signed()),
+                    "{case}"
+                );
+                assert_eq!(held.view.to_value(), entry.1.body().state, "{case}");
+            }
+            let before = kept_rows(&app).await;
+            meet(&mut app, &entries).await;
+            assert_eq!(kept_rows(&app).await, before, "{case}, {op:?}");
+            entries.push(entry);
+        }
+    }
+}
+
+/// An entry that shows a claim before the held one settled proves the obligation done, whatever
+/// its step: it is kept over a claim started again that isn't settled. Beside the SETTLED view of
+/// a lost service it says nothing new, and the service still holds the newer claim.
+#[tokio::test]
+async fn test_claim_evidence_late_entry_of_a_settled_claim_settles_a_newer_one() {
+    let early = START + 10 * DAY_MS;
+    let deleted = early + RECONCILIATION_MS;
+    for lost in [None, Some(Wrote::Failed), Some(Wrote::Done)] {
+        let case = format!("{lost:?}");
+        let (w, mut app, phone, service, _) = seen_since(lost, Wrote::Failed, Some(early)).await;
+        w.clock.set_ms(deleted);
+        forget(&service);
+        // One the app doesn't see, deleted in its time too.
+        let between = settle(&service, &phone, [7; 16], Some(deleted + DAY_MS));
+        w.clock.set_ms(deleted + DAY_MS + RECONCILIATION_MS);
+        forget(&service);
+        let later = Some(START + 100 * DAY_MS);
+        write_pinned(&w, &service, &phone, AGAIN, Wrote::Failed, later);
+        let next = ClaimOp::attempt(CLAIM, 2, ANOTHER, 3600, later);
+        service.app_op(&phone, next.kind()).unwrap();
+        app.read_claim(&CLAIM).await.unwrap().unwrap();
+        let before = kept_rows(&app).await;
+        meet(&mut app, &between[..1]).await;
+        assert_eq!(kept_rows(&app).await, before, "{case}");
+
+        meet(&mut app, &between[1..]).await;
+        let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(held.view.status, ClaimStatus::Settled, "{case}");
         let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
-        assert_eq!(doubt.orphaned, [[0; 16]; 0], "{lost:?}");
-        // The early pin is told once, at the deletion.
-        let alert = AppEvent::ClaimPinDiffers { claim_key: CLAIM };
-        let told = app.events.iter().filter(|event| **event == alert).count();
-        assert_eq!(told, 1, "{lost:?}");
+        assert_eq!(doubt, ClaimDoubt::default(), "{case}");
+        if lost == Some(Wrote::Done) {
+            assert_eq!(kept_rows(&app).await, before, "{case}");
+            forget(&service);
+            assert_rollback(&mut app, &case).await;
+        } else {
+            assert_eq!(held.settled_proof.as_ref(), Some(between[1].1.signed()));
+            assert_eq!(held.view.to_value(), between[1].1.body().state, "{case}");
+        }
+    }
+}
+
+/// An attempt has one opening time at a service, wherever the app meets it: in the proof of an
+/// entry, in a read, once an upload added another, and after a move. So a later view of the
+/// claim is always taken.
+#[tokio::test]
+async fn test_claim_evidence_attempt_keeps_its_opening_time() {
+    let (w, router, mut app, phone) = seen(Wrote::Open).await;
+    let first_opened = app.client.claim(&CLAIM).await.unwrap().claim.attempts[0].opened_at;
+    // The phone's certificate, for the upload.
+    app.receive(None).await.unwrap();
+    w.clock.advance_ms(DAY_MS);
+    let next = lose(&w, &router, &phone);
+    next.fail_next(Fault::Error {
+        path: "recovery/upload".into(),
+        code: ErrorCode::Unavailable,
+        current: json!({}),
+    });
+    let opened = ClaimOp::attempt(CLAIM, 0, ANOTHER, 3600, Some(DEADLINE));
+    let opened = enter(&next, &phone, opened);
+    let another_opened = opened.1.envelope().server_time;
+    app.refresh_identity().await.unwrap();
+    app.receive(None).await.unwrap_err();
+    meet(&mut app, &[opened]).await;
+
+    let failed = ClaimOp::failed(CLAIM, 2, ANOTHER);
+    for step in ["read", "uploaded", "failed", "moved"] {
+        w.clock.advance_ms(DAY_MS);
+        match step {
+            "uploaded" => follow(&mut app).await,
+            "failed" => {
+                let entry = enter(&next, &phone, failed);
+                meet(&mut app, std::slice::from_ref(&entry)).await;
+                let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+                assert_eq!(held.view.to_value(), entry.1.body().state);
+            }
+            "moved" => {
+                let third = next.import_into_at([9; 32], THIRD);
+                router.add(THIRD, &third);
+                let inbox = Inbox::new(THIRD, third.service_key());
+                publish_at(&w, &third, inbox, 3, Some(1));
+                follow(&mut app).await;
+                assert_eq!(app.cursor().generation, 3);
+            }
+            _ => {}
+        }
+        let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+        let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(held.view, read.view, "{step}");
+        let of = |id| held.view.attempt(id).map(|a| a.opened_at);
+        assert_eq!(of(&ANOTHER), Some(another_opened), "{step}");
+        let uploaded = (step != "read").then_some(first_opened);
+        assert_eq!(of(&ATTEMPT), uploaded, "{step}");
     }
 }
 
@@ -697,38 +1119,52 @@ async fn test_claim_evidence_started_again_after_its_deletion_keeps_the_doubt() 
     let early = START + 10 * DAY_MS;
     let later = Some(START + 80 * DAY_MS);
     for lost in [None, Some(Wrote::Failed)] {
-        for (wrote, by_another, seen) in [
-            (Wrote::Open, false, true),
-            (Wrote::Open, false, false),
-            (Wrote::Unknown, false, true),
-            (Wrote::Open, true, true),
-        ] {
-            let case = format!("{lost:?}, {wrote:?}, by another: {by_another}, seen gone: {seen}");
-            let (w, mut app, phone, service, attempt) = seen_since(lost, wrote, Some(early)).await;
-            let mut expected = ClaimDoubt::default();
-            if by_another {
-                service.fail_attempt(CLAIM, attempt, app.app_id());
-                app.read_claim(&CLAIM).await.unwrap().unwrap();
-                expected.next_possibly_duplicate = true;
-            } else if wrote == Wrote::Open {
-                expected.orphaned = vec![attempt];
-            } else {
-                expected.unknown = vec![attempt];
-            }
-            delete_if_seen(&w, &mut app, &service, early + RECONCILIATION_MS, seen).await;
-            write_pinned(&w, &service, &phone, AGAIN, Wrote::Failed, later);
-            let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
-            let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
-            assert_eq!((held.view, held.keep_until_ms), (read.view, None), "{case}");
-            let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
-            assert_eq!(doubt, expected, "{case}");
+        for via in EVERY_WAY {
+            for (wrote, by_another, again, seen) in [
+                (Wrote::Open, false, Wrote::Failed, true),
+                (Wrote::Open, false, Wrote::Failed, false),
+                (Wrote::Unknown, false, Wrote::Failed, true),
+                (Wrote::Unknown, false, Wrote::Open, true),
+                (Wrote::Open, true, Wrote::Failed, true),
+                (Wrote::Open, true, Wrote::Open, false),
+            ] {
+                let case = format!(
+                    "{lost:?}, {via:?}, {wrote:?}, by another: {by_another}, {again:?}, \
+                     seen gone: {seen}"
+                );
+                let (w, mut app, phone, service, attempt) =
+                    seen_since(lost, wrote, Some(early)).await;
+                let mut expected = ClaimDoubt::default();
+                if by_another {
+                    // After the feed: the script leaves the claim's step as it is.
+                    app.receive(None).await.unwrap();
+                    service.fail_attempt(CLAIM, attempt, app.app_id());
+                    app.read_claim(&CLAIM).await.unwrap().unwrap();
+                    expected.next_possibly_duplicate = true;
+                } else if wrote == Wrote::Open {
+                    expected.orphaned = vec![attempt];
+                } else {
+                    expected.unknown = vec![attempt];
+                }
+                delete_if_seen(&w, &mut app, &service, early + RECONCILIATION_MS, seen).await;
+                let anew = (AGAIN, again, later);
+                let shown = start_again(&w, &mut app, &service, &phone, via, anew).await;
+                let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+                assert_eq!(
+                    (held.view, held.keep_until_ms),
+                    (shown.clone(), None),
+                    "{case}"
+                );
+                let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+                assert_eq!(doubt, expected, "{case}");
 
-            let evidence = Some([3; 32]);
-            let done = ClaimOp::done(CLAIM, 2, AGAIN, Basis::Evidence, evidence).unwrap();
-            service.app_op(&phone, done.kind()).unwrap();
-            app.read_claim(&CLAIM).await.unwrap().unwrap();
-            let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
-            assert_eq!(doubt, ClaimDoubt::default(), "{case}");
+                let evidence = Some([3; 32]);
+                let done = ClaimOp::done(CLAIM, shown.step, AGAIN, Basis::Evidence, evidence);
+                service.app_op(&phone, done.unwrap().kind()).unwrap();
+                app.read_claim(&CLAIM).await.unwrap().unwrap();
+                let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+                assert_eq!(doubt, ClaimDoubt::default(), "{case}");
+            }
         }
     }
 }
