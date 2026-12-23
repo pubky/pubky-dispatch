@@ -188,6 +188,10 @@ pub(crate) struct KeptClaim {
     /// tombstones (Dispatch wire 6.8).
     #[serde(default)]
     observed_at_ms: Option<u64>,
+    /// The service time of the last read that showed an attempt of the claim unresolved: its
+    /// last entry comes no earlier (Dispatch wire 6.8).
+    #[serde(default)]
+    unresolved_at_ms: Option<u64>,
     /// The deadline the app computes itself.
     own_deadline: ObligationDeadline,
 }
@@ -201,6 +205,19 @@ impl KeptClaim {
     /// the observation time recorded for an entryless tombstone (Dispatch wire 6.8).
     fn evidence_time_ms(&self) -> Option<u64> {
         self.last_entry_ms.or(self.observed_at_ms)
+    }
+
+    /// The latest service time the claim's last entry is known to come no earlier than
+    /// (Dispatch wire 6.8): that of the newest entry seen, or of the last read that showed an
+    /// attempt unresolved. The first read without entries counts only while the view isn't
+    /// `resolved`: it may be of the finished claim, whose last entry came before it.
+    fn last_entry_from_ms(&self, resolved: bool) -> Option<u64> {
+        let known = self.last_entry_ms.max(self.unresolved_at_ms);
+        if resolved {
+            known
+        } else {
+            known.max(self.observed_at_ms)
+        }
     }
 }
 
@@ -748,6 +765,7 @@ impl App {
             settled_proof: None,
             last_entry_ms: None,
             observed_at_ms: None,
+            unresolved_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
         });
         let held_view = kept.view();
@@ -762,6 +780,9 @@ impl App {
         let preserve_settled = held_settled && read.view.status != ClaimStatus::Settled;
         if !preserve_settled && read.view.step >= step_held {
             kept.view = read.view.to_value();
+            if !finished_or_failed(&read.view) {
+                kept.unresolved_at_ms = Some(self.service_now());
+            }
         }
         if !preserve_settled && read.entries.is_empty() && kept.observed_at_ms.is_none() {
             kept.observed_at_ms = Some(self.service_now());
@@ -1016,20 +1037,14 @@ impl App {
         };
         let pin = pin_of(&view);
         let resolved = finished_or_failed(&view);
-        // A claim read unresolved without its entries, as one rebuilt from uploads, still had
-        // its last entry to come when it was read.
-        let last_entry = if resolved {
-            kept.last_entry_ms
-        } else {
-            kept.evidence_time_ms()
-        };
+        let last_entry = kept.last_entry_from_ms(resolved);
         let deletable = deletable_from(&view, last_entry);
         let now = self.service_now();
         // A finished claim pinned to "none" whose entries this app never saw (for example a
         // SETTLED tombstone read by a second app): the app does not know the last entry's
         // time, so a `404` cannot prove an early deletion (Dispatch spec 6.3, 10.2; Dispatch
         // wire 6.8).
-        let unprovable_no_pin = resolved && pin == Some(None) && kept.last_entry_ms.is_none();
+        let unprovable_no_pin = resolved && pin == Some(None) && last_entry.is_none();
         let honest = deletable.is_some_and(|from| now >= from) || unprovable_no_pin;
         if !honest {
             return Err(self
@@ -1315,6 +1330,7 @@ impl App {
             settled_proof: None,
             last_entry_ms: None,
             observed_at_ms: None,
+            unresolved_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
         });
         let held = (kept.view.clone(), kept.settled_proof.clone());
@@ -1443,6 +1459,26 @@ mod tests {
             keep_until(&v, ObligationDeadline::At(own), Some(0)),
             Some(own + RECONCILIATION_MS)
         );
+    }
+
+    #[test]
+    fn test_claims_kept_without_the_last_unresolved_read_loads() {
+        // The first read without entries still counts while the view is unresolved.
+        let kept = KeptClaim {
+            view: view(None, ClaimStatus::Attempting, Outcome::Open).to_value(),
+            settled_proof: None,
+            last_entry_ms: Some(DAY),
+            observed_at_ms: Some(2 * DAY),
+            unresolved_at_ms: None,
+            own_deadline: ObligationDeadline::At(DAY),
+        };
+        let mut stored = serde_json::to_value(&kept).unwrap();
+        let members = stored.as_object_mut().unwrap();
+        assert!(members.remove("unresolved_at_ms").is_some());
+        let read = serde_json::from_value::<KeptClaim>(stored).unwrap();
+        assert_eq!(read, kept);
+        assert_eq!(read.last_entry_from_ms(false), Some(2 * DAY));
+        assert_eq!(read.last_entry_from_ms(true), Some(DAY));
     }
 
     #[test]

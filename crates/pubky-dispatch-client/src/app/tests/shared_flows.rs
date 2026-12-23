@@ -7622,9 +7622,9 @@ async fn test_claims_missing_before_its_window_is_a_rollback() {
     );
 }
 
-/// What an app that saw `CLAIM`'s attempt open, pinned to `deadline`, makes of the claim gone
-/// at `gone_at`: whether it raises the alarm.
-async fn open_claim_gone_at(deadline: Option<u64>, gone_at: u64) -> bool {
+/// What an app that saw `CLAIM`'s attempt open, pinned to `deadline`, and still open at each
+/// of `reads`, makes of the claim gone at `gone_at`: whether it raises the alarm.
+async fn open_claim_gone_at(deadline: Option<u64>, reads: &[u64], gone_at: u64) -> bool {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
     app.write_claim(
@@ -7634,6 +7634,11 @@ async fn open_claim_gone_at(deadline: Option<u64>, gone_at: u64) -> bool {
     )
     .await
     .unwrap();
+    for at in reads {
+        s.w.clock.set_ms(*at);
+        let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(read.view.status, ClaimStatus::Attempting);
+    }
     s.w.clock.set_ms(gone_at);
     s.w.dispatch.lock().shared.claims.remove(&CLAIM);
     let read = app.read_claim_with_evidence(&CLAIM).await;
@@ -7660,11 +7665,67 @@ async fn test_claims_open_missing_is_a_rollback_until_the_service_may_delete_it(
     use pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS;
     let deadline = START + DAY_MS;
     let window = deadline + RECONCILIATION_MS;
-    assert!(open_claim_gone_at(Some(deadline), window - 1).await);
-    assert!(!open_claim_gone_at(Some(deadline), window).await);
+    assert!(open_claim_gone_at(Some(deadline), &[], window - 1).await);
+    assert!(!open_claim_gone_at(Some(deadline), &[], window).await);
     let aged = START + MAX_CLAIM_AGE_MS;
-    assert!(open_claim_gone_at(None, aged - 1).await);
-    assert!(!open_claim_gone_at(None, aged).await);
+    assert!(open_claim_gone_at(None, &[], aged - 1).await);
+    assert!(!open_claim_gone_at(None, &[], aged).await);
+}
+
+#[tokio::test]
+async fn test_claims_open_missing_counts_from_the_last_read_that_showed_it_open() {
+    // The entry that resolves an attempt a read showed open comes no earlier than that read,
+    // so with a pin to "none" the service keeps the claim 400 days from then at least. A
+    // pinned deadline doesn't move (Dispatch wire 6.8).
+    use pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS;
+    let last = START + 399 * DAY_MS;
+    let reads = [START + 100 * DAY_MS, last];
+    let aged = last + MAX_CLAIM_AGE_MS;
+    assert!(open_claim_gone_at(None, &reads, START + MAX_CLAIM_AGE_MS).await);
+    assert!(open_claim_gone_at(None, &reads, aged - 1).await);
+    assert!(!open_claim_gone_at(None, &reads, aged).await);
+    assert!(!open_claim_gone_at(Some(START + DAY_MS), &reads, last + 1).await);
+}
+
+#[tokio::test]
+async fn test_claims_finished_missing_counts_from_the_last_read_that_showed_it_open() {
+    // An app that saw an attempt open, then the claim finished without its entries, knows the
+    // last entry came no earlier than the read that still showed the attempt open (Dispatch
+    // wire 6.8).
+    use crate::app::ClaimLookup;
+    use pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS;
+    let last = START + 100 * DAY_MS;
+    for (gone_at, rollback) in [
+        (START + MAX_CLAIM_AGE_MS, true),
+        (last + MAX_CLAIM_AGE_MS - 1, true),
+        (last + MAX_CLAIM_AGE_MS, false),
+    ] {
+        let s = Setup::new();
+        let mut wallet = s.join("wallet").await;
+        let mut phone = s.join("phone").await;
+        attempt_as(&mut phone, CLAIM, 0, ATTEMPT).await;
+        wallet.receive(None).await.unwrap();
+        s.w.clock.set_ms(last);
+        wallet.read_claim(&CLAIM).await.unwrap().unwrap();
+        s.w.clock.advance_ms(HOUR);
+        report_as(&mut phone, CLAIM, 1, ATTEMPT, true).await;
+        let read = wallet.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert!(read.view.tombstone && read.entries.is_empty());
+        s.w.clock.set_ms(gone_at);
+        s.w.dispatch.lock().shared.claims.remove(&CLAIM);
+        let read = wallet.read_claim_with_evidence(&CLAIM).await;
+        if rollback {
+            assert!(
+                matches!(read, Err(AppError::Alarm(Alarm::Rollback { .. }))),
+                "{read:?}"
+            );
+        } else {
+            assert!(
+                matches!(read, Ok(ClaimLookup::DeletedAfterFinish(_))),
+                "{read:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
