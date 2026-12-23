@@ -847,15 +847,15 @@ impl App {
     /// ([`RecordBaseCause::CertificateRefused`]), or the own `identity.json` lists one
     /// ([`AppEvent::CertificateRefused`]). While it does, a change of the record is refused with
     /// [`Refusal::NotNow`], and what ends it is a renewal the protocols run with: the signer
-    /// issues one, or the host registers the protocol the refusal names. Once the app took it,
-    /// the next [`App::receive`] settles the base, and this answers `true` until then.
+    /// issues one, or the host registers the protocol the refusal names.
     ///
     /// `false` says only that no refused renewal holds the record. A change can still be refused
-    /// for another cause, such as [`RecordBaseCause::EntryUnverified`] or
+    /// until the next [`App::receive`], as right after such a renewal was taken, or for another
+    /// cause, such as [`RecordBaseCause::EntryUnverified`] or
     /// [`RecordBaseCause::OtherCertificate`].
     pub fn record_waits_for_renewal(&self) -> bool {
-        self.base_unread_now() == Some(RecordBaseCause::CertificateRefused)
-            || self.listing_refused()
+        let refused = self.base_unread_now() == Some(RecordBaseCause::CertificateRefused);
+        (refused && !self.renewed_since_base) || self.listing_refused()
     }
 
     /// The gate where a record of the app is signed, and so taken or kept: a base known

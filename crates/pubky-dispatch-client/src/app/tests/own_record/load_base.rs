@@ -5,7 +5,7 @@
 use super::*;
 use crate::app::RecordBaseCause;
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::records::AppRecord;
+use pubky_dispatch_core::records::{AppCert, AppRecord};
 
 const TASKS: &str = "tasks";
 
@@ -523,32 +523,29 @@ async fn test_own_record_load_over_a_record_under_another_certificate_holds_the_
     assert!(!app.record_waits_for_renewal());
 }
 
-#[tokio::test]
-async fn test_own_record_load_under_a_refused_renewal_holds_the_change() {
-    // After the load the own document lists a renewal with a scope no protocol takes, and
-    // another device's record is under it: the cause is told, and the change refused. It waits
-    // for a renewal the app runs with, and once that is taken for the read that settles the
-    // base.
-    let w = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let app = joined(&w, &store).await;
-    let id = app.app_id();
-    let old = app.cert().clone();
-    drop(app);
+/// The signer renews `cert` with `scopes`: the renewal is put at the Dispatch, and no document
+/// lists it yet.
+fn renew(w: &World, cert: &AppCert, scopes: &[&str]) -> AppCert {
     w.clock.advance_ms(1_000);
-    let renewed = cert_for(
-        &w.alice,
-        &app_keys("wallet"),
-        w.clock.now_ms(),
-        &["sample-a", "news"],
-    );
+    let renewed = cert_for(&w.alice, &app_keys("wallet"), w.clock.now_ms(), scopes);
     w.dispatch
         .signer_batch(vec![OpKind::CertPut {
-            target_app_id: id,
+            target_app_id: cert.app_id(),
             cert: renewed.signed().clone(),
         }])
         .unwrap();
-    list_renewal(&w, id, &old, &renewed);
+    renewed
+}
+
+/// An app just loaded, whose own document lists a renewal with a scope no protocol takes, and
+/// another device's record is under it; with that renewal.
+async fn under_a_refused_renewal(w: &World, store: &Arc<MemoryStore>) -> (App, AppCert) {
+    let app = joined(w, store).await;
+    let id = app.app_id();
+    let old = app.cert().clone();
+    drop(app);
+    let renewed = renew(w, &old, &["sample-a", "news"]);
+    list_renewal(w, id, &old, &renewed);
     w.clock.advance_ms(1_000);
     let body = pubky_dispatch_core::records::AppRecordBody::new(&renewed, vec![], w.clock.now_ms());
     let theirs = AppRecord::sign(&app_keys("wallet"), body).unwrap();
@@ -560,43 +557,63 @@ async fn test_own_record_load_under_a_refused_renewal_holds_the_change() {
             },
         )
         .unwrap();
-    let mut app = loaded(&w, &store, id).await;
-    let refused = app
+    (loaded(w, store, id).await, renewed)
+}
+
+/// A change of the app's record, held for now.
+async fn assert_change_held(app: &mut App) {
+    let held = app
         .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
         .await;
     assert!(
-        matches!(&refused, Err(AppError::Refused(Refusal::NotNow(_)))),
-        "{refused:?}"
+        matches!(&held, Err(AppError::Refused(Refusal::NotNow(_)))),
+        "{held:?}"
     );
-    assert_eq!(app.cert().hash(), old.hash());
+}
+
+#[tokio::test]
+async fn test_own_record_load_under_a_refused_renewal_holds_the_change() {
+    // After the load the cause is told, and the change refused.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, renewed) = under_a_refused_renewal(&w, &store).await;
+    assert_change_held(&mut app).await;
+    assert_ne!(app.cert().hash(), renewed.hash());
     let told = app.unacknowledged_events().await.unwrap();
     assert_eq!(base_causes(&told), [RecordBaseCause::CertificateRefused]);
-    assert!(app.record_waits_for_renewal());
+}
 
-    w.clock.advance_ms(1_000);
-    let next = cert_for(
-        &w.alice,
-        &app_keys("wallet"),
-        w.clock.now_ms(),
-        &["sample-a"],
-    );
-    w.dispatch
-        .signer_batch(vec![OpKind::CertPut {
-            target_app_id: id,
-            cert: next.signed().clone(),
-        }])
-        .unwrap();
-    app.receive(None).await.unwrap();
-    assert!(app.record_waits_for_renewal());
-    list_renewal(&w, id, &renewed, &next);
-    app.refresh_identity().await.unwrap();
-    assert_eq!(app.cert().hash(), next.hash());
-    assert!(app.record_waits_for_renewal());
-    app.receive(None).await.unwrap();
-    assert!(!app.record_waits_for_renewal());
-    app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
-        .await
-        .unwrap();
+#[tokio::test]
+async fn test_own_record_under_a_refused_renewal_waits_until_another_is_taken() {
+    // The record waits for a renewal the app runs with. Once that is taken, with the document
+    // or by the first read after another load, a change waits only for the next read.
+    for loaded_again in [false, true] {
+        let w = World::new();
+        let store = Arc::new(MemoryStore::new());
+        let (mut app, refused) = under_a_refused_renewal(&w, &store).await;
+        let id = app.app_id();
+        assert_change_held(&mut app).await;
+        assert!(app.record_waits_for_renewal());
+        let next = renew(&w, &refused, &["sample-a"]);
+        app.receive(None).await.unwrap();
+        assert!(app.record_waits_for_renewal(), "kept, not listed yet");
+        list_renewal(&w, id, &refused, &next);
+        if loaded_again {
+            drop(app);
+            app = loaded(&w, &store, id).await;
+            app.receive(None).await.unwrap();
+        } else {
+            app.refresh_identity().await.unwrap();
+        }
+        assert_eq!(app.cert().hash(), next.hash(), "{loaded_again}");
+        assert!(!app.record_waits_for_renewal(), "{loaded_again}");
+        assert_change_held(&mut app).await;
+        app.receive(None).await.unwrap();
+        assert!(!app.record_waits_for_renewal());
+        app.set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

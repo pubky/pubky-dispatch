@@ -909,6 +909,9 @@ pub struct App {
     /// a load until a directory answer is taken, cause or not ([`App::read_base_after_load`]).
     /// A join holds the newest record, and a restore has its own first read.
     base_read: bool,
+    /// Whether a renewal was taken since the base was last judged, in memory: a base left
+    /// unread was judged from the certificate before it, and the next read judges it again.
+    renewed_since_base: bool,
     /// Whether the app looked at its own directory entry since it was loaded, as it does
     /// before its first write or backup ([`App::check_own_key`]). A join and a restore
     /// register a key of their own, and need no look.
@@ -1363,6 +1366,7 @@ impl App {
                 client,
                 reload: false,
                 base_read: true,
+                renewed_since_base: false,
                 own_key_checked: true,
                 save_needs_reload: false,
                 service_time_dirty: false,
@@ -1576,6 +1580,7 @@ impl App {
                 client,
                 reload: false,
                 base_read: false,
+                renewed_since_base: false,
                 own_key_checked: false,
                 save_needs_reload: false,
                 service_time_dirty: false,
@@ -3489,6 +3494,7 @@ impl App {
                 client,
                 reload: false,
                 base_read: true,
+                renewed_since_base: false,
                 own_key_checked: true,
                 save_needs_reload: false,
                 service_time_dirty: false,
