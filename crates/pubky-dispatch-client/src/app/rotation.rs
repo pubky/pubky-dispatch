@@ -189,7 +189,9 @@ impl App {
                 })) => {
                     if !retried && let Some(next) = self.number_after(&held, &current) {
                         let mut tx = self.tx()?;
-                        // First what can fail: memory changes only with the commit.
+                        // Memory is ahead of the store until the commit, which sets `reload`
+                        // itself while it runs.
+                        let reload = std::mem::replace(&mut self.reload, true);
                         self.put_new_key(next, &mut tx)?;
                         // The number may even be this key's own, cut off by a reduction: the
                         // next registration tells ([`App::note_registered`]).
@@ -199,6 +201,7 @@ impl App {
                         if let Some(named) = self.named_receive_key(&current) {
                             self.take_unknown(&named, &mut tx)?;
                         }
+                        self.reload = reload;
                         self.commit(tx).await?;
                         n = next;
                         retried = true;
@@ -301,12 +304,14 @@ impl App {
             tx.put(key::RESTORE, restore)?;
             // One tried above it was refused, and never was registered: the service takes
             // only the number after its highest (Dispatch wire 6.2). One whose batch is
-            // still to be answered stays: nothing refused it yet.
+            // still to be answered stays: nothing refused it yet. So does each on an app with
+            // several devices: another one may have made it.
+            let multi = self.state.device.multi_device;
             let refused: Vec<u64> = self
                 .state
                 .receive_keys
                 .range(n.saturating_add(1)..)
-                .filter(|(_, held)| !held.registered && held.pending.is_empty())
+                .filter(|(_, held)| !multi && !held.registered && held.pending.is_empty())
                 .map(|(above, _)| *above)
                 .collect();
             for above in refused {
@@ -696,19 +701,23 @@ impl App {
     /// the certificate the own `identity.json` lists, which the backup may not hold
     /// ([`App::take_listed_cert_ahead`]).
     pub(crate) async fn register_restore_key(&mut self) -> Result<(), AppError> {
-        if !self.restore_key_open() {
-            return Ok(());
+        match self.try_restore_key().await {
+            Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
+            answered => return answered,
         }
-        let mut answered = self.register_own_key().await;
-        if let Err(error) = &answered
-            && error.code() == Some(ErrorCode::BadRequest)
-        {
-            // Boxed, as `App::receive_inner` says: every read awaits this.
-            Box::pin(self.take_listed_cert_ahead()).await?;
-            answered = self.register_own_key().await;
-        }
-        let registered = answered?;
-        if !registered {
+        // Boxed, as `App::receive_inner` says: every read awaits this.
+        Box::pin(self.take_listed_cert_ahead()).await?;
+        self.try_restore_key().await
+    }
+
+    /// [`App::register_restore_key`] under the certificate the app presents, once.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::BadRequest`] while the service takes no key under that certificate;
+    /// [`Refusal::NotNow`] when the number was taken meanwhile; a failed call or commit.
+    pub(super) async fn try_restore_key(&mut self) -> Result<(), AppError> {
+        if self.restore_key_open() && !self.register_own_key().await? {
             return Err(Refusal::NotNow(
                 "the number of its receive key was taken meanwhile".into(),
             )
@@ -971,6 +980,7 @@ impl App {
             if put.is_err() {
                 // A batch over its size: memory may be ahead of the store.
                 self.reload = true;
+                self.save_needs_reload = true;
             }
             put?;
             self.commit(tx).await?;

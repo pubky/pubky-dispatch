@@ -759,7 +759,12 @@ impl App {
             RecoveryStep::Upload => {
                 // A restore whose key another copy's took the place of registers its own
                 // above it first, so that copy pauses before this one uploads or sends again.
-                self.register_restore_key().await?;
+                // A service that takes no key yet waits for the record of a renewal, which
+                // goes only after the upload: the read after the recovery registers the key.
+                match self.try_restore_key().await {
+                    Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
+                    answered => answered?,
+                }
                 (loss.claim_entries_left_out, loss.unverified) = self.loss_upload(loss).await?;
                 loss.step = RecoveryStep::Lists;
             }
@@ -955,6 +960,8 @@ impl App {
             self.commit(tx).await?;
         };
         let mut tx = self.tx()?;
+        // First what can fail on the network: the notes below change memory.
+        loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
         if let Some(record) = &accepted {
             self.note_accepted(record, &mut tx)?;
         }
@@ -966,12 +973,6 @@ impl App {
             // The one any rotation was due for.
             self.rotation_done(&mut tx)?;
         }
-        let declared_at = self.recovery_time(loss, &mut tx).await;
-        if declared_at.is_err() {
-            // The registration is noted in memory, and not yet in the store.
-            self.reload = true;
-        }
-        loss.declared_at_ms = Some(declared_at?);
         loss.batch.clear();
         self.commit(tx).await?;
         if let Some(record) = accepted {

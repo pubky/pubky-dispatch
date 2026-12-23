@@ -934,7 +934,8 @@ impl App {
         if let Some(loss) = self.loss_record().await?
             && loss.step <= RecoveryStep::Upload
             && batch.is_none_or(|batch| batch.body() != loss.batch.as_slice())
-            && !batch.is_some_and(|batch| self.registers_restore_key(batch))
+            && !(loss.step == RecoveryStep::Upload
+                && batch.is_some_and(|batch| self.registers_restore_key(batch)))
             && !self.reregisters_after_key_change(batch).await?
         {
             return Err(Refusal::NotNow(
