@@ -105,7 +105,8 @@ pub enum RecordsFault {
         column: usize,
     },
     /// The state is of another format version than this signer's, such as one a later version
-    /// wrote. Never set up over: the user updates the app, which then opens it.
+    /// wrote. Never set up or restored over, and no damage: every call refuses it and changes
+    /// nothing, and the user updates the app, which then opens it (Dispatch spec 12.8).
     #[error("invalid state header")]
     InvalidHeader,
     /// The state belongs to a different identity than its namespace. Never set up over: this
@@ -176,6 +177,17 @@ pub enum Refusal {
         protocol: String,
         /// The protocol's reason.
         reason: String,
+    },
+    /// A scope only one app at a time may hold, as its protocol says
+    /// ([`crate::Protocol::one_app`]), is in the certificate the newest `identity.json` lists
+    /// for another app (Dispatch spec 3.3, Dispatch wire 3.9 step 7). It is free once a version
+    /// no longer lists that app, or lists a certificate without the scope for it.
+    #[error("refused: a scope only one app at a time may hold, and another app holds it")]
+    ScopeTaken {
+        /// The scope, the first of the request's that is taken.
+        scope: String,
+        /// The app that holds it.
+        app_id: [u8; 16],
     },
     /// A decline of a path that isn't one the user may decline: only a path a protocol added
     /// to the app's grant, and the app asks for, is (Dispatch spec 3.4, Dispatch wire 3.9). The

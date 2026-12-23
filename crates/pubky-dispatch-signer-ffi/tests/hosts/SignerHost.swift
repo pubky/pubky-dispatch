@@ -33,7 +33,7 @@ func signerEnd(_ signer: Signer) async throws {
 
 private func signerRefusal(_ kind: RefusalKind) -> SignerFfiError {
     .Refused(kind: kind, sinceMs: nil, version: nil, toApp: nil, install: nil, stop: nil,
-             measurements: nil, alert: nil, scopes: nil, step: nil, reason: nil, path: nil)
+             measurements: nil, alert: nil, scopes: nil, step: nil, reason: nil, path: nil, taken: nil)
 }
 
 /// The child holds its newly created signer until the process ends (Dispatch spec 4.3).

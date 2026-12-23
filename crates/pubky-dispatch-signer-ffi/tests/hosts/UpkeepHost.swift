@@ -65,7 +65,7 @@ func checkUpkeep() async {
             do {
                 _ = try await signer.purgeRemoved(appId: first)
                 check(false, "listed app was purged")
-            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _) {
+            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _, _) {
                 verify(kind == .notRemoved, "purging a listed app is refused as not removed")
             }
 
@@ -92,7 +92,7 @@ func checkUpkeep() async {
                 _ = try await signer.revoke(appId: first, distrustFrom: nil,
                                             confirmation: .shownAndConfirmed)
                 check(false, "removed app was revoked again")
-            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _) {
+            } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _, _) {
                 verify(kind == .notListed, "revoking an already-removed app is refused as not listed")
             }
 

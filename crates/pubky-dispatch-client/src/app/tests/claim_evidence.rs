@@ -228,18 +228,20 @@ async fn test_claim_evidence_read_by_a_restored_copy_before_a_loss_is_no_rollbac
 /// alerted from the time the service may delete the claim, and not before it.
 #[tokio::test]
 async fn test_claim_evidence_missing_after_a_loss_keeps_the_pin_alert() {
-    let (w, router, mut app, phone) = seen(Wrote::Done).await;
-    let own = ObligationDeadline::At(DEADLINE + DAY_MS);
-    app.set_obligation_deadline(&CLAIM, own).await.unwrap();
-    lose(&w, &router, &phone);
-    follow(&mut app).await;
-    let alert = AppEvent::ClaimPinDiffers { claim_key: CLAIM };
-    let deletable = DEADLINE + RECONCILIATION_MS;
-    for (at, alerted) in [(deletable - DAY_MS, false), (deletable, true)] {
-        w.clock.set_ms(at);
-        let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
-        assert!(matches!(lookup, ClaimLookup::DeletedAfterFinish(_)));
-        assert_eq!(app.events.contains(&alert), alerted, "{at}");
+    for wrote in [Wrote::Done, Wrote::Open] {
+        let (w, router, mut app, phone) = seen(wrote).await;
+        let own = ObligationDeadline::At(DEADLINE + DAY_MS);
+        app.set_obligation_deadline(&CLAIM, own).await.unwrap();
+        lose(&w, &router, &phone);
+        follow(&mut app).await;
+        let alert = AppEvent::ClaimPinDiffers { claim_key: CLAIM };
+        let deletable = DEADLINE + RECONCILIATION_MS;
+        for (at, alerted) in [(deletable - DAY_MS, false), (deletable, true)] {
+            w.clock.set_ms(at);
+            let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
+            assert!(matches!(lookup, ClaimLookup::DeletedAfterFinish(_)));
+            assert_eq!(app.events.contains(&alert), alerted, "{wrote:?}, {at}");
+        }
     }
 }
 

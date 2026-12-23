@@ -61,9 +61,10 @@ private fun bytes(n: Int, value: Int) = ByteArray(n) { value.toByte() }
 
 private fun refusal(kind: RefusalKind, toApp: ByteArray? = null, stop: KeyRecoveryStopKind? = null,
                     measurements: RefusalMeasurements? = null, scopes: List<String>? = null,
-                    step: AppRequestStepKind? = null, reason: RefusalReason? = null) =
+                    step: AppRequestStepKind? = null, reason: RefusalReason? = null,
+                    taken: TakenScope? = null) =
     SignerFfiException.Refused(kind, null, null, toApp, null, stop, measurements, null,
-        scopes?.let { UnownedScopes(it) }, step, reason, null)
+        scopes?.let { UnownedScopes(it) }, step, reason, null, taken)
 
 private fun service(kind: ServiceFailure, status: UShort? = null, authenticated: Boolean, code: String? = null,
                     retryAfterS: ULong? = null, retry: RetryKind? = null, transport: TransportFailure? = null,
@@ -79,6 +80,7 @@ private fun expected(sample: SampleFailure): SignerFfiException = when (sample) 
         reason = RefusalReason(null, FIXTURE_TEXT))
     SampleFailure.REMOVED_APP -> refusal(RefusalKind.APP_REQUEST, step = AppRequestStepKind.REMOVED_APP,
         reason = RefusalReason(null, FIXTURE_TEXT))
+    SampleFailure.SCOPE_TAKEN -> refusal(RefusalKind.SCOPE_TAKEN, taken = TakenScope(FIXTURE_TEXT, bytes(16, 6)))
     SampleFailure.KEY_RECOVERY -> refusal(RefusalKind.KEY_RECOVERY, stop = KeyRecoveryStopKind.SERVICE_BEHIND,
         measurements = RefusalMeasurements.ServiceBehind(2uL, 4uL))
     SampleFailure.STORE_TOO_LARGE -> SignerFfiException.Store(StoreErrorKind.TOO_LARGE, 13uL, 12uL)
@@ -105,13 +107,13 @@ private fun expected(sample: SampleFailure): SignerFfiException = when (sample) 
 private fun sameFailure(actual: SignerFfiException, wanted: SignerFfiException): Boolean {
     fun text(failure: SignerFfiException) = failure.message.orEmpty().replace(Regex("""\[B@[0-9a-f]+"""), "[bytes]")
     fun fields(failure: SignerFfiException): List<ByteArray?> = when (failure) {
-        is SignerFfiException.Refused -> listOf(failure.toApp, failure.install)
+        is SignerFfiException.Refused -> listOf(failure.toApp, failure.install, failure.taken?.appId)
         is SignerFfiException.NotNamed -> listOf(failure.install)
         is SignerFfiException.HandedOver -> listOf(failure.install)
         else -> emptyList()
     }
     fun texts(failure: SignerFfiException): List<Any?> = when (failure) {
-        is SignerFfiException.Refused -> listOf(failure.scopes, failure.reason, failure.path)
+        is SignerFfiException.Refused -> listOf(failure.scopes, failure.reason, failure.path, failure.taken?.scope)
         else -> emptyList()
     }
     val pairs = fields(actual).zip(fields(wanted))

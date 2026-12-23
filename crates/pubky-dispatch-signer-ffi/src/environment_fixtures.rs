@@ -113,6 +113,8 @@ mod hosts {
         AppLimit,
         /// An app request of an App ID removed for good (Dispatch wire 3.9 step 4).
         RemovedApp,
+        /// A scope only one app may hold is another app's (Dispatch wire 3.9 step 7).
+        ScopeTaken,
         /// The service is behind the newest version seen (Dispatch spec 4.3).
         KeyRecovery,
         /// The local write exceeds its byte cap (Dispatch spec 4.3).
@@ -148,6 +150,7 @@ mod hosts {
             HandingOver,
             AppLimit,
             RemovedApp,
+            ScopeTaken,
             KeyRecovery,
             StoreTooLarge,
             TransportTooLarge,
@@ -183,6 +186,11 @@ mod hosts {
             RemovedApp => Refusal::AppRequest {
                 step: AppRequestStep::RemovedApp,
                 reason: crate::FIXTURE_TEXT.into(),
+            }
+            .into(),
+            ScopeTaken => Refusal::ScopeTaken {
+                scope: crate::FIXTURE_TEXT.into(),
+                app_id: [6; 16],
             }
             .into(),
             KeyRecovery => Refusal::KeyRecovery(KeyRecoveryStop::ServiceBehind {

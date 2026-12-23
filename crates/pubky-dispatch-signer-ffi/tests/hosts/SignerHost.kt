@@ -32,7 +32,7 @@ private fun signerRefusal(failure: SignerFfiException, kind: RefusalKind) =
     failure is SignerFfiException.Refused && failure.kind == kind &&
         listOf(failure.sinceMs, failure.version, failure.toApp, failure.install, failure.stop,
             failure.measurements, failure.alert, failure.scopes, failure.step, failure.reason,
-            failure.path).all { it == null }
+            failure.path, failure.taken).all { it == null }
 
 private fun signerStoreFailure(failure: SignerFfiException, kind: StoreErrorKind) =
     failure is SignerFfiException.Store && failure.kind == kind && failure.size == null && failure.cap == null

@@ -1,7 +1,8 @@
 //! What a later version of the signer wrote, met by this one against the scripted Dispatch
 //! (Dispatch spec 12.8; Dispatch wire 3.3, 3.12, 3.13): a signer backup, a hand-over or an
-//! `identity.json` with something this version doesn't read. Every path that would build on it
-//! or write over it refuses with one refusal, before anything is signed, sent or written.
+//! `identity.json` with something this version doesn't read, or the device's own records.
+//! Every path that would build on it or write over it refuses with one refusal, before
+//! anything is signed, sent or written.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -23,9 +24,10 @@ use pubky_dispatch_core::records::{
     ACCOUNT_OBSERVATION_VALIDITY_MS, AppCert, IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH,
     SignerBackup, SignerHandover,
 };
+use pubky_dispatch_signer::state::SCHEMA_VERSION;
 use pubky_dispatch_signer::{
-    ReceivingApp, RecordsDiscarded, Refusal, Signer, SignerError, SignerStatus, UserAction,
-    UserConfirmed,
+    KeyRecoveryConfirmed, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal, Signer,
+    SignerError, SignerStatus, UserAction, UserConfirmed,
 };
 use serde_json::{Value, json};
 
@@ -270,6 +272,165 @@ async fn test_later_version_copy_is_refused_by_every_restore() {
                 assert_eq!(refused.unwrap_err(), REFUSED, "{backup}, {own:?}");
                 assert_eq!(held(&world), before, "{backup}, {own:?}");
             }
+        }
+    }
+}
+
+/// The device's records as a later version of the signer writes them: its number in the
+/// state's header, and whatever else it changed.
+fn later_state(records: &[KeyValue], how: &str) -> Vec<KeyValue> {
+    let mut account = Value::Null;
+    let mut records = change(records, b"state", |state| {
+        state["v"] = (SCHEMA_VERSION + 1).into();
+        account = state["service"].clone();
+        match how {
+            "v" => {}
+            "identity" => state["identity"] = json!("in another form"),
+            _ => drop(state.as_object_mut().unwrap().remove("alerts")),
+        }
+    });
+    let flow = match how {
+        "flow" => json!({"Later": {}}),
+        // One this version knows by its name and members, with an account it never keeps.
+        "known flow" => {
+            account["created"] = u64::MAX.into();
+            json!({"Erase": {
+                "account": account,
+                "unpublished": false,
+                "reminded": [],
+                "unanswered": false,
+                "first_404_ms": null,
+                "shown": null,
+            }})
+        }
+        _ => return records,
+    };
+    records.push((b"flow".to_vec(), serde_json::to_vec(&flow).unwrap()));
+    records
+}
+
+#[tokio::test]
+async fn test_later_version_records_are_replaced_by_no_restore() {
+    // Whatever the Homeserver holds of the backup: one to restore from, or none that serves,
+    // where the identity key alone goes on over damaged records.
+    let refused = SignerError::Records(RecordsFault::InvalidHeader);
+    for backup in ["current", "missing", "unreadable", "older"] {
+        let world = World::new();
+        let (mut signer, store) = world.enrolled().await;
+        let older = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+        joined(&world, &mut signer, 3).await;
+        let own = signer.install_id();
+        drop(signer);
+        let readable = snapshot(&world, &store);
+        match backup {
+            "missing" => {
+                let files = &world.homeserver.files;
+                files.lock().unwrap().remove(SIGNER_BACKUP_PATH);
+            }
+            "unreadable" => world.homeserver.set(SIGNER_BACKUP_PATH, b"{".to_vec()),
+            "older" => world.homeserver.set(SIGNER_BACKUP_PATH, older),
+            _ => {}
+        }
+        // Surveys a user confirmed on a store of their own.
+        let shown = Signer::survey_key_recovery_new(world.env(empty()), world.keyring());
+        let key = KeyRecoveryConfirmed::shown_and_confirmed(&shown.await.unwrap(), &[]);
+        let picked = DISPATCH_ORIGIN;
+        let shown =
+            Signer::survey_provider_loss_with_key(world.env(empty()), world.keyring(), picked);
+        let loss = KeyRecoveryConfirmed::shown_and_confirmed(&shown.await.unwrap(), &[]);
+
+        for how in ["v", "members", "identity", "flow", "known flow"] {
+            let case = format!("{backup}, {how}");
+            let later = later_state(&readable, how);
+            let store = copy_of(&world, &later);
+            let kept = snapshot(&world, &store);
+            let before = (held(&world), world.transport.requests().len());
+            let env = || world.env(store.clone());
+            let keyring = || world.keyring();
+            let started = UserAction::started;
+            let discarded = RecordsDiscarded::shown_and_confirmed;
+            let answers = [
+                Signer::restore_own(env(), keyring(), own, started())
+                    .await
+                    .map(|_| ()),
+                Signer::take_over_signing(env(), keyring(), started())
+                    .await
+                    .map(|_| ()),
+                Signer::restore_new(env(), keyring(), confirmed())
+                    .await
+                    .map(|_| ()),
+                Signer::restore_new(env(), keyring(), key.clone())
+                    .await
+                    .map(|_| ()),
+                Signer::restore_over_unusable(env(), keyring(), discarded())
+                    .await
+                    .map(|_| ()),
+                Signer::restore_over_unusable(
+                    env(),
+                    keyring(),
+                    discarded().and_key_recovery(key.clone()),
+                )
+                .await
+                .map(|_| ()),
+                Signer::survey_key_recovery_new(env(), keyring())
+                    .await
+                    .map(|_| ()),
+                Signer::survey_key_recovery_new_at(env(), keyring(), picked)
+                    .await
+                    .map(|_| ()),
+                Signer::survey_provider_loss_with_key(env(), keyring(), picked)
+                    .await
+                    .map(|_| ()),
+                Signer::declare_provider_loss_with_key(env(), keyring(), loss.clone())
+                    .await
+                    .map(|_| ()),
+                Signer::open(env(), keyring()).await.map(|_| ()),
+            ];
+            for (nth, answer) in answers.into_iter().enumerate() {
+                assert_eq!(answer, Err(refused.clone()), "{case}, call {nth}");
+            }
+            assert_eq!(snapshot(&world, &store), kept, "{case}");
+            let after = (held(&world), world.transport.requests().len());
+            assert_eq!(after, before, "{case}");
+        }
+
+        // The version that wrote them opens them, and still signs.
+        let mut signer = Signer::open(world.env(copy_of(&world, &readable)), world.keyring())
+            .await
+            .unwrap();
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Signing, "{backup}");
+        assert_eq!(signer.install_id(), own, "{backup}");
+    }
+}
+
+#[tokio::test]
+async fn test_later_version_header_that_does_not_decode_is_damage() {
+    // The records name no version at all: the holder of the identity key goes on over them.
+    type Edit = fn(&mut Value);
+    let edits: [Edit; 3] = [
+        |state| state["v"] = json!("2"),
+        |state| drop(state.as_object_mut().unwrap().remove("v")),
+        |state| *state = json!([state.take()]),
+    ];
+    for (nth, edit) in edits.into_iter().enumerate() {
+        for take_over in [false, true] {
+            let world = World::new();
+            let (signer, store) = world.enrolled().await;
+            let own = signer.install_id();
+            drop(signer);
+            let damaged = change(&snapshot(&world, &store), b"state", edit);
+            let env = world.env(copy_of(&world, &damaged));
+            let started = UserAction::started();
+            let restored = if take_over {
+                Signer::take_over_signing(env, world.keyring(), started).await
+            } else {
+                Signer::restore_own(env, world.keyring(), own, started).await
+            };
+            let restored = restored.unwrap();
+            assert!(restored.records_replaced, "{nth}, {take_over}");
+            let status = restored.signer.status();
+            assert_eq!(status, SignerStatus::Signing, "{nth}, {take_over}");
         }
     }
 }

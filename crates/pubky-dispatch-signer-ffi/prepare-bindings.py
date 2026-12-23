@@ -16,7 +16,7 @@ import sys
 # Values whose fields are public: an identity's public half, and the typed errors with the
 # measurements and service facts they carry, which name a failure's class, rule and numbers
 # only: a take-over's error carries a key failure's class or that same typed error. Text another app or a protocol chose, such as the scopes of `UnownedScopes`, the
-# reason of `RefusalReason` and the path of `UndeclinablePath`, isn't here: its value is
+# reason of `RefusalReason`, the path of `UndeclinablePath` and the scope of `TakenScope`, isn't here: its value is
 # redacted, while the host still reads its fields.
 PUBLIC = {
     "PublicIdentity", "SignerFfiException", "TakeOverException", "RefusalMeasurements",

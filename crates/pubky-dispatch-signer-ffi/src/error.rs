@@ -82,6 +82,9 @@ pub enum SignerFfiError {
         reason: Option<RefusalReason>,
         /// The path the user can't decline (Dispatch spec 3.4, Dispatch wire 3.9).
         path: Option<UndeclinablePath>,
+        /// The scope only one app at a time may hold, with the app that holds it (Dispatch spec
+        /// 3.3, Dispatch wire 3.9 step 7).
+        taken: Option<TakenScope>,
     },
     /// The registered protocol definitions cannot be used (Dispatch spec 3.2).
     #[error("protocols: {kind:?}")]
@@ -310,6 +313,23 @@ pub struct UndeclinablePath {
     pub path: String,
 }
 
+/// A scope that another app holds, and only one app at a time may: its name is the text of
+/// the app that asked. A host reads it as data, and the error's message and description leave
+/// it out (Dispatch spec 3.3, Dispatch wire 3.9 step 7).
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TakenScope {
+    /// The scope name (Dispatch wire 3.1).
+    pub scope: String,
+    /// The 16-byte App ID of the app that holds it (Dispatch spec 3.3).
+    pub app_id: Vec<u8>,
+}
+
+impl std::fmt::Debug for TakenScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TakenScope(..)")
+    }
+}
+
 impl std::fmt::Debug for RefusalReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RefusalReason(..)")
@@ -401,6 +421,9 @@ failure_kinds! {
         /// A protocol's own rule on its scopes, or on its grant paths, refused them (Dispatch spec
         /// 1, 3.4). What to do: [signer host guide, 2.5 Adding an app](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#25-adding-an-app-approval).
         ProtocolRule { .. },
+        /// A scope only one app at a time may hold is another listed app's (Dispatch spec 3.3,
+        /// Dispatch wire 3.9 step 7). What to do: [signer host guide, 2.5 Adding an app](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#25-adding-an-app-approval).
+        ScopeTaken { .. },
         /// A decline of a path that isn't one the user may decline (Dispatch spec 3.4, Dispatch wire
         /// 3.9). What to do: [signer host guide, 2.5 Adding an app](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#25-adding-an-app-approval).
         NotDeclinable { .. },
@@ -759,7 +782,8 @@ failure_kinds! {
         /// The state or flow could not be decoded (Dispatch wire 2.1).
         Undecodable { .. },
         /// The state is of another format version, such as one a later version of the app
-        /// wrote, which the updated app opens (Dispatch wire 2.1).
+        /// wrote (Dispatch wire 2.1). No restore, take-over or recovery replaces it, and none
+        /// changes anything: the user updates the app, which opens it (Dispatch spec 12.8).
         InvalidHeader,
         /// The namespace holds another identity's state (Dispatch wire 2.1).
         OtherIdentity,
@@ -1158,6 +1182,7 @@ impl From<Refusal> for SignerFfiError {
         let mut step = None;
         let mut reason = None;
         let mut path = None;
+        let mut taken = None;
         let kind = RefusalKind::from(&refusal);
         // Every refusal this build knows is named, those without facts too, so the catch-all
         // takes only a refusal the signer added after this build, which `RefusalKind` reports
@@ -1177,6 +1202,12 @@ impl From<Refusal> for SignerFfiError {
                 reason = Some(RefusalReason {
                     protocol: Some(protocol),
                     reason: why,
+                });
+            }
+            Refusal::ScopeTaken { scope, app_id } => {
+                taken = Some(TakenScope {
+                    scope,
+                    app_id: app_id.to_vec(),
                 });
             }
             Refusal::NotDeclinable { path: refused } => {
@@ -1278,6 +1309,7 @@ impl From<Refusal> for SignerFfiError {
             step,
             reason,
             path,
+            taken,
         }
     }
 }
@@ -1561,6 +1593,7 @@ mod tests {
         step: Option<AppRequestStepKind>,
         reason: Option<RefusalReason>,
         path: Option<UndeclinablePath>,
+        taken: Option<TakenScope>,
     }
 
     fn check_refusal(source: Refusal, expected: RefusalKind, facts: Facts) {
@@ -1577,6 +1610,7 @@ mod tests {
             step,
             reason,
             path,
+            taken,
         } = checked(source.into())
         else {
             panic!("expected a signer refusal")
@@ -1595,6 +1629,7 @@ mod tests {
                 step,
                 reason,
                 path,
+                taken,
             },
             facts
         );
@@ -1816,6 +1851,20 @@ mod tests {
             },
         );
         check_refusal(
+            R::ScopeTaken {
+                scope: MARK.into(),
+                app_id: [6; 16],
+            },
+            K::ScopeTaken,
+            Facts {
+                taken: Some(TakenScope {
+                    scope: MARK.into(),
+                    app_id: vec![6; 16],
+                }),
+                ..Default::default()
+            },
+        );
+        check_refusal(
             R::NotDeclinable { path: MARK.into() },
             K::NotDeclinable,
             Facts {
@@ -1866,6 +1915,11 @@ mod tests {
         let path = UndeclinablePath { path: MARK.into() };
         assert_eq!(format!("{reason:?}"), "RefusalReason(..)");
         assert_eq!(format!("{path:?}"), "UndeclinablePath(..)");
+        let taken = TakenScope {
+            scope: MARK.into(),
+            app_id: vec![6; 16],
+        };
+        assert_eq!(format!("{taken:?}"), "TakenScope(..)");
         let error = checked(
             Refusal::ProtocolRule {
                 protocol: MARK.into(),
