@@ -228,7 +228,10 @@ impl App {
             .or(highest)
             .filter(|n| *n < UNVERIFIED_N_END)?
             .checked_add(1)?;
-        // A key of the backup no service registered gives way; a registered one never.
+        // A key of the backup no service registered gives way; a registered one never. The
+        // service names the highest number it ever registered for the app, a retired one
+        // included (Dispatch wire 6.2), and no number can be skipped: the one after it was
+        // never registered, whatever this app holds under it.
         let free = self
             .state
             .receive_keys
@@ -298,12 +301,13 @@ impl App {
             restore.key_open = false;
             tx.put(key::RESTORE, restore)?;
             // One tried above it was refused, and never was registered: the service takes
-            // only the number after its highest (Dispatch wire 6.2).
+            // only the number after its highest (Dispatch wire 6.2). One whose batch is
+            // still to be answered stays: nothing refused it yet.
             let refused: Vec<u64> = self
                 .state
                 .receive_keys
                 .range(n.saturating_add(1)..)
-                .filter(|(_, held)| !held.registered)
+                .filter(|(_, held)| !held.registered && held.pending.is_empty())
                 .map(|(above, _)| *above)
                 .collect();
             for above in refused {
@@ -843,12 +847,14 @@ impl App {
                     && shared.registered
                     && same_sequence
                 {
-                    // That answers a registration this device still had to send.
+                    // That answers a registration this device still had to send, if it had
+                    // one: a key it only holds from another device says nothing of its own.
                     let mut held = held.clone();
-                    held.pending.clear();
+                    if !std::mem::take(&mut held.pending).is_empty() {
+                        answered.push(n);
+                    }
                     held.registered = true;
                     held_keys.push((n, held));
-                    answered.push(n);
                     continue;
                 }
                 let registration = self.registration_of(n, &shared.key.kid);
@@ -937,15 +943,12 @@ impl App {
                 Some((n, r)) => Some(self.put_pause(*n, &r.kid, r.at_ms, &mut tx).await?),
                 None => None,
             };
-            for n in answered {
-                self.note_registered(n, None, &mut tx)?;
+            let put = self.put_synced_keys(&answered, &held_keys, &mut tx);
+            if put.is_err() {
+                // A batch over its size: memory may be ahead of the store.
+                self.reload = true;
             }
-            for (n, held) in &held_keys {
-                tx.put(&key::receive_key(*n), held)?;
-                if self.registration_of(*n, &held.key.kid).is_some() {
-                    tx.delete(&key::registration(*n))?;
-                }
-            }
+            put?;
             self.commit(tx).await?;
             if let Some(pause) = pause {
                 self.take_pause(pause);
@@ -956,6 +959,7 @@ impl App {
                 if self.registration_of(n, &held.key.kid).is_some() {
                     self.state.registrations.remove(&n);
                 }
+                self.state.known_kids.insert(held.key.kid, n);
                 self.state.receive_keys.insert(n, held);
             }
             self.state.rotation.last_ms = rotation_ms;
@@ -967,6 +971,29 @@ impl App {
             Ok(self.refuse_paused()?)
         })
         .await
+    }
+
+    /// Write in `tx` the keys a device sync brought, or told are registered, noting those of
+    /// `answered` in memory too: their registration was this device's own to send.
+    fn put_synced_keys(
+        &mut self,
+        answered: &[u64],
+        held_keys: &[(u64, HeldKey)],
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        for n in answered {
+            self.note_registered(*n, None, tx)?;
+        }
+        for (n, held) in held_keys {
+            tx.put(&key::receive_key(*n), held)?;
+            // Noting one registration may let go of a key the same sync tells is
+            // registered, its kid with it.
+            tx.put(&key::kid(&held.key.kid), &KnownKid { n: *n })?;
+            if self.registration_of(*n, &held.key.kid).is_some() {
+                tx.delete(&key::registration(*n))?;
+            }
+        }
+        Ok(())
     }
 
     /// Refuse a call that would read or write while the app is stopped or gone: `gone`

@@ -1593,6 +1593,122 @@ async fn test_device_sync_answers_a_registration_still_to_send() {
 }
 
 #[tokio::test]
+async fn test_device_sync_keeps_the_restore_key_still_to_be_answered() {
+    // The restored device holds another device's key 1 from a sync before its registration,
+    // and the answer to its own key 2 was lost. A sync that tells of key 1's registration
+    // says nothing of key 2: it stays, its batch is answered at the next read, and what was
+    // sealed to it is read.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.set_multi_device(true).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let mut device = restore_elsewhere(&w, &backup).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.rotate().await.is_err());
+    device.take_device_keys(app.device_keys()).await.unwrap();
+    assert!(app.rotate().await.unwrap());
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(device.rotate().await.is_err());
+    assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
+    let (note, _) = w.note(app.app_id(), "to the restored device's key");
+
+    device.take_device_keys(app.device_keys()).await.unwrap();
+    assert!(device.state.receive_keys[&1].registered);
+    assert!(!device.state.receive_keys[&2].pending.is_empty());
+    assert!(device.restore_key_open());
+    let events = read_to_the_end(&mut device).await;
+    assert!(super::flows::received(&events, note), "{events:?}");
+    assert!(!device.restore_key_open());
+    assert_eq!(device.receive_key_numbers(), [2]);
+    assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
+}
+
+#[tokio::test]
+async fn test_device_sync_keeps_a_later_key_registered_with_the_unanswered_one() {
+    // The answer to the restored device's key 1 was lost, and it holds another device's key 2
+    // from a sync before its registration. One sync tells that both are registered: key 2 and
+    // its kid stay, in memory and in the store, and what was sealed to it is read.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.set_multi_device(true).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let env = w.env_on(Arc::clone(&store));
+    let restore = App::restore(env, w.protocol.clone(), World::config(), &backup);
+    let mut device = restore.await.unwrap();
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(device.rotate().await.is_err());
+    app.take_device_keys(device.device_keys()).await.unwrap();
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.rotate().await.is_err());
+    device.take_device_keys(app.device_keys()).await.unwrap();
+    app.receive(None).await.unwrap();
+    assert!(app.rotate().await.unwrap());
+    assert_eq!(app.receive_key_numbers(), [1, 2]);
+    let (note, _) = w.note(app.app_id(), "to the other device's key");
+
+    device.take_device_keys(app.device_keys()).await.unwrap();
+    let kid = app.state.receive_keys[&2].key.kid;
+    for load in [false, true] {
+        if load {
+            let env = w.env_on(Arc::clone(&store));
+            device = App::load(env, w.protocol.clone(), World::config(), app.app_id())
+                .await
+                .unwrap();
+        }
+        assert!(device.state.receive_keys.contains_key(&2), "{load}");
+        assert_eq!(device.state.known_kids.get(&kid), Some(&2), "{load}");
+    }
+    let events = read_to_the_end(&mut device).await;
+    assert!(super::flows::received(&events, note), "{events:?}");
+}
+
+#[tokio::test]
+async fn test_restore_key_still_to_be_answered_stays_when_a_lower_one_is_registered() {
+    // The directory shows another device's key 1, held from a sync before its registration,
+    // while the restored device's own key 2 still waits for its answer: nothing refused key 2.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.set_multi_device(true).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let mut device = restore_elsewhere(&w, &backup).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(app.rotate().await.is_err());
+    device.take_device_keys(app.device_keys()).await.unwrap();
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    assert!(device.rotate().await.is_err());
+    assert!(app.rotate().await.unwrap());
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "feed".into(),
+        after: 0,
+    });
+    let result = device.receive(None).await;
+    assert!(device.state.receive_keys[&1].registered, "{result:?}");
+    assert!(
+        !device.state.receive_keys[&2].pending.is_empty(),
+        "{result:?}"
+    );
+    // The next rotation sends it.
+    assert!(device.rotate().await.unwrap());
+    assert!(device.state.receive_keys[&2].registered);
+    assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
+}
+
+#[tokio::test]
 async fn test_rotation_whose_number_another_device_took_waits_for_its_key() {
     // A device's rotation never reached the service, and another device registered keys 1 and
     // 2 since. The refusal names key 2, so the device keeps its own key 1 for what may be
