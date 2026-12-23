@@ -7688,6 +7688,37 @@ async fn test_claims_open_missing_counts_from_the_last_read_that_showed_it_open(
 }
 
 #[tokio::test]
+async fn test_claims_missing_tells_a_pin_beside_a_deadline_set_later() {
+    // Found deleted before the app has said what deadline it computes: the pin is told when it
+    // does, and not when it says the same again.
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let deadline = START + DAY_MS;
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(deadline));
+    app.write_claim(attempt, vec![], ObligationDeadline::NotKnown)
+        .await
+        .unwrap();
+    // Not before it is found deleted.
+    app.set_obligation_deadline(&CLAIM, ObligationDeadline::NoDeadline)
+        .await
+        .unwrap();
+    app.set_obligation_deadline(&CLAIM, ObligationDeadline::NotKnown)
+        .await
+        .unwrap();
+    s.w.clock.set_ms(deadline + RECONCILIATION_MS);
+    s.w.dispatch.lock().shared.claims.remove(&CLAIM);
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
+    assert_eq!(pins_told(&app.take_events()), 0);
+    for times in [1, 0] {
+        app.set_obligation_deadline(&CLAIM, ObligationDeadline::NoDeadline)
+            .await
+            .unwrap();
+        assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
+        assert_eq!(pins_told(&app.take_events()), times);
+    }
+}
+
+#[tokio::test]
 async fn test_claims_finished_missing_counts_from_the_last_read_that_showed_it_open() {
     // An app that saw an attempt open, then the claim finished without its entries, knows the
     // last entry came no earlier than the read that still showed the attempt open (Dispatch
@@ -7725,6 +7756,124 @@ async fn test_claims_finished_missing_counts_from_the_last_read_that_showed_it_o
                 "{read:?}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn test_claims_doubt_names_an_early_pin() {
+    // A pinned deadline before the app's own, or where the app computes none, is an early pin,
+    // and the obligation is doubtful (Dispatch wire 6.8).
+    use ObligationDeadline::{At, NoDeadline, NotKnown};
+    let deadline = START + DAY_MS;
+    for (pinned, own, early) in [
+        (Some(deadline), At(deadline + 1), true),
+        (Some(deadline), NoDeadline, true),
+        (Some(deadline), At(deadline), false),
+        (Some(deadline), At(deadline - 1), false),
+        (Some(deadline), NotKnown, false),
+        (None, At(deadline), false),
+        (None, NoDeadline, false),
+    ] {
+        let s = Setup::new();
+        let mut app = s.join("wallet").await;
+        app.write_claim(
+            ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, pinned),
+            vec![],
+            own,
+        )
+        .await
+        .unwrap();
+        let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(doubt.early_pin, early, "{pinned:?} beside {own:?}");
+        assert_eq!(doubt.doubtful(), early, "{pinned:?} beside {own:?}");
+    }
+}
+
+/// How often `events` tell that `CLAIM`'s pin differs.
+fn pins_told(events: &[AppEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, AppEvent::ClaimPinDiffers { claim_key } if *claim_key == CLAIM))
+        .count()
+}
+
+#[tokio::test]
+async fn test_claims_missing_tells_a_differing_pin_once() {
+    // Any pin that differs from the app's own deadline, early, later or "none" beside a
+    // deadline, is told once the service may have deleted the claim, whether the app last saw
+    // it finished or with an attempt open, and not again at the next read (Dispatch wire 6.8).
+    use ObligationDeadline::{At, NoDeadline, NotKnown};
+    use pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS;
+    let deadline = START + DAY_MS;
+    let window = deadline + RECONCILIATION_MS;
+    let aged = START + MAX_CLAIM_AGE_MS;
+    for (pinned, own, gone_at, times) in [
+        (Some(deadline), NoDeadline, window, 1),
+        (Some(deadline), At(deadline + 1), window, 1),
+        (Some(deadline), At(deadline - 1), window, 1),
+        (Some(deadline), At(deadline), window, 0),
+        (Some(deadline), NotKnown, window, 0),
+        (None, At(deadline), aged, 1),
+        (None, NoDeadline, aged, 0),
+    ] {
+        for finished in [false, true] {
+            let s = Setup::new();
+            let mut app = s.join("wallet").await;
+            let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, pinned);
+            app.write_claim(attempt, vec![], own).await.unwrap();
+            if finished {
+                let done = ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap();
+                app.write_claim(done, vec![], own).await.unwrap();
+            }
+            s.w.clock.set_ms(gone_at);
+            s.w.dispatch.lock().shared.claims.remove(&CLAIM);
+            for times in [times, 0] {
+                assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
+                assert_eq!(
+                    pins_told(&app.take_events()),
+                    times,
+                    "{pinned:?} beside {own:?}, finished: {finished}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_claims_open_missing_tells_its_pin_once_until_found_again() {
+    // The missing claim is read again after every stub. Its pin isn't told again, over a
+    // restart either, until a read finds the claim.
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let deadline = START + DAY_MS;
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, Some(deadline));
+    wallet
+        .write_claim(attempt, vec![], ObligationDeadline::NoDeadline)
+        .await
+        .unwrap();
+    s.w.clock.set_ms(deadline + RECONCILIATION_MS);
+    let claim = s.w.dispatch.lock().shared.claims.remove(&CLAIM).unwrap();
+    for (other, found_before, times) in [(21, false, 1), (22, false, 0), (23, true, 1)] {
+        if found_before {
+            // Back, as after a recovery upload, and gone again.
+            let back = claim.clone();
+            s.w.dispatch.lock().shared.claims.insert(CLAIM, back);
+            assert!(wallet.read_claim(&CLAIM).await.unwrap().is_some());
+            s.w.dispatch.lock().shared.claims.remove(&CLAIM);
+        }
+        // Compacted at once, so the wallet's feed shows both entries as stubs.
+        attempt_as(&mut phone, [other; 32], 0, ATTEMPT).await;
+        report_as(&mut phone, [other; 32], 1, ATTEMPT, true).await;
+        let id = wallet.app_id();
+        drop(wallet);
+        wallet = App::load(s.env(), s.protocol.clone(), World::config(), id)
+            .await
+            .unwrap();
+        let from = s.log().len();
+        let report = wallet.receive(None).await.unwrap();
+        assert_eq!(claim_reads(&s, from), 1);
+        assert_eq!(pins_told(&report.events), times, "{:?}", report.events);
     }
 }
 

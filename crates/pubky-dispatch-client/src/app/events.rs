@@ -1251,7 +1251,11 @@ pub enum AppEvent {
         claim_key: [u8; 32],
     },
     /// The deadline a claim pinned differs from the one the app computes for its
-    /// obligation: an early pin, or "none" beside a deadline (Dispatch wire 6.8).
+    /// obligation: an early pin, or "none" beside a deadline (Dispatch wire 6.8). Raised when
+    /// a read finds the claim gone once the service may have deleted it, and not again at the
+    /// next such reads until the app holds a newer view of the claim; and when the app then
+    /// sets another deadline ([`super::App::set_obligation_deadline`]) that the pin differs
+    /// from.
     ClaimPinDiffers {
         /// The claim key.
         claim_key: [u8; 32],

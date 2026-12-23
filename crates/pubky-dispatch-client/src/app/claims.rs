@@ -194,6 +194,10 @@ pub(crate) struct KeptClaim {
     unresolved_at_ms: Option<u64>,
     /// The deadline the app computes itself.
     own_deadline: ObligationDeadline,
+    /// Whether a read found the claim of this view gone once the service may have deleted it:
+    /// [`AppEvent::ClaimPinDiffers`] isn't raised again at each such read.
+    #[serde(default)]
+    deleted: bool,
 }
 
 impl KeptClaim {
@@ -347,7 +351,8 @@ pub struct ClaimDoubt {
     /// An entry by an app the own `identity.json` lists as removed, after its
     /// `distrust_from`.
     pub after_distrust: bool,
-    /// The pinned deadline is earlier than the app's own (Dispatch wire 6.8).
+    /// The pinned deadline is earlier than the app's own, or the app computes none (Dispatch
+    /// wire 6.8).
     pub early_pin: bool,
 }
 
@@ -370,6 +375,17 @@ fn pin_of(view: &ClaimView) -> Option<Option<u64>> {
         None
     } else {
         Some(view.deadline)
+    }
+}
+
+/// Whether the pin differs from the app's own deadline: early, later, or "none" beside a
+/// deadline (Dispatch wire 6.8).
+fn pin_differs(view: &ClaimView, own: ObligationDeadline) -> bool {
+    match (pin_of(view), own) {
+        (Some(Some(pinned)), ObligationDeadline::At(own)) => pinned != own,
+        (Some(Some(_)), ObligationDeadline::NoDeadline) => true,
+        (Some(None), ObligationDeadline::At(_)) => true,
+        _ => false,
     }
 }
 
@@ -472,7 +488,8 @@ impl App {
     }
 
     /// Set the deadline the app computes itself for the obligation of `claim_key` (Dispatch
-    /// wire 6.8).
+    /// wire 6.8). For a claim a read found deleted, raises [`AppEvent::ClaimPinDiffers`] when
+    /// the pin differs from the new deadline.
     ///
     /// # Errors
     ///
@@ -487,10 +504,20 @@ impl App {
             let Some(mut kept) = self.kept_claim(claim_key).await? else {
                 return Ok(());
             };
+            // The read that found the claim gone judged its pin beside the earlier one.
+            let differs = kept.deleted
+                && deadline != kept.own_deadline
+                && kept.view().is_ok_and(|view| pin_differs(&view, deadline));
             kept.own_deadline = deadline;
             let mut tx = self.tx()?;
             tx.put(&claim_key_of(claim_key), &kept)?;
-            self.commit(tx).await
+            self.commit(tx).await?;
+            if differs {
+                self.events.push(AppEvent::ClaimPinDiffers {
+                    claim_key: *claim_key,
+                });
+            }
+            Ok(())
         })
         .await
     }
@@ -767,6 +794,7 @@ impl App {
             observed_at_ms: None,
             unresolved_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
+            deleted: false,
         });
         let held_view = kept.view();
         let held_settled = held_view
@@ -780,6 +808,7 @@ impl App {
         let preserve_settled = held_settled && read.view.status != ClaimStatus::Settled;
         if !preserve_settled && read.view.step >= step_held {
             kept.view = read.view.to_value();
+            kept.deleted = false;
             if !finished_or_failed(&read.view) {
                 kept.unresolved_at_ms = Some(self.service_now());
             }
@@ -1029,7 +1058,7 @@ impl App {
         &mut self,
         claim_key: &[u8; 32],
     ) -> Result<Option<ClaimEvidence>, AppError> {
-        let Some(kept) = self.kept_claim(claim_key).await? else {
+        let Some(mut kept) = self.kept_claim(claim_key).await? else {
             return Ok(None);
         };
         let Ok(view) = kept.view() else {
@@ -1056,18 +1085,17 @@ impl App {
                 })
                 .await);
         }
-        let differs = match (pin, kept.own_deadline) {
-            (Some(Some(pinned)), ObligationDeadline::At(own)) => pinned != own,
-            (Some(Some(_)), ObligationDeadline::NoDeadline) => true,
-            (Some(None), ObligationDeadline::At(_)) => true,
-            _ => false,
-        };
-        // Not for an unresolved view, whose claim is read again after every stub: its pin
-        // shows in [`Self::claim_doubt`].
-        if differs && resolved {
-            self.events.push(AppEvent::ClaimPinDiffers {
-                claim_key: *claim_key,
-            });
+        // Once: a claim held unresolved is read again after every stub.
+        if !kept.deleted {
+            kept.deleted = true;
+            let mut tx = self.tx()?;
+            tx.put(&claim_key_of(claim_key), &kept)?;
+            self.commit(tx).await?;
+            if pin_differs(&view, kept.own_deadline) {
+                self.events.push(AppEvent::ClaimPinDiffers {
+                    claim_key: *claim_key,
+                });
+            }
         }
         self.claim_evidence(claim_key).await
     }
@@ -1174,12 +1202,11 @@ impl App {
                 doubt.after_distrust = true;
             }
         }
-        if let (Some(Some(pinned)), ObligationDeadline::At(own)) =
-            (pin_of(&view), kept.own_deadline)
-            && pinned < own
-        {
-            doubt.early_pin = true;
-        }
+        doubt.early_pin = match (pin_of(&view), kept.own_deadline) {
+            (Some(Some(pinned)), ObligationDeadline::At(own)) => pinned < own,
+            (Some(Some(_)), ObligationDeadline::NoDeadline) => true,
+            _ => false,
+        };
         Ok(Some(doubt))
     }
 
@@ -1332,6 +1359,7 @@ impl App {
             observed_at_ms: None,
             unresolved_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
+            deleted: false,
         });
         let held = (kept.view.clone(), kept.settled_proof.clone());
         let held_view = kept.view();
@@ -1345,6 +1373,7 @@ impl App {
         let preserve_settled = held_settled && view.status != ClaimStatus::Settled;
         if !preserve_settled && view.step >= held_step {
             kept.view = view.to_value();
+            kept.deleted = false;
         }
         if view.status == ClaimStatus::Settled {
             kept.settled_proof = Some(proof.signed().clone());
@@ -1462,8 +1491,9 @@ mod tests {
     }
 
     #[test]
-    fn test_claims_kept_without_the_last_unresolved_read_loads() {
-        // The first read without entries still counts while the view is unresolved.
+    fn test_claims_kept_without_the_later_members_loads() {
+        // A row without `unresolved_at_ms` and `deleted` reads as one that never set them, and
+        // its first read without entries still counts while the view is unresolved.
         let kept = KeptClaim {
             view: view(None, ClaimStatus::Attempting, Outcome::Open).to_value(),
             settled_proof: None,
@@ -1471,10 +1501,12 @@ mod tests {
             observed_at_ms: Some(2 * DAY),
             unresolved_at_ms: None,
             own_deadline: ObligationDeadline::At(DAY),
+            deleted: false,
         };
         let mut stored = serde_json::to_value(&kept).unwrap();
         let members = stored.as_object_mut().unwrap();
         assert!(members.remove("unresolved_at_ms").is_some());
+        assert!(members.remove("deleted").is_some());
         let read = serde_json::from_value::<KeptClaim>(stored).unwrap();
         assert_eq!(read, kept);
         assert_eq!(read.last_entry_from_ms(false), Some(2 * DAY));
