@@ -1101,6 +1101,7 @@ impl Signer {
             state: SignerState::new(identity, install),
             flow: None,
             unsure: false,
+            restores_next: false,
             left: super::RunDue::default(),
             run: std::sync::Arc::default(),
         })

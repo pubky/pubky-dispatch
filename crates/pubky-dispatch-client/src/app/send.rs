@@ -4463,6 +4463,7 @@ mod tests {
                 current: Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             })
         };
         assert!(matches!(
@@ -4512,6 +4513,7 @@ mod tests {
                 current: Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             })
         };
         assert!(code_refused(true, &dispatch(ErrorCode::NotAdmitted)));
@@ -4548,6 +4550,7 @@ mod tests {
                 current: Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             })
         };
         let connect = AppError::Transport(crate::error::TransportError::Connect(long.clone()));

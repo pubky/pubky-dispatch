@@ -207,6 +207,7 @@ mod hosts {
                 current: Default::default(),
                 known_version: None,
                 retry_after: Some(37),
+                head_present: false,
             }
             .into(),
             BodyUnread => ClientError::BodyUnread {

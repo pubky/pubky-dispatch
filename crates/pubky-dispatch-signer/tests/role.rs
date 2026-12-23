@@ -10,18 +10,23 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use pubky_dispatch_client::StoreError;
+use pubky_dispatch_client::clock::Clock as _;
 use pubky_dispatch_client::store::{MemoryStore, StateStore, WriteBatch};
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router};
 use pubky_dispatch_client::transport::MockTransport;
+use pubky_dispatch_client::{ClientError, StoreError, TransportError};
+use pubky_dispatch_core::chain::{ChainTip, SignedHead};
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{
     AppCert, IDENTITY_PATH, IdentityDoc, Inbox, SIGNER_BACKUP_PATH, app_record_path,
 };
+use pubky_dispatch_core::time::rfc3339;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
-    Alert, CertChange, KeyRecoveryStop, ReceivingApp, Refusal, RestoredSigner, Signer, SignerEnv,
-    SignerError, SignerStatus, UserAction, UserConfirmed,
+    Alert, CertChange, KeyRecoveryConfirmed, KeyRecoveryStop, ReceivingApp, Refusal,
+    RestoredSigner, Signer, SignerEnv, SignerError, SignerStatus, UserAction, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -71,6 +76,120 @@ fn copy_of(world: &World, store: &Arc<MemoryStore>) -> Arc<MemoryStore> {
     }
     copy.commit(batch).unwrap();
     copy
+}
+
+/// How a service lost the account for good: it keeps the mark and answers a permanent notice,
+/// or hosts nothing of the identity any more.
+#[derive(Clone, Copy, Debug)]
+enum Gone {
+    Notice,
+    NotHosted,
+}
+
+const GONE: [Gone; 2] = [Gone::Notice, Gone::NotHosted];
+
+impl Gone {
+    /// The service loses the account, and a second passes.
+    async fn lose(self, world: &World) {
+        let (created, doc) = (world.dispatch.created(), world.dispatch.identity_doc());
+        match self {
+            Self::Notice => {
+                world.dispatch.lose_account();
+                world
+                    .dispatch
+                    .retire(doc.as_ref().map_or(1, IdentityDoc::generation));
+            }
+            Self::NotHosted => world
+                .signer_client(Some(created))
+                .erase(Some(created), doc.as_ref().map(IdentityDoc::hash))
+                .await
+                .unwrap(),
+        }
+        world.clock.advance_ms(1_000);
+    }
+}
+
+/// The service loses the account for good, and another install that holds the identity key
+/// starts it again there, in a store of its own. Returns that store and its signer ID.
+async fn started_again(world: &World, gone: Gone) -> (Arc<MemoryStore>, [u8; 16]) {
+    let created = world.dispatch.created();
+    gone.lose(world).await;
+    let store = empty();
+    let env = || world.env(store.clone());
+    let survey = Signer::survey_provider_loss_with_key(env(), world.keyring(), DISPATCH_ORIGIN);
+    let shown = KeyRecoveryConfirmed::shown_and_confirmed(&survey.await.unwrap(), &[]);
+    let signer = Signer::declare_provider_loss_with_key(env(), world.keyring(), shown)
+        .await
+        .unwrap();
+    assert!(world.dispatch.created() > created, "{gone:?}");
+    let held = world.dispatch.identity_doc().unwrap();
+    assert_eq!(held.body().signer, signer.install_id());
+    drop(signer);
+    (store, held.body().signer)
+}
+
+/// The env of `store` where the service answers `times` requests that name an account,
+/// after the first `after`, with `code` and `current`, signed with its key, and with a head
+/// only for `headed`.
+fn env_refusing(
+    world: &World,
+    store: Arc<dyn StateStore>,
+    (after, times): (usize, usize),
+    (code, current): (ErrorCode, Value),
+    headed: bool,
+) -> SignerEnv {
+    use pubky_dispatch_client::client::SentRequest;
+    use pubky_dispatch_client::transport::{Header, Response};
+    use pubky_dispatch_core::http::{ResponseParts, header, sign_response};
+
+    let dispatch = world.dispatch.clone();
+    let clock = world.clock.clone();
+    let service = IdentityKey::from_secret(SERVICE_SECRET);
+    let tip = ChainTip {
+        generation: 1,
+        seq: 1,
+        chain_hash: [3; 32],
+    };
+    let head = SignedHead::sign(&service, &world.key.public(), &tip).to_header();
+    let asked = Mutex::new(0);
+    let mut env = world.env(store);
+    env.transport = Arc::new(MockTransport::with_handler(move |request| {
+        let named = usize::from(request.header(header::CREATED).is_some());
+        let before = {
+            let mut asked = asked.lock().unwrap();
+            *asked += named;
+            *asked - named
+        };
+        if named == 0 || before < after || before - after >= times {
+            return dispatch.handle(request);
+        }
+        let body = serde_json::json!({ "code": code.as_str(), "message": "m", "current": current });
+        let body = serde_json::to_vec(&body).unwrap();
+        let server_time = rfc3339(clock.now_ms());
+        let signature = sign_response(
+            &service,
+            &ResponseParts {
+                status: code.status(),
+                request: SentRequest::of(request).received(true),
+                server_time: &server_time,
+                head: headed.then_some(head.as_str()),
+                body: &body,
+            },
+        );
+        let mut headers = vec![
+            Header::new(header::SERVER_TIME, &server_time),
+            Header::new(header::SERVICE_SIGNATURE, &b64(&signature)),
+        ];
+        if headed {
+            headers.push(Header::new(header::HEAD, &head));
+        }
+        Ok(Response {
+            status: code.status(),
+            headers,
+            body,
+        })
+    }));
+    env
 }
 
 fn remove(world: &World, path: &str) {
@@ -1701,5 +1820,601 @@ async fn test_role_two_copies_of_one_install_take_no_turns() {
         let mut signing = Call::Own(first_id).on(world, first).await.unwrap();
         assert_eq!(signing.signer.install_id(), first_id, "{backup}");
         case.signs_with_kept(&mut signing).await;
+    }
+}
+
+#[tokio::test]
+async fn test_role_account_started_again_elsewhere_is_taken_over() {
+    // The account these records name is gone, and another install started it again: this one
+    // never goes on by itself and changes nothing, and signs once the user takes over, with
+    // the other's backup or without any it can use. The other then finds it named.
+    for gone in GONE {
+        for backup in ["current", "missing", "unreadable", "stale"] {
+            let label = format!("{gone:?}, {backup}");
+            let case = Enrolled::new().await;
+            let world = &case.world;
+            let (other_store, other) = started_again(world, gone).await;
+            if backup != "current" {
+                case.lose_backup(backup);
+            }
+            let (held, records) = (case.held(), snapshot(world, &case.store));
+            let sent = world.transport.requests().len();
+            for _ in 0..2 {
+                let refused = Call::Own(case.install).on(world, &case.store).await;
+                assert_eq!(refused.unwrap_err(), not_named(other), "{label}");
+            }
+            assert_eq!(snapshot(world, &case.store), records, "{label}");
+            assert_eq!(case.held(), held, "{label}");
+            for (method, path) in [("POST", "/enroll"), ("PUT", "/identity"), ("POST", "/ops")] {
+                world.assert_request_attempts(sent, method, path, 0);
+            }
+
+            let mut taken = Call::TakeOver.on(world, &case.store).await.expect(&label);
+            let install = taken.signer.install_id();
+            assert_ne!(install, other, "{label}");
+            assert_eq!(world.published().unwrap().body().signer, install, "{label}");
+            assert_eq!(taken.cut_off, Vec::<[u8; 16]>::new(), "{label}");
+            let managed = |alert: &Alert| matches!(alert, Alert::ManagedByOtherInstall { .. });
+            assert!(!taken.signer.alerts().iter().any(managed), "{label}");
+            case.signs_with_kept(&mut taken).await;
+            drop(taken);
+            case.is_not_named(&other_store, other, install).await;
+        }
+    }
+}
+
+/// What this install's records hold when the account they name is lost.
+const HELD: [&str; 5] = [
+    "a version not sent",
+    "a version not answered",
+    "a renewal",
+    "a key recovery",
+    "a provider loss",
+];
+
+impl Enrolled {
+    /// A store of this install stopped part way through `held`.
+    async fn stopped_in(&self, held: &str) -> Arc<MemoryStore> {
+        let world = &self.world;
+        let unsent = |path: &str| Fault::Unreachable {
+            path: path.into(),
+            after: 0,
+        };
+        if held == "a key recovery" {
+            let (store, backup) = (empty(), world.homeserver.file(SIGNER_BACKUP_PATH).unwrap());
+            self.lose_backup("missing");
+            world.dispatch.fail_next(unsent("/enroll"));
+            Call::Own(self.install).on(world, &store).await.unwrap_err();
+            world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+            return store;
+        }
+        if held == "a provider loss" {
+            Gone::Notice.lose(world).await;
+        }
+        let env = world.env(self.store.clone());
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        let stopped = match held {
+            "a version not sent" => {
+                world.dispatch.fail_next(unsent("/identity"));
+                signer.set_record_max_age(Some(60)).await
+            }
+            "a version not answered" => {
+                world.dispatch.fail_next(Fault::LoseAnswer {
+                    path: "/identity".into(),
+                });
+                signer.set_record_max_age(Some(60)).await
+            }
+            "a renewal" => {
+                world.dispatch.fail_next(unsent("/ops"));
+                let change = CertChange {
+                    scopes: None,
+                    expires_at: Some(START_MS + 400 * 86_400_000),
+                };
+                signer.renew(self.kept, change).await
+            }
+            _ => {
+                world.dispatch.fail_next(unsent("/identity"));
+                let confirmed = UserConfirmed::shown_and_confirmed();
+                signer
+                    .declare_provider_loss(DISPATCH_ORIGIN, confirmed)
+                    .await
+            }
+        };
+        assert!(
+            matches!(stopped, Err(SignerError::Dispatch(_))),
+            "{held}: {stopped:?}"
+        );
+        self.store.clone()
+    }
+}
+
+#[tokio::test]
+async fn test_role_account_started_again_replaces_what_the_records_still_held() {
+    // Nothing the records still had to do for the account that is gone holds the take-over
+    // back, or is dropped before the restore replaces it.
+    for gone in GONE {
+        for held in HELD {
+            let label = format!("{gone:?}, {held}");
+            let case = Enrolled::new().await;
+            let world = &case.world;
+            let store = case.stopped_in(held).await;
+            let (other_store, other) = started_again(world, gone).await;
+            let own = || Call::Own(case.install).on(world, &store);
+            if held == "a key recovery" {
+                // It ends by itself at an account that is gone, and says so.
+                let ended = Refusal::KeyRecovery(KeyRecoveryStop::NotServing);
+                assert_eq!(own().await.unwrap_err(), ended.into(), "{label}");
+            }
+            let (at_service, records) = (case.held(), snapshot(world, &store));
+            let sent = world.sent_docs().len();
+            assert_eq!(own().await.unwrap_err(), not_named(other), "{label}");
+            // A provider loss in progress is no signer's to go on with once a copy names
+            // another install, which its records then say.
+            if held != "a provider loss" {
+                assert_eq!(snapshot(world, &store), records, "{label}");
+            }
+            assert_eq!(case.held(), at_service, "{label}");
+            // A version signed before is sent again, and no other.
+            let resent = &world.sent_docs()[sent..];
+            let signers = resent.iter().map(|doc| doc.body().signer);
+            assert_eq!(
+                signers.filter(|id| *id != case.install).count(),
+                0,
+                "{label}"
+            );
+
+            let mut taken = Call::TakeOver.on(world, &store).await.expect(&label);
+            let install = taken.signer.install_id();
+            assert_eq!(world.published().unwrap().body().signer, install, "{label}");
+            case.signs_with_kept(&mut taken).await;
+            drop(taken);
+            case.is_not_named(&other_store, other, install).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_account_started_again_leaves_an_alarm_to_the_user() {
+    // An alarm in the records is shown and cleared first, as anywhere else. Then the call goes
+    // through, also with the version its clearing owes the account that is gone.
+    for gone in GONE {
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        let doc = case.held().0;
+        let mut body = doc.body().clone();
+        body.record_max_age = Some(77);
+        let forged = IdentityDoc::sign(&world.key, body).unwrap();
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(forged.signed()).unwrap());
+        let open = || Signer::open(world.env(case.store.clone()), world.keyring());
+        let mut signer = open().await.unwrap();
+        let alarm = match signer.set_record_max_age(Some(60)).await {
+            Err(SignerError::Alarm(alarm)) => alarm,
+            other => panic!("{other:?}"),
+        };
+        drop(signer);
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(doc.signed()).unwrap());
+        let (_, other) = started_again(world, gone).await;
+        let records = snapshot(world, &case.store);
+        for call in [Call::Own(case.install), Call::TakeOver] {
+            let held = call.on(world, &case.store).await.unwrap_err();
+            assert_eq!(held, SignerError::Alarm(alarm.clone()), "{gone:?}");
+            assert_eq!(snapshot(world, &case.store), records, "{gone:?}");
+        }
+        let mut signer = open().await.unwrap();
+        let shown = occurrence(&signer, &alarm);
+        let cleared = signer.clear_alert(&shown).await;
+        assert_eq!(cleared.unwrap_err(), not_named(other), "{gone:?}");
+        drop(signer);
+        let mut taken = Call::TakeOver.on(world, &case.store).await.unwrap();
+        case.signs_with_kept(&mut taken).await;
+    }
+}
+
+#[tokio::test]
+async fn test_role_account_started_again_by_its_own_install_goes_on() {
+    // This install started the account again itself, and its records were then put back from
+    // before that: the newest version names it, so it goes on without the user.
+    for gone in GONE {
+        for own in [true, false] {
+            let label = format!("{gone:?}, own {own}");
+            let case = Enrolled::new().await;
+            let world = &case.world;
+            let earlier = copy_of(world, &case.store);
+            gone.lose(world).await;
+            let env = world.env(case.store.clone());
+            let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+            signer
+                .declare_provider_loss(DISPATCH_ORIGIN, UserConfirmed::shown_and_confirmed())
+                .await
+                .unwrap();
+            assert_eq!(signer.install_id(), case.install, "{label}");
+            drop(signer);
+            let mut restored = case.call(own).on(world, &earlier).await.expect(&label);
+            assert_eq!(restored.cut_off, Vec::<[u8; 16]>::new(), "{label}");
+            case.signs_with_kept(&mut restored).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_other_conflicts_change_nothing() {
+    // Only the exact answer of a service that holds another account has the call restore. Any
+    // other one is the error, after that one request, with everything as it was.
+    let created = |at: u64| serde_json::json!({ "created": rfc3339(at) });
+    let exact = created(START_MS + 1_000);
+    let with_member = serde_json::json!({ "created": rfc3339(START_MS), "generation": 2 });
+    let no_time = serde_json::json!({ "created": "2026-01-01T00:00:01Z" });
+    let answers = [
+        ("a head", ErrorCode::Conflict, exact.clone()),
+        ("another member", ErrorCode::Conflict, with_member),
+        ("no valid time", ErrorCode::Conflict, no_time),
+        ("nothing", ErrorCode::Conflict, Value::Null),
+        ("another code", ErrorCode::StaleIdentity, exact),
+    ];
+    for (what, code, current) in answers {
+        for own in [true, false] {
+            let label = format!("{what}, own {own}");
+            let case = Enrolled::new().await;
+            let world = &case.world;
+            started_again(world, Gone::Notice).await;
+            let (held, records) = (case.held(), snapshot(world, &case.store));
+            let answer = (code, current.clone());
+            let env = env_refusing(world, case.store.clone(), (0, 1), answer, what == "a head");
+            let sent = world.transport.requests().len();
+            let refused = case.call(own).with(world, env).await.unwrap_err();
+            let SignerError::Dispatch(ClientError::Dispatch {
+                code: answered,
+                current: shown,
+                ..
+            }) = refused
+            else {
+                panic!("{label}: {refused:?}");
+            };
+            assert_eq!((answered, shown), (code, current.clone()), "{label}");
+            assert_eq!(world.transport.requests().len(), sent, "{label}");
+            assert_eq!(snapshot(world, &case.store), records, "{label}");
+            assert_eq!(case.held(), held, "{label}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_service_that_lies_about_the_account_takes_nothing() {
+    // The service still holds the account and says it holds a later one. While it says so,
+    // neither call changes anything; once it answers for the account, or where it said so once,
+    // the same call goes on with every app, over the version the records show.
+    for own in [true, false] {
+        for times in [1, usize::MAX] {
+            let label = format!("own {own}, {times} times");
+            let case = Enrolled::new().await;
+            let world = &case.world;
+            let (held, records) = (case.held(), snapshot(world, &case.store));
+            let later = serde_json::json!({ "created": rfc3339(START_MS + 1_000) });
+            let lie = (ErrorCode::Conflict, later);
+            let env = env_refusing(world, case.store.clone(), (0, times), lie, false);
+            let answered = case.call(own).with(world, env).await;
+            let mut restored = if times == 1 {
+                answered.expect(&label)
+            } else {
+                let not_serving = Refusal::KeyRecovery(KeyRecoveryStop::NotServing);
+                assert_eq!(answered.unwrap_err(), not_serving.into(), "{label}");
+                assert_eq!(snapshot(world, &case.store), records, "{label}");
+                assert_eq!(case.held(), held, "{label}");
+                case.call(own).on(world, &case.store).await.expect(&label)
+            };
+            assert_eq!(restored.cut_off, Vec::<[u8; 16]>::new(), "{label}");
+            let doc = restored.signer.identity_doc().unwrap().unwrap();
+            assert!(doc.version() >= held.0.version(), "{label}");
+            assert_eq!(doc.generation(), held.0.generation(), "{label}");
+            case.signs_with_kept(&mut restored).await;
+        }
+    }
+}
+
+/// The calls of an open signer that the user or the app makes.
+const ORDINARY: [&str; 5] = ["run", "policy", "approve", "remove", "renew"];
+
+/// One of [`ORDINARY`] on `signer`.
+async fn ordinary(case: &Enrolled, signer: &mut Signer, call: &str) -> Result<(), SignerError> {
+    match call {
+        "run" => signer.run_due().await.map(drop),
+        "policy" => signer.set_record_max_age(Some(60)).await.map(drop),
+        "approve" => {
+            let app = App::new(&["notes"], None, [13; 32]);
+            let review = signer.review(&app.request, &app.auth)?;
+            signer.approve(review).await.map(drop)
+        }
+        "remove" => {
+            let confirmed = UserConfirmed::shown_and_confirmed();
+            signer.revoke(case.kept, None, confirmed).await.map(drop)
+        }
+        _ => {
+            let change = CertChange {
+                scopes: None,
+                expires_at: Some(START_MS + 400 * 86_400_000),
+            };
+            signer.renew(case.kept, change).await.map(drop)
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_ordinary_calls_name_the_install_that_started_the_account_again() {
+    // An open signer whose account another install started again says which install signs, from
+    // what that one signed on the Homeserver: either copy is enough. The user then takes over.
+    for gone in GONE {
+        for call in ORDINARY {
+            for left in ["both", "the backup", "identity.json"] {
+                let label = format!("{gone:?}, {call}, {left}");
+                let case = Enrolled::new().await;
+                let world = &case.world;
+                let (_, other) = started_again(world, gone).await;
+                match left {
+                    "the backup" => remove(world, IDENTITY_PATH),
+                    "identity.json" => case.lose_backup("missing"),
+                    _ => {}
+                }
+                let sent = world.sent_docs().len();
+                let env = world.env(case.store.clone());
+                let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+                let refused = ordinary(&case, &mut signer, call).await.unwrap_err();
+                assert_eq!(refused, not_named(other), "{label}");
+                let status = SignerStatus::ManagedBy { install: other };
+                assert_eq!(signer.status(), status, "{label}");
+                let alert = Alert::ManagedByOtherInstall { install: other };
+                assert!(signer.alerts().contains(&alert), "{label}");
+                assert_eq!(world.sent_docs().len(), sent, "{label}");
+                drop(signer);
+                let mut taken = Call::TakeOver.on(world, &case.store).await.expect(&label);
+                if call != "remove" {
+                    case.signs_with_kept(&mut taken).await;
+                    continue;
+                }
+                // The removal the user asked for is kept, and carried out by the next run.
+                taken.signer.run_due().await.unwrap();
+                let doc = taken.signer.identity_doc().unwrap().unwrap();
+                assert!(doc.listed_cert(&case.kept).is_none(), "{label}");
+                signs_on(world, &mut taken.signer).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_ordinary_calls_keep_the_conflict_where_no_copy_shows_the_signer() {
+    // The Homeserver doesn't show the other install, or can't be read: the conflict stays the
+    // error, and changes nothing. The take-over goes through all the same.
+    for gone in GONE {
+        for shown in ["earlier copies", "no copies", "no answer"] {
+            let label = format!("{gone:?}, {shown}");
+            let case = Enrolled::new().await;
+            let world = &case.world;
+            let (_, published, backup) = case.held();
+            started_again(world, gone).await;
+            match shown {
+                "earlier copies" => {
+                    world.homeserver.set(IDENTITY_PATH, published.unwrap());
+                    world.homeserver.set(SIGNER_BACKUP_PATH, backup.unwrap());
+                }
+                "no copies" => {
+                    remove(world, IDENTITY_PATH);
+                    remove(world, SIGNER_BACKUP_PATH);
+                }
+                _ => {
+                    let path = Some(SIGNER_BACKUP_PATH.into());
+                    *world.homeserver.failing_read_path.lock().unwrap() = path;
+                }
+            }
+            let (held, records) = (case.held(), snapshot(world, &case.store));
+            let env = world.env(case.store.clone());
+            let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+            for call in ["run", "policy"] {
+                let refused = ordinary(&case, &mut signer, call).await.unwrap_err();
+                assert!(
+                    matches!(&refused, SignerError::Dispatch(error) if error.is_creation_conflict()),
+                    "{label}, {call}: {refused:?}"
+                );
+            }
+            drop(signer);
+            assert_eq!(snapshot(world, &case.store), records, "{label}");
+            assert_eq!(case.held(), held, "{label}");
+            *world.homeserver.failing_read_path.lock().unwrap() = None;
+            let mut taken = Call::TakeOver.on(world, &case.store).await.expect(&label);
+            case.signs_with_kept(&mut taken).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_stopped_take_over_of_an_account_started_again_is_finished() {
+    // Stopped at each store write, and with the answer of each request lost, the take-over is
+    // finished by the same call, as one install. The call an app makes by itself stays refused
+    // until then.
+    for gone in GONE {
+        for key_alone in [false, true] {
+            for lost in [false, true] {
+                let mut stops = 0;
+                for nth in 0.. {
+                    let label = format!("{gone:?}, key {key_alone}, lost {lost}, {nth}");
+                    let case = Enrolled::new().await;
+                    let world = &case.world;
+                    let (_, other) = started_again(world, gone).await;
+                    if key_alone {
+                        case.lose_backup("missing");
+                    }
+                    let store = FlakyStore::new(case.store.clone());
+                    let asked = Arc::new(Mutex::new(0));
+                    let mut env = world.env(store.clone());
+                    if lost {
+                        let (dispatch, asked) = (world.dispatch.clone(), asked.clone());
+                        env.transport = Arc::new(MockTransport::with_handler(move |request| {
+                            let answer = dispatch.handle(request);
+                            let mut asked = asked.lock().unwrap();
+                            *asked += 1;
+                            if *asked == nth + 1 {
+                                return Err(TransportError::Timeout);
+                            }
+                            answer
+                        }));
+                    } else {
+                        store.fail_after(Some(nth));
+                    }
+                    let first = Call::TakeOver.with(world, env).await;
+                    let finished = first.is_ok();
+                    let whole = finished && (!lost || *asked.lock().unwrap() <= nth);
+                    drop(first);
+                    store.fail_after(None);
+                    if !finished {
+                        stops += 1;
+                        let own = Call::Own(case.install).on(world, &case.store).await;
+                        if let Err(error) = &own {
+                            assert_eq!(*error, not_named(other), "{label}");
+                        }
+                        drop(own);
+                    }
+                    let mut taken = Call::TakeOver.on(world, &case.store).await.expect(&label);
+                    let install = taken.signer.install_id();
+                    let named = world.sent_docs();
+                    let named = named.iter().map(|doc| doc.body().signer);
+                    let ours: Vec<_> = named
+                        .filter(|signer| ![case.install, other].contains(signer))
+                        .collect();
+                    assert!(ours.iter().all(|signer| *signer == install), "{label}");
+                    case.signs_with_kept(&mut taken).await;
+                    if whole {
+                        break;
+                    }
+                }
+                assert!(stops > 1, "{gone:?}, key {key_alone}, lost {lost}: {stops}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_account_erased_and_set_up_anew_is_taken_over_past_the_records() {
+    // The account was erased with its files, and the identity set up from nothing: its version
+    // is below the one these records signed, which no restore over them goes back to (Dispatch
+    // wire 3.3 "Never back"). They change nothing, and the holder of the key signs on a store
+    // with no records, or from these with a provider loss declared with the key alone.
+    for empty_store in [true, false] {
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        Gone::NotHosted.lose(world).await;
+        remove(world, IDENTITY_PATH);
+        remove(world, SIGNER_BACKUP_PATH);
+        let (other, _) = world.enrolled().await;
+        let other_id = other.install_id();
+        drop(other);
+        let (held, records) = (case.held(), snapshot(world, &case.store));
+        for call in [Call::Own(case.install), Call::TakeOver] {
+            let refused = call.on(world, &case.store).await.unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    SignerError::Refused(Refusal::KeyRecovery(
+                        KeyRecoveryStop::ServiceBehind { .. }
+                    ))
+                ),
+                "{call:?}: {refused:?}"
+            );
+        }
+        assert_eq!(snapshot(world, &case.store), records);
+        assert_eq!(case.held(), held);
+        let mut signer = if empty_store {
+            let taken = Call::TakeOver.on(world, &empty()).await.unwrap();
+            taken.signer
+        } else {
+            let env = || world.env(case.store.clone());
+            let mut signer = Signer::open(env(), world.keyring()).await.unwrap();
+            let refused = signer.set_record_max_age(Some(60)).await.unwrap_err();
+            assert_eq!(refused, not_named(other_id));
+            drop(signer);
+            let keyring = world.keyring();
+            let shown = Signer::survey_provider_loss_with_key(env(), keyring, DISPATCH_ORIGIN);
+            let shown = KeyRecoveryConfirmed::shown_and_confirmed(&shown.await.unwrap(), &[]);
+            let declared =
+                Signer::declare_provider_loss_with_key(env(), world.keyring(), shown).await;
+            declared.unwrap()
+        };
+        assert_ne!(signer.install_id(), other_id);
+        signs_on(world, &mut signer).await;
+    }
+}
+
+#[tokio::test]
+async fn test_role_service_that_lies_part_way_leaves_the_take_over_to_be_finished() {
+    // The service says once that it holds a later account, at each request of the take-over in
+    // turn, those after the restore's own commit included. The backup there still names the
+    // install restored from, which isn't another install taking over: the same call finishes.
+    let mut stopped = 0;
+    for after in 0..12 {
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        let store = empty();
+        let later = serde_json::json!({ "created": rfc3339(START_MS + 1_000) });
+        let lie = (ErrorCode::Conflict, later);
+        let env = env_refusing(world, store.clone(), (after, 1), lie, false);
+        match Call::TakeOver.with(world, env).await {
+            Ok(_) => {}
+            Err(SignerError::Dispatch(error)) if error.is_creation_conflict() => stopped += 1,
+            Err(error) => panic!("{after}: {error:?}"),
+        }
+        let mut taken = Call::TakeOver.on(world, &store).await.unwrap();
+        assert_eq!(taken.cut_off, Vec::<[u8; 16]>::new(), "{after}");
+        let install = taken.signer.install_id();
+        let signers = world.sent_docs();
+        let signers = signers.iter().map(|doc| doc.body().signer);
+        let ours: Vec<_> = signers.filter(|id| *id != case.install).collect();
+        assert!(ours.iter().all(|id| *id == install), "{after}");
+        case.signs_with_kept(&mut taken).await;
+    }
+    assert!(stopped > 0);
+}
+
+#[tokio::test]
+async fn test_role_account_started_again_ends_an_erasure_but_no_hand_over() {
+    // Records that hold an erasure or a hand-over are left to its own calls. The erasure's ends
+    // it once it meets the other install's account, which it never erases. The hand-over's
+    // proves nothing there, so the holder of the key signs on a store with no records.
+    for gone in GONE {
+        for operation in [
+            Operation::Erasure,
+            Operation::UnansweredErasure,
+            Operation::HandOver,
+        ] {
+            let label = format!("{gone:?}, {operation:?}");
+            let pending = Pending::new(operation, false).await;
+            let (world, store) = (&pending.world, &pending.store);
+            let (_, other) = started_again(world, gone).await;
+            let records = snapshot(world, store);
+            for call in [Call::Own(pending.install), Call::TakeOver] {
+                let refused = call.on(world, store).await.unwrap_err();
+                assert!(matches!(refused, SignerError::Refused(_)), "{label}");
+            }
+            assert_eq!(snapshot(world, store), records, "{label}");
+            let ended = pending.end(operation).await.expect(&label);
+            let mut taken = if operation == Operation::HandOver {
+                assert!(
+                    matches!(&ended, SignerError::Dispatch(error) if error.is_creation_conflict()),
+                    "{label}: {ended:?}"
+                );
+                assert_eq!(snapshot(world, store), records, "{label}");
+                let refused = Call::TakeOver.on(world, store).await.unwrap_err();
+                assert!(
+                    matches!(refused, SignerError::Refused(Refusal::HandingOver { .. })),
+                    "{label}: {refused:?}"
+                );
+                Call::TakeOver.on(world, &empty()).await.unwrap()
+            } else {
+                assert_eq!(ended, not_named(other), "{label}");
+                Call::TakeOver.on(world, store).await.unwrap()
+            };
+            signs_on(world, &mut taken.signer).await;
+        }
     }
 }

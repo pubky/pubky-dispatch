@@ -435,7 +435,7 @@ fn check_response_with_head(
     };
     if !body_read {
         // Only the answers a service may give before it reads the body (Dispatch wire 7.1).
-        return match parse_error(status, &response.body) {
+        return match parse_error(status, &response.body, head.is_some()) {
             ClientError::Dispatch {
                 code: code @ (ErrorCode::TooLarge | ErrorCode::RateLimited | ErrorCode::NotFound),
                 retry_after,
@@ -456,7 +456,7 @@ fn check_response_with_head(
     })?;
     if !(200..300).contains(&status) {
         return Err(CallError {
-            error: parse_error(status, &response.body),
+            error: parse_error(status, &response.body, head.is_some()),
             head: head.map(Box::new),
         });
     }
@@ -480,8 +480,8 @@ pub(crate) fn verify_head(
 
 /// Read a checked error body: `{ "code", "message", "current", "known_version",
 /// "retry_after" }` (Dispatch wire 7.1, 7.6). The code must be one the wire format defines,
-/// with the status it fixes.
-pub(crate) fn parse_error(status: u16, body: &[u8]) -> ClientError {
+/// with the status it fixes. `head_present` is whether the answer carried a head.
+pub(crate) fn parse_error(status: u16, body: &[u8], head_present: bool) -> ClientError {
     let invalid =
         |why: &str| ClientError::InvalidResponse(format!("Dispatch wire 7.6: an error body {why}"));
     let Ok(value) = pubky_dispatch_core::json::parse_json::<Value>(body) else {
@@ -506,6 +506,7 @@ pub(crate) fn parse_error(status: u16, body: &[u8]) -> ClientError {
         current: value.get("current").cloned().unwrap_or(Value::Null),
         known_version: value.get("known_version").and_then(Value::as_u64),
         retry_after: value.get("retry_after").and_then(Value::as_u64),
+        head_present,
     }
 }
 

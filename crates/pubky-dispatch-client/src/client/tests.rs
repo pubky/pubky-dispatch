@@ -745,6 +745,7 @@ async fn test_error_bodies_parse_for_every_code() {
             current,
             known_version,
             retry_after,
+            head_present: false,
         } = &error
         else {
             panic!("{code}: {error:?}");
@@ -2959,13 +2960,9 @@ async fn test_creation_conflict_preserves_time_evidence() {
             client.send(request()).await.unwrap();
             let prior = client.latest_compared_time().unwrap();
             assert_eq!(prior, NOW);
-            assert!(matches!(
-                client.send(request()).await,
-                Err(ClientError::Dispatch {
-                    code: ErrorCode::Conflict,
-                    ..
-                })
-            ));
+            let refused = client.send(request()).await.unwrap_err();
+            assert_eq!(refused.code(), Some(ErrorCode::Conflict));
+            assert_eq!(refused.is_creation_conflict(), excluded, "{refused:?}");
             assert_eq!(client.latest_compared_time(), (!excluded).then_some(time));
             assert_eq!(
                 client.compared_times().map(|t| t.highest),
@@ -3033,13 +3030,9 @@ async fn test_creation_conflict_requires_absent_raw_head() {
         client.send(request()).await.unwrap();
         let result = client.send(request()).await;
         if valid {
-            assert!(matches!(
-                result,
-                Err(ClientError::Dispatch {
-                    code: ErrorCode::Conflict,
-                    ..
-                })
-            ));
+            let refused = result.unwrap_err();
+            assert_eq!(refused.code(), Some(ErrorCode::Conflict));
+            assert!(!refused.is_creation_conflict());
             assert_eq!(client.latest_compared_time(), Some(NOW + 600_000));
             assert_eq!(client.latest_server_time(), Some(NOW + 600_000));
             assert_eq!(client.last_server_time(), Some(NOW + 600_000));
