@@ -15,9 +15,10 @@ use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 
 use axum::http::HeaderMap;
 use pubky_dispatch::{
+    admin::ReadinessCheck,
     http::{DispatchRequest, DispatchResponse, Handler, Refusal, route::route},
     limits::Limits,
-    marks::{AccountMark, MarkRead, MarkStore},
+    marks::{AccountMark, MarkRead, MarkStore, MarkStoreReadiness},
     service::Service,
     store::{LockFreshness, LockTiming},
 };
@@ -2031,5 +2032,212 @@ async fn test_marks_unrelated_erasure_loss_leaves_account_serving() {
         replay.marks.erasures().await.is_err(),
         "aggregate checks every record"
     );
+    replay.db.drop_database().await.expect("drop");
+}
+
+/// Whether the readiness check of the mark store passes.
+async fn marks_ready(marks: &MarkStore) -> bool {
+    MarkStoreReadiness(marks.clone()).check().await.is_ok()
+}
+
+/// The names in `accounts/`, sorted.
+fn accounts_entries(replay: &Replay) -> Vec<String> {
+    let mut entries: Vec<String> = std::fs::read_dir(replay.key_dir().join("accounts"))
+        .expect("accounts/")
+        .map(|entry| entry.expect("entry").file_name())
+        .map(|name| name.into_string().expect("a name"))
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// Put an `accounts/` holding `holds`, in this order, in place of the store; a name ending in
+/// `/` is a directory.
+fn replace_accounts(replay: &Replay, holds: &[&str]) {
+    let accounts = replay.key_dir().join("accounts");
+    std::fs::remove_dir_all(&accounts).expect("remove the store");
+    std::fs::create_dir(&accounts).expect("accounts/");
+    for name in holds {
+        match name.strip_suffix('/') {
+            Some(dir) => std::fs::create_dir(accounts.join(dir)),
+            None => std::fs::write(accounts.join(name), b"x"),
+        }
+        .expect("an entry");
+    }
+}
+
+/// A service started on `replay`'s database and key store, as a new process starts: whether
+/// its mark store then reads.
+async fn marks_ready_after_a_start(replay: &Replay) -> bool {
+    let marks = MarkStore::open(replay.key_dir()).expect("mark store");
+    marks_ready_after_starting_with(replay, marks).await
+}
+
+/// As [`marks_ready_after_a_start`], with the mark store the process opened.
+async fn marks_ready_after_starting_with(replay: &Replay, marks: MarkStore) -> bool {
+    let service = Box::pin(Service::start(
+        ORIGIN.into(),
+        replay.db.store().clone(),
+        replay.keys.clone(),
+        marks.clone(),
+        replay.time.clone(),
+        Limits::default(),
+    ))
+    .await
+    .expect("start");
+    let ready = marks_ready(&marks).await;
+    service.shutdown().await;
+    ready
+}
+
+#[tokio::test]
+async fn test_marks_readiness_follows_the_store_being_there() {
+    let Some(replay) = replay().await else {
+        return;
+    };
+    served(&replay).await;
+    assert!(marks_ready(&replay.marks).await, "the store is there");
+    let (accounts, away) = (
+        replay.key_dir().join("accounts"),
+        replay.key_dir().join("accounts-away"),
+    );
+    std::fs::rename(&accounts, &away).expect("unmount");
+    assert!(!marks_ready(&replay.marks).await, "no accounts/");
+    std::fs::create_dir(&accounts).expect("an empty mount point");
+    assert!(!marks_ready(&replay.marks).await, "an empty accounts/");
+    std::fs::remove_dir(&accounts).expect("remove");
+    std::fs::rename(&away, &accounts).expect("mount");
+    assert!(marks_ready(&replay.marks).await, "the store is back");
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_marks_start_makes_a_store_in_an_empty_accounts_directory() {
+    let Some(replay) = replay().await else {
+        return;
+    };
+    let layouts: [&[&str]; 3] = [
+        &[],
+        &["lost+found/"],
+        &["marks/", "retired/", ".store-id.0011223344556677.tmp"],
+    ];
+    for holds in layouts {
+        replace_accounts(&replay, holds);
+        assert!(marks_ready_after_a_start(&replay).await, "{holds:?}");
+        let entries = accounts_entries(&replay);
+        for name in [
+            "erasure-attempts",
+            "erasures",
+            "marks",
+            "retired",
+            "store-id",
+        ] {
+            assert!(
+                entries.iter().any(|entry| entry == name),
+                "{holds:?} {name}"
+            );
+        }
+    }
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_marks_start_makes_no_store_while_the_database_holds_an_account() {
+    let Some(replay) = replay().await else {
+        return;
+    };
+    served(&replay).await;
+    let layouts: [&[&str]; 2] = [&[], &["lost+found/"]];
+    for holds in layouts {
+        replace_accounts(&replay, holds);
+        assert!(!marks_ready_after_a_start(&replay).await, "{holds:?}");
+        assert_eq!(accounts_entries(&replay).len(), holds.len(), "{holds:?}");
+    }
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_marks_start_makes_no_store_while_an_erasure_is_unfinished() {
+    // Both rows outlive their account, and wait for what the store that is away holds.
+    let Some(replay) = replay().await else {
+        return;
+    };
+    let rows = [
+        (
+            "erasure_outcomes",
+            "INSERT INTO erasure_outcomes (identity, attempt, committed) \
+             VALUES ($1, 'attempt', true)",
+        ),
+        (
+            "erased_keys",
+            "INSERT INTO erased_keys (key_id, account_id, erased_at_ms) \
+             VALUES ('00112233445566778899aabbccddeeff', $1, 1)",
+        ),
+    ];
+    for (table, insert) in rows {
+        sql_on(&replay, &alice_id(), insert).await;
+        replace_accounts(&replay, &[]);
+        assert!(!marks_ready_after_a_start(&replay).await, "{table}");
+        assert_eq!(accounts_entries(&replay), Vec::<String>::new(), "{table}");
+        let delete = format!("DELETE FROM {table} WHERE $1 <> ''");
+        let kept = sql_on(&replay, &alice_id(), &delete).await;
+        assert_eq!(kept, 1, "{table} keeps its row");
+    }
+    assert!(
+        marks_ready_after_a_start(&replay).await,
+        "with neither, the store is made"
+    );
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_marks_start_makes_no_store_where_it_read_one() {
+    // The volume goes away between the store's opening and the start's passes.
+    let Some(replay) = replay().await else {
+        return;
+    };
+    let marks = MarkStore::open(replay.key_dir()).expect("mark store");
+    replace_accounts(&replay, &[]);
+    assert!(!marks_ready_after_starting_with(&replay, marks).await);
+    assert_eq!(accounts_entries(&replay), Vec::<String>::new());
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_marks_start_makes_no_store_when_the_database_cannot_say() {
+    let Some(replay) = replay().await else {
+        return;
+    };
+    sql(&replay, &["ALTER TABLE accounts RENAME TO accounts_away"]).await;
+    replace_accounts(&replay, &[]);
+    assert!(!marks_ready_after_a_start(&replay).await);
+    assert_eq!(accounts_entries(&replay), Vec::<String>::new());
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_marks_start_makes_no_store_beside_anything_else() {
+    let Some(replay) = replay().await else {
+        return;
+    };
+    let layouts: [&[&str]; 5] = [
+        &["notes"],
+        &["marks/", "marks/kept"],
+        &["marks"],
+        &["lost+found"],
+        &[".notes.tmp/"],
+    ];
+    let store_id = accounts_dir(&replay).join("store-id");
+    for holds in layouts {
+        replace_accounts(&replay, holds);
+        assert!(!marks_ready_after_a_start(&replay).await, "{holds:?}");
+        assert!(!store_id.exists(), "{holds:?}");
+    }
+    let elsewhere = replay.key_dir().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("a directory");
+    replace_accounts(&replay, &[]);
+    std::os::unix::fs::symlink(&elsewhere, accounts_dir(&replay).join("marks")).expect("link");
+    assert!(!marks_ready_after_a_start(&replay).await, "a linked marks");
+    assert!(!store_id.exists(), "a linked marks");
     replay.db.drop_database().await.expect("drop");
 }

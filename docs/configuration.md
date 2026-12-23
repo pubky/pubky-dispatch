@@ -42,7 +42,7 @@ The operator listener.
 It serves:
 
 - `GET /health/live`: `200` while the process runs.
-- `GET /health/ready`: `200` when every readiness check passes, `503` otherwise, with a JSON body `{ "ready", "checks", "trusted_time" }`. Without trusted time (`"trusted_time": false`) the service isn't ready: it refuses every API request with `503 unavailable` ([Without trusted time](#without-trusted-time)), and `pubky_dispatch_time_refusals_total` counts them.
+- `GET /health/ready`: `200` when every readiness check passes, `503` otherwise, with a JSON body `{ "ready", "checks", "trusted_time" }`. The checks are `database`, `keys` and `marks`; `marks` fails while the mark store can't be read, as when its volume isn't mounted ([Starting the mark store](#starting-the-mark-store)). Without trusted time (`"trusted_time": false`) the service isn't ready: it refuses every API request with `503 unavailable` ([Without trusted time](#without-trusted-time)), and `pubky_dispatch_time_refusals_total` counts them.
 - `GET /metrics`: metrics in the Prometheus text format.
 
 The listener isn't authenticated. Keep it on a private network.
@@ -313,7 +313,40 @@ The service keeps its state in two places, and they are backed up differently.
 - **Backing up and restoring the key store.** Its parts are treated differently, so that no restore can quietly undo a mark or an erasure. Restore with the service stopped, and only by merging, never by putting an older copy in place of the directory:
   - **The service keys** (`service-key` and `earlier/`): back them up, encrypted, after the first start and after each key change. The service refuses to start when a file in `earlier/` doesn't read as the key its name gives. Without `service-key` the service makes a new key at its next start. Accounts whose marks hold a key kept in `earlier/` keep working; every account on the lost key signs nothing and answers `503 unavailable`, as for any key the store lacks (Dispatch spec 12.5; wire 7.3, Table 1). Copy it back before the service starts.
   - **Push keys** (`keys/`): back them up with the service key. To restore, copy back a missing key file only if the database names it as a push registration's; never one the database no longer names, which a request deleted or still owes deleting, and never in place of a file that is there.
-  - **The mark store** (`accounts/`: the marks, the retirements and the erasures' records) is never restored from a backup: it lies apart from the state a backup restores (Dispatch wire 7.3, "The store"). A restored mark is older than the one it replaces, and an older mark restored together with an older database passes every check: the very rollback the mark is there to catch; erasures' records restored older forget erasures. `accounts/` lies inside `keys.path`, so a snapshot of the key store's volume rolls it back with the keys: mount a volume of its own at `<keys.path>/accounts` (or make it a symbolic link to a directory on one) that has no snapshot restore, is replicated synchronously if replicated, and is left out of the key store's backups. Make the service depend on the volume's own mount point: with systemd, name it in `RequiresMountsFor=` (systemd does not follow a symbolic link, so name the link's target). A file in `accounts/` that no writer makes, in name or content (a stray file such as `.DS_Store` included, or a retirement of generation 0), makes the mark store unreadable, apart from a mark file that doesn't read as a mark, which is a lost mark: every account then answers `503 unavailable` until the file is moved out or fixed. An unmounted or emptied `accounts/` has no `store-id`, or a new one: the service then can't read the mark store, and answers every account `503 unavailable` while it can't (Dispatch wire 7.3, Table 2), or, for a store rebuilt with a new identity, finds every account's mark lost, and every account answers the recovery notice `mark_lost` until its signer starts a new generation (Dispatch spec 12.6). The service never creates `accounts/` over one that exists.
+  - **The mark store** (`accounts/`: the marks, the retirements and the erasures' records) is never restored from a backup: it lies apart from the state a backup restores (Dispatch wire 7.3, "The store"). A restored mark is older than the one it replaces, and an older mark restored together with an older database passes every check: the very rollback the mark is there to catch; erasures' records restored older forget erasures. `accounts/` lies inside `keys.path`, so a snapshot of the key store's volume rolls it back with the keys: mount a volume of its own at `<keys.path>/accounts` (or make it a symbolic link to a directory on one) that has no snapshot restore, is replicated synchronously if replicated, and is left out of the key store's backups. Make the service depend on the volume's own mount point: with systemd, name it in `RequiresMountsFor=` (systemd does not follow a symbolic link, so name the link's target). A file in `accounts/` that no writer makes, in name or content (a stray file such as `.DS_Store` included, or a retirement of generation 0), makes the mark store unreadable, apart from a mark file that doesn't read as a mark, which is a lost mark: every account then answers `503 unavailable` until the file is moved out or fixed. An unmounted or emptied `accounts/` has no `store-id`, or a new one: the service then can't read the mark store, and answers every account `503 unavailable` while it can't (Dispatch wire 7.3, Table 2), or, for a store rebuilt with a new identity, finds every account's mark lost, and every account answers the recovery notice `mark_lost` until its signer starts a new generation (Dispatch spec 12.6).
+
+#### Starting the mark store
+
+What the service does at a start depends on `<keys.path>/accounts` and on the database (Dispatch wire 7.3, "The store"):
+
+| `accounts/` | Database | At the start | Readiness `marks` |
+|---|---|---|---|
+| absent | empty | a new store is made | ok |
+| empty, or only a file system's `lost+found` (a new volume), or a store half made | empty | the store is made there | ok |
+| empty, `lost+found` only, or half made | not empty | none is made: every account answers `503 unavailable` until the volume that holds their marks is mounted | fails |
+| empty, `lost+found` only, or half made | can't say | none is made | fails |
+| holds anything else, and no readable store | any | none is made: every account answers `503 unavailable` until it is fixed | fails |
+| a readable store | any | the store is used, and each account judged against its mark | ok |
+| absent | not empty | a new store is made, and every account answers the recovery notice `mark_lost` | ok |
+
+The database is empty here when it holds nothing that the mark store holds a counterpart of: no account, no receipt of an erasure, and no push key owed deleting. The last two can stay after the last account is erased, until the service has settled them against the mark store.
+
+The log names the reason when no store is made, with what made the store unreadable. The same holds without `server.origin`, when the API is off. So a new service takes a new volume at `accounts/` as it is, but for its owner and permissions (Topology, below).
+
+The last row stays ready on purpose. After a real loss of the mark store, the accounts' users must reach the service to start a new generation: a service taken out of rotation would lock them out.
+
+**Bringing a new store onto a volume after a real loss.** Where the store is lost and a new volume takes its place, the database isn't empty, so the service makes no store on the volume. Only once you know the old store can't be had:
+
+1. Stop the service and unmount the new volume.
+2. Remove the empty mount point `<keys.path>/accounts` with `rmdir`, which refuses a directory that holds anything. Where `accounts` is a symbolic link, remove the link.
+3. Start the service without the volume: for this start, take it out of the unit's `RequiresMountsFor=` or the container's mounts, so nothing makes `accounts/` again. The service finds none and makes a new store there.
+4. Once `GET /health/ready` shows `marks` as `ok`, stop the service. What users did meanwhile is in this store, and moves with it.
+5. Move the new store aside: `mv <keys.path>/accounts <keys.path>/accounts-new`.
+6. Make `<keys.path>/accounts` again as an empty directory, or the symbolic link, and mount the new volume. Check that it is mounted, with `mountpoint` for example.
+7. Copy the store onto the volume with its owner and permissions, `cp -a <keys.path>/accounts-new/. <keys.path>/accounts/`, then run `sync`, and remove `<keys.path>/accounts-new`.
+8. Put the volume back into the unit or the container's mounts, and start the service. It uses the store on the volume.
+
+The directory under the mount must stay empty. A store left there has the same identity as the one on the volume, so whenever the volume isn't mounted the service would take it for the real one: readiness would pass, with every mark, retirement and erasure's record since missing.
 
 ### Topology
 
