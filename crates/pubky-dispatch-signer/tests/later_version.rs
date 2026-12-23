@@ -281,8 +281,10 @@ async fn test_later_version_copy_is_refused_by_every_restore() {
 fn later_state(records: &[KeyValue], how: &str) -> Vec<KeyValue> {
     let mut records = change(records, b"state", |state| {
         state["v"] = (SCHEMA_VERSION + 1).into();
-        if how != "v" {
-            state.as_object_mut().unwrap().remove("alerts");
+        match how {
+            "v" => {}
+            "identity" => state["identity"] = json!("in another form"),
+            _ => drop(state.as_object_mut().unwrap().remove("alerts")),
         }
     });
     if how == "flow" {
@@ -321,7 +323,7 @@ async fn test_later_version_records_are_replaced_by_no_restore() {
             Signer::survey_provider_loss_with_key(world.env(empty()), world.keyring(), picked);
         let loss = KeyRecoveryConfirmed::shown_and_confirmed(&shown.await.unwrap(), &[]);
 
-        for how in ["v", "members", "flow"] {
+        for how in ["v", "members", "identity", "flow"] {
             let case = format!("{backup}, {how}");
             let later = later_state(&readable, how);
             let store = copy_of(&world, &later);
@@ -390,7 +392,7 @@ async fn test_later_version_header_that_does_not_decode_is_damage() {
     let edits: [Edit; 3] = [
         |state| state["v"] = json!("2"),
         |state| drop(state.as_object_mut().unwrap().remove("v")),
-        |state| *state = json!([2]),
+        |state| *state = json!([state.take()]),
     ];
     for (nth, edit) in edits.into_iter().enumerate() {
         for take_over in [false, true] {

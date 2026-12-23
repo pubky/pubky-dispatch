@@ -1661,11 +1661,16 @@ impl ReadRecords {
     }
 }
 
-/// The members every version of the state holds, read before the rest: a later version may
-/// change any other.
+/// The one member every version of the state holds in the same form, read before anything else:
+/// a later version may change every other one.
 #[derive(Deserialize)]
-struct StateHeader {
+struct StateVersion {
     v: u32,
+}
+
+/// Whose state it is, read before the rest of a state of this version.
+#[derive(Deserialize)]
+struct StateIdentity {
     identity: [u8; 32],
 }
 
@@ -1677,11 +1682,12 @@ pub(crate) async fn read(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Resul
     let flow = store.get(FLOW_KEY).await?;
     let state = bytes
         .map(|bytes| {
-            let header: StateHeader = decode(&bytes, SignerRecord::State)?;
-            if header.v != SCHEMA_VERSION {
+            let StateVersion { v } = decode(&bytes, SignerRecord::State)?;
+            if v != SCHEMA_VERSION {
                 return Err(RecordsFault::InvalidHeader.into());
             }
-            if &header.identity != identity {
+            let owner: StateIdentity = decode(&bytes, SignerRecord::State)?;
+            if &owner.identity != identity {
                 return Err(RecordsFault::OtherIdentity.into());
             }
             let state: SignerState = decode(&bytes, SignerRecord::State)?;
