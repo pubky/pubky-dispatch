@@ -540,7 +540,9 @@ impl App {
             }
             Err(AppError::Dispatch(error))
                 if error.is_not_hosted() || error.code() == Some(ErrorCode::RecoveryRequired) => {}
-            Err(AppError::Dispatch(ClientError::Dispatch { .. })) if erasing => {}
+            Err(AppError::Dispatch(
+                ClientError::Dispatch { .. } | ClientError::UnknownCode { .. },
+            )) if erasing => {}
             Err(error) => return Err(error),
         }
         if let Some(freeze) = self.service_freeze().await? {

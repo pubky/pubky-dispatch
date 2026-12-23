@@ -232,16 +232,19 @@ enum Sent {
 
 /// Whether a call that failed with `error` may pass later unchanged: a transport failure,
 /// or an answer that asks to try again later (`503 unavailable`, `staged`, `429
-/// rate_limited`, `quota_exceeded`; Dispatch spec 6.4). A wait on such a failure holds the
+/// rate_limited`, `quota_exceeded`, or an unknown code whose status says so; Dispatch spec
+/// 6.4, Dispatch wire 7.6). A wait on such a failure holds the
 /// read; any other failure is the read's error.
 fn may_pass_unchanged(error: &AppError) -> bool {
     match error {
         AppError::Transport(_) => true,
-        AppError::Dispatch(ClientError::Dispatch { code, .. }) => matches!(
-            code.retry(),
-            pubky_dispatch_core::http::Retry::Yes
-                | pubky_dispatch_core::http::Retry::AfterRetryAfter
-                | pubky_dispatch_core::http::Retry::WhenLimitFrees
+        AppError::Dispatch(answer) => matches!(
+            answer.retry(),
+            Some(
+                pubky_dispatch_core::http::Retry::Yes
+                    | pubky_dispatch_core::http::Retry::AfterRetryAfter
+                    | pubky_dispatch_core::http::Retry::WhenLimitFrees
+            )
         ),
         _ => false,
     }
@@ -2298,8 +2301,13 @@ impl App {
             let fetch = match self.read_claim_inner(&claim_key).await {
                 Ok(lookup) => lookup.into_fetch(),
                 Err(error) => match &error {
-                    AppError::Dispatch(_) => match refused_for_good(&error) {
-                        Some(code) => ClaimFetch::Refused(code.as_str().to_owned()),
+                    // A refusal with an unknown code is the protocol's to judge: the entry
+                    // would otherwise hold the feed for as long as the service gives it.
+                    AppError::Dispatch(answer) => match refused_for_good(&error)
+                        .map(ErrorCode::as_str)
+                        .or(answer.unknown_refusal())
+                    {
+                        Some(code) => ClaimFetch::Refused(code.to_owned()),
                         // `429`, `503`, an answer that doesn't verify: read again later.
                         None => return Ok(Needs::Wait),
                     },
@@ -3875,7 +3883,8 @@ impl App {
     /// replacement leaves it unknown, so the next read owes a gap again unless a whole
     /// copy was too large (`App::refresh_lists_if_owed`). A read that fails or is refused
     /// leaves the gap owed and the read held; only an answer that verifies but can't be
-    /// read tells the gap without the list (`list_read` false). Such a
+    /// read, or refuses with a code this client doesn't know, tells the gap without the
+    /// list (`list_read` false). Such a
     /// protocol is told `list_read` false at each read for as long as the answer can't be
     /// read, and the list once it can.
     /// Whether a gap is still owed.
@@ -3913,6 +3922,9 @@ impl App {
                 AppError::Dispatch(crate::error::ClientError::InvalidResponse(_))
                 | AppError::InvalidData(_),
             ) => None,
+            // So is one refused with a code this client doesn't know, which may last as long
+            // as this version runs: the read goes on (Dispatch wire 7.6).
+            Err(AppError::Dispatch(answer)) if answer.unknown_refusal().is_some() => None,
             // What may pass later unchanged, a transport failure, `503`, `429` or a limit
             // that frees: the gap stays owed, and the read holds.
             Err(error) if may_pass_unchanged(&error) => {

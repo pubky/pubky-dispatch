@@ -8,7 +8,7 @@ use pubky_dispatch_core::chain::{
     ChainTip, ItemType, ProofBody, ProofState, TransitionProof, item_hash,
 };
 use pubky_dispatch_core::enc::{b64, pubky_id};
-use pubky_dispatch_core::http::{self, ErrorCode, IdentityDelivery, header, sign_response};
+use pubky_dispatch_core::http::{self, ErrorCode, IdentityDelivery, Retry, header, sign_response};
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::ops::{Condition, OpKind, OpsRequest, Position, SignedOp};
 use pubky_dispatch_core::records::{
@@ -762,9 +762,155 @@ async fn test_error_bodies_parse_for_every_code() {
 }
 
 #[tokio::test]
+async fn test_unknown_code_is_read_by_its_status() {
+    // A later service may add codes: a verified answer is a refusal of its request, read by
+    // its status, and nothing of the message is kept (Dispatch wire 7.6).
+    let longest = "t".repeat(64);
+    for (status, retry) in [
+        (400, None),
+        (403, None),
+        (404, None),
+        (409, None),
+        (499, None),
+        (408, Some(Retry::Yes)),
+        (425, Some(Retry::Yes)),
+        (429, Some(Retry::AfterRetryAfter)),
+        (500, Some(Retry::Yes)),
+        (503, Some(Retry::Yes)),
+        (599, Some(Retry::Yes)),
+    ] {
+        for text in ["teapot_2", longest.as_str()] {
+            let body = json!({ "code": text, "message": "secret text", "retry_after": 9 });
+            let client = client_with(
+                app(),
+                Some(service_public()),
+                fixed(service_key(), status, body),
+            );
+            let error = client.connect().await.unwrap_err();
+            assert_eq!(
+                error,
+                ClientError::UnknownCode {
+                    status,
+                    code: text.into(),
+                    retry_after: Some(9),
+                }
+            );
+            assert_eq!(error.retry(), retry, "{status}");
+            assert_eq!(error.code(), None);
+            assert_eq!(error.code_text(), Some(text));
+            let shown = error.to_string();
+            assert!(shown.contains(text) && shown.contains(&status.to_string()));
+            assert!(!shown.contains("secret"), "{shown}");
+        }
+    }
+}
+
+/// Hosts log the text of a code, so none longer than the wire format's bound or with another
+/// character is ever given (Dispatch wire 7.6).
+#[tokio::test]
+async fn test_unknown_code_text_is_never_longer_or_of_other_characters() {
+    for (text, given) in [
+        ("t".repeat(64), true),
+        ("t".repeat(65), false),
+        ("t".repeat(10_000), false),
+        ("tea\npot".into(), false),
+        ("tea-pot".into(), false),
+        ("t\u{e9}".into(), false),
+        (String::new(), false),
+    ] {
+        for status in [403, 429, 503] {
+            let body = json!({ "code": text, "message": "m" });
+            let client = client_with(
+                app(),
+                Some(service_public()),
+                fixed(service_key(), status, body),
+            );
+            let error = client.connect().await.unwrap_err();
+            assert_eq!(error.code_text(), given.then_some(text.as_str()));
+            assert_eq!(matches!(error, ClientError::InvalidResponse(_)), !given);
+            if !given && !text.is_empty() {
+                assert!(!error.to_string().contains(&text), "{status}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_unknown_code_counts_only_in_an_answer_the_service_signed_for_the_body() {
+    let body = json!({ "code": "teapot", "message": "m" }).to_string();
+    for status in [403, 404, 413, 429, 503] {
+        // No signature, as an intermediary answers.
+        let unsigned = body.clone().into_bytes();
+        let transport = Arc::new(MockTransport::with_handler(move |_| {
+            Ok(Response {
+                status,
+                headers: Vec::new(),
+                body: unsigned.clone(),
+            })
+        }));
+        let client = client_with(app(), Some(service_public()), transport);
+        assert_eq!(
+            client.connect().await.unwrap_err(),
+            ClientError::BadServiceSignature { status }
+        );
+        // Signed over the empty body field: only the three answers of Dispatch wire 7.1 may.
+        let key = service_key();
+        let unread = body.clone().into_bytes();
+        let transport = Arc::new(MockTransport::with_handler(move |request| {
+            Ok(respond_unread(&key, request, status, &unread, None))
+        }));
+        let client = client_with(app(), Some(service_public()), transport);
+        assert_eq!(
+            client.connect().await.unwrap_err(),
+            ClientError::BadServiceSignature { status }
+        );
+    }
+}
+
+#[test]
+fn test_unknown_code_is_an_answer_below_500_and_an_outage_from_there() {
+    let response = Response {
+        status: 0,
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    for (status, outage) in [
+        (403, false),
+        (408, false),
+        (425, false),
+        (429, false),
+        (500, true),
+        (503, true),
+    ] {
+        let error = ClientError::UnknownCode {
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        };
+        let answer = OwnAnswer::from_response(Err(&error), &response);
+        assert_eq!(
+            matches!(answer, Some(OwnAnswer::Unavailable)),
+            outage,
+            "{status}"
+        );
+        assert_eq!(
+            matches!(answer, Some(OwnAnswer::Answered)),
+            !outage,
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_error_bodies_that_dont_read_are_refused() {
     for (status, body) in [
-        (409, json!({ "code": "teapot", "message": "m" })),
+        // A code of no form the wire format gives one (Dispatch wire 7.6).
+        (409, json!({ "code": "Teapot", "message": "m" })),
+        (409, json!({ "code": "tea pot", "message": "m" })),
+        (409, json!({ "code": "", "message": "m" })),
+        (409, json!({ "code": "t".repeat(65), "message": "m" })),
+        (409, json!({ "code": 7, "message": "m" })),
+        (409, json!({ "code": "teapot" })),
         (400, json!({ "code": "stale_key", "message": "m" })),
         (409, json!({ "message": "m" })),
         (409, json!({ "code": "conflict" })),
