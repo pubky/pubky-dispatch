@@ -1171,12 +1171,13 @@ impl App {
             kept: u64::try_from(kept).unwrap_or(u64::MAX),
             code: code.map(str::to_owned),
         };
-        if let Some((from, until, code)) = self.kept_wait.clone() {
-            if from <= now && now < until {
-                let kept = self.reader().scan_raw(PENDING_PREFIX).await?.len();
-                if kept > 0 {
-                    return Ok((Some(waiting(kept, Some(&code))), false));
-                }
+        if let Some((from, until, code)) = self.kept_wait.clone()
+            && from <= now
+            && now < until
+        {
+            let kept = self.reader().scan_raw(PENDING_PREFIX).await?.len();
+            if kept > 0 {
+                return Ok((Some(waiting(kept, Some(&code))), false));
             }
         }
         match self.resume_kept(KEPT_RESENDS_PER_READ, budget).await {
@@ -1203,13 +1204,12 @@ impl App {
                 ..
             }),
         ) = error
+            && answer.retry() == Some(Retry::AfterRetryAfter)
         {
-            if answer.retry() == Some(Retry::AfterRetryAfter) {
-                let now = self.now();
-                let until = now.saturating_add(seconds.saturating_mul(1000));
-                let code = answer.code_text().unwrap_or_default().to_owned();
-                self.kept_wait = Some((now, until, code));
-            }
+            let now = self.now();
+            let until = now.saturating_add(seconds.saturating_mul(1000));
+            let code = answer.code_text().unwrap_or_default().to_owned();
+            self.kept_wait = Some((now, until, code));
         }
     }
 
