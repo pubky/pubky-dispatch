@@ -571,6 +571,49 @@ async fn test_own_record_load_under_a_refused_renewal_holds_the_change() {
 }
 
 #[tokio::test]
+async fn test_own_record_waits_for_a_renewal_only_after_one_was_refused() {
+    // A base a later read can settle isn't a wait for the signer. A record under a renewal the
+    // app refused is, and so is a listed one, until the app takes a renewal it runs with.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut app = joined(&w, &store).await;
+    let id = app.app_id();
+    assert!(!app.record_waits_for_renewal());
+    for (cause, waits) in [
+        (RecordBaseCause::EntryUnverified, false),
+        (RecordBaseCause::OtherCertificate, false),
+        (RecordBaseCause::CertificateRefused, true),
+    ] {
+        app.state.base_unread = Some(cause);
+        assert_eq!(app.record_waits_for_renewal(), waits, "{cause:?}");
+    }
+    app.state.base_unread = None;
+
+    let mut listed = app.cert().clone();
+    for (scopes, waits) in [
+        (&["sample-a", "news"][..], true),
+        (&["sample-a"][..], false),
+    ] {
+        w.clock.advance_ms(1_000);
+        let renewed = cert_for(&w.alice, &app_keys("wallet"), w.clock.now_ms(), scopes);
+        w.dispatch
+            .signer_batch(vec![OpKind::CertPut {
+                target_app_id: id,
+                cert: renewed.signed().clone(),
+            }])
+            .unwrap();
+        list_renewal(&w, id, &listed, &renewed);
+        app.receive(None).await.unwrap();
+        assert_eq!(app.record_waits_for_renewal(), waits);
+        let changed = app
+            .set_protocol_member(PROTO, member(json!({ "a": 2 })), None)
+            .await;
+        assert_eq!(changed.is_err(), waits, "{changed:?}");
+        listed = renewed;
+    }
+}
+
+#[tokio::test]
 async fn test_own_record_load_takes_no_kept_renewal_before_the_base_is_read() {
     // The app keeps a renewal its own document doesn't list yet; after the load the
     // document lists it. Taking that document before the base is read takes no renewal and

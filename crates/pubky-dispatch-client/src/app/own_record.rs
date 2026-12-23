@@ -842,6 +842,18 @@ impl App {
                 .is_some_and(|refused| refused == pubky_dispatch_core::enc::b64(&listed))
     }
 
+    /// Whether the app's record waits for a renewed certificate, as last read: the record the
+    /// Dispatch holds is under a renewal the app refused
+    /// ([`RecordBaseCause::CertificateRefused`]), or the own `identity.json` lists one
+    /// ([`AppEvent::CertificateRefused`]). No record is signed or sent then, and a change of it
+    /// is refused with [`Refusal::NotNow`] until a renewal the protocols run with is taken: the
+    /// signer issues one, or the host registers the protocol the refusal names. While this is
+    /// `false`, a later read settles such a refusal.
+    pub fn record_waits_for_renewal(&self) -> bool {
+        self.base_unread_now() == Some(RecordBaseCause::CertificateRefused)
+            || self.listing_refused()
+    }
+
     /// The gate where a record of the app is signed, and so taken or kept: a base known
     /// ([`App::record_base_known`]), and no listed renewal the app refused
     /// ([`App::record_send_gate`]).
