@@ -7622,6 +7622,51 @@ async fn test_claims_missing_before_its_window_is_a_rollback() {
     );
 }
 
+/// What an app that saw `CLAIM`'s attempt open, pinned to `deadline`, makes of the claim gone
+/// at `gone_at`: whether it raises the alarm.
+async fn open_claim_gone_at(deadline: Option<u64>, gone_at: u64) -> bool {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, deadline),
+        vec![],
+        ObligationDeadline::NotKnown,
+    )
+    .await
+    .unwrap();
+    s.w.clock.set_ms(gone_at);
+    s.w.dispatch.lock().shared.claims.remove(&CLAIM);
+    let read = app.read_claim_with_evidence(&CLAIM).await;
+    if matches!(read, Err(AppError::Alarm(Alarm::Rollback { .. }))) {
+        assert!(app.alarm().is_some());
+        return true;
+    }
+    let Ok(crate::app::ClaimLookup::DeletedAfterFinish(evidence)) = read else {
+        panic!("neither the alarm nor the kept evidence: {read:?}");
+    };
+    // The outcome isn't known: the view stays as it was, for good, and doubtful.
+    assert_eq!(evidence.view.status, ClaimStatus::Attempting);
+    assert_eq!(evidence.keep_until_ms, None);
+    assert!(app.claim_doubt(&CLAIM).await.unwrap().unwrap().doubtful());
+    assert!(app.alarm().is_none());
+    false
+}
+
+#[tokio::test]
+async fn test_claims_open_missing_is_a_rollback_until_the_service_may_delete_it() {
+    // An attempt the app saw open may have been resolved since, and its claim deleted: its
+    // absence is a rollback until the pinned deadline plus the reconciliation window, or 400
+    // days after its last entry, and none from that instant (Dispatch wire 6.8).
+    use pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS;
+    let deadline = START + DAY_MS;
+    let window = deadline + RECONCILIATION_MS;
+    assert!(open_claim_gone_at(Some(deadline), window - 1).await);
+    assert!(!open_claim_gone_at(Some(deadline), window).await);
+    let aged = START + MAX_CLAIM_AGE_MS;
+    assert!(open_claim_gone_at(None, aged - 1).await);
+    assert!(!open_claim_gone_at(None, aged).await);
+}
+
 #[tokio::test]
 async fn test_claims_seen_in_the_feed_and_orphaned_is_doubtful() {
     let s = Setup::new();

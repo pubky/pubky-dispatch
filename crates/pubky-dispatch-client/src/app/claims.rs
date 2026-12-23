@@ -264,9 +264,10 @@ pub enum ClaimLookup {
         entries: Vec<crate::client::answers::ClaimEntryItem>,
     },
     /// The Dispatch returned `404` after the claim's deletion time while this app still
-    /// keeps evidence of the finished claim (until its own retention bound, Dispatch wire
-    /// 6.8). Distinct from [`Self::Absent`], because a recovery upload can later bring the
-    /// claim's attempt back.
+    /// keeps evidence of the claim (until its own retention bound, Dispatch wire 6.8). The
+    /// kept view may still show an attempt `open` or `unknown`: it was resolved since, and
+    /// this app doesn't know how. Distinct from [`Self::Absent`], because a recovery upload
+    /// can later bring the claim's attempt back.
     DeletedAfterFinish(Box<ClaimEvidence>),
     /// The Dispatch holds nothing for the key and this app keeps no evidence of it.
     Absent,
@@ -375,7 +376,10 @@ fn keep_until(view: &ClaimView, own: ObligationDeadline, proof_time: Option<u64>
     }
 }
 
-/// From when the service may delete a finished or failed claim (Dispatch wire 6.8).
+/// From when the service may delete a claim (Dispatch wire 6.8): once it is finished or its
+/// every attempt failed, which a claim the view shows unresolved may have become since. No
+/// later entry brings this forward: the pin is fixed, and a claim pinned to "none" is kept
+/// from its last entry.
 fn deletable_from(view: &ClaimView, last_entry: Option<u64>) -> Option<u64> {
     match pin_of(view)? {
         Some(pinned) => Some(pinned.saturating_add(RECONCILIATION_MS)),
@@ -702,8 +706,8 @@ impl App {
 
     /// A fresh claim and the signed entries and proofs from that same checked service answer
     /// (Dispatch spec 6.3, 10.2; Dispatch wire 6.8, 7.4.8). A tombstone can have no entries.
-    /// When the Dispatch answers `404` after a finished claim's deletion time while this app
-    /// still keeps evidence of it, returns [`ClaimLookup::DeletedAfterFinish`] carrying that
+    /// When the Dispatch answers `404` after a claim's deletion time while this app still
+    /// keeps evidence of it, returns [`ClaimLookup::DeletedAfterFinish`] carrying that
     /// kept evidence (retained until its own retention bound) rather than
     /// [`ClaimLookup::Absent`].
     ///
@@ -996,9 +1000,10 @@ impl App {
 
     /// The Dispatch shows nothing for a claim: a rollback while the app holds evidence and
     /// the service may not delete the claim yet (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
-    /// When the service deleted a finished claim honestly after its deletion time while this
-    /// app still keeps evidence of it, returns that kept [`ClaimEvidence`] and leaves it in
-    /// the store until its own retention bound.
+    /// When the service may have deleted the claim honestly, returns the kept
+    /// [`ClaimEvidence`] and leaves it in the store until its own retention bound. A view
+    /// that shows an attempt unresolved proves nothing from then on either: an app that was
+    /// closed, or reads the claim before its feed, hasn't seen the attempt's outcome.
     async fn check_missing_claim(
         &mut self,
         claim_key: &[u8; 32],
@@ -1010,18 +1015,21 @@ impl App {
             return Ok(None);
         };
         let pin = pin_of(&view);
-        let deletable = if finished_or_failed(&view) {
-            deletable_from(&view, kept.last_entry_ms)
+        let resolved = finished_or_failed(&view);
+        // A claim read unresolved without its entries, as one rebuilt from uploads, still had
+        // its last entry to come when it was read.
+        let last_entry = if resolved {
+            kept.last_entry_ms
         } else {
-            None
+            kept.evidence_time_ms()
         };
+        let deletable = deletable_from(&view, last_entry);
         let now = self.service_now();
         // A finished claim pinned to "none" whose entries this app never saw (for example a
         // SETTLED tombstone read by a second app): the app does not know the last entry's
         // time, so a `404` cannot prove an early deletion (Dispatch spec 6.3, 10.2; Dispatch
         // wire 6.8).
-        let unprovable_no_pin =
-            finished_or_failed(&view) && pin == Some(None) && kept.last_entry_ms.is_none();
+        let unprovable_no_pin = resolved && pin == Some(None) && kept.last_entry_ms.is_none();
         let honest = deletable.is_some_and(|from| now >= from) || unprovable_no_pin;
         if !honest {
             return Err(self
@@ -1039,18 +1047,14 @@ impl App {
             (Some(None), ObligationDeadline::At(_)) => true,
             _ => false,
         };
-        if differs {
+        // Not for an unresolved view, whose claim is read again after every stub: its pin
+        // shows in [`Self::claim_doubt`].
+        if differs && resolved {
             self.events.push(AppEvent::ClaimPinDiffers {
                 claim_key: *claim_key,
             });
         }
-        let keep_until_ms = keep_until(&view, kept.own_deadline, kept.evidence_time_ms());
-        Ok(Some(ClaimEvidence {
-            view,
-            settled_proof: kept.settled_proof,
-            own_deadline: kept.own_deadline,
-            keep_until_ms,
-        }))
+        self.claim_evidence(claim_key).await
     }
 
     /// The highest service time verified, or the device clock without one.
