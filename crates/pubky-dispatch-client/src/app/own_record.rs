@@ -883,7 +883,8 @@ impl App {
     /// the answer shows the Dispatch went past is dropped, its changes held aside for their
     /// owners ([`App::take_published_base`]); a cause the answer leaves holds the record as
     /// after a restore, with the restore's own way out. The base is resolved once the answer is
-    /// taken, cause or not. After a restore whose first read is still to come, its own rule
+    /// taken, but for an entry that doesn't verify, which each read looks at again
+    /// ([`App::base_after_load_taken`]). After a restore whose first read is still to come, its own rule
     /// holds instead ([`App::record_base_known`]).
     ///
     /// # Errors
@@ -930,7 +931,11 @@ impl App {
     ///
     /// The renewal's own error.
     pub(super) async fn base_after_load_taken(&mut self) -> Result<(), AppError> {
-        if !self.load_read_due() {
+        // An entry that doesn't verify shows no base: the read stays due until one does or
+        // the app went on without it, so a record kept from before the load is still
+        // compared with the one shown then ([`App::take_published_over_kept`]).
+        let unread = self.base_unread_now() == Some(RecordBaseCause::EntryUnverified);
+        if !self.load_read_due() || unread {
             return Ok(());
         }
         self.base_read = true;
@@ -1058,6 +1063,7 @@ impl App {
         };
         self.commit(tx).await?;
         self.state.unread_entry = Some(entry);
+        self.base_read = true;
         if let Some(record) = record {
             self.state.record = record.signed().clone();
             self.state.pending_record = pending;

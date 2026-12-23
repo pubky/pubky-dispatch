@@ -860,7 +860,8 @@ pub struct App {
     reload: bool,
     /// Whether this run resolved the base its next record builds on after a load (Dispatch
     /// spec 4.2, "The base after a load"; `STATE.md`, "The base after a load"): false after
-    /// a load until a directory answer is taken, cause or not ([`App::read_base_after_load`]).
+    /// a load until an answer whose entry verifies, or has none, is taken, or the app went on
+    /// over one that doesn't ([`App::base_after_load_taken`]).
     /// A join holds the newest record, and a restore has its own first read.
     base_read: bool,
     /// Whether the app looked at its own directory entry since it was loaded, as it does

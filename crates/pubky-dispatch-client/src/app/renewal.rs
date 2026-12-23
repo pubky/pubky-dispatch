@@ -1267,7 +1267,7 @@ impl App {
     /// carries, the base it settles and the certificate it lists ([`App::take_listed_cert`]).
     /// Whichever step read it, a load's own read, a restore's or a cause's re-read, a
     /// registration's or a renewal's look, an answer taken and classified resolves the base
-    /// after a load, cause or not ([`App::base_after_load_taken`]; Dispatch spec 4.2, "The
+    /// after a load, but for an entry that doesn't verify ([`App::base_after_load_taken`]; Dispatch spec 4.2, "The
     /// base after a load"), and its receive key is compared after a restore, unless it is there
     /// and doesn't verify ([`App::check_key_after_restore`]). One that names a change at the
     /// Dispatch resolves nothing.
