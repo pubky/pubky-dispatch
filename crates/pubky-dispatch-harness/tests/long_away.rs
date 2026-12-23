@@ -61,6 +61,8 @@ struct Away {
     days: u64,
     /// How far the wallet's clock is off once it opens again.
     clock_off_ms: i64,
+    /// The wallet reads the claim before its feed once it opens again.
+    claim_first: bool,
 }
 
 /// The wallet opens again, reads its feed and the claim, with no alarm: what the read finds.
@@ -119,11 +121,18 @@ async fn opened_again(world: &World, away: Away) -> ClaimLookup {
     let mut wallet = Box::pin(App::load(env, notes_protocol(), AppConfig::default(), id))
         .await
         .unwrap();
+    let before_the_feed = if away.claim_first {
+        let read = Box::pin(wallet.read_claim_with_evidence(&CLAIM)).await;
+        Some(read.unwrap())
+    } else {
+        None
+    };
     // The read of the feed reads the claim again itself (Dispatch wire 7.5).
     Box::pin(wallet.receive(None)).await.unwrap();
     let read = Box::pin(wallet.read_claim_with_evidence(&CLAIM))
         .await
         .unwrap();
+    assert!(before_the_feed.is_none_or(|before| before == read));
     assert_eq!(wallet.alarm(), None);
     // It never learned the outcome, so it attempts nothing by itself.
     assert!(
@@ -207,6 +216,36 @@ async fn test_long_away_settled_claim_with_an_open_attempt_raises_no_alarm() {
     })
     .await;
     deleted_as(read, ClaimStatus::Settled);
+}
+
+#[tokio::test]
+async fn test_long_away_unknown_attempt_raises_no_alarm() {
+    let read = run(|deadline| Away {
+        seen: vec![
+            attempt(0, FIRST, Some(deadline)),
+            ClaimOp::unknown(CLAIM, 1, FIRST),
+        ],
+        missed: vec![evidence(2)],
+        days: 31,
+        ..Away::default()
+    })
+    .await;
+    deleted_as(read, ClaimStatus::Free);
+}
+
+#[tokio::test]
+async fn test_long_away_claim_read_before_the_feed_raises_no_alarm() {
+    // Only the answer that shows the claim gone tells the wallet how late it is.
+    let read = run(|deadline| Away {
+        seen: vec![attempt(0, FIRST, Some(deadline))],
+        missed: vec![evidence(1)],
+        days: 31,
+        clock_off_ms: -TEN_MINUTES_MS,
+        claim_first: true,
+        ..Away::default()
+    })
+    .await;
+    deleted_as(read, ClaimStatus::Attempting);
 }
 
 #[tokio::test]
