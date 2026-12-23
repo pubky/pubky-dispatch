@@ -52,7 +52,8 @@
 //! Only a refusal for good marks a message failed: the Retry column of Dispatch spec 6.4 says
 //! "No". `403 not_admitted` and `403 not_current` stay queued, as admission changes when the
 //! counterparty adds a kept peer or an invite, and a certificate renewal makes the app current
-//! again (Dispatch spec 7, Dispatch wire 3.8), but only for [`UNDELIVERABLE_MS`] from the
+//! again (Dispatch spec 7, Dispatch wire 3.8), and so does a refusal whose code the client
+//! doesn't know (Dispatch wire 7.6), but only for [`UNDELIVERABLE_MS`] from the
 //! first such answer: once a try is answered so again past that time, at
 //! [`UNDELIVERABLE_TRIES`] tries spread over it, the message is deleted, plaintext and all,
 //! and the protocol is told (Dispatch spec 11): [`AppEvent::MessageUndelivered`] when no try
@@ -1020,14 +1021,14 @@ pub enum Delivery {
         /// The last failure, without content: at most 512 bytes of its text, and `None`
         /// when the record didn't fit the store with it.
         last_error: Option<String>,
-        /// When a delivery was first answered `403 not_admitted` or `403 not_current`, app
+        /// When a delivery was first answered `403 not_admitted` or `403 not_current`, or
+        /// refused with a code this client doesn't know, app
         /// clock: the start of the time the message stays queued so before it is given up
         /// ([`UNDELIVERABLE_MS`], Dispatch spec 11). `None` while no delivery of it was
         /// answered so.
         undeliverable_since_ms: Option<u64>,
-        /// Which of the two the last such answer was: the recipient not admitting the
-        /// sender, or the sender's own certificate not current. `None` while no delivery of
-        /// it was answered so.
+        /// Which of these the last such answer was. `None` while no delivery of it was
+        /// answered so.
         undeliverable_reason: Option<UndeliverableReason>,
     },
     /// The recipient's inbox accepted it: delivery is complete.
@@ -1067,6 +1068,10 @@ pub enum UndeliverableReason {
     /// `403 not_current`: the sender's own certificate isn't current, until a renewal makes
     /// it current again (Dispatch wire 3.8). Nothing about the recipient.
     NotCurrent,
+    /// A refusal, a `4xx`, whose code this client doesn't know, as a later service may give
+    /// one (Dispatch wire 7.6): an update of the app may know it. The text of
+    /// [`Delivery::Queued`]'s last failure names the code and the status.
+    UnknownCode,
 }
 
 /// The most messages one flush of the outbox tries ([`App::flush_outbox`]): the next
@@ -1208,10 +1213,11 @@ pub(crate) struct OutboxItem {
     queued_ms: u64,
     /// An accepted message is to be sent again, sealed to the current keys (Dispatch spec 11).
     resend: bool,
-    /// The first `403 not_admitted` or `403 not_current` answer to a delivery, app clock.
+    /// The first `403 not_admitted` or `403 not_current` answer to a delivery, or refusal of
+    /// one with an unknown code, app clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undeliverable_ms: Option<u64>,
-    /// Which of the two the last such answer was.
+    /// Which of these the last such answer was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undeliverable_reason: Option<UndeliverableReason>,
     /// The last such answer counted, app clock.
@@ -1309,8 +1315,8 @@ impl OutboxItem {
         !(self.envelope_sent && self.replay_until_ms.is_none() && self.delivery_owed())
     }
 
-    /// Count a `403 not_admitted` or `403 not_current` answer at `now`, for `reason`: the
-    /// first starts the wait, a later one counts once [`UNDELIVERABLE_TRY_SPACING_MS`]
+    /// Count an answer at `now` that keeps the delivery queued for a bounded time, for
+    /// `reason`: the first starts the wait, a later one counts once [`UNDELIVERABLE_TRY_SPACING_MS`]
     /// passed since the last counted, and a clock gone back starts the wait over. The reason
     /// is the last answer's.
     fn count_undeliverable(&mut self, now: u64, reason: UndeliverableReason) {
@@ -1624,7 +1630,8 @@ enum Tried {
     Withdraw,
     Accepted(AppendAnswer),
     Queued(String),
-    /// Queued after `403 not_admitted` or `403 not_current`, for a bounded time.
+    /// Queued after `403 not_admitted`, `403 not_current` or a refusal with an unknown code,
+    /// for a bounded time.
     Undeliverable(String, UndeliverableReason),
     Failed(String),
 }
@@ -3413,10 +3420,10 @@ impl App {
         Ok(None)
     }
 
-    /// End a delivery answered `403 not_admitted` or `403 not_current` for
-    /// [`UNDELIVERABLE_MS`], at [`UNDELIVERABLE_TRIES`] spaced tries, the last one this
-    /// flush's, or for [`UNDELIVERABLE_MAX_MS`] however few tries (Dispatch spec 11): a
-    /// message never accepted is deleted, plaintext and all; a re-send is no longer owed.
+    /// End a delivery answered `403 not_admitted`, `403 not_current` or a refusal with an
+    /// unknown code for [`UNDELIVERABLE_MS`], at [`UNDELIVERABLE_TRIES`] spaced tries, the
+    /// last one this flush's, or for [`UNDELIVERABLE_MAX_MS`] however few tries (Dispatch
+    /// spec 11): a message never accepted is deleted, plaintext and all; a re-send is no longer owed.
     /// The protocol is told. Returns the duty event that tells it, if the delivery was
     /// given up.
     async fn drop_undeliverable(
@@ -4404,8 +4411,9 @@ pub(super) fn is_local(error: &AppError) -> bool {
 /// `503`, a refusal of the app's rules that may lift). `403 not_admitted` and `403
 /// not_current` stay queued for a bounded time: admission changes when the counterparty adds
 /// a kept peer or an invite (Dispatch spec 7), and a renewal makes a certificate current again
-/// (Dispatch wire 3.8). Before mapping a `403 not_admitted` to a request that presented the
-/// message's invite code, the try drops the code ([`code_refused`]).
+/// (Dispatch wire 3.8). So does a refusal whose code this client doesn't know, which is final
+/// for no bytes (Dispatch wire 7.6). Before mapping a `403 not_admitted` to a request that
+/// presented the message's invite code, the try drops the code ([`code_refused`]).
 fn queued_or(error: AppError) -> Result<Tried, AppError> {
     match &error {
         AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused) => Err(error),
@@ -4426,6 +4434,9 @@ fn queued_or(error: AppError) -> Result<Tried, AppError> {
         AppError::Dispatch(ClientError::Dispatch { code, .. }) if code.retry() == Retry::No => {
             Ok(Tried::Failed(diagnostic(&error)))
         }
+        AppError::Dispatch(answer) if answer.unknown_refusal().is_some() => Ok(
+            Tried::Undeliverable(diagnostic(&error), UndeliverableReason::UnknownCode),
+        ),
         _ => Ok(Tried::Queued(diagnostic(&error))),
     }
 }
@@ -4499,6 +4510,36 @@ mod tests {
             Ok(Tried::Queued(_))
         ));
         assert!(queued_or(AppError::Store(crate::error::StoreError::Unavailable)).is_err());
+    }
+
+    /// A refusal with an unknown code keeps the message for a bounded time, with a reason of
+    /// its own, and never drops its invite code; one whose status asks to try again later
+    /// keeps it as any outage does (Dispatch wire 7.6, Dispatch spec 11).
+    #[test]
+    fn test_send_unknown_code_keeps_the_message_queued() {
+        let unknown = |status| {
+            AppError::Dispatch(ClientError::UnknownCode {
+                status,
+                code: "teapot".into(),
+                retry_after: None,
+            })
+        };
+        for status in [400, 403, 404, 409, 413] {
+            assert!(!code_refused(true, &unknown(status)), "{status}");
+            let Ok(Tried::Undeliverable(text, UndeliverableReason::UnknownCode)) =
+                queued_or(unknown(status))
+            else {
+                panic!("{status}: not queued for a bounded time");
+            };
+            assert!(text.contains("teapot"), "{text}");
+            assert!(text.contains(&status.to_string()), "{text}");
+        }
+        for status in [408, 425, 429, 500, 503] {
+            assert!(
+                matches!(queued_or(unknown(status)), Ok(Tried::Queued(_))),
+                "{status}"
+            );
+        }
     }
 
     /// Only a `403 not_admitted` to a request that presented the code drops it (Dispatch

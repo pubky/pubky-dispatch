@@ -185,6 +185,37 @@ async fn test_erasure_retried_after_the_dispatch_failed() {
 }
 
 #[tokio::test]
+async fn test_erasure_unknown_code_leaves_the_request_in_doubt() {
+    // An answer with a code the signer doesn't know, whatever its status, doesn't say that
+    // nothing was erased: the user can't abort, and a later resume asks again (Dispatch wire
+    // 7.6, 7.4.16).
+    for status in [403, 409, 429, 503] {
+        let world = World::new();
+        let (mut signer, _, _) = with_an_app(&world).await;
+        world.dispatch.fail_next(DispatchFault::UnknownCode {
+            path: "/erase".into(),
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        });
+        let error = signer.close_account(confirmed()).await.unwrap_err();
+        assert!(
+            matches!(&error, SignerError::Dispatch(e) if e.code_text() == Some("teapot")),
+            "{status}: {error:?}"
+        );
+        assert_eq!(signer.status(), SignerStatus::Erasing);
+        assert_eq!(
+            signer.abort_erasure().await.unwrap_err(),
+            SignerError::Refused(Refusal::ErasureUnanswered),
+            "{status}"
+        );
+        signer.resume().await.unwrap();
+        assert!(world.dispatch.erased());
+        assert_eq!(signer.status(), SignerStatus::Erased);
+    }
+}
+
+#[tokio::test]
 async fn test_erasure_waits_for_the_homeserver() {
     // The Homeserver is down: nothing goes to the Dispatch until `identity.json` and the app
     // records are deleted, so counterparties never find an identity whose Dispatch doesn't

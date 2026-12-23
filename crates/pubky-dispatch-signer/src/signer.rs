@@ -2532,7 +2532,10 @@ impl Signer {
         // it does next (Dispatch wire 7.3 step 2, 7.4.16).
         let signed = matches!(
             &read,
-            Ok(_) | Err(ClientError::Dispatch { .. } | ClientError::InvalidResponse(_))
+            Ok(_)
+                | Err(ClientError::Dispatch { .. }
+                    | ClientError::UnknownCode { .. }
+                    | ClientError::InvalidResponse(_))
         );
         // The signed `404` of an identity the service doesn't host is its word that it holds
         // no account, never an answer that shows one hosted (Dispatch wire 7.3 step 2, 7.4.16).

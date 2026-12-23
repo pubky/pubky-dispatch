@@ -1467,7 +1467,7 @@ impl Signer {
                     ..
                 }
                 | ClientError::BodyUnread { .. }
-        );
+        ) || matches!(error, ClientError::UnknownCode { .. } if error.retry().is_some());
         let inbox = view.identity_doc.inbox();
         if !transient || asked.is_some_and(|origin| origin != inbox.url) {
             return Ok(true);

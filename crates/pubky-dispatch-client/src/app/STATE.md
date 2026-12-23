@@ -95,7 +95,9 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   requests, and a renewed certificate is taken before a kept effect goes again; past the
   window it is parked or dropped as uncertain. About these bytes, it will come again: the
   effect's entry is parked as uncertain, or the batch dropped with its attempts, at once.
-  The codes are classified in one place (`refusal_place`).
+  The codes are classified in one place (`refusal_place`). A refusal with a code this
+  client doesn't know is treated as one about the caller, on a first send too (Dispatch wire
+  7.6).
 - **A duty event goes in the commit of what it reports** (`duty/<id>`), and is reported
   only once that commit is done: a failed commit reports nothing, and a crash after it
   loses nothing, since every load reports the kept duty events again. A commit that

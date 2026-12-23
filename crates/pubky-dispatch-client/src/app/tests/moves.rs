@@ -5453,6 +5453,52 @@ async fn test_loss_refused_upload_is_reported_and_recovery_goes_on() {
     assert_eq!(lost.protocol.losses.lock().unwrap().len(), 1);
 }
 
+/// The upload after a provider loss, refused with a code the app doesn't know, isn't given
+/// up as refused: the step fails, and a later read sends the evidence and goes on, after the
+/// `retry_after` of an unknown `429` (Dispatch wire 7.6).
+#[tokio::test]
+async fn test_loss_unknown_code_to_the_upload_keeps_the_step_owed() {
+    for (status, retry_after) in [(403, None), (503, None), (429, Some(30))] {
+        let store = Arc::new(MemoryStore::new());
+        let lost = lost_world(Arc::clone(&store) as Arc<dyn StateStore>).await;
+        let mut app = load_loss(&lost, store as Arc<dyn StateStore>)
+            .await
+            .unwrap();
+        app.retain_loss_uploads().await.unwrap();
+        lost.next.fail_next(Fault::UnknownCode {
+            path: "recovery/upload".into(),
+            status,
+            code: "teapot".into(),
+            retry_after,
+        });
+        app.refresh_identity().await.unwrap();
+        let error = app.receive(None).await.unwrap_err();
+        assert_eq!(error.code_text(), Some("teapot"), "{status}: {error:?}");
+        let info = app.recovery_info().await.unwrap().unwrap();
+        assert!(!info.steps_done, "{status}");
+        if let Some(seconds) = retry_after {
+            // Not before the time the answer asked for.
+            let error = app.receive(None).await.unwrap_err();
+            assert!(
+                matches!(error, AppError::Refused(crate::app::Refusal::NotNow(_))),
+                "{error:?}"
+            );
+            lost.w.clock.advance_ms(seconds * 1000);
+        }
+        let report = app.receive(None).await.unwrap();
+        assert!(
+            !has(&report.events, |e| matches!(
+                e,
+                AppEvent::EvidenceRefused { .. }
+            )),
+            "{status}: {:?}",
+            report.events
+        );
+        assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+        assert!(!lost.next.uploads().is_empty(), "{status}");
+    }
+}
+
 #[tokio::test]
 async fn test_loss_registration_naming_another_key_stops_the_recovery() {
     let store = Arc::new(MemoryStore::new());
@@ -5871,26 +5917,39 @@ async fn test_erasure_wait_survives_an_unanswered_signed_read() {
 async fn test_erasure_wait_ends_on_a_signed_read_a_public_refusal_prompts() {
     // A refusal the pinned key signed for the public read may be an earlier one sent again,
     // so it only prompts the signed read, whose answer ends the wait (Dispatch spec 12.7).
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
-    w.dispatch.lock().not_hosted_unpinned = true;
-    w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
-    assert!(app.check_for_move().await.is_err());
-    assert!(app.state.erasing.is_some());
-    w.dispatch.lock().not_hosted_unpinned = false;
-    w.dispatch.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::RateLimited,
-        current: serde_json::Value::Null,
-    });
-    let _ = app.check_for_move().await;
-    assert_eq!(app.state.erasing, None);
+    // So does one with a code the app doesn't know (Dispatch wire 7.6).
+    for known in [true, false] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join(&w, &router).await;
+        w.dispatch.lock().not_hosted_unpinned = true;
+        w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
+        assert!(app.check_for_move().await.is_err());
+        assert!(app.state.erasing.is_some());
+        w.dispatch.lock().not_hosted_unpinned = false;
+        let path = "/identity".into();
+        w.dispatch.fail_next(if known {
+            Fault::Error {
+                path,
+                code: ErrorCode::RateLimited,
+                current: serde_json::Value::Null,
+            }
+        } else {
+            Fault::UnknownCode {
+                path,
+                status: 403,
+                code: "teapot".into(),
+                retry_after: None,
+            }
+        });
+        let _ = app.check_for_move().await;
+        assert_eq!(app.state.erasing, None, "known {known}");
+    }
 }
 
 #[tokio::test]
 async fn test_erasure_wait_starts_over_on_any_answer_the_account_key_signs() {
-    for clear in 0..3 {
+    for clear in 0..4 {
         let w = World::new();
         let router = Router::of(&w);
         let mut app = lists_app(&w, &router).await;
@@ -5912,6 +5971,16 @@ async fn test_erasure_wait_starts_over_on_any_answer_the_account_key_signs() {
             1 => {
                 let dave = IdentityKey::from_secret(seed("dave/identity")).public();
                 app.submit_batch(kept_peer_batch(dave)).await.unwrap();
+            }
+            // A signed refusal with a code the app doesn't know.
+            2 => {
+                w.dispatch.fail_next(Fault::UnknownCode {
+                    path: "feed".into(),
+                    status: 403,
+                    code: "teapot".into(),
+                    retry_after: None,
+                });
+                assert!(app.receive(None).await.is_err());
             }
             // A signed refusal.
             _ => {
@@ -7635,6 +7704,40 @@ async fn test_kept_effect_resend_refused_before_the_lookup_stays_kept() {
         );
         assert_eq!(w.effects(), 1, "{code:?}");
         assert!(app.state.pending_effect.is_none());
+    }
+}
+
+/// A received message's effect, applied with its answer lost and refused at its repeat with a
+/// code the app doesn't know, stays kept and is applied once (Dispatch wire 7.6).
+#[tokio::test]
+async fn test_kept_effect_unknown_code_to_its_resend_stays_kept() {
+    for status in [403, 409, 429, 503] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join(&w, &router).await;
+        let me = app.app_id();
+        let (seq, _) = w.note(me, "before");
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        assert!(app.receive(None).await.is_err());
+        assert_eq!(w.effects(), 1);
+        w.dispatch.fail_next(Fault::UnknownCode {
+            path: "ops".into(),
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        });
+        let error = app.receive(None).await.unwrap_err();
+        assert_eq!(error.code_text(), Some("teapot"), "{status}: {error:?}");
+        assert!(app.state.pending_effect.is_some(), "{status}");
+        let report = app.receive(None).await.unwrap();
+        assert!(
+            received(&report.events, seq),
+            "{status}: {:?}",
+            report.events
+        );
+        assert_eq!(w.effects(), 1, "{status}");
+        assert!(app.state.pending_effect.is_none(), "{status}");
     }
 }
 

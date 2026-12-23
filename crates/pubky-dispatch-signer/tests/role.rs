@@ -227,7 +227,7 @@ fn remove(world: &World, path: &str) {
 }
 
 /// An install that signs, with an app whose certificate its public record shows and one with
-/// no public record, whose certificate only this install and its backup hold.
+/// no public record, whose certificate only this install and its backup show.
 struct Enrolled {
     world: World,
     store: Arc<MemoryStore>,
@@ -246,7 +246,7 @@ impl Enrolled {
         let older_backup = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
         let (kept, _) = joined(&world, &mut signer, 3).await;
         let (lost, lost_cert) = joined(&world, &mut signer, 5).await;
-        remove(&world, &app_record_path(&lost.keys.app_id_bytes()));
+        withhold_certificate(&world, lost.keys.app_id_bytes());
         Self {
             install: signer.install_id(),
             kept: kept.keys.app_id_bytes(),
@@ -506,7 +506,7 @@ async fn test_role_in_place_goes_on_with_the_key_alone_past_a_refused_backup() {
         let mut other = Call::TakeOver.on(&case.world, &empty()).await.unwrap();
         let (app, _) = joined(&case.world, &mut other.signer, 11).await;
         let app = app.keys.app_id_bytes();
-        remove(&case.world, &app_record_path(&app));
+        withhold_certificate(&case.world, app);
         drop(other);
         case.lose_backup(how);
         let taken = Call::TakeOver.on(&case.world, &case.store).await;
@@ -1556,7 +1556,7 @@ async fn test_role_names_the_apps_cut_off_in_order() {
             .unwrap();
         for seed in [21, 23, 25] {
             let (app, _) = joined(world, &mut signer, seed).await;
-            remove(world, &app_record_path(&app.keys.app_id_bytes()));
+            withhold_certificate(world, app.keys.app_id_bytes());
         }
         drop(signer);
         case.lose_backup("missing");

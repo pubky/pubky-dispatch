@@ -300,6 +300,8 @@ impl Signer {
                 self.record_erasure_answer(false).await?;
                 Err(error.into())
             }
+            // Also an answer whose code this signer doesn't know, which doesn't say that nothing
+            // was erased: the request stays in doubt (Dispatch wire 7.6).
             Err(error) => Err(error.into()),
         }
     }
