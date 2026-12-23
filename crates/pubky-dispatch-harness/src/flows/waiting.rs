@@ -334,10 +334,11 @@ pub async fn waiting_read_erased(world: &World) -> FlowResult {
 /// the read, and the Dispatch refuses it `403 not_current`, as it refuses every call of an
 /// app that is no longer current, under the head the revocation left.
 ///
-/// The signer goes on to deliver the version that removes the watch. That delivery is
-/// held back until the read is answered, so that at either Dispatch the watch learns of its
-/// revocation before the removal is published, whatever the order the two calls would
-/// otherwise finish in.
+/// The signer goes on: it reads the apps the Dispatch serves again, and delivers the version
+/// that removes the watch. The first of these calls is held back until the read has ended,
+/// so that at either Dispatch the watch learns of its revocation before the removal is
+/// published, and has asked for the Dispatch's own `identity.json` (Dispatch wire 7.2),
+/// whatever the order the calls would otherwise finish in.
 ///
 /// Calls: `GET /v1/{id}/feed` with `wait`, answered by `POST /v1/{id}/apps/{app_id}/revoke`.
 ///
@@ -363,7 +364,7 @@ pub async fn waiting_read_revoked(world: &World) -> FlowResult {
     let app_id = watch.app_id();
     let answered = Cell::new(false);
     let held_then = Cell::new(false);
-    world.hold_back("PUT", "/identity");
+    world.hold_back_after(("POST", "/revoke"), "GET", "/apps");
     let read = async {
         let report = watch.receive(Some(WAIT_S)).await;
         answered.set(true);
