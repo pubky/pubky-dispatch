@@ -2,7 +2,6 @@
 //! anew (Dispatch spec 6.3, 10.2, 12.6; Dispatch wire 6.8): a rollback only within what the
 //! service must still hold, and never forgotten where an attempt may have been carried out.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pubky_dispatch_core::chain::TransitionProof;
@@ -14,14 +13,12 @@ use pubky_dispatch_core::records::{DAY_MS, Inbox};
 use pubky_dispatch_core::scopes::Permission;
 
 use super::moves::{
-    ATTEMPT, CLAIM, NEXT, Router, THIRD, approve_with, freeze_for, join_on, next_key, publish_at,
+    ATTEMPT, CLAIM, NEXT, Router, THIRD, freeze_for, join_on, next_key, publish_at,
     third_recovering,
 };
 use super::*;
-use crate::app::{
-    Alarm, AppBackup, AppError, AppEvent, ClaimDoubt, ClaimLookup, ClaimOp, ObligationDeadline,
-};
-use crate::store::{WriteBatch, client_namespace};
+use crate::app::{Alarm, AppError, AppEvent, ClaimDoubt, ClaimLookup, ClaimOp, ObligationDeadline};
+use crate::store::client_namespace;
 use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault};
 
 /// Another attempt than [`ATTEMPT`].
@@ -910,51 +907,35 @@ async fn test_claim_evidence_with_a_lost_attempt_is_read_again_past_its_window()
 
 /// The next service's steps start anew, and its entries leave those of the lost one as they
 /// are: an upload that failed still brings them when it is made again, and so does the one
-/// after another loss. An entry also kept in a row without the generation changes nothing.
+/// after another loss.
 #[tokio::test]
 async fn test_claim_evidence_of_a_lost_service_is_uploaded_after_a_claim_started_anew() {
-    for twice in [false, true] {
-        let (w, router, mut app, phone) = seen(Wrote::Open).await;
-        // The phone's certificate, for the upload.
-        app.receive(None).await.unwrap();
-        if twice {
-            let ns = client_namespace(&app.app_id());
-            let mut batch = WriteBatch::new();
-            for (key, value) in w.store.scan(&ns, b"clent/", None, 10).unwrap() {
-                let key = String::from_utf8(key).unwrap();
-                let parts: Vec<&str> = key.split('/').collect();
-                let [prefix, claim, _, step] = parts[..] else {
-                    panic!("{key}")
-                };
-                let former = format!("{prefix}/{claim}/{step}");
-                batch.put(&ns, former.into_bytes(), value).unwrap();
-            }
-            w.store.commit(batch).unwrap();
-        }
-        let next = lose(&w, &router, &phone);
-        next.fail_next(Fault::Error {
-            path: "recovery/upload".into(),
-            code: ErrorCode::Unavailable,
-            current: json!({}),
-        });
-        write(&w, &next, &phone, ANOTHER, Wrote::Open);
-        app.refresh_identity().await.unwrap();
-        app.receive(None).await.unwrap_err();
-        let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
-        assert!(read.view.attempt(&ATTEMPT).is_none());
+    let (w, router, mut app, phone) = seen(Wrote::Open).await;
+    // The phone's certificate, for the upload.
+    app.receive(None).await.unwrap();
+    let next = lose(&w, &router, &phone);
+    next.fail_next(Fault::Error {
+        path: "recovery/upload".into(),
+        code: ErrorCode::Unavailable,
+        current: json!({}),
+    });
+    write(&w, &next, &phone, ANOTHER, Wrote::Open);
+    app.refresh_identity().await.unwrap();
+    app.receive(None).await.unwrap_err();
+    let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+    assert!(read.view.attempt(&ATTEMPT).is_none());
 
-        for again in [false, true] {
-            if again {
-                lose_again(&w, &router, &phone);
-            }
-            follow(&mut app).await;
-            let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
-            let mut attempts: Vec<_> = read.view.attempts.iter().map(|a| a.attempt_id).collect();
-            attempts.sort();
-            let case = format!("twice: {twice}, after another loss: {again}");
-            assert_eq!(attempts, [ATTEMPT, ANOTHER], "{case}");
-            assert!(read.view.divergent, "{case}");
+    for again in [false, true] {
+        if again {
+            lose_again(&w, &router, &phone);
         }
+        follow(&mut app).await;
+        let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+        let mut attempts: Vec<_> = read.view.attempts.iter().map(|a| a.attempt_id).collect();
+        attempts.sort();
+        let case = format!("after another loss: {again}");
+        assert_eq!(attempts, [ATTEMPT, ANOTHER], "{case}");
+        assert!(read.view.divergent, "{case}");
     }
 }
 
@@ -1117,117 +1098,5 @@ async fn test_claim_evidence_moved_after_a_loss_is_judged_by_the_loss() {
             let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
             assert!(matches!(lookup, ClaimLookup::DeletedAfterFinish(_)));
         }
-    }
-}
-
-/// A store that took its loss without noting it says nothing of where its claims were seen:
-/// a missing one stays a rollback.
-#[tokio::test]
-async fn test_claim_evidence_of_a_loss_without_its_note_is_a_rollback() {
-    let (w, router, mut app, phone) = seen(Wrote::Done).await;
-    lose(&w, &router, &phone);
-    follow(&mut app).await;
-    drop(app);
-    let ns = client_namespace(&app_keys("wallet").app_id_bytes());
-    let mut batch = WriteBatch::new();
-    batch.delete(&ns, b"clloss".to_vec()).unwrap();
-    w.store.commit(batch).unwrap();
-    let mut app = load(&w, &router, &w.store).await;
-    assert_rollback(&mut app, "no note").await;
-}
-
-/// The store and the backups that a client without the notes of a loss wrote, byte for byte:
-/// the wallet had read a note and three claims of the phone's (1 done, 2 open, 3 unknown), and
-/// settled claim 4 itself.
-#[derive(serde::Deserialize)]
-struct Written {
-    store: BTreeMap<String, String>,
-    backup: String,
-    layered: String,
-}
-
-/// The world [`Written`] was taken in, 61 seconds after its start.
-fn written() -> (World, Router, AppKeys, Written) {
-    let w = World::new();
-    let router = Router::of(&w);
-    approve_with(&w, &Permission::ALL);
-    let phone = w.other_app("phone", &Permission::ALL);
-    w.clock.advance_ms(61_000);
-    let written = serde_json::from_str(include_str!("schema_3.json")).unwrap();
-    (w, router, phone, written)
-}
-
-/// Such a store loads with its claims as they are, and follows a loss declared since.
-#[tokio::test]
-async fn test_claim_evidence_of_an_earlier_store_loads_and_follows_a_loss() {
-    let (w, router, phone, written) = written();
-    let ns = client_namespace(&app_keys("wallet").app_id_bytes());
-    let mut batch = WriteBatch::new();
-    for (key, value) in &written.store {
-        let (key, value) = (key.clone().into_bytes(), value.clone().into_bytes());
-        batch.put(&ns, key, value).unwrap();
-    }
-    w.store.commit(batch).unwrap();
-    let mut app = load(&w, &router, &w.store).await;
-    let mut held = Vec::new();
-    for claim in 1..=4u8 {
-        held.push(app.claim_evidence(&[claim; 32]).await.unwrap().unwrap());
-    }
-    for (key, value) in &written.store {
-        if key.starts_with("claim/") || key.starts_with("clent/") {
-            let now = w.store.get(&ns, key.as_bytes()).unwrap().unwrap();
-            assert_eq!(now, value.as_bytes(), "{key}");
-        }
-    }
-
-    let next = lose(&w, &router, &phone);
-    follow(&mut app).await;
-    assert_eq!(app.cursor().generation, 2);
-    // Of claim 1 it holds no entry to upload, so the next service never had it.
-    let lookup = app.read_claim_with_evidence(&[1; 32]).await.unwrap();
-    let held = Box::new(held.swap_remove(0));
-    assert_eq!(lookup, ClaimLookup::DeletedAfterFinish(held));
-    // The others came with its upload, and are held to that service from then on.
-    app.read_claim(&[2; 32]).await.unwrap().unwrap();
-    let doubt = app.claim_doubt(&[2; 32]).await.unwrap().unwrap();
-    assert_eq!(doubt.orphaned, vec![[2; 16]]);
-    app.read_claim(&[3; 32]).await.unwrap().unwrap();
-    let doubt = app.claim_doubt(&[3; 32]).await.unwrap().unwrap();
-    assert_eq!(doubt.unknown, vec![[3; 16]]);
-    assert_eq!(app.alarm(), None);
-    next.lock().shared.claims.remove(&[4; 32]).unwrap();
-    let error = app.read_claim(&[4; 32]).await.unwrap_err();
-    assert!(matches!(error, AppError::Alarm(Alarm::Rollback { .. })));
-}
-
-/// Such a backup, plain or layered, reads as the same bytes, restores, and follows a loss
-/// declared since. A backup carries no claims, so nothing is missing at the next service.
-#[tokio::test]
-async fn test_claim_evidence_of_an_earlier_backup_restores_and_follows_a_loss() {
-    for layered in [false, true] {
-        let (w, router, phone, written) = written();
-        let bytes = if layered {
-            written.layered
-        } else {
-            written.backup
-        };
-        let backup = AppBackup::from_bytes(bytes.as_bytes()).unwrap();
-        assert_eq!(backup.to_bytes().unwrap(), bytes.as_bytes());
-        let mut app = App::restore(
-            router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>),
-            w.protocol.clone(),
-            World::config(),
-            &backup,
-        )
-        .await
-        .unwrap();
-        lose(&w, &router, &phone);
-        follow(&mut app).await;
-        assert_eq!(app.cursor().generation, 2, "layered: {layered}");
-        for claim in 1..=4u8 {
-            let lookup = app.read_claim_with_evidence(&[claim; 32]).await.unwrap();
-            assert_eq!(lookup, ClaimLookup::Absent);
-        }
-        assert_eq!(app.alarm(), None, "layered: {layered}");
     }
 }

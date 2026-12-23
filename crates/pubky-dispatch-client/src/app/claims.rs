@@ -56,8 +56,7 @@ pub(crate) const STUB_SEEN: &str = "clstub";
 
 /// The generation the newest provider loss the app took ended (`clloss`), written in the
 /// commit that takes the loss: from then on the app notes where it sees each claim
-/// ([`SeenAt`]). Absent before one, and in a store that took its loss before the app kept
-/// it: a missing claim is judged there as if no loss had been.
+/// ([`SeenAt`]). Absent before one.
 pub(super) const LAST_LOSS: &str = "clloss";
 /// Where the app saw a claim, once it took a provider loss (`clseen/<claim_key>`).
 const SEEN_PREFIX: &str = "clseen/";
