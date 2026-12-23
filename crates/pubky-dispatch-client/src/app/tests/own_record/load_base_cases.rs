@@ -458,6 +458,113 @@ async fn test_own_record_load_kept_record_signed_later_than_a_record_it_never_sa
 }
 
 #[tokio::test]
+async fn test_own_record_load_kept_record_is_compared_once_an_unread_entry_verifies() {
+    // As above, but the first answer after the load shows an entry that doesn't verify, and
+    // only the next one the other device's record: the kept record still isn't sent over it,
+    // its change is held aside for its owner, and the other device's change is told.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut app = joined(&w, &store).await;
+    let id = app.app_id();
+    let before = w.clock.now_ms();
+    kept_change(&w, &mut app, 2, None, unreachable_ops()).await;
+    let kept_at = AppRecord::verify(app.record(), &w.alice.public())
+        .unwrap()
+        .updated_at();
+    drop(app);
+    let mut body = at_dispatch(&w, id).body().clone();
+    body.updated_at = before + 500;
+    assert!(body.updated_at < kept_at);
+    body.protocols
+        .insert(TASKS.into(), member(json!({ "t": 2 })).unwrap());
+    let theirs = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+    w.dispatch
+        .app_op(
+            &app_keys("wallet"),
+            OpKind::AppPut {
+                record: theirs.signed().clone(),
+            },
+        )
+        .unwrap();
+    {
+        let mut dispatch = w.dispatch.lock();
+        let entry = dispatch.apps.get_mut(&id).unwrap();
+        entry.shown_record = entry.receive_key.clone();
+    }
+    let mut app = loaded(&w, &store, id).await;
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    assert!(app.receive(None).await.is_err());
+    assert_eq!(
+        app.state.base_unread,
+        Some(RecordBaseCause::EntryUnverified)
+    );
+    assert!(app.state.pending_record.is_some());
+    w.dispatch.lock().apps.get_mut(&id).unwrap().shown_record = None;
+    let mut events = app.receive(None).await.unwrap().events;
+    events.extend(app.receive(None).await.unwrap().events);
+    assert_eq!(w.held(id).as_ref(), Some(theirs.signed()));
+    let changed = events.iter().filter_map(|event| match event {
+        AppEvent::MemberChanged { protocol, .. } => Some(protocol.as_str()),
+        _ => None,
+    });
+    // The kept change no longer stands either, so its owner is told too.
+    assert_eq!(changed.collect::<Vec<_>>(), [PROTO, TASKS]);
+    let held = app.held_record_edit(PROTO).await.unwrap().unwrap();
+    assert_eq!(held.member, member(json!({ "a": 2 })));
+    // Its owner makes the change again, over the other device's record.
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(PROTO, held.member.clone(), None)
+        .await
+        .unwrap();
+    let record = at_dispatch(&w, id);
+    assert_eq!(record.body().protocol(PROTO), held.member.as_ref());
+    assert_eq!(
+        record.body().protocol(TASKS),
+        member(json!({ "t": 2 })).as_ref()
+    );
+}
+
+#[tokio::test]
+async fn test_own_record_load_going_on_over_an_unread_entry_resolves_the_base() {
+    // The read after the load goes on over the entry with the kept change. The next change
+    // builds on that record, and needs no other look at the directory.
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut app = joined(&w, &store).await;
+    let id = app.app_id();
+    kept_change(&w, &mut app, 2, None, unreachable_ops()).await;
+    drop(app);
+    {
+        let mut dispatch = w.dispatch.lock();
+        let entry = dispatch.apps.get_mut(&id).unwrap();
+        entry.shown_record = entry.receive_key.clone();
+    }
+    let mut app = loaded(&w, &store, id).await;
+    app.receive(None).await.unwrap();
+    assert_eq!(w.held(id).as_ref(), Some(app.record()));
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/directory".into(),
+        after: 0,
+    });
+    w.clock.advance_ms(1_000);
+    app.set_protocol_member(TASKS, member(json!({ "t": 2 })), None)
+        .await
+        .unwrap();
+    let record = at_dispatch(&w, id);
+    assert_eq!(
+        record.body().protocol(PROTO),
+        member(json!({ "a": 2 })).as_ref()
+    );
+    assert_eq!(
+        record.body().protocol(TASKS),
+        member(json!({ "t": 2 })).as_ref()
+    );
+}
+
+#[tokio::test]
 async fn test_own_record_load_kept_record_waits_while_a_certificate_never_taken_is_listed() {
     // A change kept under C0; the own document then lists a certificate C1 the app never
     // gets. The kept record waits, it isn't sent and refused; the reads go on.

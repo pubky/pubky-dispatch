@@ -548,10 +548,10 @@ pub async fn recovery_upload_claim(world: &World) -> FlowResult {
         .into());
     }
     // After a loss an app attempts nothing until its reconciliation is over (Dispatch spec
-    // 12.6 steps 5 and 6): here the user confirms it is.
-    wallet
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await?;
+    // 12.6 steps 5 and 6): here each of its protocols ends it at once.
+    for protocol in wallet.protocols().names() {
+        wallet.end_reconcile_for(&protocol).await?;
+    }
     world.outcome(
         "the wallet's reconciliation ended",
         &json!({ "reconcile_mode": wallet.reconcile_mode() }),

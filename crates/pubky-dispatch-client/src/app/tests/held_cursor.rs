@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::app::{AppEvent, HeldCursor, UserConfirmed};
+use crate::app::{AppEvent, HeldCursor};
 
 /// `app` restored from `backup` into a store of its own, its newest identity.json
 /// confirmed.
@@ -16,7 +16,6 @@ async fn restored(w: &World, backup: &crate::app::AppBackup) -> App {
     )
     .await
     .unwrap();
-    app.end_reconcile(UserConfirmed::new()).await.ok();
     // The newest identity.json, confirmed after the restore, as the host does before any
     // attempt: only then does a page settle the verdict.
     app.refresh_identity().await.unwrap();
@@ -306,7 +305,7 @@ async fn test_held_cursor_clean_restore_followed_by_a_loss_reads_unknown() {
     restored.refresh_identity().await.unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.restore_held_cursor(), Some(HeldCursor::Clean));
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.end_reconcile_all().await.unwrap();
     declare_loss(&w, &router);
     w.dispatch.lock().not_hosted_unpinned = true;
     restored.refresh_identity().await.unwrap();

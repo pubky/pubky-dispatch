@@ -18,7 +18,6 @@
 //!   host is told once ([`AppEvent::RegisteredElsewhere`]). One after that key pauses the app
 //!   as at any time.
 
-use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
@@ -31,23 +30,13 @@ use super::events::{AppEvent, Duty};
 use super::state::{Device, HeldKey, KnownKid, RegStatus, Registration, Rotation, Tx, key};
 use super::{App, AppError, DeviceKeys, HeldKeyOut, Pause};
 use crate::client::Batch;
-use crate::client::answers::OwnDirectory;
+use crate::client::answers::{EntryPart, OwnDirectory, receive_key_n};
 use crate::error::ClientError;
 
 /// Where the receive key numbers end that an app takes from an answer it can't verify
 /// (Dispatch wire 6.2). An app that registered a key every second would reach it after 136
 /// years, and the numbers left above it never run out.
 const UNVERIFIED_N_END: u64 = 1 << 32;
-
-/// What [`App::own_directory_key`] read from the own directory.
-pub(crate) enum DirectoryKey {
-    /// The app's current receive key record, if the directory shows one, and the answer's
-    /// head.
-    Key(Option<ReceiveKeyRecord>, Box<SignedHead>),
-    /// The directory's `identity.json` stopped the app here (removed, unlisted, or another
-    /// generation): nothing more to do at this service (Dispatch wire 7.4.10).
-    NotCurrentHere,
-}
 
 /// What a registration of the own app seen in the feed means for the read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,8 +51,14 @@ pub(crate) enum RegistrationStep {
 
 impl App {
     /// The highest `n` the app holds a key for.
-    fn current_n(&self) -> Option<u64> {
+    pub(super) fn current_n(&self) -> Option<u64> {
         self.state.receive_keys.keys().next_back().copied()
+    }
+
+    /// The kid of the key with the highest `n` the app holds.
+    pub(super) fn current_kid(&self) -> Option<[u8; 8]> {
+        let newest = self.state.receive_keys.values().next_back();
+        newest.map(|held| held.key.kid)
     }
 
     /// Rotate if due (Dispatch spec 3.2, 3.6): immediately after taking a renewed
@@ -194,11 +189,19 @@ impl App {
                 })) => {
                     if !retried && let Some(next) = self.number_after(&held, &current) {
                         let mut tx = self.tx()?;
-                        // First what can fail: memory changes only with the commit.
+                        // Memory is ahead of the store until the commit, which sets `reload`
+                        // itself while it runs.
+                        let reload = std::mem::replace(&mut self.reload, true);
                         self.put_new_key(next, &mut tx)?;
                         // The number may even be this key's own, cut off by a reduction: the
                         // next registration tells ([`App::note_registered`]).
                         self.let_go(n, true, &mut tx)?;
+                        // Only a restore's own key goes above a key named: one made since the
+                        // backup, which its feed may not show any more.
+                        if let Some(named) = self.named_receive_key(&current) {
+                            self.take_unknown(&named, &mut tx)?;
+                        }
+                        self.reload = reload;
                         self.commit(tx).await?;
                         n = next;
                         retried = true;
@@ -220,9 +223,8 @@ impl App {
             .get("receive_key")
             .filter(|_| open)
             .and_then(|value| SignedDoc::from_strict_value(value).ok())
-            .filter(|doc| *doc != held.record && ReceiveKeyRecord::check_size(doc).is_ok())
-            .and_then(|doc| doc.peek::<ReceiveKeyBody>().ok())
-            .map(|body| body.n);
+            .filter(|doc| *doc != held.record)
+            .and_then(|doc| receive_key_n(&doc));
         let highest = conflict_highest_n(current).filter(|n| open || *n >= held.key.n);
         let next = named
             .or(highest)
@@ -302,12 +304,14 @@ impl App {
             tx.put(key::RESTORE, restore)?;
             // One tried above it was refused, and never was registered: the service takes
             // only the number after its highest (Dispatch wire 6.2). One whose batch is
-            // still to be answered stays: nothing refused it yet.
+            // still to be answered stays: nothing refused it yet. So does each on an app with
+            // several devices: another one may have made it.
+            let multi = self.state.device.multi_device;
             let refused: Vec<u64> = self
                 .state
                 .receive_keys
                 .range(n.saturating_add(1)..)
-                .filter(|(_, held)| !held.registered && held.pending.is_empty())
+                .filter(|(_, held)| !multi && !held.registered && held.pending.is_empty())
                 .map(|(above, _)| *above)
                 .collect();
             for above in refused {
@@ -319,13 +323,9 @@ impl App {
 
     /// Key `n` is registered, its rotation done: [`App::note_registered`], committed.
     async fn key_registered(&mut self, n: u64, at: Option<(u64, u64)>) -> Result<(), AppError> {
-        let now = self.now();
         let mut tx = self.tx()?;
         self.note_registered(n, at, &mut tx)?;
-        self.state.rotation.last_ms = now;
-        self.state.rotation.opened_since = false;
-        self.state.rotation.due_now = false;
-        tx.put(key::ROTATION, &self.state.rotation)?;
+        self.rotation_done(&mut tx)?;
         tx.put(key::CURSOR, &self.state.cursor)?;
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
@@ -335,26 +335,55 @@ impl App {
         Ok(())
     }
 
+    /// No rotation is due, in `tx` and memory: the next one's interval starts now.
+    pub(super) fn rotation_done(&mut self, tx: &mut Tx) -> Result<(), AppError> {
+        self.state.rotation = Rotation {
+            last_ms: self.now(),
+            opened_since: false,
+            due_now: false,
+        };
+        tx.put(key::ROTATION, &self.state.rotation)
+    }
+
+    /// The attempt to register key `n` ends, refused for a later key whose record can't be
+    /// read: the key the rotation was to replace is replaced already, and no other try would
+    /// tell more. The key stays, since an earlier send may have been applied, its answer
+    /// lost. The next rotation, an interval from now, goes above it.
+    pub(super) async fn end_registration(&mut self, n: u64) -> Result<(), AppError> {
+        let mut tx = self.tx()?;
+        self.let_go(n, true, &mut tx)?;
+        self.state.rotation.last_ms = self.now();
+        self.state.rotation.due_now = false;
+        tx.put(key::ROTATION, &self.state.rotation)?;
+        self.commit(tx).await
+    }
+
     /// A `409 conflict` on a registration (Dispatch wire 6.2): its `current.receive_key` is
     /// the key registered. The own key again is a lost answer; another device's makes this
-    /// one discard its key; a key no device made pauses the app (Dispatch spec 3.6).
+    /// one discard its key; a key no device made pauses the app (Dispatch spec 3.6). A later
+    /// one that can't be read ends the attempt ([`App::end_registration`]).
     pub(super) async fn registration_conflict(
         &mut self,
         n: u64,
         held: &HeldKey,
         current: &serde_json::Value,
     ) -> Result<bool, AppError> {
-        let Some(record) = self.conflict_receive_key(current).await? else {
+        let record = match self.conflict_receive_key(current).await? {
+            EntryPart::Verified(record) => record,
+            EntryPart::Unreadable => {
+                self.end_registration(n).await?;
+                return Ok(false);
+            }
             // Without any `current`, the service applied this very batch before, and its
             // proofs are gone (Dispatch wire 6.4 step 5): the key was registered, and a
             // reduction cut it off since. The next registration goes above it.
-            if !current.is_null() {
-                return Err(Self::no_key_named());
+            EntryPart::Missing if current.is_null() => {
+                let mut tx = self.tx()?;
+                self.let_go(n, true, &mut tx)?;
+                self.commit(tx).await?;
+                return Ok(false);
             }
-            let mut tx = self.tx()?;
-            self.let_go(n, true, &mut tx)?;
-            self.commit(tx).await?;
-            return Ok(false);
+            EntryPart::Missing => return Err(Self::no_key_named()),
         };
         if record.kid() == held.key.kid {
             self.key_registered(n, None).await?;
@@ -376,26 +405,41 @@ impl App {
             .and_then(|doc| ReceiveKeyRecord::verify(&doc, &self.state.cert).ok())
     }
 
-    /// [`App::named_receive_key`]; without one, the own entry in the directory (Dispatch wire
-    /// 6.2). `None` when neither shows a key.
+    /// The key that holds the place of a registration refused with a `409 conflict`:
+    /// [`App::named_receive_key`]; without one, the own entry's in the directory (Dispatch
+    /// wire 6.2). One whose record can't be read holds it only if the number the answer or
+    /// the entry shows is above the app's newest registered key. Otherwise nothing shows that
+    /// a later key is registered, and the refusal names none.
     pub(crate) async fn conflict_receive_key(
         &mut self,
         current: &serde_json::Value,
-    ) -> Result<Option<ReceiveKeyRecord>, AppError> {
+    ) -> Result<EntryPart<ReceiveKeyRecord>, AppError> {
         if let Some(record) = self.named_receive_key(current) {
-            return Ok(Some(record));
+            return Ok(EntryPart::Verified(record));
         }
-        match self.own_directory_key().await? {
-            DirectoryKey::Key(record, _) => Ok(record),
-            DirectoryKey::NotCurrentHere => {
-                Err(Refusal::NotNow("the app is not current at this service".into()).into())
-            }
+        let Some(OwnDirectory { entry, .. }) = self.own_directory_entry().await? else {
+            return Err(Refusal::NotNow("the app is not current at this service".into()).into());
+        };
+        if let EntryPart::Verified(record) = entry.receive_key {
+            return Ok(EntryPart::Verified(record));
         }
+        let named = current
+            .get("receive_key")
+            .and_then(|value| SignedDoc::from_strict_value(value).ok())
+            .and_then(|doc| receive_key_n(&doc));
+        let later = named
+            .max(entry.key_n)
+            .is_some_and(|n| self.above_registered(n));
+        Ok(if later {
+            EntryPart::Unreadable
+        } else {
+            EntryPart::Missing
+        })
     }
 
     pub(super) fn no_key_named() -> AppError {
         AppError::InvalidData(
-            "Dispatch wire 6.2: a registration conflict that names no receive key".into(),
+            "Dispatch wire 6.2: a registration conflict that names no later receive key".into(),
         )
     }
 
@@ -455,6 +499,16 @@ impl App {
         Ok(())
     }
 
+    /// Keep the registration of `record` as the app's own, in `tx` and memory, when the app
+    /// doesn't know its key: one made since the backup a restore came from. Devices that
+    /// share the app's keys learn of theirs from their sync.
+    fn take_unknown(&mut self, record: &ReceiveKeyRecord, tx: &mut Tx) -> Result<(), AppError> {
+        if self.state.known_kids.contains_key(&record.kid()) || self.state.device.multi_device {
+            return Ok(());
+        }
+        self.take_registration(record.n(), record.kid(), tx)
+    }
+
     /// Keep the registration `n` as the app's own, in `tx` and memory, met without its feed
     /// item: a restore takes it (Dispatch spec 3.6, 12.4).
     fn take_registration(&mut self, n: u64, kid: [u8; 8], tx: &mut Tx) -> Result<(), AppError> {
@@ -469,42 +523,17 @@ impl App {
         Ok(())
     }
 
-    /// Read the own directory for the app's current receive key record, taking any newer
-    /// `identity.json` the answer carries as [`App::take_directory_cert`] does (Dispatch
-    /// spec 12.5 step 4, Dispatch wire 7.4.10).
-    pub(crate) async fn own_directory_key(&mut self) -> Result<DirectoryKey, AppError> {
-        let OwnDirectory {
-            directory,
-            head,
-            unverified,
-        } = self.read_own_directory().await?;
-        let me = self.state.meta.app_id;
-        self.answer_ends_go_ahead(unverified);
-        let at = (head.generation == directory.identity.generation())
-            .then_some((head.generation, head.seq));
-        if directory.identity.version() > self.state.own_doc.version() {
-            self.take_own_copy_with(
-                directory.identity.clone(),
-                at,
-                Some(head.generation),
-                |_| Ok(()),
-            )
-            .await?;
+    /// Read the own entry in the directory, taking any newer `identity.json` the answer
+    /// carries, and nothing else of it (Dispatch spec 12.5 step 4, Dispatch wire 7.4.10).
+    pub(crate) async fn own_directory_entry(&mut self) -> Result<Option<OwnDirectory>, AppError> {
+        let own = self.read_own_directory().await?;
+        if !self
+            .take_directory_identity(&own.directory, &own.head)
+            .await?
+        {
+            return Ok(None);
         }
-        if self.not_current_here().is_some() {
-            return Ok(DirectoryKey::NotCurrentHere);
-        }
-        if head.generation > self.state.meta.generation {
-            return Err(Self::later_generation_answer());
-        }
-        Ok(DirectoryKey::Key(
-            directory
-                .apps
-                .into_iter()
-                .find(|app| app.app_id == me)
-                .and_then(|app| app.receive_key),
-            Box::new(head),
-        ))
+        Ok(Some(own))
     }
 
     /// A registration of the own app seen in the feed at `seq`, accepted at `at_ms`.
@@ -519,7 +548,6 @@ impl App {
             return Ok(RegistrationStep::Continue);
         };
         let n = record.n();
-        let now = self.now();
         let current = self.current_n();
         if let Some(held) = self.state.receive_keys.get(&n)
             && held.key.kid == record.kid()
@@ -528,10 +556,7 @@ impl App {
             let was_pending = !held.pending.is_empty() || held.reg_seq.is_none();
             self.note_registered(n, Some((seq, at_ms)), tx)?;
             if was_pending && current == Some(n) && n > 0 {
-                self.state.rotation.last_ms = now;
-                self.state.rotation.opened_since = false;
-                self.state.rotation.due_now = false;
-                tx.put(key::ROTATION, &self.state.rotation)?;
+                self.rotation_done(tx)?;
             }
             return Ok(RegistrationStep::Continue);
         }
@@ -654,10 +679,8 @@ impl App {
                 // may lack a key between the two.
                 held_current = key_open && held.pending.is_empty() && n <= n_floor;
                 self.note_registered(n, None, &mut tx)?;
-            } else if !self.state.known_kids.contains_key(&record.kid())
-                && !self.state.device.multi_device
-            {
-                self.take_registration(n, record.kid(), &mut tx)?;
+            } else {
+                self.take_unknown(record, &mut tx)?;
             }
         }
         if let Some(restore) = self.state.restore.as_mut() {
@@ -678,19 +701,23 @@ impl App {
     /// the certificate the own `identity.json` lists, which the backup may not hold
     /// ([`App::take_listed_cert_ahead`]).
     pub(crate) async fn register_restore_key(&mut self) -> Result<(), AppError> {
-        if !self.restore_key_open() {
-            return Ok(());
+        match self.try_restore_key().await {
+            Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
+            answered => return answered,
         }
-        let mut answered = self.register_own_key().await;
-        if let Err(error) = &answered
-            && error.code() == Some(ErrorCode::BadRequest)
-        {
-            // Boxed, as `App::receive_inner` says: every read awaits this.
-            Box::pin(self.take_listed_cert_ahead()).await?;
-            answered = self.register_own_key().await;
-        }
-        let registered = answered?;
-        if !registered {
+        // Boxed, as `App::receive_inner` says: every read awaits this.
+        Box::pin(self.take_listed_cert_ahead()).await?;
+        self.try_restore_key().await
+    }
+
+    /// [`App::register_restore_key`] under the certificate the app presents, once.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::BadRequest`] while the service takes no key under that certificate;
+    /// [`Refusal::NotNow`] when the number was taken meanwhile; a failed call or commit.
+    pub(super) async fn try_restore_key(&mut self) -> Result<(), AppError> {
+        if self.restore_key_open() && !self.register_own_key().await? {
             return Err(Refusal::NotNow(
                 "the number of its receive key was taken meanwhile".into(),
             )
@@ -744,8 +771,8 @@ impl App {
     /// not from a verified item under 30 days old, nor from a held head or own write
     /// (Dispatch wire 7.4.4). A device behind such a checkpoint continues from it in reconcile
     /// mode ([`App::reconcile_mode`]); its host reconciles its state with the other devices'
-    /// and then calls [`App::end_reconcile`], and until then the app makes no new attempt
-    /// for any of its protocols ([`App::may_attempt`]).
+    /// and then each protocol calls [`App::end_reconcile_for`], and until then the app makes
+    /// no new attempt for any of its protocols ([`App::may_attempt`]).
     ///
     /// What that gives up: a dishonest Dispatch can drop or hide the recent chain between a
     /// device's position and a checkpoint it signs, and the device only reconciles. What is
@@ -953,6 +980,7 @@ impl App {
             if put.is_err() {
                 // A batch over its size: memory may be ahead of the store.
                 self.reload = true;
+                self.save_needs_reload = true;
             }
             put?;
             self.commit(tx).await?;

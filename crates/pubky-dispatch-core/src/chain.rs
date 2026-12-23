@@ -1264,7 +1264,7 @@ impl Verifier {
 
     /// A verifier that continues from a checkpoint head's `seq` and chain hash (Dispatch wire
     /// 7.4.4): there is no previous time, so the next stub's isn't compared. An app takes it
-    /// only as an explicit recovery decision, in reconcile mode, or before its first read.
+    /// only in reconcile mode, its continuity unverified, or before its first read.
     pub fn from_checkpoint(checkpoint: &SignedHead) -> Self {
         let mut v = Self {
             generation: checkpoint.generation,
@@ -1461,8 +1461,8 @@ impl Verifier {
     /// until the stubs reach its `seq`. Accepting one drops the chain hashes behind it; batch
     /// IDs don't follow checkpoints.
     ///
-    /// What an app does when the stubs never reach a checkpoint beyond its position is its
-    /// recovery decision (Dispatch wire 7.4.4), which this verifier doesn't make.
+    /// What an app does when the stubs never reach a checkpoint beyond its position is the
+    /// app's own rule (Dispatch wire 7.4.4), which this verifier doesn't apply.
     ///
     /// # Errors
     ///

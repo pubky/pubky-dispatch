@@ -427,7 +427,6 @@ async fn test_record_members_restore_cannot_reoffer_after_newer_signed_withdrawa
             app.held_record_edit("tasks").await.unwrap(),
             held(Some(9), RecordExpiry::At(until))
         );
-        app.end_reconcile(UserConfirmed::new()).await.ok();
         app.receive(None).await.unwrap();
         assert_eq!(
             app.protocol_record("tasks").await.unwrap().expiry,

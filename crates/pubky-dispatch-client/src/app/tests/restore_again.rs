@@ -8,8 +8,7 @@ use super::*;
 use crate::StoreError;
 use crate::app::state::{LeaveState, encode, key};
 use crate::app::{
-    Alarm, AppBackup, AppError, AppEvent, HeldCursor, OutgoingMessage, RecordTarget, UserConfirmed,
-    provider,
+    Alarm, AppBackup, AppError, AppEvent, HeldCursor, OutgoingMessage, RecordTarget, provider,
 };
 use crate::store::{Fault as StoreFault, FaultStore, KeyValue, WriteBatch, client_namespace};
 use crate::testing::Fault;
@@ -323,20 +322,4 @@ async fn test_restore_again_after_a_read_cut_off_registers_one_key() {
     assert!(again.already_restored());
     goes_on(&w, &mut again, sealed).await;
     assert_eq!(again.restore_held_cursor(), Some(HeldCursor::Clean));
-}
-
-#[tokio::test]
-async fn test_restore_again_after_the_user_ended_reconciliation() {
-    // The user ended reconcile mode before the restore's first read: its checks still run.
-    let w = World::new();
-    let (me, backup) = backed_up(&w).await;
-    let mut first = restore(&w, &backup).await;
-    first.end_reconcile(UserConfirmed::new()).await.unwrap();
-    drop(first);
-    let mut again = restore(&w, &backup).await;
-    assert!(again.already_restored());
-    assert!(!again.reconcile_mode());
-    first_read(&mut again).await;
-    assert_eq!(again.restore_held_cursor(), Some(HeldCursor::Clean));
-    assert_eq!(w.dispatch.app(&me).receive_n, Some(1));
 }

@@ -49,7 +49,7 @@ use super::identity;
 use super::kept::{Ended, KeptBatchDrop};
 use super::state::{Tx, key};
 use super::{App, OpBatch, push};
-use crate::client::answers::{FeedQuery, RecoveryUpload};
+use crate::client::answers::{FeedQuery, OwnEntry, RecoveryUpload};
 use crate::client::{Batch, Credentials, DispatchClient};
 use crate::error::{ClientError, StoreError};
 
@@ -1458,8 +1458,6 @@ impl App {
         }
         self.state.meta.origin = doc.inbox().url.clone();
         self.state.meta.service_key = doc.inbox().service_key;
-        // Before the generation changes in memory: a go-ahead was for the service left.
-        self.go_ahead_ends();
         self.state.meta.generation = doc.generation();
         self.rebuild_client()?;
         self.state.cursor.generation = doc.generation();
@@ -1713,11 +1711,13 @@ impl App {
         }
         if self.base_unsettled() {
             match Box::pin(self.take_listed_cert()).await {
-                Ok(
-                    super::renewal::Listed::Key(_)
-                    | super::renewal::Listed::NoEntry
-                    | super::renewal::Listed::Unverified,
-                ) => {}
+                // The registration comes before any feed here, so the second read of an entry
+                // that doesn't verify and what follows from it do too.
+                Ok(super::renewal::Listed::Entry(_)) => {
+                    if !Box::pin(self.go_on_from_held_record()).await? {
+                        return Ok(Registering::NotHere);
+                    }
+                }
                 // A newer own identity.json the directory brought removes the app or names
                 // another generation: nothing is registered here, and the read follows it.
                 Ok(super::renewal::Listed::NotCurrentHere) => return Ok(Registering::NotHere),
@@ -1728,7 +1728,7 @@ impl App {
                 // app and refuses the certificate presented: propagate it so the caller handles
                 // it rather than settling the base as empty.
                 Err(error) if self.holds_no_record(&error) => {
-                    Box::pin(self.settle_base(None, None)).await?;
+                    Box::pin(self.settle_base(&OwnEntry::default())).await?;
                     self.base_read = true;
                 }
                 Err(error) => return Err(error),
@@ -1812,9 +1812,9 @@ impl App {
             .values()
             .next_back()
             .map(|held| (held.key.n, held.key.kid));
-        let (shown, head) = match self.own_directory_key().await {
-            Ok(super::rotation::DirectoryKey::Key(shown, head)) => (shown, Some(*head)),
-            Ok(super::rotation::DirectoryKey::NotCurrentHere) => return Ok(false),
+        let (shown, head) = match self.own_directory_entry().await {
+            Ok(Some(own)) => (own.entry.receive_key.into_verified(), Some(own.head)),
+            Ok(None) => return Ok(false),
             Err(error) if self.holds_no_record(&error) => (None, None),
             Err(error) => return Err(error),
         };
