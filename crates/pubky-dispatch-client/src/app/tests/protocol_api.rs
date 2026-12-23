@@ -4065,6 +4065,30 @@ async fn test_resend_past_30_days_from_first_acceptance_is_given_up() {
     assert_eq!(undelivered(&wallet.take_events(), &msg_id), vec![true]);
 }
 
+/// A re-send only queued goes by the same 30 days from the first acceptance, and once given up
+/// it isn't queued again (Dispatch spec 11).
+#[tokio::test]
+async fn test_queue_again_past_30_days_from_first_acceptance_is_given_up() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let alice = p.alice.identity().public();
+    shop.invite(&alice).await.unwrap();
+    let (msg_id, delivery) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
+    let Delivery::Accepted { accepted_at_ms } = delivery else {
+        panic!("{delivery:?}");
+    };
+    p.clock.set_ms(accepted_at_ms + 29 * DAY_MS);
+    wallet.queue_again(&msg_id).await.unwrap();
+    p.clock.set_ms(accepted_at_ms + 40 * DAY_MS);
+    wallet.take_events();
+    wallet.flush_outbox().await.unwrap();
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
+    assert_eq!(undelivered(&wallet.take_events(), &msg_id), vec![true]);
+    wallet.queue_again(&msg_id).await.unwrap_err();
+}
+
 #[tokio::test]
 async fn test_queue_stored_give_up_mark_is_pruned_after_its_month() {
     let p = Pair::new();

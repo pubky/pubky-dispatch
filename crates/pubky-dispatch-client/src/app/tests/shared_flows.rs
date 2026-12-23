@@ -1122,6 +1122,33 @@ async fn test_send_resend_seals_the_same_plaintext_again() {
     assert_eq!(sent.len(), 1);
 }
 
+/// Queued again, a sent message is tried by the next flush alone, once however often it was
+/// queued.
+#[tokio::test]
+async fn test_queue_again_leaves_the_resend_to_a_flush() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let (msg_id, _) = app.send(s.note("hello")).await.unwrap();
+    for _ in 0..2 {
+        app.queue_again(&msg_id).await.unwrap();
+    }
+    assert_eq!(s.peer.received(), vec![msg_id.clone()]);
+    app.flush_outbox().await.unwrap();
+    app.flush_outbox().await.unwrap();
+    assert_eq!(s.peer.received(), vec![msg_id.clone(), msg_id]);
+}
+
+#[tokio::test]
+async fn test_queue_again_of_an_unknown_message_is_refused() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let error = app.queue_again("no-such-message").await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::Usage(_))),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_send_sent_message_shows_every_acceptance_time() {
     let s = Setup::new();

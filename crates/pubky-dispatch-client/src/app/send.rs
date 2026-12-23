@@ -2790,6 +2790,27 @@ impl App {
         .await
     }
 
+    /// Queue a message sent in the last 30 days to be sent again, without a try: the next
+    /// [`App::flush_outbox`] or [`App::flush_message`] makes it, by the rules of
+    /// [`App::resend`]. A message still waiting for its first acceptance stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::resend`] before its try.
+    pub async fn queue_again(&mut self, msg_id: &str) -> Result<(), AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            if !self.prepare_resend(msg_id).await? {
+                return Err(AppError::Refused(Refusal::WontDeliver(
+                    WontDeliver::GivenUp,
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Prepare either retained copy for a re-send, unless its delivery was given up.
     /// Check before changing an accepted item's jobs or queuing its sent copy, so a repeated
     /// request neither delivers it nor reports it undelivered again (Dispatch spec 11).
