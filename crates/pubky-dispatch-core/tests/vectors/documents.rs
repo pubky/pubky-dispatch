@@ -537,8 +537,9 @@ fn document_variants(keys: &Keys, file: &Value, cert: &AppCert, docs: &HashMap<S
                 match st(c, "name") {
                     "duplicate: claims.read twice" => permissions.insert(0, permissions[0].clone()),
                     "reordered: claims.write before claims.read" => permissions.swap(0, 1),
-                    "a name that isn't a Dispatch permission: claims.admin" => {
-                        permissions.push(st(c, "extra_permission").into())
+                    "an unknown name twice: claims.admin" => {
+                        permissions.insert(0, st(c, "extra_permission").into());
+                        permissions.push(st(c, "extra_permission").into());
                     }
                     name => panic!("unknown permission rejection {name}"),
                 }
@@ -567,6 +568,43 @@ fn document_variants(keys: &Keys, file: &Value, cert: &AppCert, docs: &HashMap<S
                 );
             }
         }
+    }
+    // Names a later version may define, wherever they stand, are ignored.
+    for (i, c) in arr(&file["unknown_permissions"], "accepted")
+        .iter()
+        .enumerate()
+    {
+        let path = format!("/unknown_permissions/accepted/{i}");
+        let mut permissions = wallet.permissions.clone();
+        let position = int(c, "position") as usize;
+        permissions.insert(position, st(c, "extra_permission").into());
+        let permissions = json!(permissions);
+        let signed = changed_member(
+            cert.signed(),
+            "permissions",
+            &permissions,
+            secret,
+            labels::sig::APP_CERT,
+        );
+        let read = AppCert::verify(&signed, &wallet.identity).unwrap();
+        assert_eq!(read.hash(), signed.doc_hash().unwrap());
+        assert_eq!(
+            read.unknown_permissions().collect::<Vec<_>>(),
+            [st(c, "extra_permission")]
+        );
+        let granted = pubky_dispatch_core::scopes::permission_names(read.permissions());
+        assert_eq!(granted, wallet.permissions);
+        generated_members(
+            "documents.json",
+            &path,
+            &[
+                ("scopes", json!(cert.scopes())),
+                ("permissions", permissions),
+                ("granted", json!(granted)),
+            ],
+        );
+        emit_variant(&path, &signed);
+        assert!(AppCert::issue(&keys.identity_key(&wallet.identity), read.body().clone()).is_err());
     }
     let base = &docs["wallet app record"];
     for list in ["accepted", "refused"] {
@@ -1650,10 +1688,10 @@ fn check_export_transfer(keys: &Keys, docs: &HashMap<String, Doc>) {
 
 /// The rule a vector's `reason` names, as this crate words it.
 fn rule_of(reason: &str) -> &'static str {
-    if reason.contains("isn't a Dispatch permission") {
-        "isn't a Dispatch permission"
-    } else if reason.contains("not each once in the fixed order") {
-        "not each once in the fixed order"
+    if reason.contains("a name listed twice") {
+        "a name listed twice"
+    } else if reason.contains("not in the fixed order") {
+        "not in the fixed order"
     } else if reason.contains("isn't a scope name or name:<sub>") {
         "isn't a name or name:<sub>"
     } else if reason.contains("covers every") {

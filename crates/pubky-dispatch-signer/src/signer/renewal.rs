@@ -100,7 +100,9 @@ impl Signer {
     /// # Errors
     ///
     /// [`Refusal::NotListed`] for an app the newest `identity.json` doesn't list; the scope
-    /// refusals of [`crate::Protocols::terms`] for new scopes; [`Refusal::ScopeTaken`] for a
+    /// refusals of [`crate::Protocols::terms`] for new scopes;
+    /// [`Refusal::WrittenByLaterVersion`] for an app whose certificate names a Dispatch
+    /// permission this version doesn't know, whatever the change; [`Refusal::ScopeTaken`] for a
     /// new scope only one app at a time may hold that another listed app holds, never for one
     /// this app holds already; [`SignerError::InvalidData`] for an expiry the certificate
     /// rules refuse; otherwise as [`Signer::resume`].
@@ -159,6 +161,7 @@ impl Signer {
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the listed certificate isn't held",
             )))?;
+        check_reads_permissions(&old)?;
         let scopes = change.scopes.unwrap_or_else(|| old.scopes().to_vec());
         let terms = self.env.protocols.terms(&scopes)?;
         self.env
@@ -1035,7 +1038,8 @@ impl Signer {
     ///   with [`Alert::ClockOff`] (Dispatch spec 10.1).
     /// - A renewal the user didn't ask for never changes what a certificate grants: an app
     ///   whose scopes a registered protocol no longer owns or a scope rule now refuses, or
-    ///   which the protocols' tables now give other Dispatch permissions, is skipped, with
+    ///   which the protocols' tables now give other Dispatch permissions, or whose certificate
+    ///   names a permission this version doesn't know (Dispatch wire 3.1), is skipped, with
     ///   [`Alert::RenewalSkipped`] naming why (design note, decision 2). A refusal that
     ///   concerns one app only doesn't hold back the others.
     /// - [`Alert::ClockOff`] clears itself at the first run that finds the clocks agreeing.
@@ -1102,6 +1106,17 @@ impl Signer {
                 skipped.push(Alert::RenewalsStopped {
                     app_id: listed.app_id,
                     expires_at: cert.expires_at(),
+                });
+                continue;
+            }
+            // A later version's certificate is left as it is (Dispatch spec 12.8).
+            let unknown: Vec<String> = cert.unknown_permissions().map(str::to_owned).collect();
+            if !unknown.is_empty() {
+                skipped.push(Alert::RenewalSkipped {
+                    app_id: listed.app_id,
+                    reason: RenewalSkip::WrittenByLaterVersion {
+                        permissions: unknown,
+                    },
                 });
                 continue;
             }
@@ -1364,6 +1379,20 @@ pub(super) fn listed_bundle_ranges(
         }
     }
     (held, stored)
+}
+
+/// Refuse to build on a certificate that names a Dispatch permission this version doesn't know:
+/// a later version of the signer issued it, and a certificate signed over it here would drop
+/// that name (Dispatch spec 12.8; Dispatch wire 3.1).
+///
+/// # Errors
+///
+/// [`Refusal::WrittenByLaterVersion`].
+pub(super) fn check_reads_permissions(cert: &AppCert) -> Result<()> {
+    if cert.unknown_permissions().next().is_some() {
+        return Err(Refusal::WrittenByLaterVersion.into());
+    }
+    Ok(())
 }
 
 /// Whether a scope has keys, for a rotation: one no registered protocol owns counts as keyed,

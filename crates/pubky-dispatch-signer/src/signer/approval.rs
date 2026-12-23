@@ -367,7 +367,9 @@ impl Signer {
     /// [`Refusal::Scopes`], [`Refusal::UnknownScopes`] or [`Refusal::ProtocolRule`] for the
     /// scopes, and [`Refusal::ProtocolRule`] for grant paths a protocol's rule refuses;
     /// [`Refusal::AppRequest`] with the step that failed, a listed App ID with other
-    /// keys included; [`Refusal::ScopeTaken`] with the app that holds the scope;
+    /// keys included; [`Refusal::WrittenByLaterVersion`] for a renewal of an app whose
+    /// certificate names a Dispatch permission this version doesn't know;
+    /// [`Refusal::ScopeTaken`] with the app that holds the scope;
     /// [`Refusal::NotSetUp`] before the first version.
     pub fn review(&self, request: &SignedDoc, auth: &AuthRequest) -> Result<AppReview> {
         let identity = self.state.identity;
@@ -402,6 +404,14 @@ impl Signer {
                 reason: refused.error.to_string(),
             })?;
         let body = request.body();
+        // A renewal builds on the certificate the app holds, so one this version doesn't read
+        // whole is refused before the user is asked (Dispatch spec 12.8).
+        if let Some(held) = doc
+            .listed_cert(&body.app_id)
+            .and_then(|hash| listed.iter().find(|cert| cert.hash() == hash))
+        {
+            super::renewal::check_reads_permissions(held)?;
+        }
         // A protocol adds its paths for reading and writing: one asked for read only is the
         // app's own choice (Dispatch wire 3.9 step 3).
         let grant_paths: Vec<AskedPath> = paths

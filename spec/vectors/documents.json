@@ -1018,7 +1018,7 @@
           "lists.manage",
           "reply.add"
         ],
-        "reason": "invalid: permissions: not each once in the fixed order",
+        "reason": "invalid: permissions: a name listed twice",
         "scopes": [
           "tasks",
           "tasks_people",
@@ -1039,7 +1039,7 @@
           "lists.manage",
           "reply.add"
         ],
-        "reason": "invalid: permissions: not each once in the fixed order",
+        "reason": "invalid: permissions: not in the fixed order",
         "scopes": [
           "tasks",
           "tasks_people",
@@ -1051,10 +1051,11 @@
         }
       },
       {
-        "body": "{\"v\":1,\"kind\":\"pubky-dispatch.app_cert\",\"identity\":\"3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by\",\"app_id\":\"1ui67gx683i4nh5hmgbywkrkgc\",\"signing_key\":\"PCRQ05oBHn-wi_6v7B1LfvcyJ65d0j0v4Wfp5PvrmbQ\",\"bundle_key\":\"pK7MZ6vvB_z7R5Vr9t_j34_Sej432iZ4Ec1_rHWq_g0\",\"scopes\":[\"tasks\",\"tasks_people\",\"tasks_people_admin\"],\"permissions\":[\"claims.read\",\"claims.write\",\"lists.read\",\"lists.manage\",\"reply.add\",\"claims.admin\"],\"issued_at\":\"2025-12-01T00:00:00.000Z\",\"expires_at\":\"2026-12-01T00:00:00.000Z\"}",
+        "body": "{\"v\":1,\"kind\":\"pubky-dispatch.app_cert\",\"identity\":\"3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by\",\"app_id\":\"1ui67gx683i4nh5hmgbywkrkgc\",\"signing_key\":\"PCRQ05oBHn-wi_6v7B1LfvcyJ65d0j0v4Wfp5PvrmbQ\",\"bundle_key\":\"pK7MZ6vvB_z7R5Vr9t_j34_Sej432iZ4Ec1_rHWq_g0\",\"scopes\":[\"tasks\",\"tasks_people\",\"tasks_people_admin\"],\"permissions\":[\"claims.admin\",\"claims.read\",\"claims.write\",\"lists.read\",\"lists.manage\",\"reply.add\",\"claims.admin\"],\"issued_at\":\"2025-12-01T00:00:00.000Z\",\"expires_at\":\"2026-12-01T00:00:00.000Z\"}",
         "extra_permission": "claims.admin",
-        "name": "a name that isn't a Dispatch permission: claims.admin",
+        "name": "an unknown name twice: claims.admin",
         "permissions": [
+          "claims.admin",
           "claims.read",
           "claims.write",
           "lists.read",
@@ -1062,19 +1063,19 @@
           "reply.add",
           "claims.admin"
         ],
-        "reason": "invalid: permissions: \"claims.admin\" isn't a Dispatch permission",
+        "reason": "invalid: permissions: a name listed twice",
         "scopes": [
           "tasks",
           "tasks_people",
           "tasks_people_admin"
         ],
         "signed": {
-          "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX2NlcnQiLCJpZGVudGl0eSI6IjNtd2d0cnducG40ajZuczd4cDVnc2p4ejF5cHFjcWIxaWRvMWZ5ejlveWZmNXFrZTUzYnkiLCJhcHBfaWQiOiIxdWk2N2d4NjgzaTRuaDVobWdieXdrcmtnYyIsInNpZ25pbmdfa2V5IjoiUENSUTA1b0JIbi13aV82djdCMUxmdmN5SjY1ZDBqMHY0V2ZwNVB2cm1iUSIsImJ1bmRsZV9rZXkiOiJwSzdNWjZ2dkJfejdSNVZyOXRfajM0X1NlajQzMmlaNEVjMV9ySFdxX2cwIiwic2NvcGVzIjpbInRhc2tzIiwidGFza3NfcGVvcGxlIiwidGFza3NfcGVvcGxlX2FkbWluIl0sInBlcm1pc3Npb25zIjpbImNsYWltcy5yZWFkIiwiY2xhaW1zLndyaXRlIiwibGlzdHMucmVhZCIsImxpc3RzLm1hbmFnZSIsInJlcGx5LmFkZCIsImNsYWltcy5hZG1pbiJdLCJpc3N1ZWRfYXQiOiIyMDI1LTEyLTAxVDAwOjAwOjAwLjAwMFoiLCJleHBpcmVzX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMC4wMDBaIn0",
-          "sig": "f1mx_XUSRYk_hTfiIlcp0t4nqOWms0mLiIXdqduyepmTpoXwzhOZsDuKzRBSZRj6VtCO_uMMc0lrgAyjUn4lDg"
+          "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX2NlcnQiLCJpZGVudGl0eSI6IjNtd2d0cnducG40ajZuczd4cDVnc2p4ejF5cHFjcWIxaWRvMWZ5ejlveWZmNXFrZTUzYnkiLCJhcHBfaWQiOiIxdWk2N2d4NjgzaTRuaDVobWdieXdrcmtnYyIsInNpZ25pbmdfa2V5IjoiUENSUTA1b0JIbi13aV82djdCMUxmdmN5SjY1ZDBqMHY0V2ZwNVB2cm1iUSIsImJ1bmRsZV9rZXkiOiJwSzdNWjZ2dkJfejdSNVZyOXRfajM0X1NlajQzMmlaNEVjMV9ySFdxX2cwIiwic2NvcGVzIjpbInRhc2tzIiwidGFza3NfcGVvcGxlIiwidGFza3NfcGVvcGxlX2FkbWluIl0sInBlcm1pc3Npb25zIjpbImNsYWltcy5hZG1pbiIsImNsYWltcy5yZWFkIiwiY2xhaW1zLndyaXRlIiwibGlzdHMucmVhZCIsImxpc3RzLm1hbmFnZSIsInJlcGx5LmFkZCIsImNsYWltcy5hZG1pbiJdLCJpc3N1ZWRfYXQiOiIyMDI1LTEyLTAxVDAwOjAwOjAwLjAwMFoiLCJleHBpcmVzX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMC4wMDBaIn0",
+          "sig": "7l2d_6SL4lWSQljlUzp0z7RpHfdIZLQcqa7YkocP1m6CLPrGZKjR_GBpkahss19oILGUsqIxQwVCSMlDpe89BQ"
         }
       }
     ],
-    "description": "Wire 3.1: certificates every verifier refuses, the Dispatch included, for a permissions list that isn't well formed: a name that isn't a Dispatch permission, a name twice, or names out of the fixed order. Each is the wallet certificate of documents with permissions changed, signed by alice's identity key; the signatures verify. reason is the prototype's wording at the Dispatch."
+    "description": "Wire 3.1: certificates every verifier refuses, the Dispatch included, for a permissions list that isn't well formed: a name twice, known or not, or Dispatch permissions out of the fixed order. Each is the wallet certificate of documents with permissions changed, signed by alice's identity key; the signatures verify."
   },
   "scope_rule": {
     "accepted": [
@@ -1371,5 +1372,100 @@
   "unfreeze": {
     "freeze_hash": "JyDpXafOMLBXqA_HPG3Nluuorxc-UlLiSNIYzTF9qwU",
     "sig": "CaTQKL0_-38XC0w2yznWXNWcFqdQ0jhDUFpSIWcskFhBTJyejw58ronSaq_aO4ukTChVaRPcABaQCLz_V7h6Dw"
+  },
+  "unknown_permissions": {
+    "accepted": [
+      {
+        "body": "{\"v\":1,\"kind\":\"pubky-dispatch.app_cert\",\"identity\":\"3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by\",\"app_id\":\"1ui67gx683i4nh5hmgbywkrkgc\",\"signing_key\":\"PCRQ05oBHn-wi_6v7B1LfvcyJ65d0j0v4Wfp5PvrmbQ\",\"bundle_key\":\"pK7MZ6vvB_z7R5Vr9t_j34_Sej432iZ4Ec1_rHWq_g0\",\"scopes\":[\"tasks\",\"tasks_people\",\"tasks_people_admin\"],\"permissions\":[\"claims.read\",\"claims.write\",\"lists.read\",\"lists.manage\",\"reply.add\",\"claims.admin\"],\"issued_at\":\"2025-12-01T00:00:00.000Z\",\"expires_at\":\"2026-12-01T00:00:00.000Z\"}",
+        "extra_permission": "claims.admin",
+        "granted": [
+          "claims.read",
+          "claims.write",
+          "lists.read",
+          "lists.manage",
+          "reply.add"
+        ],
+        "name": "an unknown name after the Dispatch permissions",
+        "permissions": [
+          "claims.read",
+          "claims.write",
+          "lists.read",
+          "lists.manage",
+          "reply.add",
+          "claims.admin"
+        ],
+        "position": 5,
+        "scopes": [
+          "tasks",
+          "tasks_people",
+          "tasks_people_admin"
+        ],
+        "signed": {
+          "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX2NlcnQiLCJpZGVudGl0eSI6IjNtd2d0cnducG40ajZuczd4cDVnc2p4ejF5cHFjcWIxaWRvMWZ5ejlveWZmNXFrZTUzYnkiLCJhcHBfaWQiOiIxdWk2N2d4NjgzaTRuaDVobWdieXdrcmtnYyIsInNpZ25pbmdfa2V5IjoiUENSUTA1b0JIbi13aV82djdCMUxmdmN5SjY1ZDBqMHY0V2ZwNVB2cm1iUSIsImJ1bmRsZV9rZXkiOiJwSzdNWjZ2dkJfejdSNVZyOXRfajM0X1NlajQzMmlaNEVjMV9ySFdxX2cwIiwic2NvcGVzIjpbInRhc2tzIiwidGFza3NfcGVvcGxlIiwidGFza3NfcGVvcGxlX2FkbWluIl0sInBlcm1pc3Npb25zIjpbImNsYWltcy5yZWFkIiwiY2xhaW1zLndyaXRlIiwibGlzdHMucmVhZCIsImxpc3RzLm1hbmFnZSIsInJlcGx5LmFkZCIsImNsYWltcy5hZG1pbiJdLCJpc3N1ZWRfYXQiOiIyMDI1LTEyLTAxVDAwOjAwOjAwLjAwMFoiLCJleHBpcmVzX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMC4wMDBaIn0",
+          "sig": "f1mx_XUSRYk_hTfiIlcp0t4nqOWms0mLiIXdqduyepmTpoXwzhOZsDuKzRBSZRj6VtCO_uMMc0lrgAyjUn4lDg"
+        }
+      },
+      {
+        "body": "{\"v\":1,\"kind\":\"pubky-dispatch.app_cert\",\"identity\":\"3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by\",\"app_id\":\"1ui67gx683i4nh5hmgbywkrkgc\",\"signing_key\":\"PCRQ05oBHn-wi_6v7B1LfvcyJ65d0j0v4Wfp5PvrmbQ\",\"bundle_key\":\"pK7MZ6vvB_z7R5Vr9t_j34_Sej432iZ4Ec1_rHWq_g0\",\"scopes\":[\"tasks\",\"tasks_people\",\"tasks_people_admin\"],\"permissions\":[\"claims.read\",\"claims.write\",\"claims.admin\",\"lists.read\",\"lists.manage\",\"reply.add\"],\"issued_at\":\"2025-12-01T00:00:00.000Z\",\"expires_at\":\"2026-12-01T00:00:00.000Z\"}",
+        "extra_permission": "claims.admin",
+        "granted": [
+          "claims.read",
+          "claims.write",
+          "lists.read",
+          "lists.manage",
+          "reply.add"
+        ],
+        "name": "an unknown name between them",
+        "permissions": [
+          "claims.read",
+          "claims.write",
+          "claims.admin",
+          "lists.read",
+          "lists.manage",
+          "reply.add"
+        ],
+        "position": 2,
+        "scopes": [
+          "tasks",
+          "tasks_people",
+          "tasks_people_admin"
+        ],
+        "signed": {
+          "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX2NlcnQiLCJpZGVudGl0eSI6IjNtd2d0cnducG40ajZuczd4cDVnc2p4ejF5cHFjcWIxaWRvMWZ5ejlveWZmNXFrZTUzYnkiLCJhcHBfaWQiOiIxdWk2N2d4NjgzaTRuaDVobWdieXdrcmtnYyIsInNpZ25pbmdfa2V5IjoiUENSUTA1b0JIbi13aV82djdCMUxmdmN5SjY1ZDBqMHY0V2ZwNVB2cm1iUSIsImJ1bmRsZV9rZXkiOiJwSzdNWjZ2dkJfejdSNVZyOXRfajM0X1NlajQzMmlaNEVjMV9ySFdxX2cwIiwic2NvcGVzIjpbInRhc2tzIiwidGFza3NfcGVvcGxlIiwidGFza3NfcGVvcGxlX2FkbWluIl0sInBlcm1pc3Npb25zIjpbImNsYWltcy5yZWFkIiwiY2xhaW1zLndyaXRlIiwiY2xhaW1zLmFkbWluIiwibGlzdHMucmVhZCIsImxpc3RzLm1hbmFnZSIsInJlcGx5LmFkZCJdLCJpc3N1ZWRfYXQiOiIyMDI1LTEyLTAxVDAwOjAwOjAwLjAwMFoiLCJleHBpcmVzX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMC4wMDBaIn0",
+          "sig": "yHcg-QxoPwU1UUdThMsSd1EyLdMdwIimMgy3opEGXpnSDP8m_NJafaobKYb36uVvERGHsxCFGGLbKZfOQykHBw"
+        }
+      },
+      {
+        "body": "{\"v\":1,\"kind\":\"pubky-dispatch.app_cert\",\"identity\":\"3mwgtrwnpn4j6ns7xp5gsjxz1ypqcqb1ido1fyz9oyff5qke53by\",\"app_id\":\"1ui67gx683i4nh5hmgbywkrkgc\",\"signing_key\":\"PCRQ05oBHn-wi_6v7B1LfvcyJ65d0j0v4Wfp5PvrmbQ\",\"bundle_key\":\"pK7MZ6vvB_z7R5Vr9t_j34_Sej432iZ4Ec1_rHWq_g0\",\"scopes\":[\"tasks\",\"tasks_people\",\"tasks_people_admin\"],\"permissions\":[\"claims.admin\",\"claims.read\",\"claims.write\",\"lists.read\",\"lists.manage\",\"reply.add\"],\"issued_at\":\"2025-12-01T00:00:00.000Z\",\"expires_at\":\"2026-12-01T00:00:00.000Z\"}",
+        "extra_permission": "claims.admin",
+        "granted": [
+          "claims.read",
+          "claims.write",
+          "lists.read",
+          "lists.manage",
+          "reply.add"
+        ],
+        "name": "an unknown name before them",
+        "permissions": [
+          "claims.admin",
+          "claims.read",
+          "claims.write",
+          "lists.read",
+          "lists.manage",
+          "reply.add"
+        ],
+        "position": 0,
+        "scopes": [
+          "tasks",
+          "tasks_people",
+          "tasks_people_admin"
+        ],
+        "signed": {
+          "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX2NlcnQiLCJpZGVudGl0eSI6IjNtd2d0cnducG40ajZuczd4cDVnc2p4ejF5cHFjcWIxaWRvMWZ5ejlveWZmNXFrZTUzYnkiLCJhcHBfaWQiOiIxdWk2N2d4NjgzaTRuaDVobWdieXdrcmtnYyIsInNpZ25pbmdfa2V5IjoiUENSUTA1b0JIbi13aV82djdCMUxmdmN5SjY1ZDBqMHY0V2ZwNVB2cm1iUSIsImJ1bmRsZV9rZXkiOiJwSzdNWjZ2dkJfejdSNVZyOXRfajM0X1NlajQzMmlaNEVjMV9ySFdxX2cwIiwic2NvcGVzIjpbInRhc2tzIiwidGFza3NfcGVvcGxlIiwidGFza3NfcGVvcGxlX2FkbWluIl0sInBlcm1pc3Npb25zIjpbImNsYWltcy5hZG1pbiIsImNsYWltcy5yZWFkIiwiY2xhaW1zLndyaXRlIiwibGlzdHMucmVhZCIsImxpc3RzLm1hbmFnZSIsInJlcGx5LmFkZCJdLCJpc3N1ZWRfYXQiOiIyMDI1LTEyLTAxVDAwOjAwOjAwLjAwMFoiLCJleHBpcmVzX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMC4wMDBaIn0",
+          "sig": "M4bWuz5-6OAZH3K12xAxHq5L_Sd9D8YFlBaN7FlVe7DV8TwX4wOPDQZTWQlZ354_seDggVMTENmAOjkoxdEhDw"
+        }
+      }
+    ],
+    "description": "Wire 3.1: certificates every verifier takes, the Dispatch included, with a permission name it doesn't know. The name grants nothing, and it may stand anywhere: granted is what the certificate grants a reader of this version. The signature and the document hash are over the signed bytes, the name included. Each is the wallet certificate of documents with extra_permission put at position in permissions, signed by alice's identity key. No signer of this version makes one, or renews an app that holds one (Wire 3.8)."
   }
 }

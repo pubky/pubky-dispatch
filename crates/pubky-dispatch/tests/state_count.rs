@@ -363,6 +363,70 @@ async fn test_state_count_compares_the_rows_retained_at_commit() {
 }
 
 #[tokio::test]
+async fn test_state_count_keeps_the_touched_rows_uncompressed() {
+    let Some(db) = with_account().await else {
+        return;
+    };
+    // A document that compresses well: 200,000 bytes, twice that as the row's JSON.
+    let item = "INSERT INTO chain_items (account_id, generation, seq, item_type, item_bytes, \
+                envelope, chain_hash, server_time_ms) \
+                VALUES ($1, 1, 1, 'op', decode(repeat('ab', 200000), 'hex'), 'e', \
+                decode(repeat('09', 32), 'hex'), 1)";
+    assert!(commit_with(&db, item).await);
+    let stored = "SELECT max(pg_column_size(coalesce(initial, final_value)))::bigint \
+                  FROM pg_temp.dispatch_state_rows";
+    let delete = "DELETE FROM chain_items WHERE account_id = $1";
+    // Undone, then kept: the table outlives a transaction rolled back, and is empty after
+    // each.
+    for keep in [false, true] {
+        let mut txn = db.store().begin(ID).await.expect("begin").expect("account");
+        let before: Option<i64> = sqlx::query_scalar(stored)
+            .fetch_one(txn.conn())
+            .await
+            .expect("size");
+        assert_eq!(before, None, "no row of an earlier transaction");
+        sqlx::query(delete)
+            .bind(ID)
+            .execute(txn.conn())
+            .await
+            .expect("delete");
+        let size: Option<i64> = sqlx::query_scalar(stored)
+            .fetch_one(txn.conn())
+            .await
+            .expect("size");
+        assert!(size > Some(400_000), "stored whole: {size:?}");
+        if keep {
+            assert!(txn.commit().await.expect("commit").counted());
+        } else {
+            drop(txn);
+        }
+    }
+    // A connection the service didn't open makes the table by the trigger, compressed.
+    assert!(commit_with(&db, item).await);
+    let mut conn = PgConnection::connect_with(db.options())
+        .await
+        .expect("conn");
+    sqlx::query("SELECT set_config('dispatch.locked', 'on', false)")
+        .execute(&mut conn)
+        .await
+        .expect("locked");
+    let mut tx = conn.begin().await.expect("begin");
+    sqlx::query(delete)
+        .bind(ID)
+        .execute(&mut *tx)
+        .await
+        .expect("delete");
+    let size: Option<i64> = sqlx::query_scalar(stored)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("size");
+    assert!(size < Some(100_000), "{size:?}");
+    drop(tx);
+    conn.close().await.expect("close");
+    db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_state_count_refused_write_rolled_back_counts_nothing() {
     let Some(db) = with_account().await else {
         return;

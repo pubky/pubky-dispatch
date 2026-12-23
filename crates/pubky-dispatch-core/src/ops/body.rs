@@ -28,6 +28,13 @@ use crate::time::rfc3339;
 /// (Dispatch wire 6.1, 6.4 step 2).
 pub const MAX_OP_BYTES: usize = 524_288;
 
+/// The most conditions one operation carries, else `400 bad_request` (Dispatch wire 6.3).
+pub const MAX_CONDITIONS: usize = 64;
+
+fn too_many_conditions<T>() -> Result<T> {
+    invalid("Dispatch wire 6.3: more than 64 conditions in one operation")
+}
+
 /// The bytes a signed operation takes in its compact carrying form `{"body":"<body>",
 /// "sig":"<sig>"}` without whitespace: 20 bytes plus its two base64url texts (Dispatch wire
 /// 6.1), whatever whitespace or escapes the request itself uses.
@@ -772,6 +779,7 @@ impl OpBody {
         let conditions = match opt(&v, "conditions") {
             None => Vec::new(),
             Some(list) => match list.as_array() {
+                Some(items) if items.len() > MAX_CONDITIONS => return too_many_conditions(),
                 Some(items) => items
                     .iter()
                     .map(Condition::read)
@@ -845,8 +853,8 @@ impl SignedOp {
     /// # Errors
     ///
     /// [`Error::Invalid`] if `app_id` isn't the writer's (the App ID of its key, or `None`
-    /// for the identity key), an integer is out of range, or the operation is over 512 KiB in
-    /// its carrying form.
+    /// for the identity key), an integer is out of range, or the operation has more than
+    /// [`MAX_CONDITIONS`] conditions or is over 512 KiB in its carrying form.
     pub fn sign(writer: &impl Signs, body: OpBody) -> Result<Self> {
         let key = writer.public_key();
         let writer_ok = match &body.app_id {
@@ -855,6 +863,9 @@ impl SignedOp {
         };
         if !writer_ok {
             return invalid("Dispatch wire 6.1: app_id isn't the writer's");
+        }
+        if body.conditions.len() > MAX_CONDITIONS {
+            return too_many_conditions();
         }
         body.check_ints()?;
         let bytes = body.to_json()?;
@@ -1303,6 +1314,25 @@ mod tests {
         signer_body.app_id = None;
         let signed = SignedOp::sign(&identity(), signer_body).unwrap();
         assert!(SignedOp::verify(signed.signed(), &id, &id, None).is_ok());
+    }
+
+    #[test]
+    fn test_signed_op_carries_at_most_64_conditions() {
+        let mut most = body(attempt());
+        most.conditions = vec![
+            Condition::ClaimStep {
+                claim_key: [9; 32],
+                step: 0,
+            };
+            MAX_CONDITIONS
+        ];
+        let signed = SignedOp::sign(&app(), most.clone()).unwrap();
+        assert_eq!(SignedOp::peek(signed.signed()).unwrap().body(), &most);
+        let mut over = most;
+        over.conditions.push(over.conditions[0]);
+        let refused = OpBody::parse(&over.to_json().unwrap()).unwrap_err();
+        assert_eq!(refused.status(), 400);
+        assert!(SignedOp::sign(&app(), over).is_err());
     }
 
     #[test]
