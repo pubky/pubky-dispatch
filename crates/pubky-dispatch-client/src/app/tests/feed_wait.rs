@@ -2664,8 +2664,9 @@ async fn test_outbox_recipients_are_those_the_next_flush_reads() {
         (vec![], vec![carol, erin, frank]),
         (vec![], vec![grace, heidi]),
         (vec![], vec![carol, erin, frank]),
-        // Never tried: these go first, and the pass goes on with the fourth try.
-        (vec![ivan, judy, karl], vec![ivan, judy, karl, grace]),
+        // Never tried: these go first, and alone, since the others couldn't be read.
+        (vec![ivan, judy, karl], vec![ivan, judy, karl]),
+        (vec![], vec![grace, heidi]),
     ];
     for (queued, expected) in passes {
         queue_to(&s, &mut app, &queued).await;
@@ -2915,49 +2916,65 @@ async fn test_flush_outbox_while_more_stops_after_one_pass() {
     assert_eq!(tries(&app, &ids).await, [1; 6]);
 }
 
-/// Ten messages that keep failing, and a pass over them under way that has tried four. With
-/// `gone_round` it began at the last of them and went round the queue, so it is past the place
-/// of a message queued next.
-async fn failing_pass(s: &Setup, gone_round: bool) -> (App, Vec<String>) {
-    let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
-    let carol = identity("carol").public();
+/// Ten messages to a counterparty whose Dispatch fails each request, and a pass over them under
+/// way that has tried four. With `second` it is the second one over the first nine: the tenth
+/// was queued since, and went first.
+async fn failing_pass(s: &Setup, second: bool) -> (App, Vec<String>) {
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, _) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let carol = s.slow_failing_counterparty(&app, &store, "carol", 0).await;
     let mut ids = Vec::new();
-    // The later pass starts with the last one when it is queued after the earlier pass.
-    let earlier = if gone_round { 9 } else { 10 };
+    let earlier = if second { 9 } else { 10 };
     ids.extend(queue_to(s, &mut app, &[carol; 10][..earlier]).await);
-    while app.flush_outbox().await.unwrap().more {}
+    if second {
+        s.flush_while_more(&mut app).await;
+    }
     ids.extend(queue_to(s, &mut app, &[carol; 10][earlier..]).await);
     assert!(app.flush_outbox().await.unwrap().more);
+    let tried = if second {
+        [2, 2, 2, 1, 1, 1, 1, 1, 1, 1]
+    } else {
+        [1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+    };
+    assert_eq!(tries(&app, &ids).await, tried);
     (app, ids)
 }
 
 /// The tries of the messages of [`failing_pass`] once that pass is over.
-fn tried_again(gone_round: bool) -> [u64; 10] {
-    let mut tries = [2; 10];
-    // Queued between the passes.
-    tries[9] = if gone_round { 1 } else { 2 };
+fn tried_once_more(second: bool) -> [u64; 10] {
+    let mut tries = [1; 10];
+    if second {
+        tries[..9].fill(2);
+    }
     tries
 }
 
-/// A message queued while a pass over others that keep failing is under way goes with the next
-/// flush, also when the pass is past its place. The pass still tries each of the others once,
-/// and ends.
+/// A message queued while a pass over others that keep failing is under way goes before each of
+/// them that was tried, and after the older ones that weren't. The pass still tries each of the others once, and ends.
 #[tokio::test]
 async fn test_flush_outbox_tries_a_new_message_before_those_that_keep_failing() {
-    for gone_round in [false, true] {
+    for second in [false, true] {
         let s = Setup::new(false);
-        let (mut app, ids) = failing_pass(&s, gone_round).await;
+        let (mut app, ids) = failing_pass(&s, second).await;
         let new = queue_to(&s, &mut app, &[s.w.bob.public()]).await;
+        if !second {
+            // Six of the others were never tried either, and are older.
+            assert_eq!(app.flush_outbox().await.unwrap().done, [""; 0]);
+        }
         let report = app.flush_outbox().await.unwrap();
-        assert_eq!(report.done, new, "{gone_round}");
-        assert!(report.more);
-        assert!(!app.flush_outbox().await.unwrap().more);
-        assert_eq!(tries(&app, &ids).await, tried_again(gone_round));
+        assert_eq!(report.done, new, "{second}");
+        // The first pass ends with it.
+        assert_eq!(report.more, second);
+        if second {
+            s.flush_while_more(&mut app).await;
+        }
+        assert_eq!(tries(&app, &ids).await, tried_once_more(second));
     }
 }
 
-/// A pass with none of the others left to try is still under way: a new message goes with it,
-/// although the pass is past its place, not only with the next pass.
+/// A pass with none of the others left to try is still under way: a new message goes with it.
 #[tokio::test]
 async fn test_flush_outbox_tries_a_new_message_in_a_pass_with_nothing_else_left() {
     let s = Setup::new(false);
@@ -2973,23 +2990,27 @@ async fn test_flush_outbox_tries_a_new_message_in_a_pass_with_nothing_else_left(
     assert!(!report.more);
 }
 
-/// New messages that fail take each their first try before the others, and hold them up no
-/// further: the pass goes on, and ends with each of the others tried once.
+/// New messages that fail take each one try before the others, and hold them up no further:
+/// the pass ends with each of them all tried once.
 #[tokio::test]
 async fn test_flush_outbox_new_messages_that_fail_leave_the_pass_to_the_others() {
-    for gone_round in [false, true] {
+    for second in [false, true] {
         let s = Setup::new(false);
-        let (mut app, ids) = failing_pass(&s, gone_round).await;
+        let (mut app, ids) = failing_pass(&s, second).await;
         let before = tries(&app, &ids).await;
-        let new = queue_to(&s, &mut app, &[identity("dave").public(); 5]).await;
+        let new = queue_to(&s, &mut app, &[identity("carol").public(); 5]).await;
+        // The new ones go by their place in the queue, after those the pass hasn't tried yet
+        // either.
+        let first = ids.iter().zip(&before).filter(|(_, tries)| **tries == 0);
+        let mut first: Vec<_> = first.map(|(id, _)| id.clone()).collect();
+        first.extend(new.clone());
         assert!(app.flush_outbox().await.unwrap().more);
-        assert_eq!(tries(&app, &new).await, [1, 1, 1, 1, 0]);
-        assert_eq!(tries(&app, &ids).await, before);
+        let tried = tries(&app, &first).await;
+        assert_eq!(tried.iter().sum::<u64>(), 4);
+        assert_eq!(tried[..4], [1; 4]);
         s.flush_while_more(&mut app).await;
-        assert_eq!(tries(&app, &ids).await, tried_again(gone_round));
-        // Tried again at their turn, where the pass wasn't past it.
-        let again = if gone_round { 1 } else { 2 };
-        assert_eq!(tries(&app, &new).await, [again; 5], "{gone_round}");
+        assert_eq!(tries(&app, &ids).await, tried_once_more(second));
+        assert_eq!(tries(&app, &new).await, [1; 5], "{second}");
     }
 }
 
@@ -2999,10 +3020,12 @@ async fn test_flush_outbox_new_messages_that_fail_leave_the_pass_to_the_others()
 #[tokio::test]
 async fn test_flush_outbox_many_new_messages_keep_the_order_of_the_queue() {
     let s = Setup::new(false);
-    let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
-    let earlier = queue_to(&s, &mut app, &[identity("carol").public(); 6]).await;
-    while app.flush_outbox().await.unwrap().more {}
-    let new = queue_to(&s, &mut app, &[identity("dave").public(); 50]).await;
+    let mut app = s.join("wallet").await;
+    s.peer.set_staged(true);
+    let bob = s.w.bob.public();
+    let earlier = queue_to(&s, &mut app, &[bob; 6]).await;
+    s.flush_while_more(&mut app).await;
+    let new = queue_to(&s, &mut app, &[bob; 50]).await;
     let all = [&new[..], &earlier[..]].concat();
     for flushes in 1..=14 {
         let more = app.flush_outbox().await.unwrap().more;
@@ -3010,6 +3033,159 @@ async fn test_flush_outbox_many_new_messages_keep_the_order_of_the_queue() {
         let expected = (0..all.len()).map(|n| u64::from(n < flushes * 4) + u64::from(n >= 50));
         assert_eq!(tries(&app, &all).await, expected.collect::<Vec<_>>());
     }
+}
+
+/// The network of the app: its own Dispatch, bob's and every Homeserver answer, or nothing
+/// does.
+fn network(s: &Setup, up: bool) {
+    s.w.homeserver.set_down(!up);
+    for (origin, dispatch) in [
+        (ORIGIN, Arc::clone(&s.gate) as Arc<dyn Transport>),
+        (PEER_ORIGIN, s.peer.transport()),
+    ] {
+        let down = SlowFailing {
+            clock: Arc::clone(&s.w.clock),
+            ms: 0,
+        };
+        s.router
+            .add(origin, if up { dispatch } else { Arc::new(down) });
+    }
+}
+
+/// Three recipients whose Homeserver never answers, each read taking 3.6 s, tried once with
+/// the network up. A message to another, queued and tried in an outage, goes with the first
+/// flush after it, which waits for no lookup of the three. They go with the next one.
+#[tokio::test]
+async fn test_flush_outbox_waits_for_no_recipient_that_cant_be_read() {
+    let s = Setup::new(false);
+    let (mut app, latent) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let bob = s.w.bob.public();
+    let away = ["carol", "dave", "erin"].map(|name| identity(name).public());
+    for pubky in away {
+        latent.ms.lock().unwrap().insert(pubky, 3_600);
+    }
+    let ids = queue_to(&s, &mut app, &away).await;
+    let sent = queue_to(&s, &mut app, &[bob]).await;
+    assert_eq!(app.flush_outbox().await.unwrap().done, sent);
+
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    network(&s, false);
+    let missed = queue_to(&s, &mut app, &[bob]).await;
+    s.flush_while_more(&mut app).await;
+    assert_eq!(tries(&app, &missed).await, [1]);
+
+    network(&s, true);
+    let (before, started) = (tries(&app, &ids).await, s.w.clock.now_ms());
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.done, missed);
+    assert_eq!(s.w.clock.now_ms(), started);
+    assert_eq!(tries(&app, &ids).await, before);
+    assert!(report.more);
+    assert!(!app.flush_outbox().await.unwrap().more);
+    assert_eq!(s.w.clock.now_ms() - started, 3_600);
+    let again: Vec<_> = before.iter().map(|tries| tries + 1).collect();
+    assert_eq!(tries(&app, &ids).await, again);
+}
+
+/// The order of a pass over new messages, some that keep failing and some to recipients that
+/// can't be read: no flush tries one of the last kind with others, and the pass ends with each
+/// message tried once. A recipient that can be read again goes with the others in the pass
+/// after.
+#[tokio::test]
+async fn test_flush_outbox_pass_over_a_mix_ends_with_each_message_tried_once() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, _) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let [dave, erin] = ["dave", "erin"].map(|name| identity(name).public());
+    let carol = s.slow_failing_counterparty(&app, &store, "carol", 0).await;
+    let bob = s.w.bob.public();
+    // The copy held of bob routes his message, and he counts as one that can't be read.
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    let path = pubky_dispatch_core::records::IDENTITY_PATH;
+    let published = s.w.homeserver.file(bob, path).unwrap();
+    s.w.homeserver.remove(bob, path);
+    s.peer.set_staged(true);
+    let earlier = queue_to(&s, &mut app, &[dave, carol, bob, erin, carol]).await;
+    s.flush_while_more(&mut app).await;
+    let new = queue_to(&s, &mut app, &[carol; 5]).await;
+    let all = [&new[..], &earlier[..]].concat();
+    let passes: [&[&[usize]]; 3] = [
+        &[&[0, 1, 2, 3], &[4, 6, 9], &[5, 7, 8]],
+        // Bob can be read again from here on, which his try shows.
+        &[&[6, 9, 0, 1], &[2, 3, 4], &[5, 7, 8]],
+        &[&[6, 7, 9, 0], &[1, 2, 3, 4], &[5, 8]],
+    ];
+    let mut expected = [0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+    for (n, flushes) in passes.iter().enumerate() {
+        if n == 1 {
+            s.w.homeserver.put(bob, path, published.clone());
+        }
+        for (at, tried) in flushes.iter().enumerate() {
+            let more = app.flush_outbox().await.unwrap().more;
+            assert_eq!(more, at + 1 < flushes.len());
+            tried.iter().for_each(|n| expected[*n] += 1);
+            assert_eq!(tries(&app, &all).await, expected, "{n} {at}");
+        }
+    }
+}
+
+/// A store an earlier version wrote, its pass kept as the last and the first message tried and
+/// its messages without the pass that tried them: the pass begins again, and ends.
+#[tokio::test]
+async fn test_flush_outbox_begins_the_pass_of_an_earlier_version_again() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    s.peer.set_staged(true);
+    let ids = queue_to(&s, &mut app, &[s.w.bob.public(); 6]).await;
+    app.flush_outbox().await.unwrap();
+    let mut tx = app.tx().unwrap();
+    for id in &ids {
+        let key = format!("out/{id}");
+        let mut item: Map<String, serde_json::Value> =
+            app.reader().get(&key).await.unwrap().unwrap();
+        item.remove("pass");
+        tx.put(&key, &item).unwrap();
+    }
+    let next = json!({"last": [2, ids[3]], "pass_first": [1, ids[0]], "open": true});
+    tx.put("outnext", &next).unwrap();
+    app.commit(tx).await.unwrap();
+    assert_eq!(tries(&app, &ids).await, [1, 1, 1, 1, 0, 0]);
+    assert!(app.flush_outbox().await.unwrap().more);
+    assert!(!app.flush_outbox().await.unwrap().more);
+    assert_eq!(tries(&app, &ids).await, [2, 2, 2, 2, 1, 1]);
+}
+
+/// A flush cut short while it sends, as by the end of the process, leaves the message to the
+/// same pass, which the next flush goes on with: it tries none the pass tried before.
+#[tokio::test]
+async fn test_flush_outbox_tries_a_message_cut_short_again_in_its_pass() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let mut app = s
+        .join_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let carol = s.slow_failing_counterparty(&app, &store, "carol", 0).await;
+    let failing = queue_to(&s, &mut app, &[carol]).await;
+    let ids = queue_to(&s, &mut app, &[s.w.bob.public()]).await;
+    let gate = Gate::over(s.peer.transport());
+    gate.set(|mode| mode.paused = true);
+    s.router
+        .add(PEER_ORIGIN, Arc::clone(&gate) as Arc<dyn Transport>);
+    {
+        let mut flush = Box::pin(app.flush_outbox());
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            assert!(flush.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    gate.set(|mode| mode.paused = false);
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.done, ids);
+    assert!(!report.more);
+    assert_eq!(tries(&app, &failing).await, [1]);
 }
 
 /// A message whose try ends for want of the service time counts no try, and still isn't taken

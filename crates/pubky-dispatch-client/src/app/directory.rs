@@ -602,6 +602,26 @@ impl App {
             .max()
     }
 
+    /// Whether the `identity.json` of `pubky` can't be read, for the order of the messages to
+    /// it; `None` when the app can't tell. A read of a lookup that failed shows it, but only
+    /// once something else answered since that read began, the own Dispatch or another
+    /// Homeserver of the same lookup: otherwise the app itself may be offline.
+    pub(super) async fn recipient_unread(
+        &self,
+        pubky: &[u8; 32],
+    ) -> Result<Option<bool>, AppError> {
+        if !self.read_is_due(pubky).await? {
+            return Ok(Some(false));
+        }
+        let mut held = self.looked_up.iter().filter_map(Weak::upgrade);
+        let unread = held.any(|lookup| {
+            lookup.unread.contains_key(pubky)
+                && (lookup.unread.values().any(|unread| !unread)
+                    || self.answered_ms >= lookup.read.homeserver_ms)
+        });
+        Ok(unread.then_some(true))
+    }
+
     /// Whether a send to `pubky` would read its `identity.json` ([`App::peer_identity`]).
     async fn read_is_due(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         let (reader, now) = (self.reader(), self.now());

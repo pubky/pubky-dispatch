@@ -988,6 +988,9 @@ pub struct App {
     /// them, while the [`UnreadRecipients`] of the lookup is held, by the flush under way or
     /// by the host. So it ends with a call dropped midway too.
     looked_up: Vec<Weak<directory::LookedUp>>,
+    /// When the own Dispatch last answered a request of this app value with its time, device
+    /// clock: a sign that the app itself isn't offline ([`App::recipient_unread`]).
+    answered_ms: Option<u64>,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
     /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
@@ -1393,6 +1396,7 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 looked_up: Vec::new(),
+                answered_ms: None,
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -1610,6 +1614,7 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 looked_up: Vec::new(),
+                answered_ms: None,
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -3619,6 +3624,7 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 looked_up: Vec::new(),
+                answered_ms: None,
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -5740,6 +5746,7 @@ impl App {
             Some(time) => {
                 let local = self.clock.sample();
                 let now = local.at_ms;
+                self.answered_ms = Some(now);
                 self.time_fresh_at = Some(ServiceTimeSample {
                     local,
                     service_ms: time,
