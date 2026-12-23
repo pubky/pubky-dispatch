@@ -22,7 +22,8 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   operations settle (record writes cached at their proofs' versions, claim proofs kept), the
   protocol's local writes and the cursor are committed together with the answer. A claim
   the receive step asks for (`Outcome::Need`) is read and kept (`claim/`, `clent/`) in a
-  commit of its own, which moves no cursor; the step then runs again. A step that ends in
+  commit of its own, which moves no cursor, once what the page passed before is committed;
+  the step then runs again. A step that ends in
   `Outcome::Retry` commits nothing of its own: only, with the page, its count under
   `retry/`, and the entry under `parked/` once the cursor passes it. A step that waits for
   a scope key (`Outcome::AwaitKey`, or an effect applied with a write the context couldn't
