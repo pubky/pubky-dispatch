@@ -117,7 +117,7 @@ pub(crate) struct WaitFrom {
 ///     match app.receive(None).await {
 ///         Ok(report) if report.more => continue,   // a per-call budget stopped the read
 ///         Ok(_) => {}
-///         Err(_) => {                               // Stopped and Left are for good
+///         Err(_) => {                               // Left is for good, Stopped may end
 ///             sleep(pace.after_failed_read()).await;
 ///             continue;
 ///         }
