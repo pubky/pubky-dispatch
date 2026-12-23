@@ -13,10 +13,11 @@ use pubky_dispatch_client::store::{
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router, ScriptedDispatch};
 use pubky_dispatch_core::enc::{b64, unb64};
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::AppRequestStep;
+use pubky_dispatch_core::records::{AppRequestStep, IDENTITY_PATH, SIGNER_BACKUP_PATH};
+use pubky_dispatch_signer::state::SCHEMA_VERSION;
 use pubky_dispatch_signer::{
     CertChange, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal, Signer, SignerError,
-    SignerRecord, UserConfirmed,
+    SignerRecord, SignerStatus, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -192,12 +193,6 @@ async fn test_records_flow_without_state_is_not_an_empty_install() {
         expected
     );
     assert_eq!(
-        Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
-            .await
-            .unwrap_err(),
-        expected
-    );
-    assert_eq!(
         Signer::restore_new(
             world.env(store.clone()),
             world.keyring(),
@@ -214,6 +209,225 @@ async fn test_records_flow_without_state_is_not_an_empty_install() {
         .await
         .unwrap();
     signer.resume().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_records_damaged_before_the_first_version_are_set_up_anew() {
+    // The first set-up stopped before its creation was signed, or once it was signed and not
+    // answered. Whatever of its records no longer reads, the holder of the key sets the
+    // identity up again on the same store (Dispatch spec 12.8).
+    for signed in [false, true] {
+        for damaged in ["state", "flow", "both", "no state", "origin"] {
+            let label = format!("signed {signed}, {damaged}");
+            let world = World::new();
+            let store = Arc::new(MemoryStore::new());
+            let set_up =
+                || Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN);
+            let mut signer = set_up().await.unwrap();
+            if signed {
+                world.dispatch.fail_next(Fault::Unreachable {
+                    path: "/v1/enroll".into(),
+                    after: 0,
+                });
+                signer.resume().await.unwrap_err();
+            }
+            drop(signer);
+            assert_eq!(set_up().await.unwrap_err(), Refusal::AlreadySetUp.into());
+            let mut records = snapshot(&world, &store);
+            if damaged == "origin" {
+                records = change(&records, b"flow", |flow| {
+                    flow["Enroll"]["origin"] = "unreadable".into()
+                });
+            }
+            if damaged == "no state" {
+                records.retain(|(key, _)| key != b"state");
+            }
+            for (key, value) in &mut records {
+                if damaged == "both" || damaged.as_bytes() == key {
+                    *value = b"{".to_vec();
+                }
+            }
+            replace(&world, &store, &records);
+            Signer::open(world.env(store.clone()), world.keyring())
+                .await
+                .expect_err(&label);
+            let mut signer = set_up().await.expect(&label);
+            signer.resume().await.expect(&label);
+            assert_eq!(signer.status(), SignerStatus::Signing, "{label}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_records_damaged_after_a_version_are_never_set_up_over() {
+    // A version of the identity shows on the Homeserver, in `identity.json` or the backup, or
+    // in what still reads of the records: a set-up leaves them to a restore, as they are.
+    for shown in ["identity.json", "backup", "state", "flow"] {
+        let world = World::new();
+        let (mut signer, store) = world.enrolled().await;
+        *world.homeserver.failing_puts.lock().unwrap() = true;
+        signer.set_record_max_age(Some(60)).await.unwrap_err();
+        *world.homeserver.failing_puts.lock().unwrap() = false;
+        drop(signer);
+        let records = snapshot(&world, &store);
+        assert!(records.iter().any(|(key, _)| key == b"flow"));
+        let mut damaged = match shown {
+            "state" => change(&records, b"state", |state| {
+                break_signature(state.pointer_mut("/newest/doc").unwrap())
+            }),
+            _ => unreadable_state(&records),
+        };
+        if shown != "flow" {
+            damaged.retain(|(key, _)| key != b"flow");
+        }
+        replace(&world, &store, &damaged);
+        for path in [IDENTITY_PATH, SIGNER_BACKUP_PATH] {
+            let kept = (path == IDENTITY_PATH && shown == "identity.json")
+                || (path == SIGNER_BACKUP_PATH && shown == "backup");
+            if !kept {
+                world.homeserver.files.lock().unwrap().remove(path).unwrap();
+            }
+        }
+        let expected = Signer::open(world.env(store.clone()), world.keyring())
+            .await
+            .unwrap_err();
+        let refused = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, expected, "{shown}");
+        assert_eq!(snapshot(&world, &store), damaged, "{shown}");
+    }
+}
+
+/// `records` as edited, whose flow no longer reads.
+fn unreadable_flow(records: &[KeyValue], edit: impl FnOnce(&mut Value)) -> Vec<KeyValue> {
+    let mut records = change(records, b"state", edit);
+    let flow = records.iter_mut().find(|(key, _)| key == b"flow").unwrap();
+    flow.1 = b"{".to_vec();
+    records
+}
+
+#[tokio::test]
+async fn test_records_of_another_identity_or_a_later_version_are_never_set_up_over() {
+    // A first set-up that never signed, whose state belongs to another identity, or was
+    // written by a later version of the signer, whatever that changed in it: a set-up leaves
+    // the records as they are. The updated app reads its own, and a set-up on a store of its
+    // own goes on (Dispatch spec 12.8).
+    type Edit = fn(&mut Value);
+    let other_identity: Edit = |state| {
+        state["identity"] = serde_json::to_value([9u8; 32]).unwrap();
+    };
+    let later_version: Edit = |state| state["v"] = (SCHEMA_VERSION + 1).into();
+    let later_members: Edit = |state| {
+        state["v"] = (SCHEMA_VERSION + 1).into();
+        state.as_object_mut().unwrap().remove("alerts");
+    };
+    for (edit, expected) in [
+        (other_identity, RecordsFault::OtherIdentity),
+        (later_version, RecordsFault::InvalidHeader),
+        (later_members, RecordsFault::InvalidHeader),
+    ] {
+        let world = World::new();
+        let store = Arc::new(MemoryStore::new());
+        let set_up = |store: &Arc<MemoryStore>| {
+            Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
+        };
+        drop(set_up(&store).await.unwrap());
+        let records = snapshot(&world, &store);
+        for kept in [
+            change(&records, b"state", edit),
+            unreadable_flow(&records, edit),
+        ] {
+            replace(&world, &store, &kept);
+            let refused = set_up(&store).await.unwrap_err();
+            assert_eq!(refused, SignerError::Records(expected.clone()));
+            assert_eq!(snapshot(&world, &store), kept);
+        }
+        let mut signer = set_up(&Arc::new(MemoryStore::new())).await.unwrap();
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Signing);
+    }
+}
+
+#[tokio::test]
+async fn test_records_damaged_wait_for_an_unreadable_homeserver_file() {
+    // The first set-up's records don't read, and the Homeserver holds an `identity.json` or a
+    // signer backup that doesn't either. It may be another install's, so nothing is replaced
+    // until it is gone (Dispatch spec 12.8).
+    for (path, expected) in [
+        (IDENTITY_PATH, Refusal::HomeserverCopyUnreadable),
+        (SIGNER_BACKUP_PATH, Refusal::UnreadableBackup),
+    ] {
+        let world = World::new();
+        let store = Arc::new(MemoryStore::new());
+        let set_up = || Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN);
+        drop(set_up().await.unwrap());
+        let damaged = unreadable_state(&snapshot(&world, &store));
+        replace(&world, &store, &damaged);
+        world.homeserver.set(path, b"{".to_vec());
+        let refused = set_up().await.unwrap_err();
+        assert_eq!(refused, SignerError::Refused(expected));
+        assert_eq!(snapshot(&world, &store), damaged, "{path}");
+        assert_eq!(world.homeserver.file(path), Some(b"{".to_vec()));
+        world.homeserver.files.lock().unwrap().remove(path).unwrap();
+        let mut signer = set_up().await.unwrap();
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Signing, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn test_records_holding_an_alarm_or_a_removal_are_never_set_up_over() {
+    // The state still reads and has no newest version, but holds a recovery's base, what stops
+    // a signer or what no signer may forget: a set-up leaves it (Dispatch spec 4.3, 12.2, 12.8).
+    use pubky_dispatch_signer::{Alert, Source};
+
+    let world = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let set_up = || Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN);
+    drop(set_up().await.unwrap());
+    let records = snapshot(&world, &store);
+    let alarm = Alert::Equivocation {
+        source: Source::Dispatch,
+        version: 1,
+    };
+    let apps = serde_json::to_value([[7u8; 16]]).unwrap();
+    let elsewhere = World::new();
+    let signed = elsewhere.enrolled().await.0.identity_doc().unwrap();
+    let base = serde_json::to_value(signed.unwrap().signed()).unwrap();
+    for (member, value) in [
+        ("recovery_base", base),
+        ("alerts", serde_json::to_value([&alarm]).unwrap()),
+        ("dispatch_unconfirmed", true.into()),
+        ("managed_by", serde_json::to_value([9u8; 16]).unwrap()),
+        ("tombstones", apps.clone()),
+        ("withheld_removals", apps),
+        ("epoch_through", 1.into()),
+    ] {
+        let kept = unreadable_flow(&records, |state| {
+            assert!(state.get(member).is_some(), "{member}");
+            state[member] = value;
+            if member == "alerts" {
+                state["alert_numbers"] = serde_json::json!([0]);
+                state["next_alert_number"] = 1.into();
+            }
+        });
+        replace(&world, &store, &kept);
+        let refused = set_up().await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                SignerError::Records(RecordsFault::Undecodable {
+                    record: SignerRecord::Flow,
+                    ..
+                })
+            ),
+            "{member}: {refused:?}"
+        );
+        assert_eq!(snapshot(&world, &store), kept, "{member}");
+    }
+    replace(&world, &store, &unreadable_flow(&records, |_| {}));
+    set_up().await.unwrap();
 }
 
 #[tokio::test]

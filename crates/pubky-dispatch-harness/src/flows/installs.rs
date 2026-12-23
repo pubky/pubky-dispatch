@@ -312,9 +312,8 @@ pub async fn signer_new_install(world: &World) -> FlowResult {
 /// signer delivers a second version. Then its device is put back to the state it had
 /// before that version, as by a device backup restored: its records are behind its own
 /// newest version, which the Dispatch holds. Asked for a new version, it finds that out and
-/// signs nothing. The user restores it in place from the signer backup on the Homeserver:
-/// it takes the backup's records and delivers the next version as the same install, and
-/// signs on.
+/// signs nothing. It is restored in place from the signer backup on the Homeserver: it takes
+/// the backup's records, delivers the next version under a new signer ID, and signs on.
 ///
 /// Calls: the signer's read of a copy newer than its records, and `PUT /v1/{id}/identity`
 /// with the version a restore in place delivers.
@@ -368,15 +367,16 @@ pub async fn signer_records_behind(world: &World) -> FlowResult {
         "the install was restored in place from the backup",
         &json!({
             "version_steps": restored.version() - second.version(),
-            "the_same_install": restored.body().signer == install,
+            "a_new_signer_id": restored.body().signer != install,
             "signer": status(&signer)?,
         }),
     );
     if restored.version() != second.version() + 1
-        || restored.body().signer != install
+        || restored.body().signer == install
+        || restored.body().signer != signer.install_id()
         || published(world, &alice) != Some(restored.version())
     {
-        return Err("the restore in place didn't deliver the next version as this install".into());
+        return Err("the restore in place didn't deliver the next version under a new ID".into());
     }
     world.advance_ms(STEP_MS);
 

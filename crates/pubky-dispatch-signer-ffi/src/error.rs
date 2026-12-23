@@ -755,7 +755,8 @@ failure_kinds! {
     pub enum RecordsFailure for RecordsFault {
         /// The state or flow could not be decoded (Dispatch wire 2.1).
         Undecodable { .. },
-        /// The state header is invalid (Dispatch wire 2.1).
+        /// The state is of another format version, such as one a later version of the app
+        /// wrote, which the updated app opens (Dispatch wire 2.1).
         InvalidHeader,
         /// The namespace holds another identity's state (Dispatch wire 2.1).
         OtherIdentity,

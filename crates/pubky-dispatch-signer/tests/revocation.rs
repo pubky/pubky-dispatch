@@ -455,6 +455,7 @@ async fn test_revocation_correction_that_drops_closed_entries_is_repaired() {
         assert!(removing.body().renewed.contains(&closed));
         let full = at_the_byte_edge(&world, &removing, signer.install_id());
         drop(signer);
+        hold_as_own(&world, &memory, &full, Some(removing.hash()));
         let records = world.backup();
         let backup = SignerRecords::new(
             IdentityKey::from_secret(SECRET),

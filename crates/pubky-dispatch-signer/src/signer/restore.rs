@@ -36,6 +36,7 @@
 use pubky_dispatch_client::client::answers::AppsAnswer;
 use pubky_dispatch_client::store::OwnedStoreHandle;
 use pubky_dispatch_client::{ClientError, StoreError};
+use pubky_dispatch_core::enc::random_bytes;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
@@ -257,6 +258,22 @@ impl RestoreLocal {
         Ok(Self::from_state(Some(state), &identity))
     }
 
+    /// Whether these records show that their install signed `doc` itself, and still signs: it
+    /// is the newest version they hold, a recovery's base or the one signed last. Its number
+    /// shows nothing: another copy of this install can sign its own under one spent here.
+    fn signed_here(&self, doc: &IdentityDoc) -> bool {
+        let hash = doc.hash();
+        self.state.as_ref().is_some_and(|state| {
+            state.records_behind.is_none()
+                && state.managed_by.is_none()
+                && doc.body().signer == state.install
+                && (state.signed_last == Some(hash)
+                    || self.copies.iter().any(
+                        |copy| matches!(copy, KeptCopy::Verified(kept) if kept.hash() == hash),
+                    ))
+        })
+    }
+
     pub(super) fn unusable(records: state::ReadRecords, identity: &[u8; 32]) -> Result<Self> {
         let local = Self::unusable_for_backup(records, identity)?;
         if local.pending_delivery.is_some() || local.repair_on_install.is_some() {
@@ -348,12 +365,7 @@ impl RestoreLocal {
         // and may have sent its epoch's keys. It is not proof that a service accepted it. Its
         // removals, which the identity key signed, count all the same: the state that held
         // them may be the part that no longer reads.
-        let signed = match &flow {
-            Some(Flow::Renew { doc, .. } | Flow::Deliver { doc, .. }) => Some(doc),
-            Some(Flow::TakingOver { delivery, .. }) => delivery.as_ref().map(|d| &d.doc),
-            _ => None,
-        };
-        if let Some(signed) = signed
+        if let Some(signed) = flow.as_ref().and_then(Flow::signed)
             && let Ok(doc) = state::stored_identity(signed, identity)
         {
             local.signed_through = Some(local.signed_through.unwrap_or(0).max(doc.version()));
@@ -395,17 +407,26 @@ impl RestoreLocal {
 /// `Ok` where `error` shows records that don't read or verify; else `error` itself, such as a
 /// read the store failed, which says nothing about them.
 pub(super) fn local_damage(error: SignerError) -> Result<()> {
-    match error {
-        SignerError::StoredData(_)
-        | SignerError::Records(
-            RecordsFault::Undecodable { .. }
-            | RecordsFault::InvalidHeader
-            | RecordsFault::OtherIdentity
-            | RecordsFault::Incomplete
-            | RecordsFault::Damaged(_),
-        ) => Ok(()),
-        other => Err(other),
+    if is_local_damage(&error) {
+        Ok(())
+    } else {
+        Err(error)
     }
+}
+
+/// Whether `error` shows records that don't read or verify.
+pub(super) fn is_local_damage(error: &SignerError) -> bool {
+    matches!(
+        error,
+        SignerError::StoredData(_)
+            | SignerError::Records(
+                RecordsFault::Undecodable { .. }
+                    | RecordsFault::InvalidHeader
+                    | RecordsFault::OtherIdentity
+                    | RecordsFault::Incomplete
+                    | RecordsFault::Damaged(_),
+            )
+    )
 }
 
 pub(super) fn restored_alerts(state: &SignerState) -> Vec<Alert> {
@@ -1068,7 +1089,7 @@ impl Signer {
         store: OwnedStoreHandle,
     ) -> Result<Self> {
         let identity = keyring.public_key();
-        let install = pubky_dispatch_core::enc::random_bytes::<16>()?;
+        let install = random_bytes()?;
         Ok(Self {
             store,
             env,
@@ -1092,8 +1113,11 @@ impl Signer {
     /// declared again ([`crate::SignerStatus::Recovering`],
     /// [`crate::SignerStatus::RecoveryRefused`]).
     ///
-    /// The user starts it, also where the records are only behind: two copies of one install
-    /// that restored by themselves would take the role from each other in turns.
+    /// Unless this install still signs and these records show that it signed the version
+    /// restored itself, as in a recovery in progress, it gets a new signer ID
+    /// ([`Signer::install_id`]), which the host saves in the app's own backup. So another copy of this install, as one put back from a
+    /// device backup, finds another install named and stops, and the two never take the role
+    /// from each other in turns.
     ///
     /// # Errors
     ///
@@ -1479,7 +1503,8 @@ impl Signer {
     /// unusable records, what `local` keeps binding (Dispatch wire 3.13 "Restoring"). The
     /// caller sets `newest`; the version naming this install is owed. With `epochs_bound`,
     /// local epochs past the one after `view`'s refuse it as stale; a provider loss, which
-    /// builds on the highest copy there is, keeps them as its floor instead.
+    /// builds on the highest copy there is, keeps them as its floor instead. They keep the
+    /// signer ID only where `local` shows that this install signed `view`'s version itself.
     ///
     /// `held` is the copy the Dispatch of `service` is known to hold, verified: `view`'s
     /// version or the one it builds on. A revocation of an app neither lists is done, and its
@@ -1511,6 +1536,11 @@ impl Signer {
         let (service_origin, service_created) = (service.origin.clone(), service.created);
         let mut state = self.taken_records(view, answer, service, tombstones, cleanup);
         if let Some(local) = local {
+            // Another copy of this install may go on from a version these records don't show
+            // as signed here: this one is another install from now on (Dispatch spec 12.8).
+            if !local.signed_here(doc) {
+                state.install = random_bytes()?;
+            }
             if local.unusable {
                 state.alert(Alert::RecordsReplaced);
             }
@@ -1677,7 +1707,7 @@ impl Signer {
         let mut state = SignerState::new(self.state.identity, self.state.install);
         state.signed_through = self.state.signed_through.max(doc.version());
         state.alerts = restored_alerts(&self.state);
-        // The same install: its alerts keep their numbers, and its counter goes on.
+        // The records it replaces: its alerts keep their numbers, and its counter goes on.
         state.number_alerts(&self.state);
         state.service = Some(service);
         state.certs = view.certs.iter().map(|c| c.signed().clone()).collect();

@@ -51,7 +51,8 @@ suspend fun checkRestore() {
                 val appId = old.fixtureApproveSampleApp()
                 val restored = service.restoreSigner(vault, FileStore(second), confirmed)
                 verify(restored.status() == SignerStatus.Signing, "the restored install signs")
-                verify(!restored.installId().contentEquals(old.installId()), "with a signer ID of its own")
+                val firstInstall = old.installId()
+                verify(!restored.installId().contentEquals(firstInstall), "with a signer ID of its own")
                 verify(restored.apps().singleOrNull()?.appId?.contentEquals(appId) == true,
                     "the backup's app is restored")
                 verify(stopped(old, restored), "the old install stops signing")
@@ -60,13 +61,15 @@ suspend fun checkRestore() {
                 val theirs = checkNotNull(restored.identityDoc())
                 verify(taken.version > theirs.version && old.status() == SignerStatus.Signing,
                     "the old install takes over in place")
+                val installId = old.installId()
+                verify(!installId.contentEquals(firstInstall) &&
+                    !installId.contentEquals(restored.installId()), "under a new signer ID")
                 verify(stopped(restored, old), "the restored install stops signing")
 
                 home.delete(BACKUP_PATH)
                 verify(refusal { restored.restore(confirmed) } == RefusalKind.NO_BACKUP,
                     "an in-place restore without a backup is refused")
                 verify(restored.status() is SignerStatus.ManagedBy, "and changes nothing")
-                val installId = old.installId()
                 signerEnd(restored)
                 signerEnd(old)
 
@@ -103,7 +106,7 @@ suspend fun checkRestore() {
                 signerEnd(takenOver.signer)
             }
         }
-        require(completed == 15, "every restore check ran")
+        require(completed == 16, "every restore check ran")
     } finally {
         root.toFile().deleteRecursively()
     }

@@ -59,8 +59,8 @@ func checkRestore() async {
             let restored = try await service.restoreSigner(vault: vault, store: FileStore(second),
                                                            confirmation: .shownAndConfirmed)
             verify(try restored.status() == .signing, "the restored install signs")
-            let (restoredInstall, oldInstall) = (try restored.installId(), try old.installId())
-            verify(restoredInstall != oldInstall, "with a signer ID of its own")
+            let (restoredInstall, firstInstall) = (try restored.installId(), try old.installId())
+            verify(restoredInstall != firstInstall, "with a signer ID of its own")
             let apps = try await restored.apps()
             verify(apps.count == 1 && apps[0].appId == appId, "the backup's app is restored")
             verify(try await stopped(old, restored), "the old install stops signing")
@@ -70,6 +70,8 @@ func checkRestore() async {
             let oldStatus = try old.status()
             verify(taken.version > (theirs?.version ?? .max) && oldStatus == .signing,
                    "the old install takes over in place")
+            let oldInstall = try old.installId()
+            verify(oldInstall != firstInstall && oldInstall != restoredInstall, "under a new signer ID")
             verify(try await stopped(restored, old), "the restored install stops signing")
 
             try await home.delete(path: backupPath)
@@ -119,7 +121,7 @@ func checkRestore() async {
             verify(try takenOver.signer.status() == .signing, "until the user takes over")
             try await signerEnd(takenOver.signer)
         }
-        check(completed == 15, "every restore check ran")
+        check(completed == 16, "every restore check ran")
     } catch {
         check(false, "unexpected signer restore failure")
     }
