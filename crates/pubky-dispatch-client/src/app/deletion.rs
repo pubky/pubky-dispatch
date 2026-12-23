@@ -24,7 +24,7 @@ pub(super) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
 
 /// Space for the signed delete, sealed predecessor, their certificates and proof,
 /// the outstanding signed batch, its successor merge, the owner's local writes and mark.
-pub(super) const ROOM: u64 = 8 << 20;
+pub(super) const ROOM: u64 = 9 << 20;
 const _: () = assert!(
     2 * pubky_dispatch_core::ops::MAX_OP_BYTES as u64
         + (128 << 10)

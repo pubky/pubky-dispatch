@@ -12,11 +12,11 @@ use std::sync::Arc;
 use common::*;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
-use pubky_dispatch_core::records::{PathAccess, app_backup_path, app_record_path};
+use pubky_dispatch_core::records::{app_backup_path, app_record_path};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
-    ApprovalConsent, AskedPath, GrantPath, Protocol, ProtocolError, Protocols, Refusal, ScopeDef,
-    Signer, SignerError,
+    ApprovalConsent, AskedPath, GrantPath, PathAccess, Protocol, ProtocolError, Protocols, Refusal,
+    ScopeDef, Signer, SignerError,
 };
 
 const PROFILE: &str = "/pub/media/profile.json";

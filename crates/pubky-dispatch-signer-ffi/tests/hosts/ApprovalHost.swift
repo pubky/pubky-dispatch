@@ -4,6 +4,7 @@ import PubkyDispatchSigner
 
 private let sampleExtraPath = "/pub/sample/extra.json"
 private let samplePairedPath = "/pub/sample/paired.json"
+private let sampleOwnPath = "/pub/sample/own.json"
 
 /// Check app request review, declines, consent, approval and claim delivery (Dispatch spec 12.1).
 func checkApproval() async {
@@ -82,8 +83,11 @@ func checkApproval() async {
                    summary.permissions == ["claims.read", "lists.read"] &&
                    summary.keyed == ["sample-a:private-label"] &&
                    !summary.renews &&
-                   summary.grantPaths.count == 2 &&
-                   summary.grantPaths.allSatisfy { $0.access == .readWrite && $0.purpose != nil } &&
+                   summary.grantPaths.count == 3 &&
+                   summary.grantPaths.prefix(2).allSatisfy { $0.access == .readWrite && $0.purpose != nil } &&
+                   summary.grantPaths[2].path == sampleOwnPath &&
+                   summary.grantPaths[2].access == .read &&
+                   summary.grantPaths[2].purpose == nil &&
                    summary.declined.isEmpty,
                    "review summary matches request")
 
@@ -170,7 +174,7 @@ func checkApproval() async {
                    Mirror(reflecting: approved).children.isEmpty,
                    "approved request description and reflection are redacted")
             verify(approved.appId == fixture.appId &&
-                   approved.caps == "\(recordPath):rw,\(sampleExtraPath):rw" &&
+                   approved.caps == "\(recordPath):rw,\(sampleExtraPath):rw,\(sampleOwnPath):r" &&
                    !approved.caps.contains(samplePairedPath) &&
                    !approved.claim.isEmpty,
                    "approved request omits declined path and carries claim")

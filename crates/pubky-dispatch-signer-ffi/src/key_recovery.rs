@@ -953,12 +953,12 @@ mod tests {
         refused, stopped,
     };
     use crate::{
-        FixtureService, KeyFailure, KeyRecoveryStopKind, RefusalKind, SignerStatus, StoreErrorKind,
-        StoreFailure, release_owed_locks, shutdown_signers,
+        AppStandingView, FixtureService, KeyFailure, KeyRecoveryStopKind, RefusalKind,
+        SignerStatus, StoreErrorKind, StoreFailure, release_owed_locks, shutdown_signers,
         test_host::{LoadHook, MemoryHost, SwitchingHost},
     };
     use pubky_dispatch_client::store::{KeyValue, StateStore};
-    use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
+    use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH};
     use pubky_dispatch_signer::state::signer_namespace;
 
     /// The seed of a second identity.
@@ -1415,6 +1415,32 @@ mod tests {
             // Used once.
             assert!(used(loss.survey()));
             assert!(used(loss.declare(Vec::new(), CONFIRMED).await));
+            recovered.shutdown().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_provider_loss_with_key_revokes_the_apps_the_user_drops() {
+        bounded(async {
+            let home = Home::default();
+            let (service, old, _) = enrolled(&home).await;
+            old.shutdown().await.unwrap();
+            let loss = loss_surveyed(&service, Vault, &MemoryHost::default())
+                .await
+                .unwrap();
+            let app = loss.survey().unwrap().apps[0].app_id.clone();
+            let recovered = loss.declare(vec![app.clone()], CONFIRMED).await.unwrap();
+            assert_eq!(recovered.status().unwrap(), SignerStatus::Signing);
+            let apps = recovered.apps().await.unwrap();
+            let dropped = apps.iter().find(|view| view.app_id == app).unwrap();
+            assert_eq!(dropped.standing, AppStandingView::Removed);
+            // The published version no longer lists it, and names it in `removed`.
+            let published = home.files.lock().unwrap().get(IDENTITY_PATH).cloned();
+            let signed = serde_json::from_slice(&published.unwrap()).unwrap();
+            let doc = IdentityDoc::verify_named(&signed).unwrap();
+            let id = app.try_into().unwrap();
+            assert!(doc.listed_cert(&id).is_none() && doc.lists_removed(&id));
             recovered.shutdown().await.unwrap();
         })
         .await;

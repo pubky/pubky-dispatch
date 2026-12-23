@@ -704,11 +704,16 @@ mod tests {
             assert_eq!(summary.keyed, ["sample-a:private-label"]);
             assert!(!summary.renews);
             assert!(summary.declined.is_empty());
-            assert_eq!(summary.grant_paths.len(), 2);
-            for path in &summary.grant_paths {
+            assert_eq!(summary.grant_paths.len(), 3);
+            for path in &summary.grant_paths[..2] {
                 assert_eq!(path.access, PathAccessKind::ReadWrite);
                 assert!(path.purpose.is_some());
             }
+            // The path the app asks for itself keeps its access, and has no purpose.
+            let own = &summary.grant_paths[2];
+            assert_eq!(own.path, "/pub/sample/own.json");
+            assert_eq!(own.access, PathAccessKind::Read);
+            assert_eq!(own.purpose, None);
 
             // Declining the app's own record path is refused (`NotDeclinable`), naming it.
             let Err(SignerFfiError::Refused {
@@ -789,7 +794,7 @@ mod tests {
             assert_eq!(approved.app_id, fixture.app_id);
             assert_eq!(
                 approved.caps,
-                format!("{record_path}:rw,{SAMPLE_EXTRA_PATH}:rw")
+                format!("{record_path}:rw,{SAMPLE_EXTRA_PATH}:rw,/pub/sample/own.json:r")
             );
             assert!(!approved.caps.contains(SAMPLE_PAIRED_PATH));
             assert!(!approved.claim.is_empty());
