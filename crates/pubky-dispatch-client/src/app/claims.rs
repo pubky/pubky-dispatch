@@ -14,7 +14,9 @@
 //!   the later of the bounds of Dispatch wire 6.8 "Pinned deadline and evidence" has passed
 //!   (`claim/<claim_key>`), and the signed entries it saw (`clent/<claim_key>/<step>`).
 //!   Entries in the feed update both. A Dispatch that shows nothing for a claim the app holds
-//!   evidence of, before the service may delete it, has rolled back (Dispatch spec 6.3).
+//!   evidence of, before the service may delete it, has rolled back (Dispatch spec 6.3),
+//!   unless the app took a provider loss since it last saw the claim (`clloss`,
+//!   `clseen/<claim_key>`; Dispatch spec 12.6 step 5).
 //! - [`App::claim_doubt`] answers the doubtful and orphaned rules (Dispatch spec 10.2, 12.2
 //!   step 3; Dispatch wire 6.8 "Doubtful claims"): no automatic attempt on such a claim.
 
@@ -23,7 +25,7 @@ use pubky_dispatch_core::claims::{
     Basis, ClaimEntry, ClaimStatus, ClaimView, EntryKind, MAX_CLAIM_AGE_MS, Outcome,
     RECONCILIATION_MS, SERVICE_AHEAD_BOUND_MS,
 };
-use pubky_dispatch_core::enc::{b64, unb64_array};
+use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind, SignedOp};
 use pubky_dispatch_core::records::{AppCert, Standing};
@@ -51,6 +53,14 @@ const REREAD_PREFIX: &str = "clread/";
 /// marked to read again (`clstub`).
 pub(crate) const STUB_SEEN: &str = "clstub";
 
+/// The generation the newest provider loss the app took ended (`clloss`), written in the
+/// commit that takes the loss: from then on the app notes where it sees each claim
+/// ([`SeenAt`]). Absent before one, and in a store that took its loss before the app kept
+/// it: a missing claim is judged there as if no loss had been.
+pub(super) const LAST_LOSS: &str = "clloss";
+/// Where the app saw a claim, once it took a provider loss (`clseen/<claim_key>`).
+const SEEN_PREFIX: &str = "clseen/";
+
 /// The most claims one read reads again after its feed showed the stub of an operation
 /// (Dispatch wire 7.5). Each is a request of its own (`GET /claims/{claim_key}`), so the
 /// bound keeps a read's cost and time bounded when the app follows many claims at once,
@@ -66,6 +76,10 @@ pub(crate) fn claim_key_of(claim_key: &[u8; 32]) -> String {
 
 pub(super) fn reread_key(claim_key: &[u8; 32]) -> String {
     format!("{REREAD_PREFIX}{}", b64(claim_key))
+}
+
+fn seen_key(claim_key: &[u8; 32]) -> String {
+    format!("{SEEN_PREFIX}{}", b64(claim_key))
 }
 
 fn entry_key(claim_key: &[u8; 32], step: u64) -> String {
@@ -197,10 +211,106 @@ impl KeptClaim {
         Ok(ClaimView::from_value(&self.view)?)
     }
 
+    /// Take `view`, which the service of `generation` showed, unless the held one is newer: of
+    /// a later step, or from a service lost since, whose steps the next one doesn't follow. An
+    /// attempt a lost service left unresolved and `view` doesn't show stays in `loss`.
+    ///
+    /// Once this app has seen a claim SETTLED, never let a non-SETTLED view (such as a
+    /// recreated FREE claim at a later step) replace it (Dispatch spec 6.3, 10.2; Dispatch
+    /// wire 6.8): then it returns `true`.
+    fn take(&mut self, view: &ClaimView, generation: u64, loss: Option<&mut SinceLoss>) -> bool {
+        let held = self.view().ok();
+        let preserve_settled = view.status != ClaimStatus::Settled
+            && held
+                .as_ref()
+                .is_some_and(|held| held.status == ClaimStatus::Settled);
+        let anew = loss
+            .as_ref()
+            .is_some_and(|loss| loss.view_lost() && generation > loss.lost);
+        let newer = held.as_ref().is_none_or(|held| view.step >= held.step);
+        let taken = (newer || anew) && !preserve_settled;
+        if let Some(loss) = loss {
+            loss.seen.claim = loss.seen.claim.max(generation);
+            if taken {
+                if anew && let Some(held) = &held {
+                    loss.seen.attempts.extend(LostAttempt::left_by(held));
+                }
+                loss.seen
+                    .attempts
+                    .retain(|lost| view.attempt(&lost.attempt_id).is_none());
+                loss.seen.view = generation;
+            }
+        }
+        if taken {
+            self.view = view.to_value();
+        }
+        preserve_settled
+    }
+
     /// Time base for local evidence retention: the newest entry's time when known, otherwise
     /// the observation time recorded for an entryless tombstone (Dispatch wire 6.8).
     fn evidence_time_ms(&self) -> Option<u64> {
         self.last_entry_ms.or(self.observed_at_ms)
+    }
+}
+
+/// `clseen/<claim_key>`: where the app saw a claim since it took a provider loss (`clloss`).
+/// A claim without one was last seen before that loss, at generation 0 here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SeenAt {
+    /// The newest generation whose service showed the claim.
+    claim: u64,
+    /// The generation whose service showed the kept view.
+    view: u64,
+    /// The attempts a lost service left open or `unknown` that the kept view doesn't show.
+    attempts: Vec<LostAttempt>,
+}
+
+/// An attempt a lost service left unresolved: it may have been carried out (Dispatch spec 12.6
+/// step 5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LostAttempt {
+    #[serde(with = "serde_b64")]
+    attempt_id: [u8; 16],
+    /// Marked `unknown`; open otherwise.
+    unknown: bool,
+}
+
+impl LostAttempt {
+    /// Those of `view`.
+    fn left_by(view: &ClaimView) -> impl Iterator<Item = Self> {
+        view.attempts.iter().filter_map(|a| {
+            matches!(a.outcome, Outcome::Open | Outcome::Unknown).then_some(Self {
+                attempt_id: a.attempt_id,
+                unknown: a.outcome == Outcome::Unknown,
+            })
+        })
+    }
+}
+
+/// Where the app saw a claim, against the newest provider loss it took.
+struct SinceLoss {
+    /// The generation that loss ended.
+    lost: u64,
+    seen: SeenAt,
+}
+
+impl SinceLoss {
+    /// Whether no service since the loss showed the app the claim: the one followed may never
+    /// have held it.
+    fn claim_lost(&self) -> bool {
+        self.seen.claim <= self.lost
+    }
+
+    /// Whether the kept view is the lost service's.
+    fn view_lost(&self) -> bool {
+        self.seen.view <= self.lost
+    }
+
+    /// Whether an attempt of a lost service still counts beside the kept `view`, which doesn't
+    /// show it: not once the claim is SETTLED.
+    fn unresolved(&self, view: &ClaimView) -> bool {
+        view.status != ClaimStatus::Settled && !self.seen.attempts.is_empty()
     }
 }
 
@@ -264,10 +374,11 @@ pub enum ClaimLookup {
         entries: Vec<crate::client::answers::ClaimEntryItem>,
     },
     /// The Dispatch returned `404` after the claim's deletion time while this app still
-    /// keeps evidence of the claim (until its own retention bound, Dispatch wire 6.8). The
-    /// kept view may still show an attempt `open` or `unknown`: it was resolved since, and
-    /// this app doesn't know how. Distinct from [`Self::Absent`], because a recovery upload
-    /// can later bring the claim's attempt back.
+    /// keeps evidence of the claim (until its own retention bound, Dispatch wire 6.8), or
+    /// after a provider loss since this app last saw the claim (Dispatch spec 12.6 step 5).
+    /// The kept view may still show an attempt `open` or `unknown`: this app doesn't know its
+    /// outcome. Distinct from [`Self::Absent`], because a recovery upload can later bring the
+    /// claim's attempt back.
     DeletedAfterFinish(Box<ClaimEvidence>),
     /// The Dispatch holds nothing for the key and this app keeps no evidence of it.
     Absent,
@@ -321,7 +432,7 @@ pub struct ClaimDoubt {
     /// Attempts marked `unknown`.
     pub unknown: Vec<[u8; 16]>,
     /// Open attempts orphaned now: their owner isn't current, or `orphan_after` has passed,
-    /// or they came from a recovery upload.
+    /// or they came from a recovery upload, or a service lost since left them open.
     pub orphaned: Vec<[u8; 16]>,
     /// The next `attempt` would be flagged `possibly_duplicate`.
     pub next_possibly_duplicate: bool,
@@ -428,6 +539,18 @@ impl App {
         self.reader().get(&claim_key_of(claim_key)).await
     }
 
+    /// Where the app saw a claim, against the newest provider loss it took; `None` before one.
+    async fn since_loss(&self, claim_key: &[u8; 32]) -> Result<Option<SinceLoss>, AppError> {
+        let Some(lost) = self.reader().get(LAST_LOSS).await? else {
+            return Ok(None);
+        };
+        let seen = self.reader().get(&seen_key(claim_key)).await?;
+        Ok(Some(SinceLoss {
+            lost,
+            seen: seen.unwrap_or_default(),
+        }))
+    }
+
     /// The evidence the app keeps for `claim_key`.
     ///
     /// # Errors
@@ -441,7 +564,9 @@ impl App {
             return Ok(None);
         };
         let view = kept.view()?;
-        let keep_until_ms = if finished_or_failed(&view) {
+        let loss = self.since_loss(claim_key).await?;
+        let unresolved = loss.is_some_and(|loss| loss.unresolved(&view));
+        let keep_until_ms = if finished_or_failed(&view) && !unresolved {
             keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
         } else {
             None
@@ -686,8 +811,9 @@ impl App {
     /// # Errors
     ///
     /// A rollback for an answer that contradicts itself, or for a claim the app holds
-    /// evidence of that the Dispatch shows nothing for before it may delete it (Dispatch spec
-    /// 6.3); a failed call or commit.
+    /// evidence of that the Dispatch shows nothing for before it may delete it, but for one
+    /// last seen before a provider loss (Dispatch spec 6.3, 12.6 step 5); a failed call or
+    /// commit.
     pub async fn read_claim(
         &mut self,
         claim_key: &[u8; 32],
@@ -706,10 +832,10 @@ impl App {
 
     /// A fresh claim and the signed entries and proofs from that same checked service answer
     /// (Dispatch spec 6.3, 10.2; Dispatch wire 6.8, 7.4.8). A tombstone can have no entries.
-    /// When the Dispatch answers `404` after a claim's deletion time while this app still
-    /// keeps evidence of it, returns [`ClaimLookup::DeletedAfterFinish`] carrying that
-    /// kept evidence (retained until its own retention bound) rather than
-    /// [`ClaimLookup::Absent`].
+    /// When the Dispatch answers `404` after a claim's deletion time, or after a provider loss
+    /// since the app last saw the claim, while this app still keeps evidence of it, returns
+    /// [`ClaimLookup::DeletedAfterFinish`] carrying that kept evidence (retained until its own
+    /// retention bound) rather than [`ClaimLookup::Absent`].
     ///
     /// # Errors
     ///
@@ -750,19 +876,11 @@ impl App {
             observed_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
         });
-        let held_view = kept.view();
-        let held_settled = held_view
-            .as_ref()
-            .is_ok_and(|v| v.status == ClaimStatus::Settled);
-        let step_held = held_view.map_or(0, |v| v.step);
-        // Once this app has seen a claim SETTLED, never let a non-SETTLED view (such as a
-        // recreated FREE claim at step >= step_held) overwrite the kept SETTLED view or bump
-        // its entry/observation timestamps, while still keeping returned entries and writers
-        // (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
-        let preserve_settled = held_settled && read.view.status != ClaimStatus::Settled;
-        if !preserve_settled && read.view.step >= step_held {
-            kept.view = read.view.to_value();
-        }
+        let mut loss = self.since_loss(claim_key).await?;
+        // A kept SETTLED view keeps its entry and observation times too, while the returned
+        // entries and writers are kept either way.
+        let generation = self.state.meta.generation;
+        let preserve_settled = kept.take(&read.view, generation, loss.as_mut());
         if !preserve_settled && read.entries.is_empty() && kept.observed_at_ms.is_none() {
             kept.observed_at_ms = Some(self.service_now());
         }
@@ -790,6 +908,9 @@ impl App {
             }
         }
         tx.put(&claim_key_of(claim_key), &kept)?;
+        if let Some(loss) = loss {
+            tx.put(&seen_key(claim_key), &loss.seen)?;
+        }
         // Any read of the claim is the read again a stub asked for (Dispatch wire 7.5).
         tx.delete(&reread_key(claim_key))?;
         self.commit(tx).await?;
@@ -1003,7 +1124,8 @@ impl App {
     /// When the service may have deleted the claim honestly, returns the kept
     /// [`ClaimEvidence`] and leaves it in the store until its own retention bound. A view
     /// that shows an attempt unresolved proves nothing from then on either: an app that was
-    /// closed, or reads the claim before its feed, hasn't seen the attempt's outcome.
+    /// closed, or reads the claim before its feed, hasn't seen the attempt's outcome. Nor does
+    /// any view of a claim no service showed since a provider loss (Dispatch spec 12.6 step 5).
     async fn check_missing_claim(
         &mut self,
         claim_key: &[u8; 32],
@@ -1031,7 +1153,9 @@ impl App {
         // wire 6.8).
         let unprovable_no_pin = resolved && pin == Some(None) && kept.last_entry_ms.is_none();
         let honest = deletable.is_some_and(|from| now >= from) || unprovable_no_pin;
-        if !honest {
+        let loss = self.since_loss(claim_key).await?;
+        let lost = loss.is_some_and(|loss| loss.claim_lost());
+        if !honest && !lost {
             return Err(self
                 .raise(Alarm::Rollback {
                     reason:
@@ -1049,7 +1173,7 @@ impl App {
         };
         // Not for an unresolved view, whose claim is read again after every stub: its pin
         // shows in [`Self::claim_doubt`].
-        if differs && resolved {
+        if honest && differs && resolved {
             self.events.push(AppEvent::ClaimPinDiffers {
                 claim_key: *claim_key,
             });
@@ -1095,6 +1219,11 @@ impl App {
                 if until < horizon {
                     let claim_key = unb64_array::<32>(&rest)
                         .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+                    let loss = self.since_loss(&claim_key).await?;
+                    if loss.is_some_and(|loss| loss.unresolved(&view)) {
+                        continue;
+                    }
+                    tx.delete(&seen_key(&claim_key))?;
                     tx.delete(&claim_key_of(&claim_key))?;
                     tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(&claim_key)))?;
                     tx.delete(&reread_key(&claim_key))?;
@@ -1128,6 +1257,17 @@ impl App {
             divergent: view.divergent,
             ..ClaimDoubt::default()
         };
+        // An attempt a lost service left open is an orphan, as the next one takes it from an
+        // upload (Dispatch spec 12.6 step 3).
+        let loss = self.since_loss(claim_key).await?;
+        let lost = loss.as_ref().is_some_and(SinceLoss::view_lost);
+        for attempt in loss.into_iter().flat_map(|loss| loss.seen.attempts) {
+            if attempt.unknown {
+                doubt.unknown.push(attempt.attempt_id);
+            } else {
+                doubt.orphaned.push(attempt.attempt_id);
+            }
+        }
         for attempt in &view.attempts {
             match attempt.outcome {
                 Outcome::Unknown => doubt.unknown.push(attempt.attempt_id),
@@ -1136,7 +1276,7 @@ impl App {
                         >= attempt
                             .opened_at
                             .saturating_add(attempt.orphan_after.saturating_mul(1000));
-                    if attempt.orphaned || aged || !current(&attempt.owner) {
+                    if lost || attempt.orphaned || aged || !current(&attempt.owner) {
                         doubt.orphaned.push(attempt.attempt_id);
                     }
                 }
@@ -1318,18 +1458,10 @@ impl App {
             own_deadline: ObligationDeadline::NotKnown,
         });
         let held = (kept.view.clone(), kept.settled_proof.clone());
-        let held_view = kept.view();
-        let held_settled = held_view
-            .as_ref()
-            .is_ok_and(|v| v.status == ClaimStatus::Settled);
-        let held_step = held_view.map_or(0, |v| v.step);
-        // Once this app holds a SETTLED view for the claim, a non-SETTLED entry must not
-        // overwrite the kept SETTLED view or advance `last_entry_ms`, while still recording
-        // the entry, `own_deadline`, and writer (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
-        let preserve_settled = held_settled && view.status != ClaimStatus::Settled;
-        if !preserve_settled && view.step >= held_step {
-            kept.view = view.to_value();
-        }
+        let mut loss = self.since_loss(&claim_key).await?;
+        // A kept SETTLED view keeps its `last_entry_ms` too, while the entry, `own_deadline`
+        // and the writer are recorded either way.
+        let preserve_settled = kept.take(&view, proof.envelope().generation, loss.as_mut());
         if view.status == ClaimStatus::Settled {
             kept.settled_proof = Some(proof.signed().clone());
         }
@@ -1344,6 +1476,9 @@ impl App {
             kept.own_deadline = deadline;
         }
         tx.put(&claim_key_of(&claim_key), &kept)?;
+        if let Some(loss) = loss {
+            tx.put(&seen_key(&claim_key), &loss.seen)?;
+        }
         tx.put(
             &entry_key(&claim_key, entry.expected_step),
             &KeptEntry {
