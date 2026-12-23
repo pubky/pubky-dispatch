@@ -95,7 +95,8 @@ pub struct Limits {
     /// Batches with an ordinary operation or a repeatable control mutation, per app per
     /// minute.
     pub ops_per_min: u32,
-    /// Batches with a repeatable control mutation, per app per minute.
+    /// Batches with a repeatable control mutation, per app per minute, and the signer's new
+    /// `identity.json` versions a minute.
     pub control_per_min: u32,
     /// How long an app's cursor holds a chain stub back.
     pub cursor_hold_ms: u64,

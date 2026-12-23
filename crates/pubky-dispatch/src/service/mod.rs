@@ -122,7 +122,8 @@ pub struct Service {
     reads_per_source: MinuteWindows<(String, NetworkSource)>,
     reads_per_account: MinuteWindows<String>,
     operation_rate: KeyedWindows<(String, [u8; 16])>,
-    control_rate: KeyedWindows<(String, [u8; 16])>,
+    /// By app, and `None` for the signer's `identity.json` versions (Dispatch wire 7.4.2, 9.4).
+    control_rate: KeyedWindows<(String, Option<[u8; 16]>)>,
     invite_rate: KeyedWindows<(String, [u8; 32])>,
     stranger_rate: KeyedWindows<String>,
     /// Connect requests per sender identity, per account (Dispatch wire 9.4).

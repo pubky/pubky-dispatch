@@ -943,18 +943,21 @@ impl Service {
         control: bool,
         time_ms: u64,
     ) -> Result<(), Stop> {
-        let key = (account.to_string(), *app);
         if control
-            && let Err(retry_after) =
-                self.control_rate
-                    .take(key.clone(), self.limits.control_per_min, time_ms)
+            && let Err(retry_after) = self.control_rate.take(
+                (account.to_string(), Some(*app)),
+                self.limits.control_per_min,
+                time_ms,
+            )
         {
             return Err(ApiError::rate_limited("6.4: the app's control rate", retry_after).into());
         }
         if operation
-            && let Err(retry_after) =
-                self.operation_rate
-                    .take(key, self.limits.ops_per_min, time_ms)
+            && let Err(retry_after) = self.operation_rate.take(
+                (account.to_string(), *app),
+                self.limits.ops_per_min,
+                time_ms,
+            )
         {
             return Err(
                 ApiError::rate_limited("6.4: the app's operation rate", retry_after).into(),
