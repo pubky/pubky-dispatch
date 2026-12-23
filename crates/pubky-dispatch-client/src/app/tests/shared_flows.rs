@@ -12976,7 +12976,7 @@ async fn test_records_hosted_absence_covers_the_write_the_wallet_follows() {
             wallet.read_record_fresh(&target).await.unwrap(),
             RecordRead::Kept {
                 record: Some(held.clone()),
-                reason: KeptReason::Refused
+                reason: KeptReason::Inconclusive
             }
         );
         let id = wallet.app_id();
@@ -21686,7 +21686,7 @@ async fn test_record_publication_keeps_the_cursor_until_a_read_covers_an_upload(
             earlier();
             assert!(matches!(
                 reader.read_record_fresh(&target).await.unwrap(),
-                RecordRead::Kept { record: Some(held), reason: KeptReason::Refused }
+                RecordRead::Kept { record: Some(held), reason: KeptReason::Inconclusive }
                     if held.version == following.version && held.content == following.content
             ));
             assert!(replacement_at(&reader, &key).is_some());
@@ -21808,7 +21808,7 @@ async fn test_record_publication_waits_for_the_owner_before_changing_divergence(
         assert!(matches!(
             waiting,
             RecordRead::Kept {
-                reason: KeptReason::Refused,
+                reason: KeptReason::Inconclusive,
                 ..
             }
         ));

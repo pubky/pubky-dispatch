@@ -1468,6 +1468,12 @@ pub enum KeptReason {
         /// What the answer is current at: a read's head, a list page's `seq`.
         current_at: RecordVersion,
     },
+    /// The answer says nothing of the record now: it can't be placed against what the app
+    /// has seen at the key, as one from before it, a `404` or a write that doesn't cover an
+    /// upload of the app's, or one of another service generation; or its protocol isn't told
+    /// through everything before it yet. It shows no refused write. Read again after the next
+    /// [`super::App::receive`].
+    Inconclusive,
     /// The Dispatch refused the read with an answer the same request won't change, such as
     /// `403 permission_missing` or `400` (the Retry column of Dispatch spec 6.4 saying "No"):
     /// reading again won't help as things stand.
@@ -1948,14 +1954,11 @@ impl App {
                 Ok((Fetched::Read(WriteRead::Overtaken(write, current_at)), _)) => {
                     KeptReason::Overtaken { write, current_at }
                 }
+                Ok((Fetched::Read(WriteRead::Waits | WriteRead::Unordered), _)) => {
+                    KeptReason::Inconclusive
+                }
                 Ok((
-                    Fetched::Read(
-                        WriteRead::Refused
-                        | WriteRead::Waits
-                        | WriteRead::Unordered
-                        | WriteRead::Taken
-                        | WriteRead::Equal,
-                    ),
+                    Fetched::Read(WriteRead::Refused | WriteRead::Taken | WriteRead::Equal),
                     _,
                 )) => KeptReason::Refused,
                 Ok((Fetched::Absent, _)) => KeptReason::NotFound,
