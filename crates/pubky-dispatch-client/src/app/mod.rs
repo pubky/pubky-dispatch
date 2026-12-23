@@ -162,7 +162,7 @@ pub use send::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use pubky_dispatch_core::chain::TransitionProof;
+use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
 use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::keys::{AppKeys, ReceiveKey, ScopeKey, ScopeKeys};
@@ -1456,54 +1456,80 @@ impl App {
         };
         let batch = Batch::from_body(body.clone())?;
         let submitted = self.submit(&batch).await?;
-        let [app_proof, key_proof] = submitted.proofs.as_slice() else {
+        let [_, key_proof] = submitted.proofs.as_slice() else {
             return Err(AppError::InvalidData(
                 "Dispatch wire 6.5: the registration's answer carries no proof per operation"
                     .into(),
             ));
         };
-        let app_env = app_proof.envelope();
-        let anchor = app_env.seq.checked_sub(1).ok_or_else(|| {
-            AppError::InvalidData("Dispatch wire 6.6: a registration at seq 0".into())
-        })?;
-        let mut view = ChainView::anchored(app_env.generation, anchor, app_env.prev_chain_hash);
-        let head = submitted.head;
-        view.observe_head(head)?;
-        if let Some(time) = self.client.last_server_time() {
-            view.note_held(head.seq, time);
-        }
-        let key_seq = key_proof.envelope().seq;
         if let Some(held) = self.state.receive_keys.get_mut(&0) {
-            held.reg_seq = Some(key_seq);
+            held.reg_seq = Some(key_proof.envelope().seq);
             held.reg_time_ms = Some(key_proof.envelope().server_time);
             held.registered = true;
             held.pending.clear();
         }
-        self.state.cursor = Cursor {
-            generation: app_env.generation,
-            seq: anchor,
-            at_service: anchor,
-            deferred_since_ms: None,
-            time_ms: 0,
-            sent: 0,
-        };
         self.state.join = JoinStep::Done;
         let mut tx = self.tx()?;
-        view.write_all(&mut tx)?;
+        self.start_feed(submitted.proofs.first(), submitted.head, &mut tx)?;
         if let Some(held) = self.state.receive_keys.get(&0) {
             tx.put(&key::receive_key(0), held)?;
         }
-        tx.put(key::CURSOR, &self.state.cursor)?;
         tx.put(key::JOIN, &self.state.join)?;
         // The Dispatch holds the record now: an app that publishes owes it to the Homeserver
         // (Dispatch spec 12.1 step 2).
         let record = renewal::delivered_record(&batch)?;
         self.note_accepted(&record, &mut tx)?;
-        self.state.chain = Some(view);
         self.commit(tx).await?;
         self.took_accepted(record);
         self.publish_owed(false, true).await?;
         Ok(())
+    }
+
+    /// Start the chain view and the cursor of an app that has neither, at the generation
+    /// followed, with `head`, the newest its service showed it. `first` is the first proof
+    /// of the registration that put the app's first key there: nothing before that batch is
+    /// the app's, so both start just before it (Dispatch spec 8.3). Without one, a service
+    /// before took a registration whose answer never came: both start with the sequence, so
+    /// everything up to `head` is read and checked (Dispatch spec 12.5 step 4).
+    fn start_feed(
+        &mut self,
+        first: Option<&TransitionProof>,
+        head: SignedHead,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        let generation = self.state.meta.generation;
+        let (mut view, seq) = match first.map(TransitionProof::envelope) {
+            Some(first) => {
+                let before = first.seq.checked_sub(1).ok_or_else(|| {
+                    AppError::InvalidData("Dispatch wire 6.6: a registration at seq 0".into())
+                })?;
+                let view = ChainView::anchored(first.generation, before, first.prev_chain_hash);
+                (view, before)
+            }
+            None => {
+                let from = self.state.own_doc.body().recovery_from;
+                let mut view = ChainView::sequence_start(generation, from);
+                // No cursor of the app kept the stubs before its registration: until a page
+                // is read, as after a restore, a checkpoint without them is no rollback.
+                view.restore = Some(RestorePending::Read);
+                (view, 0)
+            }
+        };
+        view.observe_head(head)?;
+        if let Some(time) = self.client.last_server_time() {
+            view.note_held(head.seq, time);
+        }
+        view.write_all(tx)?;
+        self.state.chain = Some(view);
+        self.state.cursor = Cursor {
+            generation,
+            seq,
+            at_service: seq,
+            deferred_since_ms: None,
+            time_ms: 0,
+            sent: 0,
+        };
+        tx.put(key::CURSOR, &self.state.cursor)
     }
 
     /// Load an app from the store alone: nothing is sent. Work left by a crash (a
@@ -4094,7 +4120,8 @@ impl App {
         self.state.receive_keys.keys().copied().collect()
     }
 
-    /// The alarm that stopped the app, if any.
+    /// The alarm that stopped the app, if any: the one status that says the app is stopped,
+    /// and why. `None` again once it ended ([`Alarm`]).
     pub fn alarm(&self) -> Option<&Alarm> {
         self.state.alarm.as_ref()
     }
@@ -5525,9 +5552,10 @@ impl App {
     /// could break. The app keeps the alarm and stops, as for one it found itself: every
     /// later call is refused, for every protocol of the app, not only the one that raised
     /// it, until the user resolves it, by moving to another provider or declaring a provider
-    /// loss. The store keeps it: only a restore or a fresh join, on a store without it,
-    /// starts again without it. So a protocol raises it only on evidence the service
-    /// signed, never on a doubt of its own.
+    /// loss. It ends as any other does ([`Alarm`]), told to every protocol
+    /// ([`AppEvent::AlarmEnded`]). So a protocol raises it only on evidence signed by the
+    /// service followed now, at its generation, never on a doubt of its own: what an earlier
+    /// generation's service signed is resolved.
     ///
     /// `reason` names the rule broken, without content: it is kept and shown, cut to
     /// [`MAX_REGRESSION_REASON_BYTES`], 256 bytes, at a character boundary. Returns the
@@ -5569,7 +5597,7 @@ impl App {
         .await
     }
 
-    /// Raise an alarm: keep it, stop, and return it as the error.
+    /// Raise an alarm: keep it, stop, and return it as the error. The first one is kept.
     pub(crate) async fn raise(&mut self, alarm: Alarm) -> AppError {
         if self.state.alarm.is_none() {
             self.state.alarm = Some(alarm.clone());

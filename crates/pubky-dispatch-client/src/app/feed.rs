@@ -549,11 +549,10 @@ impl App {
         // Where a wait for the feed starts once this read is done ([`App::feed_wait`]): set
         // again by a read that gets that far.
         self.next_wait = super::wait::NextWait::Cursor;
-        self.refuse_when_halted()?;
+        self.refuse_to_follow()?;
         // Retained obligations constrain every callback and shared view used below.
         // Refuse a corrupt owner set before any upkeep can change those views.
         self.owed_calls().await?;
-        self.finish_join().await?;
         // A provider loss's list step waits for this read's feed: a removal the feed shows is
         // left out of the upload before it goes (Dispatch spec 12.6 step 3).
         self.defer_list_step = true;
@@ -562,6 +561,10 @@ impl App {
         if let Some(report) = followed? {
             return Ok(report);
         }
+        // Only now, at the generation followed: a later one ends the registration kept at
+        // join, which its own service may never answer (Dispatch spec 12.5 step 4), and a
+        // stopped app sends its service nothing (Dispatch spec 10.1).
+        self.finish_join().await?;
         if let Some(stop) = self.not_current_here() {
             self.push_once(stop);
             return Ok(ReceiveReport {
@@ -4648,11 +4651,13 @@ impl App {
             });
             return Ok(Step::Stop);
         }
+        // A stopped app takes it where it goes on: that asks the service.
+        let stopped = self.state.alarm.is_some();
         if let Some(renewal) = self
             .state
             .renewal
             .as_mut()
-            .filter(|renewal| doc.listed_cert(&me) == Some(renewal.cert.hash()))
+            .filter(|renewal| !stopped && doc.listed_cert(&me) == Some(renewal.cert.hash()))
         {
             // If taking the certificate fails after the document is committed, a
             // reopened app owes the widened listing at the same position.
@@ -4716,8 +4721,12 @@ impl App {
         let epoch_rose = read.epoch_rose;
         self.commit(read.tx).await?;
         // Only a verified answer from a later generation precludes the ordinary key read.
-        // A published identity can change before the service followed has changed.
-        if epoch_rose && serving_generation.is_none_or(|g| g <= self.state.meta.generation) {
+        // A published identity can change before the service followed has changed. A stopped
+        // app reads the keys where it goes on (Dispatch spec 10.1).
+        if epoch_rose
+            && self.state.alarm.is_none()
+            && serving_generation.is_none_or(|g| g <= self.state.meta.generation)
+        {
             self.fetch_key_bundle().await?;
         }
         Ok(self.state.own_doc.version() > version)
