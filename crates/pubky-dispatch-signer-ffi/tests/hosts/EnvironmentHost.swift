@@ -51,10 +51,12 @@ actor MemoryHomeserver: HostHomeserver {
 
 private func refusal(_ kind: RefusalKind, toApp: Data? = nil, stop: KeyRecoveryStopKind? = nil,
                      measurements: RefusalMeasurements? = nil, scopes: [String]? = nil,
-                     step: AppRequestStepKind? = nil, reason: RefusalReason? = nil) -> SignerFfiError {
+                     step: AppRequestStepKind? = nil, reason: RefusalReason? = nil,
+                     taken: TakenScope? = nil) -> SignerFfiError {
     .Refused(kind: kind, sinceMs: nil, version: nil, toApp: toApp, install: nil,
              stop: stop, measurements: measurements, alert: nil,
-             scopes: scopes.map { UnownedScopes(names: $0) }, step: step, reason: reason, path: nil)
+             scopes: scopes.map { UnownedScopes(names: $0) }, step: step, reason: reason, path: nil,
+             taken: taken)
 }
 
 private func service(_ kind: ServiceFailure, status: UInt16? = nil, authenticated: Bool,
@@ -74,6 +76,8 @@ private func expected(_ sample: SampleFailure) -> SignerFfiError {
                                    reason: RefusalReason(protocol: nil, reason: fixtureText))
     case .removedApp: return refusal(.appRequest, step: .removedApp,
                                      reason: RefusalReason(protocol: nil, reason: fixtureText))
+    case .scopeTaken: return refusal(.scopeTaken, taken: TakenScope(scope: fixtureText,
+                                                                    appId: Data(repeating: 6, count: 16)))
     case .keyRecovery: return refusal(.keyRecovery, stop: .serviceBehind,
                                       measurements: .serviceBehind(serviceVersion: 2, seenVersion: 4))
     case .storeTooLarge: return .Store(kind: .tooLarge, size: 13, cap: 12)

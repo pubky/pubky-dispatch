@@ -10,7 +10,7 @@ private func refusalOf(_ call: () async throws -> Void) async -> RefusalKind? {
     do {
         try await call()
         return nil
-    } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _) {
+    } catch SignerFfiError.Refused(let kind, _, _, _, _, _, _, _, _, _, _, _, _) {
         return kind
     } catch {
         return nil
