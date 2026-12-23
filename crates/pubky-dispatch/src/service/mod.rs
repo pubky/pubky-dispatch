@@ -117,6 +117,8 @@ pub struct Service {
     time: Arc<TrustedTime>,
     limits: Limits,
     failed_auth: FailedAuthentications,
+    /// New accounts per network source (Dispatch wire 9.4).
+    new_accounts: MinuteWindows<NetworkSource>,
     reads_per_source: MinuteWindows<(String, NetworkSource)>,
     reads_per_account: MinuteWindows<String>,
     operation_rate: KeyedWindows<(String, [u8; 16])>,
@@ -487,6 +489,7 @@ impl Service {
             time,
             limits,
             failed_auth,
+            new_accounts: MinuteWindows::default(),
             reads_per_source: MinuteWindows::default(),
             reads_per_account: MinuteWindows::default(),
             operation_rate: KeyedWindows::default(),

@@ -117,6 +117,8 @@ pub struct Limits {
     pub invite_reads_per_min: u32,
     /// Failed authentications per network source per minute, at all accounts together.
     pub auth_failures_per_source_per_min: u32,
+    /// New accounts per network source per minute.
+    pub new_accounts_per_source_per_min: u32,
     /// Connect requests and peer deliveries of senders admitted only because connect
     /// requests are on, per account per minute.
     pub stranger_per_min: u32,
@@ -188,6 +190,7 @@ impl Default for Limits {
             sender_app_per_min: 120,
             invite_reads_per_min: 30,
             auth_failures_per_source_per_min: 60,
+            new_accounts_per_source_per_min: 60,
             stranger_per_min: 60,
             sender_share_percent: 25,
             max_invite_uses: 100,
@@ -280,7 +283,7 @@ impl Limits {
         if !(1..=MAX_INT).contains(&self.entry_overhead_bytes) {
             return fail("entry_overhead_bytes", "must be between 1 and 2^53 - 1");
         }
-        let nonzero: [(&'static str, u64); 32] = [
+        let nonzero: [(&'static str, u64); 33] = [
             ("max_record_keys", self.max_record_keys),
             ("max_claims", self.max_claims),
             ("max_attempts_per_claim", self.max_attempts_per_claim),
@@ -308,6 +311,10 @@ impl Limits {
             (
                 "auth_failures_per_source_per_min",
                 u64::from(self.auth_failures_per_source_per_min),
+            ),
+            (
+                "new_accounts_per_source_per_min",
+                u64::from(self.new_accounts_per_source_per_min),
             ),
             ("stranger_per_min", u64::from(self.stranger_per_min)),
             ("max_invite_uses", self.max_invite_uses),
@@ -394,6 +401,7 @@ mod tests {
         assert_eq!(limits.sender_app_per_min, 120);
         assert_eq!(limits.invite_reads_per_min, 30);
         assert_eq!(limits.auth_failures_per_source_per_min, 60);
+        assert_eq!(limits.new_accounts_per_source_per_min, 60);
         assert_eq!(limits.stranger_per_min, 60);
         assert_eq!(limits.sender_share_percent, 25);
         assert_eq!(limits.max_invite_uses, 100);

@@ -104,6 +104,49 @@ async fn test_first_enrollment_sends_the_same_creation_once_a_call_after_a_refus
     }
 }
 
+/// A service that takes no new account from this network for now, and says when to ask again
+/// (Dispatch wire 9.4).
+#[tokio::test]
+async fn test_first_enrollment_refused_for_now_goes_on_by_itself() {
+    use pubky_dispatch_client::testing::Fault as DispatchFault;
+    use pubky_dispatch_core::http::{ErrorCode, Retry};
+    use pubky_dispatch_core::records::ACCOUNT_OBSERVATION_VALIDITY_MS;
+    // At the next call in time the same creation goes again; past its validity the call that
+    // meets it signs a new one.
+    for (wait_ms, sent) in [(60_000, 1), (ACCOUNT_OBSERVATION_VALIDITY_MS, 2)] {
+        let world = World::new();
+        let mut signer = Signer::create(
+            world.env(Arc::new(MemoryStore::new())),
+            world.keyring(),
+            DISPATCH_ORIGIN,
+        )
+        .await
+        .unwrap();
+        for calls in 1..=2 {
+            world.dispatch.fail_next(DispatchFault::Error {
+                path: "/v1/enroll".into(),
+                code: ErrorCode::RateLimited,
+                current: serde_json::Value::Null,
+            });
+            // The call sends once and answers: the wait is the host's schedule.
+            let refused = signer.run_due().await.unwrap_err();
+            let SignerError::Dispatch(refused) = &refused else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(refused.code(), Some(ErrorCode::RateLimited));
+            assert_eq!(refused.retry(), Some(Retry::AfterRetryAfter));
+            world.assert_request_attempts(0, "POST", "/v1/enroll", calls);
+            assert_eq!(signer.status(), SignerStatus::Enrolling);
+            assert!(signer.alerts().is_empty());
+        }
+        world.clock.advance_ms(wait_ms);
+        signer.run_due().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Signing);
+        assert_eq!(world.distinct_requests("POST", "/v1/enroll"), sent);
+        assert!(signer.alerts().is_empty());
+    }
+}
+
 /// A signer whose signed first creation got no answer, and wasn't applied.
 async fn pending_first_enrollment(world: &World, store: Arc<MemoryStore>) -> Signer {
     use pubky_dispatch_client::testing::Fault as DispatchFault;

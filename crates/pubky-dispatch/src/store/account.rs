@@ -8,7 +8,7 @@
 
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 
-use super::{StoreError, from_db, limit_to_db, to_db};
+use super::{StoreError, from_db, limit_to_db, to_db, turns::LockedTx};
 use pubky_dispatch_core::{records::AccountActivation, sig::SignedDoc};
 
 use crate::keys::KeyId;
@@ -216,7 +216,7 @@ pub(crate) struct PendingChanges {
 /// The account's writes and exact projected position, still held under the identity lock.
 /// Dropping this value rolls back the writes and their tagged history together.
 pub(crate) struct PreparedAccountCommit {
-    transaction: Transaction<'static, Postgres>,
+    transaction: LockedTx,
     head: AccountHead,
     mark_target: Option<crate::marks::MarkTarget>,
     counted: bool,
@@ -292,7 +292,7 @@ pub struct Savepoint {
 pub struct AccountTxn {
     creation_origin: Option<[u8; 32]>,
     covered_version: u64,
-    tx: Transaction<'static, Postgres>,
+    tx: LockedTx,
     head: AccountHead,
     loaded: AccountHead,
     changed: bool,
@@ -335,7 +335,7 @@ impl std::fmt::Debug for AccountTxn {
 /// caller read under the same lock past every erasure's record and every mark it takes over
 /// (Dispatch wire 7.3, "The mark").
 pub struct Creation {
-    tx: Transaction<'static, Postgres>,
+    tx: LockedTx,
     account: NewAccount,
     kept: Vec<super::KeptAppId>,
 }
@@ -351,7 +351,7 @@ impl std::fmt::Debug for Creation {
 /// Insert an account in `tx`, which holds its identity's lock, unless one exists: `None` if
 /// one does.
 pub(super) async fn create(
-    mut tx: Transaction<'static, Postgres>,
+    mut tx: LockedTx,
     account: &NewAccount,
 ) -> Result<Option<Creation>, StoreError> {
     let identity_doc = account
@@ -400,13 +400,7 @@ impl Creation {
     /// Materialize the fresh account and its immutable witness, still under the identity lock.
     pub(crate) async fn prepare_fresh(
         mut self,
-    ) -> Result<
-        (
-            Transaction<'static, Postgres>,
-            super::creation_anchor::OpeningContents,
-        ),
-        StoreError,
-    > {
+    ) -> Result<(LockedTx, super::creation_anchor::OpeningContents), StoreError> {
         self.populate().await?;
         let opening = super::creation_anchor::contents(
             &mut self.tx,
@@ -534,10 +528,7 @@ impl AccountTxn {
     }
 
     /// Lock account `id` in `tx` and read its position.
-    pub(super) async fn lock(
-        mut tx: Transaction<'static, Postgres>,
-        id: &str,
-    ) -> Result<Option<Self>, StoreError> {
+    pub(super) async fn lock(mut tx: LockedTx, id: &str) -> Result<Option<Self>, StoreError> {
         let row = sqlx::query(
             "SELECT id, identity_key, generation, sequence_from, last_seq, chain_seq, chain_hash, state_version, \
              state_tag, stamped_time_ms, stamped_by, created_at_ms, activation_requirement, \

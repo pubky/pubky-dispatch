@@ -24,8 +24,16 @@ use super::StoreError;
 /// `PgPool::begin` does, with only the `BEGIN` moved to the task.
 pub(crate) async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres>, StoreError> {
     let conn = pool.acquire().await.map_err(StoreError::from_db)?;
-    match tokio::spawn(Transaction::begin(conn, None)).await {
-        Ok(begun) => begun.map_err(StoreError::from_db),
+    uncut(Transaction::begin(conn, None)).await
+}
+
+/// Run `work` on a task of its own, so that it finishes also when the caller is dropped; what
+/// it made is then dropped with it.
+pub(super) async fn uncut<T: Send + 'static>(
+    work: impl Future<Output = Result<T, sqlx::Error>> + Send + 'static,
+) -> Result<T, StoreError> {
+    match tokio::spawn(work).await {
+        Ok(done) => done.map_err(StoreError::from_db),
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(_) => Err(StoreError::Database(sqlx::Error::WorkerCrashed)),
     }

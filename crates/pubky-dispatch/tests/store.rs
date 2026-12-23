@@ -1921,33 +1921,6 @@ async fn test_store_forget_compares_positions_by_seq_within_the_sequence() {
     fx.finish().await;
 }
 
-/// Wait until one session waits for an advisory lock another transaction holds.
-async fn identity_lock_waits(db: &TestDatabase, context: &str) {
-    let mut watcher = PgConnection::connect_with(db.options())
-        .await
-        .expect("conn");
-    let mut waited = 0;
-    loop {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
-             AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
-        )
-        .fetch_one(&mut watcher)
-        .await
-        .expect("activity");
-        if waiting == 1 {
-            break;
-        }
-        waited += 1;
-        assert!(
-            waited < 500,
-            "{context}: the identity's lock was never waited for"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    watcher.close().await.expect("close");
-}
-
 #[tokio::test]
 async fn test_store_identity_lock_holds_a_creation_until_the_erasure_commits() {
     // An erasure holds the identity's lock, then the account's, through its deletion's
@@ -1972,7 +1945,12 @@ async fn test_store_identity_lock_holds_a_creation_until_the_erasure_commits() {
         let store = Store::connect_with(fx.db.options().clone(), &DatabaseConfig::default())
             .await
             .expect("store");
-        let erasing = store
+        // The erasure is another process's: this one's requests would wait for their turn
+        // first, and the database's lock is what holds the creation here.
+        let elsewhere = Store::connect_with(fx.db.options().clone(), &DatabaseConfig::default())
+            .await
+            .expect("store");
+        let erasing = elsewhere
             .begin(ID_A)
             .await
             .expect("begin")
@@ -1991,13 +1969,14 @@ async fn test_store_identity_lock_holds_a_creation_until_the_erasure_commits() {
                 lock.create(&account).await.ok()??.commit().await.ok()
             },
             async {
-                identity_lock_waits(&fx.db, level).await;
+                fx.db.until_waiting(1).await;
                 erasing.erase(T0 + 500).await.expect("erase");
             }
         );
         assert!(created.is_some(), "{level}: not created");
         let found = store.lookup(ID_A).await.expect("lookup").expect("account");
         assert_eq!(found.created_at_ms, T0 + 1_000, "{level}");
+        elsewhere.close().await;
         store.close().await;
         fx.finish().await;
     }
