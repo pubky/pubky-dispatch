@@ -1380,6 +1380,9 @@ pub(crate) enum WriteRead {
     Overtaken(ShownWrite, RecordVersion),
     /// The observation cannot be placed in this key's history.
     Unordered,
+    /// The view holds no write of its key: nothing is judged, and a read owed for the key
+    /// stays owed. A failed check of what the service sent ([`KeptReason::Refused`]).
+    NoWrite,
     /// Refused: a failed check, a regression the protocol found, or a write the app doesn't
     /// take.
     Refused,
@@ -1393,7 +1396,10 @@ impl WriteRead {
     /// overtaken by the write held or waiting for its owner cannot establish the current
     /// view (Dispatch spec 10.3).
     fn says_of_now(self) -> bool {
-        !matches!(self, Self::Overtaken(..) | Self::Unordered | Self::Waits)
+        !matches!(
+            self,
+            Self::Overtaken(..) | Self::Unordered | Self::NoWrite | Self::Waits
+        )
     }
 }
 
@@ -1468,6 +1474,17 @@ pub enum KeptReason {
         /// What the answer is current at: a read's head, a list page's `seq`.
         current_at: RecordVersion,
     },
+    /// The answer says nothing of the record now (Dispatch spec 10.3): it can't be placed
+    /// against what the app has seen at the key, as one from before it, one that doesn't
+    /// cover an upload of the app's, or one of another service generation; or its protocol
+    /// isn't told through everything before it yet. Read again after the next
+    /// [`super::App::receive`]. So is a `404` to an app whose certificate lacks the record's
+    /// read scope, which stays so until the certificate holds it (Dispatch spec 10.3.1).
+    ///
+    /// A write such an answer shows is still checked: one that fails can be flagged or
+    /// followed on the copy the app keeps ([`SharedRecord::flagged`],
+    /// [`SharedRecord::not_taken`]), though it isn't shown as the record's current write.
+    Inconclusive,
     /// The Dispatch refused the read with an answer the same request won't change, such as
     /// `403 permission_missing` or `400` (the Retry column of Dispatch spec 6.4 saying "No"):
     /// reading again won't help as things stand.
@@ -1895,8 +1912,8 @@ impl App {
     /// app holds after the read, taken now or the very write it held; otherwise
     /// [`RecordRead::Kept`], with the copy the app keeps, if any, and why nothing read now
     /// replaced it: a `404`, a write refused, an older write than the one held, shown by an
-    /// answer current past it or overtaken by it, a read the Dispatch refused for good, or a
-    /// Dispatch it couldn't read for now. A kept copy isn't evidence of the Dispatch's state now.
+    /// answer current past it or overtaken by it, an answer that says nothing of the record
+    /// now, a read the Dispatch refused for good, or a Dispatch it couldn't read for now. A kept copy isn't evidence of the Dispatch's state now.
     ///
     /// # Errors
     ///
@@ -1948,11 +1965,13 @@ impl App {
                 Ok((Fetched::Read(WriteRead::Overtaken(write, current_at)), _)) => {
                     KeptReason::Overtaken { write, current_at }
                 }
+                Ok((Fetched::Read(WriteRead::Waits | WriteRead::Unordered), _)) => {
+                    KeptReason::Inconclusive
+                }
                 Ok((
                     Fetched::Read(
                         WriteRead::Refused
-                        | WriteRead::Waits
-                        | WriteRead::Unordered
+                        | WriteRead::NoWrite
                         | WriteRead::Taken
                         | WriteRead::Equal,
                     ),
@@ -3083,7 +3102,7 @@ impl App {
         if !SignedOp::peek(&view.op)
             .is_ok_and(|op| matches!(&op.body().kind, OpKind::RecordPut(put) if put.key == key))
         {
-            return Ok(WriteRead::Unordered);
+            return Ok(WriteRead::NoWrite);
         }
         let at = at.with_upload_coverage(covers_uploads && key == view.key);
         let evidence = Evidence {

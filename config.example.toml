@@ -64,6 +64,7 @@ sender_per_min = 120
 sender_app_per_min = 120
 invite_reads_per_min = 30
 auth_failures_per_source_per_min = 60
+new_accounts_per_source_per_min = 60
 stranger_per_min = 60
 sender_share_percent = 25
 max_invite_uses = 100

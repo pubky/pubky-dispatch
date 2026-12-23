@@ -1278,31 +1278,6 @@ async fn test_erase_at_a_lost_identity_writes_the_record_and_deletes_the_mark() 
     replay.db.drop_database().await.expect("drop");
 }
 
-/// Wait until `n` backends of the test database wait for a lock.
-async fn lock_waiters(options: &sqlx::postgres::PgConnectOptions, n: i64) {
-    let mut watcher = sqlx::PgConnection::connect_with(options)
-        .await
-        .expect("conn");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-             AND datname = current_database()",
-        )
-        .fetch_one(&mut watcher)
-        .await
-        .expect("count");
-        if count >= n {
-            return;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{count} waiting, not {n}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 #[tokio::test]
 async fn test_erase_answer_waits_for_the_deletion_to_commit() {
     // The order of Table 3 (Dispatch wire 7.3, 7.4.16): while the deletion waits to commit, the
@@ -1326,7 +1301,6 @@ async fn test_erase_answer_waits_for_the_deletion_to_commit() {
         .await
         .expect("hold");
     let answered = AtomicBool::new(false);
-    let options = replay.db.options().clone();
     let (answer, ()) = tokio::join!(
         async {
             let answer = erase_held(&replay, &at).await;
@@ -1334,7 +1308,7 @@ async fn test_erase_answer_waits_for_the_deletion_to_commit() {
             answer
         },
         async {
-            lock_waiters(&options, 1).await;
+            replay.db.until_waiting(1).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(
                 !answered.load(Ordering::SeqCst),
@@ -1540,11 +1514,10 @@ async fn queued(
         .execute(&mut holder)
         .await
         .expect("lock");
-    let options = replay.db.options().clone();
     let (first, (second, ())) = tokio::join!(first, async {
-        lock_waiters(&options, 1).await;
+        replay.db.until_waiting(1).await;
         tokio::join!(second, async {
-            lock_waiters(&options, 2).await;
+            replay.db.until_waiting(2).await;
             sqlx::query("COMMIT")
                 .execute(&mut holder)
                 .await

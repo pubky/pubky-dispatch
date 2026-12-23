@@ -56,6 +56,7 @@ mod snapshot;
 mod sweeps;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
+mod turns;
 
 use std::{str::FromStr, time::Duration};
 
@@ -385,6 +386,8 @@ pub struct Store {
     readers: PgPool,
     /// The accounts with a read after the lock in flight: one each.
     reading: snapshot::Reading,
+    /// Whose turn it is to lock each identity.
+    turns: turns::Turns,
     lock_timeout_ms: u64,
     /// For tests: the next read after the lock waits here ([`testing::SnapshotPause`]).
     #[cfg(any(test, feature = "test-util"))]
@@ -447,6 +450,7 @@ impl Store {
             stopping: tokio::sync::watch::Sender::new(false),
             readers,
             reading: snapshot::Reading::default(),
+            turns: turns::Turns::default(),
             lock_timeout_ms: config.lock_timeout_ms,
             #[cfg(any(test, feature = "test-util"))]
             snapshot_pause: std::sync::Arc::default(),
@@ -590,28 +594,39 @@ impl Store {
     /// Take `id`'s identity lock (the module's "One identity at a time"): a transaction
     /// holding a transaction-level advisory lock on the identity until it ends. Waits at most
     /// `lock_timeout_ms` for a request, an enrollment or an erasure of the identity that
-    /// holds it ([`StoreError::LockTimeout`]). The transaction is marked as one holding an
+    /// holds it ([`StoreError::LockTimeout`]): for those of this process first, holding no
+    /// connection (`turns`), then for the lock itself. The transaction is marked as one holding an
     /// identity's lock, the only kind the schema's count trigger lets write an account's
     /// state, so every such write is counted with its account's commit (Dispatch wire 7.3,
     /// "The state").
     pub async fn lock_identity(&self, id: &str) -> Result<IdentityLock, StoreError> {
-        let mut tx = pool::begin(&self.pool).await?;
+        let asked = tokio::time::Instant::now();
+        let wait = Duration::from_millis(self.lock_timeout_ms);
+        let turn = self.turns.wait(id, wait).await?;
+        // At least 1: 0 would let the database wait without end.
+        let left_ms = wait.saturating_sub(asked.elapsed()).as_millis().max(1);
+        let conn = self.pool.acquire().await.map_err(StoreError::from_db)?;
         // READ COMMITTED whatever the pool's default, so what is read under the lock includes
-        // everything committed before it was taken. `SET` takes no bind parameters; the
-        // values are numbers we format.
-        tx.execute(
-            format!(
-                "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
-                 SET LOCAL lock_timeout = {}; \
-                 SELECT pg_advisory_xact_lock({}); \
-                 SELECT set_config('dispatch.locked', 'on', true)",
-                self.lock_timeout_ms,
-                identity_lock_key(id)
-            )
-            .as_str(),
-        )
-        .await
-        .map_err(StoreError::from_db)?;
+        // everything committed before it was taken. Later locks of the transaction may wait
+        // the whole `lock_timeout_ms` again. `SET` takes no bind parameters; the values are
+        // numbers we format.
+        let lock = format!(
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
+             SET LOCAL lock_timeout = {left_ms}; \
+             SELECT pg_advisory_xact_lock({}); \
+             SET LOCAL lock_timeout = {}; \
+             SELECT set_config('dispatch.locked', 'on', true)",
+            identity_lock_key(id),
+            self.lock_timeout_ms,
+        );
+        // On a task of its own with the turn: a caller that goes while the database waits
+        // leaves a connection waiting, and the next request must not add one beside it.
+        let tx = pool::uncut(async move {
+            let mut tx = sqlx::Transaction::begin(conn, None).await?;
+            tx.execute(lock.as_str()).await?;
+            Ok(turns::LockedTx { tx, _turn: turn })
+        })
+        .await?;
         Ok(IdentityLock {
             tx,
             id: id.to_string(),
@@ -983,7 +998,7 @@ fn identity_lock_key(id: &str) -> i64 {
 /// An identity's lock ([`Store::lock_identity`]): held until it is dropped, committed, or
 /// handed to the account's transaction or a creation, which hold it on.
 pub struct IdentityLock {
-    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    tx: turns::LockedTx,
     id: String,
 }
 

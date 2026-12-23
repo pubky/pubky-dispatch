@@ -231,7 +231,7 @@ async fn test_upload_record_reread_before_its_transition_survives_reload() {
             app.read_record_fresh(&target).await.unwrap(),
             crate::app::RecordRead::Kept {
                 record: None,
-                reason: crate::app::KeptReason::Refused
+                reason: crate::app::KeptReason::Inconclusive
             }
         ));
         lost.next.lock().shared.records.insert(key, uploaded);
@@ -1012,7 +1012,7 @@ async fn test_upload_listing_waits_for_a_covering_page_across_reload() {
                 .unwrap(),
             crate::app::RecordRead::Kept {
                 record: None,
-                reason: crate::app::KeptReason::Refused
+                reason: crate::app::KeptReason::Inconclusive
             }
         ));
         let app_id = app.app_id();

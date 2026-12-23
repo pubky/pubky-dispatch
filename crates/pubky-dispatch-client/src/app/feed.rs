@@ -303,9 +303,8 @@ struct Read {
     /// still handed a `missed` item that follows it, which owes the same listing (Dispatch
     /// wire 7.4.4).
     run: std::collections::BTreeSet<String>,
-    /// The restore's check of the held cursor as this page settled it, taken once the
-    /// page's commit is done.
-    restore_cursor: Option<super::held_cursor::RestoreCursor>,
+    /// Whether this page settled or changed the restore's check of the held cursor.
+    restore_checked: bool,
     /// The service keys of earlier generations kept in this read, from own copies the
     /// chain carries, not yet committed ([`App::own_identity_copy`]).
     kept_keys: BTreeMap<u64, [u8; 32]>,
@@ -341,7 +340,7 @@ impl Read {
             held_after: false,
             left: std::collections::BTreeSet::new(),
             run: std::collections::BTreeSet::new(),
-            restore_cursor: None,
+            restore_checked: false,
             kept_keys: BTreeMap::new(),
             restore_paged: false,
             pause: None,
@@ -1159,8 +1158,18 @@ impl App {
         let mut stopped = None;
         let mut list_through = None;
         if let Some(check) = compared.restore {
+            // Kept before any item of the page is handled: a move an item's effect sends
+            // follows the report, so it takes nothing from the verdict (Dispatch spec 12.4
+            // "The held cursor" condition 1).
             read.tx.put(key::RESTORE_CURSOR, &check)?;
-            read.restore_cursor = Some(check);
+            // The move the settled check allows is kept with it: a read that finds the feed
+            // read to its end already has no page left that would owe it again.
+            if check.verdict.is_some() && !self.state.restore_page_owed {
+                self.state.cursor.deferred_since_ms = Some(0);
+            }
+            self.commit_read(&mut read).await?;
+            self.state.restore_cursor = Some(check);
+            read.restore_checked = true;
         }
         if let Some((held, position)) = compared.gap {
             // The gap ahead is handled as a `missed` item at the page's start: the
@@ -1536,11 +1545,12 @@ impl App {
         }
         // A restore moves the service's cursor at the end of the read that finished its feed,
         // or of the later one that settled its own check of that cursor (Dispatch spec 12.4).
-        let check = read
+        let settled = self
+            .state
             .restore_cursor
-            .or(self.state.restore_cursor.filter(|_| read.restore_paged));
-        if (read.restore_paged || !self.state.restore_page_owed)
-            && check.is_some_and(|check| check.verdict.is_some())
+            .is_some_and(|check| check.verdict.is_some());
+        if settled
+            && (read.restore_paged || (read.restore_checked && !self.state.restore_page_owed))
         {
             self.state.cursor.deferred_since_ms = Some(0);
         }
@@ -1550,9 +1560,6 @@ impl App {
         }
         self.put_told(&mut read.tx)?;
         self.commit(read.tx).await?;
-        if let Some(check) = read.restore_cursor {
-            self.state.restore_cursor = Some(check);
-        }
         if read.restore_paged {
             self.state.restore_page_owed = false;
         }

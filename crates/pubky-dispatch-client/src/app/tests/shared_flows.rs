@@ -10678,6 +10678,72 @@ async fn test_records_read_fresh_tells_a_fresh_read_from_a_kept_copy() {
 
 /// A newer write that fails a check, a value that doesn't open with its key held, keeps
 /// the earlier copy.
+/// A view that holds another key's write is a failed check of what the service sent, not an
+/// answer that says nothing of the record (Dispatch spec 10.3).
+#[tokio::test]
+async fn test_records_read_fresh_refuses_a_view_with_another_keys_write() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let (target, other) = (s.target("n1"), s.target("n2"));
+    let held = wallet
+        .put_record(&target, &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    let another = wallet
+        .put_record(&other, &value(&["b"]), vec![])
+        .await
+        .unwrap();
+    let shown = raw_view(&wallet, &another.key).await;
+    s.w.dispatch.fail_next(Fault::Replace {
+        path: "records/".into(),
+        member: "op".into(),
+        value: shown["op"].clone(),
+    });
+    assert_eq!(
+        wallet.read_record_fresh(&target).await.unwrap(),
+        RecordRead::Kept {
+            record: Some(held),
+            reason: KeptReason::Refused,
+        }
+    );
+    assert!(matches!(
+        wallet.read_record_fresh(&target).await.unwrap(),
+        RecordRead::Fresh(_)
+    ));
+}
+
+/// A `404` is an absence only to an app with the record's read scope: to another it says
+/// nothing of the record, and a record there is refused to it (Dispatch spec 10.3.1).
+#[tokio::test]
+async fn test_records_read_fresh_without_the_read_scope_is_inconclusive_on_a_404() {
+    let s = Setup::new();
+    let mut phone = s.join("phone").await;
+    let mut limited = join_scoped(&s, "tablet", &["sample-b"]).await;
+    let target = s.target("n1");
+    let kept = |reason| RecordRead::Kept {
+        record: None,
+        reason,
+    };
+    assert_eq!(
+        phone.read_record_fresh(&target).await.unwrap(),
+        kept(KeptReason::NotFound)
+    );
+    assert_eq!(
+        limited.read_record_fresh(&target).await.unwrap(),
+        kept(KeptReason::Inconclusive)
+    );
+    phone
+        .put_record(&target, &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        limited.read_record_fresh(&target).await.unwrap(),
+        kept(KeptReason::DispatchRefused {
+            code: ErrorCode::PermissionMissing
+        })
+    );
+}
+
 #[tokio::test]
 async fn test_records_read_fresh_keeps_a_copy_past_a_write_that_fails_a_check() {
     let s = Setup::new();
@@ -12976,7 +13042,7 @@ async fn test_records_hosted_absence_covers_the_write_the_wallet_follows() {
             wallet.read_record_fresh(&target).await.unwrap(),
             RecordRead::Kept {
                 record: Some(held.clone()),
-                reason: KeptReason::Refused
+                reason: KeptReason::Inconclusive
             }
         );
         let id = wallet.app_id();
@@ -21688,7 +21754,7 @@ async fn test_record_publication_keeps_the_cursor_until_a_read_covers_an_upload(
             earlier();
             assert!(matches!(
                 reader.read_record_fresh(&target).await.unwrap(),
-                RecordRead::Kept { record: Some(held), reason: KeptReason::Refused }
+                RecordRead::Kept { record: Some(held), reason: KeptReason::Inconclusive }
                     if held.version == following.version && held.content == following.content
             ));
             assert!(replacement_at(&reader, &key).is_some());
@@ -21810,7 +21876,7 @@ async fn test_record_publication_waits_for_the_owner_before_changing_divergence(
         assert!(matches!(
             waiting,
             RecordRead::Kept {
-                reason: KeptReason::Refused,
+                reason: KeptReason::Inconclusive,
                 ..
             }
         ));
