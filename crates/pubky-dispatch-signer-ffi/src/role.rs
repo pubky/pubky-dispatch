@@ -143,10 +143,11 @@ impl SignerEnvironment {
     /// Go on as the signer with the records of this app's own install, whose signer ID the app
     /// kept as `signer_id` (Dispatch spec 12.8). The host calls this by itself: as part of the
     /// user's own restore of the app or sign-in to the identity, when `open_signer` finds
-    /// records that don't read or verify (`SignerFfiError::Records` or `StoredData`), and when a
-    /// signer finds its records behind (`SignerStatus::RecordsBehind`). Of two copies of one
-    /// install, the one restored last signs under a new signer ID, and this call on the other
-    /// answers `SignerFfiError::NotNamed`.
+    /// records that don't read or verify (`SignerFfiError::Records` or `StoredData`, but not
+    /// `RecordsFailure::InvalidHeader`), and when a signer finds its records behind
+    /// (`SignerStatus::RecordsBehind`). Of two copies of one install, the one restored last
+    /// signs under a new signer ID, and this call on the other answers
+    /// `SignerFfiError::NotNamed`.
     ///
     /// It goes on only while the version it builds on names `signer_id` or the install the
     /// store holds, on an empty store, in place, and over records that don't read or verify.
@@ -164,9 +165,13 @@ impl SignerEnvironment {
     /// `KeyRecoveryStopKind::NoCopy` means that nothing shows a signer, and
     /// [`SignerEnvironment::create_signer`] sets the identity up; and with `NotServing`,
     /// as after a transport, Homeserver, store or vault failure, that the same call is made
-    /// again later; with `SurveyChanged`, it is made again at once. `RefusalKind::FlowInProgress`
-    /// and `RefusalKind::HandingOver` mean that the records hold a hand-over, a take-over or a
-    /// first setup, which its own call ends first. Those calls, and the rest:
+    /// again later; with `SurveyChanged`, it is made again at once.
+    /// `RecordsFailure::InvalidHeader` means that another version of the app wrote the store's
+    /// records, and `RefusalKind::WrittenByLaterVersion` that a later one wrote the backup or
+    /// `identity.json`: nothing is changed, and the user updates the app.
+    /// `RefusalKind::FlowInProgress` and `RefusalKind::HandingOver` mean that the records hold
+    /// a hand-over, a take-over or a first setup, which its own call ends first. Those calls,
+    /// and the rest:
     /// [signer host guide, 2.13](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
     pub async fn restore_own(
         &self,

@@ -752,7 +752,9 @@ impl SignerEnvironment {
     /// [`Signer::survey_key_recovery`] only when the vault's key is the one this install held
     /// all along and it sealed no hand-over; when the key was imported again for the
     /// recovery, or the host can't tell, survey on a fresh store instead, never opening the old
-    /// one. Otherwise as [`Signer::survey_key_recovery`].
+    /// one. Records of another version of the app are refused with
+    /// `RecordsFailure::InvalidHeader`: the updated app opens them. Otherwise as
+    /// [`Signer::survey_key_recovery`].
     pub async fn survey_key_recovery_new(
         &self,
         vault: Box<dyn HostVault>,
@@ -778,9 +780,10 @@ impl SignerEnvironment {
     ///
     /// Refused with `KeyRecoveryStop::NotServing` when the service at `origin` answers the
     /// account discovery with something else than an account state, where another service is
-    /// the way on, or with `RefusalKind::WrittenByLaterVersion`, where the user updates the app
-    /// first. A service that can't be reached is the call's own error: the same call again, or
-    /// another service.
+    /// the way on, or with `RefusalKind::WrittenByLaterVersion`, or
+    /// `RecordsFailure::InvalidHeader` for the store's records of another version of the app,
+    /// where the user updates the app first. A service that can't be reached is the call's own
+    /// error: the same call again, or another service.
     pub async fn survey_provider_loss_with_key(
         &self,
         vault: Box<dyn HostVault>,

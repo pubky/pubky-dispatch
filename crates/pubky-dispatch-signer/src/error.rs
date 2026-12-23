@@ -105,7 +105,8 @@ pub enum RecordsFault {
         column: usize,
     },
     /// The state is of another format version than this signer's, such as one a later version
-    /// wrote. Never set up over: the user updates the app, which then opens it.
+    /// wrote. Never set up or restored over, and no damage: every call refuses it and changes
+    /// nothing, and the user updates the app, which then opens it (Dispatch spec 12.8).
     #[error("invalid state header")]
     InvalidHeader,
     /// The state belongs to a different identity than its namespace. Never set up over: this

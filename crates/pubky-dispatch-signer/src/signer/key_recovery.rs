@@ -530,7 +530,8 @@ impl Signer {
     /// # Errors
     ///
     /// [`Refusal::AlreadySetUp`] for usable records, which [`Signer::survey_key_recovery`]
-    /// surveys in place; otherwise as [`Signer::survey_key_recovery`].
+    /// surveys in place; [`RecordsFault::InvalidHeader`] for those of another version of the
+    /// signer, which the updated app opens; otherwise as [`Signer::survey_key_recovery`].
     pub async fn survey_key_recovery_new(
         env: SignerEnv,
         keyring: IdentityKeyring,
@@ -1752,8 +1753,9 @@ impl Signer {
     ///
     /// [`Refusal::KeyRecovery`] with [`KeyRecoveryStop::NotServing`] when the service at
     /// `origin` doesn't answer the account discovery (another service is the way on), or
-    /// [`Refusal::WrittenByLaterVersion`]; an `origin` that isn't a Dispatch origin; the
-    /// Dispatch's, the Homeserver's or the store's error.
+    /// [`Refusal::WrittenByLaterVersion`]; [`RecordsFault::InvalidHeader`] for records of
+    /// another version of the signer, which the updated app opens; an `origin` that isn't a
+    /// Dispatch origin; the Dispatch's, the Homeserver's or the store's error.
     pub async fn survey_provider_loss_with_key(
         env: SignerEnv,
         keyring: IdentityKeyring,
@@ -1857,7 +1859,8 @@ impl Signer {
     }
 
     /// The signer of a provider loss with the key alone, on the store it takes over, and
-    /// what that store holds ([`loss_found`]).
+    /// what that store holds ([`loss_found`]). Records of another version of the signer are
+    /// refused, as every restore refuses them (Dispatch spec 12.8).
     async fn loss_target(env: SignerEnv, keyring: IdentityKeyring) -> Result<(Self, LossFound)> {
         let identity = keyring.public_key();
         let store = env
@@ -1865,6 +1868,12 @@ impl Signer {
             .acquire(&state::signer_namespace(&identity))
             .await?;
         let records = state::read(&store, &identity).await?;
+        if matches!(
+            records.state,
+            Err(SignerError::Records(RecordsFault::InvalidHeader))
+        ) {
+            return Err(RecordsFault::InvalidHeader.into());
+        }
         let mut signer = Self::restore_target(env, keyring, store)?;
         let found = loss_found(records, identity, signer.state.install);
         signer.state = found.kept.clone();
