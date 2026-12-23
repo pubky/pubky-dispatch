@@ -2,11 +2,11 @@
 //!
 //! A message is signed once and recorded in the durable outbox (`out/<msg_id>`) before
 //! anything is sent, with its jobs: the reply grant a first message to a
-//! counterparty that isn't a kept peer needs when the protocol admits it, the
-//! delivery, and the matching shared record write the protocol names. Each job is retried
-//! until it completes or a bound ends it, at the flushes of the outbox
-//! ([`App::flush_outbox`], which goes round it at most [`OUTBOX_TRIES_PER_FLUSH`] messages
-//! a call); every step commits before the next one acts on the network:
+//! counterparty that isn't a kept peer needs when the protocol admits it, and the
+//! delivery. Each job is retried until it completes or a bound ends it, at the flushes of
+//! the outbox ([`App::flush_outbox`], which goes round it at most
+//! [`OUTBOX_TRIES_PER_FLUSH`] messages a call); every step commits before the next one acts
+//! on the network:
 //!
 //! 1. **The reply grant** (`allow.put`, kept under `opq/` until answered, Dispatch spec
 //!    7) is written before the message is sent.
@@ -28,26 +28,16 @@
 //!    the same signed plaintext sealed again; `409 identity_needed` has the own
 //!    `identity.json` delivered and the append retried; `410 moved` has the counterparty's
 //!    `identity.json` read again; `429` and `503` wait for the next flush.
-//! 5. **The record job** builds the record's next value through the protocol
-//!    ([`super::Protocol::sent_record`]), compare-and-swap. One still not made
-//!    [`SENT_RETENTION_MS`] after the message's first acceptance, such as one whose held
-//!    value waits for a key that never comes, is given up, and the protocol told
-//!    ([`AppEvent::RecordJobDropped`]): the outbox doesn't keep the message for ever. A
-//!    job whose earlier try left a batch kept settles it first: once it applied, the job is
-//!    done. A job never writes over a delete its protocol hasn't seen: when the app takes a
-//!    delete of the record that the job wasn't queued against, the job stops and the
-//!    protocol is told ([`AppEvent::RecordJobStopped`]), to decide again.
 //!
-//! The acceptance is committed as soon as the append is answered, before anything else is
-//! done with the answer, so a crash never sends the same bytes again: with it the message
-//! goes to `sent/<msg_id>`, kept 30 days from its first acceptance for re-sends (Dispatch spec
-//! 11), which seal the same signed plaintext to the current keys ([`App::resend`]), also
-//! while its record job is still owed. When an item with no earlier deadline is accepted in
-//! the try that first sent it, every earlier append of that try a verified refusal (`401
-//! stale_timestamp`, `409 stale_key`, `409 identity_needed`), the pre-send replay deadline
-//! is cleared so re-sends run for 30 days from that acceptance; otherwise the deadline stays
-//! on `sent/<msg_id>` to bound re-sends. The message leaves the outbox once every job is
-//! done.
+//! The acceptance is committed as soon as the append is answered, before anything else is done
+//! with the answer, so a crash never sends the same bytes again: with it the message goes to
+//! `sent/<msg_id>`, kept 30 days from its first acceptance for re-sends (Dispatch spec 11),
+//! which seal the same signed plaintext to the current keys ([`App::resend`]). When an item
+//! with no earlier deadline is accepted in the try that first sent it, every earlier append of
+//! that try a verified refusal (`401 stale_timestamp`, `409 stale_key`, `409
+//! identity_needed`), the pre-send replay deadline is cleared so re-sends run for 30 days from
+//! that acceptance; otherwise the deadline stays on `sent/<msg_id>` to bound re-sends. The
+//! message leaves the outbox once every job is done.
 //!
 //! Only a refusal for good marks a message failed: the Retry column of Dispatch spec 6.4 says
 //! "No". `403 not_admitted` and `403 not_current` stay queued, as admission changes when the
@@ -86,7 +76,6 @@ use super::batch::OpBatch;
 use super::directory::Route;
 use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
-use super::records::{Collection, DeleteBase, RecordTarget};
 use super::state::key;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use crate::client::answers::AppendAnswer;
@@ -269,7 +258,7 @@ pub(crate) const KEPT_IN_PLACE: [&str; 4] =
 pub(crate) enum LiveCopy {
     /// No outbox record and no mark.
     Nothing,
-    /// No outbox record, and its sent copy: accepted, with nothing else owed.
+    /// No outbox record, and its sent copy: accepted.
     Accepted,
     /// No outbox record, and its give-up mark: its protocol was told.
     GivenUp,
@@ -277,8 +266,7 @@ pub(crate) enum LiveCopy {
     FirstSend,
     /// An outbox record owed a re-send of a message accepted before.
     Resend,
-    /// An outbox record owed no delivery: accepted with a record job owed, or refused for
-    /// good.
+    /// An outbox record owed no delivery: accepted, or refused for good.
     Settled,
 }
 
@@ -291,7 +279,7 @@ pub(crate) enum BackupCopy {
     FirstSend,
     /// A record owed a re-send of a message accepted before.
     Resend,
-    /// A record owed no delivery: accepted with a record job owed, or refused for good.
+    /// A record owed no delivery: accepted, or refused for good.
     Settled,
 }
 
@@ -316,8 +304,8 @@ pub(crate) enum Restored {
     /// store still owed if it holds one: a record of a message accepted or refused for
     /// good is the later word on it, and its first delivery is never owed again.
     Backup,
-    /// No delivery is owed, a give-up already told: the record that knows most of the
-    /// message stays without its delivery, for what else it owes.
+    /// No delivery is owed, a give-up already told: the record goes, but one of a message
+    /// refused for good stays as it is.
     Ended,
 }
 
@@ -353,7 +341,7 @@ impl Restored {
             Self::Stands | Self::StandsHeld => return Rewrite::Leave,
             Self::GoesOn => (newest, carried),
             Self::BackupGoesOn | Self::BackupHeld | Self::Backup => (carried, newest),
-            // The copy that knows the message accepted is the one whose other jobs count.
+            // The copy that knows the message accepted is the one that counts.
             Self::Ended => match (newest, carried) {
                 (Some(newest), Some(carried))
                     if newest.accepted_at_ms.is_none() && carried.accepted_at_ms.is_some() =>
@@ -368,11 +356,16 @@ impl Restored {
             return Rewrite::Leave;
         };
         if self == Self::Ended {
-            return match record.clone().without_delivery() {
-                Some(kept) if Some(&kept) == newest => Rewrite::Leave,
-                Some(kept) => Rewrite::Put(Box::new(kept)),
-                None if newest.is_some() => Rewrite::Delete,
-                None => Rewrite::Leave,
+            return if record.failed.is_some() {
+                if Some(record) == newest {
+                    Rewrite::Leave
+                } else {
+                    Rewrite::Put(Box::new(record.clone()))
+                }
+            } else if newest.is_some() {
+                Rewrite::Delete
+            } else {
+                Rewrite::Leave
             };
         }
         let mut item = record.clone();
@@ -639,8 +632,7 @@ pub enum AppendDecision {
     Send,
     /// Keep the signed message queued for another try.
     Hold,
-    /// Give up this outstanding delivery, preserving uncertainty about earlier attempts
-    /// and any record job still owed for a previously accepted message.
+    /// Give up this outstanding delivery, preserving uncertainty about earlier attempts.
     Withdraw,
 }
 
@@ -844,22 +836,6 @@ impl DeliveryHolds {
     }
 }
 
-/// The shared record a sent message is written into (Dispatch spec 8.2), and the protocol's
-/// tag for how, such as the message's role in the record. Its `Debug` shows no key.
-#[derive(Clone, PartialEq, Eq)]
-pub struct RecordJob {
-    /// The record.
-    pub target: RecordTarget,
-    /// The protocol's opaque tag.
-    pub tag: Vec<u8>,
-}
-
-impl std::fmt::Debug for RecordJob {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RecordJob({:?})", self.target)
-    }
-}
-
 /// A message to send. Its `Debug` shows only the kind.
 #[derive(Clone)]
 pub struct OutgoingMessage {
@@ -878,8 +854,6 @@ pub struct OutgoingMessage {
     /// request that presented it is answered `403 not_admitted`: the queued message then
     /// presents it no more, and goes only by ordinary admission (Dispatch spec 11).
     pub invite_code: Option<String>,
-    /// The shared record write that goes with it.
-    pub record: Option<RecordJob>,
 }
 
 impl std::fmt::Debug for OutgoingMessage {
@@ -889,7 +863,7 @@ impl std::fmt::Debug for OutgoingMessage {
 }
 
 impl OutgoingMessage {
-    /// A message of `kind` to `to` with `body`, pushed, without refs, code or record.
+    /// A message of `kind` to `to` with `body`, pushed, without refs or code.
     pub fn new(to: [u8; 32], kind: &str, body: Map<String, Value>) -> Self {
         Self {
             to,
@@ -898,7 +872,6 @@ impl OutgoingMessage {
             body,
             notify: true,
             invite_code: None,
-            record: None,
         }
     }
 }
@@ -918,7 +891,6 @@ pub struct SignedMessage {
     notify: bool,
     invite_code: Option<String>,
     grant_reply: bool,
-    record: Option<RecordJob>,
 }
 
 impl std::fmt::Debug for SignedMessage {
@@ -951,20 +923,6 @@ impl SignedMessage {
     /// The message hash (Dispatch wire 4.5), which a message referring to it names.
     pub fn hash(&self) -> [u8; 32] {
         self.plaintext.hash()
-    }
-
-    /// The shared record write that goes with it once the recipient's inbox accepts it,
-    /// built through [`super::Protocol::sent_record`], if any.
-    pub fn record(&self) -> Option<&RecordJob> {
-        self.record.as_ref()
-    }
-
-    /// The same message with the record job `job`, whose target may derive from the
-    /// message's own hash: the plaintext isn't signed again.
-    #[must_use]
-    pub fn with_record(mut self, job: RecordJob) -> Self {
-        self.record = Some(job);
-        self
     }
 }
 
@@ -1142,43 +1100,6 @@ struct Sealed {
     generation: u64,
 }
 
-/// The record job, as kept.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct KeptJob {
-    collection: String,
-    policy: pubky_dispatch_core::ident::Policy,
-    #[serde(with = "serde_b64_vec")]
-    natural_key: Vec<u8>,
-    #[serde(with = "serde_b64_vec")]
-    tag: Vec<u8>,
-    /// The delete the record's next write built on when the job was queued
-    /// ([`super::records::HeldRecord::delete_base`]); `None` when it built on no delete.
-    #[serde(deserialize_with = "Option::deserialize")]
-    delete_base: Option<DeleteBase>,
-}
-
-impl KeptJob {
-    fn of(job: &RecordJob, delete_base: Option<DeleteBase>) -> Self {
-        Self {
-            collection: job.target.collection.name.clone(),
-            policy: job.target.collection.policy.clone(),
-            natural_key: job.target.natural_key.clone(),
-            tag: job.tag.clone(),
-            delete_base,
-        }
-    }
-
-    fn job(&self) -> RecordJob {
-        RecordJob {
-            target: RecordTarget::new(
-                Collection::new(&self.collection, self.policy.clone()),
-                &self.natural_key,
-            ),
-            tag: self.tag.clone(),
-        }
-    }
-}
-
 /// `out/<msg_id>`: a queued message and its jobs. Sensitive: it holds the message and any
 /// invite code.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1195,7 +1116,8 @@ pub(crate) struct OutboxItem {
     /// The reply grant is owed.
     grant_reply: bool,
     sealed: Option<Sealed>,
-    record: Option<KeptJob>,
+    /// Always `false`, and always written: an app restoring a backup can require the member.
+    #[serde(skip_deserializing)]
     record_done: bool,
     accepted_at_ms: Option<u64>,
     /// Refused for good: why, without content, and when, app clock. It is forgotten after
@@ -1233,12 +1155,6 @@ pub(crate) struct OutboxItem {
     /// re-sends stay bounded by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replay_until_ms: Option<u64>,
-    /// The batch a try of the record job left kept, the latest one, in base64: settled
-    /// before the next try, and named when the job is given up
-    /// ([`AppEvent::RecordJobDropped`]) or stopped ([`AppEvent::RecordJobStopped`]) while it
-    /// may have applied.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    record_batch: Option<String>,
     /// An envelope of it was committed to be sent, so a request carrying it may have
     /// reached the recipient's Dispatch, its answer lost. Committed together with a replay
     /// deadline right before the first transport call (and rolled back if a pre-transport
@@ -1285,7 +1201,7 @@ impl OutboxItem {
     }
 
     fn complete(&self) -> bool {
-        self.accepted_at_ms.is_some() && !self.resend && (self.record.is_none() || self.record_done)
+        self.accepted_at_ms.is_some() && !self.resend
     }
 
     fn is_resend(&self) -> bool {
@@ -1340,32 +1256,6 @@ impl OutboxItem {
 
     fn plaintext(&self) -> Result<MessagePlaintext, AppError> {
         MessagePlaintext::decode(&self.plaintext).map_err(|_| store_corrupt())
-    }
-
-    /// The item that stays once its owed delivery is given up past its replay deadline
-    /// ([`OutboxItem::replay_until`]), as [`App::drop_undeliverable`] gives one up, and the
-    /// duty event that tells the protocol: a message never accepted goes, plaintext and
-    /// all; one accepted before stays while its record job is owed, its sealed envelope
-    /// dropped. `None` for nothing left.
-    pub(crate) fn give_up_delivery(mut self) -> (Option<Self>, Duty) {
-        let duty = self.give_up_duty(self.accepted_at_ms.is_some() || self.resend_queued);
-        self.resend = false;
-        self.resend_queued = false;
-        self.sealed = None;
-        self.clear_undeliverable();
-        let kept = (self.accepted_at_ms.is_some() && !self.complete()).then_some(self);
-        (kept, duty)
-    }
-
-    /// The item as it stays once its delivery was given up elsewhere, with its duty event
-    /// told there: one refused for good stays as it is, reported failed; one accepted before
-    /// stays while its record job is owed, as [`OutboxItem::give_up_delivery`] keeps it.
-    /// `None` for nothing left.
-    pub(crate) fn without_delivery(self) -> Option<Self> {
-        if self.failed.is_some() {
-            return Some(self);
-        }
-        self.give_up_delivery().0
     }
 
     /// The duty event that tells the protocol this delivery is given up (Dispatch spec 11).
@@ -1432,22 +1322,11 @@ impl OutboxItem {
         }
     }
 
-    /// The duty events that tell the protocol what ends when the item is dropped whole,
-    /// nothing of it kept: its delivery, if one is pending, as
-    /// [`OutboxItem::give_up_delivery`] tells it, and its record job, if one is owed, as
-    /// [`App::drop_record_job`] tells it.
-    pub(crate) fn drop_duties(&self) -> Vec<Duty> {
-        let mut duties = Vec::new();
-        if self.delivery_pending() {
-            duties.push(self.give_up_duty(self.is_resend()));
-        }
-        if self.accepted_at_ms.is_some() && self.record.is_some() && !self.record_done {
-            duties.push(Duty::RecordJobDropped {
-                msg_id: self.msg_id.clone(),
-                batch_id: self.record_batch.clone(),
-            });
-        }
-        duties
+    /// The duty event that tells the protocol its delivery ends when the item is dropped, if
+    /// one is pending ([`OutboxItem::give_up_duty`]).
+    pub(crate) fn drop_duty(&self) -> Option<Duty> {
+        self.delivery_pending()
+            .then(|| self.give_up_duty(self.is_resend()))
     }
 
     /// The item's replay deadline, if set.
@@ -1830,13 +1709,10 @@ impl App {
     /// Sign `message` once, record it in the outbox with its jobs, then try them once
     /// (module docs). Returns the `msg_id` and where the message is.
     ///
-    /// The try is one unit, as in [`App::flush_outbox`]: the reply grant, one round of
-    /// the delivery, and the record job, each a bounded call of its own, so the call's worst
-    /// case is theirs. Each write the try makes sends one batch kept from an earlier call
-    /// first, as every write does. A message returned [`Delivery::Accepted`] may still owe
-    /// its record job, when that write failed: the next pass of the flushes tries it again,
-    /// and the
-    /// flush's report lists the message under `queued` until then.
+    /// The try is one unit, as in [`App::flush_outbox`]: the reply grant and one round of
+    /// the delivery, each a bounded call of its own, so the call's worst case is theirs. The
+    /// write of the reply grant sends one batch kept from an earlier call first, as every
+    /// write does.
     ///
     /// # Errors
     ///
@@ -1910,7 +1786,6 @@ impl App {
             plaintext,
             notify: message.notify,
             invite_code: message.invite_code,
-            record: message.record,
         })
     }
 
@@ -1923,13 +1798,12 @@ impl App {
     ///   or a re-send, nor writes the reply grant a first message to it needs. The
     ///   messages stay queued, untried, and their tries aren't counted. Those a batch kept
     ///   from an earlier call puts in the outbox once it settles are held too.
-    /// - **What isn't held:** the record job of a message the counterparty's inbox already
-    ///   accepted, which is the app's own record write. The own `identity.json` that a flush
-    ///   delivers to the Dispatches the app wrote to lately after an app's removal or a closed
-    ///   renewal (Dispatch spec 12.2 step 5): it tells the counterparty's Dispatch that a removed
-    ///   app's signature no longer counts, which protects the user whatever the hold. And
-    ///   the calls the host makes itself: [`App::ask_to_connect`], and the directory reads
-    ///   of [`App::recipients_for`].
+    /// - **What isn't held:** the own `identity.json` that a flush delivers to the Dispatches
+    ///   the app wrote to lately after an app's removal or a closed renewal (Dispatch spec
+    ///   12.2 step 5): it tells the counterparty's Dispatch that a removed app's signature no
+    ///   longer counts, which protects the user whatever the hold. And the calls the host
+    ///   makes itself: [`App::ask_to_connect`], and the directory reads of
+    ///   [`App::recipients_for`].
     /// - **The replay deadline keeps running** ([`App::queue_stored`]): a message still held
     ///   past it is given up and the protocol told ([`AppEvent::DeliveryUnknown`]).
     /// - **Where it holds:** in this app's store. Another app or device of the same identity
@@ -2009,8 +1883,7 @@ impl App {
     ///   aren't counted. A message a batch kept from an earlier call puts in the outbox once
     ///   it settles is held too, and so is the copy of it [`App::queue_signed`] or
     ///   [`App::queue_stored`] queues meanwhile.
-    /// - **What isn't held:** its record job, once the counterparty's inbox accepted it, and
-    ///   the app's other messages to the same counterparty.
+    /// - **What isn't held:** the app's other messages to the same counterparty.
     /// - **The replay deadline keeps running** ([`App::queue_stored`]): a message still held
     ///   past it is given up and the protocol told ([`AppEvent::DeliveryUnknown`]).
     /// - **It lasts as long as the delivery:** it ends with the release, and in the commit
@@ -2274,19 +2147,18 @@ impl App {
         }
     }
 
-    /// Give up every message to `pubky` that isn't delivered yet, held or not: each is
-    /// deleted from the outbox, plaintext and all, and the protocol told once
+    /// Give up every message to `pubky` that isn't delivered yet, held or not: each is deleted
+    /// from the outbox, plaintext and all, and the protocol told once
     /// ([`AppEvent::MessageUndelivered`], a duty event, `resend: true` for a re-send of one
-    /// accepted before, which keeps its record job; [`AppEvent::DeliveryUnknown`] for one
-    /// that may have been delivered, such as one tried before). So is each message to `pubky` that a
-    /// batch kept from an earlier call would put in the outbox once it settles: the batch's
-    /// other operations still go, and the message isn't queued. A message given up so is
-    /// never queued again by this store: [`App::queue_stored`] refuses it, and a re-send
-    /// after the counterparty's provider loss leaves it out. [`App::resend`] refuses
-    /// it too. Returns the messages given up: those of the outbox in queue order,
-    /// then those of kept batches. The retained queued copies and
-    /// their delivery index are removed in the same commit, leaving the batch's other
-    /// operations and local writes intact. Local only: it sends nothing.
+    /// accepted before; [`AppEvent::DeliveryUnknown`] for one that may have been delivered,
+    /// such as one tried before). So is each message to `pubky` that a batch kept from an
+    /// earlier call would put in the outbox once it settles: the batch's other operations
+    /// still go, and the message isn't queued. A message given up so is never queued again by
+    /// this store: [`App::queue_stored`] refuses it, and a re-send after the counterparty's
+    /// provider loss leaves it out. [`App::resend`] refuses it too. Returns the messages given
+    /// up: those of the outbox in queue order, then those of kept batches. The retained queued
+    /// copies and their delivery index are removed in the same commit, leaving the batch's
+    /// other operations and local writes intact. Local only: it sends nothing.
     ///
     /// # Errors
     ///
@@ -2303,13 +2175,12 @@ impl App {
 
     /// Give up the message `msg_id` of the protocol `protocol`, held or not, as
     /// [`App::withdraw_queued`] gives up each message to a counterparty, with the same
-    /// exceptions (a re-send whose record job is still owed keeps its outbox item for that
-    /// job; [`App::queue_signed`] checks no give-up): its delivery ends, in the outbox or in
-    /// what a batch kept from an earlier call puts there once it settles, and the protocol
-    /// is told once ([`AppEvent::MessageUndelivered`] or [`AppEvent::DeliveryUnknown`]); its
-    /// hold, if any, ends. Returns
-    /// whether it gave it up: `false`, changing nothing, when the app owes no delivery of
-    /// `msg_id`. Local only: it sends nothing.
+    /// exception ([`App::queue_signed`] checks no give-up): its delivery ends, in the outbox
+    /// or in what a batch kept from an earlier call puts there once it settles, and the
+    /// protocol is told once ([`AppEvent::MessageUndelivered`] or
+    /// [`AppEvent::DeliveryUnknown`]); its hold, if any, ends. Returns whether it gave it up:
+    /// `false`, changing nothing, when the app owes no delivery of `msg_id`. Local only: it
+    /// sends nothing.
     ///
     /// # Errors
     ///
@@ -2346,12 +2217,9 @@ impl App {
     async fn give_up_outbox_inner(&mut self, item: OutboxItem) -> Result<Duty, AppError> {
         let msg_id = item.msg_id.clone();
         let to = self.owners_of_kind(&item.kind);
-        let (kept, duty) = item.give_up_delivery();
+        let duty = item.give_up_duty(item.is_resend());
         let mut tx = self.tx()?;
-        match &kept {
-            Some(kept) => tx.put(&out_key(&msg_id), kept)?,
-            None => tx.delete(&out_key(&msg_id))?,
-        }
+        tx.delete(&out_key(&msg_id))?;
         self.end_delivery(&msg_id, &mut tx).await?;
         self.keep_duty_for(&mut tx, to, duty.clone())?;
         self.commit(tx).await?;
@@ -2530,12 +2398,12 @@ impl App {
     /// applied, the record it wrote stores the message while neither the outbox nor the
     /// sent messages hold it. The protocol queues it again from that record.
     ///
-    /// The plaintext must be signed with this app's key, the one its certificate names,
-    /// with the App ID and `from` of this app and identity; the recipient, the kind and the
-    /// `msg_id` are the message's. It is queued as [`App::queue_signed`] queues one, with
-    /// the reply grant its signed content calls for, and no record job, since the record holds it
-    /// already. The copy carries no invite code and notifies the recipient: a first message
-    /// that needed an invite code is for the host to send again with one.
+    /// The plaintext must be signed with this app's key, the one its certificate names, with
+    /// the App ID and `from` of this app and identity; the recipient, the kind and the
+    /// `msg_id` are the message's. It is queued as [`App::queue_signed`] queues one, with the
+    /// reply grant its signed content calls for. The copy carries no invite code and notifies
+    /// the recipient: a first message that needed an invite code is for the host to send again
+    /// with one.
     ///
     /// The call queues the message once however often it is made, while the outbox holds
     /// it or the app keeps it as sent; it then returns the `msg_id` and changes nothing.
@@ -2634,7 +2502,6 @@ impl App {
             notify: true,
             invite_code: None,
             sealed: None,
-            record: None,
             record_done: false,
             accepted_at_ms: None,
             failed: None,
@@ -2648,7 +2515,6 @@ impl App {
             undeliverable_tries: 0,
             resend_queued: false,
             replay_until_ms: Some(deadline),
-            record_batch: None,
             envelope_sent: false,
         })
     }
@@ -2659,8 +2525,7 @@ impl App {
         Ok(reader.exists(&out_key(msg_id)).await? || reader.exists(&sent_key(msg_id)).await?)
     }
 
-    /// The outbox item of a signed message, its jobs owed; a record job keeps the delete
-    /// its record's next write builds on now, if any.
+    /// The outbox item of a signed message, its jobs owed.
     pub(crate) async fn outbox_item(
         &self,
         message: &SignedMessage,
@@ -2668,15 +2533,6 @@ impl App {
         if message.plaintext.sender_app_id() != self.state.meta.app_id {
             return Err(Refusal::Usage("a message this app didn't sign".into()).into());
         }
-        let record = match &message.record {
-            Some(job) => {
-                let key = self.record_key(&job.target)?;
-                let held = self.held_record(&key).await?;
-                let delete_base = held.and_then(|held| held.delete_base());
-                Some(KeptJob::of(job, delete_base))
-            }
-            None => None,
-        };
         Ok(OutboxItem {
             origin: DeliveryOrigin::Original,
             to: message.to,
@@ -2687,7 +2543,6 @@ impl App {
             invite_code: message.invite_code.clone(),
             grant_reply: message.grant_reply,
             sealed: None,
-            record,
             record_done: false,
             accepted_at_ms: None,
             failed: None,
@@ -2701,7 +2556,6 @@ impl App {
             undeliverable_tries: 0,
             resend_queued: false,
             replay_until_ms: None,
-            record_batch: None,
             envelope_sent: false,
         })
     }
@@ -2728,11 +2582,10 @@ impl App {
 
     /// Send again a message sent in the last 30 days: the same signed plaintext, and so the
     /// same `msg_id`, sealed to the recipient's current keys (Dispatch spec 11). It adds no
-    /// reply grant and writes no record. A re-send goes only within 30 days of the
-    /// message's first acceptance, and by its replay deadline when it has one; past it the
-    /// re-send is given up ([`AppEvent::MessageUndelivered`] with `resend: true`), and the
-    /// call still returns the earlier acceptance ([`Delivery::Accepted`]). The try is one
-    /// unit, as [`App::send`]'s.
+    /// reply grant. A re-send goes only within 30 days of the message's first acceptance, and
+    /// by its replay deadline when it has one; past it the re-send is given up
+    /// ([`AppEvent::MessageUndelivered`] with `resend: true`), and the call still returns the
+    /// earlier acceptance ([`Delivery::Accepted`]). The try is one unit, as [`App::send`]'s.
     ///
     /// # Errors
     ///
@@ -2756,8 +2609,8 @@ impl App {
     }
 
     /// Prepare either retained copy for a re-send, unless its delivery was given up.
-    /// Check before changing an accepted item's jobs or queuing its sent copy, so a repeated
-    /// request neither delivers it nor reports it undelivered again (Dispatch spec 11).
+    /// Check before changing an accepted item or queuing its sent copy, so a repeated request
+    /// neither delivers it nor reports it undelivered again (Dispatch spec 11).
     async fn prepare_resend(&mut self, msg_id: &str) -> Result<bool, AppError> {
         if given_up(&self.reader(), msg_id, self.now()).await? {
             return Ok(false);
@@ -2771,8 +2624,8 @@ impl App {
         Ok(true)
     }
 
-    /// A message still in the outbox: one already accepted, whose other jobs are owed, is
-    /// marked to be sealed and sent again. Returns whether it is in the outbox.
+    /// A message still in the outbox: one already accepted is marked to be sealed and sent
+    /// again. Returns whether it is in the outbox.
     async fn ask_resend_of_queued(&mut self, msg_id: &str) -> Result<bool, AppError> {
         let Some(mut item) = self.read_outbox(msg_id).await? else {
             return Ok(false);
@@ -2807,7 +2660,6 @@ impl App {
             invite_code: None,
             grant_reply: false,
             sealed: None,
-            record: None,
             record_done: false,
             accepted_at_ms: None,
             failed: None,
@@ -2829,7 +2681,6 @@ impl App {
             .into_iter()
             .flatten()
             .min(),
-            record_batch: None,
             envelope_sent: false,
         };
         let mut tx = self.tx()?;
@@ -2958,19 +2809,18 @@ impl App {
     ///
     /// The call is bounded:
     /// - Its work goes in units: a delivery of the own `identity.json` to one Dispatch, or
-    ///   one message's try (its reply grant, one delivery round and its record job,
+    ///   one message's try (its reply grant and one delivery round,
     ///   each a bounded call of its own), or, at the start of a pass, one kept batch sent
     ///   again. A unit once begun goes whole. The call starts no unit once its time budget
     ///   ([`super::AppConfig::call_budget_ms`]) is spent, but its first. So its worst case is
     ///   the budget and one unit begun within it.
-    /// - Delivering the own `identity.json` uses a bulk call. A message's try can also
-    ///   read the service time for its replay deadline, write its reply grant,
-    ///   fetch the recipient's identity and directory, append its envelope and run its
-    ///   record job ([`super::App::update_record`]). A Dispatch call can repeat once
-    ///   after a verified timestamp correction. Each HTTP send has its own deadline
-    ///   ([`crate::transport::HttpConfig`]). Before retrying an append with a corrected
-    ///   timestamp, the app checks whether the delivery is held. The round's time budget
-    ///   governs a reseal after `stale_key`, identity delivery after `identity_needed`
+    /// - Delivering the own `identity.json` uses a bulk call. A message's try can also read
+    ///   the service time for its replay deadline, write its reply grant, fetch the
+    ///   recipient's identity and directory and append its envelope. A Dispatch call can
+    ///   repeat once after a verified timestamp correction. Each HTTP send has its own
+    ///   deadline ([`crate::transport::HttpConfig`]). Before retrying an append with a
+    ///   corrected timestamp, the app checks whether the delivery is held. The round's time
+    ///   budget governs a reseal after `stale_key`, identity delivery after `identity_needed`
     ///   and a reread of the peer identity after an unverified answer.
     /// - It tries at most [`OUTBOX_TRIES_PER_FLUSH`] messages. What is left stays owed, and
     ///   [`OutboxReport::more`] says so: the host flushes again at once.
@@ -3180,8 +3030,8 @@ impl App {
 
     /// Give up the delivery of a message whose try is too large for the store, in one
     /// commit with its duty event ([`OutboxItem::give_up_duty`]): a
-    /// message never accepted is deleted, plaintext and all; one accepted before keeps its
-    /// record while its record job is owed, and only the re-send is given up.
+    /// message never accepted is deleted, plaintext and all; for one accepted before, only
+    /// the re-send is given up.
     fn give_up_too_large<'a>(
         &'a mut self,
         msg_id: &'a str,
@@ -3193,42 +3043,23 @@ impl App {
     }
 
     async fn give_up_too_large_inner(&mut self, msg_id: &str) -> Result<Option<Duty>, AppError> {
-        let Some(mut item) = self.read_outbox(msg_id).await? else {
+        let Some(item) = self.read_outbox(msg_id).await? else {
             return Ok(None);
         };
         let duty =
             item.give_up_duty(item.is_resend() || self.reader().exists(&sent_key(msg_id)).await?);
-        item.resend = false;
-        item.sealed = None;
-        item.clear_undeliverable();
-        let fits = u64::try_from(super::state::encode(&item)?.len())
-            .is_ok_and(|size| size <= crate::store::MAX_VALUE_BYTES);
-        let mut gone = item.accepted_at_ms.is_none() || item.complete() || !fits;
-        loop {
-            let mut tx = self.tx()?;
-            if gone {
-                tx.delete(&out_key(msg_id))?;
-            } else {
-                tx.put(&out_key(msg_id), &item)?;
-            }
-            self.end_delivery(msg_id, &mut tx).await?;
-            let to = self.owners_of_kind(&item.kind);
-            self.keep_duty_for(&mut tx, to, duty.clone())?;
-            match self.commit(tx).await {
-                // A record that still doesn't fit goes too, its record job with it.
-                Err(AppError::Store(StoreError::TooLarge { .. })) if !gone => {
-                    self.reload_now().await?;
-                    gone = true;
-                }
-                committed => return committed.map(|()| Some(duty)),
-            }
-        }
+        let mut tx = self.tx()?;
+        tx.delete(&out_key(msg_id))?;
+        self.end_delivery(msg_id, &mut tx).await?;
+        let to = self.owners_of_kind(&item.kind);
+        self.keep_duty_for(&mut tx, to, duty.clone())?;
+        self.commit(tx).await?;
+        Ok(Some(duty))
     }
 
-    /// One try of each job of one message, as one unit: the reply grant, one round of
-    /// the delivery, and the record job. Each is a bounded call of its own. A new hold
-    /// stops the remaining delivery work, preserving jobs already completed and allowing
-    /// an accepted message's record job to continue.
+    /// One try of each job of one message, as one unit: the reply grant and one round of
+    /// the delivery. Each is a bounded call of its own. A new hold stops the remaining
+    /// delivery work, preserving a job already completed.
     fn try_item<'a>(
         &'a mut self,
         msg_id: &'a str,
@@ -3251,14 +3082,14 @@ impl App {
         // A delivery to a counterparty the host holds, of a message it holds, or one its
         // protocol holds back, isn't tried, a first one or a re-send ([`App::hold_queued`],
         // [`App::hold_message`], [`super::Protocol::may_send`]);
-        // its replay deadline still runs, and its record job goes.
+        // its replay deadline still runs.
         let mut held = self.delivery_waits(&item).await?;
         // A delivery with a replay deadline, one whose envelope may already have been sent,
         // one a restore put back, one `queue_stored` queued, or a re-send, goes only by it,
         // judged at the later of the device clock and a service time verified in this call
         // (Dispatch spec 11). Without fresh verified service time, delivery waits rather than
-        // trusting the device clock alone (Dispatch spec 10.1), while firm undeliverable and
-        // post-acceptance record-job upkeep still run.
+        // trusting the device clock alone (Dispatch spec 10.1), while the firm undeliverable
+        // bound still runs.
         let mut time_error = None;
         if item.delivery_owed()
             && let Some(deadline) = item.replay_until_ms
@@ -3278,7 +3109,7 @@ impl App {
         if item
             .undeliverable_ms
             .is_some_and(|since| self.now().saturating_sub(since) >= UNDELIVERABLE_MAX_MS)
-            && let Some(duty) = self.drop_undeliverable(&mut item).await?
+            && let Some(duty) = self.drop_undeliverable(&item).await?
         {
             return Ok(Some(duty));
         }
@@ -3344,7 +3175,7 @@ impl App {
                     item.last_error = Some(why);
                     item.count_undeliverable(self.now(), reason);
                     self.save_item(&item).await?;
-                    if let Some(duty) = self.drop_undeliverable(&mut item).await? {
+                    if let Some(duty) = self.drop_undeliverable(&item).await? {
                         return Ok(Some(duty));
                     }
                 }
@@ -3369,44 +3200,6 @@ impl App {
                 }
             }
         }
-        if let Some(accepted) = item.accepted_at_ms
-            && !item.record_done
-            && let Some(job) = item.record.clone()
-        {
-            if accepted <= self.now().saturating_sub(SENT_RETENTION_MS) {
-                self.drop_record_job(item).await?;
-                return Ok(None);
-            }
-            // The batch an earlier try left kept is settled first: once it applied, the
-            // job's write is made, and a later write of the record is another writer's,
-            // which the protocol sees in the record.
-            let tried = match self.settle_job_batch(&mut item).await? {
-                JobBatch::Applied => Ok(None),
-                JobBatch::Waits => {
-                    self.save_item(&item).await?;
-                    return Ok(None);
-                }
-                JobBatch::NotApplied | JobBatch::Unknown => self.record_job(&item, &job).await,
-            };
-            match tried {
-                Ok(None) => item.record_done = true,
-                Ok(Some(deleted)) => {
-                    self.stop_record_job(&mut item, &job, deleted).await?;
-                    if item.complete() {
-                        self.finish_item(&item).await?;
-                    }
-                    return Ok(None);
-                }
-                Err(error) if is_local(&error) => return Err(error),
-                Err(error) => {
-                    if let Some(batch_id) = error.kept_batch() {
-                        item.record_batch = Some(pubky_dispatch_core::enc::b64(&batch_id));
-                    }
-                    item.last_error = Some(diagnostic(&error));
-                }
-            }
-            self.save_item(&item).await?;
-        }
         if item.complete() {
             self.finish_item(&item).await?;
         }
@@ -3419,10 +3212,7 @@ impl App {
     /// message never accepted is deleted, plaintext and all; a re-send is no longer owed.
     /// The protocol is told. Returns the duty event that tells it, if the delivery was
     /// given up.
-    async fn drop_undeliverable(
-        &mut self,
-        item: &mut OutboxItem,
-    ) -> Result<Option<Duty>, AppError> {
+    async fn drop_undeliverable(&mut self, item: &OutboxItem) -> Result<Option<Duty>, AppError> {
         let Some(since) = item.undeliverable_ms else {
             return Ok(None);
         };
@@ -3435,15 +3225,8 @@ impl App {
         // A re-send: of an item accepted before, or queued again from `sent/`.
         let duty = item
             .give_up_duty(item.is_resend() || self.reader().exists(&sent_key(&item.msg_id)).await?);
-        item.resend = false;
-        item.clear_undeliverable();
-        let gone = item.accepted_at_ms.is_none() || item.complete();
         let mut tx = self.tx()?;
-        if gone {
-            tx.delete(&out_key(&item.msg_id))?;
-        } else {
-            tx.put(&out_key(&item.msg_id), &*item)?;
-        }
+        tx.delete(&out_key(&item.msg_id))?;
         self.end_delivery(&item.msg_id, &mut tx).await?;
         // A duty event for the protocol of the message's kind, kept in the commit that
         // gives the delivery up.
@@ -3506,8 +3289,8 @@ impl App {
     ) -> Result<(), AppError> {
         let at = answer.accepted_at;
         let first = *item.accepted_at_ms.get_or_insert(at);
-        // The verified append spent this envelope's invitation. A later re-send uses
-        // ordinary admission, including when a record job keeps the message in the outbox.
+        // The verified append spent this envelope's invitation. A later re-send uses ordinary
+        // admission.
         item.invite_code = None;
         item.resend = false;
         item.last_error = None;
@@ -3558,106 +3341,6 @@ impl App {
             self.after_accepted(&item.to, answer).await?;
         }
         Ok(())
-    }
-
-    /// Give up the record job of `item`, still owed [`SENT_RETENTION_MS`] after its first
-    /// acceptance, such as one whose held value waits for a key that never comes: in one
-    /// commit with [`AppEvent::RecordJobDropped`], the item kept only while a re-send of it
-    /// is owed, so its plaintext doesn't stay, nor go into every later backup, for ever.
-    async fn drop_record_job(&mut self, mut item: OutboxItem) -> Result<(), AppError> {
-        item.record = None;
-        let mut tx = self.tx()?;
-        if item.complete() {
-            tx.delete(&out_key(&item.msg_id))?;
-        } else {
-            tx.put(&out_key(&item.msg_id), &item)?;
-        }
-        let to = self.owners_of_kind(&item.kind);
-        self.keep_duty_for(
-            &mut tx,
-            to,
-            Duty::RecordJobDropped {
-                msg_id: item.msg_id.clone(),
-                batch_id: item.record_batch.clone(),
-            },
-        )?;
-        self.commit(tx).await
-    }
-
-    /// What became of the batch the latest try of `item`'s record job left kept
-    /// (`item.record_batch`): a batch still kept is sent again first, in the order of the
-    /// kept batches, and waits when that doesn't settle it. One known never applied is
-    /// cleared from `item`, so a stop names only a batch that may have applied.
-    async fn settle_job_batch(&mut self, item: &mut OutboxItem) -> Result<JobBatch, AppError> {
-        Box::pin(async move {
-            use super::{KeptBatchDrop, KeptBatchStatus};
-            let Some(named) = &item.record_batch else {
-                return Ok(JobBatch::NotApplied);
-            };
-            let id = pubky_dispatch_core::enc::unb64_array::<16>(named)
-                .map_err(|_| AppError::Store(StoreError::Corrupt))?;
-            let mut status = self.kept_batch(id).await?;
-            if matches!(status, Some(KeptBatchStatus::Kept { .. })) {
-                match self
-                    .resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None)
-                    .await
-                {
-                    Err(error) if is_local(&error) => return Err(error),
-                    Err(error) => item.last_error = Some(diagnostic(&error)),
-                    Ok(_) => {}
-                }
-                status = self.kept_batch(id).await?;
-            }
-            Ok(match status {
-                Some(KeptBatchStatus::Applied { .. }) => JobBatch::Applied,
-                Some(KeptBatchStatus::Kept { .. }) => JobBatch::Waits,
-                Some(KeptBatchStatus::Dropped {
-                    reason: KeptBatchDrop::Refused { .. } | KeptBatchDrop::Unsent,
-                    ..
-                }) => {
-                    item.record_batch = None;
-                    JobBatch::NotApplied
-                }
-                Some(KeptBatchStatus::Dropped { .. }) | None => JobBatch::Unknown,
-            })
-        })
-        .await
-    }
-
-    /// Stop the record job of `item` at `deleted`, a delete of its record the job wasn't
-    /// queued against ([`App::record_job`]): in one commit with
-    /// [`AppEvent::RecordJobStopped`], which names the record, the delete, and the batch an
-    /// earlier try left kept whose fate isn't known, so the protocol decides again.
-    async fn stop_record_job(
-        &mut self,
-        item: &mut OutboxItem,
-        job: &KeptJob,
-        deleted: DeleteBase,
-    ) -> Result<(), AppError> {
-        let key = self.record_key(&job.job().target)?;
-        item.record = None;
-        item.record_done = true;
-        let mut tx = self.tx()?;
-        tx.put(&out_key(&item.msg_id), &*item)?;
-        let mut to = self.owners_of_kind(&item.kind);
-        if let Some(owner) = self.protocols.of_collection(&job.collection)
-            && !to.contains(&owner.name)
-        {
-            to.push(owner.name.clone());
-        }
-        self.keep_duty_for(
-            &mut tx,
-            to,
-            Duty::RecordJobStopped {
-                msg_id: item.msg_id.clone(),
-                key,
-                generation: deleted.version.generation,
-                version: deleted.version.version,
-                item_hash: deleted.item_hash,
-                batch_id: item.record_batch.clone(),
-            },
-        )?;
-        self.commit(tx).await
     }
 
     /// A complete item leaves the outbox; its sent message is kept from its acceptance.
@@ -4296,57 +3979,6 @@ impl App {
         let _ = self.deliver_own_identity(to, None, false).await;
         Ok(())
     }
-
-    /// The record job: the protocol builds the record's next value from what the app holds,
-    /// written compare-and-swap, from the delete the job was queued against
-    /// ([`App::update_record_on`]). It never writes over another delete, which the protocol
-    /// hasn't seen (Dispatch spec 10.3): at any try it returns that delete instead.
-    async fn record_job(
-        &mut self,
-        item: &OutboxItem,
-        job: &KeptJob,
-    ) -> Result<Option<DeleteBase>, AppError> {
-        let kept = self.read_sent(&item.msg_id).await?;
-        let sent = SentMessage {
-            to: item.to,
-            kind: item.kind.clone(),
-            msg_id: item.msg_id.clone(),
-            plaintext: item.plaintext()?,
-            accepted_at_ms: kept
-                .as_ref()
-                .map(|sent| sent.first_ms)
-                .or(item.accepted_at_ms),
-            resent_at_ms: kept
-                .as_ref()
-                .map(SentStored::resent_ascending)
-                .unwrap_or_default(),
-        };
-        let base = Some(job.delete_base);
-        let job = job.job();
-        let protocols = self.protocols.clone();
-        let updated = self
-            .update_record_on(&job.target, Vec::new(), base, |current| {
-                protocols.sent_record(&job, &sent, current)
-            })
-            .await?;
-        Ok(match updated {
-            super::records::Updated::Written(_) => None,
-            super::records::Updated::Stopped { deleted, .. } => Some(deleted),
-        })
-    }
-}
-
-/// What became of the batch a try of a record job left kept ([`App::settle_job_batch`]).
-enum JobBatch {
-    /// Applied: the job's write is made.
-    Applied,
-    /// Still kept after a send that didn't settle it: the job waits for a later flush.
-    Waits,
-    /// None was kept, or the one kept was never applied.
-    NotApplied,
-    /// Its fate can't be known any more: dropped after a send that wasn't answered, or
-    /// ended before a restore or longer ago than the store keeps.
-    Unknown,
 }
 
 /// What one try of a delivery came to.
@@ -4577,8 +4209,7 @@ mod tests {
         assert_eq!(format!("{message:?}"), "OutgoingMessage(sample.note)");
     }
 
-    /// A queued message accepted once, with a record job owed and an envelope sealed for
-    /// its re-send.
+    /// A queued message accepted once, with an envelope sealed for its re-send.
     fn accepted_item() -> OutboxItem {
         OutboxItem {
             origin: DeliveryOrigin::Original,
@@ -4605,13 +4236,6 @@ mod tests {
                 origin: "https://bob.example".into(),
                 generation: 1,
             }),
-            record: Some(KeptJob {
-                collection: "sample.items".into(),
-                policy: pubky_dispatch_core::ident::Policy::new("scope-a", &["scope-a"]),
-                natural_key: b"n1".to_vec(),
-                tag: Vec::new(),
-                delete_base: None,
-            }),
             record_done: false,
             accepted_at_ms: Some(1_000),
             failed: None,
@@ -4625,45 +4249,8 @@ mod tests {
             undeliverable_tries: 0,
             resend_queued: false,
             replay_until_ms: None,
-            record_batch: None,
             envelope_sent: true,
         }
-    }
-
-    #[test]
-    fn test_outbox_record_job_requires_its_delete_base() {
-        let mut stored = serde_json::to_value(accepted_item()).unwrap();
-        assert!(serde_json::from_value::<OutboxItem>(stored.clone()).is_ok());
-        assert_eq!(
-            stored["record"]
-                .as_object_mut()
-                .unwrap()
-                .remove("delete_base"),
-            Some(Value::Null)
-        );
-        assert!(serde_json::from_value::<OutboxItem>(stored).is_err());
-    }
-
-    #[test]
-    fn test_outbox_give_up_keeps_an_owed_record_job_without_the_envelope() {
-        let (kept, duty) = accepted_item().give_up_delivery();
-        let kept = kept.expect("the record job is owed");
-        assert!(!kept.delivery_owed());
-        assert!(
-            kept.sealed.is_none(),
-            "the envelope sealed for the re-send goes"
-        );
-        assert!(!kept.record_done);
-        assert!(matches!(
-            duty,
-            Duty::MessageUndelivered { resend: true, .. }
-        ));
-        // Never accepted: nothing stays.
-        let mut never = accepted_item();
-        never.accepted_at_ms = None;
-        never.resend = false;
-        let (kept, _) = never.give_up_delivery();
-        assert!(kept.is_none());
     }
 
     /// Every row of the restore's table (`STATE.md`, "A restore decides on each message"):
@@ -4706,8 +4293,8 @@ mod tests {
     }
 
     /// An outbox record of each shape a store or a backup holds: owed its first delivery,
-    /// owed a re-send (accepted before, or queued again from the sent copy), accepted with
-    /// its record job owed, and refused for good.
+    /// owed a re-send (accepted before, or queued again from the sent copy), accepted
+    /// and not yet removed, and refused for good.
     fn shapes() -> Vec<OutboxItem> {
         let first = || {
             let mut item = accepted_item();
@@ -4717,11 +4304,11 @@ mod tests {
         };
         let mut from_sent = first();
         from_sent.resend_queued = true;
-        let mut job_only = accepted_item();
-        job_only.resend = false;
+        let mut done = accepted_item();
+        done.resend = false;
         let mut failed = first();
         failed.failed = Some(("bad_request".into(), 1));
-        vec![first(), accepted_item(), from_sent, job_only, failed]
+        vec![first(), accepted_item(), from_sent, done, failed]
     }
 
     /// The rules of a restore hold in every cell of its table, checked on the record each
@@ -4750,14 +4337,7 @@ mod tests {
             |item: &Option<OutboxItem>| item.as_ref().is_some_and(|i| i.delivery_pending());
         // A copy that says the recipient accepted the message before.
         let accepted = |item: &Option<OutboxItem>| item.as_ref().is_some_and(|i| i.is_resend());
-        // A copy that owes something besides its delivery: a record job. A record refused
-        // for good owes nothing.
-        let other_jobs = |item: &Option<OutboxItem>| {
-            item.clone()
-                .filter(|i| i.failed.is_none())
-                .and_then(OutboxItem::without_delivery)
-                .is_some()
-        };
+        let failed = |item: &Option<OutboxItem>| item.as_ref().is_some_and(|i| i.failed.is_some());
         let mut cells = BTreeSet::new();
         for (live, newest) in &stores {
             for carried in &backups {
@@ -4827,25 +4407,10 @@ mod tests {
                                 "the backup's delivery is lost: {cell}"
                             );
                         }
-                        // A record goes only when no copy of it owes anything else; a store
-                        // that keeps nothing but a mark has finished with the message.
+                        // The store's record goes only where the delivery was told given up,
+                        // and never one that says it was refused for good.
                         if result.is_none() && newest.is_some() {
-                            assert!(
-                                told && !other_jobs(&newest) && !other_jobs(&carried),
-                                "{cell}"
-                            );
-                        }
-                        if result.is_none() && newest.is_none() && other_jobs(&carried) {
-                            assert!(
-                                matches!(live, LiveCopy::Accepted | LiveCopy::GivenUp),
-                                "the backup's other jobs are lost: {cell}"
-                            );
-                        }
-                        // What else the record owes survives a give-up, from the copy that
-                        // knows the message accepted.
-                        if told && newest.is_some() && (other_jobs(&newest) || other_jobs(&carried))
-                        {
-                            assert!(result.is_some(), "the record's other jobs are lost: {cell}");
+                            assert!(told && !failed(&newest), "{cell}");
                         }
                         // A restore never moves a replay deadline later: the record it
                         // leaves owed goes by the earliest deadline of every copy owed a
@@ -4896,15 +4461,15 @@ mod tests {
         };
         let mut from_sent = first();
         from_sent.resend_queued = true;
-        let mut job_only = accepted_item();
-        job_only.resend = false;
+        let mut done = accepted_item();
+        done.resend = false;
         let mut failed = first();
         failed.failed = Some(("bad_request".into(), 1));
         let cases = [
             (first(), LiveCopy::FirstSend, BackupCopy::FirstSend),
             (accepted_item(), LiveCopy::Resend, BackupCopy::Resend),
             (from_sent, LiveCopy::Resend, BackupCopy::Resend),
-            (job_only, LiveCopy::Settled, BackupCopy::Settled),
+            (done, LiveCopy::Settled, BackupCopy::Settled),
             (failed, LiveCopy::Settled, BackupCopy::Settled),
         ];
         for (item, live, backup) in cases {
@@ -4930,37 +4495,25 @@ mod tests {
     }
 
     #[test]
-    fn test_outbox_drop_duties_tell_the_delivery_and_the_record_job_apart() {
-        // A re-send pending and a record job owed: both end.
-        let duties = accepted_item().drop_duties();
+    fn test_outbox_drop_duty_tells_only_a_pending_delivery() {
+        // A re-send pending: it ends.
         assert!(matches!(
-            duties.as_slice(),
-            [
-                Duty::MessageUndelivered { resend: true, .. },
-                Duty::RecordJobDropped { .. }
-            ]
+            accepted_item().drop_duty(),
+            Some(Duty::MessageUndelivered { resend: true, .. })
         ));
-        // Only the record job owed: no delivery is told given up.
-        let mut job_only = accepted_item();
-        job_only.resend = false;
-        assert!(matches!(
-            job_only.drop_duties().as_slice(),
-            [Duty::RecordJobDropped { msg_id, batch_id: None }] if msg_id == "m1"
-        ));
-        // Never accepted: its record job isn't owed yet, only the delivery ends.
+        // Never accepted: the first delivery ends.
         let mut never = accepted_item();
         never.accepted_at_ms = None;
         never.resend = false;
         never.replay_until_ms = Some(9_000);
         assert!(matches!(
-            never.drop_duties().as_slice(),
-            [Duty::DeliveryUnknown { .. }]
+            never.drop_duty(),
+            Some(Duty::DeliveryUnknown { .. })
         ));
         // Nothing owed: nothing told.
         let mut done = accepted_item();
         done.resend = false;
-        done.record_done = true;
-        assert!(done.drop_duties().is_empty());
+        assert!(done.drop_duty().is_none());
     }
 
     #[test]
@@ -5019,8 +4572,7 @@ mod tests {
             ),
         ];
         for (case, item, expected) in cases {
-            let (_, duty) = item.give_up_delivery();
-            let told = match duty {
+            let told = match item.give_up_duty(item.is_resend()) {
                 Duty::MessageUndelivered { resend, .. } => Some(resend),
                 Duty::DeliveryUnknown { .. } => None,
                 other => panic!("{case}: {other:?}"),

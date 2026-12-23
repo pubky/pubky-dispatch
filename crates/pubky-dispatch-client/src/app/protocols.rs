@@ -34,7 +34,6 @@ use super::error::{AppError, Refusal};
 use super::events::CertificateRefusal;
 use super::protocol::{LocalWrite, OpaqueRule, Protocol, ReceivedMessage, WriteBase};
 use super::records::Collection;
-use super::send::{RecordJob, SentMessage};
 
 /// The protocols an app runs, in the order the host registers them, each under its
 /// [`Protocol::name`]. [`super::App::join`], [`super::App::load`] and
@@ -364,17 +363,6 @@ impl ProtocolSet {
     pub(crate) fn delete_forbidden(&self, collection: &str) -> bool {
         self.of_collection(collection)
             .is_some_and(|r| r.protocol.delete_forbidden(collection))
-    }
-
-    /// A sent message's record write, by the record's collection's protocol.
-    pub(crate) fn sent_record(
-        &self,
-        job: &RecordJob,
-        sent: &SentMessage,
-        current: Option<&[u8]>,
-    ) -> Option<Vec<u8>> {
-        self.of_collection(&job.target.collection.name)
-            .and_then(|r| r.protocol.sent_record(job, sent, current))
     }
 }
 

@@ -2276,36 +2276,6 @@ async fn test_flush_outbox_on_a_slow_dispatch_stops_on_its_time_budget() {
 }
 
 #[tokio::test]
-async fn test_flush_message_past_its_time_budget_writes_its_record_job_in_the_same_try() {
-    // Bob's Dispatch takes 25 s to answer: the message is accepted past the call's budget, and
-    // its record job still goes in the same try, which is one unit and goes whole.
-    let s = Setup::new(false);
-    let mut app = s.join("wallet").await;
-    let target = RecordTarget::new(items(), b"n1");
-    let signed = app
-        .sign_message(note_to_bob(&s, "hello"))
-        .unwrap()
-        .with_record(crate::app::RecordJob {
-            target: target.clone(),
-            tag: b"sent".to_vec(),
-        });
-    let msg_id = app.queue_signed(signed).await.unwrap();
-    s.slow_peer(25_000);
-    let delivery = app.flush_message(&msg_id).await.unwrap();
-    assert!(
-        matches!(delivery, Some(crate::app::Delivery::Accepted { .. })),
-        "{delivery:?}"
-    );
-    let key = app.record_key(&target).unwrap();
-    let record = app.shared_record(&key).await.unwrap().unwrap();
-    assert_eq!(
-        record.content,
-        crate::app::RecordContent::Value(value(&[msg_id.as_str()]))
-    );
-    assert!(app.outbox_record(&msg_id).await.is_none(), "every job done");
-}
-
-#[tokio::test]
 async fn test_peek_reads_at_most_its_page_budget() {
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
@@ -2455,94 +2425,6 @@ impl Setup {
         }
         panic!("still more after 10 flushes");
     }
-}
-
-/// A record job owed while a slow Dispatch that keeps failing is owed the own `identity.json`:
-/// the owed delivery spends each flush's budget before the outbox. The message's try, record
-/// job included, goes whole in the joint pass, so the host's triggers have the record written.
-#[tokio::test]
-async fn test_flush_outbox_record_job_behind_a_slow_failing_peer_is_written() {
-    let s = Setup::new(false);
-    let store = Arc::new(MemoryStore::new());
-    let mut app = s
-        .join_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
-        .await;
-    s.slow_failing_counterparty(&app, &store, "carol", 25_000)
-        .await;
-    s.remove_an_app(&mut app).await;
-    let target = RecordTarget::new(items(), b"n1");
-    let signed = app
-        .sign_message(note_to_bob(&s, "hello"))
-        .unwrap()
-        .with_record(crate::app::RecordJob {
-            target: target.clone(),
-            tag: b"sent".to_vec(),
-        });
-    let msg_id = app.queue_signed(signed).await.unwrap();
-    let key = app.record_key(&target).unwrap();
-    for _ in 0..5 {
-        s.flush_while_more(&mut app).await;
-        s.w.clock.advance_ms(60_000);
-    }
-    assert!(
-        matches!(
-            app.delivery(&msg_id).await.unwrap(),
-            Some(crate::app::Delivery::Accepted { .. })
-        ),
-        "delivered"
-    );
-    assert!(
-        app.shared_record(&key).await.unwrap().is_some(),
-        "the record job owed is written within five triggers"
-    );
-}
-
-/// The same record job, its counterparty's Dispatch still written to (recent) all along:
-/// it isn't given up at the retention without a single try of its write.
-#[tokio::test]
-async fn test_flush_outbox_record_job_behind_a_slow_failing_peer_isnt_given_up() {
-    let s = Setup::new(false);
-    let store = Arc::new(MemoryStore::new());
-    let mut app = s
-        .join_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
-        .await;
-    let carol = s
-        .slow_failing_counterparty(&app, &store, "carol", 25_000)
-        .await;
-    s.remove_an_app(&mut app).await;
-    let target = RecordTarget::new(items(), b"n1");
-    let signed = app
-        .sign_message(note_to_bob(&s, "hello"))
-        .unwrap()
-        .with_record(crate::app::RecordJob {
-            target: target.clone(),
-            tag: b"sent".to_vec(),
-        });
-    let msg_id = app.queue_signed(signed).await.unwrap();
-    s.flush_while_more(&mut app).await;
-    let Some(crate::app::Delivery::Accepted { accepted_at_ms }) =
-        app.delivery(&msg_id).await.unwrap()
-    else {
-        panic!("accepted");
-    };
-    // The host flushes once a day for the 30 days of the retention.
-    for day in 1..=30u64 {
-        s.w.clock
-            .set_ms(accepted_at_ms + day * pubky_dispatch_core::records::DAY_MS);
-        s.mark_recent(&app, &store, &carol).await;
-        s.flush_while_more(&mut app).await;
-    }
-    let dropped = app
-        .unacknowledged_events()
-        .await
-        .unwrap()
-        .iter()
-        .any(|e| matches!(e, AppEvent::RecordJobDropped { msg_id: m, .. } if *m == msg_id));
-    let key = app.record_key(&target).unwrap();
-    assert!(
-        !dropped || app.shared_record(&key).await.unwrap().is_some(),
-        "the record job was given up without its write ever being tried"
-    );
 }
 
 /// The worst case of a flush: the budget and one unit started within it. Two owed
@@ -3129,27 +3011,20 @@ fn test_send_runs_on_a_small_stack() {
 }
 
 #[test]
-fn test_flush_with_a_record_job_runs_on_a_one_mebibyte_stack() {
-    // In a debug build, one flush of the outbox that delivers a queued note and writes its
-    // record job in the same try, on a 1 MiB thread: the app is joined and the note queued
-    // on an ordinary thread, so only the flush runs on the small one. It needed 624 KiB in a
-    // debug build and 144 KiB in a release one, macOS arm64, Rust 1.100.0. An overflow aborts
-    // the whole test binary, before the thread's join can report it.
+fn test_flush_runs_on_a_one_mebibyte_stack() {
+    // In a debug build, one flush of the outbox that delivers a queued note, on a 1 MiB
+    // thread: the app is joined and the note queued on an ordinary thread, so only the flush
+    // runs on the small one. An overflow aborts the whole test binary, before the thread's
+    // join can report it.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let s = Setup::new(false);
     let mut app = runtime.block_on(s.join("wallet"));
-    let target = RecordTarget::new(items(), b"n1");
-    let signed = app
-        .sign_message(note_to_bob(&s, "hello"))
-        .unwrap()
-        .with_record(crate::app::RecordJob {
-            target: target.clone(),
-            tag: b"sent".to_vec(),
-        });
-    let msg_id = runtime.block_on(app.queue_signed(signed)).unwrap();
+    let msg_id = runtime
+        .block_on(app.queue(note_to_bob(&s, "hello")))
+        .unwrap();
     let app = std::thread::Builder::new()
         .stack_size(1 << 20)
         .spawn(move || {
@@ -3171,10 +3046,8 @@ fn test_flush_with_a_record_job_runs_on_a_one_mebibyte_stack() {
         runtime.block_on(app.delivery(&msg_id)).unwrap(),
         Some(crate::app::Delivery::Accepted { .. })
     ));
-    let key = app.record_key(&target).unwrap();
-    assert!(runtime.block_on(app.shared_record(&key)).unwrap().is_some());
     assert!(
         runtime.block_on(app.outbox_record(&msg_id)).is_none(),
-        "every job done"
+        "delivered"
     );
 }

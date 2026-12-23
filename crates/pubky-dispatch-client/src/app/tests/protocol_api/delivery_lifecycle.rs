@@ -2,26 +2,11 @@ use super::*;
 use crate::StoreError;
 use crate::app::StoreFailure;
 
-async fn accepted_resend_message(
-    p: &Pair,
-    protocol: &Arc<ApiProtocol>,
-    with_record: bool,
-) -> (App, SignedMessage) {
+async fn accepted_resend_message(p: &Pair, protocol: &Arc<ApiProtocol>) -> (App, SignedMessage) {
     let mut wallet = p.join(&p.alice, "wallet", protocol).await;
     let mut shop = p.join(&p.bob, "shop", protocol).await;
     shop.invite(&p.alice.identity().public()).await.unwrap();
-    let mut signed = wallet.sign_message(Pair::note(&p.bob, "accepted")).unwrap();
-    if with_record {
-        let target = RecordTarget::new(items(), &signed.hash());
-        signed = signed.with_record(RecordJob {
-            target,
-            tag: b"sent".to_vec(),
-        });
-        p.alice.dispatch().fail_next(Fault::Unreachable {
-            path: "ops".into(),
-            after: 1,
-        });
-    }
+    let signed = wallet.sign_message(Pair::note(&p.bob, "accepted")).unwrap();
     wallet.queue_signed(signed.clone()).await.unwrap();
     assert!(matches!(
         wallet.flush_message(signed.msg_id()).await.unwrap(),
@@ -31,21 +16,12 @@ async fn accepted_resend_message(
         p.bob.dispatch().entries_from(&p.alice.identity().public()),
         1
     );
-    let item = wallet.outbox_record(signed.msg_id()).await;
-    assert_eq!(item.is_some(), with_record);
-    assert!(item.is_none_or(|item| !item.delivery_owed()));
-    p.alice.dispatch().lock().faults.clear();
+    assert!(wallet.outbox_record(signed.msg_id()).await.is_none());
     wallet.take_events();
     (wallet, signed)
 }
 
-async fn queue_and_hold_resend(p: &Pair, wallet: &mut App, msg_id: &str, with_record: bool) {
-    if with_record {
-        p.alice.dispatch().fail_next(Fault::Unreachable {
-            path: "ops".into(),
-            after: 0,
-        });
-    }
+async fn queue_and_hold_resend(p: &Pair, wallet: &mut App, msg_id: &str) {
     p.bob.dispatch().fail_next(Fault::Unreachable {
         path: "inbox".into(),
         after: 0,
@@ -59,18 +35,17 @@ async fn queue_and_hold_resend(p: &Pair, wallet: &mut App, msg_id: &str, with_re
         p.bob.dispatch().entries_from(&p.alice.identity().public()),
         1
     );
-    p.alice.dispatch().lock().faults.clear();
     p.bob.dispatch().lock().faults.clear();
     assert!(wallet.hold_message("sample", msg_id).await.unwrap());
     wallet.take_events();
 }
 
-async fn withdrawn_explicit_resend(with_record: bool, reachable: bool) {
+async fn withdrawn_explicit_resend(reachable: bool) {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (mut wallet, signed) = accepted_resend_message(&p, &protocol, with_record).await;
+    let (mut wallet, signed) = accepted_resend_message(&p, &protocol).await;
     let msg_id = signed.msg_id();
-    queue_and_hold_resend(&p, &mut wallet, msg_id, with_record).await;
+    queue_and_hold_resend(&p, &mut wallet, msg_id).await;
     assert!(wallet.withdraw_message("sample", msg_id).await.unwrap());
     assert!(wallet.held_messages("sample").await.unwrap().is_empty());
     assert!(
@@ -78,9 +53,7 @@ async fn withdrawn_explicit_resend(with_record: bool, reachable: bool) {
             .await
             .unwrap()
     );
-    let item = wallet.outbox_record(msg_id).await;
-    assert_eq!(item.is_some(), with_record);
-    assert!(item.is_none_or(|item| !item.delivery_owed()));
+    assert!(wallet.outbox_record(msg_id).await.is_none());
     assert_eq!(undelivered(&wallet.take_events(), msg_id), [true]);
     assert_eq!(
         undelivered(
@@ -99,12 +72,6 @@ async fn withdrawn_explicit_resend(with_record: bool, reachable: bool) {
             .iter()
             .any(|message| message.msg_id == msg_id)
     );
-    if with_record {
-        p.alice.dispatch().fail_next(Fault::Unreachable {
-            path: "ops".into(),
-            after: 0,
-        });
-    }
     if !reachable {
         p.bob.dispatch().fail_next(Fault::Unreachable {
             path: "inbox".into(),
@@ -139,35 +106,25 @@ async fn withdrawn_explicit_resend(with_record: bool, reachable: bool) {
 
 #[tokio::test]
 async fn test_explicit_resend_withdrawn_sent_message_stays_ended() {
-    Box::pin(withdrawn_explicit_resend(false, true)).await;
+    Box::pin(withdrawn_explicit_resend(true)).await;
 }
 
 #[tokio::test]
 async fn test_explicit_resend_withdrawn_sent_message_stays_unqueued() {
-    Box::pin(withdrawn_explicit_resend(false, false)).await;
+    Box::pin(withdrawn_explicit_resend(false)).await;
 }
 
 #[tokio::test]
-async fn test_explicit_resend_withdrawn_record_message_stays_ended() {
-    Box::pin(withdrawn_explicit_resend(true, true)).await;
-}
-
-#[tokio::test]
-async fn test_explicit_resend_withdrawn_record_message_stays_unqueued() {
-    Box::pin(withdrawn_explicit_resend(true, false)).await;
-}
-
-#[tokio::test]
-async fn test_explicit_resend_expired_record_message_keeps_one_notice() {
+async fn test_explicit_resend_expired_message_keeps_one_notice() {
     Box::pin(async {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let (mut wallet, signed) = accepted_resend_message(&p, &protocol, true).await;
+        let (mut wallet, signed) = accepted_resend_message(&p, &protocol).await;
         let msg_id = signed.msg_id();
-        queue_and_hold_resend(&p, &mut wallet, msg_id, true).await;
+        queue_and_hold_resend(&p, &mut wallet, msg_id).await;
         p.clock.advance_ms(SENT_RETENTION_MS + DAY_MS);
         wallet.flush_message(msg_id).await.unwrap();
-        assert!(!wallet.outbox_record(msg_id).await.unwrap().delivery_owed());
+        assert!(wallet.outbox_record(msg_id).await.is_none());
         assert!(wallet.held_messages("sample").await.unwrap().is_empty());
         assert!(
             crate::app::send::given_up(&wallet.reader(), msg_id, p.clock.now_ms())
@@ -205,10 +162,13 @@ async fn test_explicit_resend_expired_record_message_keeps_one_notice() {
 #[tokio::test]
 async fn test_explicit_resend_before_withdrawal_delivers_again() {
     Box::pin(async {
-        for with_record in [false, true] {
+        for record_left in [false, true] {
             let p = Pair::new();
             let protocol = ApiProtocol::new(Mode::Plain);
-            let (mut wallet, signed) = accepted_resend_message(&p, &protocol, with_record).await;
+            let (mut wallet, signed) = accepted_resend_message(&p, &protocol).await;
+            if record_left {
+                leave_accepted_record(&mut wallet, &signed).await;
+            }
             p.clock.advance_ms(MINUTE);
             assert!(matches!(
                 wallet.resend(signed.msg_id()).await.unwrap(),
@@ -237,8 +197,8 @@ async fn test_explicit_resend_from_restored_host_delivers_again() {
     Box::pin(async {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let (mut wallet, signed) = accepted_resend_message(&p, &protocol, false).await;
-        queue_and_hold_resend(&p, &mut wallet, signed.msg_id(), false).await;
+        let (mut wallet, signed) = accepted_resend_message(&p, &protocol).await;
+        queue_and_hold_resend(&p, &mut wallet, signed.msg_id()).await;
         let backup = wallet.backup().await.unwrap();
         drop(wallet);
         p.clock.advance_ms(MINUTE);
@@ -279,104 +239,44 @@ async fn test_explicit_resend_from_restored_host_delivers_again() {
 #[tokio::test]
 async fn test_explicit_resend_terminal_mark_outlives_retained_plaintext() {
     Box::pin(async {
-        for with_record in [false, true] {
-            let p = Pair::new();
-            let protocol = ApiProtocol::new(Mode::Plain);
-            let (mut wallet, signed) = accepted_resend_message(&p, &protocol, with_record).await;
-            let msg_id = signed.msg_id();
-            queue_and_hold_resend(&p, &mut wallet, msg_id, with_record).await;
-            assert!(wallet.withdraw_message("sample", msg_id).await.unwrap());
-            assert_eq!(undelivered(&wallet.take_events(), msg_id), [true]);
-            p.clock.advance_ms(SENT_RETENTION_MS + DAY_MS);
-            let env = wallet.env.clone();
-            let app_id = wallet.app_id();
-            drop(wallet);
-            let mut loaded = App::load(env, protocol.clone(), config(), app_id)
-                .await
-                .unwrap();
-            assert_eq!(undelivered(&loaded.take_events(), msg_id), [true]);
-            let appends_before = inbox_appends(&p);
-            let result = loaded.resend(msg_id).await;
-            loaded
-                .resend_since(&p.bob.identity().public(), 0)
-                .await
-                .unwrap();
-            assert_eq!(
-                (
-                    inbox_appends(&p) - appends_before,
-                    loaded
-                        .outbox_record(msg_id)
-                        .await
-                        .is_some_and(|item| item.delivery_owed()),
-                    undelivered(
-                        &crate::app::tests::pending_events(&mut loaded)
-                            .await
-                            .unwrap(),
-                        msg_id
-                    ),
-                    undelivered(&loaded.take_events(), msg_id),
-                ),
-                (0, false, vec![true], Vec::<bool>::new()),
-                "retained terminal delivery after reload; record: {with_record}; resend: {result:?}"
-            );
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn test_explicit_resend_bounded_flush_keeps_terminal_record_mark() {
-    Box::pin(async {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let (mut wallet, signed) = accepted_resend_message(&p, &protocol, true).await;
+        let (mut wallet, signed) = accepted_resend_message(&p, &protocol).await;
         let msg_id = signed.msg_id();
-        for _ in 0..4 {
-            p.alice.dispatch().fail_next(Fault::Unreachable {
-                path: "ops".into(),
-                after: 0,
-            });
-        }
-        wallet.flush_outbox().await.unwrap();
-        p.alice.dispatch().lock().faults.clear();
-        assert!(wallet.outbox_record(msg_id).await.is_some());
-        queue_and_hold_resend(&p, &mut wallet, msg_id, true).await;
+        queue_and_hold_resend(&p, &mut wallet, msg_id).await;
         assert!(wallet.withdraw_message("sample", msg_id).await.unwrap());
-        p.clock.advance_ms(MINUTE);
-        let other = wallet.sign_message(Pair::note(&p.bob, "next")).unwrap();
-        wallet.queue_signed(other).await.unwrap();
+        assert_eq!(undelivered(&wallet.take_events(), msg_id), [true]);
         p.clock.advance_ms(SENT_RETENTION_MS + DAY_MS);
-        wallet.config.call_budget_ms = 0;
-        let report = wallet.flush_outbox().await.unwrap();
-        assert!(report.more);
-        assert!(wallet.outbox_record(msg_id).await.is_some());
-        assert!(
-            wallet
-                .sent_to(&p.bob.identity().public(), 0, u64::MAX)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        wallet.take_events();
+        let env = wallet.env.clone();
+        let app_id = wallet.app_id();
+        drop(wallet);
+        let mut loaded = App::load(env, protocol.clone(), config(), app_id)
+            .await
+            .unwrap();
+        assert_eq!(undelivered(&loaded.take_events(), msg_id), [true]);
         let appends_before = inbox_appends(&p);
-        let result = wallet.resend(msg_id).await;
+        let result = loaded.resend(msg_id).await;
+        loaded
+            .resend_since(&p.bob.identity().public(), 0)
+            .await
+            .unwrap();
         assert_eq!(
             (
                 inbox_appends(&p) - appends_before,
-                wallet
+                loaded
                     .outbox_record(msg_id)
                     .await
                     .is_some_and(|item| item.delivery_owed()),
                 undelivered(
-                    &crate::app::tests::pending_events(&mut wallet)
+                    &crate::app::tests::pending_events(&mut loaded)
                         .await
                         .unwrap(),
                     msg_id
                 ),
-                undelivered(&wallet.take_events(), msg_id),
+                undelivered(&loaded.take_events(), msg_id),
             ),
             (0, false, vec![true], Vec::<bool>::new()),
-            "a bounded flush retained the record job; resend: {result:?}"
+            "retained terminal delivery after reload; resend: {result:?}"
         );
     })
     .await;
@@ -1115,20 +1015,12 @@ async fn test_resend_rejects_a_mismatched_outbox_index_before_writing() {
         wallet.queue_signed(first.clone()).await.unwrap();
         wallet.hold_message("sample", first.msg_id()).await.unwrap();
         let second = wallet.sign_message(Pair::note(&p.bob, "accepted")).unwrap();
-        let second = second.clone().with_record(RecordJob {
-            target: RecordTarget::new(items(), &second.hash()),
-            tag: b"sent".to_vec(),
-        });
         wallet.queue_signed(second.clone()).await.unwrap();
-        p.alice.dispatch().fail_next(Fault::Unreachable {
-            path: "ops".into(),
-            after: 1,
-        });
         assert!(matches!(
             wallet.flush_message(second.msg_id()).await.unwrap(),
             Some(Delivery::Accepted { .. })
         ));
-        p.alice.dispatch().lock().faults.clear();
+        leave_accepted_record(&mut wallet, &second).await;
         let item = wallet.outbox_record(second.msg_id()).await.unwrap();
         let mut tx = wallet.tx().unwrap();
         tx.put(&format!("out/{}", first.msg_id()), &item).unwrap();
@@ -1531,7 +1423,7 @@ async fn test_hold_message_cached_identity_is_checked_at_live_and_load_boundarie
 }
 
 #[tokio::test]
-async fn test_delivery_lifecycle_expired_resend_keeps_its_record_without_requeueing() {
+async fn test_delivery_lifecycle_expired_resend_isnt_queued_again() {
     Box::pin(async {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
@@ -1539,31 +1431,16 @@ async fn test_delivery_lifecycle_expired_resend_keeps_its_record_without_requeue
         let mut shop = p.join(&p.bob, "shop", &protocol).await;
         shop.invite(&p.alice.identity().public()).await.unwrap();
         let signed = wallet.sign_message(Pair::note(&p.bob, "accepted")).unwrap();
-        let signed = signed.clone().with_record(RecordJob {
-            target: RecordTarget::new(items(), &signed.hash()),
-            tag: b"sent".to_vec(),
-        });
         wallet.queue_signed(signed.clone()).await.unwrap();
-        p.alice.dispatch().fail_next(Fault::Unreachable {
-            path: "ops".into(),
-            after: 1,
-        });
         assert!(matches!(
             wallet.flush_message(signed.msg_id()).await.unwrap(),
             Some(Delivery::Accepted { .. })
         ));
-        p.alice.dispatch().lock().faults.clear();
-        // Keep the accepted item's record job pending while its re-send is queued.
-        p.alice.dispatch().fail_next(Fault::Unreachable {
-            path: "ops".into(),
-            after: 0,
-        });
         p.bob.dispatch().fail_next(Fault::Unreachable {
             path: "inbox".into(),
             after: 0,
         });
         wallet.resend(signed.msg_id()).await.unwrap();
-        p.alice.dispatch().lock().faults.clear();
         p.bob.dispatch().lock().faults.clear();
         wallet
             .hold_message("sample", signed.msg_id())
@@ -1571,8 +1448,7 @@ async fn test_delivery_lifecycle_expired_resend_keeps_its_record_without_requeue
             .unwrap();
         p.clock.advance_ms(SENT_RETENTION_MS + DAY_MS);
         wallet.flush_message(signed.msg_id()).await.unwrap();
-        let item = wallet.outbox_record(signed.msg_id()).await.unwrap();
-        assert!(!item.delivery_owed());
+        assert!(wallet.outbox_record(signed.msg_id()).await.is_none());
         assert_eq!(
             undelivered(
                 &crate::app::tests::pending_events(&mut wallet)
@@ -1587,12 +1463,8 @@ async fn test_delivery_lifecycle_expired_resend_keeps_its_record_without_requeue
             .await
             .unwrap();
         assert!(
-            !wallet
-                .outbox_record(signed.msg_id())
-                .await
-                .unwrap()
-                .delivery_owed(),
-            "an automatic resend recreated a delivery whose record job remained owed"
+            wallet.outbox_record(signed.msg_id()).await.is_none(),
+            "an automatic resend recreated the ended delivery"
         );
     })
     .await;
