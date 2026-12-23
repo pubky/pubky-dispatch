@@ -321,17 +321,32 @@ What the service does at a start depends on `<keys.path>/accounts` and on the da
 
 | `accounts/` | Database | At the start | Readiness `marks` |
 |---|---|---|---|
-| absent | holds no account | a new store is made | ok |
-| empty, or only a file system's `lost+found` (a new volume), or a store half made | holds no account | the store is made there | ok |
-| empty, `lost+found` only, or half made | holds accounts | none is made: every account answers `503 unavailable` until the volume that holds their marks is mounted | fails |
+| absent | empty | a new store is made | ok |
+| empty, or only a file system's `lost+found` (a new volume), or a store half made | empty | the store is made there | ok |
+| empty, `lost+found` only, or half made | not empty | none is made: every account answers `503 unavailable` until the volume that holds their marks is mounted | fails |
 | empty, `lost+found` only, or half made | can't say | none is made | fails |
 | holds anything else, and no readable store | any | none is made: every account answers `503 unavailable` until it is fixed | fails |
 | a readable store | any | the store is used, and each account judged against its mark | ok |
-| absent | holds accounts | a new store is made, and every account answers the recovery notice `mark_lost` | ok |
+| absent | not empty | a new store is made, and every account answers the recovery notice `mark_lost` | ok |
 
-The log names the reason when no store is made. So a new service takes a new volume at `accounts/` as it is, but for its owner and permissions (above).
+The database is empty here when it holds nothing that the mark store holds a counterpart of: no account, no receipt of an erasure, and no push key owed deleting. The last two can stay after the last account is erased, until the service has settled them against the mark store.
 
-The last row stays ready on purpose. After a real loss of the mark store, the accounts' users must reach the service to start a new generation: a service taken out of rotation would lock them out. The same holds where the store is lost and a new volume takes its place: the database holds accounts, so the service makes no store on the volume. Only once you know the old store can't be had, remove the empty `accounts/` (unmount the volume and remove its mount point), start the service, so that it makes a store, stop it, and copy that store onto the volume.
+The log names the reason when no store is made, with what made the store unreadable. The same holds without `server.origin`, when the API is off. So a new service takes a new volume at `accounts/` as it is, but for its owner and permissions (Topology, below).
+
+The last row stays ready on purpose. After a real loss of the mark store, the accounts' users must reach the service to start a new generation: a service taken out of rotation would lock them out.
+
+**Bringing a new store onto a volume after a real loss.** Where the store is lost and a new volume takes its place, the database isn't empty, so the service makes no store on the volume. Only once you know the old store can't be had:
+
+1. Stop the service and unmount the new volume.
+2. Remove the empty mount point `<keys.path>/accounts` with `rmdir`, which refuses a directory that holds anything. Where `accounts` is a symbolic link, remove the link.
+3. Start the service without the volume: for this start, take it out of the unit's `RequiresMountsFor=` or the container's mounts, so nothing makes `accounts/` again. The service finds none and makes a new store there.
+4. Once `GET /health/ready` shows `marks` as `ok`, stop the service. What users did meanwhile is in this store, and moves with it.
+5. Move the new store aside: `mv <keys.path>/accounts <keys.path>/accounts-new`.
+6. Make `<keys.path>/accounts` again as an empty directory, or the symbolic link, and mount the new volume. Check that it is mounted, with `mountpoint` for example.
+7. Copy the store onto the volume with its owner and permissions, `cp -a <keys.path>/accounts-new/. <keys.path>/accounts/`, then run `sync`, and remove `<keys.path>/accounts-new`.
+8. Put the volume back into the unit or the container's mounts, and start the service. It uses the store on the volume.
+
+The directory under the mount must stay empty. A store left there has the same identity as the one on the volume, so whenever the volume isn't mounted the service would take it for the real one: readiness would pass, with every mark, retirement and erasure's record since missing.
 
 ### Topology
 

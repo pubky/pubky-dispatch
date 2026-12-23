@@ -18,6 +18,7 @@ use sqlx::{Connection, Executor, PgConnection, Row, postgres::PgConnectOptions};
 use tokio::{sync::watch, task::JoinHandle};
 
 use super::{Store, StoreError};
+use crate::marks::MarkStore;
 
 /// The advisory lock key of the service's one process: "pubkydis".
 const INSTANCE_LOCK_KEY: i64 = 0x7075_626b_7964_6973;
@@ -473,6 +474,17 @@ impl ServiceStore {
     /// readiness probe sees them exhausted as the requests do.
     pub fn readiness(&self) -> super::StoreReadiness {
         super::StoreReadiness(self.store.clone())
+    }
+
+    /// Make the mark store in an `accounts/` that holds nothing, where nothing can be lost
+    /// (Dispatch wire 7.3, "The store"). [`crate::service::Service::started`] does the same:
+    /// this is for a process that runs no service.
+    pub async fn set_up_marks(&self, marks: &MarkStore) {
+        let marks = match &self.store.lock_freshness {
+            Some(freshness) => marks.gated(freshness.clone()),
+            None => marks.clone(),
+        };
+        self.store.set_up_marks(&marks).await;
     }
 }
 

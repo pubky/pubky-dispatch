@@ -556,8 +556,9 @@ impl MarkStore {
     /// Make the store inside an `accounts/` that holds nothing, as a volume newly mounted
     /// there does: no entry but a file system's `lost+found` and what a call that stopped
     /// part way left (empty store directories, a temporary file). `false` where anything
-    /// else is there, and nothing is changed then. For a start while the database holds no
-    /// account (Dispatch wire 7.3, "The store").
+    /// else is there, or where this process read a store there before, and nothing is changed
+    /// then. For a start while the database expects no mark store
+    /// ([`crate::store::Store::expects_a_mark_store`]; Dispatch wire 7.3, "The store").
     pub(crate) async fn set_up_empty(&self) -> Result<bool, MarkStoreError> {
         let inner = self.inner.clone();
         self.write(move |gate| {
@@ -1403,15 +1404,21 @@ impl Inner {
     /// permissions, and the identity record is written last: until then the store can't
     /// be read.
     fn set_up_empty(&self) -> Result<bool, MarkStoreError> {
+        // A store read once in this process went away since: it isn't missing, but unmounted.
+        if self.store_id.lock().is_some() {
+            return Ok(false);
+        }
         let accounts = self.accounts();
         for entry in fs::read_dir(&accounts)? {
             let entry = entry?;
+            // The entry's own type: a symbolic link is neither a directory nor a file here.
+            let kind = entry.file_type()?;
             let holds_nothing = match entry.file_name().to_str() {
-                Some("lost+found") => true,
+                Some("lost+found") => kind.is_dir(),
                 Some(name) if STORE_DIRS.contains(&name) => {
-                    fs::read_dir(entry.path())?.next().is_none()
+                    kind.is_dir() && fs::read_dir(entry.path())?.next().is_none()
                 }
-                Some(name) => is_temp_file(name),
+                Some(name) => kind.is_file() && is_temp_file(name),
                 None => false,
             };
             if !holds_nothing {

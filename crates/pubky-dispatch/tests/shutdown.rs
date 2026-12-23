@@ -182,7 +182,8 @@ async fn listen_relay(hold_first: bool) -> ListenRelay {
     }
 }
 
-/// The API and admin ports the binary logged, once it logged both.
+/// The API and admin ports the binary logged, once it logged both; the API port is 0 when it
+/// logged that the API is off.
 fn logged_ports(log: &str) -> Option<(u16, u16)> {
     let port = |line: &serde_json::Value, field: &str| {
         line.get(field)?
@@ -198,6 +199,7 @@ fn logged_ports(log: &str) -> Option<(u16, u16)> {
         };
         match line.get("message").and_then(|message| message.as_str()) {
             Some("serving the API") => api = port(&line, "api"),
+            Some("no server.origin: the API listener is off") => api = Some(0),
             Some("pubky-dispatch started") => admin = port(&line, "admin"),
             _ => {}
         }
@@ -215,6 +217,11 @@ struct Options {
     worker_threads: Option<usize>,
     /// It reaches the database through the relay on this port, when set.
     relay_port: Option<u16>,
+    /// It has a `server.origin`, so it serves the API.
+    origin: bool,
+    /// What its `accounts/` holds before it starts, when there is one: directories by a
+    /// trailing `/`, and files with their content.
+    accounts: Option<&'static [(&'static str, &'static str)]>,
 }
 
 const DEFAULT: Options = Options {
@@ -222,6 +229,8 @@ const DEFAULT: Options = Options {
     piped_stdout: false,
     worker_threads: None,
     relay_port: None,
+    origin: true,
+    accounts: None,
 };
 
 /// The binary, serving on a test database and a fresh key store.
@@ -234,7 +243,11 @@ struct Running {
 
 impl Running {
     fn start(db: &TestDatabase) -> Self {
-        let mut running = Self::spawn(db, &DEFAULT);
+        Self::start_with(db, &DEFAULT)
+    }
+
+    fn start_with(db: &TestDatabase, options: &Options) -> Self {
+        let mut running = Self::spawn(db, options);
         running.wait_until_serving();
         running
     }
@@ -249,19 +262,35 @@ impl Running {
             ..test_config()
         };
         let config = format!(
-            "[server]\nlisten = \"127.0.0.1:0\"\norigin = \"https://dispatch.test\"\n\
+            "[server]\nlisten = \"127.0.0.1:0\"\n{origin}\
              [admin]\nlisten = \"127.0.0.1:0\"\n\
              [log]\nformat = \"json\"\n\
              [keys]\npath = \"{keys}\"\n\
              [database]\nmigrate_on_start = false\nmax_connections = {max}\n\
              snapshot_readers = {readers}\nlock_timeout_ms = {lock}\nacquire_timeout_ms = {acquire}\n\
              [trusted_time]\nrequired = false\n",
+            origin = if options.origin {
+                "origin = \"https://dispatch.test\"\n"
+            } else {
+                ""
+            },
             keys = dir.path().join("keys").display(),
             max = database.max_connections,
             readers = database.snapshot_readers,
             lock = database.lock_timeout_ms,
             acquire = database.acquire_timeout_ms,
         );
+        if let Some(entries) = options.accounts {
+            let accounts = dir.path().join("keys/accounts");
+            std::fs::create_dir_all(&accounts).expect("accounts/");
+            for (name, content) in entries {
+                match name.strip_suffix('/') {
+                    Some(dir) => std::fs::create_dir(accounts.join(dir)),
+                    None => std::fs::write(accounts.join(name), content),
+                }
+                .expect("an entry");
+            }
+        }
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, config).expect("config");
         let log = std::fs::File::create(dir.path().join("log")).expect("log file");
@@ -514,6 +543,53 @@ async fn test_readiness_fails_while_the_mark_store_is_away() {
 }
 
 #[tokio::test]
+async fn test_start_without_an_origin_makes_the_mark_store_on_a_new_volume() {
+    let Some(db) = database().await else {
+        return;
+    };
+    let options = Options {
+        origin: false,
+        accounts: Some(&[("lost+found/", "")]),
+        ..DEFAULT
+    };
+    let running = Running::start_with(&db, &options);
+    let answer = admin_get(running.admin_port, "/health/ready");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains("\"marks\":\"ok\""), "{answer}");
+    assert!(running.dir.path().join("keys/accounts/store-id").exists());
+    drop(running);
+    db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_start_logs_why_the_mark_store_cannot_be_read() {
+    let Some(db) = database().await else {
+        return;
+    };
+    let options = Options {
+        accounts: Some(&[
+            ("marks/", ""),
+            ("retired/", ""),
+            ("erasures/", ""),
+            ("erasure-attempts/", ""),
+            ("store-id", "not an identity"),
+        ]),
+        ..DEFAULT
+    };
+    let running = Running::start_with(&db, &options);
+    let log = running.log();
+    let line = log
+        .lines()
+        .find(|line| line.contains("none is made"))
+        .unwrap_or_else(|| panic!("no reason logged: {log}"));
+    assert!(line.contains("store-id isn't 16 bytes in hex"), "{line}");
+    let answer = admin_get(running.admin_port, "/health/ready");
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    drop(running);
+    db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_start_refuses_a_database_made_by_an_earlier_schema_without_migrating() {
     // The binary runs here with `migrate_on_start = false`. On a database the build before
     // created it still checks the schema, logs why and exits 1 before it serves anything
@@ -690,7 +766,7 @@ async fn test_shutdown_deadline_ends_a_stalled_runtime() {
             log_filter: "debug",
             piped_stdout: true,
             worker_threads: Some(1),
-            relay_port: None,
+            ..DEFAULT
         },
     );
     let _unread = running.wait_until_serving_piped();

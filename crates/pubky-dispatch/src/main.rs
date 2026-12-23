@@ -553,6 +553,7 @@ async fn serve(
             )))
         }
         None => {
+            instance.set_up_marks(&marks).await;
             readiness = instance.readiness();
             shutdown = Box::pin(async move { instance.shutdown().await });
             tracing::warn!("no server.origin: the API listener is off");
