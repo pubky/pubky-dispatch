@@ -1738,9 +1738,10 @@ fn highest(docs: &[IdentityDoc]) -> Option<&IdentityDoc> {
 
 impl Signer {
     /// Survey a provider loss with the identity key alone, at the service at `origin` the
-    /// user picked (Dispatch spec 12.6, 12.8): from whatever the store holds for the identity,
-    /// no records, usable ones in any state, or unusable ones, with no [`Signer`] open for it.
-    /// It reads, and writes nothing; [`Signer::declare_provider_loss_with_key`] carries it out.
+    /// user picked (Dispatch spec 12.6, 12.8): from whatever the store holds for the identity
+    /// but the records of another version of the signer, so from no records, usable ones in any
+    /// state, or damaged ones, with no [`Signer`] open for it. It reads, and writes nothing;
+    /// [`Signer::declare_provider_loss_with_key`] carries it out.
     ///
     /// It builds on the highest copy of `identity.json` the identity key signed that any
     /// source shows: the Homeserver's, one in a backup that opens, the store's records and
@@ -1769,11 +1770,11 @@ impl Signer {
 
     /// Declare a provider loss with the identity key alone, once the user confirmed its
     /// survey ([`Signer::survey_provider_loss_with_key`]), and recover at the service they
-    /// picked (Dispatch spec 12.6, 12.8). Like the survey, it takes whatever the store holds,
-    /// with no [`Signer`] open for the identity: a hand-over, a take-over, an erasure or a
-    /// flow in progress, another install named, records behind, an alarm or a recovery
-    /// already declared, and records that don't read. Returns the signer, once the
-    /// recovery's version is delivered and published.
+    /// picked (Dispatch spec 12.6, 12.8). Like the survey, it takes whatever the store holds
+    /// but the records of another version of the signer, with no [`Signer`] open for the
+    /// identity: a hand-over, a take-over, an erasure or a flow in progress, another install
+    /// named, records behind, an alarm or a recovery already declared, and damaged records.
+    /// Returns the signer, once the recovery's version is delivered and published.
     ///
     /// Before anything is written, everything is read again. A source that shows less now,
     /// or nothing, changes nothing: the declaration acts on the survey confirmed. A copy above

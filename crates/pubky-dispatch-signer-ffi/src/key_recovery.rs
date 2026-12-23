@@ -771,12 +771,13 @@ impl SignerEnvironment {
     /// records; [`KeyProviderLoss::declare`] carries it out on the same store, with the same
     /// vault.
     ///
-    /// It takes whatever the store holds for the identity: no records, usable ones in any
-    /// state, or unusable ones. Shut down an open signer for this identity on the store first:
-    /// while one holds its records, this is refused with `StoreErrorKind::InUse`. When the
-    /// key was imported again for this, or the host can't tell whether the store sealed a
-    /// hand-over, use a fresh store and never open the old one: where the hand-over took
-    /// effect, that open finishes deleting the identity key, the vault's included.
+    /// It takes whatever the store holds for the identity but the records of another version of
+    /// the app: no records, usable ones in any state, or damaged ones. Shut down an open signer
+    /// for this identity on the store first: while one holds its records, this is refused with
+    /// `StoreErrorKind::InUse`. When the key was imported again for this, or the host can't tell
+    /// whether the store sealed a hand-over, use a fresh store and never open the old one:
+    /// where the hand-over took effect, that open finishes deleting the identity key, the
+    /// vault's included.
     ///
     /// Refused with `KeyRecoveryStop::NotServing` when the service at `origin` answers the
     /// account discovery with something else than an account state, where another service is

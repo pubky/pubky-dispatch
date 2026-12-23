@@ -375,6 +375,9 @@ async fn test_later_version_records_are_replaced_by_no_restore() {
                 Signer::survey_key_recovery_new(env(), keyring())
                     .await
                     .map(|_| ()),
+                Signer::survey_key_recovery_new_at(env(), keyring(), picked)
+                    .await
+                    .map(|_| ()),
                 Signer::survey_provider_loss_with_key(env(), keyring(), picked)
                     .await
                     .map(|_| ()),
