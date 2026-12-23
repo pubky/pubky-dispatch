@@ -699,6 +699,12 @@ impl App {
         Ok(())
     }
 
+    /// Whether `batch` is the kept registration of the restore's own key.
+    pub(super) fn registers_restore_key(&self, batch: &Batch) -> bool {
+        let mut held = self.state.receive_keys.values();
+        self.restore_key_open() && held.any(|held| held.pending == batch.body())
+    }
+
     /// Register the restore's own key, made first if there is none: the one key held with a
     /// batch to send. Whether it is registered.
     async fn register_own_key(&mut self) -> Result<bool, AppError> {

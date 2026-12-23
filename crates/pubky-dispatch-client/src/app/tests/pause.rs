@@ -903,6 +903,50 @@ async fn test_restore_after_a_loss_registers_above_the_key_another_copy_register
 }
 
 #[tokio::test]
+async fn test_restore_after_a_loss_registers_its_key_before_it_uploads() {
+    // Another copy registered first at the next service. The restored app follows the loss:
+    // its own key goes above that one before anything is uploaded, and the copy pauses.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut old = moves::join(&w, &router).await;
+    let backup = old.backup().await.unwrap();
+    let next = declare_loss(&w, &router);
+    old.refresh_identity().await.unwrap();
+    old.receive(None).await.unwrap();
+    let me = old.app_id();
+    assert_eq!(next.app(&me).receive_n, Some(1));
+    let mut app = App::restore(
+        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    app.refresh_identity().await.unwrap();
+    let from = router.log().len();
+    app.follow_provider().await.unwrap();
+    assert!(!app.restore_key_open());
+    assert_eq!(app.receive_key_numbers().last(), Some(&2));
+    assert_eq!(next.app(&me).receive_n, Some(2));
+    let log = router.log().split_off(from);
+    let at = |path: &str| -> Vec<usize> {
+        let post = format!("POST {NEXT}");
+        let to = |line: &String| line.starts_with(&post) && line.contains(path);
+        (0..log.len()).filter(|i| to(&log[*i])).collect()
+    };
+    // Refused with its record, the record alone, then the key.
+    let (writes, uploads) = (at("/ops"), at("/recovery/upload"));
+    assert!(
+        writes.len() >= 3 && uploads.first().is_some_and(|upload| writes[2] < *upload),
+        "{log:?}"
+    );
+    assert_eq!(app.pause(), None);
+    assert!(old.receive(None).await.unwrap().stopped);
+    assert_eq!(old.pause().map(|pause| pause.n), Some(2));
+}
+
+#[tokio::test]
 async fn test_loss_registration_another_device_was_first_with_still_delivers_the_record() {
     // Both devices take number 1 at the next service. This one's batch doesn't arrive, and the
     // sync puts the key the other registered in the place of its own: the refusal then names
