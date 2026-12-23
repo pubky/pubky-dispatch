@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::app::{AppEvent, HeldCursor};
+use crate::testing::Fault;
 
 /// `app` restored from `backup` into a store of its own, its newest identity.json
 /// confirmed.
@@ -20,6 +21,40 @@ async fn restored(w: &World, backup: &crate::app::AppBackup) -> App {
     // attempt: only then does a page settle the verdict.
     app.refresh_identity().await.unwrap();
     app
+}
+
+/// `app` reads its feed and is backed up with the move of its cursor still deferred, so the
+/// service holds the cursor behind the backup's position. What it passed last, another app's
+/// registration, applies nothing, so no batch of its own carried the move.
+async fn backup_ahead_of_the_service(w: &World, app: &mut App) -> crate::app::AppBackup {
+    let me = app.app_id();
+    w.other_app("phone", &[]);
+    app.receive(None).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    assert!(w.dispatch.app(&me).cursor < backup.cursor.seq);
+    backup
+}
+
+/// An app restored that passed an item after its backup before its newest identity.json was
+/// confirmed, so its cursor is past the backup's position and the verdict still open.
+async fn restored_past_the_backup(w: &World) -> App {
+    let mut app = w.join("wallet").await;
+    let backup = backup_ahead_of_the_service(w, &mut app).await;
+    w.other_app("tablet", &[]);
+    drop(app);
+    let mut restored = restored_on(w, &Router::of(w), &backup).await;
+    restored.receive(None).await.unwrap();
+    assert!(restored.cursor().seq > backup.cursor.seq);
+    assert_eq!(restored.restore_held_cursor(), None);
+    restored
+}
+
+/// Write the item `name` of the sample collection.
+async fn put_item(app: &mut App, name: &str) {
+    let target = crate::app::RecordTarget::new(super::shared_flows::items(), name.as_bytes());
+    app.put_record(&target, &super::shared_flows::value(&["a"]), vec![])
+        .await
+        .unwrap();
 }
 
 fn ahead_told(events: &[AppEvent]) -> Option<(u64, u64)> {
@@ -158,17 +193,171 @@ async fn test_held_cursor_restore_waits_for_the_current_document() {
 }
 
 #[tokio::test]
-async fn test_held_cursor_restore_moving_its_cursor_before_a_page_is_unknown() {
-    // Dispatch spec 12.4 condition 1: the page is read before any cursor move of the app.
+async fn test_held_cursor_restore_moving_its_cursor_before_a_page_is_clean() {
+    // Dispatch spec 12.4 condition 1: a move to the backup's position changes nothing the
+    // page reports, since the service's cursor only moves forward.
     let w = World::new();
     let mut app = w.join("wallet").await;
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let me = app.app_id();
+    let backup = backup_ahead_of_the_service(&w, &mut app).await;
     let mut restored = restored(&w, &backup).await;
     restored.flush_cursor().await.unwrap();
+    assert_eq!(w.dispatch.app(&me).cursor, backup.cursor.seq);
+    assert_eq!(restored.restore_held_cursor(), None);
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.restore_held_cursor(), Some(HeldCursor::Clean));
+}
+
+#[tokio::test]
+async fn test_held_cursor_restore_moving_past_the_backup_before_its_verdict_is_unknown() {
+    // Dispatch spec 12.4 condition 1: a move past the backup's position hides whether an
+    // earlier instance went as far.
+    let w = World::new();
+    let mut restored = restored_past_the_backup(&w).await;
+    restored.flush_cursor().await.unwrap();
+    assert_eq!(restored.restore_held_cursor(), Some(HeldCursor::Unknown));
+    restored.refresh_identity().await.unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.restore_held_cursor(), Some(HeldCursor::Unknown));
+}
+
+#[tokio::test]
+async fn test_held_cursor_restore_with_a_slow_listing_is_clean() {
+    // A read that ends within its listing reads no page, and its end sends the restored
+    // cursor's move once that was deferred long enough (Dispatch spec 8.2).
+    let w = World::new();
+    w.protocol
+        .collections
+        .lock()
+        .unwrap()
+        .push(super::shared_flows::items());
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    app.receive(None).await.unwrap();
+    for n in 0..2 * crate::app::LISTING_PAGES_PER_READ {
+        put_item(&mut app, &format!("n{n}")).await;
+    }
+    let backup = backup_ahead_of_the_service(&w, &mut app).await;
+    drop(app);
+    w.dispatch.lock().max_page_bytes = 1;
+    let mut restored = restored(&w, &backup).await;
+    let pages = w.dispatch.lock().feed_reads;
+    w.clock.advance_ms(3_000);
+    let report = restored.receive(None).await.unwrap();
+    assert!(report.more, "{report:?}");
+    assert_eq!(w.dispatch.lock().feed_reads, pages, "no page read yet");
+    assert_eq!(w.dispatch.app(&me).cursor, backup.cursor.seq);
+    assert_eq!(restored.restore_held_cursor(), None);
+    for _ in 0..3 {
+        w.clock.advance_ms(3_000);
+        restored.receive(None).await.unwrap();
+    }
+    assert_eq!(restored.restore_held_cursor(), Some(HeldCursor::Clean));
+}
+
+#[tokio::test]
+async fn test_held_cursor_restore_moving_before_a_page_still_tells_a_copy_ahead() {
+    // The device the backup came from reads on past it: whether it moves the cursor before
+    // the restored app's own move or after it, the page reports it.
+    for copy_first in [true, false] {
+        let w = World::new();
+        let mut copy = w.join("wallet").await;
+        let me = copy.app_id();
+        let backup = backup_ahead_of_the_service(&w, &mut copy).await;
+        let position = backup.cursor.seq;
+        w.other_app("tablet", &[]);
+        copy.receive(None).await.unwrap();
+        let mut restored = restored(&w, &backup).await;
+        if copy_first {
+            copy.flush_cursor().await.unwrap();
+            restored.flush_cursor().await.unwrap();
+        } else {
+            restored.flush_cursor().await.unwrap();
+            copy.flush_cursor().await.unwrap();
+        }
+        let held = w.dispatch.app(&me).cursor;
+        assert!(held > position, "copy first: {copy_first}");
+        assert_eq!(restored.restore_held_cursor(), None);
+        restored.receive(None).await.unwrap();
+        assert_eq!(
+            restored.restore_held_cursor(),
+            Some(HeldCursor::Ahead { held, position }),
+            "copy first: {copy_first}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_held_cursor_restore_move_of_an_ended_sequence_is_unknown() {
+    // Dispatch spec 8.3, 12.4 condition 1: positions compare only within the current
+    // sequence, so a move or a backup from before a provider loss settles nothing.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = moves::join(&w, &router).await;
+    app.receive(None).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let seq = backup.cursor.seq;
+    declare_loss(&w, &router);
+    for (backed_up, moved, verdict) in [
+        (1, 1, Some(HeldCursor::Unknown)),
+        (1, 2, Some(HeldCursor::Unknown)),
+        (2, 1, Some(HeldCursor::Unknown)),
+        (2, 2, None),
+    ] {
+        let mut restored = restored_on(&w, &router, &backup).await;
+        restored.refresh_identity().await.unwrap();
+        assert_eq!(restored.own_identity().body().recovery_from, Some(1));
+        let check = restored.state.restore_cursor.as_mut().unwrap();
+        check.generation = backed_up;
+        let batch = crate::client::Batch::cursor_only(pubky_dispatch_core::ops::Position {
+            generation: moved,
+            seq,
+        });
+        restored.note_cursor_sent(&batch).await.unwrap();
+        let check = restored.state.restore_cursor.unwrap();
+        assert_eq!(check.verdict, verdict, "backup {backed_up}, move {moved}");
+    }
+}
+
+#[tokio::test]
+async fn test_held_cursor_restore_of_a_rotation_under_way_is_clean() {
+    // Dispatch spec 12.4 condition 6: the backup holds the key whose registration wasn't
+    // answered beside the one before it, so it holds the current key whether or not the
+    // service took the registration.
+    for applied in [true, false] {
+        let w = World::new();
+        let mut app = w.join("wallet").await;
+        let me = app.app_id();
+        app.receive(None).await.unwrap();
+        w.dispatch.fail_next(if applied {
+            Fault::LoseAnswer { path: "ops".into() }
+        } else {
+            Fault::Unreachable {
+                path: "ops".into(),
+                after: 0,
+            }
+        });
+        assert!(app.rotate().await.is_err());
+        assert!(w.dispatch.lock().faults.is_empty());
+        let backup = app.backup().await.unwrap();
+        drop(app);
+        let (note, _) = w.note(me, "after the backup");
+        let mut restored = restored(&w, &backup).await;
+        let report = restored.receive(None).await.unwrap();
+        assert_eq!(
+            restored.restore_held_cursor(),
+            Some(HeldCursor::Clean),
+            "applied: {applied}"
+        );
+        // Sealed to the key the service holds, and opened.
+        assert!(
+            report.events.iter().any(
+                |event| matches!(event, AppEvent::MessageReceived { seq, .. } if *seq == note)
+            ),
+            "applied: {applied}, {:?}",
+            report.events
+        );
+    }
 }
 
 #[tokio::test]
@@ -385,25 +574,62 @@ async fn test_held_cursor_restore_of_a_shared_cursor_judged_at_a_frozen_service_
 }
 
 #[tokio::test]
-async fn test_held_cursor_restore_writing_before_a_page_is_unknown() {
+async fn test_held_cursor_restore_writing_before_a_page_is_clean() {
     // Dispatch spec 12.4 condition 1: a batch of operations carries the restored, deferred
-    // cursor move, so a write before the first page leaves the verdict unknown.
+    // cursor move, to the backup's position. One kept unsent goes before the page of the
+    // next read, its move with it.
+    for kept in [false, true] {
+        let w = World::new();
+        w.protocol
+            .collections
+            .lock()
+            .unwrap()
+            .push(super::shared_flows::items());
+        let mut app = w.join("wallet").await;
+        let me = app.app_id();
+        let backup = backup_ahead_of_the_service(&w, &mut app).await;
+        let position = backup.cursor.seq;
+        let mut restored = restored(&w, &backup).await;
+        if kept {
+            w.dispatch.fail_next(Fault::Unreachable {
+                path: "ops".into(),
+                after: 0,
+            });
+            let target = crate::app::RecordTarget::new(super::shared_flows::items(), b"key");
+            let error = restored
+                .put_record(&target, &super::shared_flows::value(&["a"]), vec![])
+                .await
+                .unwrap_err();
+            assert!(error.kept_batch().is_some(), "{error:?}");
+            assert!(w.dispatch.app(&me).cursor < position);
+        } else {
+            put_item(&mut restored, "key").await;
+            assert_eq!(w.dispatch.app(&me).cursor, position);
+        }
+        assert_eq!(restored.restore_held_cursor(), None, "kept: {kept}");
+        restored.receive(None).await.unwrap();
+        assert!(restored.kept_batches().await.unwrap().is_empty());
+        assert_eq!(
+            restored.restore_held_cursor(),
+            Some(HeldCursor::Clean),
+            "kept: {kept}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_held_cursor_restore_writing_past_the_backup_before_its_verdict_is_unknown() {
+    // Dispatch spec 12.4 condition 1: the write carries the move past the item read.
     let w = World::new();
     w.protocol
         .collections
         .lock()
         .unwrap()
         .push(super::shared_flows::items());
-    let mut app = w.join("wallet").await;
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
-    let mut restored = restored(&w, &backup).await;
-    let target = crate::app::RecordTarget::new(super::shared_flows::items(), b"key");
-    restored
-        .put_record(&target, &super::shared_flows::value(&["a"]), vec![])
-        .await
-        .unwrap();
+    let mut restored = restored_past_the_backup(&w).await;
+    put_item(&mut restored, "key").await;
+    assert_eq!(restored.restore_held_cursor(), Some(HeldCursor::Unknown));
+    restored.refresh_identity().await.unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.restore_held_cursor(), Some(HeldCursor::Unknown));
 }
