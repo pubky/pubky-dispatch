@@ -193,7 +193,7 @@ The last rule fires on any request answered with the recovery notice, `503 recov
 
 ### `[database]`
 
-PostgreSQL 14 or later. The service database role needs the `TEMPORARY` database privilege. Each writing connection uses a temporary table to compare the first and last values of the rows a request touches. Space usage grows with the rows touched in that transaction. PostgreSQL clears these entries at commit.
+PostgreSQL 14 or later. The service database role needs the `TEMPORARY` database privilege. Each writing connection opens with a temporary table, which compares the first and last values of the rows a request touches. It holds them whole and uncompressed, documents included, since compressing them took longer than the rest of a request that drops large documents. Space usage grows with the rows touched in that transaction, to about twice their documents' size. PostgreSQL clears these entries at commit.
 
 | Setting | Default | Meaning |
 |---|---|---|
