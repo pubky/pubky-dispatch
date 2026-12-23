@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 /// The host's word that the user's own action stands for a restore, with nothing shown first:
 /// restoring the app, signing in to the identity, or starting the take-over (Dispatch spec
-/// 12.8). The repair of this install's own unusable records needs no action of theirs.
+/// 12.8). The repair of this install's own records, unusable or behind, needs no action of theirs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum RestoreConfirmation {
     /// The user's own action started the call, or it repairs this install's own records
@@ -142,10 +142,11 @@ impl StoreCall for SignHere {
 impl SignerEnvironment {
     /// Go on as the signer with the records of this app's own install, whose signer ID the app
     /// kept as `signer_id` (Dispatch spec 12.8). The host calls this by itself: as part of the
-    /// user's own restore of the app or sign-in to the identity, and when `open_signer` finds
-    /// records that don't read or verify (`SignerFfiError::Records` or `StoredData`). Never at
-    /// every start, and not for `SignerStatus::RecordsBehind`, where the user starts
-    /// [`Signer::restore`].
+    /// user's own restore of the app or sign-in to the identity, when `open_signer` finds
+    /// records that don't read or verify (`SignerFfiError::Records` or `StoredData`), and when a
+    /// signer finds its records behind (`SignerStatus::RecordsBehind`). Of two copies of one
+    /// install, the one restored last signs under a new signer ID, and this call on the other
+    /// answers `SignerFfiError::NotNamed`.
     ///
     /// It goes on only while the version it builds on names `signer_id` or the install the
     /// store holds, on an empty store, in place, and over records that don't read or verify.
@@ -160,7 +161,8 @@ impl SignerEnvironment {
     /// Answers `SignerFfiError::NotNamed` when another install signs, one that took over
     /// during the call included: that install keeps the role, and the host offers
     /// [`SignerEnvironment::take_over_signing`]. `RefusalKind::KeyRecovery` with
-    /// `KeyRecoveryStopKind::NoCopy` means that nothing shows a signer, and with `NotServing`,
+    /// `KeyRecoveryStopKind::NoCopy` means that nothing shows a signer, and
+    /// [`SignerEnvironment::create_signer`] sets the identity up; and with `NotServing`,
     /// as after a transport, Homeserver, store or vault failure, that the same call is made
     /// again later; with `SurveyChanged`, it is made again at once. `RefusalKind::FlowInProgress`
     /// and `RefusalKind::HandingOver` mean that the records hold a hand-over, a take-over or a

@@ -126,7 +126,6 @@ impl From<NativeStatus> for SignerStatus {
 pub struct Signer {
     entry: Arc<Entry>,
     identity: [u8; 32],
-    install_id: [u8; 16],
     _handles: Arc<Handles>,
 }
 
@@ -182,6 +181,8 @@ enum State {
         signer: Option<NativeSigner>,
         /// The status as of the open or the last call that ended.
         status: SignerStatus,
+        /// The signer ID as of then: a restore in place gives the install a new one.
+        install_id: [u8; 16],
         /// Answers the release of the store's records, once the signer has let them go.
         released: Released,
     },
@@ -229,6 +230,9 @@ struct Entry {
     /// The calls waiting their turn, for the tests to see a call queued.
     #[cfg(test)]
     waiting: std::sync::atomic::AtomicUsize,
+    /// Held during each poll of an open's work, for the tests to ask for a close between two.
+    #[cfg(test)]
+    polls: StdMutex<()>,
 }
 
 impl Entry {
@@ -254,6 +258,14 @@ impl Entry {
         })
     }
 
+    /// The signer ID, while the signer is open.
+    fn install_id(&self) -> Result<[u8; 16], SignerFfiError> {
+        self.with(|state| match state {
+            State::Open { install_id, .. } => Ok(*install_id),
+            _ => Err(closed()),
+        })
+    }
+
     /// The opener's signer: the entry is open, or, with a close asked meanwhile, closing.
     /// Returns what the closer needs, if one is to start.
     fn opened(&self, signer: NativeSigner, released: Released) -> Option<Released> {
@@ -268,6 +280,7 @@ impl Entry {
             }
             *state = State::Open {
                 status: signer.status().into(),
+                install_id: signer.install_id(),
                 signer: Some(signer),
                 released,
             };
@@ -286,8 +299,14 @@ impl Entry {
     /// The call's signer comes back: to the open entry, or to the closer.
     fn give_back(&self, returned: NativeSigner) {
         self.with(|state| match state {
-            State::Open { signer, status, .. } => {
+            State::Open {
+                signer,
+                status,
+                install_id,
+                ..
+            } => {
                 *status = returned.status().into();
+                *install_id = returned.install_id();
                 *signer = Some(returned);
             }
             State::Closing { signer } => {
@@ -383,6 +402,8 @@ fn opening(store_slot: StoreSlot) -> Arc<Entry> {
         given_back: Notify::new(),
         #[cfg(test)]
         waiting: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        polls: StdMutex::new(()),
     });
     open_signers()
         .entry(entry.store_slot.clone())
@@ -509,7 +530,19 @@ impl Drop for Handles {
 impl SignerEnvironment {
     /// Set up the signer of a new identity, whose key the vault holds, to enroll at the
     /// service at `origin`: commit this install's signer ID and enrollment nonce before
-    /// discovery (Dispatch spec 4.3, account binding 2-3). Nothing is sent.
+    /// discovery (Dispatch spec 4.3, account binding 2-3). Nothing is sent to the service, and the
+    /// Homeserver is read only over records that don't read or verify. Records of a
+    /// first set-up that don't read or verify are replaced where they show nothing more and
+    /// the Homeserver holds no `identity.json` and no signer backup. Otherwise nothing is
+    /// written (Dispatch spec 12.8), and the error says how to go on:
+    ///
+    /// - `UnreadableBackup` or `HomeserverCopyUnreadable`: call this again once the user removed
+    ///   that file, sure that no other install signs, or it reads again;
+    /// - `RecordsFailure::InvalidHeader`: another version of the app wrote the records, which
+    ///   the updated app opens;
+    /// - `open_signer`'s other errors: [`SignerEnvironment::restore_own`] repairs the records.
+    ///   Where it answers `FlowInProgress` or `NoCopy`, make that call, then this one, on a
+    ///   separate, empty store.
     pub async fn create_signer(
         &self,
         vault: Box<dyn HostVault>,
@@ -894,7 +927,8 @@ pub(crate) type Closing = StdMutex<Option<std::thread::JoinHandle<Result<(), Sig
 /// For a host callback in the tests: an answer that comes with a close of the signers of
 /// `slot`. This asks for the close through `shutdown`, on a thread of its own that goes into
 /// `closing` as it starts, and answers as soon as the close is asked, which is what stops the
-/// signer's call that waits for the answer.
+/// signer's call that waits for the answer. The close is asked between two polls of that
+/// call, and the next one starts only after the answer had time to arrive, so it finds both.
 #[cfg(all(test, feature = "test-fixtures"))]
 pub(crate) async fn answer_with_the_close(
     slot: StoreSlot,
@@ -907,12 +941,26 @@ pub(crate) async fn answer_with_the_close(
         .flatten()
         .find(|entry| entry.with(|state| matches!(state, State::Opening { .. })))
         .cloned();
+    let held = opening.clone().map(StopAsked);
     *closing.lock().unwrap_or_else(PoisonError::into_inner) = Some(std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
+            .map_err(|_| SignerFfiError::RuntimeUnavailable)?;
+        // No poll of the call runs or starts while this is held.
+        let between_polls = held
+            .as_ref()
+            .map(|call| call.0.polls.lock().unwrap_or_else(PoisonError::into_inner));
+        let closer = std::thread::spawn(move || runtime.block_on(shutdown));
+        while !closer.is_finished() && held.as_ref().is_some_and(|call| !call.is_asked()) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Time for the answer to arrive: a call that looked at it before the close would take it.
+        std::thread::sleep(Duration::from_millis(20));
+        drop(between_polls);
+        closer
+            .join()
             .map_err(|_| SignerFfiError::RuntimeUnavailable)?
-            .block_on(shutdown)
     }));
     if let Some(opening) = opening {
         StopAsked(opening).asked().await;
@@ -954,7 +1002,21 @@ impl StopAsked {
     ) -> Result<T, SignerFfiError> {
         // Held on the heap: a restore's future is large, and this one is polled inside
         // others.
-        stop_first(self.asked(), Box::pin(work)).await
+        let answer = stop_first(self.asked(), Box::pin(work));
+        #[cfg(test)]
+        let answer = self.under_polls(answer);
+        answer.await
+    }
+
+    /// `call`, each of its polls under [`Entry::polls`].
+    #[cfg(test)]
+    async fn under_polls<T>(&self, call: impl Future<Output = T>) -> T {
+        let mut call = std::pin::pin!(call);
+        std::future::poll_fn(|cx| {
+            let _poll = self.0.polls.lock().unwrap_or_else(PoisonError::into_inner);
+            call.as_mut().poll(cx)
+        })
+        .await
     }
 
     /// A failure of the open before it took anything, such as a vault read: once a shutdown
@@ -1010,7 +1072,7 @@ pub(crate) async fn open_entry(
             return Err(failure);
         }
     };
-    let (identity, install_id) = (signer.identity(), signer.install_id());
+    let identity = signer.identity();
     // From here the entry's outcome is its closer's.
     finish.hand_over();
     if let Some(released) = entry.opened(signer, released) {
@@ -1027,7 +1089,6 @@ pub(crate) async fn open_entry(
         _handles: Arc::new(Handles(entry.clone())),
         entry,
         identity,
-        install_id,
     }))
 }
 
@@ -1235,13 +1296,14 @@ impl Signer {
         Ok(self.identity.to_vec())
     }
 
-    /// This install's signer ID (Dispatch spec 4.3). Answered at once, also while a call runs.
-    /// The host keeps it in the app's own backup, which tells a later restore whose install
-    /// `identity.json` names, and saves it whenever a call returns a signer, also when it is
-    /// unchanged (Dispatch spec 12.8).
+    /// This install's signer ID, as of the open or the last call that ended (Dispatch spec
+    /// 4.3). Answered at once, also while a call runs. The host keeps it in the app's own
+    /// backup, which tells a later restore whose install `identity.json` names. It saves the
+    /// ID whenever a call returns a signer, and after [`Signer::restore`] and
+    /// [`KeyRecovery::recover`](crate::KeyRecovery::recover), which give this signer a new one,
+    /// also where they fail (Dispatch spec 12.8).
     pub fn install_id(&self) -> Result<Vec<u8>, SignerFfiError> {
-        self.entry.status()?;
-        Ok(self.install_id.to_vec())
+        self.entry.install_id().map(|id| id.to_vec())
     }
 
     /// Where the signer stands, as of the open or the last call that ended (Dispatch spec

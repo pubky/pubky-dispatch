@@ -144,7 +144,7 @@ async fn test_key_recovery_new_device_after_a_racer_lost_its_backup() {
 #[tokio::test]
 async fn test_key_recovery_in_place_after_a_racer_lost_its_backup() {
     // The install the racer took over from is not named; its restore finds the backup stale,
-    // and the recovery in place makes it the signer again, as the same install.
+    // and the recovery in place makes it the signer again, under a new signer ID.
     let world = World::new();
     let (mut first, memory) = world.enrolled().await;
     joined(&world, &mut first, 3).await;
@@ -163,7 +163,8 @@ async fn test_key_recovery_in_place_after_a_racer_lost_its_backup() {
         SignerError::Refused(Refusal::StaleBackup)
     );
     let doc = recovered_in_place(&mut signer).await.unwrap();
-    assert_eq!(doc.body().signer, install);
+    assert_eq!(doc.body().signer, signer.install_id());
+    assert_ne!(signer.install_id(), install);
     signs_on(&world, &mut signer).await;
 }
 
@@ -601,7 +602,8 @@ async fn test_key_recovery_in_place_with_records_behind_and_no_backup() {
     );
     let doc = recovered_in_place(&mut signer).await.unwrap();
     assert_eq!(doc.version(), second.version() + 1);
-    assert_eq!(doc.body().signer, install);
+    assert_eq!(doc.body().signer, signer.install_id());
+    assert_ne!(signer.install_id(), install);
     // Its certificate came from the records.
     assert!(doc.listed_cert(&app.keys.app_id_bytes()).is_some());
     signs_on(&world, &mut signer).await;

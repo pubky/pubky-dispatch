@@ -1491,11 +1491,7 @@ fn loss_found(records: state::ReadRecords, identity: [u8; 32], install: [u8; 16]
     let mut local = RestoreLocal::from_state(state.clone(), &identity);
     let mut marks = copies_of(&local);
     // A version a flow signed may have reached a service, and spent its version and epoch.
-    let signed = match &flow {
-        Some(Flow::Renew { doc, .. } | Flow::Deliver { doc, .. }) => Some(doc),
-        Some(Flow::TakingOver { delivery, .. }) => delivery.as_ref().map(|d| &d.doc),
-        _ => None,
-    };
+    let signed = flow.as_ref().and_then(Flow::signed);
     // The backup a delivery sealed, and the App IDs a declared recovery's enrollment names
     // revoked, count as the records' own, whether the state decodes or not; so do those the
     // recovery held apart, in a state that decodes.
@@ -1782,7 +1778,8 @@ impl Signer {
     /// Then the records it rebuilt and the declaration are committed in one write, and the
     /// provider loss goes on as one declared with [`Signer::declare_provider_loss`]: the
     /// enrollment, whose answer must name the key the discovery showed, the version naming
-    /// this install at the next generation, built on the copy the survey showed, above every
+    /// this install at the next generation, under a new signer ID unless the records show
+    /// that it signed that copy itself, built on the copy the survey showed, above every
     /// version any source or the survey showed or the records spent, and its delivery. Its
     /// backup is written once that delivery has won where the copy names another install,
     /// names a certificate this install doesn't hold, or there is none; before it otherwise.
@@ -2256,9 +2253,10 @@ impl Signer {
             }
             _ => {
                 let kept = &found.kept;
-                let mut state = SignerState::new(kept.identity, kept.install);
+                // With no version to build on, there is none these records show as signed here.
+                let mut state = SignerState::new(kept.identity, random_bytes()?);
                 state.alerts = restored_alerts(kept);
-                // The same install: its alerts keep their numbers, and its counter goes on.
+                // The records it replaces: its alerts keep their numbers, and its counter goes on.
                 state.number_alerts(kept);
                 state.tombstones.clone_from(&plan.survey.revoked);
                 state.cleanup.clone_from(&kept.cleanup);
