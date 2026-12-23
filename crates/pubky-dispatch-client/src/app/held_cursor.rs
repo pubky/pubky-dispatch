@@ -103,16 +103,17 @@ impl App {
     ///
     /// The verdict settles at the first feed page read once the app confirmed its newest
     /// own `identity.json` after the restore ([`App::refresh_identity`]): the host refreshes
-    /// it after a restore and before the first [`App::receive`]. A read before that may send
-    /// the restored cursor move, which leaves the verdict [`HeldCursor::Unknown`]. Before that the app may be reading an
-    /// old service that still answers, so a page settles nothing, and the verdict is
-    /// `None`, never [`HeldCursor::Clean`].
+    /// it after a restore and before the first [`App::receive`]. A read before that may pass
+    /// entries after the backup's position and send a cursor move there, which leaves the
+    /// verdict [`HeldCursor::Unknown`]. Before that the app may be reading an old service that
+    /// still answers, so a page settles nothing, and the verdict is `None`, never
+    /// [`HeldCursor::Clean`].
     ///
     /// [`HeldCursor::Clean`] needs, of the eight conditions, the ones the client checks: the
     /// first page from the current service, read once the newest `identity.json` was
     /// confirmed and the app followed it, not a frozen service's, was read whole under a
     /// verified response signature (a page without `cursor` is refused, and the read
-    /// fails), before any cursor move of the app was sent (1); the
+    /// fails), before the app sent a cursor move past the backup's position (1); the
     /// backup's position is of the current sequence, judged again at every call, so a loss
     /// followed later reads [`HeldCursor::Unknown`] (2); the position compared is the
     /// backup's committed one (3, by construction); the report is at or behind it (4); the
@@ -287,14 +288,20 @@ impl App {
         tx.put(GAP_HANDED, &(self.sequence(), held))
     }
 
-    /// A batch carrying a cursor move is about to be sent: a restore whose verdict isn't
-    /// settled yet can't tell its own move from an earlier instance's, so its verdict is
-    /// unknown (Dispatch spec 12.4 "The held cursor" condition 1).
+    /// `batch` is about to be sent. A cursor move in it past the backup's position leaves a
+    /// restore whose verdict isn't settled yet unknown: the service's report can't tell it
+    /// from an earlier instance's. One at or behind that position, both of the current
+    /// sequence, leaves the verdict to the first page: the service's cursor only moves
+    /// forward (Dispatch wire 6.2), so the page still reports an instance that went further
+    /// (Dispatch spec 12.4 "The held cursor" condition 1).
     pub(crate) async fn note_cursor_sent(&mut self, batch: &Batch) -> Result<(), AppError> {
-        let Some(mut check) = self.state.restore_cursor else {
+        let (Some(mut check), Some(position)) = (self.state.restore_cursor, batch.cursor()) else {
             return Ok(());
         };
-        if check.verdict.is_some() || batch.cursor().is_none() {
+        let hides_nothing = position.seq <= check.seq
+            && self.current_sequence(position.generation)
+            && self.current_sequence(check.generation);
+        if check.verdict.is_some() || hides_nothing {
             return Ok(());
         }
         check.verdict = Some(HeldCursor::Unknown);
