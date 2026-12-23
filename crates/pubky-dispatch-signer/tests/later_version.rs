@@ -15,12 +15,13 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use pubky_dispatch_client::store::{KeyValue, MemoryStore};
-use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
+use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault};
 use pubky_dispatch_core::envelope::{Recipient, seal_framed};
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::labels::sig;
 use pubky_dispatch_core::records::{
-    AppCert, IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH, SignerBackup, SignerHandover,
+    ACCOUNT_OBSERVATION_VALIDITY_MS, AppCert, IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH,
+    SignerBackup, SignerHandover,
 };
 use pubky_dispatch_signer::{
     ReceivingApp, RecordsDiscarded, Refusal, Signer, SignerError, SignerStatus, UserAction,
@@ -530,4 +531,32 @@ async fn test_later_version_backup_stops_an_erasure_before_it_starts() {
         assert_eq!(after, before, "{notice}");
         assert!(!world.dispatch.erased(), "{notice}");
     }
+}
+
+#[tokio::test]
+async fn test_later_version_backup_stops_the_renewal_of_a_provider_loss() {
+    // The enrollment of a declared provider loss never arrived and expired, and a later
+    // version wrote the backup meanwhile: only the retry of that enrollment is sent.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    world.dispatch.lose_account();
+    world.dispatch.fail_next(Fault::Unanswered {
+        path: "/v1/enroll".into(),
+        after: 0,
+    });
+    let lost = signer.declare_provider_loss(DISPATCH_ORIGIN, confirmed());
+    assert!(lost.await.is_err());
+    world.clock.advance_ms(ACCOUNT_OBSERVATION_VALIDITY_MS);
+    let readable = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+    let later = later_backup(&world, "member");
+    world.homeserver.set(SIGNER_BACKUP_PATH, later);
+    let mut expected = held(&world);
+    expected.writes += 1;
+    assert_eq!(signer.resume().await, Err(REFUSED));
+    assert_eq!(held(&world), expected);
+
+    // It goes on once the backup is one this version reads.
+    world.homeserver.set(SIGNER_BACKUP_PATH, readable);
+    signer.resume().await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
 }
