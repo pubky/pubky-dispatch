@@ -748,6 +748,7 @@ impl App {
         };
         self.commit(tx).await?;
         self.state.cert = cert;
+        self.renewed_since_base = true;
         self.state.rotation = next_rotation;
         self.state.cert_refused = None;
         self.time_fresh_at = None;
@@ -1437,6 +1438,7 @@ impl App {
         let cause = base_cause(&self.state.cert, shown, |cert| {
             protocols.certificate_refusal(cert).is_some()
         });
+        self.renewed_since_base = false;
         let entry = match self.state.unread_entry {
             None if !shown.verifies() => Some(UnreadEntry {
                 kid: self.current_kid(),
