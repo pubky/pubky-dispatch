@@ -459,14 +459,10 @@ pub fn check_app_request(
             "the request doesn't bind the auth request",
         ));
     }
-    let paths: FurtherPaths = check_caps(&body.caps, &body.app_id)
-        .map_err(|error| AppRequestRefused {
-            step: Step::Capabilities,
-            error,
-        })?
-        .into_iter()
-        .map(|(path, access)| (path.to_owned(), access))
-        .collect();
+    let paths = check_caps(&body.caps, &body.app_id).map_err(|error| AppRequestRefused {
+        step: Step::Capabilities,
+        error,
+    })?;
     if view.revoked.contains(&body.app_id) || view.identity.lists_removed(&body.app_id) {
         return Err(refuse(
             Step::RemovedApp,
@@ -497,6 +493,10 @@ pub fn check_app_request(
             Approve::New
         }
     };
+    let paths = paths
+        .into_iter()
+        .map(|(path, access)| (path.to_owned(), access))
+        .collect();
     Ok((request, approve, paths))
 }
 

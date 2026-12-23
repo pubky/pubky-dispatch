@@ -202,7 +202,7 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   keeps its own identity.
   An ordinary reader compares a repair with its held signed record and the retained
   predecessor before retirement. These comparisons need no separate stored history.
-  Each feed item reserves 8 MiB for both signed records, the prior mark, owner writes
+  Each feed item reserves 9 MiB for both signed records, the prior mark, owner writes
   of up to 4 MiB and their acknowledgement. Restoring still has to fit one 32 MiB store commit.
 - Before restore installs any rows, the backup's naming key must match the installed key.
   On a fresh store the client verifies and opens the carried part, or reads the app's
