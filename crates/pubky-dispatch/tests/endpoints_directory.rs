@@ -914,62 +914,6 @@ async fn test_directory_versions_at_a_removal_and_a_revocation() {
     replay.db.drop_database().await.expect("drop");
 }
 
-/// The signer stores `cert` as the phone's renewed certificate, with a key bundle for it.
-async fn cert_put(
-    replay: &Replay,
-    cert: &pubky_dispatch_core::records::AppCert,
-    batch: u8,
-    at: &str,
-) {
-    let identity = pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(
-        &alice(&vectors("keys.json"))["secret_hex"],
-    ));
-    let part = pubky_dispatch_core::records::seal_bundle_parts(&identity, cert, 1, 1, &|_| true)
-        .expect("bundle")
-        .remove(0);
-    let ops = sign_batch(
-        &identity,
-        &identity.public(),
-        None,
-        1,
-        [batch; 16],
-        vec![
-            (
-                Vec::new(),
-                OpKind::CertPut {
-                    target_app_id: cert.app_id(),
-                    cert: cert.signed().clone(),
-                },
-            ),
-            (
-                Vec::new(),
-                OpKind::KeyBundlePut(pubky_dispatch_core::ops::KeyBundlePut {
-                    target_app_id: cert.app_id(),
-                    bundle: part.bundle,
-                    first_epoch: part.first_epoch,
-                    last_epoch: part.last_epoch,
-                }),
-            ),
-        ],
-    )
-    .expect("batch");
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "POST",
-            &format!("/v1/{}/ops", alice_id()),
-            OpsRequest::new(&ops, None).to_json(),
-            ms(at),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-}
-
 #[tokio::test]
 async fn test_directory_versions_at_a_cert_put() {
     let Some(replay) = replay().await else { return };
@@ -1043,40 +987,6 @@ async fn test_directory_versions_at_a_cert_put() {
         "a cert.put that drops an app"
     );
     replay.db.drop_database().await.expect("drop");
-}
-
-/// A renewal of app `name`'s certificate by alice, issued at `issued_ms`.
-fn renewal_of(name: &str, issued_ms: u64) -> pubky_dispatch_core::records::AppCert {
-    let keys = vectors("keys.json");
-    let app_keys = AppKeys::from_secrets(
-        hex32(&app(&keys, name)["signing_secret_hex"]),
-        hex32(&app(&keys, name)["bundle_secret_hex"]),
-    );
-    let identity =
-        pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
-    let old = pubky_dispatch_core::records::AppCert::verify(
-        &signed(
-            &named(
-                &vectors("documents.json")["documents"],
-                &format!("{name} certificate"),
-            )["signed"],
-        ),
-        &identity.public(),
-    )
-    .expect("cert");
-    pubky_dispatch_core::records::AppCert::issue(
-        &identity,
-        pubky_dispatch_core::records::AppCertBody::new(
-            identity.public(),
-            app_keys.signing_public(),
-            app_keys.bundle_public(),
-            old.scopes().to_vec(),
-            old.permissions(),
-            issued_ms,
-            issued_ms + 180 * 86_400_000,
-        ),
-    )
-    .expect("cert")
 }
 
 #[tokio::test]

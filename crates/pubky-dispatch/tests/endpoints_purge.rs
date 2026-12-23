@@ -195,6 +195,7 @@ async fn test_purge_at_the_delivery_that_drops_a_revoked_app() {
             "sole_target_unread": 0,
             "record_cert": null,
             "record_at": null,
+            "listed_cert": null,
             "lagging": false,
             "keys_through": null,
             "full_bundle_requested": null,

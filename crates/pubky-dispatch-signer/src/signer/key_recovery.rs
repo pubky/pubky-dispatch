@@ -29,7 +29,8 @@
 //!   install's records, and what `GET /apps` shows revoked, departed, or kept with no record,
 //!   the last as far as a move's enrollment can still carry them;
 //! - the certificates from every backup that opens, whatever its age, this install's records,
-//!   and each app's own record on the Homeserver. An app whose certificate isn't found is
+//!   each app's own record on the Homeserver, and last the certificate `GET /apps` shows for
+//!   the app, where it is the one the copy lists. An app whose certificate isn't found is
 //!   revoked, and approved again under a new key; an earlier certificate in `renewed` that
 //!   isn't found loses its entry (Dispatch wire 3.3, 3.8);
 //! - for a revocation in progress, the earliest time to distrust the app from that any backup
@@ -60,7 +61,7 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{
     AccountAssociation, AccountObservation, AppCert, AppRecord, CLOCK_TOLERANCE_MS, Enrollment,
     EnrollmentAnswer, EnrollmentBody, IDENTITY_PATH, IdentityDoc, IdentityPolicy, Limits,
-    RemovedApp, SIGNER_BACKUP_PATH, app_record_path,
+    ListedApp, RemovedApp, SIGNER_BACKUP_PATH, app_record_path,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -1371,7 +1372,7 @@ impl Signer {
         answer: &AppsAnswer,
         kind: KeyRecoveryKind,
     ) -> Result<Fates> {
-        let certs = self.found_certs(copy, backed_up, kept).await?;
+        let certs = self.found_certs(copy, backed_up, kept, answer).await?;
         let held = |cert: &[u8; 32]| certs.iter().any(|found| &found.hash() == cert);
         let (revoked, picked) = revoked_for_good(copy, docs, backed_up, kept, answer, kind)?;
         let mut apps = Vec::new();
@@ -1435,13 +1436,15 @@ impl Signer {
     }
 
     /// The certificates the key verifies, from the backup `backed_up` of any age, the records
-    /// `kept`, and the own record on the Homeserver of each app `copy` lists whose certificate
-    /// isn't among them.
+    /// `kept`, the own record on the Homeserver of each app `copy` lists whose certificate
+    /// isn't among them, and last, where that record doesn't carry it, the one the Dispatch's
+    /// `answer` shows ([`served_cert`]).
     async fn found_certs(
         &self,
         copy: &IdentityDoc,
         backed_up: Option<&BackupView>,
         kept: &SignerState,
+        answer: &AppsAnswer,
     ) -> Result<Vec<AppCert>> {
         let identity = self.state.identity;
         let mut certs: Vec<AppCert> = backed_up.map(|view| view.certs.clone()).unwrap_or_default();
@@ -1463,8 +1466,14 @@ impl Signer {
                 .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
                 .and_then(|signed| AppRecord::verify(&signed, &identity).ok());
             // A record carrying another certificate counts for nothing: the copy names this one.
-            if let Some(record) = record {
-                certs.push(record.cert().clone());
+            let carried = record.is_some_and(|record| {
+                let cert = record.cert().clone();
+                let is_listed = cert.hash() == listed.cert;
+                certs.push(cert);
+                is_listed
+            });
+            if !carried {
+                certs.extend(served_cert(answer, listed, &identity));
             }
         }
         // Each once: the backup and the records hold most of the same.
@@ -1476,6 +1485,19 @@ impl Signer {
         }
         Ok(held)
     }
+}
+
+/// The certificate `answer` shows for the app `listed` (Dispatch wire 7.4.12 `listed_cert`),
+/// taken only where the identity key signed it and its hash is the one the copy lists: a
+/// service can withhold a certificate, never plant one (Dispatch spec 12.8). Any other counts
+/// as none. A provider loss's answer can hold several statuses of one app.
+fn served_cert(answer: &AppsAnswer, listed: &ListedApp, identity: &[u8; 32]) -> Option<AppCert> {
+    answer
+        .apps
+        .iter()
+        .filter(|status| status.app_id == listed.app_id)
+        .filter_map(|status| AppCert::verify(status.listed_cert.as_ref()?, identity).ok())
+        .find(|cert| cert.hash() == listed.cert)
 }
 
 /// What a store holds for the identity, whatever its state, for a provider loss with the key

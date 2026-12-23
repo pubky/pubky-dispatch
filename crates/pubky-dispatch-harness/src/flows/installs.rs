@@ -34,8 +34,10 @@ use serde_json::{Value, json};
 
 use super::enrollment::{enroll, status};
 use super::handover::expect_delivery_refused;
+use super::join::app_status;
 use super::messaging::joined;
 use super::{ORIGIN, STEP_MS};
+use crate::parties::Asking;
 use crate::store::KeptCommits;
 use crate::{FlowResult, World};
 
@@ -819,24 +821,33 @@ pub async fn signer_key_recovery_after_a_racer(world: &World) -> FlowResult {
 }
 
 /// A recovery with the identity key alone with the backup gone (Dispatch spec 12.8, Dispatch
-/// wire 3.13). alice's signer has approved her wallet and her phone; the wallet's record is on
-/// her Homeserver and the phone's isn't, the signer backup is gone, and the device is lost. On a
-/// new device the user confirms the survey: the wallet stays, its certificate found in its
-/// record, and the phone, whose certificate isn't found, is revoked. The install delivers the
-/// copy's content naming itself, then the version that removes the phone, and signs on.
+/// wire 3.13). alice's signer has approved her wallet, her phone and her tablet; the wallet's
+/// record is on her Homeserver and the phone's isn't, the tablet never joined, the signer backup
+/// is gone, and the device is lost. On a new device the user confirms the survey: the wallet
+/// stays, its certificate found in its record, so does the phone, whose certificate the service
+/// shows, and the tablet, whose certificate nothing holds, is revoked. The install delivers the
+/// copy's content naming itself, then the version that removes the tablet, and signs on. The
+/// phone goes on under its App ID: it reads its feed, takes a renewal and writes.
 ///
-/// Calls: `POST /v1/{id}/apps/{app_id}/revoke` for an app whose certificate wasn't found, and
-/// the removing version.
+/// Calls: `GET /v1/{id}/apps` with `listed_cert`, `POST /v1/{id}/apps/{app_id}/revoke` for an
+/// app whose certificate wasn't found, and the removing version.
 ///
 /// # Errors
 ///
-/// When a step that should succeed against any Dispatch fails, or the phone isn't removed.
+/// When a step that should succeed against any Dispatch fails, the phone doesn't go on, or the
+/// tablet isn't removed.
 pub async fn signer_key_recovery_backup_gone(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut old = enroll(world, &alice, ORIGIN).await?;
     let (wallet, _) = joined(world, &alice, &mut old, "wallet").await?;
-    let (phone, _) = joined(world, &alice, &mut old, "phone").await?;
+    let (mut phone, _) = joined(world, &alice, &mut old, "phone").await?;
+    let asking = Asking::new(world.app_keys(&alice, "tablet")?)?;
+    let tablet = asking.keys.app_id_bytes();
+    let review = old.review(asking.request.signed(), &asking.auth)?;
+    let approved = Box::pin(old.approve(review)).await?;
+    old.claim_delivered(&approved.request).await?;
+    world.advance_ms(STEP_MS);
     let before = old.identity_doc()?.ok_or("the signer holds no document")?;
     drop(old);
     // The wallet publishes its record, carrying its certificate, on alice's Homeserver
@@ -896,13 +907,15 @@ pub async fn signer_key_recovery_backup_gone(world: &World) -> FlowResult {
         "the survey of a recovery with the key alone",
         &json!({
             "wallet_stays": fate(wallet.app_id()) == Some(AppFate::Stays),
-            "phone_not_found": fate(phone.app_id()) == Some(AppFate::CertificateNotFound),
+            "phone_stays": fate(phone.app_id()) == Some(AppFate::Stays),
+            "tablet_not_found": fate(tablet) == Some(AppFate::CertificateNotFound),
         }),
     );
     if fate(wallet.app_id()) != Some(AppFate::Stays)
-        || fate(phone.app_id()) != Some(AppFate::CertificateNotFound)
+        || fate(phone.app_id()) != Some(AppFate::Stays)
+        || fate(tablet) != Some(AppFate::CertificateNotFound)
     {
-        return Err("the survey shows other fates for the two apps".into());
+        return Err("the survey shows other fates for the three apps".into());
     }
     let mut new = Signer::restore_new(
         world.signer_env(&alice, store)?,
@@ -914,27 +927,49 @@ pub async fn signer_key_recovery_backup_gone(world: &World) -> FlowResult {
         .identity_doc()?
         .ok_or("the recovering install holds no document")?;
     world.outcome(
-        "the recovery delivered its version, then removed the phone",
+        "the recovery delivered its version, then removed the tablet",
         &json!({
             "version_steps": newest.version() - before.version(),
             "wallet_listed": newest.listed_cert(&wallet.app_id()).is_some(),
-            "phone_removed": newest.body().removed.iter().any(|r| r.app_id == phone.app_id()),
+            "phone_listed": newest.listed_cert(&phone.app_id()).is_some(),
+            "tablet_removed": newest.lists_removed(&tablet),
             "signer": status(&new)?,
         }),
     );
     if newest.version() != before.version() + 2
         || newest.body().signer != new.install_id()
         || newest.listed_cert(&wallet.app_id()).is_none()
-        || newest.listed_cert(&phone.app_id()).is_some()
+        || newest.listed_cert(&phone.app_id()) != before.listed_cert(&phone.app_id())
+        || newest.listed_cert(&tablet).is_some()
         || published(world, &alice) != Some(newest.version())
     {
-        return Err("the recovery didn't end with the wallet listed and the phone removed".into());
+        return Err("the recovery didn't end with only the tablet removed".into());
     }
     world.advance_ms(STEP_MS);
     let next = new.set_record_max_age(Some(60)).await?;
     world.outcome("the recovering install signed on", &status(&new)?);
     if published(world, &alice) != Some(next.version()) {
         return Err("the version after the recovery isn't published".into());
+    }
+    world.advance_ms(STEP_MS);
+
+    // The phone goes on: it reads the recovery's versions and its keys, takes the renewal the
+    // recovering install signs for it, and its write is accepted.
+    phone.receive(None).await?;
+    let renewed = new
+        .renew(phone.app_id(), CertChange::default())
+        .await?
+        .listed_cert(&phone.app_id());
+    world.advance_ms(STEP_MS);
+    for _ in 0..2 {
+        phone.receive(None).await?;
+        phone.fetch_key_bundle().await?;
+        world.advance_ms(STEP_MS);
+    }
+    phone.keep_peer(&world.identity("bob")?.public()).await?;
+    world.outcome("the phone went on", &app_status(&mut phone));
+    if renewed.is_none() || Some(phone.cert().hash()) != renewed {
+        return Err("the phone didn't take the recovering install's renewal".into());
     }
     Ok(())
 }

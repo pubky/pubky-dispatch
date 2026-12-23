@@ -418,6 +418,9 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   - `open_attempts`: the attempts the app owns that are open or `unknown`;
   - `record_cert`, `record_at`, `full_bundle_requested`, `bundle_ranges` and
     `cert_expires_at`;
+  - `listed_cert`: of the stored renewed certificate and the record's, the one the newest
+    document lists, expired or not. The test call `show_listed_cert` makes a faulty service
+    of it, which withholds an app's certificate or shows another value;
   - `keys_through` by the core's rule, counting only the stored parts the app's cursor has
     passed. It starts at the epoch of the first version that listed the app, kept only for an
     app with no row and no stored part then, as the service keeps it; otherwise the start is
