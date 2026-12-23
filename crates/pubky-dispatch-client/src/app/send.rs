@@ -2963,9 +2963,13 @@ impl App {
     ///   again. A unit once begun goes whole. The call starts no unit once its time budget
     ///   ([`super::AppConfig::call_budget_ms`]) is spent, but its first. So its worst case is
     ///   the budget and one unit begun within it.
+    /// - Before the first try, it reads the recipients' `identity.json` of the messages it is
+    ///   about to try from their Homeservers, all at the same time, unless the copy held is
+    ///   at most 10 minutes old. That takes as long as the slowest of these reads, which
+    ///   doesn't count towards the budget. No try repeats one that failed.
     /// - Delivering the own `identity.json` uses a bulk call. A message's try can also
     ///   read the service time for its replay deadline, write its reply grant,
-    ///   fetch the recipient's identity and directory, append its envelope and run its
+    ///   fetch the recipient's directory, append its envelope and run its
     ///   record job ([`super::App::update_record`]). A Dispatch call can repeat once
     ///   after a verified timestamp correction. Each HTTP send has its own deadline
     ///   ([`crate::transport::HttpConfig`]). Before retrying an append with a corrected
@@ -3075,6 +3079,29 @@ impl App {
                     .and_then(|next| next.pass_first.clone()),
                 open: true,
             };
+            // The recipients of the messages the loop below tries, read together: it tries
+            // none of them if the units before spent the budget.
+            let mut recipients = BTreeSet::new();
+            if run_messages && !(units > 0 && self.spent(&budget)) {
+                let mut to_try = 0usize;
+                for (msg_id, item) in &items {
+                    if to_try >= OUTBOX_TRIES_PER_FLUSH {
+                        break;
+                    }
+                    if item.failed.is_none()
+                        && in_pass(&(item.queued_ms, msg_id.clone()))
+                        && !self.delivery_waits(item).await?
+                    {
+                        to_try += 1;
+                        if item.delivery_owed() {
+                            recipients.insert(item.to);
+                        }
+                    }
+                }
+            }
+            let mut budget = budget;
+            // Held to the flush's end: its tries don't read these again.
+            let _unread = Box::pin(self.read_recipients(recipients, &mut budget)).await?;
             for (msg_id, item) in items {
                 if let Some((_, failed_ms)) = &item.failed {
                     // Forgotten, plaintext and all, after the retention of sent messages.

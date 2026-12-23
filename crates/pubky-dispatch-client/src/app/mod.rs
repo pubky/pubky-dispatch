@@ -159,8 +159,8 @@ pub use send::{
     UndeliverableReason,
 };
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
@@ -270,6 +270,11 @@ impl CallBudget {
     /// Whether the call has spent its budget at `now_ms`: it starts no further request.
     pub(crate) fn spent(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.began_ms) >= self.budget_ms
+    }
+
+    /// Don't count `ms` of the time since the call began.
+    fn leave_out(&mut self, ms: u64) {
+        self.began_ms = self.began_ms.saturating_add(ms);
     }
 }
 
@@ -978,6 +983,10 @@ pub struct App {
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
+    /// The recipients whose `identity.json` the flush under way couldn't read from their
+    /// Homeservers ([`App::read_recipients`]): its tries don't read them again. The flush
+    /// holds the set, so it ends with the flush, also with one dropped midway.
+    unread_recipients: Weak<HashSet<[u8; 32]>>,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
     /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
@@ -1382,6 +1391,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                unread_recipients: Weak::new(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -1598,6 +1608,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                unread_recipients: Weak::new(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -3606,6 +3617,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                unread_recipients: Weak::new(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,

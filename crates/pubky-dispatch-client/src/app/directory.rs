@@ -6,6 +6,8 @@
 //!   (its Homeserver, its Dispatch's directory), under the version floor and the equivocation
 //!   check part 1 keeps (`ident/`). A copy older than 10 minutes is read again before a send;
 //!   if the Homeserver can't be read the held copy still routes, as a cached directory may.
+//!   A flush of the outbox reads those of the messages it is about to try at the same time
+//!   ([`App::read_recipients`]).
 //! - **A directory** (`dir/<pubky>`) is cached while the counterparty's `identity.json`
 //!   names the same Dispatch and generation, and only for the `identity.json` version it was
 //!   read under: a newer version, a newer `directory_version` in an append answer, or an
@@ -20,7 +22,8 @@
 //!   (`peer/<pubky>`, from `known_version`), and, after an own delivery that removes an app
 //!   or closes a renewal, to the Dispatches the app wrote to in the last 30 days.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use pubky_dispatch_core::enc::{b64, pubky_id, serde_b64, zbase32_encode};
 use pubky_dispatch_core::envelope::Recipient;
@@ -437,7 +440,8 @@ impl App {
 
     /// The newest `identity.json` of `pubky`: the own one, or a copy at most 10 minutes old,
     /// read again from the Homeserver otherwise (`force` reads it again whatever its age). A
-    /// held copy routes on when the Homeserver can't be read.
+    /// held copy routes on when the Homeserver can't be read. One the flush under way
+    /// couldn't read ([`App::read_recipients`]) isn't read again, `force` or not.
     ///
     /// # Errors
     ///
@@ -480,7 +484,16 @@ impl App {
         {
             return Ok(doc.clone());
         }
-        match identity::read_homeserver(self.env.homeserver.as_ref(), pubky).await {
+        let unread = self
+            .unread_recipients
+            .upgrade()
+            .is_some_and(|unread| unread.contains(pubky));
+        let read = if unread {
+            Ok(None)
+        } else {
+            identity::read_homeserver(self.env.homeserver.as_ref(), pubky).await
+        };
+        match read {
             Ok(Some(fetched)) => {
                 self.take_peer_copy(pubky, fetched, CopySource::Homeserver(now))
                     .await
@@ -491,6 +504,81 @@ impl App {
                 ))
             }),
         }
+    }
+
+    /// Before a flush tries its messages, read the `identity.json` of each of `recipients`
+    /// that a try would read ([`App::peer_identity`]) from their Homeservers, all at the
+    /// same time, and take the copies as a try would. So recipients that can't be reached
+    /// cost the flush the slowest of these reads, not their sum.
+    ///
+    /// The time of the reads isn't taken from the flush's `budget`: they are the first step
+    /// of the tries, and one slow Homeserver would otherwise leave the messages to the
+    /// others untried at each flush.
+    ///
+    /// Returns the recipients that couldn't be read. While the caller holds the set, no
+    /// [`App::peer_identity`] reads them again.
+    ///
+    /// # Errors
+    ///
+    /// An alarm, the app's pause or a store failure.
+    pub(super) async fn read_recipients(
+        &mut self,
+        recipients: BTreeSet<[u8; 32]>,
+        budget: &mut super::CallBudget,
+    ) -> Result<Arc<HashSet<[u8; 32]>>, AppError> {
+        let mut unread = HashSet::new();
+        let reader = self.reader();
+        let now = self.now();
+        let mut due = Vec::new();
+        for pubky in recipients {
+            if pubky != self.state.meta.identity
+                && !reader
+                    .exists(&super::state::key::ident_equivocated(&pubky))
+                    .await?
+                && !identity::held_copy(&reader, &pubky)
+                    .await?
+                    .is_some_and(|(_, reads)| reads.is_fresh(now))
+            {
+                due.push(pubky);
+            }
+        }
+        if due.is_empty() {
+            return Ok(Arc::default());
+        }
+        // A try looks at the own entry before it reads the recipient's document, and goes no
+        // further when that fails.
+        match self.check_own_key().await {
+            Ok(_) => {}
+            Err(error) if super::send::is_local(&error) => return Err(error),
+            Err(_) => return Ok(Arc::default()),
+        }
+        let started = self.now();
+        let homeserver = Arc::clone(&self.env.homeserver);
+        let reads = futures_util::future::join_all(
+            due.iter()
+                .map(|pubky| identity::read_homeserver(homeserver.as_ref(), pubky)),
+        )
+        .await;
+        budget.leave_out(self.now().saturating_sub(started));
+        for (pubky, read) in due.into_iter().zip(reads) {
+            let Ok(Some(fetched)) = read else {
+                unread.insert(pubky);
+                continue;
+            };
+            match self
+                .take_peer_copy(&pubky, fetched, CopySource::Homeserver(started))
+                .await
+            {
+                // Its message's try meets the same refusal and gives the message up.
+                Err(AppError::Store(StoreError::TooLarge { .. })) => self.reload_now().await?,
+                Err(error) if super::send::is_local(&error) => return Err(error),
+                // Taken, or equivocating, which the try is refused for.
+                _ => {}
+            }
+        }
+        let unread = Arc::new(unread);
+        self.unread_recipients = Arc::downgrade(&unread);
+        Ok(unread)
     }
 
     /// A counterparty's `identity.json` for acting on its public app records (Dispatch spec

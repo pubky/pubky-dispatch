@@ -6471,6 +6471,50 @@ async fn test_backup_outbox_window_ends_at_its_deadline() {
     assert!(!tried_at_the_deadline(1).await, "past it, it doesn't");
 }
 
+/// Bob's Dispatch, doing `then` once it has answered a read of bob's directory: a step of a
+/// message's try after the try took its service time, in a flush too, which reads the
+/// recipients' `identity.json` before its tries.
+struct AfterDirectory {
+    inner: Arc<dyn Transport>,
+    then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl AfterDirectory {
+    fn at_bobs(p: &Pair, then: impl FnOnce() + Send + 'static) -> Arc<Self> {
+        let transport = Arc::new(Self {
+            inner: p.bob.dispatch().transport(),
+            then: Mutex::new(Some(Box::new(then))),
+        });
+        p.router
+            .add(BOB_ORIGIN, Arc::clone(&transport) as Arc<dyn Transport>);
+        transport
+    }
+
+    fn done(&self) -> bool {
+        self.then.lock().unwrap().is_none()
+    }
+}
+
+impl Transport for AfterDirectory {
+    fn send(
+        &self,
+        request: crate::transport::Request,
+    ) -> crate::transport::BoxFuture<
+        '_,
+        Result<crate::transport::Response, crate::transport::TransportError>,
+    > {
+        Box::pin(async move {
+            let directory =
+                request.method == "GET" && request.path_and_query.ends_with("/directory");
+            let answer = self.inner.send(request).await;
+            if directory && let Some(then) = self.then.lock().unwrap().take() {
+                then();
+            }
+            answer
+        })
+    }
+}
+
 #[tokio::test]
 async fn test_backup_replay_deadline_is_checked_after_recipient_preparation() {
     for elapsed in [1, 2] {
@@ -6491,9 +6535,11 @@ async fn test_backup_replay_deadline_is_checked_after_recipient_preparation() {
         p.clock.set_ms(deadline - 1);
         let bob = p.bob.identity().public();
         let reads = p.bob.homeserver().identity_reads(&bob);
-        p.bob.homeserver().slow_reads(bob, p.clock.clone(), elapsed);
+        let clock = p.clock.clone();
+        let directory = AfterDirectory::at_bobs(&p, move || clock.advance_ms(elapsed));
         let from = p.router.log().len();
         let report = restored.flush_outbox().await.unwrap();
+        assert!(directory.done());
         assert_eq!(p.bob.homeserver().identity_reads(&bob), reads + 1);
         assert_eq!(p.clock.now_ms(), deadline - 1 + elapsed);
         let appends = p
@@ -6625,9 +6671,11 @@ async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_de
         p.clock.set_ms(deadline - 1);
         let bob = p.bob.identity().public();
         let reads = p.bob.homeserver().identity_reads(&bob);
-        p.bob.homeserver().slow_reads(bob, p.clock.clone(), elapsed);
+        let clock = p.clock.clone();
+        let directory = AfterDirectory::at_bobs(&p, move || clock.advance_ms(elapsed));
         let from = p.router.log().len();
         let report = restored.flush_outbox().await.unwrap();
+        assert!(directory.done());
         assert_eq!(p.bob.homeserver().identity_reads(&bob), reads + 1);
         assert_eq!(p.clock.now_ms(), deadline - 1 + elapsed);
         assert_eq!(restored.now(), deadline - 1 + elapsed - 2 * MINUTE);
@@ -6655,32 +6703,6 @@ async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_de
 
 #[tokio::test]
 async fn test_backup_replay_waits_after_a_clock_jump_and_reopens_with_a_fresh_sample() {
-    use crate::app::HomeserverReader;
-    use crate::transport::{BoxFuture, TransportError};
-
-    struct Backwards {
-        inner: Arc<dyn HomeserverReader>,
-        device: Arc<crate::clock::TestClock>,
-        target: Mutex<Option<[u8; 32]>>,
-    }
-    impl HomeserverReader for Backwards {
-        fn get(
-            &self,
-            identity: [u8; 32],
-            path: String,
-        ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-            Box::pin(async move {
-                let answer = self.inner.get(identity, path).await;
-                let mut target = self.target.lock().unwrap();
-                if *target == Some(identity) {
-                    self.device.set_ms(self.device.now_ms() - 2);
-                    *target = None;
-                }
-                answer
-            })
-        }
-    }
-
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
     let (mut wallet, mut shop, signed) = wallet_with_a_queued_note(&p, &protocol).await;
@@ -6690,12 +6712,6 @@ async fn test_backup_replay_waits_after_a_clock_jump_and_reopens_with_a_fresh_sa
     let device = Arc::new(crate::clock::TestClock::new(p.clock.now_ms() - 2 * MINUTE));
     let mut env = p.env(&p.alice, Arc::new(MemoryStore::new()));
     env.clock = device.clone();
-    let homeserver = Arc::new(Backwards {
-        inner: env.homeserver.clone(),
-        device: device.clone(),
-        target: Mutex::new(None),
-    });
-    env.homeserver = homeserver.clone();
     let mut restored = App::restore(env.clone(), protocol.clone(), config(), &backup)
         .await
         .unwrap();
@@ -6708,9 +6724,10 @@ async fn test_backup_replay_waits_after_a_clock_jump_and_reopens_with_a_fresh_sa
         .unwrap();
     p.clock.set_ms(deadline - 10);
     device.set_ms(deadline - 10 - 2 * MINUTE);
-    *homeserver.target.lock().unwrap() = Some(p.bob.identity().public());
+    let stepped = device.clone();
+    let directory = AfterDirectory::at_bobs(&p, move || stepped.set_ms(stepped.now_ms() - 2));
     let report = restored.flush_outbox().await.unwrap();
-    assert!(homeserver.target.lock().unwrap().is_none());
+    assert!(directory.done());
     assert_eq!(device.now_ms(), deadline - 12 - 2 * MINUTE);
     assert!(report.done.is_empty() && report.unknown.is_empty());
     assert_eq!(
