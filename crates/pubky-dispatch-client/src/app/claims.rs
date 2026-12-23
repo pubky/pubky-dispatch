@@ -194,7 +194,8 @@ pub(crate) struct KeptClaim {
     unresolved_at_ms: Option<u64>,
     /// The deadline the app computes itself.
     own_deadline: ObligationDeadline,
-    /// Whether a read found the claim of this view gone once the service may have deleted it:
+    /// Whether a read found the claim of this view gone once the service may have deleted it.
+    /// An attempt the view shows open is orphaned from then on, and
     /// [`AppEvent::ClaimPinDiffers`] isn't raised again at each such read.
     #[serde(default)]
     deleted: bool,
@@ -342,7 +343,8 @@ pub struct ClaimDoubt {
     /// Attempts marked `unknown`.
     pub unknown: Vec<[u8; 16]>,
     /// Open attempts orphaned now: their owner isn't current, or `orphan_after` has passed,
-    /// or they came from a recovery upload.
+    /// or they came from a recovery upload, or a read found their claim deleted, so this
+    /// app doesn't know how they ended.
     pub orphaned: Vec<[u8; 16]>,
     /// The next `attempt` would be flagged `possibly_duplicate`.
     pub next_possibly_duplicate: bool,
@@ -1179,7 +1181,7 @@ impl App {
                         >= attempt
                             .opened_at
                             .saturating_add(attempt.orphan_after.saturating_mul(1000));
-                    if attempt.orphaned || aged || !current(&attempt.owner) {
+                    if attempt.orphaned || aged || kept.deleted || !current(&attempt.owner) {
                         doubt.orphaned.push(attempt.attempt_id);
                     }
                 }

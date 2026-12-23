@@ -7719,6 +7719,46 @@ async fn test_claims_missing_tells_a_pin_beside_a_deadline_set_later() {
 }
 
 #[tokio::test]
+async fn test_claims_open_missing_is_doubtful_whatever_its_orphan_after() {
+    // An attempt may be orphaned later than the service may delete its claim. Once the claim
+    // is found gone the attempt may have been carried out, and the service, which holds
+    // nothing of it, takes another one: only the doubt holds that back (Dispatch wire 6.8).
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let deadline = START + DAY_MS;
+    let long = 45 * DAY_MS / 1000;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, ATTEMPT, long, Some(deadline)),
+        vec![],
+        ObligationDeadline::NotKnown,
+    )
+    .await
+    .unwrap();
+    s.w.clock.set_ms(deadline + RECONCILIATION_MS);
+    // Still there: its owner has it, and nobody else may attempt.
+    app.read_claim(&CLAIM).await.unwrap().unwrap();
+    let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+    assert!(!doubt.doubtful(), "{doubt:?}");
+    s.w.dispatch.lock().shared.claims.remove(&CLAIM);
+    assert!(app.read_claim(&CLAIM).await.unwrap().is_none());
+    let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(doubt.orphaned, vec![ATTEMPT]);
+    assert!(doubt.doubtful());
+    assert_eq!(app.doubtful_claims().await.unwrap().len(), 1);
+    // Another attempt is taken, so the claim is there again and its attempt isn't orphaned.
+    let later = deadline + 60 * DAY_MS;
+    app.write_claim(
+        ClaimOp::attempt(CLAIM, 0, [7; 16], long, Some(later)),
+        vec![],
+        ObligationDeadline::At(later),
+    )
+    .await
+    .unwrap();
+    let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+    assert!(!doubt.doubtful(), "{doubt:?}");
+}
+
+#[tokio::test]
 async fn test_claims_finished_missing_counts_from_the_last_read_that_showed_it_open() {
     // An app that saw an attempt open, then the claim finished without its entries, knows the
     // last entry came no earlier than the read that still showed the attempt open (Dispatch
