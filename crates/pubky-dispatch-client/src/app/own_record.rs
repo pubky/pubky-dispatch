@@ -845,10 +845,14 @@ impl App {
     /// Whether the app's record waits for a renewed certificate, as last read: the record the
     /// Dispatch holds is under a renewal the app refused
     /// ([`RecordBaseCause::CertificateRefused`]), or the own `identity.json` lists one
-    /// ([`AppEvent::CertificateRefused`]). No record is signed or sent then, and a change of it
-    /// is refused with [`Refusal::NotNow`] until a renewal the protocols run with is taken: the
-    /// signer issues one, or the host registers the protocol the refusal names. While this is
-    /// `false`, a later read settles such a refusal.
+    /// ([`AppEvent::CertificateRefused`]). While it does, a change of the record is refused with
+    /// [`Refusal::NotNow`], and what ends it is a renewal the protocols run with: the signer
+    /// issues one, or the host registers the protocol the refusal names. Once the app took it,
+    /// the next [`App::receive`] settles the base, and this answers `true` until then.
+    ///
+    /// `false` says only that no refused renewal holds the record. A change can still be refused
+    /// for another cause, such as [`RecordBaseCause::EntryUnverified`] or
+    /// [`RecordBaseCause::OtherCertificate`].
     pub fn record_waits_for_renewal(&self) -> bool {
         self.base_unread_now() == Some(RecordBaseCause::CertificateRefused)
             || self.listing_refused()
