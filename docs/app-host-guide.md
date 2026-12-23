@@ -314,7 +314,7 @@ A claim coordinates attempts between apps. Use `read_claim`, `claim_evidence`, `
 
 ### When a batch has no final answer
 
-Keep the local batch ID returned in `AppError::Kept`. Look it up with `kept_batch`, or look up an attempt with `kept_attempt`. A read or write helps settle earlier batches. For a kept batch the client resends its signed body. Only the request authentication needs a new timestamp. A missing status means the client has no retained answer for that ID.
+Keep the local batch ID returned in `AppError::Kept`. Look it up with `kept_batch`, or look up an attempt with `kept_attempt`. A read or write helps settle earlier batches, and `send_kept_batches` sends them without a read or a try of any message. For a kept batch the client resends its signed body. Only the request authentication needs a new timestamp. A missing status means the client has no retained answer for that ID.
 
 | Case | What happened and what to do |
 |---|---|
