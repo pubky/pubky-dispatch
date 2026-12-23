@@ -2718,35 +2718,41 @@ async fn app_at_the_size_edge(
     }
     let base = layered(&mut app).await;
     let owners = base.duties[0].to.clone();
-    // The longest third duty event the backup restores with onto an empty store.
-    let restores = |len: usize| {
+    let third = |len: usize| {
         let mut backup = base.clone();
         backup.duties.push(crate::app::events::KeptDuty {
             to: owners.clone(),
             duty: padding_duty(w, len),
         });
-        let protocol = protocol.clone();
-        async move {
-            restore_on(
-                w,
-                protocol,
-                Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
-                &backup,
-            )
-            .await
-            .is_ok()
-        }
+        backup
     };
-    let (mut fits, mut over) = (0, 12 << 20);
-    assert!(restores(fits).await && !restores(over).await);
-    while over - fits > 1 {
-        let mid = fits + (over - fits) / 2;
-        if restores(mid).await {
-            fits = mid;
-        } else {
-            over = mid;
-        }
-    }
+    let set = crate::app::ProtocolSet::from(protocol.clone() as Arc<dyn Protocol>);
+    // The longest third duty event the backup restores with onto an empty store: what the
+    // restore's one commit leaves of a batch with an empty one, a byte of it for each byte.
+    let built = Box::pin(App::restore_commit(
+        w.env_on(Arc::new(MemoryStore::new())),
+        set,
+        World::config(),
+        &third(0),
+        crate::app::LayerCheck::Full,
+    ))
+    .await
+    .unwrap();
+    let crate::app::Restorable::Ready(_, tx, ..) = built else {
+        panic!("the rest doesn't fit")
+    };
+    let fits = usize::try_from(MAX_BATCH_BYTES - tx.size()).unwrap();
+    // The edge itself, by the restore: this length fits, one byte more doesn't.
+    let restore = async |len| {
+        let store = Arc::new(MemoryStore::new());
+        restore_on(w, protocol.clone(), store, &third(len)).await
+    };
+    restore(fits).await.unwrap();
+    let over = restore(fits + 1).await.map(|_| ());
+    assert!(
+        matches!(over, Err(AppError::Store(StoreError::TooLarge { .. }))),
+        "{over:?}"
+    );
     let mut tx = app.tx().unwrap();
     app.keep_duty(&mut tx, padding_duty(w, fits - slack))
         .unwrap();
