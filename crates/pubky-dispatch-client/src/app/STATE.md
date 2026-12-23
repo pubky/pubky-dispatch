@@ -383,6 +383,11 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   kept-only original intent's origin without changing that batch; an existing reconstructed
   copy is never promoted by a later queue. The inventory scans every retained producer,
   not the latest message-status index, and uses dispatch's hold and protocol decisions.
+- **A call checks the retained copies it is about.** One about a message looks up its `out/`,
+  `sent/` and `opq/` copies by `msg_id`; one about what the app still has to send checks every
+  `out/` and `opq/` copy, each with its `sent/` copy. Each copy's signature is checked, and
+  copies that disagree are refused. A load and a backup check every copy, and a restore checks
+  those it takes, so damage to another message's `sent/` copy shows there.
 - **A protocol batch can mark its first local keep.** `OpBatch::keep_id_at` stores the stable 16-byte ID under its own local key in the transaction that first records `opq/`. Ordinary retries keep that ID. A batch resealed after a definitive stale-epoch refusal replaces its earlier marker in the new batch’s first commit. The protocol can delete its marker with the applied batch’s local writes. Its backup layer determines which outstanding markers survive a restore.
 - **A backup doesn't carry `opq/`, `sent/` or `sentt/`.** A kept batch's messages go into
   the outbox only with the batch's answer, so a restored app neither sends the batch nor
