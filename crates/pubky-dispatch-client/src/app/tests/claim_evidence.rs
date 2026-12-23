@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, MAX_CLAIM_AGE_MS, RECONCILIATION_MS};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::ops::SignedOp;
 use pubky_dispatch_core::records::{DAY_MS, Inbox};
@@ -21,7 +22,7 @@ use crate::app::{
     Alarm, AppBackup, AppError, AppEvent, ClaimDoubt, ClaimLookup, ClaimOp, ObligationDeadline,
 };
 use crate::store::{WriteBatch, client_namespace};
-use crate::testing::DISPATCH_ORIGIN as ORIGIN;
+use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault};
 
 /// Another attempt than [`ATTEMPT`].
 const ANOTHER: [u8; 16] = [8; 16];
@@ -615,6 +616,144 @@ async fn test_claim_evidence_of_a_lost_attempt_ends_when_the_claim_settles() {
             assert_eq!(app.doubtful_claims().await.unwrap(), [], "{case}");
         }
     }
+}
+
+/// An attempt the lost service showed failed by another app than its owner may have been
+/// carried out. So the next one is possibly a duplicate, also where the next service starts the
+/// claim anew without it, and after another loss, until the claim is settled.
+#[tokio::test]
+async fn test_claim_evidence_failed_by_another_app_stays_in_doubt_after_a_loss() {
+    let (w, router, mut app, phone) = seen(Wrote::Open).await;
+    w.dispatch.fail_attempt(CLAIM, ATTEMPT, app.app_id());
+    app.read_claim(&CLAIM).await.unwrap().unwrap();
+    let doubtful = ClaimDoubt {
+        next_possibly_duplicate: true,
+        ..ClaimDoubt::default()
+    };
+    let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(doubt, doubtful);
+
+    let next = lose(&w, &router, &phone);
+    follow(&mut app).await;
+    write(&w, &next, &phone, ANOTHER, Wrote::Failed);
+    for again in [false, true] {
+        if again {
+            let third = lose_again(&w, &router, &phone);
+            app.refresh_identity().await.unwrap();
+            app.follow_provider().await.unwrap();
+            // Without what the app's upload brought, which it hasn't seen here.
+            forget(&third);
+            write(&w, &third, &phone, [9; 16], Wrote::Failed);
+        }
+        let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert!(read.view.attempt(&ATTEMPT).is_none());
+        assert!(!read.view.next_possibly_duplicate);
+        let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+        assert_eq!((held.view, held.keep_until_ms), (read.view, None));
+        let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(doubt, doubtful, "after another loss: {again}");
+    }
+    w.clock.advance_ms(MAX_CLAIM_AGE_MS + DAY_MS);
+    app.read_claim(&[99; 32]).await.unwrap();
+    assert_eq!(app.prune_claim_evidence().await.unwrap(), 0);
+    let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(doubt, doubtful);
+}
+
+/// A claim in doubt only for an attempt of a lost service is read again after a stub, also past
+/// the time the next one may delete it: settled there since, it is in doubt no more.
+#[tokio::test]
+async fn test_claim_evidence_with_a_lost_attempt_is_read_again_past_its_window() {
+    let (w, router, mut app, phone) = seen(Wrote::Open).await;
+    let next = lose(&w, &router, &phone);
+    follow(&mut app).await;
+    write(&w, &next, &phone, ANOTHER, Wrote::Failed);
+    app.receive(None).await.unwrap();
+    w.clock.set_ms(DEADLINE + RECONCILIATION_MS + DAY_MS);
+    forget(&next);
+    let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(doubt, doubt_after(Wrote::Open));
+    write_pinned(&w, &next, &phone, [9; 16], Wrote::Done, None);
+    app.receive(None).await.unwrap();
+    let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(held.view.status, ClaimStatus::Settled);
+    let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
+    assert_eq!(doubt, ClaimDoubt::default());
+}
+
+/// The next service's steps start anew, and its entries leave those of the lost one as they
+/// are: an upload that failed still brings them when it is made again, and so does the one
+/// after another loss. An entry also kept in a row without the generation changes nothing.
+#[tokio::test]
+async fn test_claim_evidence_of_a_lost_service_is_uploaded_after_a_claim_started_anew() {
+    for twice in [false, true] {
+        let (w, router, mut app, phone) = seen(Wrote::Open).await;
+        // The phone's certificate, for the upload.
+        app.receive(None).await.unwrap();
+        if twice {
+            let ns = client_namespace(&app.app_id());
+            let mut batch = WriteBatch::new();
+            for (key, value) in w.store.scan(&ns, b"clent/", None, 10).unwrap() {
+                let key = String::from_utf8(key).unwrap();
+                let parts: Vec<&str> = key.split('/').collect();
+                let [prefix, claim, _, step] = parts[..] else {
+                    panic!("{key}")
+                };
+                let former = format!("{prefix}/{claim}/{step}");
+                batch.put(&ns, former.into_bytes(), value).unwrap();
+            }
+            w.store.commit(batch).unwrap();
+        }
+        let next = lose(&w, &router, &phone);
+        next.fail_next(Fault::Error {
+            path: "recovery/upload".into(),
+            code: ErrorCode::Unavailable,
+            current: json!({}),
+        });
+        write(&w, &next, &phone, ANOTHER, Wrote::Open);
+        app.refresh_identity().await.unwrap();
+        app.receive(None).await.unwrap_err();
+        let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert!(read.view.attempt(&ATTEMPT).is_none());
+
+        for again in [false, true] {
+            if again {
+                lose_again(&w, &router, &phone);
+            }
+            follow(&mut app).await;
+            let read = app.read_claim(&CLAIM).await.unwrap().unwrap();
+            let mut attempts: Vec<_> = read.view.attempts.iter().map(|a| a.attempt_id).collect();
+            attempts.sort();
+            let case = format!("twice: {twice}, after another loss: {again}");
+            assert_eq!(attempts, [ATTEMPT, ANOTHER], "{case}");
+            assert!(read.view.divergent, "{case}");
+        }
+    }
+}
+
+/// The app's own entry from before a key change, at which a claim keeps its steps, is still the
+/// outcome of the same call made again.
+#[tokio::test]
+async fn test_claim_evidence_own_entry_is_found_after_a_key_change() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
+    let mut app = join_on(&w, &router, store, w.protocol.clone(), &Permission::ALL).await;
+    let own = ObligationDeadline::NoDeadline;
+    let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
+    app.write_claim(attempt, vec![], own).await.unwrap();
+    let failed = ClaimOp::failed(CLAIM, 1, ATTEMPT);
+    app.write_claim(failed, vec![], own).await.unwrap();
+
+    let service = w.dispatch.change_key_into(next_key().to_bytes());
+    router.add(ORIGIN, &service);
+    let inbox = Inbox::new(ORIGIN, service.service_key());
+    publish_at(&w, &service, inbox, 2, None);
+    follow(&mut app).await;
+    assert_eq!(app.cursor().generation, 2);
+    let written = app.write_claim(failed, vec![], own).await.unwrap();
+    assert!(written.repeated);
+    assert_eq!(written.proof.envelope().generation, 1);
 }
 
 /// Two entries of one claim in one commit: the second builds on what the first left.

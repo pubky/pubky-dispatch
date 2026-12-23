@@ -12,7 +12,8 @@
 //! - The app keeps, per claim key, the newest claim view and the proof that shows it
 //!   SETTLED, with the deadline it computes itself for the obligation, as evidence until
 //!   the later of the bounds of Dispatch wire 6.8 "Pinned deadline and evidence" has passed
-//!   (`claim/<claim_key>`), and the signed entries it saw (`clent/<claim_key>/<step>`).
+//!   (`claim/<claim_key>`), and the signed entries it saw
+//!   (`clent/<claim_key>/<generation>/<step>`).
 //!   Entries in the feed update both. A Dispatch that shows nothing for a claim the app holds
 //!   evidence of, before the service may delete it, has rolled back (Dispatch spec 6.3),
 //!   unless the app took a provider loss since it last saw the claim (`clloss`,
@@ -82,8 +83,16 @@ fn seen_key(claim_key: &[u8; 32]) -> String {
     format!("{SEEN_PREFIX}{}", b64(claim_key))
 }
 
-fn entry_key(claim_key: &[u8; 32], step: u64) -> String {
-    format!("{ENTRY_PREFIX}{}/{}", b64(claim_key), key::num(step))
+/// The entries the app keeps of a claim.
+fn entries_prefix(claim_key: &[u8; 32]) -> String {
+    format!("{ENTRY_PREFIX}{}/", b64(claim_key))
+}
+
+/// An entry by its step at the service of `generation`, whose proof it carries: the steps
+/// start anew after a provider loss, and the lost service's entries are still evidence.
+fn entry_key(claim_key: &[u8; 32], generation: u64, step: u64) -> String {
+    let prefix = entries_prefix(claim_key);
+    format!("{prefix}{}/{}", key::num(generation), key::num(step))
 }
 
 /// The deadline the app computes itself for an obligation, which decides with the claim's
@@ -331,6 +340,11 @@ impl KeptClaim {
             };
             if !settled && let Some(held) = &held {
                 loss.seen.attempts.extend(LostAttempt::left_by(held));
+                loss.seen.possibly_duplicate |= held.attempts.iter().any(|a| {
+                    a.outcome == Outcome::Failed
+                        && a.resolved_by.is_some_and(|by| by != a.owner)
+                        && view.attempt(&a.attempt_id).is_none()
+                });
             }
         }
         if self.shown.hold(view)
@@ -375,6 +389,10 @@ struct SeenAt {
     view: u64,
     /// The attempts a lost service left open or `unknown` that the kept view doesn't show.
     attempts: Vec<LostAttempt>,
+    /// Whether a lost service showed an attempt, which the view that replaced its own didn't,
+    /// `failed` by an app other than its owner: the next one is possibly a duplicate (Dispatch
+    /// wire 6.8).
+    possibly_duplicate: bool,
     /// What a service since the loss showed of the claim while the kept view is the lost one's
     /// SETTLED one, which stays. That service must hold the claim as it showed it here.
     beside: Option<Shown>,
@@ -424,11 +442,12 @@ impl SinceLoss {
     /// Whether an attempt of a lost service still counts beside the kept `view`, which doesn't
     /// show it: not once the claim is SETTLED.
     fn unresolved(&self, view: &ClaimView) -> bool {
-        view.status != ClaimStatus::Settled && !self.seen.attempts.is_empty()
+        view.status != ClaimStatus::Settled
+            && (self.seen.possibly_duplicate || !self.seen.attempts.is_empty())
     }
 }
 
-/// `clent/<claim_key>/<step>`: a signed entry and its proof, as evidence for uploads.
+/// `clent/<claim_key>/<generation>/<step>`: a signed entry and its proof, as evidence for uploads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct KeptEntry {
     op: SignedDoc,
@@ -692,6 +711,22 @@ impl App {
         Ok(Some(loss))
     }
 
+    /// Whether a claim the app holds is [`followed`], or has an attempt of a lost service that
+    /// still counts, which a view of a SETTLED one ends.
+    async fn follows(&self, rest: &str, kept: &KeptClaim, now: u64) -> Result<bool, AppError> {
+        if followed(kept, now) {
+            return Ok(true);
+        }
+        let view = kept.view()?;
+        if view.status == ClaimStatus::Settled {
+            return Ok(false);
+        }
+        let claim_key = unb64_array::<32>(rest)
+            .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+        let loss = self.since_loss(&claim_key, None).await?;
+        Ok(loss.is_some_and(|loss| loss.unresolved(&view)))
+    }
+
     /// Write what the app keeps of a claim, and where it saw it.
     fn put_claim(
         tx: &mut Tx,
@@ -855,37 +890,31 @@ impl App {
         {
             return Ok(None);
         }
-        let Some(kept) = self
-            .reader()
-            .get::<KeptEntry>(&entry_key(&entry.claim_key, entry.expected_step))
-            .await?
-        else {
-            return Ok(None);
-        };
         let me = self.state.meta.app_id;
         let identity = self.state.meta.identity;
-        let Ok(op) = SignedOp::verify(
-            &kept.op,
-            &self.state.keys.signing_public(),
-            &identity,
-            Some(&me),
-        ) else {
+        let signing = self.state.keys.signing_public();
+        // Of any generation, the newest first: a claim keeps its entries and steps through a move
+        // or a key change. The same attempt: an own entry under another attempt ID, another
+        // device's or an effect's, is not this call's to carry out (Dispatch spec 3.1 "Several
+        // devices").
+        let entries = self
+            .reader()
+            .scan::<KeptEntry>(&entries_prefix(&entry.claim_key))
+            .await?;
+        let own = entries.into_iter().rev().find_map(|(_, kept)| {
+            let op = SignedOp::verify(&kept.op, &signing, &identity, Some(&me)).ok()?;
+            let OpKind::Claim(fields) = &op.body().kind else {
+                return None;
+            };
+            let held = fields.check().ok()?;
+            let same = held.claim_key == entry.claim_key
+                && held.expected_step == entry.expected_step
+                && held.attempt_id == entry.attempt_id;
+            same.then_some((kept, op, held))
+        });
+        let Some((kept, op, held)) = own else {
             return Ok(None);
         };
-        let Some(held) = (match &op.body().kind {
-            OpKind::Claim(fields) => fields.check().ok(),
-            _ => None,
-        }) else {
-            return Ok(None);
-        };
-        // The same attempt: an own entry under another attempt ID, another device's or an
-        // effect's, is not this call's to carry out (Dispatch spec 3.1 "Several devices").
-        if held.claim_key != entry.claim_key
-            || held.expected_step != entry.expected_step
-            || held.attempt_id != entry.attempt_id
-        {
-            return Ok(None);
-        }
         let Some(service_key) = self.service_key_of(op.body().generation).await? else {
             return Ok(None);
         };
@@ -1042,8 +1071,10 @@ impl App {
             shown.note_read(&read, self.service_now());
         }
         for (entry, item) in read.entries.iter().zip(&answer.entries) {
+            // Read before, by the checks of the answer.
+            let proof = TransitionProof::peek(&item.proof)?;
             tx.put(
-                &entry_key(claim_key, entry.step),
+                &entry_key(claim_key, proof.envelope().generation, entry.step),
                 &KeptEntry {
                     op: item.op.clone(),
                     proof: item.proof.clone(),
@@ -1051,9 +1082,7 @@ impl App {
                 },
             )?;
             self.note_entry_writer(&item.op, &mut tx).await?;
-            let state = TransitionProof::peek(&item.proof)
-                .ok()
-                .and_then(|p| ClaimView::from_value(&p.body().state).ok());
+            let state = ClaimView::from_value(&proof.body().state).ok();
             if state.is_some_and(|s| s.status == ClaimStatus::Settled) {
                 kept.settled_proof = Some(item.proof.clone());
             }
@@ -1104,7 +1133,7 @@ impl App {
             let at = self.now();
             let mut tx = self.tx()?;
             for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
-                if !marked.contains(&rest) && followed(&kept, now) {
+                if !marked.contains(&rest) && self.follows(&rest, &kept, now).await? {
                     tx.put(&format!("{REREAD_PREFIX}{rest}"), &at)?;
                 }
             }
@@ -1367,7 +1396,7 @@ impl App {
                     }
                     tx.delete(&seen_key(&claim_key))?;
                     tx.delete(&claim_key_of(&claim_key))?;
-                    tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(&claim_key)))?;
+                    tx.delete_prefix(&entries_prefix(&claim_key))?;
                     tx.delete(&reread_key(&claim_key))?;
                     dropped = dropped.saturating_add(1);
                 }
@@ -1403,12 +1432,14 @@ impl App {
         // upload (Dispatch spec 12.6 step 3), until the claim is SETTLED.
         let loss = self.since_loss(claim_key, None).await?;
         let lost = loss.as_ref().is_some_and(SinceLoss::view_lost);
-        let left = loss.filter(|loss| loss.unresolved(&view));
-        for attempt in left.into_iter().flat_map(|loss| loss.seen.attempts) {
-            if attempt.unknown {
-                doubt.unknown.push(attempt.attempt_id);
-            } else {
-                doubt.orphaned.push(attempt.attempt_id);
+        if let Some(loss) = loss.filter(|loss| loss.unresolved(&view)) {
+            doubt.next_possibly_duplicate |= loss.seen.possibly_duplicate;
+            for attempt in loss.seen.attempts {
+                if attempt.unknown {
+                    doubt.unknown.push(attempt.attempt_id);
+                } else {
+                    doubt.orphaned.push(attempt.attempt_id);
+                }
             }
         }
         for attempt in &view.attempts {
@@ -1431,7 +1462,7 @@ impl App {
                 _ => {}
             }
         }
-        let prefix = format!("{ENTRY_PREFIX}{}/", b64(claim_key));
+        let prefix = entries_prefix(claim_key);
         for (_, entry) in self.reader().scan::<KeptEntry>(&prefix).await? {
             let (Ok(op), Ok(proof)) = (
                 SignedOp::peek(&entry.op),
@@ -1620,7 +1651,7 @@ impl App {
         }
         Self::put_claim(tx, &claim_key, &kept, loss.as_ref())?;
         tx.put(
-            &entry_key(&claim_key, entry.expected_step),
+            &entry_key(&claim_key, proof.envelope().generation, entry.expected_step),
             &KeptEntry {
                 op: op.clone(),
                 proof: proof.signed().clone(),
