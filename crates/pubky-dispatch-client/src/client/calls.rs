@@ -646,17 +646,16 @@ impl DispatchClient {
     }
 
     /// The service must attach its signed head for an authenticated own app (Dispatch wire 7.1).
-    /// With the parts of the app's own entry, `cert` being the certificate it presents, when
-    /// that entry doesn't verify.
+    /// With the app's own entry, `cert` being the certificate it presents.
     pub(crate) async fn own_directory(&self, cert: &AppCert) -> Result<OwnDirectory, ClientError> {
         let checked = self.directory_answer(None).await?;
         let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.10: a directory")?;
-        let (directory, unverified) =
+        let (directory, entry) =
             Directory::read(Obj::of(&value, what)?, &self.account(), Some(cert))?;
         Ok(OwnDirectory {
             directory,
             head: own_head(checked.head, "a directory")?,
-            unverified,
+            entry: Box::new(entry),
         })
     }
 

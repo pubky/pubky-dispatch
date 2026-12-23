@@ -579,56 +579,24 @@ impl App {
         // builds on only when it has work on that record (`App::own_record_work_due`):
         // otherwise its feed takes other devices' records in order, and the first
         // operation on the record reads it (`App::read_base_after_load`).
-        if self.load_read_due() && !self.restore_base_unsettled() && self.own_record_work_due() {
-            match Box::pin(self.read_base_after_load()).await {
-                Ok(()) => {}
-                Err(AppError::Refused(super::Refusal::NotNow(_)))
-                    if self.not_current_here().is_some() =>
-                {
-                    if let Some(stop) = self.not_current_here() {
-                        self.push_once(stop);
-                    }
-                    return Ok(ReceiveReport {
-                        stopped: true,
-                        cursor: self.cursor(),
-                        ..ReceiveReport::default()
-                    });
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if self.restore_base_unsettled()
-            || self
-                .state
-                .restore
-                .as_ref()
-                .is_some_and(|restore| !restore.key_checked)
-        {
-            use super::renewal::Listed;
-            let shown = self.take_listed_cert().await?;
-            if matches!(shown, Listed::Key(_) | Listed::NoEntry) {
-                // That was this read's look for a listed renewal: none again just after.
-                let listed = self.state.own_doc.listed_cert(&self.state.meta.app_id);
-                if listed.is_some_and(|listed| listed != self.state.cert.hash()) {
-                    self.renewal_looked_ms = Some(self.now());
-                }
-            }
-            match shown {
-                Listed::Key(current) => self.check_key_after_restore(current.as_ref()).await?,
-                Listed::NoEntry => self.check_key_after_restore(None).await?,
-                // Read again at this read's end (`App::go_on_from_held_record`).
-                Listed::Unverified(_) => {}
+        if self.restore_base_unsettled() || (self.load_read_due() && self.own_record_work_due()) {
+            // An entry that doesn't verify is read again at this read's end
+            // (`App::go_on_from_held_record`).
+            if let super::renewal::Listed::NotCurrentHere = self.take_listed_cert().await? {
                 // A newer own document the directory brought: the next read follows it.
-                Listed::NotCurrentHere => {
-                    if let Some(stop) = self.not_current_here() {
-                        self.push_once(stop);
-                    }
-                    return Ok(ReceiveReport {
-                        stopped: true,
-                        cursor: self.cursor(),
-                        ..ReceiveReport::default()
-                    });
+                if let Some(stop) = self.not_current_here() {
+                    self.push_once(stop);
                 }
+                return Ok(ReceiveReport {
+                    stopped: true,
+                    cursor: self.cursor(),
+                    ..ReceiveReport::default()
+                });
+            }
+            // That was this read's look for a listed renewal: none again just after.
+            let listed = self.state.own_doc.listed_cert(&self.state.meta.app_id);
+            if listed.is_some_and(|listed| listed != self.state.cert.hash()) {
+                self.renewal_looked_ms = Some(self.now());
             }
         }
         self.register_restore_key().await?;

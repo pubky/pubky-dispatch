@@ -710,8 +710,8 @@ pub(crate) struct RestoreState {
 /// reads, loads or answers without an entry show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UnreadEntry {
-    /// The number of the app's newest receive key when the entry was first met.
-    pub(crate) key_n: Option<u64>,
+    /// The kid of the app's newest receive key when the entry was first met.
+    pub(crate) kid: Option<[u8; 8]>,
     /// Whether a second read found it so too and the app went on from the record it holds
     /// ([`super::App::go_on_from_held_record`]).
     pub(crate) went_on: bool,

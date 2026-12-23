@@ -1363,7 +1363,7 @@ pub enum RecordBaseCause {
     /// key record (Dispatch spec 8.1). The app reads it again at the end of that read's feed.
     /// If it still doesn't verify, the app goes on without it: it signs the record it holds
     /// again, later, and registers a fresh receive key in place of a key record that doesn't
-    /// verify (Dispatch spec 4.2, 12.4). It does so once, until a read shows an entry that
+    /// verify, each part by itself (Dispatch spec 4.2, 12.4). It does so once, until a read shows an entry that
     /// verifies. An address that a newer build of the app withdrew in a record this one
     /// can't read can come back with it.
     EntryUnverified,

@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 use super::events::{AppEvent, RecordBaseCause};
 use super::next_body::NextBody;
 use super::record_members::{PendingPolicy, RecordEdits};
-use super::state::{PendingRecord, Tx, UnreadEntry, key};
+use super::state::{PendingRecord, Rotation, Tx, UnreadEntry, key};
 use super::{App, AppError, Refusal};
 use crate::client::Batch;
 use crate::error::TransportError;
@@ -800,18 +800,10 @@ impl App {
     /// [`Refusal::NotNow`] until then, naming the cause and what goes on from it: the
     /// caller submits the change, or publishes, again after it.
     pub(super) fn record_base_known(&self) -> Result<(), AppError> {
-        if self.state.base_unread.is_some() {
-            return match self.base_unread_now() {
-                None => Ok(()),
-                Some(cause) => Err(Refusal::NotNow(base_unread_text(cause).into()).into()),
-            };
+        if let Some(cause) = self.base_unread_now() {
+            return Err(Refusal::NotNow(base_unread_text(cause).into()).into());
         }
-        if self
-            .state
-            .restore
-            .as_ref()
-            .is_some_and(|restore| !restore.key_checked)
-        {
+        if self.restore_read_due() {
             return Err(Refusal::NotNow(
                 "the app's record published since the restore isn't read yet: read (receive), \
                  then submit the change or publish again"
@@ -883,15 +875,14 @@ impl App {
         Ok(())
     }
 
-    /// Before the first operation on the app's record after a load, and at a read with work
-    /// on that record ([`App::own_record_work_due`]), resolve the base the next record builds
-    /// on (Dispatch spec 4.2, "The base after a
-    /// load"): read the app's own entry at the Dispatch once and take the answer as after a
-    /// restore ([`App::take_listed_cert`]). A later record under the certificate presented
-    /// becomes the base; a record kept from an earlier run that the answer shows the
-    /// Dispatch went past is dropped, its changes held aside for their owners
-    /// ([`App::take_published_base`]); a cause the answer leaves holds the record as after a
-    /// restore, with the restore's own way out. The base is resolved once the answer is
+    /// Before the first operation on the app's record after a load, resolve the base the next
+    /// record builds on, as a read with work on that record does ([`App::own_record_work_due`];
+    /// Dispatch spec 4.2, "The base after a load"): read the app's own entry at the Dispatch
+    /// once and take the answer as after a restore ([`App::take_listed_cert`]). A later record
+    /// under the certificate presented becomes the base; a record kept from an earlier run that
+    /// the answer shows the Dispatch went past is dropped, its changes held aside for their
+    /// owners ([`App::take_published_base`]); a cause the answer leaves holds the record as
+    /// after a restore, with the restore's own way out. The base is resolved once the answer is
     /// taken, cause or not. After a restore whose first read is still to come, its own rule
     /// holds instead ([`App::record_base_known`]).
     ///
@@ -992,16 +983,18 @@ impl App {
     }
 
     /// While a read left the base unread for an entry that doesn't verify, read the entry a
-    /// second time and, if it still doesn't, go on without it (Dispatch spec 4.2, 12.4): the
-    /// record this installation holds is signed again with a later `updated_at`, to replace
-    /// it, and a receive key record that doesn't verify is replaced by a fresh key. The app
-    /// does this once, until a read shows an entry that verifies: a service whose directory
-    /// stays bad gets one record and one registration, not one a read.
+    /// second time and, if it still doesn't, go on without it (Dispatch spec 4.2, 12.4): each
+    /// part that doesn't verify is replaced by itself, a receive key record by a fresh key,
+    /// the record by the one this installation holds, signed again with a later `updated_at`.
+    /// The app does this once, until a read shows an entry that verifies: a service whose
+    /// directory stays bad gets one record and one registration, not one a read.
     ///
     /// Nothing the app could have read is written over: a read calls it at the end of its
-    /// feed, whose later records of the app it took on the way, a record that verifies in
-    /// the entry is taken and not signed over, and an app that publishes its record takes a
-    /// later Homeserver copy first ([`App::take_published_copy`]). A call that fails decides
+    /// feed, whose later records of the app it took on the way, a part that verifies in the
+    /// entry is taken, and an app that publishes its record takes a later Homeserver copy
+    /// first ([`App::take_published_copy`]). A registration that comes before the feed calls
+    /// it there: at the next service after a move or a loss, and for a restore whose key
+    /// waits for its record ([`App::take_listed_cert_ahead`]). A call that fails decides
     /// nothing, and the next read tries again.
     ///
     /// The caller delivers the record kept. Returns whether the app is still current at the
@@ -1017,34 +1010,40 @@ impl App {
         if self.base_unread_now() != unverified {
             return Ok(true);
         }
-        let shown = match self.take_listed_cert().await? {
-            Listed::NotCurrentHere => return Ok(false),
-            Listed::Key(current) => {
-                self.check_key_after_restore(current.as_ref()).await?;
-                return Ok(true);
-            }
-            Listed::NoEntry => {
-                self.check_key_after_restore(None).await?;
-                return Ok(true);
-            }
-            Listed::Unverified(shown) => shown,
+        let Listed::Entry(shown) = self.take_listed_cert().await? else {
+            return Ok(false);
         };
-        if let Some(key) = &shown.receive_key {
+        if let Some(key) = shown.receive_key.verified() {
             self.judge_directory_key(key).await?;
         }
-        // Its record, when that verifies, is the base now, unless its certificate holds it.
-        if self.base_unread_now() != unverified
-            || (shown.record.is_none() && !self.take_published_copy().await?)
-            || self.listing_refused()
+        let still_unverified = self.base_unread_now() == unverified;
+        let Some(entry) = self.state.unread_entry.filter(|_| still_unverified) else {
+            return Ok(true);
+        };
+        // The fresh key waits for neither the record nor the Homeserver. None is due when the
+        // app made a newer key since it first met the entry, as a restore does before its
+        // feed.
+        if shown.receive_key.is_unreadable()
+            && self.current_kid() == entry.kid
+            && !self.state.rotation.due_now
         {
+            let rotation = Rotation {
+                due_now: true,
+                ..self.state.rotation
+            };
+            let mut tx = self.tx()?;
+            tx.put(key::ROTATION, &rotation)?;
+            self.commit(tx).await?;
+            self.state.rotation = rotation;
+        }
+        // Its record, when that verifies, is the base by now.
+        let unread = shown.record.is_unreadable();
+        if (unread && !self.take_published_copy().await?) || self.listing_refused() {
             return Ok(true);
         }
-        let record = match shown.record {
-            Some(_) => None,
-            None => self.sign_held_again().await?,
-        };
-        let Some(entry) = self.state.unread_entry else {
-            return Ok(true);
+        let record = match unread {
+            true => self.sign_held_again().await?,
+            false => None,
         };
         let mut tx = self.tx()?;
         let entry = UnreadEntry {
@@ -1056,14 +1055,8 @@ impl App {
             Some(record) => Some(self.stage_own_record(record, &mut tx)?),
             None => None,
         };
-        // Not when the app registered a newer key since it first met the entry, as a restore
-        // does before its feed.
-        let mut rotation = self.state.rotation;
-        rotation.due_now |= shown.key_unread && self.current_n() == entry.key_n;
-        tx.put(key::ROTATION, &rotation)?;
         self.commit(tx).await?;
         self.state.unread_entry = Some(entry);
-        self.state.rotation = rotation;
         if let Some(record) = record {
             self.state.record = record.signed().clone();
             self.state.pending_record = pending;
@@ -1088,8 +1081,8 @@ impl App {
 
     /// Take the record an app that publishes has on its Homeserver as the base, when it is
     /// later than the one held (Dispatch spec 4.2). Returns whether the record held is now
-    /// at least as late: not when the copy can't be read now, or is a later one the app
-    /// can't take, and then nothing is signed over it.
+    /// at least as late: not when the copy can't be read now, or is another one the app can't
+    /// take, later or signed at the same time, and then nothing is signed over it.
     async fn take_published_copy(&mut self) -> Result<bool, AppError> {
         if !self.config.publishes_record {
             return Ok(true);
@@ -1110,7 +1103,7 @@ impl App {
         };
         self.take_published_record(&copy).await?;
         let held = AppRecord::verify(&self.state.record, &identity)?;
-        Ok(copy.updated_at() <= held.updated_at())
+        Ok(copy.updated_at() < held.updated_at() || copy.signed() == held.signed())
     }
 
     /// `record`, signed by the app, as the Dispatch and its readers read it.

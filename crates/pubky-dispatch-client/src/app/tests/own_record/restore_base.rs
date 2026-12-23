@@ -5,6 +5,7 @@
 use super::*;
 use crate::app::RecordBaseCause;
 use crate::app::state::key;
+use crate::client::answers::{EntryPart, OwnEntry};
 use pubky_dispatch_core::records::AppCert;
 
 pub(super) fn not_now(result: Result<impl std::fmt::Debug, AppError>, part: &str) {
@@ -128,7 +129,7 @@ async fn test_own_record_restore_under_a_refused_renewal_leaves_the_base_unread(
 
 /// The signer stores a renewal of the app to `scopes` and lists it in place of the one
 /// listed; returns it.
-fn renew_listed_to(w: &World, id: [u8; 16], scopes: &[&str]) -> AppCert {
+pub(super) fn renew_listed_to(w: &World, id: [u8; 16], scopes: &[&str]) -> AppCert {
     let renewed = cert_for(&w.alice, &app_keys("wallet"), w.clock.now_ms(), scopes);
     w.dispatch
         .signer_batch(vec![OpKind::CertPut {
@@ -628,14 +629,17 @@ async fn test_own_record_restored_base_rows_make_nothing_pending_that_cannot_go(
                 let taken_from_shown = shown_cert.is_some_and(|s| {
                     s.hash() == listed.hash() && listed.hash() != c.p.hash() && !refuses(listed)
                 });
-                let cause = base_cause(
-                    &c.p,
-                    shown.as_ref(),
-                    !matches!(show, Shows::Unverified),
-                    refuses,
-                );
+                let entry = OwnEntry {
+                    record: match (&shown, show) {
+                        (Some(shown), _) => EntryPart::Verified(shown.clone()),
+                        (None, Shows::Unverified) => EntryPart::Unreadable,
+                        (None, _) => EntryPart::Missing,
+                    },
+                    ..OwnEntry::default()
+                };
+                let cause = base_cause(&c.p, &entry, refuses);
                 if taken_from_shown {
-                    let after = base_cause(listed, shown.as_ref(), true, refuses);
+                    let after = base_cause(listed, &entry, refuses);
                     assert_eq!(after, None, "{row}: taken from the record shown");
                     continue;
                 }
@@ -659,7 +663,7 @@ async fn test_own_record_restored_base_rows_make_nothing_pending_that_cannot_go(
                 assert_eq!(built, expected_built, "{row}: built over the record shown");
                 if built {
                     // P becomes L: the next unchanged read settles none, so it goes.
-                    let next = base_cause(listed, Some(shown), true, refuses);
+                    let next = base_cause(listed, &entry, refuses);
                     assert_eq!(next, None, "{row}: the record built can go");
                 }
             }
@@ -788,18 +792,10 @@ async fn test_restore_takes_the_number_of_a_named_record_that_does_not_verify() 
         unverifiable_entry(&w, id);
         let mut restored = restored_publishing(&w, &backup).await;
         let position = restored.cursor();
-        let other = other_keys_cert(&w, &["sample-a"]);
-        let key = pubky_dispatch_core::keys::ReceiveKey::generate(named).unwrap();
-        let record = pubky_dispatch_core::records::ReceiveKeyRecord::sign(
-            &app_keys("wallet"),
-            &other,
-            pubky_dispatch_core::records::ReceiveKeyBody::new(&other, &key),
-        )
-        .unwrap();
         w.dispatch.fail_next(crate::testing::Fault::Error {
             path: "ops".into(),
             code: ErrorCode::Conflict,
-            current: json!({ "receive_key": record.signed() }),
+            current: unverified_number(&w, named, true),
         });
         let read = restored.receive(None).await;
         assert_eq!(read.is_ok(), registered, "{named}: {read:?}");

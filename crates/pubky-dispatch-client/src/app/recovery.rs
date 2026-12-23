@@ -60,7 +60,7 @@ use super::state::{Cursor, HeldKey, KnownKid, RestoreState, key};
 use super::writer_certs::WriterCertCache;
 use super::{App, KeptOp, SharedEvidence};
 use crate::client::Batch;
-use crate::client::answers::{FeedItem, FeedQuery, RecoveryUpload, UploadedOp};
+use crate::client::answers::{EntryPart, FeedItem, FeedQuery, RecoveryUpload, UploadedOp};
 use crate::error::{ClientError, StoreError};
 
 /// How long after a declared loss an attempt at the old service may be dated, by that
@@ -924,14 +924,19 @@ impl App {
                 })) => current,
                 Err(error) => return Err(error),
             };
-            let named = self.conflict_receive_key(&current).await?;
-            let named = named.ok_or_else(Self::no_key_named)?;
-            if ours.as_ref() == Some(named.signed()) {
-                let refused = current.get("record").is_some();
-                break (Vec::new(), (!refused).then_some(carried), true);
+            match self.conflict_receive_key(&current).await? {
+                EntryPart::Verified(named) => {
+                    if ours.as_ref() == Some(named.signed()) {
+                        let refused = current.get("record").is_some();
+                        break (Vec::new(), (!refused).then_some(carried), true);
+                    }
+                    self.registered_elsewhere(loss.key_n, &named).await?;
+                    loss.key_n = named.n();
+                }
+                // As another device's key: the record goes alone.
+                EntryPart::Unreadable => self.end_registration(loss.key_n).await?,
+                EntryPart::Missing => return Err(Self::no_key_named()),
             }
-            self.registered_elsewhere(loss.key_n, &named).await?;
-            loss.key_n = named.n();
             let record = self.sign_ops(
                 vec![(
                     Vec::<Condition>::new(),
@@ -955,6 +960,8 @@ impl App {
                 .get(1)
                 .map(|proof| (proof.envelope().seq, proof.envelope().server_time));
             self.note_registered(loss.key_n, at, &mut tx)?;
+            // The one any rotation was due for.
+            self.rotation_done(&mut tx)?;
         }
         loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
         loss.batch.clear();

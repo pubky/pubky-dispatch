@@ -10862,7 +10862,7 @@ async fn test_move_after_a_restore_ends_when_the_next_service_removes_the_app() 
 #[tokio::test]
 async fn test_move_reregister_directory_read_takes_newer_identity_doc() {
     // When a non-restored app moves (`base_unsettled()` is false), `read_before_registering`
-    // skips its read and `reregister`'s own directory read (`own_directory_key`) is the only
+    // skips its read and `reregister`'s own directory read (`own_directory_entry`) is the only
     // read at the next service. A newer `identity.json` there that removes the app, omits it
     // (standing "none"), or names a later generation is taken and stops the registration
     // before `mv.batch` is sent (Dispatch spec 12.5 step 4, Dispatch wire 7.4.10).

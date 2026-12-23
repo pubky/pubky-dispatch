@@ -11827,6 +11827,28 @@ async fn test_records_listing_owed_until_a_listing_runs() {
     assert!(restored.listing_owed().await.unwrap(), "after a restore");
 }
 
+#[tokio::test]
+async fn test_records_listing_beside_an_unread_receive_key_comes_to_its_end() {
+    // The own entry shows the app's record beside a receive key record that doesn't verify:
+    // the record alone says which certificate the service knows the reader by, so the
+    // listing owed is done, and the feed is read.
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    app.receive(None).await.unwrap();
+    {
+        let mut dispatch = s.w.dispatch.lock();
+        let entry = dispatch.apps.get_mut(&app.app_id()).unwrap();
+        entry.shown_key = entry.record.clone();
+    }
+    // The head moves on, so the reader confirmed before isn't enough.
+    s.w.note(app.app_id(), "moves the head on");
+    s.w.dispatch.push_missed(3, START, START + 1);
+    for _ in 0..2 {
+        app.receive(None).await.unwrap();
+    }
+    assert!(!app.listing_owed().await.unwrap());
+}
+
 /// A listing that waits for a scope key reads no feed, so the part that answers a
 /// full-bundle request never shows there: the app asks again once `KEY_REQUEST_RETRY_MS`
 /// has passed. The signer's first answer still lacks the key; its second has it, and the

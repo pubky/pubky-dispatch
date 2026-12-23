@@ -69,10 +69,11 @@ impl App {
             && head.generation == self.state.meta.generation
             && directory.identity.generation() == head.generation
             && directory.identity.listed_cert(&me) == Some(cert)
-            && directory
-                .apps
-                .iter()
-                .any(|entry| entry.app_id == me && entry.record.cert().hash() == cert)
+            && own
+                .entry
+                .record
+                .verified()
+                .is_some_and(|record| record.cert().hash() == cert)
             && match page {
                 Some(expected) => expected == head,
                 None => self.current_directory_head(head, upload).await?,
@@ -127,8 +128,12 @@ impl App {
 
     /// Acquire only the listed account-signed certificate, even when every
     /// protocol is held before its listing. Its normal ordered feed still owes
-    /// all entries, including any messages before the renewal.
+    /// all entries, including any messages before the renewal. A restore's first read comes
+    /// before any listing: it takes the base a record under that certificate builds on.
     pub(super) async fn follow_page_reader(&mut self, own: OwnDirectory) -> Result<(), AppError> {
+        if self.restore_read_due() {
+            return Ok(());
+        }
         if !matches!(self.take_directory_cert(own).await?, Listed::NotCurrentHere) {
             self.look_for_listed_renewal().await?;
         }

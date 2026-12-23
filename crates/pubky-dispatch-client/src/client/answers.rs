@@ -12,7 +12,8 @@ use pubky_dispatch_core::claims::ClaimView;
 use pubky_dispatch_core::enc::{b64, pubky_id};
 use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::{
-    AppCert, AppRecord, Freeze, IdentityDoc, KeyBundle, ReceiveKeyRecord, SignerHandover,
+    AppCert, AppRecord, Freeze, IdentityDoc, KeyBundle, ReceiveKeyBody, ReceiveKeyRecord,
+    SignerHandover,
 };
 use pubky_dispatch_core::shared::ApplicationRef;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -704,16 +705,89 @@ pub struct Directory {
     pub skipped: Vec<[u8; 16]>,
 }
 
-/// The app's own directory entry when it doesn't verify (Dispatch wire 7.4.10): its parts, each
-/// read by itself, so that a part that does verify is never written over unread.
-#[derive(Clone, Debug)]
-pub(crate) struct UnverifiedEntry {
-    /// The app's record in it, when that verifies: then only the receive key record doesn't.
-    pub(crate) record: Option<AppRecord>,
-    /// The receive key record in it, when that verifies.
-    pub(crate) receive_key: Option<ReceiveKeyRecord>,
-    /// Whether it shows a receive key record that doesn't verify.
-    pub(crate) key_unread: bool,
+/// One part of the app's own directory entry.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum EntryPart<T> {
+    /// It is there and verifies.
+    Verified(T),
+    /// It is there and doesn't verify.
+    Unreadable,
+    /// It isn't there.
+    #[default]
+    Missing,
+}
+
+impl<T> EntryPart<T> {
+    fn read(verified: Result<T, ClientError>) -> Self {
+        verified.map_or(Self::Unreadable, Self::Verified)
+    }
+
+    pub(crate) fn verified(&self) -> Option<&T> {
+        match self {
+            Self::Verified(part) => Some(part),
+            Self::Unreadable | Self::Missing => None,
+        }
+    }
+
+    pub(crate) fn into_verified(self) -> Option<T> {
+        match self {
+            Self::Verified(part) => Some(part),
+            Self::Unreadable | Self::Missing => None,
+        }
+    }
+
+    pub(crate) fn is_unreadable(&self) -> bool {
+        matches!(self, Self::Unreadable)
+    }
+}
+
+/// The app's own entry in its directory (Dispatch wire 7.4.10), each part read by itself: one
+/// that verifies counts whatever the other is, and is never written over unread (Dispatch
+/// spec 4.2). Without an entry both parts are missing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OwnEntry {
+    /// The app's record, which every entry has: one without it doesn't verify.
+    pub(crate) record: EntryPart<AppRecord>,
+    /// The current receive key record, read with the certificate of the record beside it, or
+    /// with the one the app presents when that record doesn't verify.
+    pub(crate) receive_key: EntryPart<ReceiveKeyRecord>,
+    /// The number the receive key record names, also when it doesn't verify.
+    pub(crate) key_n: Option<u64>,
+}
+
+impl OwnEntry {
+    /// Whether the entry as a whole verifies, or there is none.
+    pub(crate) fn verifies(&self) -> bool {
+        !self.record.is_unreadable() && !self.receive_key.is_unreadable()
+    }
+
+    fn read(a: &Obj<'_>, cert: &AppCert, account: &[u8; 32]) -> Self {
+        let record = EntryPart::read(Directory::read_record(a, cert.app_id(), account));
+        let cert = record.verified().map_or(cert, AppRecord::cert);
+        let signed = a.opt_doc("receive_key");
+        let key_n = signed
+            .as_ref()
+            .ok()
+            .and_then(|s| receive_key_n(s.as_ref()?));
+        let receive_key = match signed {
+            Ok(None) => EntryPart::Missing,
+            Ok(Some(signed)) => {
+                EntryPart::read(ReceiveKeyRecord::verify(&signed, cert).map_err(ClientError::from))
+            }
+            Err(_) => EntryPart::Unreadable,
+        };
+        Self {
+            record,
+            receive_key,
+            key_n,
+        }
+    }
+}
+
+/// The number the receive key record `signed` names, whether or not it verifies.
+pub(crate) fn receive_key_n(signed: &SignedDoc) -> Option<u64> {
+    ReceiveKeyRecord::check_size(signed).ok()?;
+    Some(signed.peek::<ReceiveKeyBody>().ok()?.n)
 }
 
 /// An answer of the app's own directory (Dispatch wire 7.4.10), with the signed head it
@@ -723,23 +797,23 @@ pub(crate) struct OwnDirectory {
     pub(crate) directory: Directory,
     /// The signed head the answer carried (Dispatch wire 7.1).
     pub(crate) head: SignedHead,
-    /// The app's own entry when it is there and doesn't verify.
-    pub(crate) unverified: Option<UnverifiedEntry>,
+    /// The app's own entry.
+    pub(crate) entry: Box<OwnEntry>,
 }
 
 impl Directory {
     /// Read a directory. One that names an App ID twice is refused whole (Dispatch wire
     /// 7.4.10 "Each App ID once"). With `own`, the certificate the reading app presents, also
-    /// the parts of that app's entry when it is there and doesn't verify.
+    /// that app's entry, part by part.
     pub(crate) fn read(
         o: Obj<'_>,
         account: &[u8; 32],
         own: Option<&AppCert>,
-    ) -> Result<(Self, Option<UnverifiedEntry>), ClientError> {
+    ) -> Result<(Self, OwnEntry), ClientError> {
         let identity = IdentityDoc::verify(&o.doc("identity")?, account)?;
         let mut apps: Vec<DirectoryApp> = Vec::new();
         let mut skipped: Vec<[u8; 16]> = Vec::new();
-        let mut unverified = None;
+        let mut own_entry = OwnEntry::default();
         let mut seen = std::collections::HashSet::new();
         for a in o.required_objects("apps")? {
             // An entry without an App ID that reads can't be named; it is left out.
@@ -751,14 +825,12 @@ impl Directory {
                     "Dispatch wire 7.4.10: a directory names an App ID twice",
                 ));
             }
+            if let Some(cert) = own.filter(|cert| cert.app_id() == app_id) {
+                own_entry = OwnEntry::read(&a, cert, account);
+            }
             match Self::read_app(&a, app_id, account) {
                 Ok(app) => apps.push(app),
-                Err(_) => {
-                    skipped.push(app_id);
-                    if let Some(cert) = own.filter(|cert| cert.app_id() == app_id) {
-                        unverified = Some(Self::read_unverified(&a, cert, account));
-                    }
-                }
+                Err(_) => skipped.push(app_id),
             }
         }
         let directory = Self {
@@ -769,7 +841,7 @@ impl Directory {
             apps_version: o.u64("apps_version")?,
             known_version: o.opt_u64("known_version")?,
         };
-        Ok((directory, unverified))
+        Ok((directory, own_entry))
     }
 
     /// One app of the directory, its record verified for `account` and its receive key
@@ -803,24 +875,6 @@ impl Directory {
             ));
         }
         Ok(record)
-    }
-
-    /// The parts of the reading app's own entry that verify, when the entry doesn't: its
-    /// receive key record with the certificate of its record, or with `cert`, the one the
-    /// app presents, when that record doesn't verify.
-    fn read_unverified(a: &Obj<'_>, cert: &AppCert, account: &[u8; 32]) -> UnverifiedEntry {
-        let record = Self::read_record(a, cert.app_id(), account).ok();
-        let cert = record.as_ref().map_or(cert, AppRecord::cert);
-        let receive_key = a
-            .doc("receive_key")
-            .ok()
-            .and_then(|signed| ReceiveKeyRecord::verify(&signed, cert).ok());
-        let key_unread = receive_key.is_none() && a.get("receive_key").is_some();
-        UnverifiedEntry {
-            record,
-            receive_key,
-            key_unread,
-        }
     }
 }
 
@@ -1342,9 +1396,7 @@ mod tests {
     use pubky_dispatch_core::chain::{ChainTip, ZERO_HASH};
     use pubky_dispatch_core::enc::zbase32_encode;
     use pubky_dispatch_core::keys::{AppKeys, IdentityKey, ReceiveKey};
-    use pubky_dispatch_core::records::{
-        AppRecordBody, IdentityBody, IdentityPolicy, Inbox, ReceiveKeyBody,
-    };
+    use pubky_dispatch_core::records::{AppRecordBody, IdentityBody, IdentityPolicy, Inbox};
     use pubky_dispatch_core::time::rfc3339;
 
     const ACCOUNT_SECRET: [u8; 32] = [1; 32];
@@ -1687,10 +1739,11 @@ mod tests {
         });
     }
 
-    /// An app's certificate, with a record and a receive key record that verify.
-    fn verifying_entry() -> (AppCert, Value, Value) {
+    /// The certificate of the app with the signing key `secret`, with a record and the
+    /// receive key record `n` that verify.
+    fn verifying_entry(secret: u8, n: u64) -> (AppCert, Value, Value) {
         let identity = IdentityKey::from_secret(ACCOUNT_SECRET);
-        let keys = AppKeys::from_secrets([8; 32], [9; 32]);
+        let keys = AppKeys::from_secrets([secret; 32], [9; 32]);
         let cert = crate::testing::issue_cert(
             &identity,
             &keys,
@@ -1699,7 +1752,7 @@ mod tests {
         )
         .unwrap();
         let record = AppRecord::sign(&keys, AppRecordBody::new(&cert, Vec::new(), AT)).unwrap();
-        let key = ReceiveKey::from_secret(0, [10; 32]);
+        let key = ReceiveKey::from_secret(n, [10; 32]);
         let receive_key =
             ReceiveKeyRecord::sign(&keys, &cert, ReceiveKeyBody::new(&cert, &key)).unwrap();
         let value = |signed| serde_json::to_value(signed).unwrap();
@@ -1708,7 +1761,7 @@ mod tests {
     }
 
     /// A directory that shows `entry`, as the app that presents `cert` reads it.
-    fn own_entry(cert: &AppCert, entry: &Value) -> (Directory, Option<UnverifiedEntry>) {
+    fn own_entry(cert: &AppCert, entry: &Value) -> (Directory, OwnEntry) {
         let directory = json!({
             "identity": identity_value(), "apps": [entry],
             "directory_version": 1, "apps_version": 1
@@ -1719,7 +1772,7 @@ mod tests {
 
     #[test]
     fn test_directory_own_entry_reads_each_part_that_verifies() {
-        let (cert, record, receive_key) = verifying_entry();
+        let (cert, record, receive_key) = verifying_entry(8, 0);
         let id = zbase32_encode(&cert.app_id());
         let entry = |record: &Value, receive_key: &Value| {
             let entry = json!({ "app_id": id, "record": record, "receive_key": receive_key });
@@ -1727,26 +1780,33 @@ mod tests {
         };
         let bad = json!({ "body": "e30", "sig": "AA" });
 
-        let (directory, unverified) = entry(&record, &receive_key);
+        let (directory, shown) = entry(&record, &receive_key);
         assert_eq!(directory.apps.len(), 1);
-        assert!(unverified.is_none(), "an entry that verifies");
+        assert!(shown.verifies() && shown.key_n == Some(0));
+        assert!(shown.record.verified().is_some() && shown.receive_key.verified().is_some());
 
-        let (directory, unverified) = entry(&record, &bad);
+        let (directory, shown) = entry(&record, &bad);
         assert_eq!(directory.skipped, [cert.app_id()]);
-        let shown = unverified.unwrap();
-        assert!(shown.record.is_some() && shown.receive_key.is_none() && shown.key_unread);
+        assert!(shown.record.verified().is_some() && shown.receive_key.is_unreadable());
+        assert_eq!(shown.key_n, None);
 
-        let shown = entry(&bad, &receive_key).1.unwrap();
-        assert!(shown.record.is_none() && shown.receive_key.is_some() && !shown.key_unread);
+        let shown = entry(&bad, &receive_key).1;
+        assert!(shown.record.is_unreadable() && shown.receive_key.verified().is_some());
 
-        let shown = entry(&bad, &Value::Null).1.unwrap();
-        assert!(shown.record.is_none() && shown.receive_key.is_none() && !shown.key_unread);
+        let shown = entry(&bad, &Value::Null).1;
+        assert!(shown.record.is_unreadable());
+        assert!(matches!(shown.receive_key, EntryPart::Missing));
+
+        // A key record of another app doesn't verify; its number reads.
+        let (_, _, other) = verifying_entry(7, 4);
+        let shown = entry(&record, &other).1;
+        assert!(shown.receive_key.is_unreadable() && shown.key_n == Some(4));
 
         // Another app's entry is only left out.
         let other = json!({ "app_id": zbase32_encode(&[3; 16]), "record": bad });
-        let (directory, unverified) = own_entry(&cert, &other);
+        let (directory, shown) = own_entry(&cert, &other);
         assert_eq!(directory.skipped, [[3; 16]]);
-        assert!(unverified.is_none());
+        assert!(shown.verifies() && shown.record.verified().is_none());
     }
 
     #[test]
