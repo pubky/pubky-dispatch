@@ -101,7 +101,10 @@ pub use retention::{ChainRetention, KEPT_STUBS, KeptStub};
 pub use snapshot::SnapshotRead;
 pub use sweeps::FORGET_DELETED_KEYS;
 
-use crate::admin::{CheckFuture, ReadinessCheck};
+use crate::{
+    admin::{CheckFuture, ReadinessCheck},
+    marks::MarkStore,
+};
 
 /// The environment variable that overrides `database.url`.
 pub const DATABASE_URL_ENV: &str = "PUBKY_DISPATCH_DATABASE_URL";
@@ -479,6 +482,55 @@ impl Store {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// Whether the database holds anything whose counterpart lies in the mark store: an
+    /// account, staged ones included, whose mark it is judged against; an erasure's receipt,
+    /// whose attempt or record it settles; or a push key owed deleting, which goes only once
+    /// a mark or an erasure's record covers it. The last two outlive their account. Every
+    /// other table's rows go with their account.
+    pub(crate) async fn expects_a_mark_store(&self) -> Result<bool, StoreError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM accounts) \
+             OR EXISTS (SELECT 1 FROM erasure_outcomes) \
+             OR EXISTS (SELECT 1 FROM erased_keys)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from_db)
+    }
+
+    /// Where the mark store can't be read because `accounts/` holds nothing, as on a newly
+    /// mounted volume, and the database expects none, so nothing in it is missed, make the
+    /// store there (Dispatch wire 7.3, "The store"). Otherwise leave it and say why.
+    pub(crate) async fn set_up_marks(&self, marks: &MarkStore) {
+        let Err(unreadable) = marks.identity().await else {
+            return;
+        };
+        match self.expects_a_mark_store().await {
+            Ok(false) => match marks.set_up_empty().await {
+                Ok(true) => tracing::info!("made the mark store in the empty accounts/"),
+                Ok(false) => tracing::error!(
+                    %unreadable,
+                    "the mark store can't be read, and none is made: accounts/ holds something, \
+                     or held a store when this start began"
+                ),
+                Err(failure) => {
+                    tracing::error!(%failure, %unreadable, "making the mark store in accounts/");
+                }
+            },
+            Ok(true) => tracing::error!(
+                %unreadable,
+                "the mark store can't be read, and none is made: the database holds accounts \
+                 or unfinished erasures, so mount the volume that holds their marks at accounts/"
+            ),
+            Err(failure) => tracing::error!(
+                %failure,
+                %unreadable,
+                "the mark store can't be read, and none is made: the database didn't say \
+                 whether it holds accounts or unfinished erasures"
+            ),
+        }
     }
 
     /// Check that the database has this build's schema: each of its migrations applied in
