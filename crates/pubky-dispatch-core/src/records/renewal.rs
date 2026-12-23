@@ -63,11 +63,12 @@ pub fn is_renewal(old: &AppCert, new: &AppCert) -> bool {
 }
 
 /// Whether a renewal from `old` to `new` is a reduction (Dispatch wire 3.8, "Reductions"): the
-/// new certificate lacks a scope of the earlier one, by the scope hierarchy, or one of its
-/// Dispatch permissions, or it expires earlier. Its cutoff doesn't wait for the app.
+/// new certificate lacks a scope of the earlier one, by the scope hierarchy, or a name of its
+/// `permissions`, one this version doesn't know included, or it expires earlier. Its cutoff
+/// doesn't wait for the app.
 pub fn is_reduction(old: &AppCert, new: &AppCert) -> bool {
     old.scopes().iter().any(|s| !scopes::holds(new.scopes(), s))
-        || old.permissions().iter().any(|p| !new.has_permission(*p))
+        || !new.covers_permissions(old)
         || new.expires_at() < old.expires_at()
 }
 
@@ -213,6 +214,26 @@ mod tests {
             ),
             Err(CheckFailure::BadSignature(_))
         ));
+    }
+
+    #[test]
+    fn test_reduction_counts_an_unknown_permission() {
+        let later = |permissions: &[&str], issued: u64| {
+            let mut body = cert_body(&["scope-a"]);
+            body.permissions = permissions.iter().map(|p| (*p).to_owned()).collect();
+            body.issued_at = issued;
+            body.expires_at = 10_000;
+            let json = body.to_json().unwrap();
+            let signed = identity().sign_doc(crate::labels::sig::APP_CERT, &[], json);
+            AppCert::verify(&signed, &identity().public()).unwrap()
+        };
+        let old = later(&["claims.read", "later.name"], 1_000);
+        let kept = later(&["later.name", "claims.read"], 2_000);
+        let dropped = later(&["claims.read"], 2_000);
+        assert!(is_renewal(&old, &kept) && !is_reduction(&old, &kept));
+        assert!(is_renewal(&old, &dropped) && is_reduction(&old, &dropped));
+        // Gaining one isn't.
+        assert!(!is_reduction(&later(&["claims.read"], 1_000), &kept));
     }
 
     #[test]

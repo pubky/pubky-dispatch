@@ -422,9 +422,11 @@ pub enum Refusal {
     #[error("refused: the Homeserver holds a signer backup this install can't open")]
     UnreadableBackup,
     /// A later version of the signer wrote what this call would build on or write over: the
-    /// signer backup, a hand-over or a copy of `identity.json`. The version this one signs, or
-    /// its backup, would drop what it doesn't read, so no version is signed or sent and nothing
-    /// is written over it (Dispatch spec 12.8). Only a revocation still goes to the Dispatch.
+    /// signer backup, a hand-over, a copy of `identity.json`, or, for a renewal of one app, its
+    /// certificate, which names a Dispatch permission this version doesn't know (Dispatch wire
+    /// 3.1). What this one signs, or its backup, would drop what it doesn't read, so nothing is
+    /// signed or sent and nothing is written over it (Dispatch spec 12.8). Only a revocation
+    /// still goes to the Dispatch; a certificate holds back the renewal of its own app only.
     /// The host tells the user to update the app: the updated one makes the same call.
     #[error("refused: a later version of the signer wrote this; update the app")]
     WrittenByLaterVersion,

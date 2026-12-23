@@ -1685,11 +1685,19 @@ async fn register_phone(replay: &Replay) {
     assert_eq!(status, 200, "{body}");
 }
 
-/// The wallet's renewal expiring at `expires_ms`, stored by the signer with a key bundle
-/// part, then listed by the next version of alice's current `identity.json` with the earlier
-/// certificate renewed and still open (its closing pending). The renewal retains `claims.read`
-/// only when `claims_read` is true.
+/// [`renew_wallet_with`] the wallet's permissions, `claims.read` only when `claims_read` is
+/// true.
 async fn renew_wallet_open(replay: &Replay, expires_ms: u64, claims_read: bool) {
+    let (_, old) = wallet_keys(replay).await;
+    let mut permissions = old.body().permissions.clone();
+    permissions.retain(|name| claims_read || name != Permission::ClaimsRead.as_str());
+    renew_wallet_with(replay, expires_ms, permissions).await;
+}
+
+/// The wallet's renewal naming `permissions` and expiring at `expires_ms`, stored by the signer
+/// with a key bundle part, then listed by the next version of alice's current `identity.json`
+/// with the earlier certificate renewed and still open (its closing pending).
+async fn renew_wallet_with(replay: &Replay, expires_ms: u64, permissions: Vec<String>) {
     let (app_keys, old) = wallet_keys(replay).await;
     let previous = {
         let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
@@ -1707,25 +1715,19 @@ async fn renew_wallet_open(replay: &Replay, expires_ms: u64, claims_read: bool) 
     };
     let alice = IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]));
     let issued = ms(AT) - 1_000;
-    let permissions: Vec<_> = old
-        .permissions()
-        .iter()
-        .copied()
-        .filter(|permission| claims_read || *permission != Permission::ClaimsRead)
-        .collect();
-    let renewed = AppCert::issue(
-        &alice,
-        AppCertBody::new(
-            alice_key(),
-            app_keys.signing_public(),
-            app_keys.bundle_public(),
-            old.scopes().to_vec(),
-            &permissions,
-            issued,
-            expires_ms,
-        ),
-    )
-    .expect("cert");
+    let mut body = AppCertBody::new(
+        alice_key(),
+        app_keys.signing_public(),
+        app_keys.bundle_public(),
+        old.scopes().to_vec(),
+        &[],
+        issued,
+        expires_ms,
+    );
+    body.permissions = permissions;
+    // Signed as a later version of the signer may: with names this one doesn't know.
+    let signed = alice.sign_doc(labels::sig::APP_CERT, &[], body.to_json().expect("json"));
+    let renewed = AppCert::verify(&signed, &alice_key()).expect("cert");
     let part = pubky_dispatch_core::records::seal_bundle_parts(&alice, &renewed, 1, 1, &|_| true)
         .expect("bundle")
         .remove(0);
@@ -1876,6 +1878,40 @@ async fn served_as_the_phone_sees_it(replay: &Replay, at: &str, id: u8) -> (Valu
         conflict["current"]["claim"]["attempts"][0]["orphaned"].clone(),
         status,
     )
+}
+
+#[tokio::test]
+async fn test_ops_unknown_permission_grants_nothing() {
+    // The signer of a later version gives a permission this service doesn't know: it takes the
+    // certificate and grants exactly the ones it knows (Dispatch wire 3.1).
+    let Some(replay) = registered(Limits::default(), false).await else {
+        return;
+    };
+    let permissions = ["claims.admin", "claims.write"].map(str::to_owned).to_vec();
+    renew_wallet_with(&replay, ms("2027-06-01T00:00:00.000Z"), permissions).await;
+    // claims.write, which it names, works.
+    wallet_attempt(&replay).await;
+    // claims.read, which it doesn't, is refused.
+    let (status, body) = read_claim(&replay, AT).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("permission_missing")),
+        "{body}"
+    );
+    // The signer's operation is no app's, whatever its certificate names.
+    let (_, cert) = wallet_keys(&replay).await;
+    let cert_put = OpKind::CertPut {
+        target_app_id: cert.app_id(),
+        cert: cert.signed().clone(),
+    };
+    let batch = wallet_batch(84, 1, vec![(Vec::new(), cert_put)]);
+    let (status, body) = post_app(&replay, "wallet", &batch, None, AT).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("permission_missing")),
+        "{body}"
+    );
+    replay.db.drop_database().await.expect("drop");
 }
 
 #[tokio::test]
