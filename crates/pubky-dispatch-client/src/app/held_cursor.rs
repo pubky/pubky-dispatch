@@ -92,8 +92,8 @@ pub(crate) struct Compared {
     /// `seq` reported and the position compared, which the event names. Handing it, in the page's transaction,
     /// owes a listing before the page's items (Dispatch spec 8.3 "Ahead").
     pub(crate) gap: Option<(u64, u64)>,
-    /// The restore's check, settled or changed by this page: the app takes it once the
-    /// page's commit is done.
+    /// The restore's check, settled or changed by this page: committed and taken before any
+    /// item of the page is handled.
     pub(crate) restore: Option<RestoreCursor>,
 }
 
