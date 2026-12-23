@@ -5,8 +5,6 @@
 //! durability check, no migration and no instance lock, and run beside a running service or
 //! against a hot standby. They change nothing.
 
-use std::str::FromStr;
-
 use sqlx::{Connection, Executor, PgConnection, Row, postgres::PgConnectOptions};
 
 use super::{StoreError, from_db, to_db};
@@ -45,14 +43,8 @@ impl StoredHead {
     }
 }
 
-/// Open one connection to `url` with a read-only session: every transaction on it is read
-/// only, so it works against a hot standby and writes nothing.
-pub async fn open_read_only(url: &str) -> Result<PgConnection, StoreError> {
-    let options = PgConnectOptions::from_str(url)?;
-    open_read_only_with(&options).await
-}
-
-/// Open one connection to `options` with a read-only session ([`open_read_only`]).
+/// Open one connection to `options` with a read-only session: every transaction on it is
+/// read only, so it works against a hot standby and writes nothing.
 pub async fn open_read_only_with(options: &PgConnectOptions) -> Result<PgConnection, StoreError> {
     let mut conn = PgConnection::connect_with(options).await?;
     if let Err(error) = conn
@@ -82,33 +74,14 @@ pub async fn ids_after(
     rows.iter().map(|row| Ok(row.try_get("id")?)).collect()
 }
 
-/// The chain hash of the stub account `id` holds at `generation` and `seq`, if it holds one
-/// (Dispatch wire 7.3, Table 1: a state past the mark with another hash there is a fork).
-/// A position names the generation the account served when it was taken, and a key change
-/// in place continues the sequence, so the stub at `seq` may have been chained under an
-/// earlier generation of it.
-pub async fn stub_hash_at(
-    conn: &mut PgConnection,
-    id: &str,
-    generation: u64,
-    seq: u64,
-) -> Result<Option<[u8; 32]>, StoreError> {
-    let hash: Option<Vec<u8>> = sqlx::query_scalar(super::STUB_AT)
-        .bind(id)
-        .bind(to_db(generation, "generation")?)
-        .bind(to_db(seq, "seq")?)
-        .fetch_optional(conn)
-        .await
-        .map_err(StoreError::from_db)?;
-    hash.map(|hash| {
-        <[u8; 32]>::try_from(hash.as_slice()).map_err(|_| StoreError::Corrupt("chain_hash"))
-    })
-    .transpose()
-}
-
 /// What the selected SQL lifetime retains at the mark's position.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MarkEvidence {
+    /// The chain hash of the stub at the mark's position: the one at its `seq` in the
+    /// sequence its generation belongs to, chained at or before that generation. A key change
+    /// in place continues the sequence, so a position taken under a later generation of it
+    /// names a stub chained under an earlier one (Dispatch spec 12.5; wire 3.3). A generation
+    /// outside the account's sequence names no stub it holds (Dispatch wire 7.3, Table 1).
     pub(crate) stub: Option<[u8; 32]>,
     pub(crate) tag: Option<[u8; 16]>,
 }
@@ -193,4 +166,103 @@ pub async fn heads(conn: &mut PgConnection, ids: &[String]) -> Result<Vec<Stored
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{NewAccount, testing::test_database};
+    use super::*;
+    use crate::marks::{AccountMark, CreationAnchor};
+
+    const T0: u64 = 1_767_225_600_000;
+
+    #[tokio::test]
+    async fn test_heads_evidence_reads_the_stub_of_the_marks_sequence() {
+        // The chain hash of the stub an account holds at a position, for a fork past the mark
+        // (Dispatch wire 7.3, Table 1). A key change in place continues the sequence (Dispatch
+        // spec 12.5; wire 3.3): a position taken under generation 3 names the stub chained at
+        // its seq under generation 2. A generation outside the sequence, one before the stub
+        // was chained, a seq without a stub and another account name none.
+        let Some(db) = test_database().await else {
+            return;
+        };
+        let mut conn = PgConnection::connect_with(db.options()).await.unwrap();
+        for (id, key, first, last) in [("one", [1; 32], 1u64, 1i64), ("continued", [2; 32], 2, 3)] {
+            let account = NewAccount {
+                activation: pubky_dispatch_core::records::AccountActivation::Ordinary,
+                id: id.into(),
+                identity_key: key,
+                generation: first,
+                created_at_ms: T0,
+                limits: pubky_dispatch_core::records::Limits::default(),
+                identity_doc: None,
+                revoked_apps: Vec::new(),
+                enrollment_hash: [0; 32],
+                enrollment_store_id: [1; 16],
+                stamped_time_ms: T0,
+                stamped_by: [2; 16],
+            };
+            assert!(db.store().create_account(&account).await.unwrap());
+            sqlx::query("UPDATE accounts SET generation = $2, last_seq = 2 WHERE id = $1")
+                .bind(id)
+                .bind(last)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            for (generation, seq) in [(first as i64, 1i64), (last, 2)] {
+                sqlx::query(
+                    "INSERT INTO chain_items (account_id, generation, seq, item_type, envelope, \
+                     chain_hash, server_time_ms) VALUES ($1, $2, $3, 'op', '\\x7b7d', $4, 0)",
+                )
+                .bind(id)
+                .bind(generation)
+                .bind(seq)
+                .bind([seq as u8; 32].as_slice())
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            }
+        }
+        let mark = AccountMark {
+            generation: 1,
+            seq: 1,
+            chain_hash: [0; 32],
+            state_version: 0,
+            state_tag: [0; 16],
+            creation_anchor: CreationAnchor::Unproven,
+            time_floor_ms: T0,
+            key: [0; 32],
+            created_at_ms: T0,
+        };
+        for (id, generation, seq, stub) in [
+            ("one", 1, 1, Some([1; 32])),
+            ("one", 1, 2, Some([2; 32])),
+            ("one", 1, 3, None),
+            ("one", 2, 1, None),
+            ("continued", 3, 1, Some([1; 32])),
+            ("continued", 2, 1, Some([1; 32])),
+            ("continued", 3, 2, Some([2; 32])),
+            ("continued", 2, 2, None),
+            ("continued", 1, 1, None),
+            ("continued", 4, 1, None),
+            ("continued", 3, 3, None),
+            ("none", 1, 1, None),
+        ] {
+            let found = evidence_at(&mut conn, id, Some((generation, seq)), &mark)
+                .await
+                .unwrap();
+            assert_eq!(found.stub, stub, "{id} ({generation}, {seq})");
+        }
+        // The account created at another time is another account, which holds no stub of this one.
+        let other = AccountMark {
+            created_at_ms: T0 + 1,
+            ..mark
+        };
+        let found = evidence_at(&mut conn, "one", Some((1, 1)), &other)
+            .await
+            .unwrap();
+        assert_eq!(found.stub, None);
+        conn.close().await.unwrap();
+        db.drop_database().await.unwrap();
+    }
 }
