@@ -808,6 +808,45 @@ async fn test_key_provider_loss_reads_the_old_services_newer_copy() {
 }
 
 #[tokio::test]
+async fn test_key_provider_loss_takes_a_certificate_only_the_old_service_holds() {
+    // The app publishes no record on the Homeserver and the backup is gone. While the old
+    // service answers, it shows the listed certificate and the app stays; with that service
+    // gone, or showing another certificate, the app is approved again (Dispatch spec 12.8).
+    for old_service in ["answers", "plants another", "is gone"] {
+        let world = World::new();
+        let (mut old, _) = world.enrolled().await;
+        let (app, _) = joined(&world, &mut old, 47).await;
+        let (other, other_cert) = joined(&world, &mut old, 49).await;
+        drop(old);
+        let id = app.keys.app_id_bytes();
+        remove_file(&world, &app_record_path(&id));
+        remove_file(&world, SIGNER_BACKUP_PATH);
+        let (service, router) = picked_service(&world);
+        if old_service != "is gone" {
+            router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
+        }
+        if old_service == "plants another" {
+            let planted = serde_json::to_value(other_cert.signed()).unwrap();
+            world.dispatch.show_listed_cert(id, planted);
+        }
+        let stays = old_service == "answers";
+        let store = Arc::new(MemoryStore::new());
+        let shown = survey(&world, &store, &router).await.unwrap();
+        let fate = if stays {
+            AppFate::Stays
+        } else {
+            AppFate::CertificateNotFound
+        };
+        assert!(shown.apps.contains(&(id, fate)), "{old_service}");
+        let mut signer = lost_with_key(&world, &store, &router, &[]).await.unwrap();
+        let doc = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(doc.listed_cert(&id).is_some(), stays, "{old_service}");
+        assert!(doc.listed_cert(&other.keys.app_id_bytes()).is_some());
+        signs_at(&world, &service, &mut signer, 1).await;
+    }
+}
+
+#[tokio::test]
 async fn test_key_provider_loss_at_the_same_service_with_no_copy_elsewhere() {
     // The Homeserver lost the copy and the backup, so nothing names the service: the user
     // picks the account's own service, whose copy the declaration builds on, there.

@@ -460,6 +460,9 @@ pub(crate) struct Inner {
     /// The service time of the enrollment that named `kept_app_ids`, their `revoked_at` in
     /// `GET /apps` (Dispatch wire 7.4.12).
     pub(crate) kept_at: u64,
+    /// What `GET /apps` shows as an app's `listed_cert` in place of the certificate held
+    /// ([`ScriptedDispatch::show_listed_cert`]).
+    pub(crate) shown_listed_certs: BTreeMap<[u8; 16], Value>,
     /// The transition proof of the newest `identity.json` delivery, which a retry gets again
     /// (Dispatch wire 7.4.2).
     pub(crate) delivery_proof: Option<SignedDoc>,
@@ -574,6 +577,7 @@ impl Inner {
             withheld_enrollment: None,
             kept_app_ids: Vec::new(),
             kept_at: 0,
+            shown_listed_certs: BTreeMap::new(),
             delivery_proof: None,
             enroll_limits: pubky_dispatch_core::records::Limits::default(),
             listed_at_epoch: BTreeMap::new(),
@@ -1153,6 +1157,12 @@ impl ScriptedDispatch {
         let held = inner.apps.entry(app).or_default();
         held.revoked_at = None;
         held.departed_at = None;
+    }
+
+    /// A faulty service: from now on `GET /apps` shows `value` as `app`'s `listed_cert`
+    /// (Dispatch wire 7.4.12), whatever certificate it holds; `null` withholds it.
+    pub fn show_listed_cert(&self, app: [u8; 16], value: Value) {
+        self.lock().shown_listed_certs.insert(app, value);
     }
 
     /// A faulty service, such as one set back to an earlier copy of its database: it no

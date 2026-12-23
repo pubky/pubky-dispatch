@@ -373,8 +373,16 @@ async fn test_key_recovery_over_a_losing_siblings_backup() {
 }
 
 /// An identity with two apps, `kept` whose record is on the Homeserver and `lost` whose
-/// record isn't, and its first install dropped.
+/// record isn't and whose certificate the service doesn't show, and its first install dropped.
 async fn two_apps(world: &World) -> (App, App, IdentityDoc) {
+    let (kept, unpublished, doc) = one_unpublished(world).await;
+    withhold_certificate(world, unpublished.keys.app_id_bytes());
+    (kept, unpublished, doc)
+}
+
+/// Two apps joined, the second of which publishes no record on the Homeserver, with the
+/// newest version.
+async fn one_unpublished(world: &World) -> (App, App, IdentityDoc) {
     let (mut first, _) = world.enrolled().await;
     let (kept, _) = joined(world, &mut first, 3).await;
     let (lost, _) = joined(world, &mut first, 5).await;
@@ -397,12 +405,7 @@ async fn test_key_recovery_with_the_backup_missing_corrupt_or_rolled_back() {
         let older = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
         let (kept, _) = joined(&world, &mut first, 3).await;
         let (lost, _) = joined(&world, &mut first, 5).await;
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(&app_record_path(&lost.keys.app_id_bytes()));
+        withhold_certificate(&world, lost.keys.app_id_bytes());
         let before = first.identity_doc().unwrap().unwrap();
         drop(first);
         let refusal = match backup {
@@ -920,7 +923,7 @@ async fn test_key_recovery_refused_before_signing_leaves_nothing() {
     // recovery are deleted, and the signer reads as not set up; a new survey recovers.
     let world = World::new();
     let (mut first, _) = world.enrolled().await;
-    joined(&world, &mut first, 3).await;
+    let (app, _) = joined(&world, &mut first, 3).await;
     drop(first);
     world
         .homeserver
@@ -944,13 +947,8 @@ async fn test_key_recovery_refused_before_signing_leaves_nothing() {
     let mut signer = Signer::open(world.env(store.clone()), world.keyring())
         .await
         .unwrap();
-    // The app's record leaves the Homeserver: its certificate isn't found any more.
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .retain(|path, _| !path.contains("/apps/"));
+    // Neither the Homeserver nor the service holds the app's certificate any more.
+    withhold_certificate(&world, app.keys.app_id_bytes());
     assert_eq!(
         signer.resume().await.unwrap_err(),
         refused(KeyRecoveryStop::SurveyChanged)
@@ -1016,7 +1014,7 @@ async fn test_key_recovery_needs_the_confirmed_survey() {
     // A confirmation of another survey is refused before anything is signed or sent.
     let world = World::new();
     let (mut first, _) = world.enrolled().await;
-    joined(&world, &mut first, 3).await;
+    let (app, _) = joined(&world, &mut first, 3).await;
     drop(first);
     world
         .homeserver
@@ -1026,12 +1024,7 @@ async fn test_key_recovery_needs_the_confirmed_survey() {
         .remove(SIGNER_BACKUP_PATH);
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .retain(|path, _| !path.contains("/apps/"));
+    withhold_certificate(&world, app.keys.app_id_bytes());
     let requests = world.transport.requests().len();
     assert_eq!(
         Signer::restore_new(
@@ -1499,6 +1492,175 @@ async fn test_key_recovery_rule_6_takes_revoked_ids_but_not_pending_apps() {
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
     assert_eq!(shown.revoked, [[1; 16], [2; 16], [3; 16]]);
+}
+
+/// The signer backup is gone from the Homeserver.
+fn lose_backup(world: &World) {
+    let mut files = world.homeserver.files.lock().unwrap();
+    files.remove(SIGNER_BACKUP_PATH).unwrap();
+}
+
+#[tokio::test]
+async fn test_key_recovery_keeps_an_app_whose_certificate_only_the_service_holds() {
+    // The app publishes no record on the Homeserver and the backup is gone: the service's
+    // answer shows the certificate the copy lists, and the app stays, under its App ID and
+    // certificate (Dispatch spec 12.8).
+    let world = World::new();
+    let (published, unpublished, before) = one_unpublished(&world).await;
+    lose_backup(&world);
+    let id = unpublished.keys.app_id_bytes();
+    let store = Arc::new(MemoryStore::new());
+    let shown = survey(&world, &store).await.unwrap();
+    assert_eq!(shown.backup, BackupFound::Missing);
+    assert_eq!(
+        shown.apps,
+        [
+            (published.keys.app_id_bytes(), AppFate::Stays),
+            (id, AppFate::Stays)
+        ]
+    );
+    let mut signer = Signer::restore_new(
+        world.env(store),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap();
+    let newest = signer.identity_doc().unwrap().unwrap();
+    // One version, naming this install: nothing was removed, so nothing rotated.
+    assert_eq!(newest.version(), before.version() + 1);
+    assert_eq!(newest.body().apps, before.body().apps);
+    assert!(newest.body().removed.is_empty());
+    assert_eq!(newest.data_epoch(), before.data_epoch());
+    assert!(world.dispatch.app(&id).revoked_at.is_none());
+    // The records hold the certificate: the backup is sealed with it, and it can be renewed.
+    let listed = before.listed_cert(&id).unwrap();
+    assert!(world.backup().certs().iter().any(|c| c.hash() == listed));
+    signs_on(&world, &mut signer).await;
+    let change = pubky_dispatch_signer::CertChange::default();
+    let renewed = signer.renew(id, change).await.unwrap();
+    let certificate = world.dispatch.app(&id).renewed.unwrap();
+    assert_eq!(renewed.listed_cert(&id), Some(certificate.hash()));
+}
+
+#[tokio::test]
+async fn test_key_recovery_keeps_an_app_by_the_services_expired_certificate() {
+    use pubky_dispatch_client::clock::Clock as _;
+
+    // The certificate lapsed while the device was lost: the app is still listed, so it stays,
+    // and a renewal brings it back (Dispatch wire 3.8 "An expired certificate").
+    let world = World::new();
+    let (_, unpublished, _) = one_unpublished(&world).await;
+    lose_backup(&world);
+    let id = unpublished.keys.app_id_bytes();
+    world.clock.advance_ms(3 * 365 * 86_400_000);
+    let mut signer = recovered(&world, &[]).await.unwrap();
+    let newest = signer.identity_doc().unwrap().unwrap();
+    assert!(newest.listed_cert(&id).is_some());
+    let change = pubky_dispatch_signer::CertChange::default();
+    signer.renew(id, change).await.unwrap();
+    let renewed = world.dispatch.app(&id).renewed.unwrap();
+    assert!(renewed.expires_at() > world.clock.now_ms());
+}
+
+#[tokio::test]
+async fn test_key_recovery_takes_the_listed_certificate_during_a_renewal() {
+    // The app hasn't taken its renewal: the record the service holds carries the earlier
+    // certificate, and the listed one is the stored renewed one, which the recovery takes.
+    let world = World::new();
+    let (mut first, _) = world.enrolled().await;
+    let (app, earlier) = joined(&world, &mut first, 3).await;
+    let id = app.keys.app_id_bytes();
+    let change = pubky_dispatch_signer::CertChange::default();
+    let renewing = first.renew(id, change).await.unwrap();
+    drop(first);
+    lose_backup(&world);
+    let record = app_record_path(&id);
+    let removed = world.homeserver.files.lock().unwrap().remove(&record);
+    assert!(removed.is_some());
+    let listed = renewing.listed_cert(&id).unwrap();
+    assert_ne!(listed, earlier.hash());
+    assert_eq!(world.dispatch.app(&id).cert.unwrap().hash(), earlier.hash());
+    let store = Arc::new(MemoryStore::new());
+    let shown = survey(&world, &store).await.unwrap();
+    assert_eq!(shown.apps, [(id, AppFate::Stays)]);
+    // The earlier one is in no source, so its `renewed` entry goes.
+    assert_eq!(shown.renewals_dropped, [id]);
+    let mut signer = Signer::restore_new(
+        world.env(store),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+    )
+    .await
+    .unwrap();
+    let newest = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(newest.listed_cert(&id), Some(listed));
+    assert!(world.backup().certs().iter().any(|c| c.hash() == listed));
+    signs_on(&world, &mut signer).await;
+}
+
+#[tokio::test]
+async fn test_key_recovery_takes_no_certificate_the_service_plants() {
+    // Only the listed certificate, signed by the identity key, counts. Anything else the
+    // service shows is as if it showed none: the app is approved again, and the recovery ends
+    // (Dispatch spec 12.8, Dispatch wire 3.13).
+    for shows in [
+        "none",
+        "another app's",
+        "another hash",
+        "another identity's",
+        "unreadable",
+        "undecodable",
+    ] {
+        let world = World::new();
+        let (published, unpublished, before) = one_unpublished(&world).await;
+        lose_backup(&world);
+        let id = unpublished.keys.app_id_bytes();
+        let issued = |key: &pubky_dispatch_core::keys::IdentityKey| {
+            let held = world.dispatch.app(&id).cert.unwrap();
+            let mut body = held.body().clone();
+            body.identity = key.public();
+            body.issued_at += 1_000;
+            serde_json::to_value(AppCert::issue(key, body).unwrap().signed()).unwrap()
+        };
+        let value = match shows {
+            "none" => serde_json::Value::Null,
+            "another app's" => {
+                let other = world.dispatch.app(&published.keys.app_id_bytes());
+                serde_json::to_value(other.cert.unwrap().signed()).unwrap()
+            }
+            // The identity key's own, for this very app, but not the one listed.
+            "another hash" => issued(&world.key),
+            "another identity's" => issued(&pubky_dispatch_core::keys::IdentityKey::from_secret(
+                [0x77; 32],
+            )),
+            "unreadable" => serde_json::json!({ "body": 1 }),
+            _ => serde_json::json!({ "body": "!", "sig": "AA" }),
+        };
+        world.dispatch.show_listed_cert(id, value);
+        let store = Arc::new(MemoryStore::new());
+        let shown = survey(&world, &store).await.unwrap();
+        assert_eq!(
+            shown.apps,
+            [
+                (published.keys.app_id_bytes(), AppFate::Stays),
+                (id, AppFate::CertificateNotFound)
+            ],
+            "{shows}"
+        );
+        let mut signer = Signer::restore_new(
+            world.env(store),
+            world.keyring(),
+            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+        )
+        .await
+        .unwrap();
+        let newest = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(newest.version(), before.version() + 2, "{shows}");
+        assert!(newest.listed_cert(&id).is_none(), "{shows}");
+        assert!(newest.lists_removed(&id), "{shows}");
+        signs_on(&world, &mut signer).await;
+    }
 }
 
 #[tokio::test]
@@ -2299,12 +2461,7 @@ async fn test_key_recovery_removes_past_an_epoch_a_given_up_rotation_sent() {
         .lock()
         .unwrap()
         .remove(SIGNER_BACKUP_PATH);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(&app_record_path(&lost.keys.app_id_bytes()));
+    withhold_certificate(&world, lost.keys.app_id_bytes());
     let mut signer = recovered(&world, &[]).await.unwrap();
     let newest = signer.identity_doc().unwrap().unwrap();
     assert!(newest.listed_cert(&lost.keys.app_id_bytes()).is_none());
@@ -2344,12 +2501,7 @@ async fn test_key_recovery_closes_a_reduction_after_the_removal() {
     world.homeserver.set(SIGNER_BACKUP_PATH, older_backup);
     let current = world.dispatch.app(&id).renewed.unwrap();
     publish_record(&world, &reduced, &current);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(&app_record_path(&lost.keys.app_id_bytes()));
+    withhold_certificate(&world, lost.keys.app_id_bytes());
     let mut signer = recovered(&world, &[]).await.unwrap();
     let newest = signer.identity_doc().unwrap().unwrap();
     assert!(newest.listed_cert(&lost.keys.app_id_bytes()).is_none());
