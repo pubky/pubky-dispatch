@@ -2640,6 +2640,7 @@ impl App {
         }
         self.listing_waits = false;
         self.listed_every = false;
+        self.listing_record_unread = false;
         // The protocols whose listing is made now, in registration order: one owed outside
         // the feed, or one told through everything before the item that owes it.
         let ready: Vec<(String, Option<(u64, u64)>)> = self

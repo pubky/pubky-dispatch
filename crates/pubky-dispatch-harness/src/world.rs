@@ -778,6 +778,12 @@ impl World {
         self.recorder.hold_back(method, path);
     }
 
+    /// As [`World::hold_back`], from the next request of `first`'s method and path text on:
+    /// those of the held kind sent before it go through.
+    pub fn hold_back_after(&self, first: (&str, &str), method: &str, path: &str) {
+        self.recorder.hold_back_after(first, method, path);
+    }
+
     /// As [`World::hold_back`], for the next such request only: those after it go through
     /// while it waits. For two parties' requests of one kind that race, where the flow
     /// decides which arrives first.

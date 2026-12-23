@@ -14,6 +14,7 @@ pub(crate) mod moves;
 mod not_registered;
 mod order_model;
 mod own_record;
+mod own_store;
 mod parked;
 mod passed;
 mod pause;
@@ -22,6 +23,7 @@ mod protocol_reads;
 mod protocol_set;
 mod push;
 mod received_position;
+mod restore_again;
 mod restore_duties;
 mod retention;
 mod send_futures;
@@ -71,21 +73,6 @@ pub(crate) async fn pending_events(app: &mut App) -> Result<Vec<super::AppEvent>
         .into_iter()
         .map(|pending| pending.event)
         .collect())
-}
-
-/// The ID of the newest `RecordBaseUnread` the app told: the event the host shows the user,
-/// which a go-ahead answers. Taken before the host acknowledges it.
-pub(crate) async fn base_unread_told(app: &mut App) -> super::EventId {
-    app.unacknowledged_events()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|e| match e {
-            super::AppEvent::RecordBaseUnread { id, .. } => Some(id),
-            _ => None,
-        })
-        .max_by_key(super::EventId::counter)
-        .unwrap()
 }
 
 /// The registrations told as another copy's, each with its service time.
@@ -489,6 +476,16 @@ impl World {
             .iter()
             .filter(|op| matches!(op.body().kind, OpKind::AllowPut { .. }))
             .count()
+    }
+}
+
+impl App {
+    /// End reconcile mode as each registered protocol does, in turn.
+    pub(crate) async fn end_reconcile_all(&mut self) -> Result<(), super::AppError> {
+        for name in self.protocols.names() {
+            self.end_reconcile_for(&name).await?;
+        }
+        Ok(())
     }
 }
 

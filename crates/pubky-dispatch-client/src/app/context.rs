@@ -502,7 +502,7 @@ impl<'a> ReceiveContext<'a> {
     /// Whether the app is in reconcile mode: after a restore, or with continuity unverified
     /// (Dispatch spec 8.3, 12.4), as [`super::App::reconcile_mode`].
     pub fn reconcile_mode(&self) -> bool {
-        self.state.restore.as_ref().is_some_and(|r| r.reconcile) || self.chain_gap()
+        self.state.restore.is_some() || self.chain_gap()
     }
 
     /// Whether the app's verified chain currently has a continuity gap (Dispatch spec 8.3), as

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::app::{AppEvent, HeldCursor, UserConfirmed};
+use crate::app::{AppEvent, HeldCursor};
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
 
@@ -22,7 +22,6 @@ async fn restored_into(
     let mut app = App::restore(w.env_on(store), w.protocol.clone(), World::config(), backup)
         .await
         .unwrap();
-    app.end_reconcile(UserConfirmed::new()).await.ok();
     // The newest identity.json, confirmed after the restore, as the host does before any
     // attempt: only then does a page settle the verdict.
     app.refresh_identity().await.unwrap();
@@ -500,7 +499,7 @@ async fn test_held_cursor_clean_restore_followed_by_a_loss_reads_unknown() {
     restored.refresh_identity().await.unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.restore_held_cursor(), Some(HeldCursor::Clean));
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.end_reconcile_all().await.unwrap();
     declare_loss(&w, &router);
     w.dispatch.lock().not_hosted_unpinned = true;
     restored.refresh_identity().await.unwrap();
@@ -744,9 +743,14 @@ async fn test_held_cursor_restore_verdict_survives_an_effect_whose_answer_is_los
         let (backup, verdict) = backup_before_an_effect(&w, false).await;
         let store = Arc::new(MemoryStore::new());
         let mut restored = restored_into(&w, Arc::clone(&store) as _, &backup).await;
-        w.dispatch
-            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        // The first batch registers the restore's own key, the second is the effect's.
+        w.dispatch.fail_next(Fault::LoseAnswerAfter {
+            path: "ops".into(),
+            after: 1,
+        });
+        let effects = w.effects();
         assert!(restored.receive(None).await.is_err());
+        assert!(w.effects() > effects, "reload: {reload}");
         assert_eq!(restored.restore_held_cursor(), Some(verdict));
         if reload {
             drop(restored);
@@ -803,8 +807,8 @@ async fn test_held_cursor_restore_stopped_at_each_commit_of_its_first_page_keeps
 
 #[tokio::test]
 async fn test_held_cursor_restore_settles_only_once_its_identity_is_confirmed() {
-    // Lead's rule for Dispatch spec 12.4 condition 1: until the app confirmed its newest
-    // identity.json after the restore, no page settles the verdict, which reads None.
+    // Dispatch spec 12.4 condition 1: until the app confirmed its newest identity.json after
+    // the restore, no page settles the verdict, which reads None.
     let w = World::new();
     let mut app = w.join("wallet").await;
     app.receive(None).await.unwrap();

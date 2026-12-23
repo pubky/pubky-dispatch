@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind};
 use pubky_dispatch_core::records::{
@@ -27,10 +28,10 @@ use super::events::{AppEvent, Duty, RecordBaseCause};
 use super::next_body::{CertBody, NextBody};
 use super::own_record::{RecordExpiries, RecordExpiry};
 use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMembers};
-use super::state::{PendingRecord, Tx, key};
-use super::{App, AppError, GoAhead, Publication};
+use super::state::{PendingRecord, Tx, UnreadEntry, key};
+use super::{App, AppError, Publication, Refusal};
 use crate::client::Batch;
-use crate::client::answers::{EntryDigest, OwnDirectory};
+use crate::client::answers::{Directory, OwnDirectory, OwnEntry};
 use crate::error::ClientError;
 
 /// The signed renewal and the feed position at which its widening belongs. Its
@@ -140,13 +141,7 @@ impl App {
         // refused: what it holds is read, only its certificate isn't one the app can
         // present, so the record for this renewal is built over it, which settles the
         // base at the next read. Any other cause waits for the read that settles it.
-        if self.state.base_unread.is_none()
-            && self
-                .state
-                .restore
-                .as_ref()
-                .is_some_and(|restore| !restore.key_checked)
-        {
+        if self.restore_read_due() {
             return Ok(false);
         }
         // Nor after a load before its base is resolved: the next record builds on the record
@@ -177,7 +172,7 @@ impl App {
             false => None,
         };
         match (later, over) {
-            (Some(later), _) => Box::pin(self.take_later(renewal, later, Some(at))).await,
+            (Some(later), _) => Box::pin(self.take_later(renewal, later, Some(at), true)).await,
             (None, Some(shown)) => {
                 let previous = AppRecord::verify(&self.state.record, &self.state.meta.identity)?
                     .updated_at()
@@ -208,25 +203,20 @@ impl App {
 
     /// The own record the Dispatch's directory holds, when it verifies.
     async fn shown_record(&mut self) -> Result<Option<AppRecord>, AppError> {
-        let result = self.client.directory(None).await;
-        let me = self.state.meta.app_id;
-        Ok(self
-            .take(result)
-            .await?
-            .apps
-            .into_iter()
-            .find(|app| app.app_id == me)
-            .map(|entry| entry.record))
+        let own = self.read_own_directory().await?;
+        Ok(own.entry.record.into_verified())
     }
 
     /// Take `cert` with `later`, the record of the app the Dispatch holds under it, another
     /// device's: as it is ([`App::took_elsewhere`]), or, with a record change kept here,
-    /// signed anew over it, later than both ([`NextBody::over`]).
+    /// signed anew over it, later than both ([`NextBody::over`]). `accepted` is false for one
+    /// read on the Homeserver: the service followed may never have seen it.
     async fn take_later(
         &mut self,
         cert: AppCert,
         later: AppRecord,
         at: Option<(u64, u64)>,
+        accepted: bool,
     ) -> Result<bool, AppError> {
         if let Some(refusal) = self.protocols.certificate_refusal(&cert) {
             self.refuse_cert(&cert, refusal).await?;
@@ -241,7 +231,8 @@ impl App {
             } else {
                 Taken::AsIs(taken.clone())
             };
-        self.take_cert(cert, record, Some(taken), at).await
+        self.take_cert(cert, record, accepted.then_some(taken), at)
+            .await
     }
 
     /// The record held, signed once under `cert`, a renewal about to be taken, later than
@@ -412,26 +403,27 @@ impl App {
     /// under the certificate the app presents, each protocol whose member it changes told
     /// ([`App::took_elsewhere`]). One under another certificate is the renewal checks' to
     /// take; an older one changes nothing.
-    async fn take_published_base(&mut self, published: &AppRecord) -> Result<(), AppError> {
+    ///
+    /// With `aside`, as after a load, the answer came out of the feed's order: a kept record
+    /// is judged against the record it was built over, and the member changes are told in
+    /// that order. `accepted` as in [`App::take_later`].
+    async fn take_published_base(
+        &mut self,
+        published: &AppRecord,
+        aside: bool,
+        accepted: bool,
+    ) -> Result<(), AppError> {
         let held = AppRecord::verify(&self.state.record, &self.state.meta.identity)?;
         if self.state.pending_record.is_some() {
-            // After a load, a kept record is judged against the record it was built over.
-            if self.load_read_due() {
-                return Box::pin(self.take_published_over_kept(published)).await;
+            if aside {
+                return Box::pin(self.take_published_over_kept(published, accepted)).await;
             }
             return Ok(());
         }
         // The held record itself: the Dispatch accepted it, as the store it came from knew
         // or not.
         if published.signed() == &self.state.record {
-            if self.state.accepted.as_ref() != Some(&self.state.record) {
-                let record = self.state.record.clone();
-                let mut tx = self.tx()?;
-                self.note_accepted(&record, &mut tx)?;
-                self.commit(tx).await?;
-                self.took_accepted(record);
-            }
-            return Ok(());
+            return self.held_is_accepted(accepted).await;
         }
         // A later one, or another body at the same time: the Dispatch's is the base, and no
         // record is signed over a body the app didn't take. A record more than the clock
@@ -444,16 +436,48 @@ impl App {
         }
         let later = published.signed().clone();
         let mut tx = self.tx()?;
-        // After a load, out of the feed's order: its member changes are told in that order.
-        let hold = self.load_read_due();
-        self.took_elsewhere_holding(&mut tx, &later, hold).await?;
+        self.took_elsewhere_holding(&mut tx, &later, aside).await?;
+        self.commit_base(tx, later, accepted).await
+    }
+
+    /// Commit `tx` with `later` as the record held, the newest the Dispatch accepted too when
+    /// `accepted`.
+    async fn commit_base(
+        &mut self,
+        mut tx: Tx,
+        later: SignedDoc,
+        accepted: bool,
+    ) -> Result<(), AppError> {
         tx.put(key::RECORD, &later)?;
-        tx.put(key::ACCEPTED_RECORD, &later)?;
+        if accepted {
+            tx.put(key::ACCEPTED_RECORD, &later)?;
+        }
         self.commit(tx).await?;
-        self.state.record = later.clone();
-        self.state.accepted = Some(later);
+        if accepted {
+            self.state.accepted = Some(later.clone());
+        }
+        self.state.record = later;
         self.published_check = None;
         Ok(())
+    }
+
+    /// The record held was read back: when `accepted`, from the Dispatch, which so accepted it.
+    async fn held_is_accepted(&mut self, accepted: bool) -> Result<(), AppError> {
+        if accepted && self.state.accepted.as_ref() != Some(&self.state.record) {
+            let record = self.state.record.clone();
+            let mut tx = self.tx()?;
+            self.note_accepted(&record, &mut tx)?;
+            self.commit(tx).await?;
+            self.took_accepted(record);
+        }
+        Ok(())
+    }
+
+    /// Take `copy`, the app's own record on its Homeserver, as [`App::take_published_base`]
+    /// takes the directory's, with a renewal it carries that the own `identity.json` lists.
+    pub(super) async fn take_published_record(&mut self, copy: &AppRecord) -> Result<(), AppError> {
+        self.take_published_base(copy, true, false).await?;
+        Box::pin(self.take_entry_cert(copy, None, false)).await
     }
 
     /// After a load, with a record kept from an earlier run: that record was built over the
@@ -467,17 +491,14 @@ impl App {
     /// `published` is the base, in one commit. One under another certificate, ahead of the
     /// clock or older than the accepted record is left as the restore's classification
     /// makes it.
-    async fn take_published_over_kept(&mut self, published: &AppRecord) -> Result<(), AppError> {
+    async fn take_published_over_kept(
+        &mut self,
+        published: &AppRecord,
+        noted: bool,
+    ) -> Result<(), AppError> {
         let identity = self.state.meta.identity;
         if published.signed() == &self.state.record {
-            if self.state.accepted.as_ref() != Some(&self.state.record) {
-                let record = self.state.record.clone();
-                let mut tx = self.tx()?;
-                self.note_accepted(&record, &mut tx)?;
-                self.commit(tx).await?;
-                self.took_accepted(record);
-            }
-            return Ok(());
+            return self.held_is_accepted(noted).await;
         }
         let accepted = match &self.state.accepted {
             Some(accepted) => Some(AppRecord::verify(accepted, &identity)?),
@@ -522,13 +543,8 @@ impl App {
         self.took_elsewhere_holding(&mut tx, &later, true).await?;
         held.put(&mut tx)?;
         self.tell_held_record_edits(&mut tx, &held)?;
-        tx.put(key::RECORD, &later)?;
-        tx.put(key::ACCEPTED_RECORD, &later)?;
-        self.commit(tx).await?;
+        self.commit_base(tx, later, noted).await?;
         self.state.pending_record = None;
-        self.state.record = later.clone();
-        self.state.accepted = Some(later);
-        self.published_check = None;
         Ok(())
     }
 
@@ -997,7 +1013,7 @@ impl App {
             if !self.record_members().await?.is_empty() {
                 // Unsigned edits still belong to the certificate they were given for.
                 // Judge them for this renewal before any signature can carry them.
-                self.take_later(cert.clone(), later, None).await?;
+                self.take_later(cert.clone(), later, None, true).await?;
                 if newer {
                     self.take_own_copy(identity).await?;
                 }
@@ -1089,28 +1105,82 @@ impl App {
         Ok(Some(found))
     }
 
+    /// Deliver a record under the certificate the own `identity.json` lists, before the
+    /// app's feed is read: after a restore whose key the service takes only then (Dispatch
+    /// spec 3.2, 12.4; Dispatch wire 6.2). The service knows of a renewal before the
+    /// Homeserver shows it (Dispatch wire 3.8), so its directory is read again first. The app
+    /// may present the listed certificate already, its record not delivered when the backup
+    /// was taken: that record goes as it is. An entry that doesn't verify is gone on over here,
+    /// since the feed waits for the key ([`App::go_on_from_held_record`]). Otherwise the feed is
+    /// looked through for the certificate's `cert.put` ([`App::look_for_listed_renewal`]):
+    /// nothing is passed or handed over. A look the call's time doesn't allow to finish goes on
+    /// at the next read.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NotNow`] when it isn't found or can't be taken, tried again at the next
+    /// read; a failed call or commit.
+    pub(super) async fn take_listed_cert_ahead(&mut self) -> Result<(), AppError> {
+        let current = match self.base_unread_now() {
+            Some(RecordBaseCause::EntryUnverified) => {
+                Box::pin(self.go_on_from_held_record()).await?
+            }
+            _ => matches!(self.take_listed_cert().await?, Listed::Entry(_)),
+        };
+        if !current {
+            return Err(Refusal::NotNow("the app is not current at this service".into()).into());
+        }
+        if self.holds_listed_cert() {
+            return self.deliver_held_record().await;
+        }
+        let budget = self.begin_budget();
+        while self.look_for_listed_renewal().await? && !self.spent(&budget) {}
+        if self.holds_listed_cert() {
+            return Ok(());
+        }
+        Err(Refusal::NotNow(
+            "the certificate the own identity.json lists for the app can't be taken yet".into(),
+        )
+        .into())
+    }
+
+    fn holds_listed_cert(&self) -> bool {
+        let listed = self.state.own_doc.listed_cert(&self.state.meta.app_id);
+        listed == Some(self.state.cert.hash())
+    }
+
+    /// Deliver the record held as it is signed, once the base it builds on is known.
+    async fn deliver_held_record(&mut self) -> Result<(), AppError> {
+        self.record_base_known()?;
+        if self.state.pending_record.is_none() {
+            let record = AppRecord::verify(&self.state.record, &self.state.meta.identity)?;
+            let mut tx = self.tx()?;
+            let pending = self.stage_own_record(&record, &mut tx)?;
+            self.commit(tx).await?;
+            self.state.pending_record = Some(pending);
+        }
+        self.deliver_record().await?;
+        Ok(())
+    }
+
     /// What the Dispatch's directory shows it holds for this app, beside the record `batch`
     /// delivers (Dispatch spec 4.2): a record more than the clock tolerance ahead of the
     /// device clock is ignored, and a different body at the same `updated_at` is a conflict.
     async fn dispatch_holds(&mut self, batch: &Batch) -> Result<Held, AppError> {
         let record = delivered_record(batch)?;
         let mine = AppRecord::verify(&record, &self.state.meta.identity)?;
-        let me = self.state.meta.app_id;
-        let result = self.client.directory(None).await;
-        let directory = self.take(result).await?;
-        let Some(entry) = directory.apps.iter().find(|app| app.app_id == me) else {
+        let own = self.read_own_directory().await?;
+        let Some(shown) = own.entry.record.into_verified() else {
             return Ok(Held::Other);
         };
-        if entry.record.is_ahead(self.now()) {
+        if shown.is_ahead(self.now()) {
             return Ok(Held::Other);
         }
-        Ok(if entry.record.signed() == &record {
+        Ok(if shown.signed() == &record {
             Held::This
         } else {
-            match entry.record.order(&mine) {
-                RecordOrder::Later => {
-                    Held::Later(Box::new((entry.record.clone(), directory.identity.clone())))
-                }
+            match shown.order(&mine) {
+                RecordOrder::Later => Held::Later(Box::new((shown, own.directory.identity))),
                 RecordOrder::Conflict => Held::Conflict(mine.updated_at()),
                 RecordOrder::Same | RecordOrder::Earlier => Held::Other,
             }
@@ -1167,8 +1237,8 @@ impl App {
     /// one checked (Dispatch spec 12.4 step 1 "Certificate"). A newer document that removes
     /// the app or names another generation is taken and nothing more is done here
     /// ([`Listed::NotCurrentHere`]): the read stops, or follows the provider change, and
-    /// registers nothing at this Dispatch. Otherwise it returns the own receive key record the
-    /// same directory shows, which the restore's key check reads ([`Listed::Key`]).
+    /// registers nothing at this Dispatch. Otherwise it returns the own entry the same directory
+    /// shows ([`Listed::Entry`]).
     pub(crate) fn take_listed_cert(
         &mut self,
     ) -> crate::transport::BoxFuture<'_, Result<Listed, AppError>> {
@@ -1182,7 +1252,7 @@ impl App {
     /// A directory can carry the newer identity-signed document that its head sends us
     /// to (Dispatch wire 7.1, 7.4.10). Both certificate readers stop at that document.
     pub(super) async fn read_own_directory(&mut self) -> Result<OwnDirectory, AppError> {
-        let result = self.client.own_directory(self.state.meta.app_id).await;
+        let result = self.client.own_directory(&self.state.cert).await;
         let later = Box::pin(self.observe_own_answer()).await?;
         let own = self.take_answer(result, true).await?;
         if later.is_some_and(|generation| own.directory.identity.generation() != generation) {
@@ -1197,32 +1267,33 @@ impl App {
     /// carries, the base it settles and the certificate it lists ([`App::take_listed_cert`]).
     /// Whichever step read it, a load's own read, a restore's or a cause's re-read, a
     /// registration's or a renewal's look, an answer taken and classified resolves the base
-    /// after a load, cause or not ([`App::base_after_load_taken`]; Dispatch spec 4.2, "The
-    /// base after a load"). One that names a change at the Dispatch resolves nothing.
+    /// after a load, but for an entry that doesn't verify ([`App::base_after_load_taken`]; Dispatch spec 4.2, "The
+    /// base after a load"), and its receive key is compared after a restore, unless it is there
+    /// and doesn't verify ([`App::check_key_after_restore`]). One that names a change at the
+    /// Dispatch resolves nothing.
     pub(super) async fn take_directory_cert(
         &mut self,
         own: OwnDirectory,
     ) -> Result<Listed, AppError> {
         let listed = self.take_directory_entry(own).await?;
-        if !matches!(listed, Listed::NotCurrentHere) {
+        if let Listed::Entry(entry) = &listed {
+            // The key first: until it is compared, the restore's rule holds the base.
+            if !entry.receive_key.is_unreadable() {
+                self.check_key_after_restore(entry.receive_key.verified())
+                    .await?;
+            }
             Box::pin(self.base_after_load_taken()).await?;
         }
         Ok(listed)
     }
 
-    async fn take_directory_entry(
+    /// Take the newer own `identity.json` a directory answer carries. Whether the app is still
+    /// current at this service.
+    pub(super) async fn take_directory_identity(
         &mut self,
-        OwnDirectory {
-            directory,
-            head,
-            unverified,
-        }: OwnDirectory,
-    ) -> Result<Listed, AppError> {
-        let me = self.state.meta.app_id;
-        // Whether this answer settles the base, decided before anything it brings is taken.
-        let settling = self.base_unsettled();
-        // Before anything the answer brings is taken.
-        self.answer_ends_go_ahead(unverified);
+        directory: &Directory,
+        head: &SignedHead,
+    ) -> Result<bool, AppError> {
         let at = (head.generation == directory.identity.generation())
             .then_some((head.generation, head.seq));
         if directory.identity.version() > self.state.own_doc.version() {
@@ -1235,40 +1306,54 @@ impl App {
             .await?;
         }
         if self.not_current_here().is_some() {
-            return Ok(Listed::NotCurrentHere);
+            return Ok(false);
         }
         if head.generation > self.state.meta.generation {
             // The directory's document did not advance the held identity.
             return Err(Self::later_generation_answer());
         }
-        let Some(entry) = directory.apps.into_iter().find(|app| app.app_id == me) else {
-            // No entry of the app: the held record is the base. One there that doesn't
-            // verify leaves it unread, and shows no key.
-            Box::pin(self.settle_base_if(None, unverified, settling)).await?;
-            return Ok(match unverified {
-                Some(_) => Listed::Unverified,
-                None => Listed::NoEntry,
-            });
-        };
-        // Boxed: a record held across the steps below would widen every read's future.
-        let shown = Box::new(entry.record);
-        let key = entry.receive_key;
-        // Each answer while the base is unsettled, a retry's too.
-        if settling {
-            self.take_published_base(&shown).await?;
+        Ok(true)
+    }
+
+    async fn take_directory_entry(
+        &mut self,
+        OwnDirectory {
+            directory,
+            head,
+            entry,
+        }: OwnDirectory,
+    ) -> Result<Listed, AppError> {
+        // Whether this answer settles the base, decided before anything it brings is taken.
+        let settling = self.base_unsettled();
+        if !self.take_directory_identity(&directory, &head).await? {
+            return Ok(Listed::NotCurrentHere);
         }
-        Box::pin(self.take_entry_cert(&shown, at)).await?;
+        // Without one, the held record is the base.
+        if let Some(shown) = entry.record.verified() {
+            // Each answer while the base is unsettled, a retry's too.
+            if settling {
+                let aside = self.load_read_due();
+                self.take_published_base(shown, aside, true).await?;
+            }
+            let at = (head.generation == directory.identity.generation())
+                .then_some((head.generation, head.seq));
+            Box::pin(self.take_entry_cert(shown, at, true)).await?;
+        }
         // What the answer settles of the base, once any renewal its record carries is taken.
-        Box::pin(self.settle_base_if(Some(&shown), None, settling)).await?;
-        Ok(Listed::Key(key))
+        if settling {
+            Box::pin(self.settle_base(&entry)).await?;
+        }
+        Ok(Listed::Entry(entry))
     }
 
     /// Take the certificate the own `identity.json` lists for the app, from a kept renewal or
-    /// from `shown`, the app's record in the same directory answer.
+    /// from `shown`, the app's record in the same directory answer. `accepted` as in
+    /// [`App::take_later`].
     async fn take_entry_cert(
         &mut self,
         shown: &AppRecord,
         at: Option<(u64, u64)>,
+        accepted: bool,
     ) -> Result<(), AppError> {
         let Some(listed) = self.state.own_doc.listed_cert(&self.state.meta.app_id) else {
             return Ok(());
@@ -1297,7 +1382,7 @@ impl App {
             // refused for its certificate, and read as the app not current.
             // One the protocols can't run with is refused, and the app goes on with the
             // certificate it presents.
-            Box::pin(self.take_later(cert, shown.clone(), at)).await?;
+            Box::pin(self.take_later(cert, shown.clone(), at, accepted)).await?;
         }
         Ok(())
     }
@@ -1319,116 +1404,92 @@ impl App {
             || self.state.base_unread.is_some()
     }
 
+    /// Whether a restore's first read is still to come. One that read an entry that doesn't
+    /// verify is over, though it compares the receive key only once that verifies.
+    pub(super) fn restore_read_due(&self) -> bool {
+        self.state.base_unread.is_none() && self.restore_base_unsettled()
+    }
+
     /// Whether the base after a load is still to be read: no directory answer this run took
     /// the app's entry, and no restore's own first read is due, whose rule holds instead
     /// ([`App::record_base_known`]).
     pub(crate) fn load_read_due(&self) -> bool {
-        !self.base_read
-            && !self
-                .state
-                .restore
-                .as_ref()
-                .is_some_and(|restore| !restore.key_checked)
+        !self.base_read && !self.restore_read_due()
     }
 
     /// After a restore, settle from a directory answer whether the record the Dispatch holds
     /// for the app is a base the next record builds on (Dispatch spec 4.2). It is when the
-    /// answer has no entry of the app, the held record being the base, or a record that
-    /// carries the certificate the app presents, its own or an earlier one, compared with
-    /// the held one already ([`App::take_published_base`]). It isn't for an entry that
-    /// doesn't verify (`unverified`, its [`EntryDigest`]), for a record under a renewal the
-    /// app refused, or for one under any other certificate: the cause is kept (`rbase`) and
-    /// told once ([`AppEvent::RecordBaseUnread`]), in one commit, and no change of the
-    /// record is signed or sent until an answer settles it ([`App::record_base_known`]). A
-    /// cause that changes is told again, and so is an entry that doesn't verify other than
-    /// the one held (`rbasee`, kept in the commit of the event told for it); a base settled
-    /// removes both.
-    pub(super) async fn settle_base(
-        &mut self,
-        shown: Option<&AppRecord>,
-        unverified: Option<EntryDigest>,
-    ) -> Result<(), AppError> {
-        let unsettled = self.base_unsettled();
-        self.settle_base_if(shown, unverified, unsettled).await
-    }
-
-    /// [`App::settle_base`] with whether the base is to be settled decided by the caller,
-    /// before the answer's other steps ran.
-    async fn settle_base_if(
-        &mut self,
-        shown: Option<&AppRecord>,
-        unverified: Option<EntryDigest>,
-        unsettled: bool,
-    ) -> Result<(), AppError> {
-        if !unsettled {
-            return Ok(());
-        }
+    /// answer has no entry of the app, the held record being the base, or a record that carries
+    /// the certificate the app presents, its own or an earlier one, compared with the held one
+    /// already ([`App::take_published_base`]). It isn't for an entry that doesn't verify, for a
+    /// record under a renewal the app refused, or for one under any other certificate: the
+    /// cause is kept (`rbase`) and told once ([`AppEvent::RecordBaseUnread`]), in one commit,
+    /// and no change of the record is signed or sent until an answer settles it
+    /// ([`App::record_base_known`]) or the app goes on over an entry that doesn't verify
+    /// ([`App::go_on_from_held_record`]). A cause that changes is told again. That the app went
+    /// on is kept until an entry that verifies is read (`rentry`), so an answer without one, or
+    /// with another that doesn't verify, doesn't make it go on again.
+    ///
+    /// The caller asks before the answer's other steps whether the base is to be settled
+    /// ([`App::base_unsettled`]).
+    pub(super) async fn settle_base(&mut self, shown: &OwnEntry) -> Result<(), AppError> {
         let protocols = &self.protocols;
-        let cause = base_cause(&self.state.cert, shown, unverified.is_some(), |cert| {
+        let cause = base_cause(&self.state.cert, shown, |cert| {
             protocols.certificate_refusal(cert).is_some()
         });
-        self.answer_ends_go_ahead(unverified);
-        // A go-ahead this answer ended is told with the cause it settles, even unchanged.
-        let lost = matches!(self.state.go_ahead, GoAhead::Lost { .. });
-        // An entry that doesn't verify is told again when it isn't the one held, none held
-        // included: the user answers for one entry (Dispatch spec 4.2).
-        let same_entry = cause != Some(RecordBaseCause::EntryUnverified)
-            || self.state.base_entry.map(|entry| entry.digest) == unverified;
-        if cause == self.state.base_unread && !lost && same_entry {
+        let entry = match self.state.unread_entry {
+            None if !shown.verifies() => Some(UnreadEntry {
+                kid: self.current_kid(),
+                went_on: false,
+            }),
+            kept => kept.filter(|kept| {
+                !shown.verifies() || (kept.went_on && shown.record.verified().is_none())
+            }),
+        };
+        if cause == self.state.base_unread && entry == self.state.unread_entry {
             return Ok(());
         }
         let mut tx = self.tx()?;
-        let mut entry = None;
         match cause {
             Some(cause) => {
                 tx.put(key::RECORD_BASE, &cause)?;
-                // The entry, in the commit of the event told for it: a go-ahead answers that
-                // event alone.
-                let (told, kept) = self.tell_base_unread(&mut tx, cause, unverified)?;
-                entry = kept;
-                if lost {
-                    // Should this commit apply but answer otherwise, the rebuild finds it.
-                    self.state.go_ahead = GoAhead::Lost { told: Some(told) };
+                if self.state.base_unread != Some(cause) {
+                    self.keep_duty(&mut tx, Duty::RecordBaseUnread { cause })?;
                 }
             }
             None => tx.delete(key::RECORD_BASE)?,
         }
-        // Any other cause, or a base settled: no entry is kept.
-        if entry.is_none() {
-            tx.delete(key::RECORD_BASE_ENTRY)?;
+        match &entry {
+            Some(entry) => tx.put(key::UNREAD_ENTRY, entry)?,
+            None => tx.delete(key::UNREAD_ENTRY)?,
         }
         self.commit(tx).await?;
         self.state.base_unread = cause;
-        self.state.base_entry = entry;
-        if lost {
-            self.state.go_ahead = GoAhead::None;
-        }
+        self.state.unread_entry = entry;
         Ok(())
     }
 }
 
 /// What a directory answer after a restore settles of the base (`STATE.md`, "The restored
-/// base"): `shown`, the app's record in the answer when its entry verifies, with
-/// `skipped` when the entry is there and doesn't verify; `presented`, the certificate the
-/// app presents; `refused`, whether the protocols refuse a certificate now. No entry, or a
-/// record that carries the certificate presented (it or an earlier one with its keys),
-/// leaves no cause. A renewal of the presented certificate, with its keys, that the
-/// protocols refuse is judged from that certificate at every answer.
+/// base"): `shown`, the app's entry in the answer; `presented`, the certificate the app
+/// presents; `refused`, whether the protocols refuse a certificate now. No entry, or a
+/// record that carries the certificate presented (it or an earlier one with its keys) in an
+/// entry that verifies, leaves no cause. A renewal of the presented certificate, with its
+/// keys, that the protocols refuse is judged from that certificate at every answer.
 pub(super) fn base_cause(
     presented: &AppCert,
-    shown: Option<&AppRecord>,
-    skipped: bool,
+    shown: &OwnEntry,
     refused: impl Fn(&AppCert) -> bool,
 ) -> Option<RecordBaseCause> {
-    match shown {
-        None if skipped => Some(RecordBaseCause::EntryUnverified),
-        None => None,
-        Some(record) if record.carries(presented) => None,
+    match shown.record.verified() {
+        Some(record) if record.carries(presented) => {}
         Some(record) if is_renewal(presented, record.cert()) && refused(record.cert()) => {
-            Some(RecordBaseCause::CertificateRefused)
+            return Some(RecordBaseCause::CertificateRefused);
         }
-        Some(_) => Some(RecordBaseCause::OtherCertificate),
+        Some(_) => return Some(RecordBaseCause::OtherCertificate),
+        None => {}
     }
+    (!shown.verifies()).then_some(RecordBaseCause::EntryUnverified)
 }
 
 /// Whether a renewal `renewal` of the certificate presented is built over `shown`, the
@@ -1457,16 +1518,11 @@ enum Held {
 
 /// What [`App::take_listed_cert`] found.
 pub(crate) enum Listed {
-    /// The app is current here and has a verified directory entry: its current receive key
-    /// record, or `None` when no receive key is current (for example after a scope-removing
-    /// reduction cut it off).
-    Key(Option<pubky_dispatch_core::records::ReceiveKeyRecord>),
-    /// The app is current here and has no directory entry at the service yet.
-    NoEntry,
+    /// The app is current here, with its own entry: both parts are missing while the service
+    /// has none.
+    Entry(Box<OwnEntry>),
     /// The newest own `identity.json` removes the app or names another generation.
     NotCurrentHere,
-    /// The app's entry is there and doesn't verify: no key of it is read.
-    Unverified,
 }
 
 /// The record a kept `app.put` batch delivers.

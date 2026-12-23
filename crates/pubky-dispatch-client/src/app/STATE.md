@@ -419,8 +419,8 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
 | `ident/<pubky>/dispatch_read` | the version covered by the lookup, its starting time capped by the signed time of each service needed to complete it, its number, and whether the Dispatch copy was read, stale or unavailable | |
 | `ident/<pubky>/dispatch_lookups` | the number of the last Dispatch lookup begun for a counterparty, which orders the lookups whatever the clock reads | |
 | `rk/<n>` | a held receive key: secret, signed record, registration `seq` and service time, whether the service followed is known to hold its registration (`registered`: not while unanswered, nor after a provider loss until the next service registers one), pending batch | yes |
-| `kid/<kid>` | a kid this app or one of its devices made, kept after the key is deleted | |
-| `reg/<n>` | a registration of the own app whose key this device doesn't hold: own, or awaiting device sync. One rule judges a registration no device of the app made wherever it is met (the restore's key check, the feed, a registration conflict, a provider loss's, the own directory entry after a move or a key change in place and before the first write after a load or a provider loss, and the device sync): one above the app's newest registered key pauses the app (`pause`), and any while the last restore's own key is still to register is the app's own (Dispatch spec 3.6); on an app that shares its keys it awaits the device sync, which also covers one a device registered a key above. The record is in the store, so it holds across a crash between following a provider change and the restore's key check | |
+| `kid/<kid>` | a kid this app or one of its devices made, kept after the key is deleted unless the key was never registered | |
+| `reg/<n>` | a registration of the own app whose key this device doesn't hold: own, or awaiting device sync. One rule judges a registration no device of the app made wherever it is met (the directory at a restore's first read, the feed, a registration conflict, a provider loss's, the own directory entry after a move or a key change in place and before the first write after a load or a provider loss, and the device sync): one above the app's newest registered key pauses the app (`pause`), and any while the last restore's own key is still to register is the app's own (Dispatch spec 3.6); on an app that shares its keys it awaits the device sync, which also covers one a device registered a key above. The record is in the store, so it holds across a crash between following a provider change and that read | |
 | `rotation` | the last rotation's time, and whether an envelope to the current key was opened since | |
 | `device` | whether the app shares its keys across devices | |
 | `cursor` | the processed position, the cursor the service holds, the deferral, the cursor's time, and `sent`: the furthest `seq` of this sequence a record replacement's first send carried the cursor to, kept once that replacement's batch ended applied or of unknown outcome (`App::end_kept_batch`), which the held cursor counts as sent; never lowered, reset with the sequence at a provider loss, carried by a backup. While the move is the hold's (`cursor_generation`) or a kept batch's (`cursor_seq` in `opq/`, read from its index `opqm/`), the held cursor counts it from there, and a refused batch takes it away with it | |
@@ -450,22 +450,23 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
 | `record/accepted` | the newest record the Dispatch accepted from the app, the one a publication writes: written in the commit that records an accepted `app.put` (a delivery, the join's registration, a re-registration at a new service), and never from a refused one. A `409 conflict` naming no record is an acceptance only when the Dispatch's directory shows it holds the very record; one whose directory shows a later record of the app, another device's, drops `pending/record` as superseded and, when the later record carries the certificate the app presents, takes it here and as `record`, in the same commit: the app's next record builds on it, so the dropped body is never signed again. One carrying a renewal another device took that the newest `identity.json` lists is first taken with that certificate, as after a restore, and then so; one under any other certificate, which only a faulty Dispatch shows, is never taken: `pending/record` is dropped alone. A backup carries it apart from `record`, which may hold a record whose `app.put` was refused or never answered, and a restore takes it from there, never from `record` (none from a backup without it); the record held then goes to the Dispatch only with the next change, signed anew, and is never published before the Dispatch accepts it. A provider loss deletes it until the new service accepts the re-registration | |
 | `alarm` | the alarm that stopped the app, deleted in the commit that follows a later generation | |
 | `pause` | the pause of a copy another copy of the app took over from: the number of the key that copy registered and when this one learned of it (`Pause`), written with the duty event that tells the host, in the commit of the page or answer that showed it. A `leave` the service hasn't answered goes in the same commit. No call ends the pause but a restore, whose commit deletes the namespace. A load reads it before any request. Whether the app looked at its own directory entry since the load isn't kept: each load looks again (Dispatch spec 3.6) | |
-| `restore` | after a restore: the backup's highest `n`, the key check, the end of the registrations the restore takes as its own (set at the key check: the key it registered, or one above the backup's highest when the restored key was current), whether a key of its own is still to register (`key_open`; a key of the backup met in the feed doesn't end it, and a key that takes the number first, whoever made it, has the key check run again at the next read), whether the key check found the restored key current (`key_current`, for the held cursor's verdict; null before the key check and when no key was read), reconcile mode; it goes when reconciliation ends with the restore's checks done (`key_open` ended, and `rpage` is gone), and no registration is judged by the restore rule after. Reconciliation ended before then, by the user (`App::end_reconcile`), keeps it with reconcile mode off, so the checks still to run judge by it, and the held cursor's verdict keeps its `key_current`. Once `rpage` is gone it judges nothing new, every registration it takes having been met, and goes with the next end of reconcile mode (as after a provider loss or a continuity gap) or is replaced by the next restore. Before the key check the app reads its directory: it takes the own `identity.json` there if newer than the backup's, and the certificate that lists from its own record, under the renewal checks, so a renewal another device of the app took since, whose `cert.put` is a stub by then, is taken at the first read | |
+| `restore` | after a restore: the backup's highest `n`, whether its own key is still to register (`key_open`: until the service answers that registration or the feed shows it, every registration the app doesn't know is its own), whether a read took the app's own directory entry since (`key_checked`), whether that entry showed a key of the backup (`key_current`, for the held cursor's verdict). While it is present the app is in reconcile mode; it goes when reconciliation ends with the restore's checks done (its key registered, and `rpage` gone), and no registration is judged by the restore rule after. No protocol can end reconciliation before then. Before the key check the app reads its directory: it takes the own `identity.json` there if newer than the backup's, and the certificate that lists from its own record, under the renewal checks, so a renewal another device of the app took since, whose `cert.put` is a stub by then, is taken at the first read | |
 | `hcur` | the last restore's check of the cursor the service holds (Dispatch spec 12.4 "The held cursor"): the backup's committed position, when the restore ran, and the verdict (`HeldCursor`), settled at the first page that isn't a frozen service's read once the own `identity.json` was confirmed after the restore, `Unknown` at once if a batch is sent first whose cursor move goes past the backup's position or isn't, with it, of the current sequence; written in the restore's commit and in one before the settling page's items are handled, and deleted with `restore` when reconciliation ends with the restore's checks done. A clean verdict turns ahead when a later page reports a cursor ahead of the furthest position the app committed or sent, for an app whose devices don't share its cursor, and reads unknown once the backup's generation is no longer of the current sequence | |
-| `rpage` | after a restore, until a read reached the end of the feed once `key_open` (`restore`) had ended, and with it the registrations the restore takes as its own: written in the restore's commit, deleted in the commit of the first page that, read after that, shows nothing more to follow and is processed to its end (not stopped, nor cut short by a listing or the call's budget). That commit also keeps the one duty event that tells the host of the first of them. Every registration the restore takes lies before that end, so each was met, and the chain decided the continuity from the backup's position, which it leaves open only on a page with more to follow (Dispatch spec 8.3, 12.4 step 2.4). While it is held the restore's checks aren't done, so `App::end_reconcile_for` refuses and reconciliation's end keeps `restore`. | |
+| `rfrom` | the hash of the backup the store was restored from last, over its bytes, in base64url: written by every restore in its one commit, absent in a store no restore wrote, and carried by no backup. `App::restore` of the same backup goes on with the store as it is, as `App::already_restored` says, when the app isn't paused, stopped on an alarm, left or gone, every record of the namespace and every duty event and owed call read, and the load succeeds; else it restores (Dispatch spec 12.4). `App::restore_from_store` always restores | |
+| `rpage` | after a restore, until a read reached the end of the feed with the restore's own key registered: written in the restore's commit, deleted in the commit of the first page that shows nothing more to follow and is processed to its end (not stopped, nor cut short by a listing or the call's budget). That commit also keeps the one duty event that tells the host of the first of them. Every registration the restore takes lies before that end, so each was met, and the chain decided the continuity from the backup's position, which it leaves open only on a page with more to follow (Dispatch spec 8.3, 12.4 step 2.4). While it is held the restore's checks aren't done, so `App::end_reconcile_for` refuses. | |
 | `hgap` | The sequence and highest held cursor handed to the protocols as a missed notice. A layered backup installs this progress with their effects. Each still-owed higher report at the same comparison position has a separate `owed/<generation>/<seq>/<held>` entry. | |
 | `leave` | a leave in progress or done, committed before a publishing app deletes its Homeserver record: from then on nothing is published, across a restart too. A two-step leave calls `leave` only once the delete is made; an immediate leave calls it whatever the delete's outcome, the call's mode deciding, so also after a two-step leave whose delete failed | |
 | `service_time` | the highest comparable service time verified, its key, and the optional offset from the latest stamped answer | |
 | `protos` | the registered protocol names, written by a join, a restore or `App::retire_protocol`. Retirement commits the smaller roster, removal of the outgoing owner's feed position and expiry policy, and any signed app record owed for its advertised kinds together. A load checks the complete stored roster before writing | |
 | `p/<name>/...` | the local state of the protocol `name` (`LocalWrite`): every write a protocol hands over, through a callback, a batch (`OpBatch::for_protocol`), `App::protocol_commit` or `App::forget_processed`, is qualified where it enters the app, and kept so in `pending/effect` and `opq/`, so one protocol's writes, a `DeletePrefix` of its whole key space included, never reach another's | the protocol's |
-| `rcd` | the protocols that ended the reconcile mode under way (`App::end_reconcile_for`); the mode ends, and `rcd` goes, when the last registered protocol ends it. `App::end_reconcile_for` writes nothing and refuses (`Refusal::NotNow`) while the continuity is unverified (`chain_gap`), which only `App::end_reconcile` ends, or while the last restore's checks aren't done: `key_open` hasn't ended, or `rpage` is held, as until a read reaches the end of the feed. Deleted in every commit that starts the mode: a restore (with the namespace), the commit that starts a provider loss, and the read's commit that continues from a checkpoint with continuity unverified, so every protocol reconciles again | |
+| `rcd` | the protocols that ended the reconcile mode under way (`App::end_reconcile_for`); the mode ends, and `rcd` goes, when the last registered protocol ends it. `App::end_reconcile_for` writes nothing and refuses (`Refusal::NotNow`) while the last restore's checks aren't done: its own key isn't registered, or `rpage` is held, as until a read reaches the end of the feed. An unverified continuity (`chain_gap`) holds nothing: the last protocol's call ends it with the mode, in the same commit. Deleted in every commit that starts the mode: a restore (with the namespace), the commit that starts a provider loss, and the read's commit that continues from a checkpoint with continuity unverified, so every protocol reconciles again | |
 | `rexp` | each registered protocol's expiry policy: `Never`, `At` a writable absolute time, or `Lifetime` a positive duration. Absolute deadlines remain fixed; each new record resolves lifetimes from its exact `updated_at`, capped by the current identity's `record_max_age`, and signs the earliest finite expiry. The policy map, record and pending `app.put` commit together. An exact retry keeps its bytes; conflict and certificate re-signing resolve policies again. An unchanged lifetime setter preserves policy and finishes delivery: accepted and pending records keep their bytes, while an unaccepted restored record is signed anew with the saved policies. Removal clears that protocol's policy. A renewal the app takes signs each member with the ask its protocol gives with it (`Protocol::member_for`), in the commit that takes the certificate, and no ask for a member removed; a record taken as it is from another device clears the asks of members absent from it. An unusable sibling policy refuses signing. A policy-only renewal keeps the valid caller's ask; a member setter instead keeps its requested member and ask atomically in `rmem` and `rexp`, so protocols can each replace or withdraw their members in turn. A backup carries the policies (`record_expiries`); restore validates owner, bounds and unique owner names before replacement (Dispatch spec 4.2, wire 3.2) | |
 | `rmem` | unsigned member edits, at most one per registered protocol. A present null removes the member; an absent name leaves it unchanged. Each edit has an explicit policy in `rexp`, written in the same commit. The optional `_changes` member keeps requested accepts, each edited owner's previous policy and whether it requested a renewal even with the same body. A verified time read of the same run can finish these changes. Only the run that saved them signs them: a load moves the row to `rheld/` and `rhelda`, puts each edited owner's previous policy back in `rexp`, and keeps `RecordEditsHeld` for the owners in the same commit. When a draft's own deadline has passed, the read restores its previous policy and reports the refusal once. Every member edit is written with the policy it changes: a row with a member and no policy for it is corrupt. The map is bounded by the operation byte cap, and each setter checks the resulting record's JSON and minimum operation size before retaining it. Every signature checks the exact resolved finite or null expiry against the operation cap; a lapsed sibling's future expiry is not invented for the unsigned check. Every local signature applies the edits, including after a record conflict, before a renewed certificate's protocol callbacks, and during retirement of another owner. The record and pending `app.put` commit deletes applied edits; an unanswered delivery then retries the exact signed bytes. The desired-state accessor reports pending edits separately from the held signed record and publication result. Backups carry them as `record_members`, with `_changes` as `record_changes`, and under them what `rheld/` holds, in the same form; a restore validates owners, unique names, matching policies, form and size, each edit on its own, and installs them in `rheld/`, never here. A restore in place holds the store's own aside over the backup's, and keeps the store's own held record, with its `rexp`, as the base when it is newer than the backup's under the same certificate. After a restore no record is changed, signed or published until the first read took the directory's record of the app as the base, when it verifies under the certificate presented and is newer or another body at the same time, and finished the restore's key check (`App::record_base_known`, `App::take_published_base`). A newer local signature establishes newer intent independently of delivery; it is not called publication. Retirement waits for the retiring owner's edit to be signed (Dispatch spec 4.2, 12.4) | |
 | `rheld/<protocol>` | the unsigned record edit of a registered protocol held aside at a load or restore: the member asked or its removal, the expiry policy asked, and whether a renewal was asked. One key a protocol, so each is read, written and cleared alone, and each is written once: a load's hold writes only what it newly holds. No signing code reads it: the protocol reads its entry (`App::held_record_edit`), submits it again with the ordinary setter, and clears it (`App::clear_held_record_edit`), the only call that deletes it; a later unsigned edit of the same protocol held aside replaces it, and a protocol isn't retired while it has one. Written by a load, from `rmem`, with `RecordEditsHeld` in the same commit for the entries the store didn't hold already; an edit of a protocol not registered at that load is kept under its key, untold. Written by every restore, from the backup's unsigned edits and, in place, the store's own over them, with one `RecordEditsHeld` in the same commit for all it holds, in place of those the store kept. Read and carried only as fits now: entries of registered protocols that decode and that one record takes. One that doesn't is skipped by a load, a backup and a restore, never their error; its own read fails with `InvalidData`, and its clearing deletes the key undecoded. A restore counts the entries it leaves behind, the store's and its `rmem`'s, in `RestoreLeftBehind`. Carried by a backup as unsigned edits (Dispatch spec 4.2) | |
 | `mchgo` | the member changes the read after a load took out of the feed's order (`OwedMemberChanges`): the record taken and the protocols owed its change, one name a protocol, written in the commit that takes the record and told at that record's feed item or at the feed's end ("The base after a load"); a retirement drops its protocol's name, a backup carries no row, and a restore drops it | |
 | `rhelda` | the accepted kinds an unsigned edit asked, held aside as `rheld/` holds a member's: read as those a registered protocol owns (`App::held_accepts`), cleared by `App::clear_held_accepts`, told and carried with the members | |
-| `rbase` | after a restore, or at the read after a load ("The base after a load"), why a read didn't take the record the Dispatch holds for the app as the base the next record builds on (`RecordBaseCause`): its entry doesn't verify, or the record is under a renewal the app refused or under another certificate. Written with `RecordBaseUnread` when the cause is new or changes, or, for `EntryUnverified`, when a read shows an entry that doesn't verify other than the one held (`rbasee`); deleted once a read takes a base, and only then: the user's go-ahead over an entry that doesn't verify (`App::build_on_held_record`) passes the gates in memory, for the generation it was given at and the entry it was given over, and leaves the row. While it is present, every change of the record and every publication is refused (`Refusal::NotNow`), no renewal is taken but one built over a record under a later certificate with the app's keys, and each read reads the directory again. A load with the row present and no `RecordBaseUnread` of its cause pending (with `rbasee`, none but the event it names) tells it again. A go-ahead lost with a reload is not restored: the gates stay closed until the host passes an event's ID again: that of the pending event the load hands it again, which still answers it, or that of the new one. Kept apart from `restore`, which reconciliation's end removes; not carried by a backup: every restore reads its base anew | |
-| `rbasee` | beside `rbase` holding `EntryUnverified` only (`BaseEntry`): the entry that doesn't verify a read left the base unread over, as a digest of its content as the directory answer carried it (a local comparison key, never sent; a change of representation, such as a `null` member against a missing one, counts as another entry and asks the user again), and the counter of the newest `RecordBaseUnread` told for it. Written in the commit of every `RecordBaseUnread` told for that entry (`App::settle_base`, `App::go_ahead_lost`), and deleted in the commit that deletes `rbase` or changes its cause. A go-ahead answers that event alone and holds for that entry alone: `App::build_on_held_record` refuses any other event's ID, and a read that shows another entry that doesn't verify ends it. A load reads it only beside `rbase` holding `EntryUnverified`, and ignores it elsewhere. Absent in a store written before it was kept: then no go-ahead is taken until a read tells the entry with a new event. A load takes a row that doesn't read as absent, and that read writes it again; a store that fails the read still fails the load. Not carried by a backup; a restore clears it with the rest of the store | |
+| `rbase` | after a restore, or at the read after a load ("The base after a load"), why a read didn't take the record the Dispatch holds for the app as the base the next record builds on (`RecordBaseCause`): its entry doesn't verify, or the record is under a renewal the app refused or under another certificate. Written with `RecordBaseUnread` when the cause is new or changes; deleted once a read takes a base, and only then: going on over an entry that doesn't verify (`rentry`, `App::go_on_from_held_record`) passes the gates and leaves the row. While it is present and not passed, every change of the record and every publication is refused (`Refusal::NotNow`), no renewal is taken but one built over a record under a later certificate with the app's keys. While it is present at all, each read reads the directory again. A load with the row present, not passed, and no `RecordBaseUnread` of its cause pending tells it again. Kept apart from `restore`, which reconciliation's end removes; not carried by a backup: every restore reads its base anew | |
+| `rentry` | the app's own directory entry didn't verify, and none that does was read since (`UnreadEntry`): the kid of the newest receive key held when that was first read (`kid`), and whether the app went on over it (`went_on`). Written in the commit that first writes `rbase` as `EntryUnverified`; `went_on` in the commit of `App::go_on_from_held_record` that keeps the record signed again (`pending/record`, `record`), after the one that makes the fresh key due (`rotation`) while `kid` is still the newest, so each goes once, however often the directory answers badly and however often the app loads. Deleted in the commit of a read whose entry verifies as a whole, and of one with no entry while the app hasn't gone on: once it has, an answer with no entry leaves it. Another entry that doesn't verify leaves it, and so does a provider change. Not carried by a backup; a restore clears it with the rest of the store | |
 | `duty/<id>` | a duty event (`AppEvent::is_duty`) with its remaining protocol recipients, written in the commit of the change it reports, until the host acknowledges it (`App::ack_events` or exact `App::ack_event_with`); one per entry stored for good, kept batch or `attempt` dropped, kept batch refused for good, outbox message given up, outbox record job given up (`RecordJobDropped`) or stopped at a delete it wasn't queued against (`RecordJobStopped`), protocol call whose local writes were over the bound (`LocalWritesRefused`), record write whose mark was over its bound (`RecordUncheckable`), record a view first showed divergent (`RecordDivergent`, in the commit that writes `rcdiv/<key>`, kept after the mark is removed), recovery notice raised or cleared (`RecoveryRequired`, `RecoveryNoticeCleared`), alarm ended (`AlarmEnded`, in the commit that deletes `alarm`), what a restore left behind (`RestoreLeftBehind`), unsigned record edits held aside at a load or restore (`RecordEditsHeld`, for the protocols it names), a base left unread after a restore or a load (`RecordBaseUnread`, in the commit that writes `rbase` with a new cause, or `rbasee` with another entry that doesn't verify), a member change the read after a load took, owed until its protocol may be told (`MemberChanged`, in the commit that removes its name from `mchgo`), restored lists not yet verified or left out of a backup, in the restore's commit and in a provider loss's (`ListsUnverified`), entry waiting for sender standing, a key or admission that was dropped past the shared bounds or failed a recipient check when tried again (`StoredEntryDropped`, with its exact message identity, waiting reason, original observed receipt and stable notice ID, without payload or any claim that another copy/effect is absent), released entry that ran as a duplicate (`ReleasedDuplicate`), or account taken as erased (`AccountGone`, in the commit that writes `gone`, and removed unacknowledged in the commit that takes the account back). Only acknowledgements remove them, apart from that: nothing bounds them for a host that never acknowledges | |
 | `dutyn` | the counter the next duty event takes; it only goes up in one store, and a restore in place keeps it | |
 | `dutye` | the store's event epoch, random, chosen once when the store starts empty (the first join, or a restore onto a store without one); every duty event ID carries it with its counter | |
@@ -481,25 +482,27 @@ Deleting the keys on a leave removes `keys`, `naming`, `naming-part`, `rk/`, `sc
 
 ## The restored base
 
+Every read of the app's own directory entry is one (`App::read_own_directory`), and gives its
+two parts by themselves (`OwnEntry`): the record and the receive key record, each verified,
+unreadable or missing. A part that verifies counts whatever the other is.
+
 After a restore, the base a record of the app builds on is read from the Dispatch (Dispatch
 spec 4.2). Its state is: the cause the base is unread for (`rbase`: none,
-`EntryUnverified`, `CertificateRefused` or `OtherCertificate`), with `EntryUnverified` the
-entry that doesn't verify and the newest event told for it (`rbasee`; none in a store
-written before it was kept), the user's go-ahead (in memory, `GoAhead`: none, given at a
-generation over an entry, or lost with its cause not told again yet), the
-`RecordBaseUnread` events
-retained and the cause each names, and a record pending delivery under a certificate. P is
+`EntryUnverified`, `CertificateRefused` or `OtherCertificate`), whether an entry that
+doesn't verify was read, and gone on over, since one that verifies (`rentry`), the
+`RecordBaseUnread` events retained, and a record pending delivery under a certificate. P is
 the certificate the app presents, L the one its newest `identity.json` lists, S the one
 of the record the directory shows; "later" means a later `issued_at` with the same keys
 (a renewal), "other keys" a certificate of this App ID with other keys. The decisions are
 `renewal::base_cause` and `renewal::builds_over`.
 
-A read after a restore, while the restore's key check is outstanding or a cause is held:
+A read after a restore, until a read took the own entry since the restore or a cause is held:
 
 | The directory shows | Next cause | Taken |
 |---|---|---|
 | no entry | none | |
-| an entry that doesn't verify | `EntryUnverified` | no key read |
+| an entry that doesn't verify, its record neither | `EntryUnverified` | no record; a receive key in it that verifies counts as in any other entry: compared after a restore (`App::check_key_after_restore`), judged at the first answer after a load (`App::check_shown_key`), and again when the app goes on |
+| an entry that doesn't verify, its record S does | `EntryUnverified` for S = P or earlier; else as the rows below | S's record, as below |
 | S = P, or S earlier than P | none | S's record, when under P and later than the one held, or at the same time with another body; nothing while a record is pending |
 | S = L, L later than P, accepted | none | L, from that record |
 | S = L, L later than P, refused | `CertificateRefused` | the refusal mark |
@@ -512,8 +515,8 @@ A renewal L listed, later than P and kept:
 | Cause | L accepted | What is built |
 |---|---|---|
 | none | yes | L's record over the record held, or over S when it is under L; it goes |
-| `EntryUnverified`, no go-ahead | yes | nothing |
-| `EntryUnverified`, go-ahead | yes | L's record over the record held; it goes, and replaces the entry |
+| `EntryUnverified`, not gone on over | yes | nothing |
+| `EntryUnverified`, gone on over | yes | L's record over the record held; it goes, and replaces the entry |
 | `CertificateRefused` or `OtherCertificate`, S later than P and S no later than L | yes | L's record over S; P becomes L, S carries L, the next read settles none, and it goes |
 | `CertificateRefused` or `OtherCertificate`, S later than L, or with other keys | yes | nothing |
 | any | no | nothing; L is refused and marked |
@@ -523,64 +526,56 @@ The other inputs:
 | Input | Next state | Told |
 |---|---|---|
 | a read that changes the cause to another | that cause | `RecordBaseUnread` for it |
-| a read that settles the base | no cause | nothing |
-| a read that leaves the cause, with no go-ahead lost, and for `EntryUnverified` the entry held | unchanged | nothing |
-| a read that leaves the cause `EntryUnverified` over an entry other than the one held, or with none held | the cause unchanged; that entry held, with the event that tells it | `RecordBaseUnread` for it |
-| the go-ahead, `EntryUnverified`, naming the newest event told for the entry held | go-ahead given, at the generation followed, over that entry | nothing |
-| the go-ahead, `EntryUnverified`, naming another event of the store | unchanged (`Refusal::NotNow`: show the newest event and ask again) | nothing |
-| the go-ahead, `EntryUnverified`, no entry held (a store written before `rbasee`) | unchanged (`Refusal::NotNow`: read first, then answer the event it tells) | nothing |
-| the go-ahead, `EntryUnverified`, an entry held, naming an event of another store | unchanged (`Refusal::Usage`) | nothing |
-| the go-ahead, another cause | unchanged (`Refusal::Usage`) | nothing |
-| an acknowledgement of one event, or of all | those events go; the ID of the event told for the entry held still answers it, until a load or a rebuild tells the cause again with a new event | nothing |
-| a restore | no cause, no go-ahead; a fresh restore retains no event of it, and a restore in place keeps none of the store's | at its first read |
+| a read that settles the base | no cause; `rentry` goes with an entry that verifies, and with none while the app hasn't gone on | nothing |
+| a read that leaves the cause, for another entry that doesn't verify too | unchanged | nothing |
+| the second read, still `EntryUnverified` | gone on over: the record signed again unless the entry's verifies, a fresh key due if the entry's doesn't verify | nothing |
+| an entry that doesn't verify after an answer with none, already gone on over | `EntryUnverified`, passed | `RecordBaseUnread` for it |
+| a load, a cause held and not passed | unchanged | `RecordBaseUnread` for it, unless an event of it is retained, which the load hands to the host |
+| a provider change followed | unchanged | nothing |
+| an acknowledgement | unchanged | nothing |
+| a restore | no cause, nothing gone on over; a fresh restore retains no event of it, and a restore in place keeps none of the store's | at its first read |
 
-The go-ahead is `Given` at a generation over an entry, and the gates pass it only at that
-generation and while the entry held is that one;
-`Lost` closes them and names, once a commit tells it, the event that tells it. Ending one
-given arms a rebuild at once (`App::go_ahead_ends`), before anything that can be cut short.
+**Going on over an entry that doesn't verify** (`App::go_on_from_held_record`). It runs at the
+end of a `receive` that reached the end of the feed, and, where a registration comes before
+any feed, right before that (`App::read_before_registering`) or, for a restore the service
+takes no key from before its record carries a listed renewal, before that record
+(`App::take_listed_cert_ahead`). It runs too where a listing owed holds the feed and the
+entry's record doesn't verify; the listing then counts the record in `record/accepted` for
+the one the entry shows (`App::record_cert`). It reads the entry again and judges the
+answer like any other. While the cause is still `EntryUnverified` and not gone on over:
 
-The places the go-ahead is dropped, each a row:
+| Step | If it can't be done |
+|---|---|
+| a receive key in the entry that verifies is judged as any registration of the app (Dispatch spec 3.6) | another copy's pauses the app, and nothing is signed |
+| the fresh key is made due when the entry's doesn't verify and the newest key held is still the one of the first read (`kid`), in a commit of its own: a restore registers its own | |
+| an app that publishes its record, and whose entry's record doesn't verify, reads its Homeserver copy and takes a later one, not noted as `accepted` | the copy can't be read, or is another one that can't be taken: the record waits for the next read |
+| the record held is signed again, later than itself and than the time the entry's names, unless the entry's own verifies | a protocol's fixed expiry passed: none is signed, and the protocol's next change replaces the entry |
+| one commit keeps the record with `went_on`; the delivery, the registration and the publication then go by their ordinary paths | nothing went; the next read does it |
 
-| Input | Next state | Told |
-|---|---|---|
-| a read whose entry verifies, or that shows no entry, before it takes anything the answer brings | go-ahead lost, then the cause the read settles, and no go-ahead once that commits | `RecordBaseUnread` for the cause it settles, even unchanged; nothing when the base settles |
-| a read whose entry doesn't verify, the one the go-ahead was given over | go-ahead kept | nothing |
-| a read whose entry doesn't verify, other than the one the go-ahead was given over | go-ahead lost, then that entry held, and no go-ahead once its event commits | `RecordBaseUnread` for `EntryUnverified`, with that entry: the user is asked again |
-| the receive key read (`App::own_directory_key`), unless it shows the entry the go-ahead was given over | go-ahead lost, rebuild due; it settles nothing, so the entry held stays | `RecordBaseUnread` for the cause held, at the next call's rebuild, for the entry held; the next read that takes the entry tells it again when it is another |
-| a load | no go-ahead | `RecordBaseUnread` for the cause held, unless an event is retained, which the load hands to the host: the event told for the entry held, whose ID then still answers the go-ahead, or, with no entry held, an event of exactly that cause; a new event is the one the entry held then names |
-| the state rebuilt from the store without a load, as after a failed or unknown commit, with a go-ahead given or lost | go-ahead lost, kept lost across a rebuild that fails part way, and none once the event commits | `RecordBaseUnread` for the cause held, whatever events are retained; the entry held, if any, then names it |
-| the same, with no go-ahead | unchanged | as at a load |
-| a rebuild that fails or is interrupted before the event is kept, as when its read of the kept events fails | rebuild still due, go-ahead still lost | at the next call's rebuild: the rebuild is due until the cause is kept, and a commit arms it before it awaits |
-| the commit that tells it applied, its answer lost (`Unknown`) or its call dropped | go-ahead lost, naming that event; rebuild due | nothing more: the rebuild finds that event retained |
-| a generation followed, by a move's switch or a loss, with a go-ahead given | go-ahead lost before the generation changes in memory, rebuild due | `RecordBaseUnread` for the cause held, at the next call's rebuild |
+What holds the place of a refused registration is read in one place
+(`App::conflict_receive_key`), whichever step sent it: a rotation, a restore, the registration
+after a move or after a loss. A key that can't be read, with a number above the newest
+registered key, ends the attempt (`App::end_registration`): the key made stays held, without
+its batch (`rk/<n>`), and no rotation is due until the next interval. Without such a number
+the refusal names no key, and what was due stays due.
 
-The gates: signing is closed while the restore's key check is outstanding, while a cause
-is held that the go-ahead doesn't pass, or while L is a renewal the app refused; sending is
-closed for the last two. The gates pass only a go-ahead given at the generation followed
-and over the entry held: one lost closes them at once, before the event that tells it
-commits. A load and a rebuild
-tell it through `App::go_ahead_lost`; a generation followed ends it through
-`App::go_ahead_ends`, and the rebuild that arms tells it; a read ends it through
-`App::answer_ends_go_ahead`, unless it shows the entry the go-ahead was given over, and its
-settle tells the cause (the receive key read settles nothing: the rebuild tells it). The
-entry held (`rbasee`) commits with every event told for it, so a go-ahead names the entry
-through the event it answers (`App::build_on_held_record`).
-Three invariants hold, each tested over every row of these tables: while a gate is closed
-for a cause, an unacknowledged event of exactly that cause is retained or is told at the
-next load or rebuild; after every row that drops the go-ahead, the gate stays closed for
-an entry that doesn't verify and an event of the cause held is handed to the host after
-the drop; and no row makes a record pending whose sending the next unchanged read, the
-go-ahead or a listed renewal can't open.
+The gates: signing is closed until a read took the own entry since the restore, while a cause
+is held that isn't gone on over, or while L is a renewal the app refused; sending is closed
+for the last two. Two invariants hold: while a gate is closed for a cause, an
+unacknowledged event of exactly that cause is retained or is told at the next load; and no
+row makes a record pending whose sending the next unchanged read or a listed renewal can't
+open.
 
 ### The base after a load
 
-After a load the base the next record builds on is resolved again, once
-(`App::read_base_after_load`): before the first operation on the record of any kind (a
-change, through `App::own_record_body`; `App::retire_protocol`; `App::publish_record`), and
+After a load the base the next record builds on is resolved again, once: before the first
+operation on the record of any kind (`App::read_base_after_load`; a change, through
+`App::own_record_body`; `App::retire_protocol`; `App::publish_record`), and
 at a `receive` that has work on the record (`App::own_record_work_due`: a kept record to
 send, or a renewal kept or listed and not taken). A `receive` without such work reads no
 directory: nothing in it signs the record or takes a renewal while the base is due, and its
-feed takes other devices' records in order, as `take_own_later` does. `App::base_read` is false until a directory answer is taken, and
+feed takes other devices' records in order, as `take_own_later` does. `App::base_read` is false until a directory answer
+resolves the base, and
 `App::load_read_due` says so, unless a restore's own first read is due, whose rule holds
 instead (`App::record_base_known`).
 
@@ -590,24 +585,26 @@ and classified, whichever step read it:
 
 | Step | When it reads |
 |---|---|
-| `App::read_base_after_load` | the first operation on the record, or a `receive` with work on it |
-| the restore block of `receive` | a restore's first read, and every read while a cause is kept (`rbase`), after a load too |
+| `App::read_base_after_load` | the first operation on the record |
+| the start of `receive` | a restore's first read, every read while a cause is kept (`rbase`), and the first after a load with work on the record |
 | `App::read_before_registering` | a registration after a provider change, while the base is unsettled |
 | `App::take_renewal_listed_elsewhere` | a renewal listed and not held |
 | `follow_page_reader` | a collection reader's look for a listed certificate |
 
 An answer that names a change at the Dispatch (`Listed::NotCurrentHere`) resolves nothing.
 Three reads of the own directory take no answer for the entry and resolve nothing: the
-receive key read (`App::own_directory_key`), which only ends a go-ahead given over another
-entry ("The restored base"), and the looks at the record shown (`dispatch_holds` at a
+receive key read (`App::own_directory_entry`), and the looks at the record shown
+(`dispatch_holds` at a
 conflict, `shown_record` for a renewal), which run only once the base is resolved.
 
 The answer is taken as after a restore, deciding once at its start whether it settles the
-base (`settling` in `App::take_directory_cert`): `take_published_base` takes a later record
-under the certificate presented, and `App::settle_base_if` keeps any cause it leaves. The
-base is resolved once the answer is taken, cause or not (`App::base_after_load_taken`): a cause holds the record and takes
+base (`settling` in `App::take_directory_entry`): `take_published_base` takes a later record
+under the certificate presented, and `App::settle_base` keeps any cause it leaves. The
+base is resolved once the answer is taken (`App::base_after_load_taken`), but for an entry
+that doesn't verify: it shows no base, so the read stays due until one does, whose record a
+kept one is then compared with, or until the app went on. A cause holds the record and takes
 the restore's own way out, a renewal the protocols run with built over the record shown
-(`builds_over`) or the user's go-ahead for an entry that doesn't verify. A kept renewal the
+(`builds_over`), or going on over an entry that doesn't verify. A kept renewal the
 newest `identity.json` lists is taken right then, on the base the answer settled; none is
 taken before (`App::take_listed_renewal`), and the renewal judge (`App::judge_for_cert`),
 like `App::record_gate`, refuses to sign while the read is due.
@@ -682,31 +679,13 @@ it must not.
 | a load resuming a restore's first read | false, not due | refused under the restore's rule, no read of its own |
 | an answer taken, no cause | true | built on the base the answer settled |
 | an answer taken with a cause | true | refused for the cause until its way out |
+| an answer whose entry doesn't verify | false until one verifies or the app went on | reads the entry again; refused while it doesn't verify |
 | a read that fails, or a call dropped before the answer is taken | unchanged | reads again |
-
-### What a dropped call leaves
-
-Every await on the paths that end the go-ahead or tell its cause, with what a call dropped
-there, or failed, leaves. "Due" is a rebuild the next call runs, which tells the cause
-(`App::go_ahead_lost`).
-
-| Path | Awaits | Dropped or failed there |
-|---|---|---|
-| `App::ready_local`'s rebuild | keeping observations, reading the state, queueing the kept duties, `go_ahead_lost`'s read of the kept events and its commit | due: `reload` is cleared only after `go_ahead_lost` returns, and the go-ahead is lost from before the first await and set again on the state read |
-| `App::go_ahead_lost`'s commit | the store's write | applied: the go-ahead names the event, the entry held (`rbasee`) names it too, in the same commit, and the rebuild finds it; not applied: due |
-| `App::load` | `go_ahead_lost` | no app; the next load runs it again |
-| a directory answer whose entry verifies or is gone (`take_directory_cert`) | taking a newer own document, the published base, the listed certificate, `settle_base`'s commit | the go-ahead ended and due from before the first await; `settle_base` names its event before its commit |
-| a directory answer whose entry doesn't verify, the one the go-ahead was given over | the same | the go-ahead kept, nothing to tell |
-| a directory answer whose entry doesn't verify, another one | the same | as for an entry that verifies; `rbasee` commits with the event that tells the new entry, so applied, the entry and its event are kept together; not applied, the rebuild tells the entry still held with a new event, and the next read tells the new one |
-| the receive key read (`App::own_directory_key`), unless it shows the entry the go-ahead was given over | taking a newer own document | the go-ahead ended and due from before the first await; the rebuild tells the entry held |
-| a move's switch (`switch_over`) or a loss | the kept writes and lists, then `commit_followed_generation`'s commit | the go-ahead ended and due from before the generation changes in memory |
-| `App::build_on_held_record` | `ready_local` | nothing given yet |
-| any commit | the store's write | `reload` armed before it awaits |
 
 ### The provider change's loops
 
 Every loop a read can enter while it follows a provider change, with its exits. A step
-that answers "nothing to do here" (`Registering::NotHere` or `DirectoryKey::NotCurrentHere`:
+that answers "nothing to do here" (`Registering::NotHere` or `Listed::NotCurrentHere`:
 the next service's newest `identity.json` removes or omits the app, or names another
 generation) ends its loop.
 
@@ -799,7 +778,7 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   start of the new sequence, `lc/lists_at` and `lc/too_large` removed, a fresh receive key with its registration batch, the
   registrations of the old service cleared, the kept writes judged against the old chain
   view as at a move (a kept batch holding an `attempt` goes instead of being signed
-  again), `restore.reconcile` on, and `loss`. Each step then commits as done; the
+  again), `restore` (reconcile mode), and `loss`. Each step then commits as done; the
   protocol's re-send writes commit with their step, once. A registration another device
   of the app made first is adopted, and the record then goes alone. `pending/record` is
   signed again at the start, as at a move, and settles a record refused for a later one of
@@ -847,7 +826,7 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 | `told/<name>` | how far protocol `name` has been told, (generation, `seq`): everything the read covered at or before it that was for that protocol (`order.rs`). Absent for a protocol at the cursor, as after a join or a restore. A protocol is told an item only when its position has reached it; one that doesn't take an item, a call it fails or one kept for it, stays right before it, and is told nothing later, while the read goes on for the others. Written in the commit of what moves it: a page's, a kept call's, a listing's, and with `feed_at`. A read's start sets it by what is kept (`App::settle_told`): right before the first call (`owed/`) or listing a feed item owes (`list_due`) that names the protocol, at the cursor or further when none does, so a restore, a provider change and a crash leave it right. A read that stopped on its pages goes on from `feed_at`, or from the position of a protocol behind that with a feed item next, never before the cursor. One that lags behind what was committed only starts the next read further back: what the read meets again is not handled twice (`seen/`, `proc/`, `asked/`, the record's version, a kept call's `to`). A position past the cursor and `chain.read_through` is corrupt. Deleted on a leave with `owed/` | |
 | `list_at` | how far an owed listing, or an unfinished `App::list_collections`, got: the reader certificate, generation, collections listed to their end and the last key of the collection being listed, including its policy set when it admits named permanent generations, in the commit of each page it takes; deleted with `list_due`, and in the commit of every new obligation that sets `list_due`, so a listing owed again starts from the beginning: a renewal taken between reads that widens the certificate lists the collections a listing under way had listed to their end | |
 | `listc/<collection>` | the reader certificate, generation, last key and applicable policy set reached by an unfinished `App::list_collection`. A newly included permanent generation starts from the beginning. The position is saved with each qualified page; deleted by the call that reaches the collection's end, and by a leave | |
-| `record_reader_renewal` | the current service key, generation, listed reader certificate and last feed position searched for its signed renewal while an owner waits for a properly scoped listing. A later search resumes here without advancing the delivery cursor. A restored app obtains the certificate under its own listing obligation. Deleted when the matching renewal is found or the app leaves. | |
+| `record_reader_renewal` | the current service key, generation, listed certificate and last feed position searched for its signed renewal, and whether the search already began again at the feed's start, while an owner waits for a properly scoped listing or a restored app for the certificate its receive key needs. A later search resumes here without advancing the delivery cursor. Deleted when the matching renewal is found or the app leaves. | |
 | `feed_at` | where a read that its budget stopped went on to (`FEED_PAGES_PER_READ` pages, or `AppConfig::call_budget_ms` once a page or item is processed), or one that stopped for a listing a `missed` item owes (a second one, or a listing past its pages), with the lowest held `seq` of that read: in the commit after the page it stopped on; the next read of the same generation goes on from there instead of the cursor, so the entries held behind the cursor don't take each read's budget again. Deleted by a read that reaches the feed's end, and passed over when the cursor is past it or the generation changed | |
 | `rec/<key>` | the shared record write the app took: its required 32-byte `blinded_key` from the signed operation, the operation, certificate and proof, its version, signed expected version and whether a verified stub or proof gave its version, the opened value, or why it isn't open: its key not held yet (`Unreadable`, its data epoch read from the operation), or not opening with its key held (`DoesNotOpen`, flagged); the write's application at the service (`applied`, an upload's position for one taken from a recovery upload); and the refused write it follows, or another write a view shows at the held version, with its checked version and signed expected version, application and item hash, verified original time when known, matching proof when available, delete status, and whether the refusal names its writer: one refused only for the certificate the service shows or a missing date names nobody and reads as not flagged; the per-key observation position that selected the current application, and whether a covering read found the application the next write builds on absent (`gone`), so that write creates the record. A value whose key isn't held is opened again from the kept operation when a fetch takes a scope key, and whenever the same write is read again; one that doesn't open with its key isn't tried again; neither is tried at every read; at a permanent policy, the newest generation the app saw the record live in (`live_in`, Dispatch spec 10.3.1 "Absence") | yes |
 | `recc/<collection ID>/<key>` | the index of the records the app holds, by the opaque ID of their collection, written with `rec/<key>` in one commit: `true` for a record held live at a permanent policy, else `false`. Reading one collection reads only the records its rows name. A listing page checks its key range for omitted records marked `true`. The store is corrupt if the row's value is not a boolean, its record is missing, or the record disagrees with the row's collection or flag | |
