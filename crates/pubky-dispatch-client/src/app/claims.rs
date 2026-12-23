@@ -188,8 +188,17 @@ pub(crate) struct KeptClaim {
     /// tombstones (Dispatch wire 6.8).
     #[serde(default)]
     observed_at_ms: Option<u64>,
+    /// The service time of the last read that showed an attempt of the claim unresolved: its
+    /// last entry comes no earlier (Dispatch wire 6.8).
+    #[serde(default)]
+    unresolved_at_ms: Option<u64>,
     /// The deadline the app computes itself.
     own_deadline: ObligationDeadline,
+    /// Whether a read found the claim of this view gone once the service may have deleted it.
+    /// An attempt the view shows open is orphaned from then on, and
+    /// [`AppEvent::ClaimPinDiffers`] isn't raised again at each such read.
+    #[serde(default)]
+    deleted: bool,
 }
 
 impl KeptClaim {
@@ -201,6 +210,19 @@ impl KeptClaim {
     /// the observation time recorded for an entryless tombstone (Dispatch wire 6.8).
     fn evidence_time_ms(&self) -> Option<u64> {
         self.last_entry_ms.or(self.observed_at_ms)
+    }
+
+    /// The latest service time the claim's last entry is known to come no earlier than
+    /// (Dispatch wire 6.8): that of the newest entry seen, or of the last read that showed an
+    /// attempt unresolved. The first read without entries counts only while the view isn't
+    /// `resolved`: it may be of the finished claim, whose last entry came before it.
+    fn last_entry_from_ms(&self, resolved: bool) -> Option<u64> {
+        let known = self.last_entry_ms.max(self.unresolved_at_ms);
+        if resolved {
+            known
+        } else {
+            known.max(self.observed_at_ms)
+        }
     }
 }
 
@@ -264,9 +286,10 @@ pub enum ClaimLookup {
         entries: Vec<crate::client::answers::ClaimEntryItem>,
     },
     /// The Dispatch returned `404` after the claim's deletion time while this app still
-    /// keeps evidence of the finished claim (until its own retention bound, Dispatch wire
-    /// 6.8). Distinct from [`Self::Absent`], because a recovery upload can later bring the
-    /// claim's attempt back.
+    /// keeps evidence of the claim (until its own retention bound, Dispatch wire 6.8). The
+    /// kept view may still show an attempt `open` or `unknown`: it may have been resolved
+    /// since, and this app doesn't know how. Distinct from [`Self::Absent`], because a
+    /// recovery upload can later bring the claim's attempt back.
     DeletedAfterFinish(Box<ClaimEvidence>),
     /// The Dispatch holds nothing for the key and this app keeps no evidence of it.
     Absent,
@@ -320,7 +343,8 @@ pub struct ClaimDoubt {
     /// Attempts marked `unknown`.
     pub unknown: Vec<[u8; 16]>,
     /// Open attempts orphaned now: their owner isn't current, or `orphan_after` has passed,
-    /// or they came from a recovery upload.
+    /// or they came from a recovery upload, or a read found their claim deleted, so this
+    /// app doesn't know how they ended.
     pub orphaned: Vec<[u8; 16]>,
     /// The next `attempt` would be flagged `possibly_duplicate`.
     pub next_possibly_duplicate: bool,
@@ -329,7 +353,8 @@ pub struct ClaimDoubt {
     /// An entry by an app the own `identity.json` lists as removed, after its
     /// `distrust_from`.
     pub after_distrust: bool,
-    /// The pinned deadline is earlier than the app's own (Dispatch wire 6.8).
+    /// The pinned deadline is earlier than the app's own, or the app computes none (Dispatch
+    /// wire 6.8).
     pub early_pin: bool,
 }
 
@@ -355,6 +380,17 @@ fn pin_of(view: &ClaimView) -> Option<Option<u64>> {
     }
 }
 
+/// Whether the pin differs from the app's own deadline: early, later, or "none" beside a
+/// deadline (Dispatch wire 6.8).
+fn pin_differs(view: &ClaimView, own: ObligationDeadline) -> bool {
+    match (pin_of(view), own) {
+        (Some(Some(pinned)), ObligationDeadline::At(own)) => pinned != own,
+        (Some(Some(_)), ObligationDeadline::NoDeadline) => true,
+        (Some(None), ObligationDeadline::At(_)) => true,
+        _ => false,
+    }
+}
+
 /// Until when evidence is kept (Dispatch wire 6.8 "Pinned deadline and evidence"); `None` for
 /// good (an early pin, or a pin to "none" with no observed entry time yet).
 fn keep_until(view: &ClaimView, own: ObligationDeadline, proof_time: Option<u64>) -> Option<u64> {
@@ -375,7 +411,10 @@ fn keep_until(view: &ClaimView, own: ObligationDeadline, proof_time: Option<u64>
     }
 }
 
-/// From when the service may delete a finished or failed claim (Dispatch wire 6.8).
+/// From when the service may delete a claim (Dispatch wire 6.8): once it is finished or its
+/// every attempt failed, which a claim the view shows unresolved may have become since. No
+/// later entry brings this forward: the pin is fixed, and a claim pinned to "none" is kept
+/// from its last entry.
 fn deletable_from(view: &ClaimView, last_entry: Option<u64>) -> Option<u64> {
     match pin_of(view)? {
         Some(pinned) => Some(pinned.saturating_add(RECONCILIATION_MS)),
@@ -451,7 +490,8 @@ impl App {
     }
 
     /// Set the deadline the app computes itself for the obligation of `claim_key` (Dispatch
-    /// wire 6.8).
+    /// wire 6.8). For a claim a read found deleted, raises [`AppEvent::ClaimPinDiffers`] when
+    /// the pin differs from the new deadline.
     ///
     /// # Errors
     ///
@@ -466,10 +506,20 @@ impl App {
             let Some(mut kept) = self.kept_claim(claim_key).await? else {
                 return Ok(());
             };
+            // The read that found the claim gone judged its pin beside the earlier one.
+            let differs = kept.deleted
+                && deadline != kept.own_deadline
+                && kept.view().is_ok_and(|view| pin_differs(&view, deadline));
             kept.own_deadline = deadline;
             let mut tx = self.tx()?;
             tx.put(&claim_key_of(claim_key), &kept)?;
-            self.commit(tx).await
+            self.commit(tx).await?;
+            if differs {
+                self.events.push(AppEvent::ClaimPinDiffers {
+                    claim_key: *claim_key,
+                });
+            }
+            Ok(())
         })
         .await
     }
@@ -702,8 +752,8 @@ impl App {
 
     /// A fresh claim and the signed entries and proofs from that same checked service answer
     /// (Dispatch spec 6.3, 10.2; Dispatch wire 6.8, 7.4.8). A tombstone can have no entries.
-    /// When the Dispatch answers `404` after a finished claim's deletion time while this app
-    /// still keeps evidence of it, returns [`ClaimLookup::DeletedAfterFinish`] carrying that
+    /// When the Dispatch answers `404` after a claim's deletion time while this app still
+    /// keeps evidence of it, returns [`ClaimLookup::DeletedAfterFinish`] carrying that
     /// kept evidence (retained until its own retention bound) rather than
     /// [`ClaimLookup::Absent`].
     ///
@@ -744,7 +794,9 @@ impl App {
             settled_proof: None,
             last_entry_ms: None,
             observed_at_ms: None,
+            unresolved_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
+            deleted: false,
         });
         let held_view = kept.view();
         let held_settled = held_view
@@ -758,6 +810,10 @@ impl App {
         let preserve_settled = held_settled && read.view.status != ClaimStatus::Settled;
         if !preserve_settled && read.view.step >= step_held {
             kept.view = read.view.to_value();
+            kept.deleted = false;
+            if !finished_or_failed(&read.view) {
+                kept.unresolved_at_ms = Some(self.service_now());
+            }
         }
         if !preserve_settled && read.entries.is_empty() && kept.observed_at_ms.is_none() {
             kept.observed_at_ms = Some(self.service_now());
@@ -996,32 +1052,30 @@ impl App {
 
     /// The Dispatch shows nothing for a claim: a rollback while the app holds evidence and
     /// the service may not delete the claim yet (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
-    /// When the service deleted a finished claim honestly after its deletion time while this
-    /// app still keeps evidence of it, returns that kept [`ClaimEvidence`] and leaves it in
-    /// the store until its own retention bound.
+    /// When the service may have deleted the claim honestly, returns the kept
+    /// [`ClaimEvidence`] and leaves it in the store until its own retention bound. A view
+    /// that shows an attempt unresolved proves nothing from then on either: an app that was
+    /// closed, or reads the claim before its feed, hasn't seen the attempt's outcome.
     async fn check_missing_claim(
         &mut self,
         claim_key: &[u8; 32],
     ) -> Result<Option<ClaimEvidence>, AppError> {
-        let Some(kept) = self.kept_claim(claim_key).await? else {
+        let Some(mut kept) = self.kept_claim(claim_key).await? else {
             return Ok(None);
         };
         let Ok(view) = kept.view() else {
             return Ok(None);
         };
         let pin = pin_of(&view);
-        let deletable = if finished_or_failed(&view) {
-            deletable_from(&view, kept.last_entry_ms)
-        } else {
-            None
-        };
+        let resolved = finished_or_failed(&view);
+        let last_entry = kept.last_entry_from_ms(resolved);
+        let deletable = deletable_from(&view, last_entry);
         let now = self.service_now();
         // A finished claim pinned to "none" whose entries this app never saw (for example a
         // SETTLED tombstone read by a second app): the app does not know the last entry's
         // time, so a `404` cannot prove an early deletion (Dispatch spec 6.3, 10.2; Dispatch
         // wire 6.8).
-        let unprovable_no_pin =
-            finished_or_failed(&view) && pin == Some(None) && kept.last_entry_ms.is_none();
+        let unprovable_no_pin = resolved && pin == Some(None) && last_entry.is_none();
         let honest = deletable.is_some_and(|from| now >= from) || unprovable_no_pin;
         if !honest {
             return Err(self
@@ -1033,24 +1087,19 @@ impl App {
                 })
                 .await);
         }
-        let differs = match (pin, kept.own_deadline) {
-            (Some(Some(pinned)), ObligationDeadline::At(own)) => pinned != own,
-            (Some(Some(_)), ObligationDeadline::NoDeadline) => true,
-            (Some(None), ObligationDeadline::At(_)) => true,
-            _ => false,
-        };
-        if differs {
-            self.events.push(AppEvent::ClaimPinDiffers {
-                claim_key: *claim_key,
-            });
+        // Once: a claim held unresolved is read again after every stub.
+        if !kept.deleted {
+            kept.deleted = true;
+            let mut tx = self.tx()?;
+            tx.put(&claim_key_of(claim_key), &kept)?;
+            self.commit(tx).await?;
+            if pin_differs(&view, kept.own_deadline) {
+                self.events.push(AppEvent::ClaimPinDiffers {
+                    claim_key: *claim_key,
+                });
+            }
         }
-        let keep_until_ms = keep_until(&view, kept.own_deadline, kept.evidence_time_ms());
-        Ok(Some(ClaimEvidence {
-            view,
-            settled_proof: kept.settled_proof,
-            own_deadline: kept.own_deadline,
-            keep_until_ms,
-        }))
+        self.claim_evidence(claim_key).await
     }
 
     /// The highest service time verified, or the device clock without one.
@@ -1132,7 +1181,7 @@ impl App {
                         >= attempt
                             .opened_at
                             .saturating_add(attempt.orphan_after.saturating_mul(1000));
-                    if attempt.orphaned || aged || !current(&attempt.owner) {
+                    if attempt.orphaned || aged || kept.deleted || !current(&attempt.owner) {
                         doubt.orphaned.push(attempt.attempt_id);
                     }
                 }
@@ -1155,12 +1204,11 @@ impl App {
                 doubt.after_distrust = true;
             }
         }
-        if let (Some(Some(pinned)), ObligationDeadline::At(own)) =
-            (pin_of(&view), kept.own_deadline)
-            && pinned < own
-        {
-            doubt.early_pin = true;
-        }
+        doubt.early_pin = match (pin_of(&view), kept.own_deadline) {
+            (Some(Some(pinned)), ObligationDeadline::At(own)) => pinned < own,
+            (Some(Some(_)), ObligationDeadline::NoDeadline) => true,
+            _ => false,
+        };
         Ok(Some(doubt))
     }
 
@@ -1311,7 +1359,9 @@ impl App {
             settled_proof: None,
             last_entry_ms: None,
             observed_at_ms: None,
+            unresolved_at_ms: None,
             own_deadline: ObligationDeadline::NotKnown,
+            deleted: false,
         });
         let held = (kept.view.clone(), kept.settled_proof.clone());
         let held_view = kept.view();
@@ -1325,6 +1375,7 @@ impl App {
         let preserve_settled = held_settled && view.status != ClaimStatus::Settled;
         if !preserve_settled && view.step >= held_step {
             kept.view = view.to_value();
+            kept.deleted = false;
         }
         if view.status == ClaimStatus::Settled {
             kept.settled_proof = Some(proof.signed().clone());
@@ -1442,9 +1493,33 @@ mod tests {
     }
 
     #[test]
-    fn test_claims_open_attempt_is_neither_finished_nor_deletable() {
+    fn test_claims_kept_without_the_later_members_loads() {
+        // A row without `unresolved_at_ms` and `deleted` reads as one that never set them, and
+        // its first read without entries still counts while the view is unresolved.
+        let kept = KeptClaim {
+            view: view(None, ClaimStatus::Attempting, Outcome::Open).to_value(),
+            settled_proof: None,
+            last_entry_ms: Some(DAY),
+            observed_at_ms: Some(2 * DAY),
+            unresolved_at_ms: None,
+            own_deadline: ObligationDeadline::At(DAY),
+            deleted: false,
+        };
+        let mut stored = serde_json::to_value(&kept).unwrap();
+        let members = stored.as_object_mut().unwrap();
+        assert!(members.remove("unresolved_at_ms").is_some());
+        assert!(members.remove("deleted").is_some());
+        let read = serde_json::from_value::<KeptClaim>(stored).unwrap();
+        assert_eq!(read, kept);
+        assert_eq!(read.last_entry_from_ms(false), Some(2 * DAY));
+        assert_eq!(read.last_entry_from_ms(true), Some(DAY));
+    }
+
+    #[test]
+    fn test_claims_open_attempt_is_not_finished_and_is_deletable_from_the_same_time() {
         let open = view(Some(DAY), ClaimStatus::Attempting, Outcome::Open);
         assert!(!finished_or_failed(&open));
+        assert_eq!(deletable_from(&open, None), Some(DAY + RECONCILIATION_MS));
         let done = view(Some(DAY), ClaimStatus::Settled, Outcome::Done);
         assert!(finished_or_failed(&done));
         assert_eq!(
