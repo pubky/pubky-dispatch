@@ -320,6 +320,7 @@ impl Signer {
             .put_handover(&stored)
             .await
         };
+        let answer = self.answered(answer).await?;
         let sent = match &answer {
             Ok(stored) if stored.app_id == handing.to_app => HandOverSent::Stored,
             Ok(_) => {

@@ -1993,6 +1993,7 @@ impl Signer {
         let mut backup = self.seal_backup(&self.state, &newest.doc, newest.prev, &account)?;
         let (raised, kept) = match self.check_backup_write().await {
             Ok(checked) => checked,
+            Err(error) if error.is_creation_conflict() => return Err(error),
             Err(SignerError::Homeserver(_) | SignerError::Dispatch(_)) => {
                 let mut state = self.state.clone();
                 state.alert(Alert::BackupNotWritten);

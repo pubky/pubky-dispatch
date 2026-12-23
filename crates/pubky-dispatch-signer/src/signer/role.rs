@@ -213,7 +213,7 @@ impl Signer {
             // once the service shows a version the identity key signed, no older than any the
             // records or the Homeserver show, under the creation that the identity key's backup
             // or a signed discovery gives, and it keeps their removals and spent versions.
-            Err(SignerError::Dispatch(error)) if error.is_creation_conflict() => {
+            Err(error) if error.is_creation_conflict() => {
                 Box::pin(self.restore_or_recover(kept_id)).await
             }
             gone_on => gone_on,
@@ -235,7 +235,15 @@ impl Signer {
             if let Some(refused) = gate::recovery_refusal(&self.state, gate::Step::Routine)? {
                 return Err(refused);
             }
-            if matches!(resumed, Ok(()) | Err(SignerError::Dispatch(_))) {
+            // Nor is one whose service holds another account, which a restore replaces, or one
+            // that a recovery with the key alone is replacing already.
+            let waits = match &resumed {
+                Ok(()) => true,
+                Err(error) => {
+                    matches!(error, SignerError::Dispatch(_)) && !error.is_creation_conflict()
+                }
+            };
+            if waits && !matches!(self.flow, Some(Flow::KeyRecover { .. })) {
                 return Ok(Vec::new());
             }
         }
@@ -302,12 +310,19 @@ impl Signer {
             let records = state::read(&self.store, &identity).await?;
             let local = Box::new(RestoreLocal::unusable(records, &identity)?);
             (self.survey_over(&local).await?, Found::Fresh(Some(local)))
-        } else if fresh {
-            (self.survey_key_recovery().await?, Found::Fresh(None))
         } else if pending {
             (self.survey_pending().await?, Found::InPlace)
         } else {
-            (self.survey_key_recovery().await?, Found::InPlace)
+            // What the records have in progress was checked before the restore above: a version
+            // not delivered, a renewal or a provider loss is replaced by the recovery's own
+            // commit.
+            self.refresh().await?;
+            let found = if fresh {
+                Found::Fresh(None)
+            } else {
+                Found::InPlace
+            };
+            (self.survey_held_records().await?, found)
         };
         check_own(own, survey.goes_on_from())?;
         let confirmed = KeyRecoveryConfirmed::of(&survey, &[]);

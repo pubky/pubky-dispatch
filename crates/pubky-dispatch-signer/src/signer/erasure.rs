@@ -268,7 +268,7 @@ impl Signer {
             ) if matches!(&error, ClientError::Dispatch { current, .. } if checked_against(current) != created) =>
             {
                 self.record_erasure_answer(unanswered).await?;
-                Err(error.into())
+                Err(self.judged(error).await)
             }
             // At an account that answers the notice, the `409` carries the copy the account
             // holds, which is judged, then named in the erasure sent again (Dispatch wire

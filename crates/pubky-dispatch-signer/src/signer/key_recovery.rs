@@ -489,6 +489,12 @@ impl Signer {
         self.refresh().await?;
         let recovering = matches!(self.flow, Some(Flow::KeyRecover { .. }));
         check_local_restore(&self.state, !recovering && self.flow_blocks_restore())?;
+        self.survey_held_records().await
+    }
+
+    /// [`Signer::survey_key_recovery`] of the records held, once the caller checked what they
+    /// have in progress.
+    pub(super) async fn survey_held_records(&self) -> Result<KeyRecoverySurvey> {
         let marks = marks_of(&self.state)?;
         let first = self.first_enrollment_origin()?;
         let selected = self.first_key_selection()?;
