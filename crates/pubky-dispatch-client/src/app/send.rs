@@ -1797,13 +1797,9 @@ impl App {
         Ok(copies)
     }
 
-    /// [`App::copies_of`] the messages `queued`, for the check alone.
-    pub(super) async fn check_copies(
-        &self,
-        queued: &[OutboxItem],
-        kept: &[OutboxItem],
-    ) -> Result<(), AppError> {
-        let msg_ids = queued.iter().map(|item| item.msg_id.as_str()).collect();
+    /// [`App::copies_of`] the messages all kept batches queue, `kept`, for the check alone.
+    pub(super) async fn check_kept(&self, kept: &[OutboxItem]) -> Result<(), AppError> {
+        let msg_ids = kept.iter().map(|item| item.msg_id.as_str()).collect();
         self.copies_of(&msg_ids, kept).await.map(|_| ())
     }
 

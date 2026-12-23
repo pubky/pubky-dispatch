@@ -1414,7 +1414,6 @@ impl App {
         batch: &Batch,
         resent: bool,
     ) -> Result<Submitted, AppError> {
-        self.check_queued_by(pending).await?;
         // Before the stamp, which says the batch may have been sent.
         self.check_own_key().await?;
         let stamped;
@@ -1493,7 +1492,6 @@ impl App {
         pending: &PendingBatch,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        self.check_queued_by(pending).await?;
         tx.local(&pending.local)?;
         // A message whose delivery the app gave up meanwhile, a copy `queue_stored` queued,
         // isn't queued again: the protocol was told it wasn't delivered.
@@ -1790,15 +1788,6 @@ impl App {
         index_kept(tx, id, pending, signed)
     }
 
-    /// Check every retained copy of the messages `pending` queues.
-    async fn check_queued_by(&self, pending: &PendingBatch) -> Result<(), AppError> {
-        if pending.queued.is_empty() {
-            return Ok(());
-        }
-        let kept = kept_queued(&self.reader()).await?;
-        self.check_copies(&pending.queued, &kept).await
-    }
-
     /// The batches kept under `opq/`, by ID, every retained copy of the messages they queue
     /// checked.
     pub(crate) async fn kept_batches(&self) -> Result<Vec<([u8; 16], PendingBatch)>, AppError> {
@@ -1807,7 +1796,7 @@ impl App {
             .iter()
             .flat_map(|(_, pending)| pending.queued.iter().cloned())
             .collect();
-        self.check_copies(&queued, &queued).await?;
+        self.check_kept(&queued).await?;
         batches
             .into_iter()
             .map(|(id, pending)| {
