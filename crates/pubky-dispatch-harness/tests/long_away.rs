@@ -1,6 +1,7 @@
 //! An app closed for longer than the service keeps a claim it saw with an attempt open
 //! (Dispatch spec 6.3, Dispatch wire 6.8).
-#![allow(clippy::unwrap_used)]
+// Helpers of tests fail the test on any error.
+#![allow(clippy::panic, clippy::unwrap_used)]
 
 use std::sync::Arc;
 
