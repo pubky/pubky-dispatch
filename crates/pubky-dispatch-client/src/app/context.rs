@@ -92,7 +92,9 @@ pub enum ClaimFetch {
     /// The Dispatch holds nothing for the key (`404`) and this app keeps no evidence of it.
     Absent,
     /// The Dispatch refused the read for good, such as `403 permission_missing` for an app
-    /// without `claims.read` (Dispatch spec 10.2): the error code.
+    /// without `claims.read` (Dispatch spec 10.2), or with a `4xx` whose code this client
+    /// doesn't know (Dispatch wire 7.6): the error code. A code the protocol doesn't know says
+    /// nothing of the claim.
     Refused(String),
 }
 

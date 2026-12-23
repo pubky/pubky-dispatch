@@ -27,7 +27,7 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   in order. Each operation's signature is
   verified, and an own app must be current with an unexpired certificate.
 - **Injected faults** (`fail_next`) script a network or a service that fails: an error
-  answer, a lost answer (the request applied, the caller sees a timeout), a request never
+  answer, one with a code the wire format doesn't list (`UnknownCode`), a lost answer (the request applied, the caller sees a timeout), a request never
   answered (nothing applied, the caller sees a timeout), a connection that fails (nothing
   sent), or an answer with a member left out. A lost answer or a failed connection can let a
   number of matching requests through first (`LoseAnswerAfter`, `Unanswered`,

@@ -68,7 +68,7 @@ pub(crate) struct PeerInner {
     /// Invite codes and their uses left.
     pub(crate) codes: HashMap<String, u64>,
     pub(crate) connects: Vec<[u8; 32]>,
-    pub(crate) faults: VecDeque<(String, ErrorCode, Value)>,
+    pub(crate) faults: VecDeque<(String, (u16, Value))>,
     /// Every request, as (method, route).
     pub(crate) requests: Vec<(String, String)>,
     pub(crate) down: bool,
@@ -256,7 +256,16 @@ impl PeerDispatch {
     pub fn fail_next(&self, route: &str, code: ErrorCode, current: Value) {
         self.lock()
             .faults
-            .push_back((route.to_owned(), code, current));
+            .push_back((route.to_owned(), bad(code, current)));
+    }
+
+    /// Answer the next request to `route` with `status` and a `code` Dispatch wire 7.6 doesn't
+    /// list, as a later service may, applying nothing.
+    pub fn fail_next_unknown(&self, route: &str, status: u16, code: &str) {
+        self.lock().faults.push_back((
+            route.to_owned(),
+            (status, super::dispatch::unknown_code(code, None)),
+        ));
     }
 
     /// Admit only `senders`, and senders with an invite code; `None` admits every sender.
@@ -402,10 +411,9 @@ impl PeerDispatch {
             .to_owned();
         let route = rest.split('?').next().unwrap_or_default().to_owned();
         inner.requests.push((request.method.clone(), route.clone()));
-        if let Some(index) = inner.faults.iter().position(|(r, _, _)| *r == route)
-            && let Some((_, code, current)) = inner.faults.remove(index)
+        if let Some(index) = inner.faults.iter().position(|(r, _)| *r == route)
+            && let Some((_, (status, body))) = inner.faults.remove(index)
         {
-            let (status, body) = bad(code, current);
             return Ok(inner.respond(request, status, &body));
         }
         if inner.staged {

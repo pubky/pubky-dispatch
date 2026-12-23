@@ -1493,8 +1493,8 @@ pub enum KeptReason {
         code: ErrorCode,
     },
     /// The Dispatch couldn't be read for now: the network, a `5xx` or a `429`, an answer
-    /// that didn't verify, or the signed `404` saying it doesn't host the identity, which
-    /// says nothing of the record (Dispatch spec 10.3.1 "Absence", 12.7 step 5); the error,
+    /// that didn't verify or whose code this client doesn't know (Dispatch wire 7.6), or the
+    /// signed `404` saying it doesn't host the identity, which says nothing of the record (Dispatch spec 10.3.1 "Absence", 12.7 step 5); the error,
     /// without content.
     Unreachable(String),
 }

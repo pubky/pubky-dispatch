@@ -224,6 +224,18 @@ pub enum Fault {
         /// The answer's `current`.
         current: Value,
     },
+    /// Answer an error whose code Dispatch wire 7.6 doesn't list, as a later service may,
+    /// without applying anything.
+    UnknownCode {
+        /// A part of the request's path and query.
+        path: String,
+        /// The status answered.
+        status: u16,
+        /// The code answered.
+        code: String,
+        /// The answer's `retry_after`, in seconds.
+        retry_after: Option<u64>,
+    },
     /// Apply the request, then lose the answer: the caller sees a timeout.
     LoseAnswer {
         /// A part of the request's path and query.
@@ -733,6 +745,15 @@ pub(crate) fn bad(code: ErrorCode, message: &str, current: Value) -> Answer {
         body["retry_after"] = json!(SCRIPTED_RETRY_AFTER_S);
     }
     (code.status(), body)
+}
+
+/// The body of an error whose code Dispatch wire 7.6 doesn't list.
+pub(crate) fn unknown_code(code: &str, retry_after: Option<u64>) -> Value {
+    let mut body = json!({ "code": code, "message": "scripted" });
+    if let Some(seconds) = retry_after {
+        body["retry_after"] = json!(seconds);
+    }
+    body
 }
 
 /// `name=value` pairs joined by `&`, names and values percent-decoded; `None` for a bad
@@ -1384,6 +1405,7 @@ impl ScriptedDispatch {
         let mut head_at = None;
         let matching = inner.faults.iter().position(|fault| match fault {
             Fault::Error { path: p, .. }
+            | Fault::UnknownCode { path: p, .. }
             | Fault::LoseAnswer { path: p }
             | Fault::Unanswered { path: p, .. }
             | Fault::LoseAnswerAfter { path: p, .. }
@@ -1421,6 +1443,16 @@ impl ScriptedDispatch {
                         let at = inner.stamped_ms;
                         return Ok(inner.respond_at(&inner.service, request, status, &body, at));
                     }
+                    return Ok(inner.respond(request, status, &body));
+                }
+                Some(Fault::UnknownCode {
+                    status,
+                    code,
+                    retry_after,
+                    ..
+                }) => {
+                    inner.seen(request);
+                    let body = unknown_code(&code, retry_after);
                     return Ok(inner.respond(request, status, &body));
                 }
                 Some(Fault::LoseAnswer { .. } | Fault::LoseAnswerAfter { .. }) => lose = true,

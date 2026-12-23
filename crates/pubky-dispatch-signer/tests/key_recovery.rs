@@ -696,6 +696,45 @@ async fn test_key_recovery_retries_a_matching_backup_after_a_temporary_failure()
 }
 
 #[tokio::test]
+async fn test_key_recovery_unknown_code_to_try_again_later_keeps_a_matching_backup() {
+    // Read by its status, the answer is a temporary failure: it doesn't disqualify the
+    // backup, and the same call restores from it (Dispatch wire 3.13, 7.6).
+    for status in [408, 425, 429, 503] {
+        let world = World::new();
+        let (mut first, _) = world.enrolled().await;
+        let (app, _) = joined(&world, &mut first, 3).await;
+        let before = first.identity_doc().unwrap().unwrap();
+        drop(first);
+        let store = Arc::new(MemoryStore::new());
+        let shown = survey(&world, &store).await.unwrap();
+        assert_eq!(shown.backup, BackupFound::Matches);
+        let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+        world.dispatch.fail_next(DispatchFault::UnknownCode {
+            path: "/apps".into(),
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        });
+        let error = Signer::restore_new(
+            world.env(store.clone()),
+            world.keyring(),
+            confirmation.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            dispatch_error(&error, |error| error.code_text() == Some("teapot")),
+            "{status}: {error:?}"
+        );
+        assert!(records(&world, &store).is_empty(), "{status}");
+        let mut signer = Signer::restore_new(world.env(store), world.keyring(), confirmation)
+            .await
+            .unwrap();
+        restored_from_the_backup(&world, &mut signer, app.keys.app_id_bytes(), &before).await;
+    }
+}
+
+#[tokio::test]
 async fn test_key_recovery_over_unusable_records_retries_the_backup_after_an_unread_answer() {
     // An answer given before the body was read doesn't turn the restore of a matching backup
     // into a recovery with the key alone (Dispatch wire 3.13, 7.1).
@@ -1203,6 +1242,41 @@ async fn test_key_recovery_service_unavailable_is_asked_again_not_lost() {
         let error = loss().await.unwrap_err();
         assert!(unavailable_for_now(&error), "{path}: {error:?}");
         assert_eq!(loss().await.unwrap(), shown);
+    }
+}
+
+#[tokio::test]
+async fn test_key_recovery_unknown_code_is_read_by_its_status() {
+    // A code the signer doesn't know: a status that asks to try again later is that error,
+    // never a service that doesn't serve the account; any other refusal is one, as a known
+    // refusal is (Dispatch wire 7.6). The next call goes on.
+    for (status, again) in [(403, false), (408, true), (429, true), (503, true)] {
+        let world = World::new();
+        let (first, _) = world.enrolled().await;
+        drop(first);
+        world
+            .homeserver
+            .files
+            .lock()
+            .unwrap()
+            .remove(SIGNER_BACKUP_PATH);
+        let store = Arc::new(MemoryStore::new());
+        world.dispatch.fail_next(DispatchFault::UnknownCode {
+            path: "/apps".into(),
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        });
+        let error = survey(&world, &store).await.unwrap_err();
+        if again {
+            assert!(
+                dispatch_error(&error, |error| error.code_text() == Some("teapot")),
+                "{status}: {error:?}"
+            );
+        } else {
+            assert_eq!(error, refused(KeyRecoveryStop::NotServing), "{status}");
+        }
+        survey(&world, &store).await.unwrap();
     }
 }
 

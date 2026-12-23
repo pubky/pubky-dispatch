@@ -458,10 +458,13 @@ fn stop(stop: KeyRecoveryStop) -> SignerError {
 }
 
 /// Whether the service wasn't reached, or answered `503 unavailable`, as it answers every
-/// request while it has no trusted time (Dispatch wire 7.3, 7.6): the same call is made again.
-/// It is never a [`KeyRecoveryStop`], which can lead the user to declare the provider lost.
+/// request while it has no trusted time, or a code this signer doesn't know whose status asks
+/// to try again later (Dispatch wire 7.3, 7.6): the same call is made again. It is never a
+/// [`KeyRecoveryStop`], which can lead the user to declare the provider lost.
 fn unavailable(error: &ClientError) -> bool {
-    matches!(error, ClientError::Transport(_)) || error.code() == Some(ErrorCode::Unavailable)
+    matches!(error, ClientError::Transport(_))
+        || error.code() == Some(ErrorCode::Unavailable)
+        || matches!(error, ClientError::UnknownCode { .. } if error.retry().is_some())
 }
 
 /// Whether an account discovery or an enrollment got no answer for now ([`unavailable`]). The
@@ -1234,7 +1237,9 @@ impl Signer {
                     .await?;
                 return Err(match error {
                     error if unavailable(&error) || unchecked(&error) => error.into(),
-                    ClientError::Dispatch { .. } => stop(KeyRecoveryStop::NotServing),
+                    ClientError::Dispatch { .. } | ClientError::UnknownCode { .. } => {
+                        stop(KeyRecoveryStop::NotServing)
+                    }
                     _ => stop(KeyRecoveryStop::DispatchCopy),
                 });
             }

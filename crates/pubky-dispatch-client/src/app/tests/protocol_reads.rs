@@ -340,6 +340,43 @@ async fn test_receive_need_refused_read_is_handed_over_with_its_code() {
 }
 
 #[tokio::test]
+async fn test_receive_need_unknown_code_is_handed_over_or_waits_by_its_status() {
+    // A `4xx` whose code the app doesn't know is the protocol's to judge, so the entry holds
+    // no feed for as long as the service gives it; one that asks to try again later makes
+    // the entry wait (Dispatch wire 7.6).
+    for (status, waits) in [
+        (403, false),
+        (409, false),
+        (408, true),
+        (425, true),
+        (429, true),
+        (503, true),
+    ] {
+        let w = World::new();
+        let protocol = ReadsProtocol::new(Mode::Settle);
+        let mut wallet = join(&w, protocol.clone(), "wallet").await;
+        let (seq, _) = w.note(wallet.app_id(), "receipt");
+        w.dispatch.fail_next(Fault::UnknownCode {
+            path: "claims/".into(),
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        });
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.cursor().seq < seq, waits, "{status}");
+        if !waits {
+            assert_eq!(
+                protocol.seen()[1].fetched,
+                Some(ClaimFetch::Refused("teapot".into())),
+                "{status}"
+            );
+        }
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.cursor().seq, seq, "{status}");
+    }
+}
+
+#[tokio::test]
 async fn test_receive_need_failing_for_now_holds_the_entry() {
     let w = World::new();
     let protocol = ReadsProtocol::new(Mode::Settle);
