@@ -3375,6 +3375,29 @@ async fn test_key_recovery_at_a_given_service_past_a_mid_recovery_backup_holding
 }
 
 #[tokio::test]
+async fn test_key_recovery_survey_returns_a_read_the_store_failed() {
+    // A read that fails says nothing about the records, whether there are none or damaged ones:
+    // the survey returns the store's error, asks nothing, and goes on once the store reads.
+    let world = World::new();
+    let (signer, store) = world.enrolled().await;
+    drop(signer);
+    let damaged = unreadable_state(&snapshot(&world, &store));
+    replace(&world, &store, &damaged);
+    for held in [Arc::new(MemoryStore::new()), store] {
+        let flaky = FlakyStore::new(held);
+        let survey = || Signer::survey_key_recovery_new(world.env(flaky.clone()), world.keyring());
+        let sent = world.transport.requests().len();
+        flaky.fail_read(1);
+        assert_eq!(
+            survey().await.unwrap_err(),
+            SignerError::Store(StoreError::Unavailable)
+        );
+        assert_eq!(world.transport.requests().len(), sent);
+        survey().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn test_key_only_surveys_wait_out_an_outage_after_the_discovery() {
     // The service stops answering between its account discovery and `GET /apps`, whose server
     // error an intermediary gives: the discovery asked again gets no answer, so nothing shows

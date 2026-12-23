@@ -66,7 +66,8 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use super::clients::{RequestClient, Target};
 use super::restore::{
-    KeptCopy, RestoreLocal, backup_unknown, check_local_restore, no_copy, restored_alerts,
+    KeptCopy, RestoreLocal, backup_unknown, check_local_restore, local_damage, no_copy,
+    restored_alerts,
 };
 use super::revocation::UserConfirmed;
 use super::role::check_own;
@@ -530,7 +531,8 @@ impl Signer {
     /// # Errors
     ///
     /// [`Refusal::AlreadySetUp`] for usable records, which [`Signer::survey_key_recovery`]
-    /// surveys in place; otherwise as [`Signer::survey_key_recovery`].
+    /// surveys in place; [`RecordsFault::InvalidHeader`] for those of another version of the
+    /// signer, which the updated app opens; otherwise as [`Signer::survey_key_recovery`].
     pub async fn survey_key_recovery_new(
         env: SignerEnv,
         keyring: IdentityKeyring,
@@ -592,7 +594,8 @@ impl Signer {
                 }),
             ))) => (Some(state), Vec::new(), Some(origin)),
             Ok(Some(_)) => return Err(Refusal::AlreadySetUp.into()),
-            Err(_) => {
+            Err(error) => {
+                local_damage(error)?;
                 let mut local =
                     RestoreLocal::unusable(state::read(&store, &identity).await?, &identity)?;
                 first = local.first_account_origin.take();
@@ -1735,9 +1738,10 @@ fn highest(docs: &[IdentityDoc]) -> Option<&IdentityDoc> {
 
 impl Signer {
     /// Survey a provider loss with the identity key alone, at the service at `origin` the
-    /// user picked (Dispatch spec 12.6, 12.8): from whatever the store holds for the identity,
-    /// no records, usable ones in any state, or unusable ones, with no [`Signer`] open for it.
-    /// It reads, and writes nothing; [`Signer::declare_provider_loss_with_key`] carries it out.
+    /// user picked (Dispatch spec 12.6, 12.8): from whatever the store holds for the identity
+    /// but the records of another version of the signer, so from no records, usable ones in any
+    /// state, or damaged ones, with no [`Signer`] open for it. It reads, and writes nothing;
+    /// [`Signer::declare_provider_loss_with_key`] carries it out.
     ///
     /// It builds on the highest copy of `identity.json` the identity key signed that any
     /// source shows: the Homeserver's, one in a backup that opens, the store's records and
@@ -1752,8 +1756,9 @@ impl Signer {
     ///
     /// [`Refusal::KeyRecovery`] with [`KeyRecoveryStop::NotServing`] when the service at
     /// `origin` doesn't answer the account discovery (another service is the way on), or
-    /// [`Refusal::WrittenByLaterVersion`]; an `origin` that isn't a Dispatch origin; the
-    /// Dispatch's, the Homeserver's or the store's error.
+    /// [`Refusal::WrittenByLaterVersion`]; [`RecordsFault::InvalidHeader`] for records of
+    /// another version of the signer, which the updated app opens; an `origin` that isn't a
+    /// Dispatch origin; the Dispatch's, the Homeserver's or the store's error.
     pub async fn survey_provider_loss_with_key(
         env: SignerEnv,
         keyring: IdentityKeyring,
@@ -1765,11 +1770,11 @@ impl Signer {
 
     /// Declare a provider loss with the identity key alone, once the user confirmed its
     /// survey ([`Signer::survey_provider_loss_with_key`]), and recover at the service they
-    /// picked (Dispatch spec 12.6, 12.8). Like the survey, it takes whatever the store holds,
-    /// with no [`Signer`] open for the identity: a hand-over, a take-over, an erasure or a
-    /// flow in progress, another install named, records behind, an alarm or a recovery
-    /// already declared, and records that don't read. Returns the signer, once the
-    /// recovery's version is delivered and published.
+    /// picked (Dispatch spec 12.6, 12.8). Like the survey, it takes whatever the store holds
+    /// but the records of another version of the signer, with no [`Signer`] open for the
+    /// identity: a hand-over, a take-over, an erasure or a flow in progress, another install
+    /// named, records behind, an alarm or a recovery already declared, and damaged records.
+    /// Returns the signer, once the recovery's version is delivered and published.
     ///
     /// Before anything is written, everything is read again. A source that shows less now,
     /// or nothing, changes nothing: the declaration acts on the survey confirmed. A copy above
@@ -1857,7 +1862,8 @@ impl Signer {
     }
 
     /// The signer of a provider loss with the key alone, on the store it takes over, and
-    /// what that store holds ([`loss_found`]).
+    /// what that store holds ([`loss_found`]). Records of another version of the signer are
+    /// refused, as every restore refuses them (Dispatch spec 12.8).
     async fn loss_target(env: SignerEnv, keyring: IdentityKeyring) -> Result<(Self, LossFound)> {
         let identity = keyring.public_key();
         let store = env
@@ -1865,6 +1871,7 @@ impl Signer {
             .acquire(&state::signer_namespace(&identity))
             .await?;
         let records = state::read(&store, &identity).await?;
+        records.check_version()?;
         let mut signer = Self::restore_target(env, keyring, store)?;
         let found = loss_found(records, identity, signer.state.install);
         signer.state = found.kept.clone();

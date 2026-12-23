@@ -782,7 +782,8 @@ failure_kinds! {
         /// The state or flow could not be decoded (Dispatch wire 2.1).
         Undecodable { .. },
         /// The state is of another format version, such as one a later version of the app
-        /// wrote, which the updated app opens (Dispatch wire 2.1).
+        /// wrote (Dispatch wire 2.1). No restore, take-over or recovery replaces it, and none
+        /// changes anything: the user updates the app, which opens it (Dispatch spec 12.8).
         InvalidHeader,
         /// The namespace holds another identity's state (Dispatch wire 2.1).
         OtherIdentity,
