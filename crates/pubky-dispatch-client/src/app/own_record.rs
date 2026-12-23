@@ -52,6 +52,7 @@ use super::next_body::NextBody;
 use super::record_members::{PendingPolicy, RecordEdits};
 use super::state::{PendingRecord, Tx, UnreadEntry, key};
 use super::{App, AppError, Refusal};
+use crate::client::Batch;
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
 
@@ -1117,11 +1118,19 @@ impl App {
         AppRecord::verify(record.signed(), &self.state.meta.identity).map_err(refused)
     }
 
-    /// The next writable timestamp, at least one millisecond after the held record.
+    /// The next writable timestamp, at least one millisecond after the held record. A service
+    /// that holds no record of the app yet stamps it no time: before the registration there
+    /// the device clock dates the record, as it dates the first one at join.
     pub(super) async fn next_record_time(&mut self, held: u64) -> Result<u64, AppError> {
         let next = after_record_time(held)?;
         // Keep the signed feed read off the stack when receive dates a renewed record.
-        Box::pin(self.fresh_service_time()).await?;
+        match Box::pin(self.fresh_service_time()).await {
+            Ok(()) => {}
+            Err(error) if self.holds_no_record(&error) => {
+                return Ok(next.max(self.now()));
+            }
+            Err(error) => return Err(error),
+        }
         let verified = self.time_fresh_at.as_ref().ok_or_else(|| {
             AppError::InvalidData("the service time read returned no stamped time".into())
         })?;
@@ -1131,12 +1140,16 @@ impl App {
     /// Keep `record`, which the Dispatch has just accepted, as the newest accepted record, in
     /// `tx`, the commit that records the acceptance; for an app that publishes, owe its
     /// Homeserver write there too (Dispatch spec 4.2). A record the Dispatch refused is never
-    /// noted.
+    /// noted. The kept delivery of `record` goes here, and not before: whichever batch
+    /// carried the record, a refused one leaves it to deliver.
     pub(crate) fn note_accepted(
         &self,
         record: &SignedDoc,
         tx: &mut super::state::Tx,
     ) -> Result<(), AppError> {
+        if self.delivery_kept(record) {
+            tx.delete(key::PENDING_RECORD)?;
+        }
         tx.put(key::ACCEPTED_RECORD, record)?;
         if self.config.publishes_record {
             tx.put(key::PENDING_PUBLISH, record)?;
@@ -1146,10 +1159,36 @@ impl App {
 
     /// After the commit of [`App::note_accepted`]: the same in memory.
     pub(crate) fn took_accepted(&mut self, record: SignedDoc) {
+        if self.delivery_kept(&record) {
+            self.state.pending_record = None;
+        }
         if self.config.publishes_record {
             self.state.pending_publish = Some(record.clone());
         }
         self.state.accepted = Some(record);
+    }
+
+    /// Whether the delivery kept (`pending/record`) is the one of `record`.
+    fn delivery_kept(&self, record: &SignedDoc) -> bool {
+        self.state.pending_record.as_ref().is_some_and(|pending| {
+            let batch = Batch::from_body(pending.body.clone()).ok();
+            let kept = batch.and_then(|batch| super::renewal::delivered_record(&batch).ok());
+            kept.as_ref() == Some(record)
+        })
+    }
+
+    /// The delivery kept of the record held, signed again in `tx` for the generation the app
+    /// now follows. The registration there carries the record too, and the delivery goes
+    /// once it is accepted ([`App::note_accepted`]).
+    pub(super) fn keep_delivery_signed_again(&mut self, tx: &mut Tx) -> Result<(), AppError> {
+        if self.state.pending_record.is_some() {
+            let pending = PendingRecord {
+                body: self.record_batch(&self.state.record)?.body().to_vec(),
+            };
+            tx.put(key::PENDING_RECORD, &pending)?;
+            self.state.pending_record = Some(pending);
+        }
+        Ok(())
     }
 
     /// Publish the newest record the Dispatch accepted, when it is owed or the Homeserver

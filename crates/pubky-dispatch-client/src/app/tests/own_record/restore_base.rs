@@ -814,6 +814,77 @@ async fn test_restore_takes_the_number_of_a_named_record_that_does_not_verify() 
     }
 }
 
+/// The `current` of a refusal that names key `n` in a record that doesn't verify, or, without
+/// one, as the highest number registered.
+fn unverified_number(w: &World, n: u64, in_record: bool) -> serde_json::Value {
+    if !in_record {
+        return json!({ "receive_key": null, "highest_n": n });
+    }
+    let cert = other_keys_cert(w, &["sample-a"]);
+    let key = pubky_dispatch_core::keys::ReceiveKey::generate(n).unwrap();
+    let body = pubky_dispatch_core::records::ReceiveKeyBody::new(&cert, &key);
+    // Without the app's signature: only the app itself can make a record that verifies.
+    let forged = SignedDoc::from_parts(&body.to_json().unwrap(), &[0; 64]);
+    json!({ "receive_key": forged })
+}
+
+#[tokio::test]
+async fn test_restore_takes_no_number_an_app_never_reaches() {
+    // One answer that names a number near the highest the wire format has, unverified: taken,
+    // the app would have no number left, at this service or at the next.
+    use pubky_dispatch_core::json::MAX_INT;
+    for in_record in [true, false] {
+        for named in [MAX_INT - 1, MAX_INT] {
+            let w = World::new();
+            let (id, backup) = backed_up_before_key_1(&w).await;
+            unverifiable_entry(&w, id);
+            let mut restored = restored_publishing(&w, &backup).await;
+            w.dispatch.fail_next(crate::testing::Fault::Error {
+                path: "ops".into(),
+                code: ErrorCode::Conflict,
+                current: unverified_number(&w, named, in_record),
+            });
+            let read = restored.receive(None).await;
+            assert!(read.is_err(), "{in_record} {named}: {read:?}");
+            assert!(restored.unused_key_n().unwrap() < 10, "{in_record} {named}");
+            restored.receive(None).await.unwrap();
+            assert_eq!(restored.receive_key_numbers().last(), Some(&2));
+            assert!(restored.rotate().await.unwrap());
+            assert_eq!(w.dispatch.app(&id).receive_n, Some(3));
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_restore_keeps_no_trace_of_a_number_it_never_registered() {
+    // The number an answer names is wrong: the key made above it is refused, and goes with
+    // its kid, in memory and in the store.
+    for in_record in [true, false] {
+        let w = World::new();
+        let (id, backup) = backed_up_before_key_1(&w).await;
+        unverifiable_entry(&w, id);
+        let env = w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>);
+        let mut restored = App::restore(env.clone(), w.protocol.clone(), publishing(), &backup)
+            .await
+            .unwrap();
+        w.dispatch.fail_next(crate::testing::Fault::Error {
+            path: "ops".into(),
+            code: ErrorCode::Conflict,
+            current: unverified_number(&w, 6, in_record),
+        });
+        assert!(restored.receive(None).await.is_err());
+        assert_eq!(restored.unused_key_n().unwrap(), 2);
+        drop(restored);
+        let mut restored = App::load(env, w.protocol.clone(), publishing(), id)
+            .await
+            .unwrap();
+        assert_eq!(restored.unused_key_n().unwrap(), 2);
+        restored.receive(None).await.unwrap();
+        assert_eq!(restored.receive_key_numbers().last(), Some(&2));
+        assert_eq!(taken(&restored), vec![1]);
+    }
+}
+
 #[tokio::test]
 async fn test_restore_does_not_take_its_own_key_for_the_backups() {
     // The entry didn't verify when the restore registered its key, and the answer was lost.
@@ -833,6 +904,49 @@ async fn test_restore_does_not_take_its_own_key_for_the_backups() {
     let restore = restored.state.restore.clone().unwrap();
     assert!(restore.key_checked && !restore.key_open && !restore.key_current);
     assert_eq!(w.dispatch.app(&id).receive_n, Some(1));
+}
+
+#[tokio::test]
+async fn test_restore_own_key_under_a_number_of_the_backup_is_not_the_backups() {
+    // The backup holds key 1, never registered, and the entry doesn't verify: the restore's
+    // own key takes number 1. Shown later, it doesn't say that the backup's was current.
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let id = app.app_id();
+    app.receive(None).await.unwrap();
+    app.new_key(1).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    unverifiable_entry(&w, id);
+    let mut restored = restored_publishing(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert_eq!(w.dispatch.app(&id).receive_n, Some(1));
+    verifiable_entry(&w, id);
+    w.clock.advance_ms(1_000);
+    restored.receive(None).await.unwrap();
+    let restore = restored.state.restore.clone().unwrap();
+    assert!(restore.key_checked && !restore.key_open && !restore.key_current);
+}
+
+#[tokio::test]
+async fn test_restore_of_a_key_never_sent_still_rotates() {
+    // The backup holds key 1, which never reached the service. The restore asks for number 2,
+    // the service's next is 1, and its refusal names key 0. So key 2 was never registered,
+    // and goes: kept as the newest, it would put every later rotation one number too high.
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let id = app.app_id();
+    app.receive(None).await.unwrap();
+    app.new_key(1).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    let mut restored = restored_publishing(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert_eq!(w.dispatch.app(&id).receive_n, Some(1));
+    for n in 2..4 {
+        assert!(restored.rotate().await.unwrap(), "{n}");
+        assert_eq!(w.dispatch.app(&id).receive_n, Some(n));
+    }
 }
 
 #[tokio::test]

@@ -391,8 +391,9 @@ pub(crate) struct ChainRecord {
     pub(crate) restore: Option<RestorePending>,
 }
 
-/// After a restore, where the app stands before missing chain stubs count as a rollback
-/// again (Dispatch wire 7.4.4).
+/// After a restore, or at the start of a sequence an app reads from further back than its
+/// registration (Dispatch spec 12.5 step 4), where the app stands before missing chain stubs
+/// count as a rollback again (Dispatch wire 7.4.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RestorePending {
     /// No cursor move since the restore was confirmed yet.

@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::ops::{Condition, OpKind, Position, SignedOp};
+use pubky_dispatch_core::ops::{Condition, OpKind};
 use pubky_dispatch_core::records::{
     AppCert, AppRecord, AppRecordBody, IdentityDoc, RecordOrder, is_renewal,
 };
@@ -30,7 +30,7 @@ use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMember
 use super::state::{PendingRecord, Tx, UnreadEntry, key};
 use super::{App, AppError, Publication, Refusal};
 use crate::client::Batch;
-use crate::client::answers::{FeedItem, FeedQuery, OwnDirectory, UnverifiedEntry};
+use crate::client::answers::{OwnDirectory, UnverifiedEntry};
 use crate::error::ClientError;
 
 /// The signed renewal and the feed position at which its widening belongs. Its
@@ -101,11 +101,31 @@ impl App {
             .await
     }
 
+    /// [`App::take_if_listed`], then deliver the record built for the renewal.
     pub(super) async fn take_listed_renewal(
         &mut self,
         renewal: AppCert,
         at: (u64, u64),
     ) -> Result<bool, AppError> {
+        let took = self.take_if_listed(renewal, at).await?;
+        if took {
+            self.deliver_record().await?;
+        }
+        Ok(took)
+    }
+
+    /// The kept renewal taken before the app registers at the service it follows, whose
+    /// registration carries the record built for it.
+    pub(super) async fn take_renewal_to_register(&mut self) -> Result<(), AppError> {
+        if let Some(renewal) = self.state.renewal.clone() {
+            self.take_if_listed(renewal.cert, renewal.at).await?;
+        }
+        Ok(())
+    }
+
+    /// Take `renewal` once the own `identity.json` lists it, with a record built for it and
+    /// kept. Returns whether the certificate changed.
+    async fn take_if_listed(&mut self, renewal: AppCert, at: (u64, u64)) -> Result<bool, AppError> {
         let me = self.state.meta.app_id;
         if self.state.own_doc.listed_cert(&me) != Some(renewal.hash()) {
             return Ok(false);
@@ -156,8 +176,8 @@ impl App {
             true => Box::pin(self.later_under(&renewal)).await?,
             false => None,
         };
-        let took = match (later, over) {
-            (Some(later), _) => Box::pin(self.take_later(renewal, later, Some(at))).await?,
+        match (later, over) {
+            (Some(later), _) => Box::pin(self.take_later(renewal, later, Some(at))).await,
             (None, Some(shown)) => {
                 let previous = AppRecord::verify(&self.state.record, &self.state.meta.identity)?
                     .updated_at()
@@ -165,27 +185,25 @@ impl App {
                 let judged =
                     Box::pin(self.judge_for_cert(&renewal, previous, Some(&shown))).await?;
                 let accepted = Some(shown.signed().clone());
-                Box::pin(self.take_cert(renewal, Taken::Judged(judged), accepted, Some(at))).await?
+                Box::pin(self.take_cert(renewal, Taken::Judged(judged), accepted, Some(at))).await
             }
             (None, None) => {
                 let old = AppRecord::verify(&self.state.record, &self.state.meta.identity)?;
                 let judged =
                     Box::pin(self.judge_for_cert(&renewal, old.updated_at(), None)).await?;
-                Box::pin(self.take_cert(renewal, Taken::Judged(judged), None, Some(at))).await?
+                Box::pin(self.take_cert(renewal, Taken::Judged(judged), None, Some(at))).await
             }
-        };
-        if took {
-            self.deliver_record().await?;
         }
-        Ok(took)
     }
 
     /// The own record the Dispatch's directory holds when it carries `cert`.
     async fn later_under(&mut self, cert: &AppCert) -> Result<Option<AppRecord>, AppError> {
-        Ok(self
-            .shown_record()
-            .await?
-            .filter(|record| record.cert().hash() == cert.hash()))
+        match self.shown_record().await {
+            Ok(shown) => Ok(shown.filter(|record| record.cert().hash() == cert.hash())),
+            // Before the registration at a new service.
+            Err(error) if self.holds_no_record(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The own record the Dispatch's directory holds, when it verifies.
@@ -946,10 +964,8 @@ impl App {
         }
         let delivered = delivered_record(&batch)?;
         let mut tx = self.tx()?;
-        tx.delete(key::PENDING_RECORD)?;
         tx.put(key::CURSOR, &self.state.cursor)?;
         self.note_accepted(&delivered, &mut tx)?;
-        self.state.pending_record = None;
         self.commit(tx).await?;
         self.took_accepted(delivered);
         Ok(true)
@@ -1087,69 +1103,52 @@ impl App {
 
     /// Deliver a record under the certificate the own `identity.json` lists, before the
     /// app's feed is read: after a restore whose key the service takes only then (Dispatch
-    /// spec 3.2, 12.4; Dispatch wire 6.2). The app may present that certificate already, its
-    /// record not delivered when the backup was taken. Otherwise its `cert.put` lies ahead in
-    /// the feed, which is looked through for it: nothing is passed, kept or handed over, and
-    /// the certificate proves itself, signed by the identity and listed by its hash. A look
-    /// the call's time doesn't allow to finish goes on at the next read.
+    /// spec 3.2, 12.4; Dispatch wire 6.2). The service knows of a renewal before the
+    /// Homeserver shows it (Dispatch wire 3.8), so its directory is read again first. The app
+    /// may present the listed certificate already, its record not delivered when the backup
+    /// was taken: that record goes as it is. Otherwise the feed is looked through for the
+    /// certificate's `cert.put` ([`App::look_for_listed_renewal`]): nothing is passed or
+    /// handed over. A look the call's time doesn't allow to finish goes on at the next read.
     ///
     /// # Errors
     ///
     /// [`Refusal::NotNow`] when it isn't found or can't be taken, tried again at the next
     /// read; a failed call or commit.
     pub(super) async fn take_listed_cert_ahead(&mut self) -> Result<(), AppError> {
-        let listed = self.state.own_doc.listed_cert(&self.state.meta.app_id);
-        let budget = self.begin_budget();
-        let mut after = Position {
-            generation: self.state.cursor.generation,
-            seq: self
-                .state
-                .cursor
-                .seq
-                .max(std::mem::take(&mut self.cert_looked_seq)),
-        };
-        let held = (listed == Some(self.state.cert.hash())).then(|| self.state.cert.clone());
-        let mut found = held.map(|cert| (cert, after.seq));
-        while found.is_none() {
-            let query = FeedQuery {
-                after: Some(after),
-                limit: Some(self.config.page()),
-                wait: None,
-            };
-            let result = self.client.feed(query).await;
-            let page = self.take(result).await?;
-            found = page.items.iter().find_map(|item| {
-                let FeedItem::Chain(item) = item else {
-                    return None;
-                };
-                let op = SignedOp::peek(&item.item).ok()?;
-                let OpKind::CertPut { cert, .. } = &op.body().kind else {
-                    return None;
-                };
-                self.renewal_from_feed(cert)
-                    .filter(|cert| listed == Some(cert.hash()))
-                    .map(|cert| (cert, item.seq))
-            });
-            if !page.more || page.scanned_through <= after.seq {
-                break;
-            }
-            after.seq = page.scanned_through;
-            if self.spent(&budget) {
-                self.cert_looked_seq = after.seq;
-                break;
-            }
+        if matches!(self.take_listed_cert().await?, Listed::NotCurrentHere) {
+            return Err(Refusal::NotNow("the app is not current at this service".into()).into());
         }
-        if let Some((cert, seq)) = found
-            && self
-                .take_listed_renewal(cert, (after.generation, seq))
-                .await?
-        {
+        if self.holds_listed_cert() {
+            return self.deliver_held_record().await;
+        }
+        let budget = self.begin_budget();
+        while self.look_for_listed_renewal().await? && !self.spent(&budget) {}
+        if self.holds_listed_cert() {
             return Ok(());
         }
         Err(Refusal::NotNow(
             "the certificate the own identity.json lists for the app can't be taken yet".into(),
         )
         .into())
+    }
+
+    fn holds_listed_cert(&self) -> bool {
+        let listed = self.state.own_doc.listed_cert(&self.state.meta.app_id);
+        listed == Some(self.state.cert.hash())
+    }
+
+    /// Deliver the record held as it is signed, once the base it builds on is known.
+    async fn deliver_held_record(&mut self) -> Result<(), AppError> {
+        self.record_base_known()?;
+        if self.state.pending_record.is_none() {
+            let record = AppRecord::verify(&self.state.record, &self.state.meta.identity)?;
+            let mut tx = self.tx()?;
+            let pending = self.stage_own_record(&record, &mut tx)?;
+            self.commit(tx).await?;
+            self.state.pending_record = Some(pending);
+        }
+        self.deliver_record().await?;
+        Ok(())
     }
 
     /// What the Dispatch's directory shows it holds for this app, beside the record `batch`

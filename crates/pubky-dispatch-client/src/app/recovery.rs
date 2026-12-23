@@ -632,9 +632,7 @@ impl App {
         tx.delete_prefix(super::uploaded::DIVERGENT_PREFIX)?;
         // Entries stored locally stay as they are: their local IDs, not the `seq`s they
         // were read at, key them, so nothing of them is written again here.
-        if self.state.pending_record.take().is_some() {
-            tx.delete(key::PENDING_RECORD)?;
-        }
+        self.keep_delivery_signed_again(&mut tx)?;
         // What the old service accepted counts for nothing at the new one: the record the
         // new service accepts at the re-registration is the one published from then on
         // (Dispatch spec 4.2).
@@ -896,25 +894,29 @@ impl App {
     /// a registration answered before. Another device's key is adopted: this device drops
     /// its own, and its record goes alone, signed once and kept, since the conflict applied
     /// nothing. A key another copy of the app registered first pauses this one (Dispatch
-    /// spec 3.6).
+    /// spec 3.6). A conflict on the record itself accepted none: the service holds a later
+    /// one, and a delivery still kept is settled by the read
+    /// ([`App::deliver_pending_record`]).
     async fn loss_register(&mut self, loss: &mut LossRecord) -> Result<(), AppError> {
         // The record the new service accepted, if it did: the batch applied, now or at an
         // earlier try whose answer was lost (Dispatch spec 4.2).
         let (proofs, accepted, registered) = loop {
             let batch = Batch::from_body(loss.batch.clone())?;
             let carried = super::renewal::delivered_record(&batch)?;
-            let registers = batch
-                .ops()
-                .iter()
-                .any(|op| matches!(op.body().kind, OpKind::ReceiveKeyPut { .. }));
+            // Not the key held under its number: a device sync may have brought another device's
+            // since, which the service registered under it.
+            let ours = batch.ops().iter().find_map(|op| match &op.body().kind {
+                OpKind::ReceiveKeyPut { record } => Some(record.clone()),
+                _ => None,
+            });
             let current = match self.submit(&batch).await {
-                Ok(submitted) => break (submitted.proofs, Some(carried), registers),
+                Ok(submitted) => break (submitted.proofs, Some(carried), ours.is_some()),
                 // The record alone: the service holds it, or a later one of the app's
                 // (Dispatch spec 4.2).
                 Err(AppError::Dispatch(ClientError::Dispatch {
                     code: ErrorCode::Conflict,
                     ..
-                })) if !registers => break (Vec::new(), None, false),
+                })) if ours.is_none() => break (Vec::new(), None, false),
                 Err(AppError::Dispatch(ClientError::Dispatch {
                     code: ErrorCode::Conflict,
                     current,
@@ -923,9 +925,10 @@ impl App {
                 Err(error) => return Err(error),
             };
             let named = self.conflict_receive_key(&current).await?;
-            let ours = self.state.receive_keys.get(&loss.key_n).map(|h| h.key.kid);
-            if Some(named.kid()) == ours {
-                break (Vec::new(), Some(carried), true);
+            let named = named.ok_or_else(Self::no_key_named)?;
+            if ours.as_ref() == Some(named.signed()) {
+                let refused = current.get("record").is_some();
+                break (Vec::new(), (!refused).then_some(carried), true);
             }
             self.registered_elsewhere(loss.key_n, &named).await?;
             loss.key_n = named.n();
