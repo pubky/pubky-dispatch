@@ -287,9 +287,9 @@ pub enum ClaimLookup {
     },
     /// The Dispatch returned `404` after the claim's deletion time while this app still
     /// keeps evidence of the claim (until its own retention bound, Dispatch wire 6.8). The
-    /// kept view may still show an attempt `open` or `unknown`: it was resolved since, and
-    /// this app doesn't know how. Distinct from [`Self::Absent`], because a recovery upload
-    /// can later bring the claim's attempt back.
+    /// kept view may still show an attempt `open` or `unknown`: it may have been resolved
+    /// since, and this app doesn't know how. Distinct from [`Self::Absent`], because a
+    /// recovery upload can later bring the claim's attempt back.
     DeletedAfterFinish(Box<ClaimEvidence>),
     /// The Dispatch holds nothing for the key and this app keeps no evidence of it.
     Absent,
@@ -1516,9 +1516,10 @@ mod tests {
     }
 
     #[test]
-    fn test_claims_open_attempt_is_neither_finished_nor_deletable() {
+    fn test_claims_open_attempt_is_not_finished_and_is_deletable_from_the_same_time() {
         let open = view(Some(DAY), ClaimStatus::Attempting, Outcome::Open);
         assert!(!finished_or_failed(&open));
+        assert_eq!(deletable_from(&open, None), Some(DAY + RECONCILIATION_MS));
         let done = view(Some(DAY), ClaimStatus::Settled, Outcome::Done);
         assert!(finished_or_failed(&done));
         assert_eq!(
