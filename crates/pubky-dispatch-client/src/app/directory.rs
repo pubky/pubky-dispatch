@@ -6,8 +6,8 @@
 //!   (its Homeserver, its Dispatch's directory), under the version floor and the equivocation
 //!   check part 1 keeps (`ident/`). A copy older than 10 minutes is read again before a send;
 //!   if the Homeserver can't be read the held copy still routes, as a cached directory may.
-//!   A flush of the outbox reads those of the messages it is about to try at the same time
-//!   ([`App::read_recipients`]).
+//!   A flush of the outbox reads those of the messages it is about to try at the same time,
+//!   and a host can have them read before it, without the app ([`RecipientLookup`]).
 //! - **A directory** (`dir/<pubky>`) is cached while the counterparty's `identity.json`
 //!   names the same Dispatch and generation, and only for the `identity.json` version it was
 //!   read under: a newer version, a newer `directory_version` in an append answer, or an
@@ -23,7 +23,7 @@
 //!   or closes a renewal, to the Dispatches the app wrote to in the last 30 days.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::enc::{b64, pubky_id, serde_b64, zbase32_encode};
 use pubky_dispatch_core::envelope::Recipient;
@@ -39,10 +39,11 @@ use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::identity::{self, DOC_CACHE_MS};
 use super::state::{SourceReads, Tx};
-use super::{App, AppError};
+use super::{App, AppError, HomeserverReader};
 use crate::client::answers::Directory;
 use crate::client::read::Obj;
 use crate::client::{Credentials, DispatchClient};
+use crate::clock::Clock;
 use crate::error::{ClientError, StoreError};
 
 /// How long the app keeps delivering its own `identity.json` to the Dispatches it wrote to:
@@ -423,6 +424,96 @@ fn lookup_failure(error: &ClientError) -> DispatchCopy {
     }
 }
 
+/// A read of the `identity.json` of identities the app is about to send to, from their
+/// Homeservers ([`App::recipient_lookup`]). It is owned, `Send` and `'static`, so the app
+/// stays free for other calls while [`RecipientLookup::read`] waits for a Homeserver that
+/// doesn't answer. It holds the host's reader and the identities still to be read, and
+/// nothing secret. Dropping it, or its read, changes nothing.
+///
+/// ```text
+/// let to = app.outbox_recipients().await?;
+/// let lookup = app.recipient_lookup(to).await?;
+/// let copies = lookup.read().await;                 // the app is free meanwhile
+/// let unread = app.take_recipients(copies).await?;  // held while the flush runs
+/// app.flush_outbox().await?;
+/// drop(unread);
+/// ```
+pub struct RecipientLookup {
+    homeserver: Arc<dyn HomeserverReader>,
+    clock: Arc<dyn Clock>,
+    due: Vec<[u8; 32]>,
+}
+
+impl std::fmt::Debug for RecipientLookup {
+    // How many, not whom the user writes to.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RecipientLookup({})", self.due.len())
+    }
+}
+
+impl RecipientLookup {
+    /// Whether there is nobody to read: the host can send at once.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.due.is_empty()
+    }
+
+    /// Read the documents, all at the same time: it takes as long as the slowest read. A
+    /// lookup of nobody makes no request.
+    pub async fn read(self) -> RecipientCopies {
+        let started_ms = self.clock.now_ms();
+        let reads = futures_util::future::join_all(
+            self.due
+                .iter()
+                .map(|pubky| identity::read_homeserver(self.homeserver.as_ref(), pubky)),
+        )
+        .await;
+        let copies = reads.into_iter().map(|read| read.ok().flatten());
+        RecipientCopies {
+            started_ms,
+            copies: self.due.iter().copied().zip(copies).collect(),
+        }
+    }
+}
+
+/// What a [`RecipientLookup`] read, for [`App::take_recipients`]: each copy verified with its
+/// identity's key, which still goes through the version floor and the equivocation check
+/// there, and the identities that couldn't be read.
+pub struct RecipientCopies {
+    started_ms: u64,
+    copies: Vec<([u8; 32], Option<IdentityDoc>)>,
+}
+
+impl std::fmt::Debug for RecipientCopies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RecipientCopies({})", self.copies.len())
+    }
+}
+
+/// The recipients a [`RecipientLookup`] couldn't read ([`App::take_recipients`]). While the
+/// caller holds it, the app's sends don't read them again and go on the copies held, or stay
+/// queued, and no other lookup includes anybody this one did. That ends when it is dropped,
+/// and at the latest when a copy read with it would be read again ([`super::DOC_CACHE_MS`]).
+/// Nothing of it is stored.
+#[must_use = "the recipients that couldn't be read are read again once this is dropped"]
+pub struct UnreadRecipients {
+    _held: Arc<LookedUp>,
+}
+
+impl std::fmt::Debug for UnreadRecipients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnreadRecipients")
+    }
+}
+
+/// What [`UnreadRecipients`] holds, and the app only while it does.
+pub(super) struct LookedUp {
+    /// When the reads began: one that failed counts as long as a copy read then.
+    read: SourceReads,
+    /// Whom the lookup asked for, each with whether it couldn't be read.
+    unread: HashMap<[u8; 32], bool>,
+}
+
 /// What [`App::routes`] answers: the recipients and the `apps_version` they were chosen
 /// for.
 pub(crate) type Routed = Result<(Vec<Route>, u64), AppError>;
@@ -440,8 +531,8 @@ impl App {
 
     /// The newest `identity.json` of `pubky`: the own one, or a copy at most 10 minutes old,
     /// read again from the Homeserver otherwise (`force` reads it again whatever its age). A
-    /// held copy routes on when the Homeserver can't be read. One the flush under way
-    /// couldn't read ([`App::read_recipients`]) isn't read again, `force` or not.
+    /// held copy routes on when the Homeserver can't be read. One a lookup just couldn't read
+    /// ([`UnreadRecipients`]) isn't read again, `force` or not.
     ///
     /// # Errors
     ///
@@ -484,11 +575,7 @@ impl App {
         {
             return Ok(doc.clone());
         }
-        let unread = self
-            .unread_recipients
-            .upgrade()
-            .is_some_and(|unread| unread.contains(pubky));
-        let read = if unread {
+        let read = if self.just_looked_up(pubky, now) == Some(true) {
             Ok(None)
         } else {
             identity::read_homeserver(self.env.homeserver.as_ref(), pubky).await
@@ -506,67 +593,122 @@ impl App {
         }
     }
 
-    /// Before a flush tries its messages, read the `identity.json` of each of `recipients`
-    /// that a try would read ([`App::peer_identity`]) from their Homeservers, all at the
-    /// same time, and take the copies as a try would. So recipients that can't be reached
-    /// cost the flush the slowest of these reads, not their sum.
-    ///
-    /// The time of the reads isn't taken from the flush's `budget`: they are the first step
-    /// of the tries, and one slow Homeserver would otherwise leave the messages to the
-    /// others untried at each flush.
-    ///
-    /// Returns the recipients that couldn't be read. While the caller holds the set, no
-    /// [`App::peer_identity`] reads them again.
+    /// Whether the lookups whose [`UnreadRecipients`] is still held asked for `pubky`, and
+    /// then whether one couldn't read it.
+    fn just_looked_up(&self, pubky: &[u8; 32], now: u64) -> Option<bool> {
+        let held = self.looked_up.iter().filter_map(Weak::upgrade);
+        held.filter(|lookup| lookup.read.is_fresh(now))
+            .filter_map(|lookup| lookup.unread.get(pubky).copied())
+            .max()
+    }
+
+    /// Whether a send to `pubky` would read its `identity.json` ([`App::peer_identity`]).
+    async fn read_is_due(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
+        let (reader, now) = (self.reader(), self.now());
+        Ok(*pubky != self.state.meta.identity
+            && !reader
+                .exists(&super::state::key::ident_equivocated(pubky))
+                .await?
+            && !identity::held_copy(&reader, pubky)
+                .await?
+                .is_some_and(|(_, reads)| reads.is_fresh(now)))
+    }
+
+    /// The `identity.json` a send to each of `recipients` would read, as a read that runs
+    /// without the app ([`RecipientLookup`]). One held for at most 10 minutes
+    /// ([`super::DOC_CACHE_MS`]), the own identity and one seen equivocating aren't in it, so
+    /// it may hold nobody. A host looks up before a call that sends, such as
+    /// [`App::flush_outbox`] with [`App::outbox_recipients`], or [`App::flush_message`]: the
+    /// call then waits for none of these Homeservers. It is never needed: a send reads for
+    /// itself what is still due.
     ///
     /// # Errors
     ///
-    /// An alarm, the app's pause or a store failure.
-    pub(super) async fn read_recipients(
+    /// An alarm, a refusal of a stopped app or a store failure.
+    pub async fn recipient_lookup(
         &mut self,
         recipients: BTreeSet<[u8; 32]>,
-        budget: &mut super::CallBudget,
-    ) -> Result<Arc<HashSet<[u8; 32]>>, AppError> {
-        let mut unread = HashSet::new();
-        let reader = self.reader();
-        let now = self.now();
+    ) -> Result<RecipientLookup, AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            self.lookup_due(recipients).await
+        })
+        .await
+    }
+
+    async fn lookup_due(
+        &mut self,
+        recipients: BTreeSet<[u8; 32]>,
+    ) -> Result<RecipientLookup, AppError> {
         let mut due = Vec::new();
         for pubky in recipients {
-            if pubky != self.state.meta.identity
-                && !reader
-                    .exists(&super::state::key::ident_equivocated(&pubky))
-                    .await?
-                && !identity::held_copy(&reader, &pubky)
-                    .await?
-                    .is_some_and(|(_, reads)| reads.is_fresh(now))
-            {
+            let asked = self.just_looked_up(&pubky, self.now()).is_some();
+            if !asked && self.read_is_due(&pubky).await? {
                 due.push(pubky);
             }
         }
-        if due.is_empty() {
-            return Ok(Arc::default());
-        }
         // A try looks at the own entry before it reads the recipient's document, and goes no
         // further when that fails.
-        match self.check_own_key().await {
-            Ok(_) => {}
-            Err(error) if super::send::is_local(&error) => return Err(error),
-            Err(_) => return Ok(Arc::default()),
+        if !due.is_empty() {
+            match self.check_own_key().await {
+                Ok(_) => {}
+                Err(error) if super::send::is_local(&error) => return Err(error),
+                Err(_) => due.clear(),
+            }
         }
-        let started = self.now();
-        let homeserver = Arc::clone(&self.env.homeserver);
-        let reads = futures_util::future::join_all(
-            due.iter()
-                .map(|pubky| identity::read_homeserver(homeserver.as_ref(), pubky)),
-        )
-        .await;
-        budget.leave_out(self.now().saturating_sub(started));
-        for (pubky, read) in due.into_iter().zip(reads) {
-            let Ok(Some(fetched)) = read else {
-                unread.insert(pubky);
+        Ok(RecipientLookup {
+            homeserver: Arc::clone(&self.env.homeserver),
+            clock: Arc::clone(&self.env.clock),
+            due,
+        })
+    }
+
+    /// Take what a [`RecipientLookup`] read, however long ago and whatever the app did since:
+    /// each copy as a send would take it now, from the time its read began, so it replaces no
+    /// newer one and lowers no floor (Dispatch spec 4.3). The caller holds the answer while it
+    /// sends: until then the recipients that couldn't be read aren't read again.
+    ///
+    /// # Errors
+    ///
+    /// An alarm, a refusal of a stopped app or a store failure. The copies taken before it
+    /// stay.
+    pub async fn take_recipients(
+        &mut self,
+        copies: RecipientCopies,
+    ) -> Result<UnreadRecipients, AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            self.take_copies(copies).await
+        })
+        .await
+    }
+
+    async fn take_copies(
+        &mut self,
+        RecipientCopies { started_ms, copies }: RecipientCopies,
+    ) -> Result<UnreadRecipients, AppError> {
+        let mut unread = HashMap::new();
+        for (pubky, copy) in copies {
+            let Some(copy) = copy else {
+                // Unless the app holds a fresh copy since.
+                unread.insert(pubky, self.read_is_due(&pubky).await?);
                 continue;
             };
+            unread.insert(pubky, false);
+            // No copy is taken of an identity seen equivocating since, nor ever of the own one
+            // here, whose copies have checks of their own.
+            if pubky == self.state.meta.identity
+                || self
+                    .reader()
+                    .exists(&super::state::key::ident_equivocated(&pubky))
+                    .await?
+            {
+                continue;
+            }
             match self
-                .take_peer_copy(&pubky, fetched, CopySource::Homeserver(started))
+                .take_peer_copy(&pubky, copy, CopySource::Homeserver(started_ms))
                 .await
             {
                 // Its message's try meets the same refusal and gives the message up.
@@ -576,9 +718,39 @@ impl App {
                 _ => {}
             }
         }
-        let unread = Arc::new(unread);
-        self.unread_recipients = Arc::downgrade(&unread);
-        Ok(unread)
+        let held = Arc::new(LookedUp {
+            read: SourceReads {
+                homeserver_ms: Some(started_ms),
+                dispatch_ms: None,
+            },
+            unread,
+        });
+        self.looked_up.retain(|held| held.strong_count() > 0);
+        self.looked_up.push(Arc::downgrade(&held));
+        Ok(UnreadRecipients { _held: held })
+    }
+
+    /// Before a flush tries its messages, look up those of `recipients` that are still due and
+    /// take their copies, as a host does with a [`RecipientLookup`]. So recipients that can't
+    /// be reached cost the flush the slowest of these reads, not their sum.
+    ///
+    /// The time of the reads isn't taken from the flush's `budget`: they are the first step
+    /// of the tries, and one slow Homeserver would otherwise leave the messages to the
+    /// others untried at each flush.
+    ///
+    /// # Errors
+    ///
+    /// An alarm, the app's pause or a store failure.
+    pub(super) async fn read_recipients(
+        &mut self,
+        recipients: BTreeSet<[u8; 32]>,
+        budget: &mut super::CallBudget,
+    ) -> Result<UnreadRecipients, AppError> {
+        let lookup = self.lookup_due(recipients).await?;
+        let started = self.now();
+        let copies = lookup.read().await;
+        budget.leave_out(self.now().saturating_sub(started));
+        self.take_copies(copies).await
     }
 
     /// A counterparty's `identity.json` for acting on its public app records (Dispatch spec

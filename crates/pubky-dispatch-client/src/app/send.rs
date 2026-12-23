@@ -1082,7 +1082,9 @@ const OUT_NEXT: &str = "outnext";
 /// the pass untried, and the next flush tries only those, the ones after `last` and before
 /// `pass_first` (every one while the pass has tried none). The flush that ends the pass says
 /// no more, and the next flush starts a new one, together with a pass of the owed
-/// deliveries of the own `identity.json` ([`App::deliver_to_recent_peers`]).
+/// deliveries of the own `identity.json` ([`App::deliver_to_recent_peers`]). A message never
+/// tried goes before those the pass tries again ([`App::outbox_turns`]), which changes
+/// nothing here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct OutNext {
     /// The queue time and ID of the last message tried.
@@ -1101,6 +1103,30 @@ fn between(from: &(u64, String), key: &(u64, String), to: &(u64, String)) -> boo
     } else {
         key > from || key < to
     }
+}
+
+/// Whether a flush that goes on from `next` may try the message at `key`: every message in a
+/// pass it starts, and only those not reached yet in one under way.
+fn in_pass(next: Option<&OutNext>, key: &(u64, String)) -> bool {
+    match next {
+        Some(OutNext {
+            last,
+            pass_first: Some(first),
+            open: true,
+        }) => between(last, key, first),
+        _ => true,
+    }
+}
+
+/// When a flush of the outbox tries a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// In its turn in the pass.
+    Pass,
+    /// Out of turn, since it was never tried.
+    New,
+    /// Not now: the pass tried it already, or its delivery was refused for good.
+    Over,
 }
 
 /// What a flush of the outbox did.
@@ -1124,9 +1150,9 @@ pub struct OutboxReport {
     /// them as undelivered.
     pub unknown: Vec<String>,
     /// The flush stopped on its budget, [`OUTBOX_TRIES_PER_FLUSH`] messages or the call's
-    /// time ([`super::AppConfig::call_budget_ms`]), with messages of its pass, or owed
-    /// deliveries of the own `identity.json`, it didn't try: the host flushes again at once,
-    /// and the next flush tries only those. It is `false` once the pass is over, every
+    /// time ([`super::AppConfig::call_budget_ms`]), with messages of its pass or never tried,
+    /// or owed deliveries of the own `identity.json`, it didn't try: the host flushes again at
+    /// once, and the next flush tries only those. It is `false` once the pass is over, every
     /// message queued and every owed delivery tried in it, so a host that flushes while it is
     /// `true` stops after one pass, even with messages still queued; it flushes again on its
     /// own triggers ([`App::flush_outbox`]).
@@ -1295,6 +1321,12 @@ impl OutboxItem {
     /// Whether a delivery is owed: never accepted, or a re-send asked since.
     pub(crate) fn delivery_owed(&self) -> bool {
         self.accepted_at_ms.is_none() || self.resend
+    }
+
+    /// Whether a delivery is owed that no try was made for. A try that ended before it was
+    /// counted, for want of the service time, left its failure ([`Self::last_error`]).
+    fn never_tried(&self) -> bool {
+        self.delivery_pending() && self.tries == 0 && self.last_error.is_none()
     }
 
     /// Whether a delivery is owed and the message wasn't refused for good: what a hold
@@ -2994,7 +3026,10 @@ impl App {
     /// - Flushes go in passes, each trying every queued message and every owed delivery
     ///   once. While a pass is under way, a flush tries only what it hasn't reached; the
     ///   deliveries and the messages start a pass together, and a flush that goes on with
-    ///   one starts no new pass of the other. The flush that ends both says `more` false.
+    ///   one starts no new pass of the other. In a pass of the messages, those never tried go
+    ///   before those tried earlier, so a new one waits for none that keeps failing, also one
+    ///   queued once the pass was past its place. One that fails then may be tried again at
+    ///   its turn in the same pass. The flush that ends both says `more` false.
     ///   An owed delivery that failed goes behind those not tried yet. A held message
     ///   ([`App::hold_queued`]) makes no request for its delivery and doesn't count towards
     ///   the four.
@@ -3042,27 +3077,8 @@ impl App {
             } else {
                 false
             };
-            let mut items = self.reader().scan::<OutboxItem>(OUT_PREFIX).await?;
-            items
-                .sort_by(|(a_id, a), (b_id, b)| a.queued_ms.cmp(&b.queued_ms).then(a_id.cmp(b_id)));
-            // From after the last message the flush before tried, round the queue.
-            if let Some(OutNext { last: (at, id), .. }) = &next {
-                let start = items
-                    .iter()
-                    .position(|(msg_id, item)| (item.queued_ms, msg_id) > (*at, id))
-                    .unwrap_or(0);
-                items.rotate_left(start);
-            }
+            let items = self.outbox_turns(next.as_ref()).await?;
             let run_messages = messages_open || start;
-            // A pass under way tries only the messages it hasn't reached yet.
-            let in_pass = |key: &(u64, String)| match &next {
-                Some(OutNext {
-                    last,
-                    pass_first: Some(first),
-                    open: true,
-                }) => between(last, key, first),
-                _ => true,
-            };
             let mut report = OutboxReport::default();
             let cutoff = self.now().saturating_sub(SENT_RETENTION_MS);
             let mut tried = 0usize;
@@ -3081,28 +3097,15 @@ impl App {
             };
             // The recipients of the messages the loop below tries, read together: it tries
             // none of them if the units before spent the budget.
-            let mut recipients = BTreeSet::new();
-            if run_messages && !(units > 0 && self.spent(&budget)) {
-                let mut to_try = 0usize;
-                for (msg_id, item) in &items {
-                    if to_try >= OUTBOX_TRIES_PER_FLUSH {
-                        break;
-                    }
-                    if item.failed.is_none()
-                        && in_pass(&(item.queued_ms, msg_id.clone()))
-                        && !self.delivery_waits(item).await?
-                    {
-                        to_try += 1;
-                        if item.delivery_owed() {
-                            recipients.insert(item.to);
-                        }
-                    }
-                }
-            }
+            let recipients = if run_messages && !(units > 0 && self.spent(&budget)) {
+                self.recipients_to_try(&items).await?
+            } else {
+                BTreeSet::new()
+            };
             let mut budget = budget;
             // Held to the flush's end: its tries don't read these again.
             let _unread = Box::pin(self.read_recipients(recipients, &mut budget)).await?;
-            for (msg_id, item) in items {
+            for (msg_id, item, turn) in items {
                 if let Some((_, failed_ms)) = &item.failed {
                     // Forgotten, plaintext and all, after the retention of sent messages.
                     if *failed_ms <= cutoff {
@@ -3114,9 +3117,8 @@ impl App {
                     }
                     continue;
                 }
-                let key = (item.queued_ms, msg_id.clone());
                 // Tried already in this pass, or no pass of the messages in this flush.
-                if !run_messages || !in_pass(&key) {
+                if !run_messages || turn == Turn::Over {
                     report.queued.push(msg_id);
                     continue;
                 }
@@ -3137,12 +3139,16 @@ impl App {
                 let gave_up = self.flush_item(&msg_id).await?;
                 // Kept once the try is done, so a flush cut short goes on from after the
                 // last try it finished; one a failure or a crash cut short goes again first.
-                pass.pass_first.get_or_insert_with(|| key.clone());
-                pass.last = key;
-                let mut tx = self.tx()?;
-                tx.put(OUT_NEXT, &pass)?;
-                self.commit(tx).await?;
-                stored = Some(pass.clone());
+                // A try out of turn moves the pass past nothing.
+                if turn == Turn::Pass {
+                    let key = (item.queued_ms, msg_id.clone());
+                    pass.pass_first.get_or_insert_with(|| key.clone());
+                    pass.last = key;
+                    let mut tx = self.tx()?;
+                    tx.put(OUT_NEXT, &pass)?;
+                    self.commit(tx).await?;
+                    stored = Some(pass.clone());
+                }
                 match gave_up {
                     Some(Duty::DeliveryUnknown { .. }) => {
                         report.unknown.push(msg_id);
@@ -3179,6 +3185,88 @@ impl App {
             self.prune_sent().await?;
             self.prune_kept_ends().await?;
             Ok(report)
+        })
+        .await
+    }
+
+    /// The outbox in the order a flush that goes on from `next` tries it: by queue time, from
+    /// after the last message the flush before tried, round the queue, but the messages never
+    /// tried go before the first of the pass that was. A held one keeps its place, since it
+    /// isn't tried. Each message comes with its turn.
+    async fn outbox_turns(
+        &self,
+        next: Option<&OutNext>,
+    ) -> Result<Vec<(String, OutboxItem, Turn)>, AppError> {
+        let mut items = self.reader().scan::<OutboxItem>(OUT_PREFIX).await?;
+        items.sort_by(|(a_id, a), (b_id, b)| a.queued_ms.cmp(&b.queued_ms).then(a_id.cmp(b_id)));
+        if let Some(OutNext { last: (at, id), .. }) = next {
+            let start = items
+                .iter()
+                .position(|(msg_id, item)| (item.queued_ms, msg_id) > (*at, id))
+                .unwrap_or(0);
+            items.rotate_left(start);
+        }
+        let (mut turns, mut new, mut later) = (Vec::new(), Vec::new(), Vec::new());
+        let mut again = false;
+        for (msg_id, item) in items {
+            let due = item.failed.is_none() && in_pass(next, &(item.queued_ms, msg_id.clone()));
+            let never_tried = item.never_tried();
+            let tried_now = (never_tried || (due && !again)) && !self.delivery_waits(&item).await?;
+            again |= due && tried_now && !never_tried;
+            if never_tried && tried_now && (again || !due) {
+                new.push((msg_id, item, Turn::New));
+            } else {
+                let turn = if due { Turn::Pass } else { Turn::Over };
+                let place = if again { &mut later } else { &mut turns };
+                place.push((msg_id, item, turn));
+            }
+        }
+        turns.append(&mut new);
+        turns.append(&mut later);
+        Ok(turns)
+    }
+
+    /// The recipients of the messages of `items` ([`App::outbox_turns`]) that a flush tries to
+    /// deliver: the first [`OUTBOX_TRIES_PER_FLUSH`] whose turn it is and that aren't held.
+    async fn recipients_to_try(
+        &self,
+        items: &[(String, OutboxItem, Turn)],
+    ) -> Result<BTreeSet<[u8; 32]>, AppError> {
+        let mut recipients = BTreeSet::new();
+        let mut to_try = 0usize;
+        for (_, item, turn) in items {
+            if to_try >= OUTBOX_TRIES_PER_FLUSH {
+                break;
+            }
+            if *turn != Turn::Over && !self.delivery_waits(item).await? {
+                to_try += 1;
+                if item.delivery_owed() {
+                    recipients.insert(item.to);
+                }
+            }
+        }
+        Ok(recipients)
+    }
+
+    /// Whom the next [`App::flush_outbox`] sends to, as the outbox stands now: the recipients
+    /// of the messages it would try. With [`App::recipient_lookup`] a host has them looked up
+    /// before the flush, without the app. A message queued or released since is the flush's
+    /// own to look up.
+    ///
+    /// # Errors
+    ///
+    /// An alarm, a refusal of a stopped app or a store failure.
+    pub async fn outbox_recipients(&mut self) -> Result<BTreeSet<[u8; 32]>, AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            let next: Option<OutNext> = self.reader().get(OUT_NEXT).await?;
+            // Such a flush only goes on with the deliveries of the own `identity.json`.
+            if !next.as_ref().is_some_and(|next| next.open) && self.peers_pass_open().await? {
+                return Ok(BTreeSet::new());
+            }
+            let items = self.outbox_turns(next.as_ref()).await?;
+            self.recipients_to_try(&items).await
         })
         .await
     }

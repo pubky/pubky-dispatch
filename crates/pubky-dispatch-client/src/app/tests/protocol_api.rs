@@ -7337,13 +7337,13 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
         .await
         .unwrap();
     release_held(&mut refused, "sample").await;
-    for _ in 0..2 {
-        p.alice.dispatch().fail_next(Fault::Error {
-            path: "feed".into(),
-            code: ErrorCode::BadSignature,
-            current: Value::Null,
-        });
-    }
+    // `fresh` was never tried, so it goes first, and its read already proves the time that
+    // `existing` is given up at.
+    p.alice.dispatch().fail_next(Fault::Error {
+        path: "feed".into(),
+        code: ErrorCode::BadSignature,
+        current: Value::Null,
+    });
     let report = refused.flush_outbox().await.unwrap();
     assert!(p.alice.dispatch().lock().faults.is_empty());
     assert_eq!(

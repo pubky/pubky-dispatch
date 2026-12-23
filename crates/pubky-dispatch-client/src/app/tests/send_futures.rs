@@ -6,7 +6,9 @@ use pubky_dispatch_core::message::MessagePlaintext;
 use serde_json::Map;
 
 use super::*;
-use crate::app::{AppBackup, LeaveMode, OutgoingMessage, ReplyGrantOnRelease};
+use crate::app::{
+    AppBackup, LeaveMode, OutgoingMessage, RecipientCopies, RecipientLookup, ReplyGrantOnRelease,
+};
 
 fn assert_send<T: Send>(_: &T) {}
 
@@ -61,6 +63,13 @@ fn futures_are_send(
     assert_send(&App::restore(env, protocol, AppConfig::default(), backup));
 }
 
+fn lookup_futures_are_send(app: &mut App, lookup: RecipientLookup, copies: RecipientCopies) {
+    assert_send(&app.outbox_recipients());
+    assert_send(&app.recipient_lookup(std::collections::BTreeSet::new()));
+    assert_send(&lookup.read());
+    assert_send(&app.take_recipients(copies));
+}
+
 fn assert_sync<T: Sync>(_: &T) {}
 
 /// The futures that are `Sync` as well, made and dropped, never polled: one boxed on the
@@ -96,4 +105,5 @@ fn test_send_futures_of_the_app_that_are_sync_stay_sync() {
 fn test_send_futures_of_the_app_are_send() {
     let _ = futures_are_send
         as fn(&mut App, AppEnv, Arc<dyn Protocol>, &AppBackup, JoinRequest, &MessagePlaintext);
+    let _ = lookup_futures_are_send as fn(&mut App, RecipientLookup, RecipientCopies);
 }

@@ -144,7 +144,7 @@ pub use claims::{
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{
     DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, IdentityLookup, Initiator,
-    MayAct, PEER_DELIVERY_MS, PeerIdentity,
+    MayAct, PEER_DELIVERY_MS, PeerIdentity, RecipientCopies, RecipientLookup, UnreadRecipients,
 };
 pub use records::{
     Collection, CollectionListed, CurrentCollection, FlaggedWrite, KeptOp, KeptReason,
@@ -159,7 +159,7 @@ pub use send::{
     UndeliverableReason,
 };
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
@@ -983,10 +983,11 @@ pub struct App {
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
-    /// The recipients whose `identity.json` the flush under way couldn't read from their
-    /// Homeservers ([`App::read_recipients`]): its tries don't read them again. The flush
-    /// holds the set, so it ends with the flush, also with one dropped midway.
-    unread_recipients: Weak<HashSet<[u8; 32]>>,
+    /// The recipients a lookup just asked for, with those whose `identity.json` it couldn't
+    /// read from their Homeservers: a send doesn't read these again, and no lookup any of
+    /// them, while the [`UnreadRecipients`] of the lookup is held, by the flush under way or
+    /// by the host. So it ends with a call dropped midway too.
+    looked_up: Vec<Weak<directory::LookedUp>>,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
     /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
@@ -1391,7 +1392,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
-                unread_recipients: Weak::new(),
+                looked_up: Vec::new(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -1608,7 +1609,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
-                unread_recipients: Weak::new(),
+                looked_up: Vec::new(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -3617,7 +3618,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
-                unread_recipients: Weak::new(),
+                looked_up: Vec::new(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
