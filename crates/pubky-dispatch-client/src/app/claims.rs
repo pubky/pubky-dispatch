@@ -257,10 +257,12 @@ impl KeptClaim {
         preserve_settled
     }
 
-    /// Time base for local evidence retention: the newest entry's time when known, otherwise
-    /// the observation time recorded for an entryless tombstone (Dispatch wire 6.8).
+    /// Time base for local evidence retention: the time a finished claim's last entry is known
+    /// to come no earlier than, otherwise the observation time recorded for an entryless
+    /// tombstone (Dispatch wire 6.8). So the evidence stays as long as the service keeps the
+    /// claim.
     fn evidence_time_ms(&self) -> Option<u64> {
-        self.last_entry_ms.or(self.observed_at_ms)
+        self.last_entry_from_ms(true).or(self.observed_at_ms)
     }
 
     /// The latest service time the claim's last entry is known to come no earlier than
@@ -553,7 +555,7 @@ fn followed(kept: &KeptClaim, now: u64) -> bool {
         return false;
     }
     let deletable = finished_or_failed(&view)
-        .then(|| deletable_from(&view, kept.last_entry_ms))
+        .then(|| deletable_from(&view, kept.last_entry_from_ms(true)))
         .flatten();
     deletable.is_none_or(|from| now < from)
 }
@@ -1649,6 +1651,24 @@ mod tests {
         assert_eq!(read, kept);
         assert_eq!(read.last_entry_from_ms(false), Some(2 * DAY));
         assert_eq!(read.last_entry_from_ms(true), Some(DAY));
+    }
+
+    #[test]
+    fn test_claims_failed_is_followed_until_the_service_may_delete_it() {
+        // Pinned to "none", its last entry came no earlier than the last read that showed the
+        // attempt open.
+        let kept = KeptClaim {
+            view: view(None, ClaimStatus::Free, Outcome::Failed).to_value(),
+            settled_proof: None,
+            last_entry_ms: Some(DAY),
+            observed_at_ms: None,
+            unresolved_at_ms: Some(2 * DAY),
+            own_deadline: ObligationDeadline::NoDeadline,
+            deleted: false,
+        };
+        let deletable = 2 * DAY + MAX_CLAIM_AGE_MS;
+        assert!(followed(&kept, deletable - 1));
+        assert!(!followed(&kept, deletable));
     }
 
     #[test]

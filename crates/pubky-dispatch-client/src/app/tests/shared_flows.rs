@@ -7782,7 +7782,10 @@ async fn test_claims_finished_missing_counts_from_the_last_read_that_showed_it_o
         report_as(&mut phone, CLAIM, 1, ATTEMPT, true).await;
         let read = wallet.read_claim(&CLAIM).await.unwrap().unwrap();
         assert!(read.view.tombstone && read.entries.is_empty());
+        // The evidence that tells the two apart stays at least as long.
         s.w.clock.set_ms(gone_at);
+        wallet.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(wallet.prune_claim_evidence().await.unwrap(), 0, "{gone_at}");
         s.w.dispatch.lock().shared.claims.remove(&CLAIM);
         let read = wallet.read_claim_with_evidence(&CLAIM).await;
         if rollback {
