@@ -1877,6 +1877,7 @@ impl App {
     /// errors: the message stays queued, or is marked failed for good.
     pub async fn send(&mut self, message: OutgoingMessage) -> Result<(String, Delivery), AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             let msg_id = self.queue(message).await?;
             self.flush_item(&msg_id).await?;
             let delivery = self
@@ -2750,6 +2751,7 @@ impl App {
     /// As [`App::flush_outbox`].
     pub async fn flush_message(&mut self, msg_id: &str) -> Result<Option<Delivery>, AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.flush_item(msg_id).await?;
@@ -2772,6 +2774,7 @@ impl App {
     /// up; [`Refusal::Usage`] for a message the app doesn't keep; as [`App::send`].
     pub async fn resend(&mut self, msg_id: &str) -> Result<Delivery, AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             if !self.prepare_resend(msg_id).await? {
@@ -3046,6 +3049,7 @@ impl App {
     /// A store failure, or an alarm. A message that can't be delivered now stays queued.
     pub async fn flush_outbox(&mut self) -> Result<OutboxReport, AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;

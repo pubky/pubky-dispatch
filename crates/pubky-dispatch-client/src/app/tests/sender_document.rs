@@ -339,6 +339,34 @@ async fn test_sender_document_unreachable_when_read_again_holds_the_entry() {
     assert_eq!(w.homeserver.identity_reads(&bob), reads + 2);
 }
 
+/// Two messages from bob while his Homeserver is down and the copy held of his document is
+/// old: a read of the feed asks for it once and holds both, the next read asks again, and
+/// both are kept once it answers.
+#[tokio::test]
+async fn test_sender_document_unreachable_is_asked_for_once_a_read() {
+    let w = World::new();
+    let mut app = app_holding_bobs_document(&w).await;
+    let bob = w.bob.public();
+    w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    let seqs = ["one", "two"].map(|text| w.note(app.app_id(), text).0);
+    w.homeserver.set_down(true);
+    let reads = w.homeserver.identity_reads(&bob);
+    for read in 1..=2 {
+        let report = app.receive(None).await.unwrap();
+        for seq in seqs {
+            assert!(held(&report.events, seq), "{seq}: {:?}", report.events);
+        }
+        assert!(app.cursor().seq < seqs[0]);
+        assert_eq!(w.homeserver.identity_reads(&bob), reads + read);
+    }
+    w.homeserver.set_down(false);
+    let report = app.receive(None).await.unwrap();
+    for seq in seqs {
+        assert!(received(&report.events, seq), "{seq}: {:?}", report.events);
+    }
+    assert_eq!(w.homeserver.identity_reads(&bob), reads + 3);
+}
+
 /// A Homeserver that serves bob's older document again after the app took his renewal: an
 /// entry under his first certificate, which only the older document lists, has the
 /// document read again once and is dropped, since the older copy doesn't replace the newer

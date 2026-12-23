@@ -2507,6 +2507,85 @@ async fn test_flush_outbox_dropped_midway_forgets_its_failed_reads() {
     );
 }
 
+/// One send on an old copy, with the recipient's Homeserver down, asks it once and goes on
+/// the copy held. The next send asks again.
+#[tokio::test]
+async fn test_send_on_an_old_copy_asks_a_homeserver_that_is_down_once() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    let reads = s.reads_of(&bob);
+    for send in 1..=2 {
+        let (_, delivery) = app.send(note_to_bob(&s, "again")).await.unwrap();
+        assert!(
+            matches!(delivery, crate::app::Delivery::Accepted { .. }),
+            "{delivery:?}"
+        );
+        assert_eq!(s.reads_of(&bob), reads + send);
+    }
+}
+
+/// A failed read counts for the call it was made in, also for a read that takes no held copy
+/// and for the calls made within that call; a call that fails ends it as one that is done.
+#[tokio::test]
+async fn test_failed_read_counts_until_the_outer_call_ends() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let carol = identity("carol").public();
+    s.w.homeserver.set_down(true);
+    let outer = app.begin_reads();
+    app.peer_identity(&carol, false).await.unwrap_err();
+    app.peer_identity(&carol, true).await.unwrap_err();
+    app.send(note_to(carol, "within")).await.unwrap();
+    app.flush_outbox().await.unwrap();
+    app.peer_identity(&carol, true).await.unwrap_err();
+    assert_eq!(s.reads_of(&carol), 1);
+    drop(outer);
+    for call in 2..=3 {
+        app.ask_to_connect(&carol).await.unwrap_err();
+        assert_eq!(s.reads_of(&carol), call);
+    }
+}
+
+/// A send dropped after its recipient's Homeserver couldn't be read leaves nothing behind: the
+/// next call reads it.
+#[tokio::test]
+async fn test_send_dropped_midway_forgets_its_failed_read() {
+    let s = Setup::new(false);
+    let (mut app, latent) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    // The send stops at its first request to bob's Dispatch, after the failed read.
+    let peer = Gate::over(s.peer.transport());
+    s.router
+        .add(PEER_ORIGIN, Arc::clone(&peer) as Arc<dyn Transport>);
+    latent.pause_after(bob, Arc::clone(&peer));
+    let ids = queue_to(&s, &mut app, &[bob]).await;
+    let reads = s.reads_of(&bob);
+    {
+        let mut send = Box::pin(app.flush_message(&ids[0]));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    assert!(peer.mode().paused);
+    assert_eq!(s.reads_of(&bob), reads + 1);
+    *latent.pauses.lock().unwrap() = None;
+    peer.set(|mode| mode.paused = false);
+    let delivery = app.flush_message(&ids[0]).await.unwrap();
+    assert!(
+        matches!(delivery, Some(crate::app::Delivery::Accepted { .. })),
+        "{delivery:?}"
+    );
+    assert_eq!(s.reads_of(&bob), reads + 2);
+}
+
 /// A recipient whose documents equivocate is refused as in a try of its own, and one whose
 /// document the store can't take has its message given up; the others' messages go.
 #[tokio::test]

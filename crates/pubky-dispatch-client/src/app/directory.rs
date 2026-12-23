@@ -8,6 +8,8 @@
 //!   if the Homeserver can't be read the held copy still routes, as a cached directory may.
 //!   A flush of the outbox reads those of the messages it is about to try at the same time,
 //!   and a host can have them read before it, without the app ([`RecipientLookup`]).
+//!   One public call asks a Homeserver that didn't give one no second time
+//!   ([`App::begin_reads`]).
 //! - **A directory** (`dir/<pubky>`) is cached while the counterparty's `identity.json`
 //!   names the same Dispatch and generation, and only for the `identity.json` version it was
 //!   read under: a newer version, a newer `directory_version` in an append answer, or an
@@ -514,6 +516,21 @@ pub(super) struct LookedUp {
     unread: HashMap<[u8; 32], bool>,
 }
 
+/// The identities whose `identity.json` the public call under way couldn't read from their
+/// Homeservers. It counts only while the call holds its [`CallReads`], so it ends with the
+/// call, however that ends: done, failed or dropped midway. Nothing of it is stored.
+#[derive(Default)]
+pub(super) struct FailedReads {
+    call: Weak<()>,
+    identities: HashSet<[u8; 32]>,
+}
+
+/// Held by a public call for as long as its failed reads count ([`App::begin_reads`]).
+#[must_use = "the call's failed reads are forgotten once this is dropped"]
+pub(super) struct CallReads {
+    _call: Arc<()>,
+}
+
 /// What [`App::routes`] answers: the recipients and the `apps_version` they were chosen
 /// for.
 pub(crate) type Routed = Result<(Vec<Route>, u64), AppError>;
@@ -531,8 +548,9 @@ impl App {
 
     /// The newest `identity.json` of `pubky`: the own one, or a copy at most 10 minutes old,
     /// read again from the Homeserver otherwise (`force` reads it again whatever its age). A
-    /// held copy routes on when the Homeserver can't be read. One a lookup just couldn't read
-    /// ([`UnreadRecipients`]) isn't read again, `force` or not.
+    /// held copy routes on when the Homeserver can't be read. One this call
+    /// ([`App::begin_reads`]) or a lookup ([`UnreadRecipients`]) just couldn't read isn't read
+    /// again, `force` or not.
     ///
     /// # Errors
     ///
@@ -576,16 +594,16 @@ impl App {
             return Ok(doc.clone());
         }
         let read = if self.just_looked_up(pubky, now) == Some(true) {
-            Ok(None)
+            None
         } else {
-            identity::read_homeserver(self.env.homeserver.as_ref(), pubky).await
+            self.read_once(pubky).await
         };
         match read {
-            Ok(Some(fetched)) => {
+            Some(fetched) => {
                 self.take_peer_copy(pubky, fetched, CopySource::Homeserver(now))
                     .await
             }
-            Ok(None) | Err(_) => held.map(|(doc, _)| doc).ok_or_else(|| {
+            None => held.map(|(doc, _)| doc).ok_or_else(|| {
                 AppError::Refused(Refusal::NotNow(
                     "Dispatch spec 4.3: no identity.json of the counterparty can be read".into(),
                 ))
@@ -593,9 +611,46 @@ impl App {
         }
     }
 
-    /// Whether the lookups whose [`UnreadRecipients`] is still held asked for `pubky`, and
-    /// then whether one couldn't read it.
+    /// Begin a public call that reads the `identity.json` of others: while the call holds the
+    /// answer, it asks no Homeserver again for one that it couldn't read ([`App::read_once`]).
+    /// A call made within another goes on with the outer one's.
+    pub(super) fn begin_reads(&mut self) -> CallReads {
+        let call = self.failed_reads.call.upgrade().unwrap_or_else(|| {
+            let call = Arc::new(());
+            self.failed_reads = FailedReads {
+                call: Arc::downgrade(&call),
+                identities: HashSet::new(),
+            };
+            call
+        });
+        CallReads { _call: call }
+    }
+
+    /// Whether the call under way already couldn't read `pubky`'s `identity.json`.
+    fn read_failed(&self, pubky: &[u8; 32]) -> bool {
+        self.failed_reads.call.strong_count() > 0 && self.failed_reads.identities.contains(pubky)
+    }
+
+    /// `pubky`'s `identity.json` as its Homeserver gives it now; `None` when it can't be read
+    /// or there is none, which stands for the rest of the call ([`App::begin_reads`]).
+    pub(super) async fn read_once(&mut self, pubky: &[u8; 32]) -> Option<IdentityDoc> {
+        if self.read_failed(pubky) {
+            return None;
+        }
+        let read = identity::read_homeserver(self.env.homeserver.as_ref(), pubky).await;
+        let read = read.ok().flatten();
+        if read.is_none() && self.failed_reads.call.strong_count() > 0 {
+            self.failed_reads.identities.insert(*pubky);
+        }
+        read
+    }
+
+    /// Whether this call couldn't read `pubky`'s `identity.json`, or the lookups whose
+    /// [`UnreadRecipients`] is still held asked for it, and then whether one couldn't read it.
     fn just_looked_up(&self, pubky: &[u8; 32], now: u64) -> Option<bool> {
+        if self.read_failed(pubky) {
+            return Some(true);
+        }
         let held = self.looked_up.iter().filter_map(Weak::upgrade);
         held.filter(|lookup| lookup.read.is_fresh(now))
             .filter_map(|lookup| lookup.unread.get(pubky).copied())
@@ -1323,6 +1378,7 @@ impl App {
         message: &Message,
     ) -> Result<Vec<[u8; 16]>, AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             self.ready_local().await?;
             let (routes, _) = self.routes(pubky, message, None).await?;
             Ok(routes.into_iter().map(|r| r.app_id).collect())
