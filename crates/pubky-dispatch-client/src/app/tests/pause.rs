@@ -903,6 +903,47 @@ async fn test_restore_after_a_loss_registers_above_the_key_another_copy_register
 }
 
 #[tokio::test]
+async fn test_loss_registration_another_device_was_first_with_still_delivers_the_record() {
+    // Both devices take number 1 at the next service. This one's batch doesn't arrive, and the
+    // sync puts the key the other registered in the place of its own: the refusal then names
+    // a key it holds, but not the one it sent, so its record is still to deliver.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut device = moves::join(&w, &router).await;
+    device.set_multi_device(true).await.unwrap();
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let backup = device.backup().await.unwrap();
+    let env = router.env(&w, store);
+    let mut other = App::restore(env, w.protocol.clone(), World::config(), &backup)
+        .await
+        .unwrap();
+    w.clock.advance_ms(1_000);
+    let mut member = serde_json::Map::new();
+    member.insert("v".into(), json!(1));
+    device
+        .set_protocol_member("sample", Some(member), None)
+        .await
+        .unwrap();
+    let next = declare_loss(&w, &router);
+    next.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 0,
+    });
+    device.refresh_identity().await.unwrap();
+    assert!(device.receive(None).await.is_err());
+    other.refresh_identity().await.unwrap();
+    other.receive(None).await.unwrap();
+    let me = device.app_id();
+    assert_eq!(next.app(&me).receive_n, Some(1));
+    assert_ne!(next.app(&me).record.as_ref(), Some(device.record()));
+    device.take_device_keys(other.device_keys()).await.unwrap();
+    device.receive(None).await.unwrap();
+    assert_eq!(next.app(&me).record.as_ref(), Some(device.record()));
+    assert_eq!(next.app(&me).receive_n, Some(1));
+    assert_eq!(device.receive_key_numbers().last(), Some(&1));
+}
+
+#[tokio::test]
 async fn test_restore_key_a_move_registers_is_the_restores_own() {
     // The service left never took the restore's key: the move registers it at the next one.
     // No second key follows, and another copy's above it pauses the app.

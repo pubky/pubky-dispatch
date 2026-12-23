@@ -196,12 +196,9 @@ impl App {
                         let mut tx = self.tx()?;
                         // First what can fail: memory changes only with the commit.
                         self.put_new_key(next, &mut tx)?;
-                        // A bare number says nothing of this key: it may even be its own,
-                        // cut off by a reduction.
-                        let never_was = self
-                            .named_receive_key(&current)
-                            .is_some_and(|record| record.n() <= n);
-                        self.let_go(n, !never_was, &mut tx)?;
+                        // The number may even be this key's own, cut off by a reduction: the
+                        // next registration tells ([`App::note_registered`]).
+                        self.let_go(n, true, &mut tx)?;
                         self.commit(tx).await?;
                         n = next;
                         retried = true;
@@ -253,8 +250,7 @@ impl App {
     /// its answer lost, stays until the feed passes the registration after it
     /// ([`App::delete_retired_keys`]): senders sealed to it until then (Dispatch spec 3.6).
     /// Any other was never registered, and goes with its kid, so its number counts for
-    /// nothing. The service takes only the number after its highest (Dispatch wire 6.2), so
-    /// that is one whose number, or a lower one, it shows as another key's, or takes later.
+    /// nothing.
     fn let_go(&mut self, n: u64, may_be_registered: bool, tx: &mut Tx) -> Result<(), AppError> {
         let Some(held) = self.state.receive_keys.get_mut(&n) else {
             return Ok(());
@@ -301,7 +297,8 @@ impl App {
         {
             restore.key_open = false;
             tx.put(key::RESTORE, restore)?;
-            // One tried above it was refused, and never was registered ([`App::let_go`]).
+            // One tried above it was refused, and never was registered: the service takes
+            // only the number after its highest (Dispatch wire 6.2).
             let refused: Vec<u64> = self
                 .state
                 .receive_keys
