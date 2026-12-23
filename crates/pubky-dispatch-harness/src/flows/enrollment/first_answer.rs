@@ -175,8 +175,13 @@ async fn overtaken(world: &World, by: Overtaken, expired: bool) -> FlowResult {
     let doc = signer.identity_doc()?.ok_or("missing restored document")?;
     assert_eq!(
         (doc.version(), doc.generation(), doc.body().signer),
-        (serving.version() + 1, serving.generation(), install)
+        (
+            serving.version() + 1,
+            serving.generation(),
+            signer.install_id()
+        )
     );
+    assert_ne!(signer.install_id(), install);
     assert_eq!(doc.inbox(), serving.inbox());
     let published = world.files().identity_doc(&alice.public());
     assert_eq!(published.map(|copy| copy.hash()), Some(doc.hash()));
