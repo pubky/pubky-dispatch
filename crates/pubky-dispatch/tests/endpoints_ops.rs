@@ -27,6 +27,7 @@ use pubky_dispatch_core::{
     },
     scopes::Permission,
     sig::SignedDoc,
+    signing::Signs as _,
 };
 use serde_json::Value;
 use sqlx::Connection;
@@ -348,6 +349,44 @@ async fn test_ops_callers_and_authentication() {
     );
     let answer = replay.service.handle(request).await;
     assert_eq!(answer.status, 400);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_ops_refuses_an_operation_with_more_than_64_conditions() {
+    let Some(replay) = registered(Limits::default(), false).await else {
+        return;
+    };
+    let step = Condition::ClaimStep {
+        claim_key: [9; 32],
+        step: 0,
+    };
+    let (_, keep) = keep_peer(bob());
+    let most = wallet_batch(7, 1, vec![(vec![step; 64], keep)]);
+    // One more, signed by hand: a writer of ours signs no such operation.
+    let keys = vectors("keys.json");
+    let wallet = app(&keys, "wallet");
+    let key = ed25519_dalek::SigningKey::from_bytes(&hex32(&wallet["signing_secret_hex"]));
+    let mut body: Value =
+        serde_json::from_slice(&most[0].signed().body_bytes().expect("body")).expect("json");
+    let conditions = body["conditions"].as_array_mut().expect("conditions");
+    conditions.push(conditions[0].clone());
+    let bytes = serde_json::to_vec(&body).expect("json");
+    let sig = key.sign_fields("pubky-dispatch/v1/op", &[&alice_key(), &bytes]);
+    let over = serde_json::to_vec(&serde_json::json!({
+        "ops": [SignedDoc::from_parts(&bytes, &sig)]
+    }))
+    .expect("json");
+    let request = app_request(wallet, "POST", &ops_path(), over, ms(AT));
+    let (status, refused, _) = answer_of(replay.service.handle(request).await);
+    assert_eq!(
+        (status, refused["code"].as_str()),
+        (400, Some("bad_request"))
+    );
+    // Nothing of it was applied, and 64 are taken.
+    let (status, body) = post_app(&replay, "wallet", &most, None, AT).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(head_seq(&body), 5);
     replay.db.drop_database().await.expect("drop");
 }
 
