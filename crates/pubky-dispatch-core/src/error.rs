@@ -17,6 +17,11 @@ pub enum Error {
     /// A sealing, opening or key failure.
     #[error("crypto: {0}")]
     Crypto(String),
+    /// What a signer would build on was written by a later version: its next version of
+    /// `identity.json`, or its next backup, would drop what it doesn't read (Dispatch wire 3.3
+    /// "Written by a later version").
+    #[error("written by a later version: {0}")]
+    LaterVersion(String),
 }
 
 impl From<serde_json::Error> for Error {

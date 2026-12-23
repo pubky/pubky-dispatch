@@ -27,7 +27,7 @@ use super::{AppCert, IdentityBody, IdentityDoc, Limits, RemovedApp, StoredPart, 
 use crate::enc::{b64, kid, serde_b64, unb64, unb64_array, zbase32_encode};
 use crate::envelope::{self, MAX_FRAMED_JSON_LEN, Recipient};
 use crate::error::{Error, Result, invalid};
-use crate::json::parse_json;
+use crate::json::{Names, parse_json};
 use crate::keys::IdentityKey;
 use crate::labels;
 use crate::sig::{self, SignedDoc};
@@ -75,14 +75,15 @@ impl std::fmt::Debug for SignerRecords {
     }
 }
 
-/// The plaintext as it is read; unknown members are ignored (Dispatch wire 1.1). A hand-over
-/// carries `identity_secret`, a backup doesn't.
-#[derive(Deserialize)]
+/// The members both plaintexts have, as they are read. They are written back only to tell a
+/// member they lack ([`read_plaintext`]). Each form has one more, which is read apart
+/// ([`SecretIn`], [`PrevIn`]): in the other form it is a member this version doesn't read,
+/// whatever its value (Dispatch wire 3.12, 3.13).
+#[derive(Serialize, Deserialize)]
 struct RecordsIn {
     v: u64,
     kind: String,
     identity: String,
-    identity_secret: Option<String>,
     identity_doc: SignedDoc,
     account_created: String,
     revoked_apps: Vec<String>,
@@ -90,17 +91,28 @@ struct RecordsIn {
     limits: Limits,
     bundle_parts: Vec<StoredPart>,
     #[serde(default)]
-    prev: Option<String>,
-    #[serde(default)]
     pending_distrust: Vec<RemovedApp>,
 }
 
-impl Drop for RecordsIn {
-    fn drop(&mut self) {
-        if let Some(secret) = &mut self.identity_secret {
-            secret.zeroize();
-        }
-    }
+/// The member only a hand-over's plaintext has (Dispatch wire 3.12).
+#[derive(Deserialize)]
+struct SecretIn {
+    #[serde(default, deserialize_with = "secret_text")]
+    identity_secret: Option<Zeroizing<String>>,
+}
+
+/// The member only a backup's plaintext has (Dispatch wire 3.13).
+#[derive(Deserialize)]
+struct PrevIn {
+    #[serde(default)]
+    prev: Option<String>,
+}
+
+/// The secret's text, wiped when dropped, also where a later member fails to read.
+fn secret_text<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Zeroizing<String>>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.map(Zeroizing::new))
 }
 
 /// The plaintext as the signer writes it: the members in the order of Dispatch wire 3.12, the
@@ -213,15 +225,18 @@ impl SignerRecords {
     /// for the identity, every certificate it lists in `apps` and `renewed` is among `certs`,
     /// and each of `certs` verifies for the identity (2). A certificate it doesn't reference
     /// is dropped; so are `bundle_parts` entries for an app or a certificate it doesn't
-    /// list, and repeated ones. Unknown members are ignored.
+    /// list, and repeated ones.
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] or [`Error::Signature`] naming the check that failed; the text
-    /// never quotes the plaintext.
+    /// [`Error::LaterVersion`] for records a later version wrote: `v` above 1, a member this
+    /// version doesn't read, or an `identity_doc` it can't build on
+    /// ([`IdentityDoc::next_base`]). [`Error::Invalid`] or [`Error::Signature`] naming the
+    /// check that failed; the text never quotes the plaintext.
     pub fn parse(json: &[u8], identity: &[u8; 32]) -> Result<Self> {
         let wire = read_plaintext(json, HANDOVER_KIND, identity)?;
-        let Some(text) = wire.identity_secret.as_deref() else {
+        let secret: SecretIn = serde_json::from_slice(json).map_err(|e| at_check(1, e.into()))?;
+        let Some(text) = &secret.identity_secret else {
             return invalid("Dispatch wire 3.12 check 1: no identity_secret");
         };
         let secret =
@@ -232,7 +247,7 @@ impl SignerRecords {
         if &key.public() != identity {
             return invalid("Dispatch wire 3.12 check 1: identity_secret isn't the identity key's");
         }
-        Self::from_wire(&wire, key)
+        Self::from_wire(&wire, key, None)
     }
 
     /// Read a backup's records from their JSON, the parts concatenated, with `key`, the
@@ -245,15 +260,20 @@ impl SignerRecords {
     /// As [`SignerRecords::parse`].
     pub fn parse_backup(json: &[u8], key: &IdentityKey) -> Result<Self> {
         let wire = read_plaintext(json, BACKUP_KIND, &key.public())?;
-        Self::from_wire(&wire, key.clone())
+        let read: PrevIn = serde_json::from_slice(json).map_err(|e| at_check(1, e.into()))?;
+        let prev = read.prev.as_deref().map(unb64_array::<32>).transpose()?;
+        Self::from_wire(&wire, key.clone(), prev)
     }
 
-    /// Check 2 and the records, from a plaintext whose check 1 held for `key`'s identity.
-    fn from_wire(wire: &RecordsIn, key: IdentityKey) -> Result<Self> {
+    /// Check 2 and the records, from a plaintext whose check 1 held for `key`'s identity, with
+    /// a backup's `prev`.
+    fn from_wire(wire: &RecordsIn, key: IdentityKey, prev: Option<[u8; 32]>) -> Result<Self> {
         let identity = &key.public();
         let account_created = crate::http::parse_created(&wire.account_created)?;
         let identity_doc =
             IdentityDoc::verify(&wire.identity_doc, identity).map_err(|e| at_check(2, e))?;
+        // Refused here, before anything is kept or sent for the version built on it.
+        identity_doc.next_base().map_err(|e| at_check(2, e))?;
         let all = wire
             .certs
             .iter()
@@ -271,7 +291,6 @@ impl SignerRecords {
             .map(|text| crate::enc::app_id_decode(text))
             .collect::<Result<Vec<_>>>()?;
         let bundle_parts = listed_parts(&identity_doc, &wire.bundle_parts, false)?;
-        let prev = wire.prev.as_deref().map(unb64_array::<32>).transpose()?;
         let revoked_apps = as_set(&revoked_apps);
         let pending_distrust =
             pending_distrust(&identity_doc, &revoked_apps, &wire.pending_distrust);
@@ -289,27 +308,33 @@ impl SignerRecords {
     }
 
     /// The records' JSON as a hand-over's plaintext, compact, with the members in the order of
-    /// Dispatch wire 3.12, `prev` only when present. It holds the identity secret, so it is
+    /// Dispatch wire 3.12, without `prev`, a backup's. It holds the identity secret, so it is
     /// zeroized when dropped.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] if it can't be written.
     pub fn to_json(&self) -> Result<Zeroizing<Vec<u8>>> {
-        self.write(HANDOVER_KIND, Some(self.key.secret_bytes()))
+        self.write(HANDOVER_KIND, Some(self.key.secret_bytes()), None)
     }
 
     /// The records' JSON as a backup's plaintext (Dispatch wire 3.13): as [`Self::to_json`],
-    /// with `kind` `pubky-dispatch.signer_backup` and without `identity_secret`.
+    /// with `kind` `pubky-dispatch.signer_backup`, without `identity_secret`, and with `prev`
+    /// when there is one.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] if it can't be written.
     pub fn to_backup_json(&self) -> Result<Zeroizing<Vec<u8>>> {
-        self.write(BACKUP_KIND, None)
+        self.write(BACKUP_KIND, None, self.prev)
     }
 
-    fn write(&self, kind: &str, identity_secret: Option<[u8; 32]>) -> Result<Zeroizing<Vec<u8>>> {
+    fn write(
+        &self,
+        kind: &str,
+        identity_secret: Option<[u8; 32]>,
+        prev: Option<[u8; 32]>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let out = RecordsOut {
             v: 1,
             kind,
@@ -325,7 +350,7 @@ impl SignerRecords {
             certs: self.certs.iter().map(AppCert::signed).collect(),
             limits: &self.limits,
             bundle_parts: &self.bundle_parts,
-            prev: self.prev.map(|hash| b64(&hash)),
+            prev: prev.map(|hash| b64(&hash)),
             pending_distrust: &self.pending_distrust,
         };
         serde_json::to_vec(&out).map(Zeroizing::new).map_err(|_| {
@@ -384,13 +409,22 @@ impl SignerRecords {
     }
 }
 
-/// Check 1 of a plaintext that needs no envelope: it parses, `v` is 1, `kind` is `kind`, and
-/// `identity` is `identity` (Dispatch wire 3.12, 3.13).
+/// Check 1 of a plaintext that needs no envelope: it parses, `v` is 1, `kind` is `kind`,
+/// `identity` is `identity`, and it holds no member this version doesn't read, which its next
+/// backup would drop (Dispatch wire 3.12, 3.13).
 fn read_plaintext(json: &[u8], kind: &str, identity: &[u8; 32]) -> Result<RecordsIn> {
-    let wire: RecordsIn = parse_json(json).map_err(|e| at_check(1, e))?;
-    if wire.v != 1 {
-        return invalid("Dispatch wire 3.12 check 1: v isn't 1");
+    // The names alone first: a later version's hand-over holds the identity secret where this
+    // version may not look for it, so none of its text is copied.
+    let Names::Object(mut members) = parse_json(json).map_err(|e| at_check(1, e))? else {
+        return invalid("Dispatch wire 3.12 check 1: not a JSON object");
+    };
+    // Before every other rule: a later version may change any other member.
+    match members.get("v") {
+        Some(Names::Integer(1)) => {}
+        Some(Names::Integer(2..)) => return later("Dispatch wire 3.12 check 1: v is above 1"),
+        _ => return invalid("Dispatch wire 3.12 check 1: v isn't 1"),
     }
+    let wire: RecordsIn = serde_json::from_slice(json).map_err(|e| at_check(1, e.into()))?;
     if wire.kind != kind {
         return Err(Error::Invalid(format!(
             "Dispatch wire 3.12 check 1: kind isn't {kind}"
@@ -399,7 +433,22 @@ fn read_plaintext(json: &[u8], kind: &str, identity: &[u8; 32]) -> Result<Record
     if crate::enc::pubky_key(&wire.identity).ok().as_ref() != Some(identity) {
         return invalid("Dispatch wire 3.12 check 1: another identity");
     }
+    // The one member only this form has is read by the caller (Dispatch wire 3.12, 3.13).
+    members.remove(if kind == HANDOVER_KIND {
+        "identity_secret"
+    } else {
+        "prev"
+    });
+    let read: Names = serde_json::from_value(serde_json::to_value(&wire)?)?;
+    if Names::Object(members).holds_unread(&read) {
+        return later("Dispatch wire 3.12 check 1: a member this version doesn't read");
+    }
     Ok(wire)
+}
+
+/// An [`Error::LaterVersion`].
+fn later<T>(why: &str) -> Result<T> {
+    Err(Error::LaterVersion(why.into()))
 }
 
 /// The entries of `picked` for App IDs of `revoked` that `doc` still lists, or removes from a
@@ -484,6 +533,7 @@ fn at_check(check: u8, error: Error) -> Error {
         Error::Invalid(why) => Error::Invalid(prefix(why)),
         Error::Signature(why) => Error::Signature(prefix(why)),
         Error::Crypto(why) => Error::Crypto(prefix(why)),
+        Error::LaterVersion(why) => Error::LaterVersion(prefix(why)),
     }
 }
 
@@ -582,8 +632,17 @@ impl SealedParts {
         .map_err(|e| at_check(1, e))
     }
 
-    /// Open every envelope with `secret` and concatenate the parts, in order (check 1).
+    /// Open every envelope with `secret` and concatenate the parts, in order (check 1). The
+    /// signature verified first, so an envelope of a later version or suite is a later
+    /// signer's, not a damaged one.
     fn open(&self, identity: &[u8; 32], secret: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
+        if self
+            .envelopes
+            .iter()
+            .any(|envelope| envelope::is_of_later_version(envelope))
+        {
+            return later("Dispatch wire 3.12 check 1: an envelope of a later version or suite");
+        }
         let mut json = Zeroizing::new(Vec::new());
         for envelope in &self.envelopes {
             let part =
@@ -829,12 +888,12 @@ pub fn revoked_after(records: &SignerRecords, dispatch_revoked: &[[u8; 16]]) -> 
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] past the integer range.
+/// [`Error::Invalid`] past the integer range, or as [`IdentityDoc::next_base`].
 pub fn take_over_body(
     records: &SignerRecords,
     signer: [u8; 16],
 ) -> Result<(IdentityBody, [u8; 32])> {
-    let mut body = records.identity_doc.body().clone();
+    let mut body = records.identity_doc.next_base()?;
     body.version = body
         .version
         .checked_add(1)
@@ -851,9 +910,9 @@ pub fn take_over_body(
 ///
 /// # Errors
 ///
-/// [`Error::Invalid`] past the integer range.
+/// [`Error::Invalid`] past the integer range, or as [`IdentityDoc::next_base`].
 pub fn abort_body(identity_doc: &IdentityDoc) -> Result<(IdentityBody, [u8; 32])> {
-    let mut body = identity_doc.body().clone();
+    let mut body = identity_doc.next_base()?;
     body.version = body
         .version
         .checked_add(2)
@@ -1157,6 +1216,8 @@ impl DeliveryKind {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     #[test]
@@ -1248,6 +1309,113 @@ mod tests {
         let opened = sealed.open(&identity()).unwrap();
         assert_eq!(opened.account_created(), r.account_created());
         assert_eq!(opened.identity_doc().hash(), r.identity_doc().hash());
+    }
+
+    /// The plaintext of a backup or a hand-over of [`records`], edited, as each reads.
+    fn read_edited(backup: bool, edit: &dyn Fn(&mut Value)) -> Result<SignerRecords> {
+        let r = records(Some([4; 32]));
+        let json = if backup {
+            r.to_backup_json().unwrap()
+        } else {
+            r.to_json().unwrap()
+        };
+        let mut value: Value = serde_json::from_slice(&json).unwrap();
+        edit(&mut value);
+        let json = serde_json::to_vec(&value).unwrap();
+        if backup {
+            SignerRecords::parse_backup(&json, &identity())
+        } else {
+            SignerRecords::parse(&json, &identity().public())
+        }
+    }
+
+    #[test]
+    fn test_signer_records_of_a_later_version_are_told_from_unreadable_ones() {
+        let later: [&dyn Fn(&mut Value); 8] = [
+            &|v| v["v"] = 2.into(),
+            // `v` comes before every other member, whatever a later version made of them.
+            &|v| *v = serde_json::json!({ "v": 3, "kind": 1, "identity_secret": [2] }),
+            &|v| v["later_member"] = 1.into(),
+            &|v| v["later_member"] = Value::Null,
+            &|v| v["limits"]["later_member"] = 1.into(),
+            &|v| v["bundle_parts"][0]["later_member"] = 1.into(),
+            &|v| v["certs"][0]["later_member"] = 1.into(),
+            &|v| {
+                let json = doc(3, &[&certs().0]).body().to_json().unwrap();
+                let mut body: Value = serde_json::from_slice(&json).unwrap();
+                body["later_member"] = 1.into();
+                let body = serde_json::to_vec(&body).unwrap();
+                let signed = identity().sign_doc(labels::sig::IDENTITY, &[], body);
+                v["identity_doc"] = serde_json::to_value(signed).unwrap();
+            },
+        ];
+        let damaged: [&dyn Fn(&mut Value); 5] = [
+            &|v| v["v"] = 0.into(),
+            &|v| v["v"] = "2".into(),
+            &|v| *v = Value::from(2),
+            &|v| {
+                v.as_object_mut().unwrap().remove("v");
+            },
+            &|v| v["limits"] = 1.into(),
+        ];
+        for backup in [false, true] {
+            assert!(read_edited(backup, &|_| {}).is_ok());
+            for (nth, edit) in later.iter().enumerate() {
+                let read = read_edited(backup, *edit);
+                assert!(
+                    matches!(read, Err(Error::LaterVersion(_))),
+                    "{backup} {nth}"
+                );
+            }
+            for (nth, edit) in damaged.iter().enumerate() {
+                let error = read_edited(backup, *edit).unwrap_err();
+                assert!(
+                    !matches!(error, Error::LaterVersion(_)),
+                    "{backup} {nth}: {error}"
+                );
+            }
+        }
+        // A backup holds no identity secret (Dispatch wire 3.13), so any value is a member this
+        // version doesn't read. A hand-over's is read: a value of another type is damage.
+        for secret in [
+            Value::Null,
+            1.into(),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            b64(&identity().secret_bytes()).into(),
+        ] {
+            let edit = |v: &mut Value| v["identity_secret"] = secret.clone();
+            let read = read_edited(true, &edit);
+            assert!(matches!(read, Err(Error::LaterVersion(_))), "{read:?}");
+            if !secret.is_string() {
+                let read = read_edited(false, &edit);
+                assert!(matches!(read, Err(Error::Invalid(_))), "{read:?}");
+            }
+        }
+        // The other way round for `prev`, which only a backup has.
+        for prev in [Value::Null, 1.into(), b64(&[4; 32]).into()] {
+            let edit = |v: &mut Value| v["prev"] = prev.clone();
+            let read = read_edited(false, &edit);
+            assert!(matches!(read, Err(Error::LaterVersion(_))), "{read:?}");
+        }
+        let read = read_edited(true, &|v| v["prev"] = 1.into());
+        assert!(matches!(read, Err(Error::Invalid(_))), "{read:?}");
+    }
+
+    #[test]
+    fn test_signer_records_in_a_later_envelope_need_the_signature() {
+        let key = identity();
+        let backup = SignerBackup::seal(&key, &records(None)).unwrap();
+        // Byte 4 is the version and byte 5 the suite (Dispatch wire 4.1).
+        for at in [4, 5] {
+            let mut envelopes = backup.envelopes().to_vec();
+            envelopes[0][at] = 2;
+            // Signed so by the identity key, it is a later version's; altered, a damaged one.
+            let later = SignerBackup(SealedParts::signed(&key, None, envelopes.clone()));
+            assert!(matches!(later.open(&key), Err(Error::LaterVersion(_))));
+            let altered = SignerBackup::from_parts(envelopes, backup.sig());
+            assert!(matches!(altered.open(&key), Err(Error::Signature(_))));
+        }
     }
 
     #[test]
@@ -1421,19 +1589,8 @@ mod tests {
         assert_eq!(*back.to_json().unwrap(), *json);
         assert!(!format!("{back:?}").contains(&b64(&identity().secret_bytes())));
 
-        let with_prev = records(Some([4; 32]));
-        let json = with_prev.to_json().unwrap();
-        assert!(
-            std::str::from_utf8(&json)
-                .unwrap()
-                .ends_with(&format!(r#","prev":"{}"}}"#, b64(&[4; 32])))
-        );
-        assert_eq!(
-            SignerRecords::parse(&json, &identity().public())
-                .unwrap()
-                .prev(),
-            Some([4; 32])
-        );
+        // `prev` is a backup's only (Dispatch wire 3.12).
+        assert_eq!(records(Some([4; 32])).to_json().unwrap(), json);
     }
 
     #[test]

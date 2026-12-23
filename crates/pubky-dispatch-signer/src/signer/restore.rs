@@ -1126,7 +1126,8 @@ impl Signer {
     /// [`Refusal::TakingOver`] while a hand-over is in progress, which the abort or the
     /// take-over ends; [`Refusal::NoBackup`] when the
     /// Homeserver holds none; [`Refusal::UnreadableBackup`] for one that doesn't open or
-    /// verify; [`Refusal::StaleBackup`] when the Dispatch's or the Homeserver's copy is past it;
+    /// verify; [`Refusal::WrittenByLaterVersion`] for one a later version of the signer wrote;
+    /// [`Refusal::StaleBackup`] when the Dispatch's or the Homeserver's copy is past it;
     /// otherwise as [`Signer::resume`].
     ///
     /// With the user's [`KeyRecoveryConfirmed`] in `confirmed`, a backup that is missing,

@@ -253,11 +253,12 @@ impl Signer {
     /// backup is refused with `NoBackup`, `UnreadableBackup` or `StaleBackup` (Dispatch spec
     /// 12.8). It reads, and writes nothing; [`KeyRecovery::recover`] carries it out.
     ///
-    /// Refused with `RefusalKind::KeyRecovery` and its `stop`, or as [`Signer::restore`]
-    /// refuses first (an erased account, a flow in progress, a hand-over or a take-over), or
-    /// with `SignerFfiError::Alarm` while an alarm is held. A signer call, which waits its
-    /// turn behind the call the signer is running: never awaited from inside a host callback
-    /// of this signer
+    /// Refused with `RefusalKind::KeyRecovery` and its `stop`, with
+    /// `RefusalKind::WrittenByLaterVersion` where a copy or the backup is a later version's,
+    /// as [`Signer::restore`] refuses first (an erased account, a flow in progress, a
+    /// hand-over or a take-over), or with `SignerFfiError::Alarm` while an alarm is held. A
+    /// signer call, which waits its turn behind the call the signer is running: never awaited
+    /// from inside a host callback of this signer
     /// ([signer host guide, 2.4](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#24-the-homeserver-and-the-store)).
     pub async fn survey_key_recovery(&self) -> Result<Arc<KeyRecovery>, SignerFfiError> {
         let survey = self
@@ -777,8 +778,9 @@ impl SignerEnvironment {
     ///
     /// Refused with `KeyRecoveryStop::NotServing` when the service at `origin` answers the
     /// account discovery with something else than an account state, where another service is
-    /// the way on, or with `KeyRecoveryStop::UnknownMembers`. A service that can't be reached
-    /// is the call's own error: the same call again, or another service.
+    /// the way on, or with `RefusalKind::WrittenByLaterVersion`, where the user updates the app
+    /// first. A service that can't be reached is the call's own error: the same call again, or
+    /// another service.
     pub async fn survey_provider_loss_with_key(
         &self,
         vault: Box<dyn HostVault>,

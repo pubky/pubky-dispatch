@@ -147,9 +147,9 @@ pub enum SignerStatus {
     /// Set up, but no Dispatch has accepted a first `identity.json` yet: [`Signer::resume`]
     /// finishes the enrollment.
     Enrolling,
-    /// The identity was set up elsewhere while this install's signed first creation was
-    /// pending ([`Alert::FirstEnrollmentHeld`]). Offer a confirmed [`Signer::restore`]
-    /// (Dispatch account binding 3, Dispatch spec 12.8).
+    /// The identity was set up elsewhere, before this install signed a first creation or while
+    /// that was pending ([`Alert::FirstEnrollmentHeld`]). Offer a confirmed
+    /// [`Signer::restore`] (Dispatch account binding 3, Dispatch spec 12.8).
     FirstEnrollmentHeld,
     /// The selected service already held an account an install set up, or left with its backup
     /// written, or its mark, before this install signed a creation. Offer a confirmed
@@ -1182,6 +1182,9 @@ impl Signer {
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn check_copies_steps(&mut self) -> Result<Option<DispatchRead>> {
         let Some(newest) = self.state.newest_doc()? else {
+            // No version to compare the Dispatch's or the Homeserver's copy with, as after a
+            // refused first delivery. The backup still shows another install that took over.
+            self.check_backup_copy().await?;
             return Ok(None);
         };
         let read = self.ensure_signer().await?;
@@ -1435,7 +1438,7 @@ impl Signer {
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the version can't go higher",
             )))?;
-        let mut body = base.body().clone();
+        let mut body = base.next_base()?;
         body.version = version;
         body.signer = state.install;
         change(&mut body);
@@ -1971,7 +1974,8 @@ impl Signer {
     /// With neither, a file that can't be read: [`Refusal::UnreadableBackup`], with its
     /// alert, or [`Refusal::HomeserverCopyUnreadable`]. It may be another install's, so
     /// nothing is signed over it, and [`Signer::resume`] goes on once it is gone or readable
-    /// again. Otherwise the Homeserver's error, the vault's or the store's.
+    /// again. [`Refusal::WrittenByLaterVersion`] for a backup of a later version. Otherwise the
+    /// Homeserver's error, the vault's or the store's.
     async fn set_up_at_homeserver(&mut self) -> Result<bool> {
         let shown = self.shown_at_homeserver().await;
         if shown == Err(Refusal::UnreadableBackup.into()) {
@@ -2040,6 +2044,10 @@ impl Signer {
     ) -> Result<()> {
         let found = self.discover_account(origin).await?;
         if found.body().association == AccountAssociation::Absent {
+            // The first version's backup would replace the one there.
+            if self.set_up_at_homeserver().await? {
+                return self.hold_first_enrollment().await;
+            }
             return self
                 .keep_first_enrollment(origin, nonce, policy, &found)
                 .await;
@@ -2683,7 +2691,7 @@ impl Signer {
         let Ok(backup) = serde_json::from_slice::<SignerBackup>(bytes) else {
             return Ok(None);
         };
-        Ok(self.keyring.open_backup(&backup)?)
+        self.keyring.open_backup(&backup)
     }
 
     /// Whether `backup`, sealed but not yet written, holds every removal the records hold

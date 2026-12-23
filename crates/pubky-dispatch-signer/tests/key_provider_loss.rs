@@ -958,7 +958,7 @@ async fn test_key_provider_loss_refuses_a_copy_with_unknown_members() {
     let store = Arc::new(MemoryStore::new());
     assert_eq!(
         survey(&world, &store, &router).await.unwrap_err(),
-        refused(KeyRecoveryStop::UnknownMembers)
+        SignerError::Refused(Refusal::WrittenByLaterVersion)
     );
 }
 

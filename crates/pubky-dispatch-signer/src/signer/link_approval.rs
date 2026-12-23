@@ -67,8 +67,8 @@ pub enum ApprovalOutcome {
     /// checks in the app, and signs in from it again if it isn't connected.
     Unconfirmed,
     /// The approval ended without a grant: its hour is over, the app was cut off, the terms
-    /// changed, an alarm holds back a claim that may be on the relay, or the relay can't take
-    /// the claim. The user signs in from the app again.
+    /// changed, the signer refuses it, an alarm holds back a claim that may be on the relay, or
+    /// the relay can't take the claim. The user signs in from the app again.
     Dropped,
 }
 
@@ -137,12 +137,12 @@ impl Signer {
     /// # Errors
     ///
     /// The approval isn't kept: [`Refusal::AppRequest`] for a review of another identity's or
-    /// without a link, a refusal of [`Signer::approve`] before anything was signed, the
-    /// Dispatch refusing the version for good, or [`SignerError::NotNamed`] and
-    /// [`Refusal::RecordsBehind`] when this install isn't the signer. Any other failure on the
-    /// way is [`ApprovalOutcome::Pending`], but for two: the store's own
-    /// ([`SignerError::Store`]), after which [`Signer::resume_approvals`] continues what was
-    /// saved, and [`SignerError::HandedOver`], after which nothing is left to continue.
+    /// without a link, a refusal of [`Signer::approve`] or [`Signer::resume`] before anything
+    /// was signed for it, the Dispatch refusing the version for good, or
+    /// [`SignerError::NotNamed`] and [`Refusal::RecordsBehind`] when this install isn't the
+    /// signer. Any other failure on the way is [`ApprovalOutcome::Pending`], but for two: the
+    /// store's own ([`SignerError::Store`]), after which [`Signer::resume_approvals`] continues
+    /// what was saved, and [`SignerError::HandedOver`], after which nothing is left to continue.
     pub async fn approve_link(
         &mut self,
         review: AppReview,
@@ -269,15 +269,17 @@ impl Signer {
             return Ok(outcome);
         }
         // Checked again after the signer's own work, and before anything new is signed.
-        match self.reconcile(&saved).await {
-            Ok(true) if !self.over(&saved) => {}
+        let worked = match self.reconcile(&saved).await {
+            Ok(true) if !self.over(&saved) => Box::pin(self.seal_confirmed(request)).await,
             Ok(_) => return self.end(&saved, leftovers).await,
             Err(SignerError::Alarm(_)) if self.over(&saved) => {
                 return self.end(&saved, leftovers).await;
             }
-            Err(error) => return Err(error),
-        }
-        if let Err(error) = Box::pin(self.seal_confirmed(request)).await {
+            // The Dispatch refusing an earlier version says nothing of this approval.
+            Err(error @ SignerError::Dispatch(_)) => return Err(error),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = worked {
             // A refusal, or the Dispatch refusing the version for good, isn't tried again
             // without the user.
             let refused = match &error {
