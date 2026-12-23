@@ -966,7 +966,12 @@ impl App {
             // The one any rotation was due for.
             self.rotation_done(&mut tx)?;
         }
-        loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
+        let declared_at = self.recovery_time(loss, &mut tx).await;
+        if declared_at.is_err() {
+            // The registration is noted in memory, and not yet in the store.
+            self.reload = true;
+        }
+        loss.declared_at_ms = Some(declared_at?);
         loss.batch.clear();
         self.commit(tx).await?;
         if let Some(record) = accepted {
