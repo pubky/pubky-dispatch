@@ -322,6 +322,65 @@ async fn test_identity_retry_and_stale_prev() {
 }
 
 #[tokio::test]
+async fn test_identity_new_versions_count_against_the_control_rate() {
+    let limits = Limits {
+        control_per_min: 2,
+        ..Limits::default()
+    };
+    let Some(replay) = replay_with(limits).await else {
+        return;
+    };
+    serving(&replay).await;
+    let path = format!("/v1/{}/identity", alice_keys().id);
+    let put = async |doc: &SignedDoc, prev: Option<&SignedDoc>, at: u64| {
+        let prev = prev.map(|doc| doc.doc_hash().expect("hash"));
+        let request = signer_request("PUT", &path, delivery(doc.clone(), prev), at);
+        replay.service.handle(request).await
+    };
+    let first = version("alice identity.json, first delivery (version 1)");
+    let [second, third, fourth] = [2, 3, 4].map(|n| alice_version(|body| body.version = n));
+    let now = ms(T);
+    assert_eq!(put(&second, Some(&first), now).await.status, 200);
+    // A retry and a refused version count nothing.
+    for _ in 0..3 {
+        assert_eq!(put(&second, Some(&first), now).await.status, 200);
+        assert_eq!(put(&third, Some(&first), now).await.status, 409);
+    }
+    assert_eq!(put(&third, Some(&second), now).await.status, 200);
+    let refused = put(&fourth, Some(&third), now).await;
+    assert_eq!(
+        (refused.status, code(&refused).as_str()),
+        (429, "rate_limited")
+    );
+    assert_eq!(json(&refused)["retry_after"], 60);
+    // A recovery isn't held up by the rate.
+    let recovery = start_at(5, 2);
+    let started = put(&recovery, Some(&third), now).await;
+    assert_eq!(
+        started.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&started.body)
+    );
+    // The next minute takes a new version again.
+    let sixth = alice_version(|body| {
+        body.version = 6;
+        body.generation = 2;
+        body.recovery_from = Some(1);
+    });
+    assert_eq!(put(&sixth, Some(&recovery), now).await.status, 429);
+    set_time(&replay.clock, "2026-01-01T00:01:00.000Z");
+    let taken = put(&sixth, Some(&recovery), now + 60_000).await;
+    assert_eq!(
+        taken.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&taken.body)
+    );
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_identity_callers_and_timestamps() {
     let Some(replay) = replay().await else { return };
     serving(&replay).await;

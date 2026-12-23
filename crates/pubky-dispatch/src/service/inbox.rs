@@ -211,7 +211,7 @@ impl Service {
         let limited = |txn: &mut AccountTxn, result: Result<(), u64>, what: &str| {
             result.map_err(|retry_after| {
                 if other {
-                    txn.note_flag_hit(sender, self.limits.max_flags);
+                    self.note_flag_hit(txn, sender);
                 }
                 ApiError::rate_limited(format!("9.4: {what}"), retry_after)
             })

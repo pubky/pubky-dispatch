@@ -161,10 +161,10 @@ impl AskedRenewal {
             self.remove
                 .iter()
                 .all(|scope| !scopes::holds(cert.scopes(), scope))
-                && self.remove_permissions.iter().all(|name| {
-                    scopes::Permission::from_name(name)
-                        .is_none_or(|permission| !cert.has_permission(permission))
-                })
+                && self
+                    .remove_permissions
+                    .iter()
+                    .all(|name| !cert.body().permissions.contains(name))
                 && self.expires_by.is_none_or(|by| cert.expires_at() <= by)
         } else {
             (!self.add.is_empty() || self.expires_from.is_some())

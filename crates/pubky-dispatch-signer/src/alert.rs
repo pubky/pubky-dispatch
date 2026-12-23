@@ -34,6 +34,14 @@ pub enum RenewalSkip {
         /// The permissions a renewal would give it now.
         now: Vec<String>,
     },
+    /// A later version of the signer issued the certificate, with Dispatch permissions this one
+    /// doesn't know (Dispatch wire 3.1). A renewal here would drop them, so none is made, the
+    /// user's own included ([`crate::Refusal::WrittenByLaterVersion`]): the user updates the
+    /// app.
+    WrittenByLaterVersion {
+        /// Those permissions, as the certificate names them.
+        permissions: Vec<String>,
+    },
     /// The certificate's scopes now fail a scope rule, the Dispatch's or their protocol's: a
     /// renewal keeping them would be refused.
     ScopesRefused {

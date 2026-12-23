@@ -123,6 +123,22 @@ pub struct ErasedKey {
 /// The schema migrations, applied in order.
 pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+/// The table the schema's count trigger, `count_state_change`, keeps the rows a transaction
+/// touches in, made as a connection opens: the trigger makes its own only on a connection
+/// without one. Here the rows' values aren't compressed. They hold each touched row whole,
+/// its documents included, and are read at most once, before the commit; compressing them
+/// took most of the time of a request that drops many large documents, whether behind a
+/// checkpoint, at an erasure or as an account starts afresh, and such a request outlasted
+/// its caller's wait.
+const STATE_ROWS: &str = "\
+    CREATE TEMP TABLE dispatch_state_rows ( \
+        relation OID, row_key JSONB, initial JSONB, final_value JSONB, \
+        PRIMARY KEY (relation, row_key) \
+    ) ON COMMIT DELETE ROWS; \
+    ALTER TABLE pg_temp.dispatch_state_rows \
+        ALTER COLUMN initial SET STORAGE EXTERNAL, \
+        ALTER COLUMN final_value SET STORAGE EXTERNAL";
+
 /// The database settings.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -432,6 +448,7 @@ impl Store {
                     // per account).
                     conn.execute("SET default_transaction_isolation = 'read committed'")
                         .await?;
+                    conn.execute(STATE_ROWS).await?;
                     Ok(())
                 })
             })

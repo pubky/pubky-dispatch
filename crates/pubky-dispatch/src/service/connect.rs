@@ -130,7 +130,7 @@ impl Service {
                 time_ms,
             )
             .map_err(|retry_after| {
-                txn.note_flag_hit(sender, self.limits.max_flags);
+                self.note_flag_hit(txn, sender);
                 ApiError::rate_limited("9.4: connect requests from this sender", retry_after)
             })?;
         self.stranger_rate

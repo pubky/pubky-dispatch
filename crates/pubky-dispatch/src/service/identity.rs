@@ -265,6 +265,21 @@ impl Service {
                 ))
             }
             Ok(Delivery::New(None)) => {
+                // A further version adds a document to the chain, so it counts against the
+                // signer's control rate. One that starts a generation doesn't: it comes once
+                // for each, and a recovery is never held up (Dispatch wire 7.4.2, 9.4).
+                if held.is_some()
+                    && let Err(retry_after) = self.control_rate.take(
+                        (txn.head().id.clone(), None),
+                        self.limits.control_per_min,
+                        time_ms,
+                    )
+                {
+                    return Err(ApiError::rate_limited(
+                        "7.4.2: the signer's control rate",
+                        retry_after,
+                    ));
+                }
                 let mut answer = self
                     .chain_delivery(txn, signer, Delivered::new(held, &doc), time_ms)
                     .await?
