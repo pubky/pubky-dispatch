@@ -147,7 +147,10 @@ impl SignerEnvironment {
     /// `RecordsFailure::InvalidHeader`), and when a signer finds its records behind
     /// (`SignerStatus::RecordsBehind`). Of two copies of one install, the one restored last
     /// signs under a new signer ID, and this call on the other answers
-    /// `SignerFfiError::NotNamed`.
+    /// `SignerFfiError::NotNamed`. That one's records then say which install signs
+    /// (`SignerStatus::ManagedBy`), unless they still hold a first setup, a provider loss whose
+    /// enrollment has no answer yet, or a recovery with the key alone
+    /// (`Signer::pending_key_recovery`): those stay as they are.
     ///
     /// It goes on only while the version it builds on names `signer_id` or the install the
     /// store holds, on an empty store, in place, and over records that don't read or verify.

@@ -665,8 +665,10 @@ async fn test_pending_key_recovery_stays_on_a_refusal_its_service_didnt_sign() {
 /// The service lost the account for good, with a permanent notice or, for `erased`, holding
 /// nothing of the identity any more, and another install that holds the identity key starts it
 /// again there. The first install comes back with its records: its calls name the other one,
-/// which its own restore leaves in place, and it signs once the user takes over there.
-async fn started_again(world: &World, erased: bool) -> FlowResult {
+/// which its own restore leaves in place, and it signs once the user takes over there. What it
+/// calls first, a restore or, for `signs_first`, a signing call, finds the other one, and the
+/// records say so from then on.
+async fn started_again(world: &World, erased: bool, signs_first: bool) -> FlowResult {
     use pubky_dispatch_client::{Credentials, DispatchClient};
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
@@ -716,11 +718,18 @@ async fn started_again(world: &World, erased: bool) -> FlowResult {
                 .map(|restored| restored.signer.install_id()),
         )
     };
-    assert_eq!(own().await?, Err(not_named(named)));
+    let managed = SignerStatus::ManagedBy { install: named };
+    let before = if signs_first {
+        SignerStatus::Signing
+    } else {
+        assert_eq!(own().await?, Err(not_named(named)));
+        managed.clone()
+    };
     let mut signer = Signer::open(env.clone(), keyring()?).await?;
-    assert_eq!(signer.status(), SignerStatus::Signing);
+    assert_eq!(signer.status(), before);
     let refused = Box::pin(signer.set_record_max_age(Some(60))).await;
     assert_eq!(refused.err(), Some(not_named(named)));
+    assert_eq!(signer.status(), managed);
     drop(signer);
     assert_eq!(own().await?, Err(not_named(named)));
 
@@ -741,15 +750,17 @@ async fn started_again(world: &World, erased: bool) -> FlowResult {
 
 async fn check_started_again(backend: Backend) {
     for erased in [false, true] {
-        let result = Box::pin(crate::run_here(backend, async |world: &World| {
-            Box::pin(started_again(world, erased)).await
-        }))
-        .await;
-        assert!(
-            matches!(result, Ok(Some(_))),
-            "erased {erased}: {:?}",
-            result.err()
-        );
+        for signs_first in [false, true] {
+            let result = Box::pin(crate::run_here(backend, async |world: &World| {
+                Box::pin(started_again(world, erased, signs_first)).await
+            }))
+            .await;
+            assert!(
+                matches!(result, Ok(Some(_))),
+                "erased {erased}, signs first {signs_first}: {:?}",
+                result.err()
+            );
+        }
     }
 }
 
