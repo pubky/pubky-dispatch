@@ -500,8 +500,8 @@ failure_kinds! {
         /// What to do: [signer host guide, 2.11 Erasure](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#211-erasure).
         ErasureUnconfirmed { .. },
         /// This install is taking the identity over: it signs nothing but its first delivery
-        /// until that has won (Dispatch wire 3.12). What to do: [signer host guide, 2.12
-        /// Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
+        /// until that has won, and only `resume_take_over` goes on with it, once this signer is
+        /// shut down (Dispatch wire 3.12). What to do: [signer host guide, 2.12 Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
         TakingOver,
         /// The app request shown for a hand-over names no `handover_key` to seal it to (Dispatch
         /// wire 3.9, 3.12). What to do: [signer host guide, 2.12 Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).

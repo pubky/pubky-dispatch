@@ -39,6 +39,14 @@ private func handOverKeyVault() -> MemoryVault {
     return vault
 }
 
+/// A vault holding what `vault` holds, whose deletions fail as while the device is locked.
+private func lockedHandOverKeyVault(_ vault: MemoryVault) -> MemoryVault {
+    let locked = MemoryVault(failing: "delete", failure: VaultFailure.Locked)
+    locked.replace(vault.holds() ?? Data())
+    locked.loads(64)
+    return locked
+}
+
 /// The refusal `error` carries, directly or as a take-over's failure.
 private func refusalKind(_ error: any Error) -> RefusalKind? {
     if case .Refused(let kind, _, _, _, _, _, _, _, _, _, _, _, _)? = error as? SignerFfiError {
@@ -133,6 +141,27 @@ func checkHandOver() async {
                 verify(true, "an interrupted take-over fails")
             }
             verify(newVault.holds() == nil, "the key isn't stored before the delivery won")
+
+            // It wins, but the one-time key can't be deleted: the next start opens the signer, whose
+            // vault holds the key now, and finds that the take-over isn't over.
+            do {
+                _ = try await service.resumeTakeOver(vault: newVault, store: FileStore(dirs[1]),
+                                                     handOverKeyVault: lockedHandOverKeyVault(oneTime),
+                                                     identity: try old.identity())
+                check(false, "a take-over whose one-time key stays succeeded")
+            } catch TakeOverError.Failed(let failure) {
+                guard case .HandOverKey = failure else { throw failure }
+                verify(true, "a one-time key that stays stops the take-over")
+            }
+            let started = try await service.openSigner(vault: newVault, store: FileStore(dirs[1]))
+            verify(try started.status() == .takingOver, "the start finds the take-over")
+            do {
+                try await started.resume()
+                check(false, "a start as any other ended the take-over")
+            } catch {
+                verify(refusalKind(error) == .takingOver, "only the take-over's own call goes on with it")
+            }
+            try await signerEnd(started)
             let new = try await service.resumeTakeOver(vault: newVault, store: FileStore(dirs[1]),
                                                        handOverKeyVault: oneTime, identity: try old.identity())
             verify(try new.status() == .signing, "the resumed take-over signs")
@@ -180,7 +209,7 @@ func checkHandOver() async {
             verify(try old.status() == .signing, "the old install signs again")
             try await signerEnd(old)
         }
-        check(completed == 20, "every hand-over check ran")
+        check(completed == 23, "every hand-over check ran")
     } catch {
         check(false, "unexpected hand-over failure: \(refusalKind(error).map { "\($0)" } ?? "untyped")")
     }

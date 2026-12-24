@@ -38,6 +38,13 @@ private fun appKeysVault(index: Int): MemoryVault = MemoryVault().also {
 /** A vault for the one-time key of a hand-over: 64 bytes, on this device only in a real host. */
 private fun handOverKeyVault(): MemoryVault = MemoryVault().also { it.loadLength = 64 }
 
+/** A vault holding what `vault` holds, whose deletions fail as while the device is locked. */
+private fun lockedHandOverKeyVault(vault: MemoryVault): MemoryVault =
+    MemoryVault("delete", VaultFailure.Locked()).also {
+        it.replace(requireNotNull(vault.holds()))
+        it.loadLength = 64
+    }
+
 /** The refusal `failure` carries, directly or as a take-over's failure. */
 private fun refusalKind(failure: Throwable): RefusalKind? = when (failure) {
     is SignerFfiException.Refused -> failure.kind
@@ -119,6 +126,29 @@ suspend fun checkHandOver() {
                 }
                 verify(interrupted, "an interrupted take-over fails")
                 verify(newVault.holds() == null, "the key isn't stored before the delivery won")
+
+                // It wins, but the one-time key can't be deleted: the next start opens the signer,
+                // whose vault holds the key now, and finds that the take-over isn't over.
+                val undeleted = try {
+                    service.resumeTakeOver(
+                        newVault, FileStore(dirs[1]), lockedHandOverKeyVault(oneTime), old.identity(),
+                    ).close()
+                    null
+                } catch (failure: TakeOverException.Failed) {
+                    failure.error
+                }
+                verify(undeleted is SignerFfiException.HandOverKey, "a one-time key that stays stops the take-over")
+                service.openSigner(newVault, FileStore(dirs[1])).use { started ->
+                    verify(started.status() == SignerStatus.TakingOver, "the start finds the take-over")
+                    val refused = try {
+                        started.resume()
+                        null
+                    } catch (failure: SignerFfiException) {
+                        refusalKind(failure)
+                    }
+                    verify(refused == RefusalKind.TAKING_OVER, "only the take-over's own call goes on with it")
+                    signerEnd(started)
+                }
                 service.resumeTakeOver(newVault, FileStore(dirs[1]), oneTime, old.identity()).use { new ->
                     verify(new.status() == SignerStatus.Signing, "the resumed take-over signs")
                     verify(newVault.holds()?.contentEquals(seed()) == true, "the new install's vault holds the key")
@@ -174,7 +204,7 @@ suspend fun checkHandOver() {
                 }
             }
         }
-        require(completed == 20, "every hand-over check ran")
+        require(completed == 23, "every hand-over check ran")
     } finally {
         root.toFile().deleteRecursively()
     }

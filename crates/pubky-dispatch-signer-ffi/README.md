@@ -154,9 +154,12 @@ What a failure leaves decides the next step:
 - `HandOverKey` with `Missing` or `Mismatch`: the one-time key is gone, as on a device restored from
   a backup, or was replaced. Nothing opens that hand-over any more. The user aborts it on the old
   signer, and this install asks again with a new key; `receiveHandOver` replaces a take-over kept in
-  the store.
+  the store. A user who holds the identity key itself can use `takeOverSigning` here instead.
 - Any other failure once the take-over is kept, such as a delivery whose answer was lost, leaves
-  it in the store: `resumeTakeOver` goes on with it.
+  it in the store: `resumeTakeOver` goes on with it. That includes a one-time key that couldn't be
+  deleted, once the identity's vault holds the key. `openSigner` works then, but answers a signer
+  whose `status()` is `TakingOver` and whose `resume` is refused with `RefusalKind.TakingOver`:
+  shut it down and call `resumeTakeOver`.
 
 `receiveHandOver` compares the keys with the certificate, its signing key and its bundle key, and
 answers `AppKeys` with `Mismatch` before anything is taken or sent.

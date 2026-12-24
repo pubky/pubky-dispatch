@@ -184,7 +184,8 @@ impl fmt::Debug for ReceivingAppInfo {
 }
 
 /// The key a take-over runs with: the identity it takes over, the identity's vault, empty
-/// until it has won, and the take-over with the receiving app's keys (Dispatch wire 3.12).
+/// until it has won, and the vault of the one-time key its hand-over is sealed to (Dispatch
+/// wire 3.12).
 pub(crate) struct ReceivingKey {
     /// The identity's public key, whose files the take-over writes, and which the built-in
     /// store's key must not be the seed of.
@@ -193,7 +194,7 @@ pub(crate) struct ReceivingKey {
     vault: Arc<dyn SecretVault>,
     /// The host's vault of the one-time key the hand-over is sealed to.
     hand_over_key_vault: Arc<dyn HandoverKeyVault>,
-    /// The take-over, its facts checked and the app's keys read.
+    /// The take-over, received now or resumed.
     taking: Taking,
 }
 
@@ -500,9 +501,10 @@ impl SignerEnvironment {
     /// [`TakeOverError::AppKeys`] before the store's records are taken or anything is sent;
     /// every other failure is [`TakeOverError::Failed`]: `RefusalKind::AlreadySetUp` for a
     /// store that holds records for the identity, other than a take-over's whose one-time key
-    /// a new one replaced, which this one replaces too, `KeyFailure::Occupied` for a vault
-    /// holding another identity's secret, `InvalidData` for a hand-over that fails its checks,
-    /// as one sealed to an earlier request's key does,
+    /// a new one replaced, which this one replaces too, unless it has won and `vault` holds the
+    /// secret, where `resume_take_over` ends it; `KeyFailure::Occupied` for a vault holding
+    /// another identity's secret, `InvalidData` for a hand-over that fails its checks, as one
+    /// sealed to an earlier request's key does,
     /// `RefusalKind::WrittenByLaterVersion` for one a later version of the signer sealed,
     /// `RefusalKind::StaleHandOver` when the Dispatch or the Homeserver moved past the
     /// version handed over, and `RefusalKind::TakeOverCancelled` when the delivery lost.
@@ -529,13 +531,18 @@ impl SignerEnvironment {
 
     /// Go on with the take-over of `identity` the store holds, interrupted after
     /// [`SignerEnvironment::receive_hand_over`] committed it (Dispatch wire 3.12): its first
-    /// delivery is sent again, the same bytes, until it is decided. A take-over that has won
-    /// already opens as `open_signer` would, with the key `vault` holds, and a one-time key
-    /// still held is deleted. `hand_over_key_vault` is as for `receive_hand_over`.
+    /// delivery is sent again, the same bytes, until it is decided. One that has won, with its
+    /// key in `vault` already, needs the one-time key no more: this deletes it if it is still
+    /// held, and ends the take-over. Only this goes on with a take-over: a signer
+    /// [`SignerEnvironment::open_signer`] opened on one shows `SignerStatus::TakingOver` and
+    /// refuses `resume` and `run_due` with `RefusalKind::TakingOver`, so shut it down and call
+    /// this. `hand_over_key_vault` is as for `receive_hand_over`; no key in it is deleted but
+    /// the one the take-over's hand-over is sealed to.
     ///
     /// Fails with `HandOverKey`, `Missing` or `Mismatch`, when the one-time key of the
-    /// take-over is gone or was replaced. It can't go on then: the user starts again with a new
-    /// request, and `receive_hand_over` replaces it.
+    /// take-over is gone or was replaced before it won. It can't go on then: the user starts
+    /// again with a new request, and `receive_hand_over` replaces it, or signs here with the
+    /// identity key, and [`SignerEnvironment::take_over_signing`] does.
     /// Refused with `RefusalKind::NotSetUp` for a store with no records for the identity: after
     /// a receipt that failed before it kept the take-over, receive it again; after
     /// `StaleHandOver` or `TakeOverCancelled`, which end it, the attempt is over. Refused with
