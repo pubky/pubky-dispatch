@@ -159,7 +159,7 @@ Use `feed_wait(seconds)` and its `wait()` between reads. The handle makes no cha
 - **An app woken for one read,** as by a push notification, calls `receive_and_look_up` in place of `receive`. It asks the senders and reads again in the same call, and holds the app until the slowest has answered.
 - **A host with a scheduler of its own** takes `work_due`, which reads memory only, and calls `peer_step` for each: without an answer it gives the `PeerAsk` to await, with the answer it takes it. It takes `work_due` again after each answer, since that lists no more than may be asked at once.
 
-After a restore, `App::awaits_first_answers` says whether a message may still be judged once its sender answers. The app is caught up only once a read reached the end of the feed and this is `false`. Each sender who can't be read holds that up for one request.
+After a restore, `App::awaits_first_answers` says whether a message may still be judged once its sender answers. The app is caught up only once a read reached the end of the feed and this is `false`. Each sender who can't be read holds that up for one request. A stored message whose try then fails, as on a store error, holds it up until a later read's try is committed.
 
 An ask the host drops is due again at once, and one it neither awaits nor drops keeps that contact from being asked. A failed request judges nothing, and the next `receive` that meets the message has it made again. A message whose sender's copy doesn't list its app is dropped only by a request that began after the message was first held, at most one a minute for one sender. A message that waited is judged by the lists as they are then, so one that came just before a block of its sender is judged with the block.
 

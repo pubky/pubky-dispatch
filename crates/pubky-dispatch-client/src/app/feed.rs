@@ -3491,7 +3491,7 @@ impl App {
         let (mut ids, mut waiting) = (Vec::new(), Vec::new());
         due.retain(|(id, _)| {
             match self.peer_requests.turn_of(*id) {
-                StoredTurn::Round => return true,
+                StoredTurn::Round | StoredTurn::Again => return true,
                 StoredTurn::First => ids.push(*id),
                 StoredTurn::Waits => waiting.push(*id),
             }
@@ -3609,15 +3609,14 @@ impl App {
             if index > 0 && budget.is_some_and(|budget| self.spent(budget)) {
                 return Ok(index);
             }
-            self.peer_requests.set_turn(id, StoredTurn::Round);
-            let Some(stored) = self.state.parked.get(&id).cloned() else {
-                continue;
-            };
+            self.peer_requests.try_begins(id);
             // A refusal for good, an effect over one batch, a step that asked for more reads
             // than an entry gets, or an effect whose fate can't be known, isn't tried again.
-            if !stored.reason.tried_again() {
+            let stored = self.state.parked.get(&id);
+            let Some(stored) = stored.filter(|e| e.reason.tried_again()).cloned() else {
+                self.peer_requests.try_ended(id);
                 continue;
-            }
+            };
             let plaintext = MessagePlaintext::decode(&stored.plaintext)
                 .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
             let entry = Entry {
@@ -3635,6 +3634,7 @@ impl App {
                 .await?;
             admission_declined.append(&mut read.admission_declined);
             self.commit(read.tx).await?;
+            self.peer_requests.try_ended(id);
             self.reopen_if_due().await?;
             if step == Step::Pass && !self.state.parked.contains_key(&id) {
                 self.events.push(AppEvent::Unparked {
