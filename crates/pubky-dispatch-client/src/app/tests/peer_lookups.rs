@@ -363,3 +363,120 @@ async fn test_peer_lookups_file_is_no_answer_to_a_lookup() {
         crate::app::AppError::Refused(crate::app::Refusal::Usage(_))
     ));
 }
+
+/// Two lookups share the Dispatch's request, one of which couldn't read the Homeserver: each
+/// gets back what it found there itself, whichever began the request.
+#[tokio::test]
+async fn test_peer_lookups_shared_ask_keeps_what_each_found_at_the_homeserver() {
+    for unread_first in [true, false] {
+        let (l, mut app) = Lookups::new().await;
+        app.identity_of(&l.bob, false).await.unwrap();
+        l.pair().clock.advance_ms(DOC_CACHE_MS);
+        let homeserver = l.pair().bob.homeserver();
+        let mut lookups = Vec::new();
+        // The answers are taken one after the other, so that the copy is old for both.
+        let mut answers = Vec::new();
+        for unread in [unread_first, !unread_first] {
+            homeserver.set_down(unread);
+            let begun = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+            answers.push(ask(&begun).await);
+        }
+        for answer in answers {
+            lookups.push(app.continue_identity_lookup(answer).await.unwrap());
+        }
+        assert!(lookups[0].ask == lookups[1].ask);
+        for lookup in &lookups {
+            let found = take_answer(&mut app, ask(lookup).await).await;
+            assert_eq!(found.homeserver, copy_of(lookup).homeserver);
+        }
+        let [first, second] = [0, 1].map(|n| copy_of(&lookups[n]).homeserver);
+        assert_eq!(first == HomeserverCopy::Unavailable, unread_first);
+        assert_eq!(second == HomeserverCopy::Read, unread_first);
+    }
+}
+
+/// A shared lookup of the Dispatch counts from when its request was made: for an ask nobody
+/// made yet, a caller that joins it waited for nothing.
+#[tokio::test]
+async fn test_peer_lookups_joined_ask_counts_from_when_it_was_made() {
+    let (l, mut app) = Lookups::new().await;
+    l.silence(false, true);
+    let clock = &l.pair().clock;
+    let first = homeserver_half(&mut app, &l.bob, false).await;
+    clock.advance_ms(1_500);
+    let made = clock.now_ms();
+    let joined = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    assert!(joined.ask == first.ask);
+    assert_eq!(copy_of(&joined).dispatch_lookup_ms, made);
+    assert!(ask(&first).now_or_never().is_none());
+    clock.advance_ms(1_500);
+    let joined = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    assert!(joined.ask == first.ask);
+    assert_eq!(copy_of(&joined).dispatch_lookup_ms, made);
+}
+
+/// A caller that refreshes gets only answers to requests that began after its call, from the
+/// Homeserver and from the Dispatch; those under way still answer the callers that hold them.
+#[tokio::test]
+async fn test_peer_lookups_refresh_joins_no_earlier_request() {
+    let (l, mut app) = Lookups::new().await;
+    l.silence(true, true);
+    let older = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    assert!(ask(&older).now_or_never().is_none());
+    let begun = app.begin_identity_lookup(&l.bob, true).await.unwrap();
+    assert!(begun.ask != older.ask);
+    // A caller that doesn't refresh shares the newer one.
+    let same = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    assert!(same.ask == begun.ask);
+
+    l.silence(false, true);
+    let older = app.continue_identity_lookup(ask(&older).await).await;
+    let older = older.unwrap();
+    assert!(ask(&older).now_or_never().is_none());
+    let begun = homeserver_half(&mut app, &l.bob, true).await;
+    assert!(begun.ask != older.ask);
+    l.silence(false, false);
+    for lookup in [older, begun] {
+        let found = take_answer(&mut app, ask(&lookup).await).await;
+        assert_eq!(found.dispatch_copy, DispatchCopy::Read);
+    }
+    assert_eq!((l.homeserver_reads(), l.dispatch_reads()), (2, 2));
+}
+
+/// The own `identity.json` has checks of its own: an answer that brings it is refused, as the
+/// lookup is.
+#[tokio::test]
+async fn test_peer_lookups_own_identity_is_refused() {
+    let (l, mut app) = Lookups::new().await;
+    let own = l.pair().alice.identity().public();
+    let usage = |refused: crate::app::AppError| {
+        assert!(
+            matches!(
+                refused,
+                crate::app::AppError::Refused(crate::app::Refusal::Usage(_))
+            ),
+            "{refused:?}"
+        );
+    };
+    usage(app.begin_identity_lookup(&own, false).await.unwrap_err());
+    let answer = app.ask_identity(&own).ask().await;
+    usage(app.continue_identity_lookup(answer).await.unwrap_err());
+}
+
+/// The Homeserver's answer the app got before it was closed isn't taken either.
+#[tokio::test]
+async fn test_peer_lookups_homeserver_answer_of_an_earlier_load_is_not_taken() {
+    let (l, mut app) = Lookups::new().await;
+    let begun = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    let answer = ask(&begun).await;
+    drop(app);
+    let mut app = l.load().await;
+    let anew = app.continue_identity_lookup(answer).await.unwrap();
+    assert!(anew.identity.is_none());
+    let anew = app
+        .continue_identity_lookup(ask(&anew).await)
+        .await
+        .unwrap();
+    assert_eq!(copy_of(&anew).homeserver, HomeserverCopy::Read);
+    assert_eq!(l.homeserver_reads(), 2);
+}

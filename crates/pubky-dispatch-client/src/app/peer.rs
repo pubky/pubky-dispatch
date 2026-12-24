@@ -27,7 +27,7 @@ use std::future::Future;
 use std::ops::Bound;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::task::Poll;
 
 use futures_util::future::{Either, Shared, WeakShared, poll_fn, select};
@@ -38,7 +38,7 @@ use futures_util::{FutureExt, StreamExt};
 use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::IdentityDoc;
 
-use super::directory::DispatchAnswer;
+use super::directory::{DispatchAnswer, HomeserverCopy};
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
 use super::{
@@ -63,6 +63,9 @@ pub const PEERS_ASKED_AT_ONCE: usize = 32;
 #[derive(Clone)]
 pub struct PeerAsk {
     read: SharedRead,
+    /// What the lookup this ask was handed out for found at the Homeserver: others that share
+    /// the request may have found something else.
+    pub(super) homeserver: HomeserverCopy,
 }
 
 impl std::fmt::Debug for PeerAsk {
@@ -73,12 +76,18 @@ impl std::fmt::Debug for PeerAsk {
 }
 
 impl PeerAsk {
+    fn new(read: SharedRead) -> Self {
+        let homeserver = HomeserverCopy::Held;
+        Self { read, homeserver }
+    }
+
     /// Make the request, which takes as long as the host's reader allows. Two asks for the
     /// same make it once, and both get its answer.
     pub async fn ask(self) -> PeerAnswer {
         let read = self.read.clone().await;
         PeerAnswer {
             read,
+            homeserver: self.homeserver,
             _open: self.read,
         }
     }
@@ -86,9 +95,11 @@ impl PeerAsk {
     /// The answer if it has come: this neither makes the request nor waits.
     #[must_use]
     pub fn answered(&self) -> Option<PeerAnswer> {
-        let read = self.read.peek()?.clone();
-        let _open = self.read.clone();
-        Some(PeerAnswer { read, _open })
+        Some(PeerAnswer {
+            read: self.read.peek()?.clone(),
+            homeserver: self.homeserver,
+            _open: self.read.clone(),
+        })
     }
 }
 
@@ -107,6 +118,8 @@ impl Eq for PeerAsk {}
 /// there, a file as it was served, or that it couldn't be read.
 pub struct PeerAnswer {
     pub(super) read: PeerRead,
+    /// As in the [`PeerAsk`].
+    pub(super) homeserver: HomeserverCopy,
     /// Keeps the request known to the app until the answer is taken.
     _open: SharedRead,
 }
@@ -174,6 +187,8 @@ struct OpenAsk {
     read: WeakShared<BoxFuture<'static, PeerRead>>,
     /// When the app first gave it out, app clock.
     began_ms: u64,
+    /// When it was first polled, app clock: nothing is asked before.
+    polled_ms: Arc<OnceLock<u64>>,
 }
 
 /// One read of a file on a counterparty's Homeserver ([`App::ask_file`]), as served: nothing
@@ -197,6 +212,8 @@ pub(super) struct IdentityRead {
     pub(super) began_ms: u64,
     /// `None` when it couldn't be read or there is none.
     pub(super) copy: Option<IdentityDoc>,
+    /// The app value that asked.
+    pub(super) load: Weak<()>,
 }
 
 /// A counterparty the app needs something of ([`App::work_due`]).
@@ -572,15 +589,23 @@ impl App {
         Some(kept.page)
     }
 
-    /// The request for `asked` of `pubky` under way, with when the app gave it out. One that
-    /// has its answer, or began over 10 minutes ago, isn't: what it brings may be too old
-    /// (Dispatch spec 4.3).
+    /// The request for `asked` of `pubky` under way, with when it was made: now for one that
+    /// nobody polled yet. One that has its answer, or was given out over 10 minutes ago, isn't
+    /// under way: what it brings may be too old (Dispatch spec 4.3).
     pub(super) fn open_ask(&self, pubky: &[u8; 32], asked: &Asked) -> Option<(PeerAsk, u64)> {
         let open = self.peer_requests.open.get(&(*pubky, asked.clone()))?;
         let read = open.read.upgrade()?;
         let age = self.now().checked_sub(open.began_ms)?;
         let under_way = read.peek().is_none() && age < identity::DOC_CACHE_MS;
-        under_way.then_some((PeerAsk { read }, open.began_ms))
+        let made_ms = open.polled_ms.get().copied();
+        under_way.then(|| (PeerAsk::new(read), made_ms.unwrap_or_else(|| self.now())))
+    }
+
+    /// Share no request for `pubky`'s `identity.json` that began before now, at its Homeserver
+    /// or its Dispatch, with a later ask. Those who hold one still get its answer.
+    pub(super) fn ask_identity_anew(&mut self, pubky: &[u8; 32]) {
+        let open = &mut self.peer_requests.open;
+        open.retain(|(of, asked), _| of != pubky || matches!(asked, Asked::File(_)));
     }
 
     /// The request for `asked` of `pubky`: the one under way, or else `request`, a new one.
@@ -595,6 +620,12 @@ impl App {
             return ask;
         }
         let began_ms = self.now();
+        let polled_ms = Arc::new(OnceLock::new());
+        let (clock, polled) = (Arc::clone(&self.env.clock), Arc::clone(&polled_ms));
+        let request: BoxFuture<'static, PeerRead> = Box::pin(async move {
+            polled.get_or_init(|| clock.now_ms());
+            request.await
+        });
         let read = request.shared();
         let open = &mut self.peer_requests.open;
         open.retain(|_, ask| ask.read.upgrade().is_some());
@@ -602,16 +633,18 @@ impl App {
             let ask = OpenAsk {
                 read: weak,
                 began_ms,
+                polled_ms,
             };
             open.insert((*pubky, asked), ask);
         }
-        PeerAsk { read }
+        PeerAsk::new(read)
     }
 
     /// The read of `pubky`'s `identity.json` from its Homeserver.
     pub(super) fn ask_identity(&mut self, pubky: &[u8; 32]) -> PeerAsk {
         let homeserver = Arc::clone(&self.env.homeserver);
         let clock = Arc::clone(&self.env.clock);
+        let load = Arc::downgrade(&self.peer_requests.load);
         let of = *pubky;
         let request = async move {
             let began_ms = clock.now_ms();
@@ -620,6 +653,7 @@ impl App {
                 pubky: of,
                 began_ms,
                 copy: read.ok().flatten(),
+                load,
             }))
         };
         self.share_ask(pubky, Asked::Identity, Box::pin(request))
