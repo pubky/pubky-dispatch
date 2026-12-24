@@ -40,9 +40,11 @@ mod page_reader;
 use evidence::{FollowedWrite, Historical, Placement, position};
 pub(super) use page_reader::PageReader;
 pub(super) mod previous;
+mod rows;
 
 pub use collection::{Collection, PolicyFamily, RecordTarget};
 pub use inventory::CurrentCollection;
+pub use rows::{RecordRow, RecordRows};
 
 use pubky_dispatch_core::Error as CoreError;
 use pubky_dispatch_core::chain::{ChainEnvelope, SignedHead, TransitionProof};
@@ -1662,23 +1664,10 @@ impl App {
     ///
     /// A store failure.
     pub async fn records_of(&self, collection: &str) -> Result<Vec<SharedRecord>, AppError> {
-        let reader = self.reader();
-        let index = collection_prefix(&self.collection_id(collection));
-        let rows = reader.scan::<bool>(&index).await?;
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
+        let mut rows = self.record_rows(collection).await?;
         let mut out = Vec::new();
-        for (rest, live_permanent) in rows {
-            let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
-            let held = reader
-                .get::<HeldRecord>(&record_key_of(&key))
-                .await?
-                .ok_or_else(store_corrupt)?;
-            held.check_index(collection, live_permanent)?;
-            if let Some(held) = self.check_held(&key, Some(held), None)? {
-                out.push(held.shared(&key, self.is_divergent(&key).await?));
-            }
+        while let Some(row) = rows.next().await? {
+            out.extend(row.open().await?);
         }
         Ok(out)
     }

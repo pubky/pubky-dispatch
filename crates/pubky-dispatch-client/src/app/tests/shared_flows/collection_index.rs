@@ -1,10 +1,10 @@
-//! The index of the held records by their collection (`recc/`): what it saves a read, and
-//! that it never differs from the records.
+//! The index of the held records by their collection (`recc/`): what it saves a read, that
+//! it never differs from the records, and the pass over a collection's rows it gives.
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use super::*;
-use crate::app::records::{HeldRecord, collection_prefix, previous, record_key_of};
+use crate::app::records::{HeldRecord, SharedRecord, collection_prefix, previous, record_key_of};
 use crate::app::state::SCAN_PAGE;
 use crate::app::uploaded::divergent_key;
 use crate::error::StoreError;
@@ -205,6 +205,137 @@ async fn test_collection_index_row_without_its_record_is_corrupt() {
     let refused = app.records_of(&read.name).await;
     assert!(matches!(refused, Err(AppError::Store(StoreError::Corrupt))));
     assert_eq!(keys_of(&app, &other).await, foreign);
+}
+
+/// The key and hash of each row of `collection`, in order, opening those `wanted` names.
+async fn rows_of(
+    app: &App,
+    collection: &Collection,
+    wanted: &[[u8; 32]],
+) -> (Vec<([u8; 32], [u8; 32])>, Vec<SharedRecord>) {
+    let mut rows = app.record_rows(&collection.name).await.unwrap();
+    let (mut hashes, mut opened) = (Vec::new(), Vec::new());
+    while let Some(row) = rows.next().await.unwrap() {
+        hashes.push((row.key(), row.hash()));
+        if wanted.contains(&row.key()) {
+            opened.push(row.open().await.unwrap().unwrap());
+        }
+    }
+    assert!(rows.next().await.unwrap().is_none());
+    (hashes, opened)
+}
+
+#[tokio::test]
+async fn test_record_rows_open_to_the_records_of_the_collection() {
+    let s = Setup::new();
+    let (read, other) = (many(0), many(1));
+    let store = Arc::new(MemoryStore::new());
+    let mut app = wallet_on(&s, store, vec![read.clone(), other.clone()]).await;
+    let keys = fill(&mut app, &read, 3, 0).await;
+    fill(&mut app, &other, 1, 0).await;
+    let mut tx = app.tx().unwrap();
+    tx.put(&divergent_key(&keys[1]), &()).unwrap();
+    app.commit(tx).await.unwrap();
+    let (hashes, opened) = rows_of(&app, &read, &keys).await;
+    assert_eq!(hashes.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys);
+    assert_eq!(opened, app.records_of(&read.name).await.unwrap());
+    let divergent: Vec<_> = opened.iter().map(|record| record.divergent).collect();
+    assert_eq!(divergent, [false, true, false]);
+    let unknown = app
+        .record_rows("sample.unknown")
+        .await
+        .unwrap()
+        .next()
+        .await;
+    assert!(unknown.unwrap().is_none());
+    // One held under a policy no protocol registers any more is a row, and opens to nothing.
+    *s.protocol.collections.lock().unwrap() = Some(vec![other]);
+    let mut rows = app.record_rows(&read.name).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert!(row.open().await.unwrap().is_none());
+    assert!(app.records_of(&read.name).await.unwrap().is_empty());
+}
+
+/// A row is read once: opening it reads only whether the record is divergent, so the record
+/// opened is the one hashed. A row passed over isn't checked.
+#[tokio::test]
+async fn test_record_rows_read_each_row_once_and_check_only_those_opened() {
+    let s = Setup::new();
+    let store = Arc::new(Counting::default());
+    let mut app = wallet_on(&s, store.clone(), vec![items()]).await;
+    let keys = fill(&mut app, &items(), 3, 1024).await;
+    store.take();
+    rows_of(&app, &items(), &[]).await;
+    let passed = store.take();
+    assert_eq!((passed.scans, passed.gets), (1, 3));
+    rows_of(&app, &items(), &keys[1..]).await;
+    let opened = store.take();
+    assert_eq!((opened.scans, opened.gets), (1, 5));
+    assert_eq!(opened.bytes, passed.bytes);
+    let mut tx = app.tx().unwrap();
+    tx.put(&record_key_of(&keys[0]), &"damaged").unwrap();
+    app.commit(tx).await.unwrap();
+    assert_eq!(rows_of(&app, &items(), &keys[1..]).await.1.len(), 2);
+    let read = items();
+    let mut rows = app.record_rows(&read.name).await.unwrap();
+    let opened = rows.next().await.unwrap().unwrap().open().await;
+    assert!(matches!(opened, Err(AppError::Store(StoreError::Corrupt))));
+}
+
+/// The hash follows the stored value of the record and of its row in the index, and nothing
+/// else.
+#[tokio::test]
+async fn test_record_rows_hash_covers_the_record_and_its_index_row() {
+    let s = Setup::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut app = wallet_on(&s, store.clone(), vec![items()]).await;
+    let keys = fill(&mut app, &items(), 3, 0).await;
+    let (first, _) = rows_of(&app, &items(), &[]).await;
+    assert_ne!(first[0].1, first[1].1);
+    let id = app.app_id();
+    drop(app);
+    let mut app = load_on(&s, store, id).await;
+    let mut tx = app.tx().unwrap();
+    tx.put(&divergent_key(&keys[2]), &()).unwrap();
+    app.commit(tx).await.unwrap();
+    assert_eq!(rows_of(&app, &items(), &keys).await.0, first);
+    // The flag of the index row alone.
+    let mut tx = app.tx().unwrap();
+    tx.put(&row_of(&app, &items(), &keys[0]), &true).unwrap();
+    app.commit(tx).await.unwrap();
+    let (flagged, _) = rows_of(&app, &items(), &[]).await;
+    assert_ne!(flagged[0].1, first[0].1);
+    assert_eq!(flagged[1..], first[1..]);
+    // One member of the record alone: whether the service still holds it.
+    let row = record_key_of(&keys[1]);
+    let mut held: serde_json::Value = app.reader().get(&row).await.unwrap().unwrap();
+    held["gone"] = true.into();
+    let mut tx = app.tx().unwrap();
+    tx.put(&row, &held).unwrap();
+    app.commit(tx).await.unwrap();
+    let (changed, _) = rows_of(&app, &items(), &[]).await;
+    assert_ne!(changed[1].1, first[1].1);
+    assert_eq!((changed[0], changed[2]), (flagged[0], first[2]));
+}
+
+/// A record the store lacks stops the pass, also when the caller goes on: it is never
+/// passed over.
+#[tokio::test]
+async fn test_record_rows_never_pass_over_a_record_that_does_not_read() {
+    let s = Setup::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut app = wallet_on(&s, store, vec![items()]).await;
+    let keys = fill(&mut app, &items(), 3, 0).await;
+    let mut tx = app.tx().unwrap();
+    tx.delete(&record_key_of(&keys[1])).unwrap();
+    app.commit(tx).await.unwrap();
+    let read = items();
+    let mut rows = app.record_rows(&read.name).await.unwrap();
+    assert_eq!(rows.next().await.unwrap().unwrap().key(), keys[0]);
+    for _ in 0..2 {
+        let missing = rows.next().await;
+        assert!(matches!(missing, Err(AppError::Store(StoreError::Corrupt))));
+    }
 }
 
 #[tokio::test]

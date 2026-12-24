@@ -6,7 +6,7 @@ use pubky_dispatch_core::message::MessagePlaintext;
 use serde_json::Map;
 
 use super::*;
-use crate::app::{AppBackup, LeaveMode, OutgoingMessage, ReplyGrantOnRelease};
+use crate::app::{AppBackup, AppError, LeaveMode, OutgoingMessage, ReplyGrantOnRelease};
 
 fn assert_send<T: Send>(_: &T) {}
 
@@ -34,6 +34,13 @@ fn futures_are_send(
     assert_send(&app.forget_processed("sample", [0; 32], "", &[]));
     assert_send(&app.flush_outbox());
     assert_send(&app.listing_owed());
+    assert_send(&async {
+        let mut rows = app.record_rows("sample.items").await?;
+        while let Some(row) = rows.next().await? {
+            row.open().await?;
+        }
+        Ok::<_, AppError>(())
+    });
     assert_send(&app.send(OutgoingMessage::new([0; 32], "sample.note", Map::new())));
     assert_send(&app.queue_stored(plaintext));
     assert_send(&app.hold_queued(&[0; 32]));
