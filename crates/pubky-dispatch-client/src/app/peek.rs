@@ -157,7 +157,7 @@ impl App {
                 };
                 let page = client.feed(query).await?;
                 report.chain_verified =
-                    report.chain_verified && chain.feed_page(&page, now, multi).is_ok();
+                    report.chain_verified && chain.feed_page(&page, after, now, multi).is_ok();
                 self.display_entries(&page, cursor, &mut report).await?;
                 if !page.more || page.scanned_through <= after {
                     break;

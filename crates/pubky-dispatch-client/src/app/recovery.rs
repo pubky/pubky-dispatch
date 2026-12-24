@@ -1036,7 +1036,7 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return fallback();
         };
-        let checked = match chain.feed_page(&page, now, multi) {
+        let checked = match chain.feed_page(&page, 0, now, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),

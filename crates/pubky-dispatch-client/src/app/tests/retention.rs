@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::app::OpBatch;
-use crate::testing::Retention;
+use crate::testing::{Fault, Retention};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -19,7 +19,8 @@ fn retention(behind: u64) -> Option<Retention> {
 
 /// An app of the account that may change its lists, so it can write chain items.
 async fn writer(w: &World, name: &str) -> App {
-    let spec = sample_app(&["sample-a"]).with_permissions(&[Permission::ListsManage]);
+    let permissions = [Permission::ClaimsRead, Permission::ListsManage];
+    let spec = sample_app(&["sample-a"]).with_permissions(&permissions);
     let request = w.signer.approve(&app_keys(name), &spec).unwrap();
     App::join(w.env(), w.protocol.clone(), World::config(), request)
         .await
@@ -94,6 +95,113 @@ async fn test_retention_a_cursor_holds_stubs_back_for_30_days() {
     phone.receive(None).await.unwrap();
     assert!(phone.reconcile_mode());
     assert!(!wallet.reconcile_mode());
+}
+
+#[tokio::test]
+async fn test_retention_a_retried_batch_is_no_evidence_against_the_service() {
+    // The phone's write is applied, its answer lost. 29 days on it asks for the answer again,
+    // gets the proof of then, and is offline for its feed. Two days later the service, at
+    // its default settings, has let go of the write with 1,000 other items, all of them 30
+    // days old: the phone goes on past the gap, with no alarm.
+    let w = World::new();
+    w.dispatch.set_retention(Some(Retention::default()));
+    let mut wallet = writer(&w, "wallet").await;
+    let mut phone = writer(&w, "phone").await;
+    read_a_note(&w, &mut [&mut wallet, &mut phone]).await;
+    phone.receive(None).await.unwrap();
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    let deny = OpBatch::new().op(OpKind::DenyPut { pubky: [0xaa; 32] });
+    assert!(phone.submit_batch(deny).await.is_err());
+    let written = w.dispatch.seq();
+    for n in 0..150u8 {
+        let batch = (0..8).fold(OpBatch::new(), |batch, m| {
+            let pubky = [[n; 16], [m; 16]].concat().try_into().unwrap();
+            batch.op(OpKind::DenyPut { pubky })
+        });
+        wallet.submit_batch(batch).await.unwrap();
+    }
+    w.clock.advance_ms(29 * DAY);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 1,
+    });
+    assert!(phone.receive(None).await.is_err());
+    w.clock.advance_ms(2 * DAY);
+    write(&mut wallet, 1).await;
+    assert!(
+        w.dispatch.retained().1 >= written,
+        "the write wasn't dropped"
+    );
+    phone.receive(None).await.unwrap();
+    assert_eq!(phone.alarm(), None);
+    assert!(phone.reconcile_mode());
+}
+
+#[tokio::test]
+async fn test_retention_a_recent_write_behind_a_checkpoint_at_the_head_is_no_rollback() {
+    // More than 30 days behind, the phone writes, and the Dispatch then signs its checkpoint
+    // at the head: it drops the old stubs, and shows the phone's recent one behind the
+    // checkpoint.
+    let w = World::new();
+    w.dispatch.set_retention(Some(Retention {
+        checkpoint_behind: 3,
+        at_head: true,
+        ..Retention::default()
+    }));
+    let mut wallet = writer(&w, "wallet").await;
+    let mut phone = writer(&w, "phone").await;
+    read_a_note(&w, &mut [&mut wallet, &mut phone]).await;
+    phone.receive(None).await.unwrap();
+    write(&mut wallet, 1).await;
+    let old = w.dispatch.seq();
+    w.clock.advance_ms(31 * DAY);
+    write(&mut phone, 1).await;
+    let recent = w.dispatch.seq();
+    write(&mut wallet, 5).await;
+    let (checkpoint, dropped) = w.dispatch.retained();
+    assert!(checkpoint.unwrap().seq >= recent);
+    assert_eq!(dropped, old);
+    phone.receive(None).await.unwrap();
+    assert_eq!(phone.alarm(), None);
+    assert!(phone.reconcile_mode());
+}
+
+#[tokio::test]
+async fn test_retention_a_dropped_item_a_head_names_is_a_rollback_once_known_to_be_recent() {
+    // More than 30 days behind, the phone reads claims, whose answers carry the head, but
+    // not its feed. The Dispatch then drops everything it can, that head's item with it. An
+    // earlier answer, a day before the item, tells the phone the item is recent: a rollback.
+    // Without one the item may be 30 days old, for all the phone knows, and gone honestly.
+    for answered_before in [true, false] {
+        let w = World::new();
+        w.dispatch.set_retention(retention(3));
+        let mut wallet = writer(&w, "wallet").await;
+        let mut phone = writer(&w, "phone").await;
+        read_a_note(&w, &mut [&mut wallet, &mut phone]).await;
+        phone.receive(None).await.unwrap();
+        write(&mut wallet, 1).await;
+        w.clock.advance_ms(31 * DAY);
+        if answered_before {
+            phone.read_claims(&[[7; 32]]).await.unwrap();
+        }
+        w.clock.advance_ms(DAY);
+        write(&mut wallet, 1).await;
+        let recent = w.dispatch.seq();
+        phone.read_claims(&[[7; 32]]).await.unwrap();
+        w.dispatch.set_retention(Some(Retention {
+            checkpoint_behind: 1,
+            cursor_hold_ms: 0,
+            ..Retention::default()
+        }));
+        write(&mut wallet, 3).await;
+        assert!(w.dispatch.retained().1 >= recent, "the item stayed");
+        let read = phone.receive(None).await;
+        assert_eq!(read.is_err(), answered_before, "{:?}", phone.alarm());
+        assert_eq!(phone.alarm().is_some(), answered_before);
+        assert_eq!(phone.chain_gap(), !answered_before);
+    }
 }
 
 #[tokio::test]

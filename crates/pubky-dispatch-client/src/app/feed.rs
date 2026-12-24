@@ -1086,7 +1086,7 @@ impl App {
             return Err(Refusal::NotNow("the app isn't registered".into()).into());
         };
         let restore_at_read = chain.restore;
-        let checked = match chain.feed_page(&page, now, multi) {
+        let checked = match chain.feed_page(&page, after, now, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),

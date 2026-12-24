@@ -1533,10 +1533,8 @@ impl App {
                 (view, 0)
             }
         };
-        view.observe_head(head)?;
-        if let Some(time) = self.client.last_server_time() {
-            view.note_held(head.seq, time);
-        }
+        let proofs = first.map_or(&[][..], std::slice::from_ref);
+        view.observe_answer(head, proofs, self.client.last_server_time())?;
         view.write_all(tx)?;
         self.state.chain = Some(view);
         self.state.cursor = Cursor {
@@ -5944,19 +5942,14 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return Ok(());
         };
-        chain.observe_head(head).map_err(|error| match error {
-            AppError::Alarm(alarm) => alarm,
-            other => Alarm::Rollback {
-                reason: other.to_string(),
-            },
-        })?;
-        if let Some(time) = time {
-            chain.note_held(head.seq, time);
-            for proof in proofs {
-                chain.note_held(proof.envelope().seq, time);
-            }
-        }
-        Ok(())
+        chain
+            .observe_answer(head, proofs, time)
+            .map_err(|error| match error {
+                AppError::Alarm(alarm) => alarm,
+                other => Alarm::Rollback {
+                    reason: other.to_string(),
+                },
+            })
     }
 
     /// The batch's operations, signed for the generation the app follows, with the
