@@ -1,5 +1,5 @@
 //! The index of the held records by their collection (`recc/`): what it saves a read, and
-//! that it never differs from the records.
+//! that it never differs from the records. Also the list of those needing care (`rcare/`).
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -485,7 +485,7 @@ async fn test_collection_index_follows_an_ordinary_and_a_permanent_policy() {
     for (record, expected) in [(deleted, false), (live, true)] {
         let held: HeldRecord = serde_json::from_value(record).unwrap();
         let mut tx = app.tx().unwrap();
-        app.put_held(&mut tx, &second, &held).unwrap();
+        app.put_held(&mut tx, &second, &held).await.unwrap();
         app.commit(tx).await.unwrap();
         assert_eq!(
             live_permanent(&app, &permanent, &second).await,
@@ -502,4 +502,247 @@ async fn test_collection_index_follows_an_ordinary_and_a_permanent_policy() {
     s.w.dispatch.drop_record(&second).unwrap();
     app.list_collection(&permanent).await.unwrap_err();
     assert!(matches!(app.alarm(), Some(Alarm::Rollback { .. })));
+}
+
+/// The records of `collection` that need care, after a check that the list is what the
+/// records held call for: each one that needs care is on it.
+pub(in crate::app::tests) async fn needing_care(
+    app: &App,
+    collection: &Collection,
+) -> Vec<[u8; 32]> {
+    let listed = app.records_needing_care(&collection.name).await.unwrap();
+    for record in app.records_of(&collection.name).await.unwrap() {
+        let needs = matches!(record.content, RecordContent::Unreadable(_))
+            || !record.authenticated
+            || record.flagged
+            || record.not_taken
+            || record.different_write_at_held_version
+            || record.divergent;
+        assert!(!needs || listed.contains(&record), "{record:?}");
+    }
+    listed.into_iter().map(|record| record.key).collect()
+}
+
+#[tokio::test]
+async fn test_records_needing_care_reads_no_other_record() {
+    let s = Setup::new();
+    let store = Arc::new(Counting::default());
+    let (read, other) = (many(0), many(1));
+    let mut app = wallet_on(&s, store.clone(), vec![read.clone(), other.clone()]).await;
+    let mut alone = None;
+    for count in [1, 20] {
+        fill(&mut app, &read, count, 1024).await;
+        store.take();
+        assert!(
+            app.records_needing_care(&read.name)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let reads = store.take();
+        assert_eq!((reads.gets, reads.scans, reads.bytes), (1, 0, 0));
+    }
+    let keys = fill(&mut app, &read, 20, 1024).await;
+    let others = fill(&mut app, &other, 2, 1024).await;
+    let mut tx = app.tx().unwrap();
+    for key in [&keys[3], &others[0], &others[1]] {
+        app.note_divergent(key, true, &mut tx).await.unwrap();
+        // Once listed, a record counts once.
+        app.note_divergent(key, true, &mut tx).await.unwrap();
+    }
+    app.commit(tx).await.unwrap();
+    for count in [20, 40] {
+        fill(&mut app, &many(1), count, 1024).await;
+        store.take();
+        let listed = app.records_needing_care(&read.name).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].key == keys[3] && listed[0].divergent);
+        let reads = store.take();
+        assert_eq!(*alone.get_or_insert(reads), reads);
+    }
+    assert!(needing_care(&app, &read).await == [keys[3]]);
+    assert!(
+        app.records_needing_care("sample.unknown")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn test_records_needing_care_rejects_bad_rows() {
+    for bad in ["count", "zero", "row", "record", "collection"] {
+        let s = Setup::new();
+        let (read, other) = (many(0), many(1));
+        let mut app = wallet_on(&s, s.w.store.clone(), vec![read.clone(), other.clone()]).await;
+        let keys = fill(&mut app, &read, 2, 0).await;
+        let foreign = fill(&mut app, &other, 1, 0).await;
+        let mut tx = app.tx().unwrap();
+        app.note_divergent(&keys[0], true, &mut tx).await.unwrap();
+        app.commit(tx).await.unwrap();
+        assert_eq!(needing_care(&app, &read).await, [keys[0]]);
+        let list = format!(
+            "rcare/{}",
+            pubky_dispatch_core::enc::b64(&app.collection_id(&read.name))
+        );
+        let row = |key: &[u8; 32]| format!("{list}/{}", pubky_dispatch_core::enc::b64(key));
+        let mut tx = app.tx().unwrap();
+        match bad {
+            "count" => tx.put(&list, &2_u64).unwrap(),
+            "zero" => {
+                tx.delete(&row(&keys[0])).unwrap();
+                tx.put(&list, &0_u64).unwrap();
+            }
+            "row" => tx.delete(&row(&keys[0])).unwrap(),
+            "record" => tx.delete(&record_key_of(&keys[0])).unwrap(),
+            _ => {
+                tx.delete(&row(&keys[0])).unwrap();
+                tx.put(&row(&foreign[0]), &()).unwrap();
+            }
+        }
+        app.commit(tx).await.unwrap();
+        let refused = app.records_needing_care(&read.name).await;
+        assert!(
+            matches!(refused, Err(AppError::Store(StoreError::Corrupt))),
+            "{bad}: {refused:?}"
+        );
+    }
+}
+
+/// A put-back whose delete has a live successor takes the successor from the record's view.
+/// The record had divergent uploads as far as the app knew (`before`), and the view shows it
+/// so or not (`shown`): the record's flag, its event and the list go by the view.
+async fn put_back_takes_a_live_successor(before: bool, shown: bool) {
+    let (s, mut writer, mut reader, target) = Box::pin(delete_scoped_record()).await;
+    Box::pin(observe_deletion(
+        &s,
+        &mut writer,
+        &mut reader,
+        &target,
+        true,
+    ))
+    .await;
+    let hold = reader.state.put_backs.values().next().unwrap().clone();
+    let key = hold.observation.key;
+    if before {
+        let mut tx = reader.tx().unwrap();
+        reader.note_divergent(&key, true, &mut tx).await.unwrap();
+        reader.commit(tx).await.unwrap();
+    }
+    reader.take_events();
+    let mut third = join_scoped(&s, "desktop", &["sample-a", "sample-c"]).await;
+    third.read_record_fresh(&target).await.unwrap();
+    third
+        .put_record(&target, &value(&["original"]), vec![])
+        .await
+        .unwrap();
+    if shown {
+        s.w.dispatch
+            .make_divergent(writer.app_id(), key, [2; 32])
+            .unwrap();
+    }
+    Box::pin(reader.try_put_back(hold)).await.unwrap();
+    let held = reader.shared_record(&key).await.unwrap().unwrap();
+    assert!(held.content.value().is_some(), "{held:?}");
+    let listed = needing_care(&reader, &target.collection).await;
+    assert_eq!(held.divergent, shown);
+    assert_eq!(listed, if shown { vec![key] } else { vec![] });
+    let told = reader
+        .take_events()
+        .iter()
+        .filter(|event| matches!(event, AppEvent::RecordDivergent { key: k, .. } if *k == key))
+        .count();
+    assert_eq!(told, usize::from(shown && !before));
+}
+
+#[tokio::test]
+async fn test_records_needing_care_leave_with_the_mark_a_put_back_view_ends() {
+    Box::pin(put_back_takes_a_live_successor(true, false)).await;
+    Box::pin(put_back_takes_a_live_successor(false, false)).await;
+}
+
+#[tokio::test]
+async fn test_records_needing_care_take_the_mark_a_put_back_view_shows() {
+    Box::pin(put_back_takes_a_live_successor(false, true)).await;
+    Box::pin(put_back_takes_a_live_successor(true, true)).await;
+}
+
+/// A record whose key arrives late needs care until the write that opens is observed, also
+/// across a load, a restore in place and one from a backup.
+#[tokio::test]
+async fn test_records_needing_care_unreadable_until_its_key_arrives() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let key = record_at_a_new_epoch(&s, &mut wallet, &mut phone).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(needing_care(&wallet, &items()).await, [key]);
+    let backup = wallet.backup().await.unwrap();
+    let id = wallet.app_id();
+    drop(wallet);
+    let wallet = load_on(&s, s.w.store.clone(), id).await;
+    assert_eq!(needing_care(&wallet, &items()).await, [key]);
+    drop(wallet);
+    for env in [s.env_on(Arc::new(MemoryStore::new())), s.env()] {
+        let mut wallet = Box::pin(App::restore(
+            env,
+            s.protocol.clone(),
+            World::config(),
+            &backup,
+        ))
+        .await
+        .unwrap();
+        // The records are listed again, and the list with them.
+        assert!(wallet.listing_owed().await.unwrap());
+        assert!(needing_care(&wallet, &items()).await.is_empty());
+        wallet.list_collection(&items()).await.unwrap();
+        assert_eq!(needing_care(&wallet, &items()).await, [key]);
+        // The restored app registers a receive key of its own, then its part arrives.
+        wallet.receive(None).await.unwrap();
+        store_parts_for(&s, &wallet.cert().clone());
+        wallet.receive(None).await.unwrap();
+        let held = wallet.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), ["a"]);
+        assert!(needing_care(&wallet, &items()).await.is_empty());
+    }
+}
+
+/// A record whose latest write was refused needs care until a write is taken over it, a
+/// delete included.
+#[tokio::test]
+async fn test_records_needing_care_followed_write_until_one_is_taken() {
+    for deleted in [false, true] {
+        let s = Setup::new();
+        let mut wallet = s.join("wallet").await;
+        let mut phone = s.join("phone").await;
+        let target = s.target("n1");
+        let key = wallet.record_key(&target).unwrap();
+        wallet
+            .put_record(&target, &value(&["a", "b"]), vec![])
+            .await
+            .unwrap();
+        phone.receive(None).await.unwrap();
+        assert!(needing_care(&phone, &items()).await.is_empty());
+        // The wallet drops an item the phone has seen.
+        wallet
+            .put_record(&target, &value(&["a"]), vec![])
+            .await
+            .unwrap();
+        phone.receive(None).await.unwrap();
+        assert!(phone.shared_record(&key).await.unwrap().unwrap().flagged);
+        assert_eq!(needing_care(&phone, &items()).await, [key]);
+        if deleted {
+            wallet.delete_record(&target, vec![]).await.unwrap();
+        } else {
+            wallet
+                .put_record(&target, &value(&["a", "b", "c"]), vec![])
+                .await
+                .unwrap();
+        }
+        phone.receive(None).await.unwrap();
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(held.content == RecordContent::Deleted, deleted);
+        assert!(!held.flagged);
+        assert!(needing_care(&phone, &items()).await.is_empty());
+    }
 }

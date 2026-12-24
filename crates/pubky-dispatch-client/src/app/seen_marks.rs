@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, BinaryHeap};
 
-use pubky_dispatch_core::enc::{serde_b64, unb64_array};
+use pubky_dispatch_core::enc::{serde_b64, serde_text, unb64_array};
 use serde::{Deserialize, Serialize};
 
 use super::AppError;
@@ -42,27 +42,20 @@ pub(crate) struct Installed {
     pub(crate) incomplete: bool,
 }
 
-/// The bytes base64 without padding takes for `n` bytes.
-fn b64_len(n: usize) -> u64 {
-    let n = u64::try_from(n).unwrap_or(u64::MAX);
-    n.saturating_mul(4).saturating_add(2) / 3
-}
-
-/// What a mark's stored value takes besides its base64: the store's own encoding of an empty
-/// mark.
+/// What a mark's stored value takes besides the mark: the store's own encoding of an empty
+/// one.
 fn mark_overhead() -> Result<u64, AppError> {
     let empty = encode(&SeenMark { mark: Vec::new() })?;
     Ok(u64::try_from(empty.len()).unwrap_or(u64::MAX))
 }
 
-/// The bytes a mark of `mark_len` bytes takes in a commit to `ns`: namespace, key and value,
-/// without encoding it.
-fn written_len(ns: &str, overhead: u64, mark_len: usize) -> u64 {
+/// The bytes `mark` takes in a commit to `ns`: namespace, key and value, without encoding it.
+fn written_len(ns: &str, overhead: u64, mark: &[u8]) -> u64 {
     let len = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     len(ns.len())
         .saturating_add(len(SEEN_PREFIX.len()).saturating_add(43))
         .saturating_add(overhead)
-        .saturating_add(b64_len(mark_len))
+        .saturating_add(len(serde_text::stored_len(mark)))
 }
 
 /// The most room a restore's one commit has in `ns`, for the marks and what goes before
@@ -138,7 +131,7 @@ pub(crate) async fn carry_within(
                 .and_then(|rest| unb64_array::<32>(rest).ok());
             match (key, decode::<SeenMark>(&bytes)) {
                 (Some(key), Ok(mark)) if mark.mark.len() <= MAX_SEEN_MARK_BYTES => {
-                    let size = written_len(&ns, overhead, mark.mark.len());
+                    let size = written_len(&ns, overhead, &mark.mark);
                     total = total.saturating_add(size);
                     held.push(Candidate {
                         size,
@@ -195,7 +188,7 @@ pub(crate) fn write(
     let overhead = mark_overhead()?;
     let mut order: Vec<(&CarriedMark, u64)> = marks
         .iter()
-        .map(|mark| (mark, written_len(ns, overhead, mark.mark.mark.len())))
+        .map(|mark| (mark, written_len(ns, overhead, &mark.mark.mark)))
         .collect();
     // Left out first: the largest, then the lowest key.
     order.sort_by(|a, b| {
@@ -231,13 +224,17 @@ mod tests {
     fn test_seen_marks_written_len_is_the_encoded_size() {
         let overhead = mark_overhead().unwrap();
         for n in [0, 1, 2, 3, 4, 100, 60_000, MAX_SEEN_MARK_BYTES] {
-            let stored = encode(&SeenMark { mark: vec![7; n] }).unwrap();
-            let key = records::seen_key(&[1; 32]);
-            assert_eq!(
-                written_len("client/app", overhead, n),
-                ("client/app".len() + key.len() + stored.len()) as u64,
-                "{n}"
-            );
+            for byte in [7, b'a', b'"'] {
+                let mark = vec![byte; n];
+                let written = written_len("client/app", overhead, &mark);
+                let stored = encode(&SeenMark { mark }).unwrap();
+                let key = records::seen_key(&[1; 32]);
+                assert_eq!(
+                    written,
+                    ("client/app".len() + key.len() + stored.len()) as u64,
+                    "{n} of {byte}"
+                );
+            }
         }
     }
 }
