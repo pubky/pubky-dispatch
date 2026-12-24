@@ -1086,20 +1086,17 @@ impl App {
         budget: Option<&super::CallBudget>,
         admission_declined: &mut BTreeSet<u64>,
     ) -> Result<Option<PageEnd>, AppError> {
-        let now = self.now();
         let multi = self.state.device.multi_device;
         let Some(chain) = self.state.chain.as_mut() else {
             return Err(Refusal::NotNow("the app isn't registered".into()).into());
         };
-        let restore_at_read = chain.restore;
-        let checked = match chain.feed_page(&page, after, now, multi) {
+        // A restore or a registration the app has moved no cursor since.
+        let fresh = chain.restore.is_some() && self.state.cursor.at_service == 0;
+        let checked = match chain.feed_page(&page, after, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),
         };
-        if restore_at_read == Some(super::state::RestorePending::Read) {
-            chain.restore = None;
-        }
         // Two signed pages that contradict each other at a `seq` tell two histories: a
         // rollback or fork. Nothing of the page is kept but its service time, as of every
         // verified answer: the cursor and the observation stay as they were, the chain view
@@ -1113,12 +1110,6 @@ impl App {
                     ),
                 })
                 .await);
-        }
-        if let Some((verified_seq, checkpoint_seq)) = checked.gap {
-            self.events.push(AppEvent::ContinuityUnverified {
-                verified_seq,
-                checkpoint_seq,
-            });
         }
         let start = after;
         if page.scanned_through < start || (page.more && page.scanned_through == start) {
@@ -1136,23 +1127,27 @@ impl App {
         }
         // Continuity unverified starts reconcile mode anew: every protocol reconciles again,
         // whichever ended the mode before (Dispatch spec 12.4 step 2.4).
-        if checked.gap.is_some() {
+        if let Some((verified_seq, checkpoint_seq)) = checked.gap {
             read.tx.delete(key::RECONCILED)?;
+            read.tx.report(AppEvent::ContinuityUnverified {
+                verified_seq,
+                checkpoint_seq,
+            });
         }
         // Items behind a checkpoint never come: a listing is owed, made before any item of
         // the page. Only an app that has moved no cursor since a restore or a registration
         // can count one this read made before any item, begun at the checkpoint or later: it
         // holds no record from before that listing, where another may hold one whose delete
-        // never comes. The deny list's history has a gap, which the protocol is told after
-        // the listing, with the list read for it, before anything of the page too (Dispatch
-        // spec 8.3, 12.4).
+        // never comes. One that read no page of records covers nothing. The deny list's
+        // history has a gap, which the protocol is told after the listing, with the list read
+        // for it, before anything of the page too (Dispatch spec 8.3, 12.4).
         let relist = checked.gap.is_some_and(|(_, checkpoint_seq)| {
             let checkpoint = self.feed_order(self.state.cursor.generation, checkpoint_seq);
-            restore_at_read.is_none()
+            !fresh
                 || !self.listed_before_items
                 || self
                     .listed_since
-                    .is_some_and(|(g, seq)| self.feed_order(g, seq) < checkpoint)
+                    .is_none_or(|(g, seq)| self.feed_order(g, seq) < checkpoint)
         });
         if let Some(gap) = checked.gap
             && self.note_chain_gap(gap, relist, &mut read.tx).await?

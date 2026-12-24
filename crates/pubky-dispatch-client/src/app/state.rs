@@ -429,7 +429,7 @@ pub(crate) struct ChainRecord {
 pub(crate) enum RestorePending {
     /// No cursor move since the restore was confirmed yet.
     Cursor,
-    /// A cursor move was confirmed; the next page read starts after it.
+    /// A cursor move was confirmed; the feed isn't read to its end since.
     Read,
 }
 

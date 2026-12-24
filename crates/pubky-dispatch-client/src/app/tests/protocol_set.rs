@@ -1832,6 +1832,132 @@ async fn test_protocol_set_restore_lists_again_after_a_listing_from_before_a_che
 }
 
 #[tokio::test]
+async fn test_protocol_set_restore_that_reads_no_collection_checks_again_past_a_checkpoint() {
+    // The restored app's certificate reads none of its protocols' collections, so its
+    // listing read no page: the directory it checked was from before the checkpoint its first
+    // feed page then shows, behind which a renewal may lie. It is checked again.
+    let wide = |name: &'static str| Named {
+        collections: vec![crate::app::Collection::new(
+            &format!("{name}.wide"),
+            pubky_dispatch_core::ident::Policy::new(&format!("{name}_wide"), &[name]),
+        )],
+        ..named(name)
+    };
+    let p = Pair::with(wide("tasks"), wide("chat"));
+    let retention = crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    };
+    p.w.dispatch.set_retention(Some(retention));
+    let router = super::moves::Router::of(&p.w);
+    let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+    let backup = app.backup_layered().await.unwrap();
+    drop(app);
+    let old = p.w.dispatch.seq();
+    let other = p.w.other_app("other", &[Permission::ListsManage]);
+    for n in 1..6 {
+        let deny = OpKind::DenyPut { pubky: [n; 32] };
+        p.w.dispatch.app_op(&other, deny).unwrap();
+        p.w.clock
+            .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    }
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut app = App::restore(router.env(&p.w, store), p.set(), World::config(), &backup)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        p.w.dispatch.fail_next(Fault::Head {
+            path: "/directory".into(),
+            at: Some(old),
+            forked: false,
+        });
+    }
+    let before = router.log().len();
+    read(&mut app, 3).await;
+    assert!(app.chain_gap() && !app.listing_owed().await.unwrap());
+    let log = &router.log()[before..];
+    let feed = log.iter().position(|call| call.contains("/feed")).unwrap();
+    assert!(
+        log[feed..].iter().any(|call| call.contains("/directory")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_protocol_set_deny_gap_of_a_loss_waits_for_the_listing_the_next_chains_gap_owes() {
+    // The app follows a loss to a service that already let go of a part of its chain, while
+    // `tasks` lacks the key of its collection. The gap in the deny list's history the loss
+    // left takes in the one of the new chain, whose records `tasks` hasn't listed: no protocol
+    // is told it before that listing is made (Dispatch spec 8.3).
+    use super::moves::{NEXT, Router, next_key, publish_at};
+    let p = listed_pair();
+    let writer = p.join_with(&[]).await;
+    let record = writer.record().clone();
+    let router = Router::of(&p.w);
+    let store = Arc::new(MemoryStore::new());
+    let request = p.approve("phone", &[Permission::ListsRead]);
+    let env = router.env(&p.w, store.clone() as Arc<dyn StateStore>);
+    let mut app = App::join(env, p.set(), World::config(), request)
+        .await
+        .unwrap();
+    while app.receive(None).await.unwrap().more {}
+    let me = app.app_id();
+    let gaps = || [&p.tasks, &p.chat].map(|protocol| protocol.gaps.lock().unwrap().len());
+    let before = gaps();
+    p.w.clock.advance_ms(60_000);
+    let key = next_key();
+    let next = crate::testing::ScriptedDispatch::recovering(
+        &p.w.alice,
+        key.to_bytes(),
+        Arc::clone(&p.w.clock),
+        2,
+        1,
+    )
+    .unwrap();
+    router.add(NEXT, &next);
+    let inbox = pubky_dispatch_core::records::Inbox::new(NEXT, key.verifying_key().to_bytes());
+    publish_at(&p.w, &next, inbox, 2, Some(1));
+    p.w.dispatch.lock().not_hosted_unpinned = true;
+    next.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    let other = app_keys("wallet");
+    for _ in 0..4 {
+        let record = record.clone();
+        next.app_op(&other, OpKind::AppPut { record }).unwrap();
+        p.w.clock
+            .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    }
+    let keys = app.state.scope_keys.keys.clone();
+    app.state.scope_keys.keys.retain(|key| key.scope != "tasks");
+    let mut tx = app.tx().unwrap();
+    for key in keys.iter().filter(|key| key.scope == "tasks") {
+        tx.delete(&crate::app::state::key::scope(key.data_epoch, &key.scope))
+            .unwrap();
+    }
+    app.commit(tx).await.unwrap();
+    app.refresh_identity().await.unwrap();
+    read(&mut app, 4).await;
+    assert_eq!(app.state.meta.generation, 2);
+    assert!(app.chain_gap() && app.listing_owed().await.unwrap());
+    assert_eq!(gaps(), before, "told before the listing");
+    let mut tx = app.tx().unwrap();
+    for key in &keys {
+        let at = crate::app::state::key::scope(key.data_epoch, &key.scope);
+        tx.put(&at, key).unwrap();
+    }
+    app.commit(tx).await.unwrap();
+    drop(app);
+    let env = router.env(&p.w, store as Arc<dyn StateStore>);
+    let mut app = App::load(env, p.set(), World::config(), me).await.unwrap();
+    read(&mut app, 4).await;
+    assert!(!app.listing_owed().await.unwrap());
+    let told = gaps();
+    assert!(told[0] > before[0] && told[1] > before[1], "{told:?}");
+}
+
+#[tokio::test]
 async fn test_protocol_set_restore_past_a_checkpoint_lists_the_records_once() {
     // A restore lists every collection before it reads the feed. That listing covers the
     // part of the chain its first page shows gone: none is listed twice.

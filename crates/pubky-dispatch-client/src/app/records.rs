@@ -2917,14 +2917,20 @@ impl App {
         }
         // One owed outside the feed that waits for a key while the read goes on for the
         // others takes its protocol's own position as its place, or that of a deny list gap
-        // owed before it in the same sequence, which waits for the listing: that protocol
-        // stays there, told nothing further, until the listing is made. The gap a provider
-        // loss leaves lies in the sequence it ended, and waits for no listing of this one.
+        // owed before it, which waits for the listing: that protocol stays there, told nothing
+        // further, until the listing is made. The gap a provider loss leaves lies in the
+        // sequence it ended, and waits for no listing of this one, unless it took in one the
+        // chain of this sequence left since, which does (Dispatch spec 8.3).
         let gap = self
             .reader()
             .get::<super::feed::OwedGap>(super::feed::DENY_GAP)
             .await?
             .map(|gap| (gap.generation, gap.seq));
+        let chain_gap = self
+            .state
+            .chain
+            .as_ref()
+            .is_some_and(|chain| chain.unlinked_through > 0);
         for (name, at) in &waiting {
             if at.is_none() {
                 let told = self.told(name);
@@ -2932,7 +2938,7 @@ impl App {
                 let place = gap
                     .filter(|gap| {
                         let gap = self.feed_order(gap.0, gap.1);
-                        gap.0 == order.0 && gap < order
+                        (gap.0 == order.0 || chain_gap) && gap < order
                     })
                     .or(Some(told));
                 for owed in &mut left.to {

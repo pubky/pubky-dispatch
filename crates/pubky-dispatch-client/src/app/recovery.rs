@@ -1018,7 +1018,6 @@ impl App {
         };
         let result = self.client.feed(query).await;
         let page = self.take(result).await?;
-        let now = self.now();
         let multi = self.state.device.multi_device;
         // The recovery record opens the sequence at the generation after the lost one, which
         // a key change in place may have left since, even before the app followed the loss.
@@ -1038,7 +1037,7 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return fallback();
         };
-        let checked = match chain.feed_page(&page, 0, now, multi) {
+        let checked = match chain.feed_page(&page, 0, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),
@@ -1048,7 +1047,7 @@ impl App {
         if let Some((verified_seq, checkpoint_seq)) = checked.gap {
             // Until the caller's commit, only memory holds it: a failure reads the store again.
             self.reload = true;
-            self.events.push(AppEvent::ContinuityUnverified {
+            tx.report(AppEvent::ContinuityUnverified {
                 verified_seq,
                 checkpoint_seq,
             });
