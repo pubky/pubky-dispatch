@@ -705,8 +705,10 @@ impl App {
     /// this up for that one request, and once more after a load, though
     /// [`ReceiveReport::senders_awaited`] goes on to count them. In reconcile mode the end of the
     /// last such request ends the wait for the feed too ([`super::Woken::Ready`]), so the next
-    /// read comes at once. A dropped [`PeerAsk`] is due again, as after any read. `false` for an
-    /// app that is stopped. From memory alone.
+    /// read comes at once. A dropped [`PeerAsk`] is due again, as after any read. A sender is
+    /// asked at most once a minute for a certificate their fresh copy doesn't list, and doesn't
+    /// count here in between, not for a newer message either. `false` for an app that is stopped.
+    /// From memory alone.
     #[must_use]
     pub fn awaits_first_answers(&self) -> bool {
         self.refuse_when_stopped().is_ok()
