@@ -65,10 +65,6 @@ fn carried_duties() -> Vec<Duty> {
         Duty::DeliveryUnknown {
             msg_id: "unknown".into(),
         },
-        Duty::RecordJobDropped {
-            msg_id: "job-dropped".into(),
-            batch_id: None,
-        },
         Duty::PutBackWaits {
             key: [7; 32],
             delete,
@@ -77,14 +73,6 @@ fn carried_duties() -> Vec<Duty> {
             key: [8; 32],
             delete,
             reason: "left".into(),
-            batch_id: None,
-        },
-        Duty::RecordJobStopped {
-            msg_id: "job-stopped".into(),
-            key: [9; 32],
-            generation: 1,
-            version: 4,
-            item_hash: [4; 32],
             batch_id: None,
         },
         Duty::LocalWritesRefused {
@@ -166,23 +154,21 @@ fn kind(duty: &Duty) -> u8 {
         Duty::AttemptDropped { .. } => 9,
         Duty::MessageUndelivered { .. } => 10,
         Duty::DeliveryUnknown { .. } => 11,
-        Duty::RecordJobDropped { .. } => 12,
-        Duty::PutBackWaits { .. } => 13,
-        Duty::PutBackRefused { .. } => 14,
-        Duty::RecordJobStopped { .. } => 15,
-        Duty::LocalWritesRefused { .. } => 16,
-        Duty::RecordUncheckable { .. } => 17,
-        Duty::RestoreLeftBehind { .. } => 18,
-        Duty::AccountGone => 19,
-        Duty::RecordDivergent { .. } => 20,
-        Duty::CertificateRefused { .. } => 21,
-        Duty::MemberChanged { .. } => 22,
-        Duty::ListsUnverified { .. } => 23,
-        Duty::RecordEditsHeld { .. } => 24,
-        Duty::MessagesHeldAtRestore { .. } => 25,
-        Duty::RecordBaseUnread { .. } => 26,
-        Duty::AlarmEnded { .. } => 27,
-        Duty::RegisteredElsewhere { .. } => 28,
+        Duty::PutBackWaits { .. } => 12,
+        Duty::PutBackRefused { .. } => 13,
+        Duty::LocalWritesRefused { .. } => 14,
+        Duty::RecordUncheckable { .. } => 15,
+        Duty::RestoreLeftBehind { .. } => 16,
+        Duty::AccountGone => 17,
+        Duty::RecordDivergent { .. } => 18,
+        Duty::CertificateRefused { .. } => 19,
+        Duty::MemberChanged { .. } => 20,
+        Duty::ListsUnverified { .. } => 21,
+        Duty::RecordEditsHeld { .. } => 22,
+        Duty::MessagesHeldAtRestore { .. } => 23,
+        Duty::RecordBaseUnread { .. } => 24,
+        Duty::AlarmEnded { .. } => 25,
+        Duty::RegisteredElsewhere { .. } => 26,
     }
 }
 
@@ -193,7 +179,7 @@ fn test_restore_duties_lists_place_every_kind() {
         .chain(own_duties().iter())
         .map(kind)
         .collect();
-    let every: std::collections::BTreeSet<u8> = (0..=28).filter(|n| *n != 6).collect();
+    let every: std::collections::BTreeSet<u8> = (0..=26).filter(|n| *n != 6).collect();
     assert_eq!(placed, every);
 }
 
