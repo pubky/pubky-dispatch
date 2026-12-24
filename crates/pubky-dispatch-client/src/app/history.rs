@@ -64,7 +64,8 @@ pub trait HistoryHomeserver: HomeserverReader + HomeserverWriter {
     fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>>;
 }
 
-/// Where a record of a collection with a history is, as the device knows it ([`App::moved`]).
+/// Where a record of a collection with a history is, as the device knows it
+/// ([`App::moved`](super::App::moved)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Moved {
     /// There is no history record: no record of this history ever moved.
