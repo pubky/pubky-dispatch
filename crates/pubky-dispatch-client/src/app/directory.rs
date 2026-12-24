@@ -1222,18 +1222,8 @@ impl App {
             stale: false,
             read_ms: began_ms.min(self.now()),
         };
-        let mut tx = self.tx()?;
-        keep_directory(&mut tx, pubky, &cached)?;
-        match self.commit(tx).await {
-            // A store that refuses it as too large keeps only its stub: this send uses it.
-            Err(AppError::Store(StoreError::TooLarge { .. })) => {
-                self.reload_now().await?;
-                let mut tx = self.tx()?;
-                tx.put(&dir_key(pubky), &cached.stub())?;
-                self.commit(tx).await?;
-            }
-            committed => committed?,
-        }
+        let tx = self.tx()?;
+        self.commit_directory(tx, pubky, &cached).await?;
         // A provider loss since the copy held: the old Dispatch's accepted messages since the
         // previous check are sent again to the new one (Dispatch spec 8.1).
         if let Some(previous) = previous
@@ -1247,6 +1237,27 @@ impl App {
             self.resend_since(pubky, previous.read_ms).await?;
         }
         Ok(cached)
+    }
+
+    /// Commit `tx` with `cached` as `pubky`'s directory. A store that refuses it as too large
+    /// keeps its stub alone: what the recipient's Dispatch answers never decides whether a
+    /// message to it stays queued.
+    async fn commit_directory(
+        &mut self,
+        mut tx: Tx,
+        pubky: &[u8; 32],
+        cached: &CachedDirectory,
+    ) -> Result<(), AppError> {
+        keep_directory(&mut tx, pubky, cached)?;
+        match self.commit(tx).await {
+            Err(AppError::Store(StoreError::TooLarge { .. })) => {
+                self.reload_now().await?;
+                let mut tx = self.tx()?;
+                tx.put(&dir_key(pubky), &cached.stub())?;
+                self.commit(tx).await
+            }
+            committed => committed,
+        }
     }
 
     /// Drop `pubky`'s cached directory, so the next send reads it again.
@@ -1579,8 +1590,7 @@ impl App {
         if !gone.is_empty() {
             cached.stale = true;
         }
-        keep_directory(&mut tx, pubky, &cached)?;
-        self.commit(tx).await
+        self.commit_directory(tx, pubky, &cached).await
     }
 
     // ---------------------------------------------------------------------------------

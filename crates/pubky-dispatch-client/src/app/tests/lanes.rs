@@ -466,31 +466,56 @@ async fn test_lanes_flush_sends_first_deliveries_before_re_sends() {
     assert_eq!(carol.dispatch.received(), went);
 }
 
-/// What the store can't take of an answer isn't noted, and the message that asked for it stays
-/// queued: only its own size gives a message up.
-#[tokio::test]
-async fn test_lanes_answer_too_large_for_the_store_leaves_the_message_queued() {
-    let s = Setup::new(false);
-    let store = Arc::new(FaultStore::new(
-        Arc::new(MemoryStore::new()),
-        StoreFault::None,
-    ));
-    let (mut app, _) = s
+/// The app in `store`, which can refuse writes as too large.
+async fn faulty_app(s: &Setup) -> (App, Arc<FaultStore>) {
+    let inner = Arc::new(MemoryStore::new());
+    let store = Arc::new(FaultStore::new(inner, StoreFault::None));
+    let (app, _) = s
         .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
         .await;
+    (app, store)
+}
+
+/// What the store can't take of the answer to the own `identity.json` or of a directory isn't
+/// noted, and the message that asked for it stays queued: only its own size gives a message up.
+#[tokio::test]
+async fn test_lanes_answer_too_large_for_the_store_leaves_the_message_queued() {
+    for (prefix, asked) in [("peer/", "PUT peers"), ("dir/", "GET directory")] {
+        let s = Setup::new(false);
+        let (mut app, store) = faulty_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        store.refuse_puts_as_too_large(Some(prefix.as_bytes()));
+        app.flush_outbox().await.unwrap();
+        assert_eq!(carol.asked(asked), 1);
+        let queued = app.delivery(&ids[0]).await.unwrap();
+        assert!(
+            matches!(queued, Some(Delivery::Queued { tries: 1, .. })),
+            "{prefix}: {queued:?}"
+        );
+        store.refuse_puts_as_too_large(None);
+        app.flush_outbox().await.unwrap();
+        assert_eq!(carol.dispatch.received(), ids);
+    }
+}
+
+/// A directory the store can't take once `409 stale_key` brought it up to date is read again,
+/// and the message goes in the same try.
+#[tokio::test]
+async fn test_lanes_stale_key_answer_too_large_for_the_store_reads_the_directory_again() {
+    let s = Setup::new(false);
+    let (mut app, store) = faulty_app(&s).await;
     let carol = Contact::new(&s, "carol");
-    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-    store.refuse_puts_as_too_large(Some(b"peer/"));
+    let mut ids = queue_to(&s, &mut app, &[carol.pubky]).await;
     app.flush_outbox().await.unwrap();
-    assert_eq!(carol.asked("PUT peers"), 1);
-    let queued = app.delivery(&ids[0]).await.unwrap();
-    assert!(
-        matches!(queued, Some(Delivery::Queued { tries: 1, .. })),
-        "{queued:?}"
-    );
-    store.refuse_puts_as_too_large(None);
+    let held = app.cached_directory(&carol.pubky).await.unwrap().unwrap();
+    let size = crate::app::state::encode(&held).unwrap().len();
+    store.refuse_puts_as_too_large_over(Some(b"dir/"), size / 2);
+    carol.dispatch.rotate(0).unwrap();
+    ids.extend(queue_to(&s, &mut app, &[carol.pubky]).await);
     app.flush_outbox().await.unwrap();
     assert_eq!(carol.dispatch.received(), ids);
+    assert_eq!(carol.asked("GET directory"), 2);
 }
 
 /// A Dispatch whose directory names a newer document, of the next generation, at each of its
