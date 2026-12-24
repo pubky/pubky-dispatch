@@ -1004,12 +1004,18 @@ async fn test_flush_outbox_tries_a_refused_message_often_at_first_then_hourly() 
 }
 
 /// The first flush past a message's replay deadline ends it, also within the hour after its
-/// last try, and asks its recipient nothing.
+/// last try, and asks its recipient nothing. A message has one once it may have been delivered.
 #[tokio::test]
 async fn test_flush_outbox_ends_a_refused_message_at_its_replay_deadline() {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    let msg_id = refused_for_a_while(&s, &mut app).await;
+    s.peer
+        .fail_next("inbox", ErrorCode::Unavailable, json!(null));
+    let (msg_id, _) = app.send(s.note("one")).await.unwrap();
+    s.peer.lock().admitted = Some(Default::default());
+    assert!(flush_asks_bob(&s, &mut app).await);
+    s.w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+    assert!(!flush_asks_bob(&s, &mut app).await);
     let record = app.outbox_record(&msg_id).await.unwrap();
     let deadline = record.replay_until_ms().unwrap();
     s.w.clock.set_ms(deadline);
