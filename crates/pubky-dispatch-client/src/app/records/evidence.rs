@@ -17,17 +17,20 @@ pub(super) struct FollowedWrite {
     pub(super) written_at_ms: Option<u64>,
     pub(super) deleted: bool,
     pub(super) named: bool,
-    /// The delete itself, for a copy kept over it ([`HeldRecord::into_evidence`]).
+    /// The delete itself, of a record that belongs to a history ([`HeldRecord::followed_delete`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) delete: Option<SignedDelete>,
 }
 
-/// A signed delete, with the certificate it was checked with.
+/// A signed delete, or what may be one, with the certificate it was checked with.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SignedDelete {
     #[serde(with = "stored_doc")]
     pub(super) op: SignedDoc,
     pub(super) cert: SignedDoc,
+    /// Whether its value was opened. Until then its size alone says it is a delete, which
+    /// proves nothing (Dispatch wire 6.2 step 7): the app doesn't hold its key yet.
+    pub(super) opened: bool,
 }
 
 mod write_version_serde {

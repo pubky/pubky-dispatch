@@ -695,6 +695,153 @@ async fn test_moved_record_older_than_a_delete_at_the_new_service_is_a_rollback(
     );
 }
 
+/// Only a value that opens to nothing is a delete. One of that size that doesn't open names the
+/// app that signed it, as in any collection, and deletes nothing.
+#[tokio::test]
+async fn test_moved_record_delete_that_does_not_open_names_its_writer() {
+    for how in [Learned::Read, Learned::Feed] {
+        let (s, creator, mut phone, target, delete) = Box::pin(moving_record()).await;
+        phone.receive(None).await.unwrap();
+        let key = phone.record_key(&target).unwrap();
+        send_delete(&s, sealed_with_another_key(&s, delete));
+        phone.take_events();
+        let events = if how == Learned::Feed {
+            phone.receive(None).await.unwrap().events
+        } else {
+            phone.read_record_fresh(&target).await.unwrap();
+            phone.take_events()
+        };
+        assert_eq!(flagged_rules(&events).len(), 1, "{how:?}: {events:?}");
+        let record = held(&phone, &key).await;
+        assert!(record.flagged && !record.deleted, "{how:?}");
+        assert_eq!(ids(record.content.value()), ["original"], "{how:?}");
+        let flagged = phone.flagged_writes().await.unwrap();
+        assert_eq!(flagged[0].writer, creator.app_id(), "{how:?}");
+    }
+}
+
+/// `delete`, its value sealed with a key that isn't its scope's.
+fn sealed_with_another_key(s: &Setup, delete: OpKind) -> OpKind {
+    let OpKind::RecordPut(mut put) = delete else {
+        panic!("not a record write");
+    };
+    put.value_sealed = pubky_dispatch_core::sealed::SealedValue::delete(
+        &[3; 32],
+        &s.w.alice.public(),
+        put.value_sealed.data_epoch,
+        "sample-a",
+        &put.key,
+    )
+    .unwrap();
+    OpKind::RecordPut(put)
+}
+
+/// A delete sealed under a key the app doesn't hold yet proves nothing so far. The app keeps its
+/// copy without calling it deleted, and judges the delete once the key arrives.
+#[tokio::test]
+async fn test_moved_record_delete_waits_for_its_key() {
+    for how in [Learned::Read, Learned::Feed] {
+        for opens in [true, false] {
+            let s = Setup::new();
+            let mut wallet = s.join("wallet").await;
+            let mut creator = s.join("creator").await;
+            let target = s.target("shared");
+            let first = value(&["original"]);
+            creator.put_record(&target, &first, vec![]).await.unwrap();
+            wallet.receive(None).await.unwrap();
+            let key = wallet.record_key(&target).unwrap();
+            s.w.next_doc(|body| body.data_epoch = 2);
+            store_parts_for(&s, &creator.cert().clone());
+            creator.receive(None).await.unwrap();
+            let (_, mut delete) = creator.record_op(&target, None, vec![]).await.unwrap();
+            if !opens {
+                delete = sealed_with_another_key(&s, delete);
+            }
+            s.protocol.has_history.store(true, SeqCst);
+            send_delete(&s, delete);
+            wallet.take_events();
+            let events = if how == Learned::Feed {
+                wallet.receive(None).await.unwrap().events
+            } else {
+                wallet.read_record_fresh(&target).await.unwrap();
+                wallet.take_events()
+            };
+            assert!(events.contains(&AppEvent::WriteNotTaken { key }));
+            let record = held(&wallet, &key).await;
+            assert!(record.not_taken && !record.deleted && !record.flagged);
+            assert_eq!(ids(record.content.value()), ["original"]);
+            // It uploads what the service holds, and overwrites nothing it can't judge.
+            assert_eq!(uploaded(&wallet, &key).await, Some(true));
+            let error = wallet
+                .update_record(&target, vec![], |_| Some(value(&["next"])))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, AppError::Refused(Refusal::NotNow(reason)) if reason.contains("3.5")),
+                "{error:?}"
+            );
+
+            store_parts_for(&s, &wallet.cert().clone());
+            let report = wallet.receive(None).await.unwrap();
+            let record = held(&wallet, &key).await;
+            assert_eq!(ids(record.content.value()), ["original"]);
+            assert_eq!(record.deleted, opens, "{how:?}");
+            assert_eq!(record.flagged, !opens, "{how:?}");
+            assert_eq!(uploaded(&wallet, &key).await, Some(opens), "{how:?}");
+            assert_eq!(flagged_rules(&report.events).len(), usize::from(!opens));
+            assert_eq!(
+                report.events.contains(&AppEvent::RecordChanged { key }),
+                opens
+            );
+            let current = wallet
+                .current_collection(&items(), &report)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(current.live.is_empty());
+            let uncertain = (!opens).then_some(key);
+            assert_eq!(current.uncertain_keys, Vec::from_iter(uncertain), "{how:?}");
+            let report = wallet.receive(None).await.unwrap();
+            assert!(!report.events.contains(&AppEvent::RecordChanged { key }));
+        }
+    }
+}
+
+/// What `app` uploads of the record at `key` for a move or a recovery: a delete, a live write,
+/// or nothing.
+async fn uploaded(app: &App, key: &[u8; 32]) -> Option<bool> {
+    let evidence = app.shared_evidence().await.unwrap();
+    let mut puts = evidence.ops.iter().filter_map(|kept| {
+        let op = SignedOp::peek(&kept.op).unwrap();
+        match &op.body().kind {
+            OpKind::RecordPut(put) if put.key == *key => Some(put.value_sealed.looks_like_delete()),
+            _ => None,
+        }
+    });
+    let first = puts.next();
+    assert_eq!(puts.next(), None);
+    first
+}
+
+/// The evidence for a planned move is the same as for a loss: the delete, never the copy.
+#[tokio::test]
+async fn test_moved_record_gives_its_delete_as_evidence() {
+    for (how, expected) in [
+        (Learned::Read, Some(true)),
+        (Learned::Feed, Some(true)),
+        (Learned::Listing, None),
+        (Learned::Forgotten, None),
+    ] {
+        let (s, _creator, mut phone, target, delete) = Box::pin(moving_record()).await;
+        phone.receive(None).await.unwrap();
+        let key = phone.record_key(&target).unwrap();
+        assert_eq!(uploaded(&phone, &key).await, Some(false));
+        send_delete(&s, delete);
+        learn(&s, &mut phone, &target, how).await;
+        assert_eq!(uploaded(&phone, &key).await, expected, "{how:?}");
+    }
+}
+
 /// A moved record is no member of its collection any more, and leaves nothing uncertain.
 #[tokio::test]
 async fn test_moved_record_is_not_in_the_current_collection() {
@@ -736,5 +883,128 @@ async fn test_moved_record_is_not_in_the_current_collection() {
             assert_eq!(live, [key], "{how:?} {later}");
             assert!(current.uncertain_keys.is_empty(), "{how:?} {later}");
         }
+    }
+}
+
+/// A batch whose answer was lost settles from the write the app read back, also where it keeps
+/// that write only as a copy, and also where the write is the delete itself.
+#[tokio::test]
+async fn test_moved_record_settles_a_batch_whose_answer_was_lost() {
+    for own_delete in [false, true] {
+        let s = Setup::new();
+        let mut creator = s.join("creator").await;
+        let mut phone = s.join("phone").await;
+        let target = s.target("shared");
+        let key = phone.record_key(&target).unwrap();
+        let original = value(&["original"]);
+        if own_delete {
+            phone.put_record(&target, &original, vec![]).await.unwrap();
+        }
+        let written = (!own_delete).then_some(original.as_slice());
+        let entry = phone.record_op(&target, written, vec![]).await.unwrap();
+        s.w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        let batch = OpBatch::new()
+            .entry(entry)
+            .first_send_before(s.w.clock.now_ms() + 60_000);
+        let error = phone.submit_batch(batch).await.unwrap_err();
+        let id = error.kept_batch().unwrap();
+        if !own_delete {
+            phone.read_record_fresh(&target).await.unwrap();
+            creator.read_record_fresh(&target).await.unwrap();
+            let (_, delete) = creator.record_op(&target, None, vec![]).await.unwrap();
+            send_delete(&s, delete);
+        }
+        s.protocol.has_history.store(true, SeqCst);
+        phone.read_record_fresh(&target).await.unwrap();
+        assert!(held(&phone, &key).await.deleted);
+        s.w.clock
+            .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
+        let report = phone.receive(None).await.unwrap();
+        assert!(
+            report
+                .events
+                .contains(&AppEvent::KeptBatchApplied { batch_id: id }),
+            "{own_delete}: {:?}",
+            report.events
+        );
+        // The copy stays over another app's delete. Its own, now settled, ends it.
+        let record = held(&phone, &key).await;
+        assert_eq!(record.deleted, !own_delete);
+        assert_eq!(record.content == RecordContent::Deleted, own_delete);
+        assert_eq!(phone.alarm(), None);
+    }
+}
+
+/// An update that starts on the copy writes the record again over the delete the app read. A
+/// listing shows no delete: the conflict does, and the caller decides again, since the delete
+/// may be of a later write that the app never saw.
+#[tokio::test]
+async fn test_moved_record_is_updated_from_the_copy() {
+    for how in [
+        Learned::Read,
+        Learned::Feed,
+        Learned::Listing,
+        Learned::Forgotten,
+    ] {
+        let (s, _creator, mut phone, target, delete) = Box::pin(moving_record()).await;
+        phone.receive(None).await.unwrap();
+        send_delete(&s, delete);
+        learn(&s, &mut phone, &target, how).await;
+        let mut asked = Vec::new();
+        let mut add = |held: Option<&[u8]>| {
+            asked.push(ids(held));
+            Some(value(&["original", "next"]))
+        };
+        if how == Learned::Listing {
+            let error = phone
+                .update_record(&target, vec![], &mut add)
+                .await
+                .unwrap_err();
+            assert!(is_conflict(&error), "{error:?}");
+        }
+        let written = phone
+            .update_record(&target, vec![], &mut add)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!written.deleted, "{how:?}");
+        assert!(asked.iter().all(|held| *held == ["original"]), "{how:?}");
+        assert_eq!(asked.len(), 1 + usize::from(how == Learned::Listing));
+    }
+}
+
+/// A copy whose own value waits for its key isn't written over unseen, however the app learned
+/// that the record is gone.
+#[tokio::test]
+async fn test_moved_record_unopened_copy_waits_for_its_key() {
+    for listed in [false, true] {
+        let s = Setup::new();
+        let mut wallet = s.join("wallet").await;
+        let mut phone = s.join("phone").await;
+        let key = record_at_a_new_epoch(&s, &mut wallet, &mut phone).await;
+        wallet.receive(None).await.unwrap();
+        s.protocol.has_history.store(true, SeqCst);
+        s.w.dispatch.drop_record(&key).unwrap();
+        let target = s.target("n1");
+        if listed {
+            wallet.list_collection(&items()).await.unwrap();
+        } else {
+            wallet.read_record_fresh(&target).await.unwrap();
+        }
+        assert!(held(&wallet, &key).await.deleted);
+        let mut asked = false;
+        let error = wallet
+            .update_record(&target, vec![], |_| {
+                asked = true;
+                None
+            })
+            .await
+            .unwrap_err();
+        assert!(!asked);
+        assert!(
+            matches!(&error, AppError::Refused(Refusal::NotNow(_))),
+            "{error:?}"
+        );
     }
 }
