@@ -176,6 +176,19 @@ pub(crate) fn owe_listing(tx: &mut Tx, names: &[String]) -> Result<(), AppError>
     put_list_due(tx, &due)
 }
 
+/// [`owe_listing`], still covering the upload an earlier listing owed has to cover.
+pub(crate) async fn owe_listing_again(
+    reader: &super::state::Reader,
+    tx: &mut Tx,
+    names: &[String],
+) -> Result<(), AppError> {
+    let due = ListDue {
+        to: names.iter().map(|name| (name.clone(), None)).collect(),
+        upload: list_due_in(reader, tx).await?.upload,
+    };
+    put_list_due(tx, &due)
+}
+
 /// Keep the listings owed as `due` names them, in `tx`, each from its beginning
 /// ([`owe_listing`]).
 pub(crate) fn put_list_due(tx: &mut Tx, due: &ListDue) -> Result<(), AppError> {
@@ -252,6 +265,10 @@ pub(crate) struct ListProgress {
     done: Vec<String>,
     /// The collection being listed, and the last key of its last page taken.
     at: Option<(String, String)>,
+    /// The lowest `seq` any page taken was read at, `None` before the first: the listing
+    /// misses nothing written up to there.
+    #[serde(deserialize_with = "Option::deserialize")]
+    since: Option<u64>,
 }
 
 impl ListProgress {
@@ -263,6 +280,7 @@ impl ListProgress {
                 generation,
                 done: Vec::new(),
                 at: None,
+                since: None,
             })
     }
 
@@ -277,9 +295,10 @@ impl ListProgress {
         }
     }
 
-    /// A page of the collection `id` was taken; `next` is where the listing goes on, `None`
-    /// at the collection's end.
-    fn reached(&mut self, id: &[u8; 32], next: Option<&[u8; 32]>) {
+    /// A page of the collection `id`, read at `seq`, was taken; `next` is where the listing
+    /// goes on, `None` at the collection's end.
+    fn reached(&mut self, id: &[u8; 32], next: Option<&[u8; 32]>, seq: u64) {
+        self.since = Some(self.since.map_or(seq, |since| since.min(seq)));
         let id = b64(id);
         match next {
             Some(next) => self.at = Some((id, b64(next))),
@@ -2694,7 +2713,7 @@ impl App {
                     &mut checkpoint,
                 )?;
             }
-            progress.reached(&scope, next.as_ref());
+            progress.reached(&scope, next.as_ref(), page.seq);
             checkpoint.put(progress_key, progress)?;
             self.append_listing_writes(&mut tx, checkpoint).await?;
             if !tx.is_empty() {
@@ -2708,9 +2727,10 @@ impl App {
     }
 
     /// Whether a listing of the collections is owed (`list_due`): from joining or a restore,
-    /// a certificate taken that reads a collection the one before didn't, a `missed` item, or
-    /// an `upload` transition past [`super::MAX_RECORD_MARKS`], until a listing has run
-    /// (Dispatch spec 8.2, 8.3, 12.1 step 3). While it is true, the app's copy of the shared
+    /// a certificate taken that reads a collection the one before didn't, a `missed` item, a
+    /// gap in the chain before a checkpoint, or an `upload` transition past
+    /// [`super::MAX_RECORD_MARKS`], until a listing has run (Dispatch spec 8.2, 8.3, 12.1
+    /// step 3). While it is true, the app's copy of the shared
     /// records may lack records the Dispatch holds: a record's absence from the copy decides
     /// nothing. Read-only; the app makes the listing itself, at its next read.
     ///
@@ -2749,8 +2769,8 @@ impl App {
     }
 
     /// List the collections when a listing is owed: after joining, a restore, a `missed`
-    /// item, and a certificate taken that reads a collection the one before didn't (Dispatch
-    /// spec 8.2, 8.3).
+    /// item, a gap in the chain before a checkpoint, and a certificate taken that reads a
+    /// collection the one before didn't (Dispatch spec 8.2, 8.3).
     ///
     /// A listing waits while the certificate lacks the key, at the current data epoch, of
     /// a read scope of a collection it lists, such as after a renewal that adds one: listed
@@ -2887,14 +2907,28 @@ impl App {
             }
         }
         // One owed outside the feed that waits for a key while the read goes on for the
-        // others takes its protocol's own position as its place: that protocol stays there,
-        // told nothing further, until the listing is made.
+        // others takes its protocol's own position as its place, or that of a deny list gap
+        // owed before it in the same sequence, which waits for the listing: that protocol
+        // stays there, told nothing further, until the listing is made. The gap a provider
+        // loss leaves lies in the sequence it ended, and waits for no listing of this one.
+        let gap = self
+            .reader()
+            .get::<super::feed::OwedGap>(super::feed::DENY_GAP)
+            .await?
+            .map(|gap| (gap.generation, gap.seq));
         for (name, at) in &waiting {
             if at.is_none() {
-                let place = self.told(name);
+                let told = self.told(name);
+                let order = self.feed_order(told.0, told.1);
+                let place = gap
+                    .filter(|gap| {
+                        let gap = self.feed_order(gap.0, gap.1);
+                        gap.0 == order.0 && gap < order
+                    })
+                    .or(Some(told));
                 for owed in &mut left.to {
                     if owed.0 == *name {
-                        owed.1 = Some(place);
+                        owed.1 = place;
                     }
                 }
             }
@@ -2924,6 +2958,7 @@ impl App {
         self.put_told(&mut tx)?;
         self.commit(tx).await?;
         self.listed_every = listing.len() == self.protocols.names().len();
+        self.listed_since = progress.since.map(|seq| (progress.generation, seq));
         Ok(if listing.is_empty() {
             Listing::NotDue
         } else {
@@ -5293,7 +5328,9 @@ impl App {
     /// that the page didn't list.
     ///
     /// Check the collection's records the index (`recc/`) says are held live at a permanent
-    /// policy. Deleted keys are normally absent from these pages (Dispatch wire 7.4.9).
+    /// policy. Deleted keys are absent from these pages (Dispatch wire 7.4.9): a record held
+    /// live from before the checkpoint of a gap may be one whose delete never comes in the
+    /// feed, so it is marked for reading again by its key ([`App::mark_unlisted`]).
     async fn note_unlisted(
         &mut self,
         collection: &str,
@@ -5309,16 +5346,35 @@ impl App {
             .reader()
             .scan_after::<bool>(&index, after.as_deref(), last.as_deref())
             .await?;
+        let generation = self.state.meta.generation;
+        let chain = self.state.chain.as_ref();
+        let unlinked = position(generation, chain.map_or(0, |chain| chain.unlinked_through));
         for (rest, live_permanent) in rows {
-            if !live_permanent {
+            if !live_permanent && unlinked.seq == 0 {
                 continue;
             }
             let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
-            if !listed.contains(&key)
-                && self
-                    .record_upload(&key)
-                    .await?
-                    .is_none_or(|upload| self.covers_upload(upload_at, upload))
+            if listed.contains(&key) {
+                continue;
+            }
+            if !live_permanent {
+                let live = self.held_record(&key).await?.is_some_and(|held| {
+                    held.content != RecordContent::Deleted
+                        && !held.gone
+                        && self.state.cert.holds_scope(&held.policy.read_scope)
+                        && self.covers(unlinked, held.observed)
+                });
+                if live {
+                    let mut marked = Tx::new(&self.ns);
+                    self.mark_unlisted(&key, unlinked, &mut marked).await?;
+                    self.append_listing_writes(tx, marked).await?;
+                }
+                continue;
+            }
+            if self
+                .record_upload(&key)
+                .await?
+                .is_none_or(|upload| self.covers_upload(upload_at, upload))
             {
                 let mut omitted = Tx::new(&self.ns);
                 let from = MissingFrom::LiveListing(collection);

@@ -1022,6 +1022,9 @@ pub struct App {
     listing_waits: bool,
     /// Whether the read under way made its listing for every protocol. In memory only.
     listed_every: bool,
+    /// The lowest position a page of that listing was read at, in this read or an earlier
+    /// one, `None` when it asked for no page (`records::ListProgress`). In memory only.
+    listed_since: Option<(u64, u64)>,
     /// Whether the last listing step found no own app record in the directory that verifies,
     /// but one that doesn't (`records/page_reader.rs`). In memory only.
     listing_record_unread: bool,
@@ -1417,6 +1420,7 @@ impl App {
                 listed_before_items: false,
                 listing_waits: false,
                 listed_every: false,
+                listed_since: None,
                 listing_record_unread: false,
                 reopen_failures: 0,
                 retained_floor: None,
@@ -1636,6 +1640,7 @@ impl App {
                 listed_before_items: false,
                 listing_waits: false,
                 listed_every: false,
+                listed_since: None,
                 listing_record_unread: false,
                 reopen_failures: 0,
                 retained_floor: None,
@@ -3646,6 +3651,7 @@ impl App {
                 listed_before_items: false,
                 listing_waits: false,
                 listed_every: false,
+                listed_since: None,
                 listing_record_unread: false,
                 reopen_failures: 0,
                 retained_floor: None,
