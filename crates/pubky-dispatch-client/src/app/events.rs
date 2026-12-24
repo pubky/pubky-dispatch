@@ -12,11 +12,11 @@
 //! "Kept batches"); a kept batch dropped at a provider change and each `attempt` in it
 //! (Dispatch spec 12.5 "Kept batches", 12.6 step 5); a kept batch refused for good, with its
 //! local writes and outbox messages (Dispatch spec 6.4); a message deleted from the outbox
-//! undelivered (Dispatch spec 11), or the record write a sent message named given up; a
-//! shared record a view first shows divergent after a provider loss (Dispatch spec 12.6); a
-//! renewed certificate the app's protocols can't run with, not taken (Dispatch spec 3.2); the
-//! account taken as erased (Dispatch spec 12.7); a recovery notice raised or cleared (Dispatch
-//! spec 12.6); an alarm ended (Dispatch spec 10.1); what a restore in place left behind; the messages a restore holds for their
+//! undelivered (Dispatch spec 11); a shared record a view first shows divergent after a
+//! provider loss (Dispatch spec 12.6); a renewed certificate the app's protocols can't run
+//! with, not taken (Dispatch spec 3.2); the account taken as erased (Dispatch spec 12.7); a
+//! recovery notice raised or cleared (Dispatch spec 12.6); an alarm ended (Dispatch spec
+//! 10.1); what a restore in place left behind; the messages a restore holds for their
 //! protocol to release or withdraw (Dispatch spec 12.4); and restored lists not yet verified,
 //! or left out of a backup, at a restore and at a provider loss (Dispatch spec 7, 12.4,
 //! 12.6). Each carries a stable [`EventId`] and is kept in the
@@ -953,6 +953,8 @@ pub enum AppEvent {
     /// the app registers again at its current service when push is wanted.
     PushRemoved,
     /// The recipient's inbox accepted a message: its delivery is complete (Dispatch spec 11).
+    /// Kept in memory only: after a restart, [`super::App::delivery`] tells the acceptance
+    /// while the sent message is kept, and [`super::App::sent_to`] also while a re-send waits.
     MessageAccepted {
         /// The message ID.
         msg_id: String,
@@ -1035,49 +1037,6 @@ pub enum AppEvent {
         id: EventId,
         /// The `msg_id`s of the protocol's messages the restore newly held, in `msg_id` order.
         msg_ids: Vec<String>,
-    },
-    /// The shared record write a sent message named ([`super::RecordJob`]) was given up:
-    /// still not made [`super::SENT_RETENTION_MS`] after the message's first acceptance,
-    /// such as for a held value whose key never came. The app no longer builds it, so the
-    /// record doesn't reflect the message unless the batch a try left kept still applies:
-    /// `batch_id` names it, and [`super::App::kept_batch`] tells what became of it. The
-    /// outbox no longer keeps the message, plaintext and all, once nothing else of it is
-    /// owed. A duty event, in the commit that gives the write up.
-    #[non_exhaustive]
-    RecordJobDropped {
-        /// The duty event's ID.
-        id: EventId,
-        /// The message ID.
-        msg_id: String,
-        /// The batch the job's latest try left kept, if one did.
-        batch_id: Option<[u8; 16]>,
-    },
-    /// The shared record write a sent message named ([`super::RecordJob`]) was stopped: the
-    /// app took a delete of the record that the job wasn't queued against, and the job
-    /// never writes over a delete its protocol hasn't seen (Dispatch spec 10.3). The delete is
-    /// identified by (`generation`, `version`, `item_hash`), even after the service forgets it.
-    /// The stopping try wrote nothing. If the outbox kept a batch ID for an earlier try
-    /// whose fate is unknown, `batch_id` names it and [`super::App::kept_batch`] shows
-    /// its retained status. A restored outbox may predate an earlier applied write. The
-    /// collection's protocol reads the record and decides again. The duty also goes to the
-    /// message kind's owner. The commit that stops the job keeps the duty until each
-    /// distinct owner acknowledges it.
-    #[non_exhaustive]
-    RecordJobStopped {
-        /// The duty event's ID.
-        id: EventId,
-        /// The message ID.
-        msg_id: String,
-        /// The record key.
-        key: [u8; 32],
-        /// The delete's generation.
-        generation: u64,
-        /// The delete's version.
-        version: u64,
-        /// The item hash of the signed delete operation (Dispatch wire 6.3).
-        item_hash: [u8; 32],
-        /// The batch an earlier try left kept that may have applied, if one did.
-        batch_id: Option<[u8; 16]>,
     },
     /// The replacement of a deleted record is waiting. Its protocol can retry on the
     /// next read or the host can release it. A duty kept once for this delete.
@@ -1307,10 +1266,8 @@ impl AppEvent {
             | Self::DeliveryUnknown { id, .. }
             | Self::MessagesHeldAtRestore { id, .. }
             | Self::RegisteredElsewhere { id, .. }
-            | Self::RecordJobDropped { id, .. }
             | Self::PutBackWaits { id, .. }
             | Self::PutBackRefused { id, .. }
-            | Self::RecordJobStopped { id, .. }
             | Self::RecordUncheckable { id, .. }
             | Self::RecordDivergent { id, .. }
             | Self::LocalWritesRefused { id, .. }
@@ -1603,11 +1560,6 @@ pub(crate) enum Duty {
         /// The `msg_id`s of the protocol's messages the restore newly held, in `msg_id` order.
         msg_ids: Vec<String>,
     },
-    RecordJobDropped {
-        msg_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        batch_id: Option<String>,
-    },
     PutBackWaits {
         #[serde(with = "serde_b64")]
         key: [u8; 32],
@@ -1618,17 +1570,6 @@ pub(crate) enum Duty {
         key: [u8; 32],
         delete: super::records::DeleteBase,
         reason: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        batch_id: Option<String>,
-    },
-    RecordJobStopped {
-        msg_id: String,
-        #[serde(with = "serde_b64")]
-        key: [u8; 32],
-        generation: u64,
-        version: u64,
-        #[serde(with = "serde_b64")]
-        item_hash: [u8; 32],
         #[serde(default, skip_serializing_if = "Option::is_none")]
         batch_id: Option<String>,
     },
@@ -1856,12 +1797,6 @@ impl Duty {
             Self::MessagesHeldAtRestore { msg_ids, .. } => {
                 AppEvent::MessagesHeldAtRestore { id, msg_ids }
             }
-            Self::RecordJobDropped { msg_id, batch_id } => AppEvent::RecordJobDropped {
-                id,
-                msg_id,
-                batch_id: batch_id
-                    .and_then(|id| pubky_dispatch_core::enc::unb64_array::<16>(&id).ok()),
-            },
             Self::PutBackWaits { key, delete } => AppEvent::PutBackWaits {
                 id,
                 key,
@@ -1883,23 +1818,6 @@ impl Duty {
                 version: delete.version.version,
                 item_hash: delete.item_hash,
                 reason,
-            },
-            Self::RecordJobStopped {
-                msg_id,
-                key,
-                generation,
-                version,
-                item_hash,
-                batch_id,
-            } => AppEvent::RecordJobStopped {
-                id,
-                msg_id,
-                key,
-                generation,
-                version,
-                item_hash,
-                batch_id: batch_id
-                    .and_then(|id| pubky_dispatch_core::enc::unb64_array::<16>(&id).ok()),
             },
             Self::LocalWritesRefused { call } => AppEvent::LocalWritesRefused {
                 id,

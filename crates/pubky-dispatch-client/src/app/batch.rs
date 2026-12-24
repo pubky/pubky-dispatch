@@ -58,7 +58,7 @@ pub(super) const PENDING_PREFIX: &str = "opq/";
 pub const MAX_KEPT_BATCHES_BYTES: usize = 12 * 1024 * 1024;
 
 // Giving up one delivery rewrites at most every retained batch, removes its message
-// index, and may keep one outbox record for its record job, together with its duty.
+// index, and may keep one outbox record, refused for good, together with its duty.
 const _: () = assert!(
     MAX_KEPT_BATCHES_BYTES as u64 * 6 / 5 + crate::store::MAX_VALUE_BYTES + (1 << 20)
         <= crate::store::MAX_BATCH_BYTES
