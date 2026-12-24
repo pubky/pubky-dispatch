@@ -55,23 +55,29 @@ pub(super) async fn write(
             &new.root.0,
         )])
         .collect();
-    for (path, file) in &files {
-        homeserver
-            .put(identity, path.clone(), file.bytes.clone())
-            .await?;
-    }
-    for part in files.chunks(READS_AT_ONCE) {
-        let paths = part.iter().map(|(path, _)| path.clone()).collect();
-        let back = read_all(homeserver, identity, paths).await;
-        for ((_, file), back) in part.iter().zip(back) {
-            if back?.as_ref() != Some(&file.bytes) {
-                return Err(TransportError::Other(
-                    "the Homeserver gives back other bytes than were written".into(),
-                ));
+    let written = async {
+        for (path, file) in &files {
+            homeserver
+                .put(identity, path.clone(), file.bytes.clone())
+                .await?;
+        }
+        for part in files.chunks(READS_AT_ONCE) {
+            let paths = part.iter().map(|(path, _)| path.clone()).collect();
+            let back = read_all(homeserver, identity, paths).await;
+            for ((_, file), back) in part.iter().zip(back) {
+                if back?.as_ref() != Some(&file.bytes) {
+                    return Err(TransportError::Other(
+                        "the Homeserver gives back other bytes than were written".into(),
+                    ));
+                }
             }
         }
+        Ok(())
     }
+    .await;
+    // As for a listing.
     current(homeserver, identity).await?;
+    written?;
     Ok(Outcome::Written(new))
 }
 
@@ -108,14 +114,18 @@ impl App {
                 self.keep_no_root(place, lost).await?;
                 return Ok(Step::Again);
             }
+            // The app can't go by the history record, and there is no root to write another from.
+            self.note_withheld(place, None);
             return Ok(Step::Done);
         }
-        // An app that may not write the history record waits until another one joined them.
+        // An app that may not write the history record leaves the joining to one that may, if the
+        // identity has one.
         let policy = &place.target.collection.policy;
         let version = over
             .as_ref()
             .map_or(RecordVersion::NONE, |(record, _)| record.version);
         if !policy.allows_write(version, false, &self.state.cert) {
+            self.note_withheld(place, None);
             return Ok(Step::Done);
         }
         if let Some(work) = self.unread(place, &roots, at)? {

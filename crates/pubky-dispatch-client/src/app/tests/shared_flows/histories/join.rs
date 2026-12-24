@@ -30,26 +30,45 @@ fn with_another_root(listings: u64, mut names: Vec<String>) -> Vec<String> {
     names
 }
 
-/// An app that may read the folder and not write there leaves the joining to another one, which
-/// is something to wait for.
+/// An app that may read the folder and not write there can't join the indexes, so it has nothing
+/// to wait for. Once another own app joined them it goes by that one's.
 #[tokio::test]
-async fn test_history_without_write_access_to_the_folder_waits_for_another_app() {
+async fn test_history_without_write_access_to_the_folder_has_nothing_to_wait_for() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    for natural in ["a", "b"] {
-        let file = put_file(&s, &phone, &[(natural, &["1"])]);
-        put_index(&s, &phone, &[file]);
+    let mut tablet = joined(&s, "tablet").await;
+    let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+    for file in &files {
+        put_index(&s, &phone, std::slice::from_ref(file));
     }
     lose_service(&s, 1);
     follow_the_loss(&mut phone).await;
+    follow_the_loss(&mut tablet).await;
     let refuses = Refuses {
         homeserver: &s.w.homeserver,
         writes: true,
     };
-    // The listing, the roots, the pages, then the write.
+    // The listing, the roots, the pages, then the write. A refusal counts only from the
+    // Homeserver the user has.
     let mut run = HistoryRun::reading();
-    assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 4);
+    for _ in 0..3 {
+        let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+        let answer = task.run(&refuses).await;
+        phone.finish_history_task(&mut run, answer).await.unwrap();
+    }
+    s.w.homeserver.set_left(true);
+    assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 1);
     assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
+    s.w.homeserver.set_left(false);
+    finish_at(&refuses, &mut phone, &mut HistoryRun::reading()).await;
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST);
+    background(&s, &mut tablet).await;
+    phone.receive(None).await.unwrap();
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
+    finish_at(&refuses, &mut phone, &mut HistoryRun::reading()).await;
+    let [first, _] = files;
+    let listed = Moved::Listed(vec![first.name]);
+    assert_eq!(moved(&s, &phone, "a").await, listed);
 }
 
 /// An index the Homeserver doesn't give back after the write isn't named.
@@ -135,7 +154,7 @@ async fn test_history_join_ends_when_every_listing_names_another_root() {
 }
 
 /// A name that is no file's may stand for one the app can't see, so a listing with it is neither
-/// empty nor whole.
+/// empty nor whole. The Homeserver answered, so there is nothing to wait for while it is there.
 #[tokio::test]
 async fn test_history_listing_with_a_name_that_doesnt_read_says_nothing() {
     for with_a_root in [false, true] {
@@ -152,8 +171,9 @@ async fn test_history_listing_with_a_name_that_doesnt_read_says_nothing() {
             names
         });
         let written = s.w.dispatch.applied().len();
-        finish_at(&homeserver, &mut phone, &mut HistoryRun::reading()).await;
         assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER);
+        finish_at(&homeserver, &mut phone, &mut HistoryRun::reading()).await;
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LOST);
         assert_eq!(s.w.dispatch.applied().len(), written);
         background(&s, &mut phone).await;
         let now = [Moved::NoHistory, Moved::NotListed];
@@ -383,6 +403,28 @@ async fn test_history_record_without_a_value_is_written_again() {
     }
 }
 
+/// With no root at the Homeserver either there is nothing to join, and nothing to wait for. A root
+/// that is there later is joined.
+#[tokio::test]
+async fn test_history_record_without_a_value_or_an_index_has_nothing_to_wait_for() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let unread = json!({ "v": 1 }).to_string().into_bytes();
+    let put = phone.put_record(&history(), &unread, vec![]).await;
+    put.unwrap();
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
+    let written = s.w.dispatch.applied().len();
+    // The listing alone.
+    assert_eq!(background(&s, &mut phone).await, 1);
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST);
+    assert_eq!(s.w.dispatch.applied().len(), written);
+    put_index(&s, &phone, std::slice::from_ref(&file));
+    background(&s, &mut phone).await;
+    let listed = Moved::Listed(vec![file.name]);
+    assert_eq!(moved(&s, &phone, "a").await, listed);
+}
+
 /// With one root at the Homeserver there is nothing to join: the record names it again, so
 /// that the generation after the loss has its own word for it.
 #[tokio::test]
@@ -476,7 +518,7 @@ async fn test_history_joins_the_indexes_of_a_divergent_record() {
 }
 
 /// Joining ends with a write of the history record, so an app that may not write it leaves the
-/// indexes to one that may.
+/// indexes to one that may. It doesn't wait for that: the identity may have none any more.
 #[tokio::test]
 async fn test_history_is_joined_by_an_app_that_may_write_the_record() {
     let s = with_history();
@@ -499,7 +541,7 @@ async fn test_history_is_joined_by_an_app_that_may_write_the_record() {
     let key = reader.record_key(&s.target("a")).unwrap();
     let (name, policy) = (&items.name, &items.policy);
     let unjoined = reader.moved(name, policy, &key, 0).await.unwrap();
-    assert_eq!(unjoined, MOVED_LATER);
+    assert_eq!(unjoined, MOVED_LOST);
     background(&s, &mut writer).await;
     reader.receive(None).await.unwrap();
     background(&s, &mut reader).await;

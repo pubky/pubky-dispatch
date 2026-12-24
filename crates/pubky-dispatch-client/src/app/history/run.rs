@@ -125,10 +125,8 @@ pub(super) enum Outcome {
     Read(StoredKind, Vec<([u8; 32], FileRead)>),
     /// The identity's current Homeserver gives back what was written.
     Written(Box<NewIndex>),
-    /// A read or a listing failed at the Homeserver, or it isn't the identity's any more.
+    /// It failed at the Homeserver, or that isn't the identity's any more.
     Failed(TransportError),
-    /// A write failed there.
-    NotWritten(TransportError),
 }
 
 impl HistoryTask {
@@ -139,10 +137,6 @@ impl HistoryTask {
             place,
             work,
         } = self;
-        let failed = match work {
-            Work::Write(_) => Outcome::NotWritten,
-            Work::List | Work::Read(..) => Outcome::Failed,
-        };
         let outcome = match work {
             Work::List => list(homeserver, identity, &place).await,
             Work::Read(kind, names) => {
@@ -159,7 +153,7 @@ impl HistoryTask {
         };
         HistoryAnswer {
             place,
-            outcome: outcome.unwrap_or_else(failed),
+            outcome: outcome.unwrap_or_else(Outcome::Failed),
         }
     }
 }
@@ -465,7 +459,10 @@ impl App {
             // A name that doesn't read may stand for a root, so the listing says nothing.
             Outcome::Listed(names) => match names.iter().map(|name| unb64_array(name)).collect() {
                 Ok(names) => run.at.listed = Some(names),
-                Err(_) => run.leave(),
+                Err(_) => {
+                    self.note_withheld(&place, run.at.asked);
+                    run.leave();
+                }
             },
             Outcome::Read(kind, files) => {
                 let mut opened = Vec::with_capacity(files.len());
@@ -515,7 +512,6 @@ impl App {
                 }
             }
             Outcome::Failed(error) => self.stop(run, &place, true, &error),
-            Outcome::NotWritten(error) => self.stop(run, &place, false, &error),
         }
         Ok(())
     }
@@ -550,8 +546,8 @@ impl App {
     }
 
     /// End the run where the Homeserver may not answer at all, or leave the history where it
-    /// answers and gives nothing, as to an app without access to the folder. `index`: whether it
-    /// was asked for a root or a page.
+    /// answers and gives nothing, as to an app without access to the folder. `index`: whether this
+    /// was for the index, and not for a history file.
     fn stop(&mut self, run: &mut HistoryRun, place: &Place, index: bool, error: &TransportError) {
         match error {
             TransportError::Refused(_) | TransportError::TooLarge(_) => {

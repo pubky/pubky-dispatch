@@ -167,8 +167,9 @@ impl OpenIndexes {
 }
 
 /// The histories, by their record's key, whose index the Homeserver answered for and didn't give
-/// this app: the root it was asked for, `None` where that was every root. It refused, or the root
-/// or a page is lost there. In memory only, so a restart asks again.
+/// this app: the root it was asked for, `None` where that was every root. It refused, the root or
+/// a page is lost there, or this app can't join the roots. In memory only, so a restart asks
+/// again.
 #[derive(Clone, Debug, Default)]
 pub(in crate::app) struct WithheldIndexes(BTreeMap<[u8; 32], Option<[u8; 32]>>);
 
