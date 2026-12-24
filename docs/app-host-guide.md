@@ -114,6 +114,8 @@ An event with an `id()` is a duty (`is_duty`). Save what it requires before ackn
 
 Use `parked_entries` to list saved inputs and `parked_entry` to inspect one. A waiting input stays readable when the protocol's body rules change. The client uses the signed common fields to load, inspect, back up and restore it, and to identify it in a drop notice. The next retry checks the current rules. Check `sender_verified` before showing the sender as verified.
 
+Before acting for an identity on its own, a host can ask `has_undecided_from` whether a message naming that identity as its sender still waits: on the feed for whatever reason, or saved locally because its sender couldn't be checked. It makes no request. Put the action off while it is `true` and ask again after the next `receive`. The sender is the one the feed names, before it is verified, so a false name can at most delay such an action until a read drops the message or the bounds on saved inputs do. Never treat `true` as word from that identity. `false` says nothing of messages no read has reached yet.
+
 `release_parked` takes the ID and original plaintext hash of an uncertain input. `forget_parked` can discard multiple stored copies for the same sender and message in one call. It checks the supplied hash and refuses while an unanswered effect or an unacknowledged duty protects a copy. Show which copies can be lost before deletion. `forget_processed` lets the owning protocol remove an eligible duplicate marker together with its local writes, so the next copy can run again.
 
 ### Implementing the receive step

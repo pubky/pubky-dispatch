@@ -513,6 +513,36 @@ pub(crate) struct HeldEntry {
     pub(crate) receipt: EntryReceipt,
     /// The acceptance time the page of the receipt showed: a later page shows the same.
     pub(crate) accepted_at_ms: u64,
+    /// The sender the feed names for the entry, before any check of it. An entry kept
+    /// without it has an unknown sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sender: Option<[u8; 32]>,
+    /// What the entry waited for when a read last held it. Absent when that isn't known: no
+    /// read held it, only observed it, it was kept without the member, or its effect is kept
+    /// (`pending/effect`, which names it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<HoldReason>,
+}
+
+/// What an entry not processed yet waits for (Dispatch spec 8.2). One that [`ParkReason`]
+/// names too has its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum HoldReason {
+    /// Its sender can't be checked.
+    Unverifiable,
+    /// The protocol's store or the host kept its receive step from finishing.
+    StoreUnavailable,
+    /// Its protocol put it off.
+    ProtocolDeferred,
+    /// Its protocol isn't told everything before it yet.
+    OwedCall,
+    /// A read of a claim its receive step asked for failed.
+    ClaimRead,
+    /// Its effect met a conflict twice in one read.
+    Conflict,
+    /// The keys of a data epoch: its effect was sealed under one no longer current, or its
+    /// step needs one the app doesn't hold.
+    DataEpoch,
 }
 
 impl HeldEntry {
@@ -1484,6 +1514,8 @@ mod tests {
                     receipt: receipt(),
                     since_ms: seq,
                     accepted_at_ms: seq,
+                    sender: Some([7; 32]),
+                    reason: Some(HoldReason::Unverifiable),
                 },
             )
             .unwrap();
@@ -1506,6 +1538,8 @@ mod tests {
                 receipt: receipt(),
                 since_ms: 599,
                 accepted_at_ms: 599,
+                sender: Some([7; 32]),
+                reason: Some(HoldReason::Unverifiable),
             })
         );
         assert_eq!(reader.get_raw(b"p/x").await.unwrap(), Some(b"1".to_vec()));

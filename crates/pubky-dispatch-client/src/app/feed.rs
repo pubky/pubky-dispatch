@@ -102,8 +102,8 @@ use super::provider::TakeOver;
 use super::records::{Collection, LISTING_PAGES_PER_READ, Listing, pending_name_key};
 use super::rotation::RegistrationStep;
 use super::state::{
-    HeldEntry, KeptEntry, PROTOCOL_PREFIX, ParkedEntry, ParkedRound, PendingEffect, Processed,
-    RetryEntry, Tx, encode, key,
+    HeldEntry, HoldReason, KeptEntry, PROTOCOL_PREFIX, ParkedEntry, ParkedRound, PendingEffect,
+    Processed, RetryEntry, Tx, encode, key,
 };
 use super::{App, AppError, AppState, PROCESSED_RETENTION_MS};
 use crate::client::Batch;
@@ -186,8 +186,8 @@ pub(crate) struct ReadCoverage {
 enum Step {
     /// Processed: the cursor may pass it.
     Pass,
-    /// Not processed now: the cursor stays before it; later items go on.
-    Hold,
+    /// Not processed now, for this reason: the cursor stays before it; later items go on.
+    Hold(HoldReason),
     /// Read no further.
     Stop,
 }
@@ -1369,7 +1369,7 @@ impl App {
                                 )
                                 .await?;
                             } else {
-                                step = Step::Hold;
+                                step = Step::Hold(HoldReason::OwedCall);
                             }
                         }
                         if step == Step::Pass && envelope.item_type == ItemType::Op {
@@ -1417,7 +1417,12 @@ impl App {
                         self.state.seen.insert(seq);
                     }
                 }
-                Step::Hold => read.block(seq),
+                Step::Hold(reason) => {
+                    if matches!(item, FeedItem::Entry(_)) {
+                        self.note_hold(seq, Some(reason), &mut read.tx)?;
+                    }
+                    read.block(seq);
+                }
                 Step::Stop => {
                     stopped = Some(seq);
                     break;
@@ -1603,10 +1608,29 @@ impl App {
             since_ms: self.now(),
             receipt,
             accepted_at_ms: entry.accepted_at,
+            sender: Some(entry.sender),
+            reason: None,
         };
         tx.put(&key::held(entry.seq), &held)?;
         self.state.held.insert(entry.seq, held);
         Ok(receipt)
+    }
+
+    /// Keep what the observed entry at `seq` waits for now, written only when it changed. The
+    /// write joins the read's, which its page commits with the cursor in any case.
+    fn note_hold(
+        &mut self,
+        seq: u64,
+        reason: Option<HoldReason>,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        if let Some(held) = self.state.held.get_mut(&seq)
+            && held.reason != reason
+        {
+            held.reason = reason;
+            tx.put(&key::held(seq), held)?;
+        }
+        Ok(())
     }
 
     /// Keep observations only for feed positions the local cursor can still read.
@@ -1769,7 +1793,7 @@ impl App {
             && !self.may_tell(&owner)
         {
             read.left.insert(owner);
-            return Ok(Step::Hold);
+            return Ok(Step::Hold(HoldReason::OwedCall));
         }
         let held = self.sender_doc(&entry.sender, false).await?;
         let read_now = held.as_ref().is_some_and(|(_, read_now)| *read_now);
@@ -1826,7 +1850,7 @@ impl App {
                     ));
                 }
                 if parked {
-                    return Ok(Step::Hold);
+                    return Ok(Step::Hold(HoldReason::Unverifiable));
                 }
                 return self.hold_or_park(entry, &plaintext, read).await;
             }
@@ -2057,7 +2081,7 @@ impl App {
                 }
                 Outcome::Need(needs) => match self.read_needs(&needs, &mut fetched).await? {
                     Needs::Read => continue,
-                    Needs::Wait => return Ok(Step::Hold),
+                    Needs::Wait => return Ok(Step::Hold(HoldReason::ClaimRead)),
                     Needs::TooMany => {
                         self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
                         return Ok(Step::Pass);
@@ -2224,7 +2248,7 @@ impl App {
                 Sent::Conflict(current) => {
                     tries = tries.saturating_add(1);
                     if tries >= EFFECT_TRIES {
-                        return Ok(Step::Hold);
+                        return Ok(Step::Hold(HoldReason::Conflict));
                     }
                     message.conflict = Some(current);
                     for (key, lookup) in self.read_written_again(&records, &claims).await? {
@@ -2235,7 +2259,7 @@ impl App {
                 }
                 Sent::StaleEpoch => {
                     self.fetch_key_parts().await?;
-                    return Ok(Step::Hold);
+                    return Ok(Step::Hold(HoldReason::DataEpoch));
                 }
                 Sent::Quota => {
                     self.park(entry, &received.plaintext, ParkReason::Quota, read)?;
@@ -2361,7 +2385,7 @@ impl App {
             .park_waiting(entry, &received.plaintext, reason, keys_at, &[], read)
             .await?;
         Ok(Some(if entry.stored.is_some() && custody.retained {
-            Step::Hold
+            Step::Hold(HoldReason::DataEpoch)
         } else {
             Step::Pass
         }))
@@ -2480,6 +2504,10 @@ impl App {
             if !self.collection_of_name(collection) && self.held_record(key).await?.is_none() {
                 read.tx.put(&pending_name_key(key), &collection.name)?;
             }
+        }
+        // What it was held for before is over: it waits for its effect's answer from here.
+        if entry.stored.is_none() {
+            self.note_hold(entry.seq, None, &mut read.tx)?;
         }
         // A kept effect over the store's value size can't be kept, so it isn't sent: the
         // same effect is refused again however often it is built (Dispatch spec 8.2).
@@ -2912,13 +2940,13 @@ impl App {
         }
         if parked {
             // Stored already: it stays so, and is tried again at the next read.
-            return Ok(Step::Hold);
+            return Ok(Step::Hold(HoldReason::StoreUnavailable));
         }
         if now.saturating_sub(retry.since_ms) >= self.config.park_after_ms {
             self.park(entry, plaintext, ParkReason::StoreUnavailable, read)?;
             return Ok(Step::Pass);
         }
-        Ok(Step::Hold)
+        Ok(Step::Hold(HoldReason::StoreUnavailable))
     }
 
     /// Hold an input for its protocol, or store it where normal reads can retry it.
@@ -2939,11 +2967,11 @@ impl App {
             {
                 self.park(entry, plaintext, ParkReason::ProtocolDeferred, read)?;
             }
-            return Ok(Step::Hold);
+            return Ok(Step::Hold(HoldReason::ProtocolDeferred));
         }
         self.clear_retry(entry.seq, read)?;
         if custody == DeferCustody::AfterBoundedWait && !self.feed_wait_elapsed(entry.seq) {
-            return Ok(Step::Hold);
+            return Ok(Step::Hold(HoldReason::ProtocolDeferred));
         }
         self.park(entry, plaintext, ParkReason::ProtocolDeferred, read)?;
         Ok(Step::Pass)
@@ -2979,7 +3007,7 @@ impl App {
             return Ok(Step::Pass);
         }
         self.events.push(AppEvent::Held { seq: entry.seq });
-        Ok(Step::Hold)
+        Ok(Step::Hold(HoldReason::Unverifiable))
     }
 
     fn feed_wait_elapsed(&self, seq: u64) -> bool {
@@ -4446,7 +4474,11 @@ impl App {
                         {
                             read.left.insert(hold.observation.owner.clone());
                         }
-                        Ok(if waits { Step::Hold } else { Step::Pass })
+                        Ok(if waits {
+                            Step::Hold(HoldReason::OwedCall)
+                        } else {
+                            Step::Pass
+                        })
                     }
                     _ => Ok(Step::Pass),
                 }

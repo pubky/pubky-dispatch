@@ -1,13 +1,14 @@
 //! Protocol admission shares bounded custody with sender and key waiting.
 
 use super::*;
-use crate::app::state::key;
+use crate::app::state::{HeldEntry, HoldReason, key};
 use crate::app::{
     AdmissionCustody, AppBackup, AppEvent, DropReason, EntryReceipt, EventId, MAX_STEP_LOCAL_BYTES,
     MAX_UNVERIFIED_AGE_MS, ParkReason, ReceiveContext, StoreFailure, WaitingReason,
 };
 use crate::error::StoreError;
 use crate::store::{Fault as StoreFault, FaultStore};
+use crate::testing::Fault;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy)]
@@ -524,6 +525,51 @@ async fn test_admission_entries_consumed_ahead_keep_their_observations_until_pas
     assert!(app.state.held.is_empty());
 }
 
+/// An entry held for one reason and then for another keeps the last one, through a reload,
+/// and none while its effect is kept. It counts for its sender throughout.
+#[tokio::test]
+async fn test_admission_held_entry_keeps_the_reason_of_its_last_hold() {
+    let w = World::new();
+    let p = Admission::new();
+    p.set(Mode::Apply);
+    p.hold.store(true, Ordering::SeqCst);
+    let mut app = wallet(&w, &p).await;
+    let me = app.app_id();
+    let bob = w.bob.public();
+    w.homeserver.set_down(true);
+    let (held, _) = w.note(me, "held");
+    app.receive(None).await.unwrap();
+    let first = app.state.held[&held];
+    assert_eq!(first.reason, Some(HoldReason::Unverifiable));
+
+    w.homeserver.set_down(false);
+    w.clock.advance_ms(1);
+    app.receive(None).await.unwrap();
+    drop(app);
+    let mut app = App::load(w.env(), p.clone(), World::config(), me)
+        .await
+        .unwrap();
+    // The reason alone changed: when it was first held and its observation stay.
+    let now = HeldEntry {
+        reason: Some(HoldReason::StoreUnavailable),
+        ..first
+    };
+    assert_eq!(app.state.held[&held], now);
+    assert!(app.has_undecided_from(&bob).await.unwrap());
+
+    p.hold.store(false, Ordering::SeqCst);
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.receive(None).await.is_err());
+    drop(app);
+    let mut app = App::load(w.env(), p, World::config(), me).await.unwrap();
+    assert!(app.state.pending_effect.is_some());
+    assert_eq!(app.state.held[&held].reason, None);
+    assert!(app.has_undecided_from(&bob).await.unwrap());
+    app.receive(None).await.unwrap();
+    assert!(!app.has_undecided_from(&bob).await.unwrap());
+}
+
 #[tokio::test]
 async fn test_admission_drops_observations_passed_by_a_shared_cursor() {
     let w = World::new();
@@ -536,6 +582,9 @@ async fn test_admission_drops_observations_passed_by_a_shared_cursor() {
     app.receive(None).await.unwrap();
     assert!(app.state.held.contains_key(&held));
     assert!(!app.state.seen.contains(&held));
+    // Its sender was checked, and it waits for the store: undecided all the same.
+    let bob = w.bob.public();
+    assert!(app.has_undecided_from(&bob).await.unwrap());
 
     // Another device of the app passes the entry. The Dispatch releases its copy.
     w.dispatch.move_cursor(me, held).unwrap();
@@ -543,6 +592,7 @@ async fn test_admission_drops_observations_passed_by_a_shared_cursor() {
     app.receive(None).await.unwrap();
     assert!(app.cursor().seq >= held);
     assert!(!app.state.held.contains_key(&held));
+    assert!(!app.has_undecided_from(&bob).await.unwrap());
     drop(app);
     let app = App::load(w.env(), p, World::config(), me).await.unwrap();
     assert!(!app.state.held.contains_key(&held));
