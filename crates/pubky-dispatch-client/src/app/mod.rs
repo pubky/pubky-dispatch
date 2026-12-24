@@ -164,6 +164,7 @@ use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::keys::{AppKeys, ReceiveKey, ScopeKey, ScopeKeys};
 use pubky_dispatch_core::ops::{Condition, OpKind, Position};
@@ -394,8 +395,14 @@ pub enum LeaveReport {
         /// When.
         delete_keys_at_ms: u64,
     },
-    /// The keys are deleted.
+    /// The app left, and its keys are deleted: nobody goes on under its App ID.
     Done,
+    /// The keys on this device are deleted, and the app itself isn't known to have left: the
+    /// own `identity.json` may go on listing it until the user removes it in the signer, and
+    /// another copy of the app may go on under the App ID. So it ends, while the app is still
+    /// listed, for a paused one ([`App::pause`]), for one restored that hasn't registered its
+    /// own receive key yet, and for one whose leave the service refused (Dispatch spec 12.3).
+    EndedHere,
 }
 
 /// The keys a device of the app shares with the app's other devices through the app's own
@@ -5232,44 +5239,89 @@ impl App {
     /// nothing from the commit that starts the leave on, across a restart too (Dispatch spec
     /// 12.3).
     ///
-    /// A paused app ([`App::pause`]) doesn't leave the identity, since the copy that took over
-    /// goes on under its App ID: [`LeaveMode::Immediate`] deletes the keys on this device, and
-    /// tells neither the service nor the Homeserver.
+    /// A leave always ends on this device, and [`LeaveReport`] says whether the app itself
+    /// left. It didn't, and only the keys on this device are deleted
+    /// ([`LeaveReport::EndedHere`]):
+    ///
+    /// - for a paused app ([`App::pause`]) with [`LeaveMode::Immediate`], since the copy that
+    ///   took over goes on under its App ID, and for one restored that hasn't registered its
+    ///   own receive key yet, with either mode, since it took nothing over from the copy in
+    ///   use: neither the service nor the Homeserver is told;
+    /// - with either mode, where the service refuses the leave of an app that
+    ///   `identity.json` still lists, as with an expired certificate.
+    ///
+    /// An app that the own `identity.json` it holds lists no more has left already, paused or
+    /// restored too: neither is told, and each mode goes on as after a leave the service took.
     ///
     /// # Errors
     ///
     /// A failed call; the leave is tried again by the next call to `leave`.
     /// [`Refusal::Paused`] when this call finds that another copy took over, and for
-    /// [`LeaveMode::TwoStep`] on a paused app.
+    /// [`LeaveMode::TwoStep`] on a paused app that is still listed.
     pub async fn leave(&mut self, mode: LeaveMode) -> Result<LeaveReport, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            if self.state.pause.is_some() && matches!(mode, LeaveMode::Immediate(_)) {
+            if self
+                .state
+                .leave
+                .is_some_and(|l| l.keys_deleted_ms.is_some())
+            {
+                return Ok(self.ended_leave());
+            }
+            let two_step = matches!(mode, LeaveMode::TwoStep);
+            if self.answered_leave().is_none() && !self.leave_identity(two_step).await? {
+                // No wait for a removal, which may never come.
                 self.release_put_backs_on_leave().await?;
-                self.destroy_keys().await?;
-                return Ok(LeaveReport::Done);
+            } else if two_step {
+                return self.finish_leave().await;
+            }
+            self.destroy_keys().await?;
+            Ok(self.ended_leave())
+        })
+        .await
+    }
+
+    /// Take the app out of the identity, or find it out already, and keep that it left.
+    /// Returns `false` where the leave ends on this device alone.
+    async fn leave_identity(&mut self, two_step: bool) -> Result<bool, AppError> {
+        // Listed no more, the app was revoked, departed or dropped (Dispatch wire 7.2): nobody
+        // goes on under the App ID, whatever copy this is, and there is nothing to tell the
+        // service.
+        if !Self::own_unlisted_in(&self.state.own_doc, &self.state.meta.app_id) {
+            if self.restore_key_open() || (self.state.pause.is_some() && !two_step) {
+                return Ok(false);
             }
             // The App ID is the other copy's too: one left behind doesn't leave with it
             // (Dispatch spec 3.6). Nothing takes a leave back, so it looks each time, however
             // recently the app did.
             self.own_key_checked = false;
             self.check_own_key().await?;
-            self.leave_at_service(matches!(mode, LeaveMode::TwoStep))
-                .await?;
-            match mode {
-                LeaveMode::Immediate(_) => {
-                    self.destroy_keys().await?;
-                    Ok(LeaveReport::Done)
-                }
-                LeaveMode::TwoStep => self.finish_leave().await,
+            if !self.leave_at_service(two_step).await? {
+                return Ok(false);
             }
-        })
-        .await
+        }
+        self.release_put_backs_on_leave().await?;
+        let now = self.now();
+        let mut tx = self.tx()?;
+        let leave = self.state.leave.get_or_insert_with(LeaveState::default);
+        leave.left_at_ms = Some(now);
+        tx.put(key::LEAVE, leave)?;
+        self.commit(tx).await?;
+        self.events.push(AppEvent::Left);
+        Ok(true)
+    }
+
+    /// How a leave whose keys are deleted ended.
+    fn ended_leave(&self) -> LeaveReport {
+        match self.answered_leave() {
+            Some(_) => LeaveReport::Done,
+            None => LeaveReport::EndedHere,
+        }
     }
 
     /// The second step of a two-step leave: once the own `identity.json` on the Homeserver
-    /// lists the app in `removed`, wait [`LEAVE_CACHE_MS`] from when it was first seen, then
-    /// delete the keys.
+    /// lists the app in `removed`, or no more at all, as after the signer purged it from there,
+    /// wait [`LEAVE_CACHE_MS`] from when that was first seen, then delete the keys.
     ///
     /// # Errors
     ///
@@ -5281,7 +5333,7 @@ impl App {
                 return Err(Refusal::NotNow("the app hasn't left".into()).into());
             };
             if leave.keys_deleted_ms.is_some() {
-                return Ok(LeaveReport::Done);
+                return Ok(self.ended_leave());
             }
             if leave.left_at_ms.is_none() {
                 return Err(Refusal::NotNow("the leave hasn't reached the service".into()).into());
@@ -5293,9 +5345,13 @@ impl App {
                     let identity = self.state.meta.identity;
                     let doc =
                         identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await?;
-                    let removed = doc
-                        .as_ref()
-                        .is_some_and(|d| d.lists_removed(&self.state.meta.app_id));
+                    let me = &self.state.meta.app_id;
+                    // An older copy may be from before the app was listed.
+                    let removed = doc.as_ref().is_some_and(|d| {
+                        d.lists_removed(me)
+                            || (d.version() >= self.state.own_doc.version()
+                                && Self::own_unlisted_in(d, me))
+                    });
                     if !removed {
                         return Ok(LeaveReport::AwaitingRemoval);
                     }
@@ -5314,20 +5370,18 @@ impl App {
                 });
             }
             self.destroy_keys().await?;
-            Ok(LeaveReport::Done)
+            Ok(self.ended_leave())
         })
         .await
     }
 
     /// `leave` at the service, once: the intent is committed first, so a crash calls it
-    /// again; an app the service already counts as departed is answered `403 not_current`,
-    /// which is the leave done. So is `403 cert_expired`: the service serves an app whose
-    /// certificate has expired nothing more, and takes no leave from it, which must not keep
-    /// the user from leaving on this device (Dispatch spec 12.3).
-    async fn leave_at_service(&mut self, two_step: bool) -> Result<(), AppError> {
-        if self.state.leave.is_some_and(|l| l.left_at_ms.is_some()) {
-            return Ok(());
-        }
+    /// again. Returns whether the app left. The service refuses an app that isn't current
+    /// (`403 not_current`) or whose certificate has expired (`403 cert_expired`), which must
+    /// not keep the user from leaving on this device (Dispatch spec 12.3): the app has left
+    /// then only if it is out of the identity already ([`App::out_already`]). Otherwise the
+    /// leave stays unanswered in the store.
+    async fn leave_at_service(&mut self, two_step: bool) -> Result<bool, AppError> {
         if self.state.leave.is_none() {
             let mut tx = self.tx()?;
             let leave = LeaveState::default();
@@ -5350,38 +5404,45 @@ impl App {
             }
             Err(error) => return Err(error),
         }
-        let result = self.client.leave().await;
-        let answered = match self.take(result).await {
-            Ok(answer) => {
-                if let Err(alarm) = self.note_answer_head(answer.head, &answer.proofs) {
-                    return Err(self.raise(alarm).await);
-                }
-                true
-            }
-            Err(error)
-                if matches!(
-                    error.code(),
-                    Some(
-                        pubky_dispatch_core::http::ErrorCode::NotCurrent
-                            | pubky_dispatch_core::http::ErrorCode::CertExpired
-                    )
-                ) =>
-            {
-                true
-            }
-            Err(error) => return Err(error),
+        let (result, refused_at) = match self.client.leave_with_head().await {
+            Ok(answer) => (Ok(answer), None),
+            Err(failure) => (Err(failure.error), failure.head.map(|head| head.generation)),
         };
-        if answered {
-            self.release_put_backs_on_leave().await?;
-            let now = self.now();
-            let mut tx = self.tx()?;
-            let leave = self.state.leave.get_or_insert_with(LeaveState::default);
-            leave.left_at_ms = Some(now);
-            tx.put(key::LEAVE, leave)?;
-            self.commit(tx).await?;
-            self.events.push(AppEvent::Left);
+        match self.take(result).await {
+            Ok(answer) => match self.note_answer_head(answer.head, &answer.proofs) {
+                Ok(()) => Ok(true),
+                Err(alarm) => Err(self.raise(alarm).await),
+            },
+            Err(error) => match error.code() {
+                Some(code @ (ErrorCode::NotCurrent | ErrorCode::CertExpired)) => {
+                    self.out_already(code, refused_at).await
+                }
+                _ => Err(error),
+            },
         }
-        Ok(())
+    }
+
+    /// Whether the app is out of the identity already, once the service refused its leave
+    /// with `code` at the generation `refused_at` its head names: the newest `identity.json`
+    /// lists it no more, or explains `403 not_current` as
+    /// [`NotCurrent::Out`](provider::NotCurrent::Out), as after a leave
+    /// whose answer was lost. The head counts only at the generation the document names, since
+    /// the service key is the same for every generation (Dispatch wire 7.2), and not while the
+    /// app still owes the service a record, which the refusal may be for. After any other
+    /// refusal, or without the newest document, the App ID may stay in use.
+    async fn out_already(
+        &mut self,
+        code: ErrorCode,
+        refused_at: Option<u64>,
+    ) -> Result<bool, AppError> {
+        let Some(doc) = self.newest_own_doc(refused_at.is_some()).await? else {
+            return Ok(false);
+        };
+        let headed = refused_at == Some(doc.generation());
+        Ok(Self::own_unlisted_in(&doc, &self.state.meta.app_id)
+            || (code == ErrorCode::NotCurrent
+                && self.state.pending_record.is_none()
+                && self.read_not_current(&doc, headed) == provider::NotCurrent::Out))
     }
 
     /// Delete the keys, in the sense of Dispatch spec 3.1: every record that holds one, and
