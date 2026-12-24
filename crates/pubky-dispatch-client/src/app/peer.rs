@@ -23,7 +23,7 @@
 //! changed ([`ReceiveReport::page_kept`]). An answer that brings none does nothing: the next
 //! read that meets the entry notes its sender again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Bound;
 use std::pin::pin;
@@ -570,7 +570,8 @@ impl std::fmt::Debug for PeerTurn {
 }
 
 impl PeerTurn {
-    /// Take the answers that came, and give what to ask next.
+    /// Take the answers that came, and give what to ask next. No work is begun twice in a
+    /// turn, so it ends whatever its steps leave due: that waits for the next turn.
     ///
     /// # Errors
     ///
@@ -583,9 +584,10 @@ impl PeerTurn {
         }
         // Some need no request any more and leave their places to others: each step takes its
         // work off the list, for a request or for good.
+        let mut begun = HashSet::new();
         loop {
             let mut due = app.work_due();
-            due.retain(|work| self.part.takes(work));
+            due.retain(|work| self.part.takes(work) && begun.insert((work.kind, work.contact)));
             if due.is_empty() {
                 return Ok(asks);
             }

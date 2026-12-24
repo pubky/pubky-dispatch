@@ -28,7 +28,7 @@
 //! flushes the outbox.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use pubky_dispatch_core::records::IdentityDoc;
 
@@ -40,6 +40,7 @@ use super::state::SourceReads;
 use super::{App, AppError, Refusal, ServiceTimeSample};
 use crate::client::StartedCall;
 use crate::client::answers::AppendAnswer;
+use crate::clock::Clock;
 use crate::error::{ClientError, StoreError};
 use crate::transport::{BoxFuture, TimeoutClass};
 
@@ -61,6 +62,27 @@ impl LaneRequest {
 
     pub(super) async fn answer(self) -> LaneAnswer {
         self.call.await
+    }
+
+    /// The same request, which notes when it is first polled if the longest it takes is known.
+    fn timed(self, clock: &Arc<dyn Clock>) -> (Self, Option<OutSince>) {
+        let Some(limit_ms) = self.limit_ms else {
+            return (self, None);
+        };
+        let polled_ms = Arc::new(OnceLock::new());
+        let out = OutSince {
+            polled_ms: Arc::clone(&polled_ms),
+            limit_ms,
+        };
+        let clock = Arc::clone(clock);
+        let request = Self {
+            call: Box::pin(async move {
+                polled_ms.get_or_init(|| clock.now_ms());
+                self.call.await
+            }),
+            limit_ms: Some(limit_ms),
+        };
+        (request, Some(out))
     }
 }
 
@@ -142,10 +164,18 @@ struct Due {
     unreached: bool,
 }
 
+/// How long a request is out at most.
+struct OutSince {
+    /// When it was first polled, app clock: nothing is asked before, however long the turn that
+    /// gave it goes on.
+    polled_ms: Arc<OnceLock<u64>>,
+    limit_ms: u64,
+}
+
 struct OpenLane {
     mark: Weak<()>,
-    /// When its request began, app clock, and the longest it takes, if that is known.
-    asked: Option<(u64, u64)>,
+    /// Its request, if the longest it takes is known.
+    out: Option<OutSince>,
     /// The last read of its `identity.json` made for the lane, and whether it failed. The lane
     /// makes no other while a copy read then would be fresh.
     read: Option<(SourceReads, bool)>,
@@ -161,8 +191,11 @@ impl OpenLane {
     /// older than it can get while the device is awake: the timers of a transport can stand
     /// still while the device sleeps, and the connection is dead then.
     fn is_open(&self, now: u64) -> bool {
-        let is_late = |(began, limit): (u64, u64)| now.saturating_sub(began) > limit;
-        self.is_held() && !self.asked.is_some_and(is_late)
+        let is_late = |out: &OutSince| {
+            let polled_ms = out.polled_ms.get();
+            polled_ms.is_some_and(|began| now.saturating_sub(*began) > out.limit_ms)
+        };
+        self.is_held() && !self.out.as_ref().is_some_and(is_late)
     }
 }
 
@@ -236,7 +269,7 @@ impl Lanes {
         let mark = Arc::new(());
         let open = OpenLane {
             mark: Arc::downgrade(&mark),
-            asked: None,
+            out: None,
             read: None,
         };
         self.open.insert(*to, open);
@@ -345,9 +378,9 @@ impl App {
         let step = Box::pin(self.lane_step(&mut lane, answer)).await;
         self.lanes.time = self.time_fresh_at.clone();
         if let Ok(Some(request)) = step {
-            let asked = request.limit_ms.map(|limit| (self.now(), limit));
+            let (request, out) = request.timed(&self.env.clock);
             if let Some(open) = self.lanes.entry(&lane) {
-                open.asked = asked;
+                open.out = out;
             }
             return Ok(Some(PeerAsk::of_lane(lane, request)));
         }

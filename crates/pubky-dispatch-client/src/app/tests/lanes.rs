@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::{Either, select};
@@ -1282,41 +1283,105 @@ async fn test_lanes_own_document_signed_twice_stops_the_app() {
 
 /// A request out for longer, by the device clock, than the transport lets one take, as after
 /// the device slept, doesn't keep the contact from its messages: another lane is due for them,
-/// and what the old request still brings counts for nothing. Until then it does, and so does
-/// one whose limit nobody knows.
+/// and what the old request still brings counts for nothing, good or bad. Until then it does,
+/// and so does one whose limit nobody knows. The time counts from when the request is made, not
+/// from when the app gave it.
 #[tokio::test]
 async fn test_lanes_request_older_than_its_limit_is_replaced() {
     let limit = 40_000;
-    for answered in 0..FIRST_MESSAGE.len() {
-        for knows_limit in [true, false] {
-            let s = Setup::new(false);
-            if knows_limit {
-                s.router.set_limit_ms(limit);
-            }
-            let (mut app, _) = latent_app(&s).await;
-            let carol = Contact::new(&s, "carol");
-            let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
-            app.flush_outbox_apart().await.unwrap();
-            let (work, late) = lane_after(&mut app, &carol.pubky, answered).await;
-            s.w.clock.advance_ms(limit);
-            assert!(app.work_due().is_empty(), "{answered}");
-            s.w.clock.advance_ms(1);
-            if !knows_limit || answered == 0 {
-                assert!(app.work_due().is_empty(), "{answered}");
-                finish(&mut app, &work, late).await;
-                assert_eq!(carol.dispatch.received(), ids);
-                continue;
-            }
-            assert_eq!(app.work_due().len(), 1, "{answered}");
-            drive(&mut app).await;
-            assert_eq!(carol.dispatch.received(), ids);
-            let sent = app.delivery(&ids[0]).await.unwrap();
-            carol.dispatch.set_down(true);
-            let answer = late.ask().await;
-            assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
-            assert_eq!(app.delivery(&ids[0]).await.unwrap(), sent, "a late refusal");
-            assert!(app.work_due().is_empty());
+    let cases = (0..FIRST_MESSAGE.len()).flat_map(|n| [(n, true, true), (n, true, false)]);
+    let unlimited = (0..FIRST_MESSAGE.len()).map(|n| (n, false, true));
+    for (answered, knows_limit, succeeds) in cases.chain(unlimited) {
+        let s = Setup::new(false);
+        if knows_limit {
+            s.router.set_limit_ms(limit);
         }
+        let store = Arc::new(MemoryStore::new());
+        let (mut app, _) = s
+            .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+            .await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, late) = lane_after(&mut app, &carol.pubky, answered).await;
+        s.w.clock.advance_ms(limit + 1);
+        assert!(app.work_due().is_empty(), "{answered}: not made yet");
+        carol.dispatch.set_down(!succeeds);
+        let answer = late.ask().await;
+        carol.dispatch.set_down(false);
+        s.w.clock.advance_ms(limit);
+        assert!(app.work_due().is_empty(), "{answered}");
+        s.w.clock.advance_ms(1);
+        if !knows_limit || answered == 0 {
+            assert!(app.work_due().is_empty(), "{answered}");
+            let next = app.peer_step(&work, Some(answer)).await.unwrap();
+            finish(&mut app, &work, next.expect("another ask")).await;
+            assert_eq!(carol.dispatch.received(), ids);
+            continue;
+        }
+        assert_eq!(app.work_due().len(), 1, "{answered}");
+        // What the late answer shows is older than what the next lane finds.
+        s.remove_an_app(&mut app).await;
+        carol.dispatch.rotate(0).unwrap();
+        drive(&mut app).await;
+        assert_eq!(carol.dispatch.received(), ids);
+        let before = snapshot(&app, &store);
+        assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+        assert_eq!(snapshot(&app, &store), before, "{answered} {succeeds}");
+        assert!(app.work_due().is_empty());
+    }
+}
+
+/// Each contact's step asks the own Dispatch for something, which takes so long that a request
+/// given at the start of the turn would be too old at its end, were it made already. The turn
+/// comes to an end all the same, and nobody is asked twice.
+#[tokio::test]
+async fn test_lanes_turn_ends_on_a_slow_own_dispatch() {
+    let s = Setup::new(false);
+    s.router.set_limit_ms(1_000);
+    let (mut app, _) = latent_app(&s).await;
+    let contacts = ["carol", "dave", "erin"].map(|name| Contact::new(&s, name));
+    queue_to(
+        &s,
+        &mut app,
+        &contacts.each_ref().map(|contact| contact.pubky),
+    )
+    .await;
+    let slow = SlowFor {
+        inner: s.own_dispatch(),
+        clock: Arc::clone(&s.w.clock),
+        left: AtomicUsize::new(12),
+    };
+    s.router.add(ORIGIN, Arc::new(slow) as Arc<dyn Transport>);
+    let requests = s.router.log().len();
+    app.flush_outbox_apart().await.unwrap();
+    drive(&mut app).await;
+    for contact in &contacts {
+        assert_eq!(contact.asked("POST inbox"), 1);
+        assert_eq!(contact.dispatch.received().len(), 1);
+    }
+    let mut own = s.sent_since(requests);
+    own.retain(|line| line.ends_with("/ops"));
+    assert_eq!(own.len(), contacts.len(), "one reply grant each");
+}
+
+/// The own Dispatch, which takes 600 ms of the app's clock for each of its next `left` requests.
+struct SlowFor {
+    inner: Arc<dyn Transport>,
+    clock: Arc<crate::clock::TestClock>,
+    left: AtomicUsize,
+}
+
+impl Transport for SlowFor {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let left = self.left.load(Ordering::SeqCst);
+            if left > 0 {
+                self.left.store(left - 1, Ordering::SeqCst);
+                self.clock.advance_ms(600);
+            }
+            self.inner.send(request).await
+        })
     }
 }
 
@@ -1336,11 +1401,11 @@ async fn test_lanes_late_answer_counts_for_nothing_while_the_message_is_out_agai
         let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
         app.flush_outbox_apart().await.unwrap();
         let (work, late) = lane_after(&mut app, &carol.pubky, APPEND).await;
-        s.w.clock.advance_ms(1_001);
-        let (newer_work, newer) = lane_after(&mut app, &carol.pubky, 0).await;
         carol.dispatch.set_down(!accepted);
         let answer = late.ask().await;
         carol.dispatch.set_down(false);
+        s.w.clock.advance_ms(1_001);
+        let (newer_work, newer) = lane_after(&mut app, &carol.pubky, 0).await;
         app.take_events();
         let before = snapshot(&app, &store);
         assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
@@ -1359,22 +1424,38 @@ async fn test_lanes_late_answer_counts_for_nothing_while_the_message_is_out_agai
     }
 }
 
-/// Late requests take no place from the others, and one nobody replaced still counts.
+/// Late requests take no place from the others: one more contact than there are places waits
+/// until they are late, and is listed then. One nobody replaced still counts.
 #[tokio::test]
 async fn test_lanes_late_request_nobody_replaced_counts() {
     let s = Setup::new(false);
     s.router.set_limit_ms(1_000);
     let (mut app, _) = latent_app(&s).await;
-    let [carol, dave] = ["carol", "dave"].map(|name| Contact::new(&s, name));
-    let ids = queue_to(&s, &mut app, &[carol.pubky, dave.pubky]).await;
+    let contacts = (0..=PEERS_ASKED_AT_ONCE).map(|n| Contact::new(&s, &format!("contact-{n}")));
+    let mut contacts: Vec<Contact> = contacts.collect();
+    contacts.sort_by_key(|contact| contact.pubky);
+    let (waiting, asked) = contacts.split_first().unwrap();
+    let to: Vec<[u8; 32]> = asked.iter().map(|contact| contact.pubky).collect();
+    let ids = queue_to(&s, &mut app, &to).await;
     app.flush_outbox_apart().await.unwrap();
-    let (work, late) = lane_after(&mut app, &carol.pubky, APPEND).await;
+    let mut late = Vec::new();
+    for contact in asked {
+        let (work, ask) = lane_after(&mut app, &contact.pubky, APPEND).await;
+        late.push((work, ask.ask().await));
+    }
+    let id = queue_to(&s, &mut app, &[waiting.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    assert!(app.work_due().is_empty(), "every place is taken");
     s.w.clock.advance_ms(1_001);
-    let (other, ask) = lane_after(&mut app, &dave.pubky, 0).await;
-    finish(&mut app, &other, ask).await;
-    finish(&mut app, &work, late).await;
-    assert_eq!(carol.dispatch.received(), ids[..1]);
-    assert_eq!(dave.dispatch.received(), ids[1..]);
+    let (work, ask) = lane_after(&mut app, &waiting.pubky, 0).await;
+    finish(&mut app, &work, ask).await;
+    assert_eq!(waiting.dispatch.received(), id);
+    for ((work, answer), (contact, id)) in late.into_iter().zip(asked.iter().zip(&ids)) {
+        assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+        assert_eq!(contact.dispatch.received(), std::slice::from_ref(id));
+        let sent = app.delivery(id).await.unwrap();
+        assert!(matches!(sent, Some(Delivery::Accepted { .. })), "{sent:?}");
+    }
     assert!(app.work_due().is_empty());
 }
 
