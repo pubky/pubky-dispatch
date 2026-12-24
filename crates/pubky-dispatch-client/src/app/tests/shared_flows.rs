@@ -33,7 +33,7 @@ use crate::testing::DISPATCH_ORIGIN as ORIGIN;
 use crate::testing::{Fault, PeerDispatch, Router};
 use crate::transport::Transport;
 
-mod collection_index;
+pub(super) mod collection_index;
 mod seen_marks;
 
 const HOUR: u64 = 3_600_000;
@@ -986,6 +986,32 @@ async fn test_flush_outbox_tries_a_refused_message_often_at_first_then_hourly() 
     s.w.clock.advance_ms(UNDELIVERABLE_RETRY_MS);
     let report = app.flush_outbox().await.unwrap();
     assert_eq!(report.done, vec![msg_id], "{report:?}");
+}
+
+/// The first flush past a message's replay deadline ends it, also within the hour after its
+/// last try, and asks its recipient nothing. A message has one once it may have been delivered.
+#[tokio::test]
+async fn test_flush_outbox_ends_a_refused_message_at_its_replay_deadline() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    s.peer
+        .fail_next("inbox", ErrorCode::Unavailable, json!(null));
+    let (msg_id, _) = app.send(s.note("one")).await.unwrap();
+    s.peer.lock().admitted = Some(Default::default());
+    assert!(flush_asks_bob(&s, &mut app).await);
+    s.w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    let record = app.outbox_record(&msg_id).await.unwrap();
+    let deadline = record.replay_until_ms().unwrap();
+    s.w.clock.set_ms(deadline);
+    assert!(flush_asks_bob(&s, &mut app).await);
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    s.w.clock.set_ms(deadline + 1);
+    let before = asked_of_bob(&s);
+    let report = app.flush_outbox().await.unwrap();
+    assert!(report.queued.is_empty(), "{report:?}");
+    assert_eq!(asked_of_bob(&s), before);
+    assert_eq!(app.delivery(&msg_id).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -4434,7 +4460,11 @@ async fn test_records_first_refused_write_promotes_authenticated_metadata() {
     assert!(proved.flagged && !proved.not_taken);
     assert!(phone.record_seen(&key).await.unwrap().is_none());
     let held = serde_json::to_value(phone.held_record(&key).await.unwrap().unwrap()).unwrap();
-    assert_eq!(held["op"], json!(original.op));
+    let body = String::from_utf8(original.op.body_bytes().unwrap()).unwrap();
+    assert_eq!(
+        held["op"],
+        json!({ "body": format!(":{body}"), "sig": original.op.sig })
+    );
     assert_eq!(held["cert"], json!(original.cert));
     assert_eq!(held["proof"], json!(original.proof));
 

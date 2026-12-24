@@ -3276,11 +3276,13 @@ impl App {
     /// Whether the passes leave a message out for now: it was refused as not admitted or not
     /// current for longer than [`UNDELIVERABLE_QUICK_MS`], the last time less than
     /// [`UNDELIVERABLE_RETRY_MS`] ago, and nothing suggests another answer since. One past its
-    /// firm bound goes to its end.
+    /// replay deadline or its firm bound goes to its end.
     fn rests(&self, item: &OutboxItem) -> bool {
         let now = self.now();
         let last = self.refused.get(&item.msg_id).map(|(_, at)| *at);
-        last.is_some_and(|last| is_within(now, last, UNDELIVERABLE_RETRY_MS))
+        let deadline = item.replay_until_ms;
+        deadline.is_none_or(|deadline| self.kept_window_now() <= deadline)
+            && last.is_some_and(|last| is_within(now, last, UNDELIVERABLE_RETRY_MS))
             && item.undeliverable_ms.is_some_and(|since| {
                 !is_within(now, since, UNDELIVERABLE_QUICK_MS)
                     && is_within(now, since, UNDELIVERABLE_MAX_MS)
