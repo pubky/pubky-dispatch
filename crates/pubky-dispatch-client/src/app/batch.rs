@@ -995,8 +995,6 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert)
-                .await?;
             let budget = self.begin_budget();
             match self.resume_kept(KEPT_RESENDS_PER_READ, Some(&budget)).await {
                 Err(error) if super::send::is_local(&error) => Err(error),

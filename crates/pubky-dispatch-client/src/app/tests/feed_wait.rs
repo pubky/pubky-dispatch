@@ -875,7 +875,8 @@ async fn test_send_kept_batches_sends_no_message() {
     ));
 }
 
-/// A kept batch that can't be sent now stays kept and fails nothing; a stopped app sends none.
+/// A kept batch that can't be sent now stays kept and fails nothing, nor does a copy of another
+/// message, which the call doesn't look at. A stopped app sends none.
 #[tokio::test]
 async fn test_send_kept_batches_keeps_one_that_gets_no_answer() {
     use crate::app::Refusal;
@@ -883,6 +884,9 @@ async fn test_send_kept_batches_keeps_one_that_gets_no_answer() {
     let mut app = s.join("wallet").await;
     let lost = s.lose_answers();
     app.submit_batch(reply_grant([10; 32])).await.unwrap_err();
+    let mut tx = app.tx().unwrap();
+    tx.put("sent/unread", &json!({})).unwrap();
+    app.commit(tx).await.unwrap();
     app.send_kept_batches().await.unwrap();
     assert_eq!(app.kept_batches().await.unwrap().len(), 1);
     lost.found();
