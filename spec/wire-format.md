@@ -1687,7 +1687,7 @@ A signed head is a JSON object (not a signed document):
 | `sig` | `b64(64)` | service key, label `pubky-dispatch/v1/head`, over `lp(label, identity, u64(chain_version), u64(generation), u64(seq), chain hash)` |
 
 - In a header (`Dispatch-Head`) the head travels as base64url of its JSON bytes.
-- An app keeps the newest head it has seen. A head with a lower `seq` must match the chain hash the app verified at that `seq`; a head beyond the chain verified so far is kept until the stubs reach it, and is a rollback if a read that reaches the end of the feed still hasn't reached it (spec 10.1).
+- An app keeps the newest head it has seen. A head with a lower `seq` must match the chain hash the app verified at that `seq`; a head beyond the chain verified so far is kept until the stubs reach it, and is a rollback if a read that reaches the end of the feed still hasn't reached it (spec 10.1). Two heads of one `seq` with different chain hashes are a rollback at once.
 
 ```json
 {
