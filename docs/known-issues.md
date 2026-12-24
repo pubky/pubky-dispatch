@@ -120,12 +120,19 @@ The core's `taken_over` and `backup_taken_over` take the creation of the account
 - `PeerIdentity::read_at_ms` changed from `u64` to `Option<u64>`. `Some(at)` is the time a Homeserver or Dispatch read supplied the selected identity version. `None` means that version has no qualifying read time, as can happen when it came only from the directory. Before acting on the peer's public records, call `PeerIdentity::may_act` and follow its wait or refresh result. Substituting the current time would make a directory-only version appear fresh.
 - `PublicIdentity` now carries the verified service time. Callers that constructed this response with a struct literal must obtain it from `DispatchClient::public_identity`. Callers that destructure it can use `PublicIdentity { identity, freeze, .. }`. The signed time is available through `server_time_ms()`.
 
+- `App::begin_identity_lookup` makes no request itself. `IdentityLookup::ask` is what to ask
+  next, first the peer's Homeserver and then its Dispatch: run it apart from the app with
+  `PeerAsk::ask` and pass the answer to `App::continue_identity_lookup`, which replaces
+  `App::finish_identity_lookup`, until `ask` is `None`. `IdentityLookup::identity` is `None`
+  until the Homeserver was asked. `DispatchLookup` is gone: its answer is
+  `PeerAnswer::dispatch`. An answer counts only for the `App` value that asked.
+
 - Callers requiring the terminal service to confirm the selected identity document
-  should await the `DispatchLookup` from `App::begin_identity_lookup` and check
-  `answer.confirms(&already_authorized.doc)` before passing that same answer to
-  `App::finish_identity_lookup`. Require the returned `PeerIdentity` to still match
+  should await the Dispatch's `IdentityLookup::ask` and check
+  `answer.dispatch()` with `confirms(&already_authorized.doc)` before passing that same
+  answer to `App::continue_identity_lookup`. Require the returned `PeerIdentity` to still match
   that document and pass `peer.may_act(...)` and the current-app checks before acting.
-  `answer.read()` can succeed after a staged successor while retaining the predecessor's
+  `DispatchAnswer::read` can be true after a staged successor while retaining the predecessor's
   document. That does not confirm any document at the terminal service.
 
 - Protocols waiting for required data return `Outcome::Defer` with a content-free reason and the custody their receive rule requires. Hosts see `AppEvent::ProtocolDeferred` on the read. Keep `Outcome::Retry` for failures of the store or host.

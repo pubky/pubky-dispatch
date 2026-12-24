@@ -1,0 +1,351 @@
+//! A counterparty's `identity.json`, its Dispatch's copy and its app records asked for without
+//! the app (`directory.rs`, `peer.rs`): the app stays free meanwhile, one request serves all
+//! who want the same, and an answer counts as of when its read began (Dispatch spec 4.3).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use futures_util::FutureExt;
+
+use super::protocol_api::{BOB_ORIGIN, Pair, config};
+use super::*;
+use crate::app::{
+    DOC_CACHE_MS, DispatchCopy, HomeserverCopy, HomeserverReader, IdentityLookup, Initiator, MayAct,
+};
+use crate::error::TransportError;
+use crate::transport::{BoxFuture, Request, Response, Transport};
+
+const FILE: &str = "/pub/sample/file.json";
+
+/// Bob's servers, each silent while its flag is set, and alice's Dispatch, which can fail.
+struct Silent {
+    pair: Arc<Pair>,
+    own_fails: AtomicBool,
+    homeserver: AtomicBool,
+    dispatch: AtomicBool,
+}
+
+impl Silent {
+    async fn answers(flag: &AtomicBool) {
+        while flag.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+struct BobsHomeserver(Arc<Silent>);
+
+impl HomeserverReader for BobsHomeserver {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        let answer = self.0.pair.bob.homeserver().get(identity, path);
+        let silent = &self.0;
+        Box::pin(async move {
+            if identity == silent.pair.bob.identity().public() {
+                Silent::answers(&silent.homeserver).await;
+            }
+            answer.await
+        })
+    }
+}
+
+struct BobsDispatch(Arc<Silent>);
+
+impl Transport for BobsDispatch {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let answer = self.0.pair.router.send(request.clone());
+        Box::pin(async move {
+            if request.origin == BOB_ORIGIN {
+                Silent::answers(&self.0.dispatch).await;
+            } else if self.0.own_fails.load(Ordering::SeqCst) {
+                return Err(TransportError::Connect("unreachable".into()));
+            }
+            answer.await
+        })
+    }
+}
+
+struct Lookups {
+    servers: Arc<Silent>,
+    store: Arc<MemoryStore>,
+    bob: [u8; 32],
+}
+
+impl Lookups {
+    /// Alice's app, which knows nothing of bob.
+    async fn new() -> (Self, App) {
+        let pair = Arc::new(Pair::new());
+        let store = Arc::new(MemoryStore::new());
+        let on = Arc::clone(&store) as Arc<dyn StateStore>;
+        drop(pair.join_on(&pair.alice, "wallet", protocol(), on).await);
+        let shop = Arc::new(MemoryStore::new());
+        drop(pair.join_on(&pair.bob, "shop", protocol(), shop).await);
+        let bob = pair.bob.identity().public();
+        let servers = Arc::new(Silent {
+            pair,
+            own_fails: AtomicBool::new(false),
+            homeserver: AtomicBool::new(false),
+            dispatch: AtomicBool::new(false),
+        });
+        let lookups = Self {
+            servers,
+            store,
+            bob,
+        };
+        let app = lookups.load().await;
+        (lookups, app)
+    }
+
+    fn pair(&self) -> &Pair {
+        &self.servers.pair
+    }
+
+    /// The app loaded from its store.
+    async fn load(&self) -> App {
+        let pair = self.pair();
+        let transport = Arc::new(BobsDispatch(Arc::clone(&self.servers)));
+        let store = Arc::clone(&self.store) as Arc<dyn StateStore>;
+        let mut env = pair.alice.env_with(store, transport);
+        env.homeserver = Arc::new(BobsHomeserver(Arc::clone(&self.servers)));
+        let id = pair.alice.identity().app_keys("wallet").app_id_bytes();
+        App::load(env, protocol(), config(), id).await.unwrap()
+    }
+
+    fn silence(&self, homeserver: bool, dispatch: bool) {
+        let servers = &self.servers;
+        servers.homeserver.store(homeserver, Ordering::SeqCst);
+        servers.dispatch.store(dispatch, Ordering::SeqCst);
+    }
+
+    /// Bob's `identity.json` in its next version, on his Homeserver.
+    fn publish_next(&self) -> IdentityDoc {
+        let bob = &self.pair().bob;
+        let mut body = bob
+            .homeserver()
+            .identity_doc(&self.bob)
+            .unwrap()
+            .body()
+            .clone();
+        body.version += 1;
+        let next = IdentityDoc::sign(bob.identity().key(), body).unwrap();
+        bob.homeserver().publish(&next).unwrap();
+        next
+    }
+
+    fn homeserver_reads(&self) -> u64 {
+        self.pair().bob.homeserver().identity_reads(&self.bob)
+    }
+
+    fn dispatch_reads(&self) -> usize {
+        let log = self.pair().router.log();
+        log.iter()
+            .filter(|r| r.contains(BOB_ORIGIN) && r.ends_with("/identity"))
+            .count()
+    }
+}
+
+fn protocol() -> Arc<SampleProtocol> {
+    Arc::new(SampleProtocol::default())
+}
+
+/// Ask what `lookup` wants next.
+async fn ask(lookup: &IdentityLookup) -> crate::app::PeerAnswer {
+    lookup.ask.clone().expect("something to ask").ask().await
+}
+
+#[tokio::test]
+async fn test_peer_lookups_silent_servers_hold_up_no_other_call() {
+    let (l, mut app) = Lookups::new().await;
+    l.silence(true, true);
+    let begun = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    let file = app.ask_file(&l.bob, FILE.into());
+    let asked = tokio::spawn(begun.ask.unwrap().ask());
+    let filed = tokio::spawn(file.ask());
+    app.receive(None).await.unwrap();
+    assert!(!asked.is_finished() && !filed.is_finished());
+    l.silence(false, true);
+    let lookup = app
+        .continue_identity_lookup(asked.await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(copy_of(&lookup).dispatch_copy, DispatchCopy::Pending);
+    assert!(filed.await.unwrap().file().unwrap().bytes.is_ok());
+    let asked = tokio::spawn(lookup.ask.unwrap().ask());
+    app.receive(None).await.unwrap();
+    assert!(!asked.is_finished());
+    l.silence(false, false);
+    let found = take_answer(&mut app, asked.await.unwrap()).await;
+    assert_eq!(found.dispatch_copy, DispatchCopy::Read);
+    assert_eq!((l.homeserver_reads(), l.dispatch_reads()), (1, 1));
+}
+
+/// Two who look bob up at the same time share both requests, and a third who holds his copy
+/// by then waits for the Dispatch with them, without another read of the Homeserver.
+#[tokio::test]
+async fn test_peer_lookups_one_request_for_all_who_want_the_same() {
+    let (l, mut app) = Lookups::new().await;
+    let one = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    let two = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    let (first, second) = tokio::join!(ask(&one), ask(&two));
+    let one = app.continue_identity_lookup(first).await.unwrap();
+    let two = app.continue_identity_lookup(second).await.unwrap();
+    let three = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    assert_eq!(copy_of(&three).homeserver, HomeserverCopy::Held);
+    assert_eq!(copy_of(&three).dispatch_copy, DispatchCopy::Pending);
+    for lookup in [&one, &two, &three] {
+        let found = take_answer(&mut app, ask(lookup).await).await;
+        assert_eq!(found.dispatch_copy, DispatchCopy::Read);
+    }
+    assert_eq!((l.homeserver_reads(), l.dispatch_reads()), (1, 1));
+    // The same file is asked for once, another by itself.
+    let [file, same, other] =
+        [FILE, FILE, "/pub/sample/other.json"].map(|path| app.ask_file(&l.bob, path.into()));
+    let _ = file.clone().ask().await;
+    l.silence(true, false);
+    assert!(same.answered().is_some());
+    assert!(other.answered().is_none());
+}
+
+/// Nothing is left of a request whose ask was dropped: the next one asks anew.
+#[tokio::test]
+async fn test_peer_lookups_dropped_ask_is_forgotten() {
+    let (l, mut app) = Lookups::new().await;
+    drop(app.begin_identity_lookup(&l.bob, false).await.unwrap());
+    let lookup = homeserver_half(&mut app, &l.bob, false).await;
+    l.silence(false, true);
+    assert!(ask(&lookup).now_or_never().is_none());
+    drop(lookup);
+    l.silence(false, false);
+    let lookup = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    assert!(lookup.identity.is_none(), "the Homeserver is asked again");
+    let found = app.identity_of(&l.bob, false).await.unwrap();
+    assert_eq!(found.dispatch_copy, DispatchCopy::Read);
+    assert_eq!(l.dispatch_reads(), 2);
+}
+
+/// A request that began over 10 minutes ago answers nobody new: what it brings counts from
+/// then.
+#[tokio::test]
+async fn test_peer_lookups_request_over_ten_minutes_old_is_not_shared() {
+    let (l, mut app) = Lookups::new().await;
+    let old = homeserver_half(&mut app, &l.bob, false).await;
+    l.pair().clock.advance_ms(DOC_CACHE_MS);
+    let new = homeserver_half(&mut app, &l.bob, false).await;
+    let began = copy_of(&new).dispatch_lookup_ms;
+    assert_eq!(began, l.pair().clock.now_ms());
+    drop(old);
+    take_answer(&mut app, ask(&new).await).await;
+    assert_eq!(l.dispatch_reads(), 1);
+}
+
+/// The Dispatch's copy asked for under a document that a newer one replaced since doesn't
+/// answer for the newer one.
+#[tokio::test]
+async fn test_peer_lookups_newer_document_has_its_own_dispatch_ask() {
+    let (l, mut app) = Lookups::new().await;
+    let older = homeserver_half(&mut app, &l.bob, false).await;
+    let next = l.publish_next();
+    let newer = homeserver_half(&mut app, &l.bob, true).await;
+    assert_eq!(copy_of(&newer).doc.version(), next.version());
+    let answers = tokio::join!(ask(&older), ask(&newer));
+    assert_eq!(l.dispatch_reads(), 2);
+    let found = take_answer(&mut app, answers.1).await;
+    assert_eq!(found.dispatch_copy, DispatchCopy::Read);
+    let late = take_answer(&mut app, answers.0).await;
+    assert_eq!(late.doc.version(), next.version());
+    assert_eq!(late.dispatch_copy, DispatchCopy::Read);
+}
+
+/// A Homeserver's answer taken after a newer copy came replaces nothing, and one taken after
+/// the identity was seen equivocating counts for nothing.
+#[tokio::test]
+async fn test_peer_lookups_late_homeserver_answer_takes_nothing_back() {
+    let (l, mut app) = Lookups::new().await;
+    let begun = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    let older = ask(&begun).await;
+    let again = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    let same = ask(&again).await;
+    let next = l.publish_next();
+    l.pair().clock.advance_ms(1_000);
+    app.identity_of(&l.bob, true).await.unwrap();
+    let found = app.continue_identity_lookup(older).await.unwrap();
+    assert_eq!(copy_of(&found).doc.version(), next.version());
+    assert_eq!(
+        copy_of(&found).homeserver_read_ms,
+        Some(l.pair().clock.now_ms())
+    );
+
+    let mut body = next.body().clone();
+    body.policy.connect_requests.push = !body.policy.connect_requests.push;
+    let bob = &l.pair().bob;
+    let other = IdentityDoc::sign(bob.identity().key(), body).unwrap();
+    bob.homeserver().publish(&other).unwrap();
+    assert!(app.identity_of(&l.bob, true).await.is_err());
+    assert!(app.continue_identity_lookup(same).await.is_err());
+    assert!(app.begin_identity_lookup(&l.bob, false).await.is_err());
+}
+
+/// An answer the app got before it was closed, or restored from an older store, has a number
+/// that says nothing there: it is not taken, and the lookup begins anew.
+#[tokio::test]
+async fn test_peer_lookups_answer_of_an_earlier_load_is_not_taken() {
+    let (l, mut app) = Lookups::new().await;
+    for _ in 0..3 {
+        homeserver_half(&mut app, &l.bob, true).await;
+    }
+    let lookup = homeserver_half(&mut app, &l.bob, true).await;
+    let answer = ask(&lookup).await;
+    drop(app);
+    let mut app = l.load().await;
+    l.pair().clock.advance_ms(DOC_CACHE_MS);
+    let anew = app.continue_identity_lookup(answer).await.unwrap();
+    assert!(anew.identity.is_none());
+    let anew = app
+        .continue_identity_lookup(ask(&anew).await)
+        .await
+        .unwrap();
+    let found = take_answer(&mut app, ask(&anew).await).await;
+    assert_eq!(found.dispatch_lookup_ms, l.pair().clock.now_ms());
+    assert_eq!(l.dispatch_reads(), 2);
+}
+
+/// An app just loaded that can't read its own entry yet still says what to ask of the
+/// counterparty: never that nothing is, as if the old copy were fresh.
+#[tokio::test]
+async fn test_peer_lookups_failed_own_entry_never_hides_an_ask() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    l.pair().clock.advance_ms(DOC_CACHE_MS);
+    drop(app);
+    let mut app = l.load().await;
+    l.servers.own_fails.store(true, Ordering::SeqCst);
+    assert!(app.check_own_key().await.is_err());
+    let lookup = homeserver_half(&mut app, &l.bob, false).await;
+    assert_eq!(copy_of(&lookup).dispatch_copy, DispatchCopy::Pending);
+    let found = take_answer(&mut app, ask(&lookup).await).await;
+    let now = l.pair().clock.now_ms();
+    assert_eq!(found.may_act(now, Initiator::Automatic, 0), MayAct::Now);
+    assert_eq!((l.homeserver_reads(), l.dispatch_reads()), (2, 2));
+}
+
+/// The answer to one ask is no answer to another.
+#[tokio::test]
+async fn test_peer_lookups_file_is_no_answer_to_a_lookup() {
+    let (l, mut app) = Lookups::new().await;
+    let homeserver = l.pair().bob.homeserver();
+    homeserver.put(l.bob, FILE, b"{}".to_vec());
+    let began = l.pair().clock.now_ms();
+    homeserver.slow_reads(l.bob, Arc::clone(&l.pair().clock), 300);
+    let answer = app.ask_file(&l.bob, FILE.into()).ask().await;
+    assert!(answer.dispatch().is_none());
+    let file = answer.file().unwrap();
+    assert_eq!((file.began_ms, file.ended_ms), (began, began + 300));
+    assert_eq!(file.bytes, Ok(Some(b"{}".to_vec())));
+    let refused = app.continue_identity_lookup(answer).await.unwrap_err();
+    assert!(matches!(
+        refused,
+        crate::app::AppError::Refused(crate::app::Refusal::Usage(_))
+    ));
+}
