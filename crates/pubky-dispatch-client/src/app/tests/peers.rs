@@ -12,7 +12,7 @@ use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{AppCert, IdentityDoc, ListedApp};
 
 use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, received};
-use super::flows::{denies, deny_list_apps, manager_of};
+use super::flows::{denies, join_holding, manager_of};
 use super::moves::has;
 use super::shared_flows::ItemsProtocol;
 use super::*;
@@ -851,23 +851,36 @@ async fn test_peers_receive_and_look_up_reports_both_reads() {
     }
 }
 
-/// A read that stopped would stop there again, so nobody is asked and it isn't made twice: the
-/// call the protocol failed is tried once. An app halted since has nobody asked either.
+/// A read that stopped would stop there again, so it isn't made twice: the call the protocol
+/// failed is tried once. The sender is asked all the same, so the next read judges his message
+/// in its place, before it goes on to his block. An app halted since awaits nobody.
 #[tokio::test]
 async fn test_peers_receive_and_look_up_tries_a_failed_call_once() {
     let w = World::new();
-    let (mut manager, mut reader) = deny_list_apps(&w).await;
+    let mut manager = manager_of(&w).await;
+    let permissions = [Permission::ListsRead, Permission::ReplyAdd];
+    let mut reader = join_holding(&w, "reader", &permissions).await;
     let bob = w.bob.public();
     let (seq, _) = w.note(reader.app_id(), "hello");
     manager.deny(&[1; 32]).await.unwrap();
+    manager.deny(&bob).await.unwrap();
     *w.protocol.failing_deny.lock().unwrap() = 1;
     let report = reader.receive_and_look_up(None).await.unwrap();
     assert!(report.stopped);
     assert_eq!(held(&report.events), [seq]);
-    assert_eq!(report.senders_awaited, 1);
-    assert_eq!(w.homeserver.identity_reads(&bob), 0);
+    assert_eq!(report.senders_awaited, 0);
+    assert_eq!(w.homeserver.identity_reads(&bob), 1);
     assert!(denies(&w.protocol).is_empty(), "not tried again");
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
+
+    let report = reader.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+    assert_eq!(denies(&w.protocol), [([1; 32], true), (bob, true)]);
+
+    w.clock.advance_ms(DOC_CACHE_MS);
+    let carol = Sender::new(&w, "carol");
+    carol.note(&w, reader.app_id());
+    assert_eq!(reader.receive(None).await.unwrap().senders_awaited, 1);
     let reason = "test".to_owned();
     reader.raise(Alarm::Rollback { reason }).await;
     assert_eq!(reader.senders_awaited(), 0);

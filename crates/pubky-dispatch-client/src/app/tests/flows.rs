@@ -6428,7 +6428,7 @@ async fn test_submit_batch_local_writes_over_the_bound_are_refused_unkept() {
 }
 
 /// An own app of alice's, `name`, holding `permissions`, joined on its own store.
-async fn join_holding(w: &World, name: &str, permissions: &[Permission]) -> App {
+pub(super) async fn join_holding(w: &World, name: &str, permissions: &[Permission]) -> App {
     let request = w
         .signer
         .approve(
@@ -6584,7 +6584,7 @@ pub(super) fn denies(protocol: &SampleProtocol) -> Vec<([u8; 32], bool)> {
 }
 
 /// A manager that changes the deny list, and a reader with `lists.read`.
-pub(super) async fn deny_list_apps(w: &World) -> (App, App) {
+async fn deny_list_apps(w: &World) -> (App, App) {
     // The manager has a protocol of its own, so what reaches `w.protocol` is the reader's.
     let manager = join_with(
         w,

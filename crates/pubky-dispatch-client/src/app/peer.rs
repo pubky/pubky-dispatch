@@ -619,8 +619,10 @@ impl App {
 
     /// [`App::receive`] for a host that makes no request to others itself: it asks for the
     /// senders the read awaits with [`drive_peers`], and reads once more if an entry can then
-    /// be judged. It holds the app until the last of them answered or failed, so a host that
-    /// uses the app for anything else meanwhile calls [`App::receive`] and [`drive_peers`].
+    /// be judged. After a read that stopped ([`ReceiveReport::stopped`]) it asks them too, but
+    /// leaves their entries to the next read. It holds the app until the last of them answered
+    /// or failed, so a host that uses the app for anything else meanwhile calls
+    /// [`App::receive`] and [`drive_peers`].
     /// The report is that of both reads: the events of both, an entry the second met again
     /// told once, the worse of what they said of the held cursor, and where the second ended.
     ///
@@ -634,13 +636,14 @@ impl App {
     ) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
             let mut report = self.receive(wait).await?;
-            // A read that stopped stops there again, whatever the senders answer.
-            if report.senders_awaited == 0 || report.more || report.stopped {
+            if report.senders_awaited == 0 || report.more {
                 return Ok(report);
             }
             self.events = std::mem::take(&mut report.events);
             self.drive_own_peers().await?;
-            if self.peer_requests.to_judge() {
+            // A read that stopped stops there again, whatever the senders answered. The next
+            // one judges their entries, each in its place on the feed.
+            if self.peer_requests.to_judge() && !report.stopped {
                 self.events
                     .retain(|event| !matches!(event, AppEvent::Held { .. }));
                 return Ok(self.read_feed(None).await?.after(&report));
