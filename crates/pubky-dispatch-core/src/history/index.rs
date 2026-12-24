@@ -209,13 +209,14 @@ impl IndexRoot {
     }
 
     /// The time in Unix milliseconds up to which a lost part of the index may have listed a
-    /// record, `None` while none was lost (Dispatch spec 10.4 "A lost part").
+    /// record, `None` while none was lost (Dispatch wire 3.14).
     pub fn lost_before(&self) -> Option<u64> {
         self.lost_before
     }
 
     /// Whether a lost part of the index may have listed a record of `dated_ms`, the time its
-    /// protocol gives it: then it can't be told where the index doesn't list the record.
+    /// protocol gives it: then it can't be told where the index doesn't list the record (Dispatch
+    /// wire 3.14 "A key no file lists").
     pub fn may_have_listed(&self, dated_ms: u64) -> bool {
         self.lost_before.is_some_and(|before| before > dated_ms)
     }
