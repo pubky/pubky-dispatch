@@ -248,6 +248,9 @@ pub struct Signer {
     /// Set while a restore or a take-over goes on with these records: what it restores from
     /// judges the copies of an account they don't name ([`Signer::judged`]).
     restores_next: bool,
+    /// Set where what a copy shows became the error in place of a creation conflict
+    /// ([`Signer::judged`]), which that error no longer tells ([`Signer::ends_the_call`]).
+    conflict_judged: bool,
     /// What the [`Signer::run_due`] in progress left because a bound cut it short.
     left: RunDue,
     /// What the public call in progress may still do: one budget for the whole call, however
@@ -406,6 +409,7 @@ impl Signer {
             flow,
             unsure: false,
             restores_next: false,
+            conflict_judged: false,
             left: RunDue::default(),
             run: Arc::default(),
         };
@@ -2647,8 +2651,22 @@ impl Signer {
         }
         match Box::pin(self.judge_signed_copies()).await {
             Ok(()) | Err(SignerError::Homeserver(_)) => error.into(),
-            Err(stopped) => stopped,
+            Err(stopped) => {
+                self.conflict_judged = true;
+                stopped
+            }
         }
+    }
+
+    /// Whether `error`, of a step of the call in progress, ends the call where another step's
+    /// failure holds back no other: the step met a creation conflict, also where a copy then
+    /// gave the error ([`Signer::judged`]), or found another install named. Each is about the
+    /// account every step asks for, so none is asked for past it (Dispatch spec 4.3, 12.8). A
+    /// call that asks this clears `conflict_judged` as it begins.
+    pub(super) fn ends_the_call(&self, error: &SignerError) -> bool {
+        self.conflict_judged
+            || error.is_creation_conflict()
+            || matches!(error, SignerError::NotNamed { .. })
     }
 
     /// Judge the signer backup and a newer `identity.json` on the Homeserver, asking the
@@ -3428,7 +3446,8 @@ impl Signer {
 
     /// Take `copy`, another install's verified version, as the newest, ending any hand-over and
     /// flow: this install stops as one that isn't named, keeping its key and records (Dispatch
-    /// spec 4.3; wire 3.12).
+    /// spec 4.3; wire 3.12). Nothing is kept for a restore that comes next, as in
+    /// [`Signer::managed_by`].
     pub(super) async fn named_elsewhere(
         &mut self,
         copy: &IdentityDoc,
@@ -3436,6 +3455,9 @@ impl Signer {
     ) -> Result<()> {
         let version = copy.version();
         let signer = copy.body().signer;
+        if self.restores_next {
+            return Err(SignerError::NotNamed { install: signer });
+        }
         let mut state = self.state.clone();
         // The Dispatch's copy is one it holds; any other source's may be one it never took.
         if source == Source::Dispatch {
@@ -3465,12 +3487,16 @@ impl Signer {
 
     /// A newer version of this install's own, `version` at `generation`, seen at `source`:
     /// its records are behind, and it signs nothing more until a restore, ending the flow.
+    /// Nothing is kept for a restore that comes next, as in [`Signer::managed_by`].
     async fn records_behind(
         &mut self,
         source: Source,
         version: u64,
         generation: u64,
     ) -> Result<()> {
+        if self.restores_next {
+            return Err(Refusal::RecordsBehind { version }.into());
+        }
         let mut state = self.state.clone();
         state.generation_seen = state.generation_seen.max(generation);
         // A backup owed would hold the older records: the one there is newer.
@@ -3486,8 +3512,13 @@ impl Signer {
         Err(Refusal::RecordsBehind { version }.into())
     }
 
-    /// Another install is the signer: this one stops signing (Dispatch spec 4.3, 12.8).
+    /// Another install is the signer: this one stops signing (Dispatch spec 4.3, 12.8). A
+    /// restore or a take-over that comes next reads who signs again, and replaces these
+    /// records or leaves them as they are, so nothing is kept for it here.
     async fn managed_by(&mut self, install: [u8; 16]) -> Result<()> {
+        if self.restores_next {
+            return Err(SignerError::NotNamed { install });
+        }
         let mut state = self.state.clone();
         Self::managed_in(&mut state, install);
         // An erasure in progress ends without erasing, in the same commit (Dispatch spec 12.7).

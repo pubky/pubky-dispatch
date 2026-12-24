@@ -183,6 +183,56 @@ impl App {
         .await
     }
 
+    /// Whether a message that names `sender` as its sender waits undecided, so a host can put
+    /// off what that message might change. It is answered from the app's own state, asking
+    /// no service, and turns `false` with the read ([`App::receive`]) that decides the last such
+    /// message, or once the last is no longer stored.
+    ///
+    /// Three kinds of entry count (Dispatch spec 8.2):
+    /// - one the feed's cursor stays before that isn't processed, whatever it waits for: its
+    ///   sender's check, its protocol's turn, a store that fails, an answer to its effect. One
+    ///   already processed ahead of the cursor doesn't count;
+    /// - one stored locally because its sender couldn't be checked
+    ///   ([`ParkReason::Unverifiable`]);
+    /// - one stored locally, for whatever reason, that doesn't read as a message
+    ///   ([`ParkedSummary::readable`] `false`), as after damage to the store. Stored for a
+    ///   reason that is tried again ([`ParkReason::tried_again`]), its next retry drops it, or
+    ///   fails with [`StoreError::Corrupt`] when its bytes don't decode. Stored for any other
+    ///   reason, no read ends it: it counts until the host forgets it ([`App::forget_parked`]).
+    ///
+    /// Any other stored entry doesn't count: its sender was checked and it reads as a message,
+    /// so the host judges by its reason, sender and kind whether it matters
+    /// ([`App::parked_entries`], [`App::parked_entry`]).
+    ///
+    /// **The sender is the one the feed names,** which may not be verified yet. An entry that
+    /// names an identity falsely makes this `true` for that identity until a read drops it,
+    /// or until the bounds on stored entries do, and nothing more: use the answer only to put
+    /// something off, never as word from that identity.
+    ///
+    /// **What `false` leaves open.** A message no read has reached yet isn't known here, and
+    /// one the app can't open is passed, not kept back ([`AppEvent::Unopenable`]).
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn has_undecided_from(&mut self, sender: &[u8; 32]) -> Result<bool, AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            // `held/` keeps each entry the cursor stays before; `seen/` marks those of them
+            // that are processed.
+            Ok(self
+                .state
+                .held
+                .iter()
+                .any(|(seq, held)| held.sender == *sender && !self.state.seen.contains(seq))
+                || self.state.parked.values().any(|stored| {
+                    stored.sender == *sender
+                        && (stored.reason == ParkReason::Unverifiable || opened(stored).is_none())
+                }))
+        })
+        .await
+    }
+
     /// The entry stored locally at local ID `id`, `None` when there is none. A duty event
     /// can name an entry that isn't there: one a restore told again from a backup that
     /// didn't carry the entry, such as a plain backup, which carries only the entries that

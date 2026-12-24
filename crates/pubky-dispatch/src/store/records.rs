@@ -1,12 +1,14 @@
-//! The records a `GET /records` page lists (Dispatch wire 7.4.9), read from the request's
-//! snapshot after the lock ([`SnapshotRead`]), so a page is the state at the request's
-//! stamped service time however many reads it takes.
+//! What a `GET /records` or `GET /claims` page lists (Dispatch wire 7.4.8, 7.4.9), read from
+//! the request's snapshot after the lock ([`SnapshotRead`]), so a page is the state at the
+//! request's stamped service time however many reads it takes.
 
 use sqlx::Row;
 
+use pubky_dispatch_core::claims::Claim;
+
 use super::{
     SnapshotRead, StoreError, StoredRecord, from_db,
-    ops::{RECORD_COLUMNS, record_of},
+    ops::{RECORD_COLUMNS, aged_before, claim_of, record_of},
     to_db,
 };
 
@@ -54,6 +56,35 @@ impl SnapshotRead {
         .await
         .map_err(StoreError::from_db)?;
         rows.iter().map(record_of).collect()
+    }
+
+    /// Up to `limit` claims whose keys come after `after`, ordered by key, without those that
+    /// may be deleted at `base_ms`, the time base (Dispatch wire 6.8, 7.4.8). The primary key
+    /// has this order, so a page reads only what it shows and the claims it leaves out.
+    pub async fn claims_after(
+        &mut self,
+        after: Option<&[u8; 32]>,
+        base_ms: u64,
+        max_claim_age_ms: u64,
+        limit: u64,
+    ) -> Result<Vec<([u8; 32], Claim)>, StoreError> {
+        let id = self.id.clone();
+        let rows = sqlx::query(
+            "SELECT claim_key, state FROM claims WHERE account_id = $1 AND claim_key > $2 \
+             AND (delete_after_ms IS NULL OR delete_after_ms > $3) \
+             AND (delete_after_entry_ms IS NULL OR delete_after_entry_ms > $4) \
+             ORDER BY claim_key LIMIT $5",
+        )
+        .bind(id)
+        // Every key comes after the empty one.
+        .bind(after.map_or(&[][..], |key| key.as_slice()))
+        .bind(to_db(base_ms, "time")?)
+        .bind(aged_before(base_ms, max_claim_age_ms)?)
+        .bind(to_db(limit, "a page's limit")?)
+        .fetch_all(&mut *self.tx)
+        .await
+        .map_err(StoreError::from_db)?;
+        rows.iter().map(claim_of).collect()
     }
 
     /// The last `seq` the account gave out, in this snapshot.

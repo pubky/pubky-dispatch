@@ -271,8 +271,8 @@ enum PageRead {
     Claim(claims::ClaimRead),
     /// `GET /allow`'s lists, from the snapshot of the state under the lock.
     Allow(allow::AllowRead),
-    /// A `GET /records` page, from the snapshot of the state under the lock.
-    Records(records::RecordsRead),
+    /// A `GET /records` or `GET /claims` page, from the snapshot of the state under the lock.
+    List(records::ListRead),
 }
 
 impl Answer {
@@ -1005,7 +1005,7 @@ impl Service {
             // refused above. Whether the app is current and may read is judged under the lock.
             let reading_app = verified
                 .as_ref()
-                .filter(|_| matches!(call, Call::GetAllow | Call::ListRecords))
+                .filter(|_| matches!(call, Call::GetAllow | Call::ListRecords | Call::ListClaims))
                 .map(batch::VerifiedApp::app_id);
             let begun = if let Some(app) = reading_app {
                 self.store.begin_reading(&account, app).await
@@ -1153,6 +1153,7 @@ impl Service {
             }
             Call::Ops
             | Call::GetClaim(_)
+            | Call::ListClaims
             | Call::Feed
             | Call::PutPeers
             | Call::Append
@@ -1709,7 +1710,7 @@ impl Service {
                 let body = match *read {
                     PageRead::Claim(read) => self.claim_body(&read).await,
                     PageRead::Allow(read) => Self::allow_body(read).await,
-                    PageRead::Records(read) => Self::records_body(read).await,
+                    PageRead::List(read) => Self::list_body(read).await,
                 };
                 match body {
                     Ok(body) => Answer::ok(body).with_head(Some(head)),
@@ -1831,6 +1832,15 @@ impl Service {
                 })?;
                 return self
                     .list_records(txn, signer, writer.as_ref(), query)
+                    .await
+                    .map_err(Refused::with_head);
+            }
+            Call::ListClaims => {
+                let query = request.route.query.as_ref().map_err(|_| {
+                    Refused::with_head(ApiError::bad_request("7.1: the query doesn't decode"))
+                })?;
+                return self
+                    .list_claims(txn, signer, held, writer.as_ref(), query, base_ms, time_ms)
                     .await
                     .map_err(Refused::with_head);
             }

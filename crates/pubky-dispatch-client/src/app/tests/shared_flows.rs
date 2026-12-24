@@ -10460,6 +10460,30 @@ async fn test_scripted_records_query_and_key_are_read_as_the_service_reads_them(
 }
 
 #[tokio::test]
+async fn test_scripted_claims_query_is_read_as_the_service_reads_it() {
+    let s = Setup::new();
+    let phone = s.join("phone").await;
+    let me = Some(phone.app_id());
+    let key = pubky_dispatch_core::enc::b64(&CLAIM);
+    for rest in [
+        "claims?after=AAAA".to_owned(),
+        format!("claims?after={key}="),
+        "claims?limit=+5".to_owned(),
+        "claims?limit=0".to_owned(),
+        "claims?limit=1001".to_owned(),
+        "claims?limit=5&limit=5".to_owned(),
+        "claims?limit=%zz".to_owned(),
+    ] {
+        let refused = (400, json!("bad_request"), true);
+        assert_eq!(scripted_get(&s, me, &rest), refused, "{rest}");
+    }
+    for rest in ["claims".to_owned(), format!("claims?after={key}&limit=%35")] {
+        let page = scripted_page(&s, me, &rest);
+        assert_eq!((&page["claims"], &page["next"]), (&json!([]), &json!(null)));
+    }
+}
+
+#[tokio::test]
 async fn test_scripted_records_list_after_compares_the_key_text() {
     let s = Setup::new();
     let mut phone = s.join("phone").await;
@@ -11810,6 +11834,7 @@ async fn test_scripted_first_call_without_a_record_is_refused_alike_at_every_rou
         ("GET", "feed".to_owned()),
         ("GET", "allow".to_owned()),
         ("GET", format!("claims/{claim}")),
+        ("GET", "claims".to_owned()),
         ("POST", "recovery/upload".to_owned()),
         ("GET", "directory".to_owned()),
         ("GET", "apps".to_owned()),

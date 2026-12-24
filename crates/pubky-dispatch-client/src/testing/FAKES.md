@@ -305,10 +305,13 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
 - **`GET /claims/{claim_key}`** (Dispatch wire 7.4.8), in `dispatch/shared.rs`: only an own app
   holding `claims.read`, checked before the key, as at the service
   (`crates/pubky-dispatch/src/service/claims.rs`); then a key that isn't `b64(32)` is `400`.
+- **`GET /claims`** (Dispatch wire 7.4.8), in `dispatch/shared.rs`: the same check, after a
+  query that doesn't decode. Order by the key's bytes, `after`, `limit`, `next`, the byte
+  budget with its first view shown, and claims that may be deleted left out are the service's.
 - **Calls of an app of another identity it doesn't make** (`dispatch/inbox.rs`), as at the
   service (`crates/pubky-dispatch/src/service/rules.rs`, `other_app_refusal`; Dispatch wire
   7.4, 7.6): `403 permission_missing` at the reads only own apps make (`GET /feed`, `GET
-  /claims/{claim_key}`, `GET /allow`, `GET /records/{key}`, `GET /records`), the key bundle
+  /claims/{claim_key}`, `GET /claims`, `GET /allow`, `GET /records/{key}`, `GET /records`), the key bundle
   calls, a leave, the hand-over and the signer's calls (`PUT /identity`, revoke, `GET
   /apps`, `POST /recovery/admission`, `POST /erase`) and every other call of Dispatch wire 7.4,
   a recovery upload, push, the connect reads and the move's included; a batch `403

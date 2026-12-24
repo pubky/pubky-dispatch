@@ -35,7 +35,7 @@ async fn app_holding_bobs_document(w: &World) -> App {
 
 /// Bob's next `identity.json` on his Homeserver, listing `cert` in place of the one his app
 /// was listed with: a renewal.
-fn publish_renewal(w: &World, cert: &AppCert) {
+pub(super) fn publish_renewal(w: &World, cert: &AppCert) {
     let held = w.homeserver.identity_doc(&w.bob.public()).unwrap();
     let mut body = held.body().clone();
     body.version += 1;
@@ -49,7 +49,7 @@ fn publish_renewal(w: &World, cert: &AppCert) {
 }
 
 /// A note from bob's app under `cert`.
-fn note_under(w: &World, cert: &AppCert, to: [u8; 16], text: &str) -> u64 {
+pub(super) fn note_under(w: &World, cert: &AppCert, to: [u8; 16], text: &str) -> u64 {
     w.dispatch
         .send(
             &w.bob,

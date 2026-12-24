@@ -513,6 +513,9 @@ pub(crate) struct HeldEntry {
     pub(crate) receipt: EntryReceipt,
     /// The acceptance time the page of the receipt showed: a later page shows the same.
     pub(crate) accepted_at_ms: u64,
+    /// The sender the feed names for the entry, before any check of it.
+    #[serde(with = "serde_b64")]
+    pub(crate) sender: [u8; 32],
 }
 
 impl HeldEntry {
@@ -1484,6 +1487,7 @@ mod tests {
                     receipt: receipt(),
                     since_ms: seq,
                     accepted_at_ms: seq,
+                    sender: [7; 32],
                 },
             )
             .unwrap();
@@ -1506,6 +1510,7 @@ mod tests {
                 receipt: receipt(),
                 since_ms: 599,
                 accepted_at_ms: 599,
+                sender: [7; 32],
             })
         );
         assert_eq!(reader.get_raw(b"p/x").await.unwrap(), Some(b"1".to_vec()));
