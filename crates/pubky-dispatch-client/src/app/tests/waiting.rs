@@ -625,6 +625,16 @@ async fn test_admission_backup_checks_the_first_observation() {
     observation.accepted_at_ms = observation.receipt.read_at_ms + 1;
     assert!(timing.waiting.validate(&timing, &app.protocols).is_err());
 
+    let mut sender = backup.clone();
+    let (_, observation) = sender
+        .waiting
+        .held
+        .iter_mut()
+        .find(|(seq, _)| *seq == parked)
+        .unwrap();
+    observation.sender[0] ^= 1;
+    assert!(sender.waiting.validate(&sender, &app.protocols).is_err());
+
     let mut custody = backup;
     let (_, stored) = custody
         .waiting
@@ -1493,22 +1503,26 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
         OtherEntry,
         EntryAcceptedLater,
         OtherInvitation,
+        OtherSender,
         Unreadable,
         Missed,
         Chain,
         Stub,
         OtherThanAStoredEntry,
+        OtherSenderThanAStoredEntry,
         OtherThanAnEntryProcessedAhead,
     }
     for shown in [
         Shown::OtherEntry,
         Shown::EntryAcceptedLater,
         Shown::OtherInvitation,
+        Shown::OtherSender,
         Shown::Unreadable,
         Shown::Missed,
         Shown::Chain,
         Shown::Stub,
         Shown::OtherThanAStoredEntry,
+        Shown::OtherSenderThanAStoredEntry,
         Shown::OtherThanAnEntryProcessedAhead,
     ] {
         let w = World::new();
@@ -1532,11 +1546,15 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
         // The observation an earlier page left at `at`, which the next page contradicts.
         let mut tx = app.tx().unwrap();
         let at = match shown {
-            Shown::OtherEntry | Shown::EntryAcceptedLater | Shown::OtherInvitation => {
+            Shown::OtherEntry
+            | Shown::EntryAcceptedLater
+            | Shown::OtherInvitation
+            | Shown::OtherSender => {
                 let mut held = observed;
                 match shown {
                     Shown::OtherEntry => held.receipt.entry_id[0] ^= 1,
                     Shown::OtherInvitation => held.receipt.invite_code_hash = Some([9; 32]),
+                    Shown::OtherSender => held.sender[0] ^= 1,
                     _ => held.accepted_at_ms -= 1,
                 }
                 tx.put(&key::held(held_seq), &held).unwrap();
@@ -1553,6 +1571,11 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
                 let mut stored = app.stored_at(stored_seq).unwrap().clone();
                 stored.receipt.entry_id[0] ^= 1;
                 tx.put(&key::parked(id), &stored).unwrap();
+                stored_seq
+            }
+            Shown::OtherSenderThanAStoredEntry => {
+                // Without the observation beside it, which would differ too.
+                tx.delete(&key::held(stored_seq)).unwrap();
                 stored_seq
             }
             Shown::Unreadable | Shown::Missed | Shown::Chain | Shown::Stub => {
@@ -1597,6 +1620,18 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
         let mut app = App::load(w.env(), p.clone(), World::config(), me)
             .await
             .unwrap();
+        if matches!(shown, Shown::OtherSenderThanAStoredEntry) {
+            // A stored entry's own sender is its certificate's, so the page changes.
+            let mut items = w.dispatch.shown(me);
+            items.retain(|item| item["seq"].as_u64().unwrap() > cursor.seq);
+            let item = items.iter_mut().find(|item| item["seq"] == at).unwrap();
+            item["sender"] = json!(pubky_dispatch_core::enc::pubky_id(&w.alice.public()));
+            w.dispatch.fail_next(Fault::Replace {
+                path: "feed".into(),
+                member: "items".into(),
+                value: json!(items),
+            });
+        }
         let kept = (
             app.state.held.get(&at).copied(),
             app.stored_at(at).map(|stored| stored.receipt),
