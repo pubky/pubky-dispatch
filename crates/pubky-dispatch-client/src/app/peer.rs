@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
+use std::ops::Bound;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -37,7 +38,9 @@ use pubky_dispatch_core::records::IdentityDoc;
 
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
-use super::{App, AppError, AppEvent, ReceiveReport, ServiceTimeSample, identity};
+use super::{
+    App, AppError, AppEvent, PARKED_RETRIES_PER_READ, ReceiveReport, ServiceTimeSample, identity,
+};
 use crate::client::answers::FeedPage;
 use crate::transport::BoxFuture;
 
@@ -140,6 +143,8 @@ pub(super) struct PeerRequests {
     awaited: BTreeMap<[u8; 32], AwaitedSender>,
     /// The entries stored locally that wait for one, by local ID.
     stored: BTreeMap<u64, AwaitingEntry>,
+    /// The last sender noted for an entry stored locally ([`App::await_stored_senders`]).
+    stored_noted: [u8; 32],
     /// A copy came that the next read can judge an entry by.
     to_judge: bool,
     /// What `to_judge` was as the last read began.
@@ -632,11 +637,25 @@ impl App {
     }
 
     /// The entries stored locally at `ids` still wait for their senders: note those senders for
-    /// this read.
+    /// this read, at most [`PARKED_RETRIES_PER_READ`] besides those still to be asked. The next
+    /// read goes on after the last one and round again, so senders who don't answer aren't all
+    /// asked again at every read.
     pub(super) async fn await_stored_senders(&mut self, ids: &[u64]) -> Result<(), AppError> {
+        let requests = &self.peer_requests;
         let stored = ids.iter().filter_map(|id| self.state.parked.get(id));
-        let senders: BTreeSet<[u8; 32]> = stored.map(|entry| entry.sender).collect();
-        for sender in senders {
+        let senders: BTreeSet<[u8; 32]> = stored
+            .map(|entry| entry.sender)
+            .filter(|sender| !requests.awaited.get(sender).is_some_and(|s| s.due))
+            .collect();
+        let last = requests.stored_noted;
+        let turn: Vec<[u8; 32]> = senders
+            .range((Bound::Excluded(last), Bound::Unbounded))
+            .chain(senders.range(..=last))
+            .take(PARKED_RETRIES_PER_READ)
+            .copied()
+            .collect();
+        for sender in turn {
+            self.peer_requests.stored_noted = sender;
             let awaited = self.peer_requests.awaited.get(&sender);
             let unlisted = awaited.is_some_and(|sender| sender.begun_since_ms.is_some());
             self.await_sender(&sender, unlisted).await?;
