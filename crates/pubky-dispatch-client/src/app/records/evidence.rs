@@ -28,9 +28,22 @@ pub(super) struct SignedDelete {
     #[serde(with = "stored_doc")]
     pub(super) op: SignedDoc,
     pub(super) cert: SignedDoc,
-    /// Whether its value was opened. Until then its size alone says it is a delete, which
-    /// proves nothing (Dispatch wire 6.2 step 7): the app doesn't hold its key yet.
-    pub(super) opened: bool,
+    pub(super) state: DeleteState,
+}
+
+/// What the checks of "Accepting a write" say of a delete whose certificate grants it (Dispatch
+/// wire 6.2), the least certain first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DeleteState {
+    /// The app doesn't hold its key yet. Its size alone says it is a delete, which proves
+    /// nothing (step 7).
+    Unopened,
+    /// It opened, but nothing shows that its certificate was in force when it was made (step 4).
+    /// The record isn't deleted by it.
+    NotTaken,
+    /// It passed every check: the record is deleted.
+    Taken,
 }
 
 mod write_version_serde {
@@ -138,8 +151,14 @@ impl App {
         let put_back = upload_version.is_some()
             && !write.deleted
             && held.is_some_and(|h| {
-                h.deleted_in_history(&self.protocols)
-                    && h.base_write().0.generation < write.applied.generation
+                let (version, applied, _) = h.base_write();
+                // A record only found gone went after the application last seen.
+                let deleted_after = if h.gone {
+                    applied.generation
+                } else {
+                    version.generation
+                };
+                h.deleted_in_history(&self.protocols) && deleted_after < write.applied.generation
             });
         let shown = ShownWrite {
             version: version.version,

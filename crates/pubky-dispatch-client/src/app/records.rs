@@ -37,7 +37,7 @@ mod collection;
 mod evidence;
 mod inventory;
 mod page_reader;
-use evidence::{FollowedWrite, Historical, Placement, SignedDelete, position};
+use evidence::{DeleteState, FollowedWrite, Historical, Placement, SignedDelete, position};
 pub(super) use page_reader::PageReader;
 pub(super) mod previous;
 
@@ -605,8 +605,9 @@ pub struct SharedRecord {
     /// The Dispatch's current write is one the app didn't take on the service's word only, a
     /// missing date or the certificate the service chose: it names nobody and isn't
     /// flagged, the content is what the app trusts, and its next write builds on that
-    /// write's version (Dispatch spec 8.2). So is what may be the delete of a record that
-    /// belongs to a history, until the app holds the key that opens it. A protocol that pauses
+    /// write's version (Dispatch spec 8.2). So is a delete of a record that belongs to a
+    /// history, until the app holds what shows it to be one: the key that opens it, and a
+    /// certificate of its writer that grants it. A protocol that pauses
     /// a record over a write it can't trust sees the pause here; it lasts until a write the app
     /// takes replaces it.
     pub not_taken: bool,
@@ -1078,11 +1079,13 @@ impl HeldRecord {
     /// Whether the app keeps this copy though the Dispatch shows the record deleted, or holds
     /// nothing at its key (Dispatch spec 8.2).
     fn kept_over_delete(&self, protocols: &super::ProtocolSet) -> bool {
-        let deleted = self.gone || self.followed_delete().is_some_and(|d| d.opened);
+        let taken = |delete: &SignedDelete| delete.state == DeleteState::Taken;
+        let deleted = self.gone || self.followed_delete().is_some_and(taken);
         deleted && self.live() && protocols.has_history(&self.collection, &self.policy)
     }
 
-    /// The delete the app keeps its copy over, or what may be one: its key isn't held yet.
+    /// The delete the app keeps its copy over, or one its certificate grants and that the app
+    /// can't take yet.
     fn followed_delete(&self) -> Option<&SignedDelete> {
         let follow = self.follow.as_ref().filter(|f| !f.named && self.live())?;
         follow.delete.as_ref()
@@ -1094,8 +1097,8 @@ impl HeldRecord {
         if self.gone && !self.kept_over_delete(protocols) {
             return false;
         }
-        self.content.waits_for_key()
-            || (!self.gone && self.followed_delete().is_some_and(|d| !d.opened))
+        let unopened = |delete: &SignedDelete| delete.state == DeleteState::Unopened;
+        self.content.waits_for_key() || (!self.gone && self.followed_delete().is_some_and(unopened))
     }
 
     /// Whether the record belongs to a history and may be deleted as far as the app knows, with
@@ -1106,8 +1109,9 @@ impl HeldRecord {
     }
 
     /// What the app uploads of the record for a move or a recovery (Dispatch spec 8.2, 12.6
-    /// step 3): the write it holds, or the delete it keeps a copy over, which would make the
-    /// record live again. `None` for a copy whose delete it never read.
+    /// step 3): the write it holds, or the delete it follows in its place, also one it can't
+    /// take: the copy would make the record live again. `None` for a copy whose delete it never
+    /// read.
     fn into_evidence(self, protocols: &super::ProtocolSet) -> Option<KeptOp> {
         if let Some(SignedDelete { op, cert, .. }) = self.followed_delete().cloned() {
             let proof = self.follow.and_then(|f| f.proof);
@@ -3349,7 +3353,9 @@ impl App {
                 let applied = (record.version, record.applied);
                 (&record.op, &record.cert, record.proof.as_ref(), applied)
             });
-            let delete = record.followed_delete().filter(|delete| !delete.opened);
+            let delete = record
+                .followed_delete()
+                .filter(|delete| delete.state == DeleteState::Unopened);
             let delete = delete.zip(record.follow.as_ref()).map(|(delete, follow)| {
                 let applied = (follow.version.version, follow.applied);
                 (&delete.op, &delete.cert, follow.proof.as_ref(), applied)
@@ -3932,6 +3938,12 @@ impl App {
             return Ok(());
         };
         let current = placement.at.filter(|_| placement.historical.is_none());
+        let was_deleted = held.kept_over_delete(&self.protocols);
+        let taken = write
+            .delete
+            .as_ref()
+            .is_some_and(|delete| delete.state == DeleteState::Taken);
+        let mut changed = false;
         if write.applied.item_hash == held.item_hash {
             write.retain(held.write_version(), held.proof.as_ref());
         }
@@ -3941,22 +3953,20 @@ impl App {
         {
             followed.retain(write.version, write.proof.as_ref());
             followed.written_at_ms = time.or(followed.written_at_ms);
-            followed.named |= write.named;
-            if let Some(delete) = write.delete.take() {
-                // Its key came: what may have been a delete is one.
-                if delete.opened && followed.delete.is_some_and(|d| !d.opened) {
-                    self.events.push(AppEvent::RecordChanged { key: *key });
-                }
-                followed.delete = Some(delete);
+            // A delete that passes every check names nobody, whatever it lacked before. Shown
+            // with less later, it stays taken.
+            followed.named = write.named || (followed.named && !taken);
+            let before = followed.delete.as_ref().map(|delete| delete.state);
+            if write.delete.as_ref().map(|delete| delete.state) >= before {
+                followed.delete = write.delete.take();
             }
             if current.is_some() {
                 followed.applied = write.applied;
             }
             write = followed;
         } else if current.is_some() && placement.selects_base && placement.base != Order::Equal {
-            if held.live() && !write.named && write.delete.as_ref().is_some_and(|d| d.opened) {
-                self.events.push(AppEvent::RecordChanged { key: *key });
-            } else if !write.named {
+            changed = taken;
+            if !write.named && !taken {
                 self.events.push(AppEvent::WriteNotTaken { key: *key });
             }
         } else {
@@ -3978,6 +3988,9 @@ impl App {
             held.authenticated = f.version.authenticated;
             held.proof = f.proof.clone();
             held.written_at_ms = time.or(held.written_at_ms);
+        }
+        if changed || held.kept_over_delete(&self.protocols) != was_deleted {
+            self.events.push(AppEvent::RecordChanged { key: *key });
         }
         self.put_held(tx, key, &held).await?;
         Ok(())
@@ -4319,23 +4332,29 @@ impl App {
         // The write followed without naming its writer. In a collection with a history that
         // keeps the delete itself: the app uploads it in its copy's place (Dispatch spec 8.2).
         let content = self.open_value(put);
-        let opened = match content {
-            Some(RecordContent::Deleted) => Some(true),
-            Some(RecordContent::Unreadable(_)) if is_delete => Some(false),
+        let read = match content {
+            Some(RecordContent::Deleted) => Some(DeleteState::Taken),
+            Some(RecordContent::Unreadable(_)) if is_delete => Some(DeleteState::Unopened),
             _ => None,
         };
-        let followed = |cert: &AppCert| {
+        let followed = |cert: &AppCert, delete: Option<DeleteState>| {
             let mut checked = checked.clone()?;
-            checked.0.delete = opened.filter(|_| has_history).map(|opened| SignedDelete {
+            checked.0.delete = delete.filter(|_| has_history).map(|state| SignedDelete {
                 op: evidence.op.clone(),
                 cert: cert.signed().clone(),
-                opened,
+                state,
             });
             Some(RefusedVersion::follow(checked, false))
         };
+        // Every reader can seal an empty value, so a delete that fails step 4, or step 5 for a
+        // certificate the app doesn't hold, is kept only with one that grants it, and never as
+        // taken.
         let unnamed = |cert: &AppCert| -> Result<Result<Accepted, Refused>, AppError> {
+            let delete = read
+                .filter(|_| holds_write_role(cert, put, time))
+                .map(|read| read.min(DeleteState::NotTaken));
             Ok(Err(
-                followed(cert).map_or(Refused::Ignored, Refused::Unnamed)
+                followed(cert, delete).map_or(Refused::Ignored, Refused::Unnamed)
             ))
         };
         let delete_forbidden =
@@ -4465,7 +4484,7 @@ impl App {
             && !evidence.settles_own()
             && held.as_ref().is_some_and(HeldRecord::live)
         {
-            let Some(followed) = followed(&cert) else {
+            let Some(followed) = followed(&cert, read) else {
                 return Ok(Err(Refused::Ignored));
             };
             return Ok(Err(if content == RecordContent::Deleted {
