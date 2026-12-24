@@ -3543,6 +3543,8 @@ enum Reached {
     Saved,
     /// The first delivery is signed, and never reached the service.
     Signed,
+    /// The service refused the first delivery for good.
+    Refused,
     /// The service took the first delivery, and its answer was lost.
     Taken,
 }
@@ -3575,6 +3577,11 @@ impl Stopped {
         world.dispatch.fail_next(match reached {
             Reached::Saved => unreachable("/apps"),
             Reached::Signed => unreachable("/identity"),
+            Reached::Refused => Fault::Error {
+                path: "/identity".into(),
+                code: ErrorCode::BadRequest,
+                current: Value::Null,
+            },
             Reached::Taken => Fault::LoseAnswer {
                 path: "/identity".into(),
             },
@@ -3589,9 +3596,13 @@ impl Stopped {
         let env = world.env(store.clone());
         let stopped = Signer::receive_hand_over(env, &app, one_time_vault(), vault).await;
         stopped.map(drop).unwrap_err();
-        let opened = Signer::open(world.env(store.clone()), world.keyring()).await;
+        let opened = Signer::open(world.env(store.clone()), world.keyring())
+            .await
+            .unwrap();
+        let alert = (reached == Reached::Refused).then_some(Alert::TakeOverRefused);
+        assert_eq!(opened.alerts(), alert.as_slice(), "{reached:?}");
         Self {
-            install: opened.unwrap().install_id(),
+            install: opened.install_id(),
             app_id: app.cert.app_id(),
             world,
             old,
@@ -3626,8 +3637,14 @@ impl Stopped {
 async fn test_role_signs_over_a_take_over_that_lost_its_one_time_key() {
     // Nothing opens its hand-over any more, but whoever holds the identity key signs from the
     // same store: when the user starts it, and by itself where its own install is named. The
-    // version the take-over signed stays spent, whether or not the service has it.
-    for reached in [Reached::Saved, Reached::Signed, Reached::Taken] {
+    // version the take-over signed stays spent, whether or not the service has it, and its
+    // alerts go with it.
+    for reached in [
+        Reached::Saved,
+        Reached::Signed,
+        Reached::Refused,
+        Reached::Taken,
+    ] {
         for (own, backup) in [(false, true), (false, false), (true, true), (true, false)] {
             let label = format!("{reached:?}, own {own}, backup {backup}");
             let case = Stopped::at(reached).await;
