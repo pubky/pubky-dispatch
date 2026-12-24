@@ -240,6 +240,20 @@ async fn test_peer_lookups_request_over_ten_minutes_old_is_not_shared() {
     assert_eq!(l.dispatch_reads(), 1);
 }
 
+/// However late an answer is taken, its copy is as old as the read that brought it.
+#[tokio::test]
+async fn test_peer_lookups_copy_counts_from_when_its_read_began() {
+    let (l, mut app) = Lookups::new().await;
+    let began = l.pair().clock.now_ms();
+    let begun = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    let answer = ask(&begun).await;
+    l.pair().clock.advance_ms(DOC_CACHE_MS);
+    let found = app.continue_identity_lookup(answer).await.unwrap();
+    assert_eq!(copy_of(&found).homeserver_read_ms, Some(began));
+    let next = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    assert!(next.identity.is_none(), "the Homeserver is asked again");
+}
+
 /// The Dispatch's copy asked for under a document that a newer one replaced since doesn't
 /// answer for the newer one.
 #[tokio::test]
