@@ -5709,7 +5709,12 @@ impl App {
         // An answer verified with the pinned key, an error answer included, to a request the
         // app signed: the account is there, and the erasure wait starts over (Dispatch spec
         // 12.7).
-        if bound && matches!(result, Ok(_) | Err(ClientError::Dispatch { .. })) {
+        if bound
+            && matches!(
+                result,
+                Ok(_) | Err(ClientError::Dispatch { .. } | ClientError::UnknownCode { .. })
+            )
+        {
             self.clear_erasing().await?;
         }
         if result.is_err() {

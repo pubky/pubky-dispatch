@@ -193,6 +193,7 @@ async fn test_apps_after_the_chain() {
             "sole_target_unread": 0,
             "record_cert": b64(&record.cert().hash()),
             "record_at": item_time(chain_item(&chain, 3)),
+            "listed_cert": record.cert().signed(),
             "lagging": false,
             // Listed first by version 1, at data epoch 1, with no key bundle part since.
             "keys_through": 1,
@@ -208,16 +209,19 @@ async fn test_apps_after_the_chain() {
     assert_eq!(phone["revoked_at"], json!(at));
     assert_eq!(phone["departed_at"], Value::Null);
     assert_eq!(phone["awaiting_rotation"], false);
+    // The phone never delivered a record: the service holds no certificate of its.
+    assert_eq!(phone["listed_cert"], Value::Null);
     // The executor is listed and never registered: current, with no record.
     let executor = status(&apps, "executor");
     assert_eq!(
         (
             executor["current"].clone(),
             executor["record_cert"].clone(),
+            executor["listed_cert"].clone(),
             executor["keys_through"].clone(),
             executor["last_seen"].clone(),
         ),
-        (json!(true), Value::Null, json!(1), Value::Null)
+        (json!(true), Value::Null, Value::Null, json!(1), Value::Null)
     );
     // Each app's own open attempts only: the wallet's attempt isn't the others'.
     assert_eq!(executor["open_attempts"], json!([]));
@@ -243,6 +247,7 @@ async fn test_apps_after_the_chain() {
         "sole_target_unread",
         "record_cert",
         "record_at",
+        "listed_cert",
         "lagging",
         "keys_through",
         "full_bundle_requested",
@@ -575,6 +580,59 @@ async fn test_apps_current_outlives_the_certificate() {
         (wallet["current"].clone(), wallet["cert_expires_at"].clone()),
         (json!(true), json!(expires))
     );
+    replay.db.drop_database().await.expect("drop");
+}
+
+/// The certificate shown is the one the newest `identity.json` lists, whichever of the two the
+/// service holds that is, also once it expired, and never the other (Dispatch wire 7.4.12
+/// `listed_cert`).
+#[tokio::test]
+async fn test_apps_listed_cert_follows_the_listing_through_a_renewal() {
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let at = revoke_time();
+    let shown = async |at: &str| {
+        let apps = body(&get_apps(&replay, "signer", at).await);
+        let wallet = status(&apps, "wallet");
+        (wallet["listed_cert"].clone(), wallet["record_cert"].clone())
+    };
+    let earlier = held_doc("wallet certificate");
+    let of_record = json!(b64(&earlier.doc_hash().expect("hash")));
+    let before = (json!(earlier), of_record.clone());
+    assert_eq!(shown(&at).await, before);
+
+    // Stored and not listed yet: still the earlier one, which the record carries.
+    let renewed = renewal_of("wallet", ms(&at) - 1_000);
+    cert_put(&replay, &renewed, 150, &at).await;
+    assert_eq!(shown(&at).await, before);
+
+    // Listed: the stored one, though the record still carries the earlier one.
+    let wallet = app_id_of("wallet");
+    next_version(&replay, &held_doc("alice identity.json"), &at, |body| {
+        for listed in body.apps.iter_mut().filter(|app| app.app_id == wallet) {
+            listed.cert = renewed.hash();
+        }
+        body.renewed
+            .push(pubky_dispatch_core::records::RenewedCert {
+                app_id: wallet,
+                cert: earlier.doc_hash().expect("hash"),
+                until: None,
+            });
+    })
+    .await;
+    let listed = (json!(renewed.signed()), of_record.clone());
+    assert_eq!(shown(&at).await, listed);
+
+    // Expired, it is shown all the same.
+    let expiry = pubky_dispatch_core::time::rfc3339(renewed.expires_at());
+    set_time(&replay.clock, &expiry);
+    assert_eq!(shown(&expiry).await, listed);
+
+    // A later renewal not listed yet took its place: the service holds the listed one no more,
+    // and shows none, not another.
+    let later = renewal_of("wallet", ms(&expiry) - 1_000);
+    cert_put(&replay, &later, 151, &expiry).await;
+    assert_eq!(shown(&expiry).await, (Value::Null, of_record));
     replay.db.drop_database().await.expect("drop");
 }
 

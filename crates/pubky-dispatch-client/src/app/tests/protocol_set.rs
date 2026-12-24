@@ -22,6 +22,7 @@ use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
 use super::*;
+use crate::app::state::{HeldEntry, HoldReason};
 use crate::app::{
     AppBackup, AppError, AppEvent, CertificateRefusal, Delivery, MAX_STEP_LOCAL_BYTES, Need,
     OpBatch, OutgoingMessage, ProtocolLayer, ProtocolSet, Refusal, RestoreContext, StoreFailure,
@@ -800,7 +801,8 @@ async fn test_protocol_set_owed_call_holds_only_its_own_protocol() {
 /// observation of it is kept, through later reads that hold it again, a read that fails
 /// after its kept effect was dropped, and a reload, so a later page that shows anything else
 /// at its `seq` raises the alarm; it goes once the entry is processed, a kept effect sent
-/// again included (Dispatch spec 8.2, 10.1; wire 7.4.4).
+/// again included (Dispatch spec 8.2, 10.1; wire 7.4.4). Beside it, what the entry waits for is
+/// that of the read that held it last.
 #[tokio::test]
 async fn test_protocol_set_held_entry_keeps_its_first_observation_for_every_hold() {
     #[derive(Clone, Copy, Debug)]
@@ -883,6 +885,21 @@ async fn test_protocol_set_held_entry_keeps_its_first_observation_for_every_hold
         let Some(first) = app.state.held.get(&seq).copied() else {
             panic!("{hold:?}: no observation kept")
         };
+        // What it waits for, by each read that held it. A read that failed names nothing, and
+        // a kept effect ends what it was held for before.
+        let (at_first, then) = match hold {
+            Hold::OwedCall => (Some(HoldReason::OwedCall), Some(HoldReason::OwedCall)),
+            Hold::ClaimRead => (Some(HoldReason::ClaimRead), Some(HoldReason::ClaimRead)),
+            Hold::Conflict => (Some(HoldReason::Conflict), Some(HoldReason::Conflict)),
+            Hold::StaleEpoch => (Some(HoldReason::DataEpoch), Some(HoldReason::DataEpoch)),
+            Hold::KeyFetchFails => (None, Some(HoldReason::DataEpoch)),
+            Hold::LostAnswer => (Some(HoldReason::ClaimRead), None),
+            Hold::StoreRetry => (
+                Some(HoldReason::StoreUnavailable),
+                Some(HoldReason::StoreUnavailable),
+            ),
+        };
+        assert_eq!(first.reason, at_first, "{hold:?}");
         p.w.clock.advance_ms(1);
         let failed = app.receive(None).await.is_err();
         assert_eq!(failed, matches!(hold, Hold::LostAnswer), "{hold:?}");
@@ -891,7 +908,10 @@ async fn test_protocol_set_held_entry_keeps_its_first_observation_for_every_hold
         let mut app = p.load(me).await.unwrap();
         assert_eq!(
             app.state.held.get(&seq),
-            Some(&first),
+            Some(&HeldEntry {
+                reason: then,
+                ..first
+            }),
             "{hold:?}: the first observation stays, through a reload"
         );
         read(&mut app, 2).await;

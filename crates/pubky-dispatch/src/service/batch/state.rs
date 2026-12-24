@@ -403,6 +403,20 @@ impl OpsState {
         }
     }
 
+    /// The certificate the newest `identity.json` lists for `app`, of those the account holds
+    /// for it, the stored renewed one and its record's, expired or not (Dispatch wire 7.4.12
+    /// `listed_cert`). `None` where it holds neither or lists another: unlike
+    /// [`Self::checked_cert`], never a certificate the document doesn't list.
+    pub fn listed_cert(&self, app: &[u8; 16]) -> Option<&AppCert> {
+        let listed = self.doc.as_ref()?.listed_cert(app)?;
+        let held = self.apps.get(app)?;
+        let record_cert = held.record.as_ref().map(AppRecord::cert);
+        [held.renewed.as_ref(), record_cert]
+            .into_iter()
+            .flatten()
+            .find(|cert| cert.hash() == listed)
+    }
+
     /// Whether `app` is served now: judged on the certificate it is checked against
     /// ([`Self::checked_cert`], wire 3.8 "Which certificate"), the one authentication uses:
     /// neither revoked nor departed, that certificate listed or in an open renewal in the

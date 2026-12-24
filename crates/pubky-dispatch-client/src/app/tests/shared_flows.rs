@@ -999,6 +999,78 @@ async fn test_send_not_admitted_is_deleted_after_30_days() {
     assert!(s.peer.received().is_empty());
 }
 
+/// A refusal with a code no version of the app knows is neither taken for final nor tried
+/// for ever: the message stays queued as after `403 not_admitted`, then the protocol is told
+/// that whether it arrived isn't known, since an envelope went out (Dispatch wire 7.6,
+/// Dispatch spec 11).
+#[tokio::test]
+async fn test_send_unknown_code_is_queued_then_told_after_30_days() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let first = s.w.clock.now_ms();
+    s.peer.fail_next_unknown("inbox", 403, "teapot");
+    let (msg_id, delivery) = app.send(s.note("one")).await.unwrap();
+    let Delivery::Queued {
+        undeliverable_since_ms: Some(at),
+        undeliverable_reason: Some(UndeliverableReason::UnknownCode),
+        last_error: Some(text),
+        ..
+    } = delivery
+    else {
+        panic!("{delivery:?}");
+    };
+    assert_eq!(at, first);
+    assert!(text.contains("teapot"), "{text}");
+    app.take_events();
+    for _ in 2..crate::app::UNDELIVERABLE_TRIES {
+        s.w.clock
+            .advance_ms(crate::app::UNDELIVERABLE_TRY_SPACING_MS);
+        s.peer.fail_next_unknown("inbox", 403, "teapot");
+        assert_eq!(
+            app.flush_outbox().await.unwrap().queued,
+            vec![msg_id.clone()]
+        );
+    }
+    s.w.clock
+        .advance_ms(crate::app::UNDELIVERABLE_TRY_SPACING_MS);
+    s.peer.fail_next_unknown("inbox", 403, "teapot");
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.unknown, vec![msg_id.clone()], "{report:?}");
+    assert_eq!(app.delivery(&msg_id).await.unwrap(), None);
+    let events = app.take_events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AppEvent::DeliveryUnknown { msg_id: m, .. } if *m == msg_id
+        )),
+        "{events:?}"
+    );
+}
+
+/// An unknown code whose status asks to try again later queues the message with no time
+/// limit, and it goes once the service takes it.
+#[tokio::test]
+async fn test_send_unknown_code_to_try_again_later_goes_at_the_next_flush() {
+    for status in [408, 425, 429, 503] {
+        let s = Setup::new();
+        let mut app = s.join("wallet").await;
+        s.peer.fail_next_unknown("inbox", status, "teapot");
+        let (msg_id, delivery) = app.send(s.note("one")).await.unwrap();
+        assert!(
+            matches!(
+                delivery,
+                Delivery::Queued {
+                    undeliverable_since_ms: None,
+                    ..
+                }
+            ),
+            "{status}: {delivery:?}"
+        );
+        assert_eq!(app.flush_outbox().await.unwrap().done, vec![msg_id.clone()]);
+        assert_eq!(s.peer.received(), vec![msg_id]);
+    }
+}
+
 #[tokio::test]
 async fn test_send_not_admitted_is_tried_once_more_before_it_is_deleted() {
     let s = Setup::new();
@@ -8283,6 +8355,67 @@ async fn test_receive_waits_out_the_retry_after_of_a_kept_batch() {
         report.events
     );
     assert_eq!(denied(&s, [9; 32]), 1);
+}
+
+fn unknown_code(path: &str, status: u16, retry_after: Option<u64>) -> Fault {
+    Fault::UnknownCode {
+        path: path.into(),
+        status,
+        code: "teapot".into(),
+        retry_after,
+    }
+}
+
+fn waiting_on_teapot(events: &[AppEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(event, AppEvent::KeptBatchesWaiting { kept: 1, code: Some(code) } if code == "teapot")
+    })
+}
+
+/// A batch refused with an unknown code stays kept on its first send and on every repeat,
+/// whatever the status: the same bytes go again and are applied once (Dispatch wire 7.6).
+#[tokio::test]
+async fn test_batch_unknown_code_stays_kept_and_goes_again() {
+    for status in [400, 403, 409, 408, 425, 429, 500, 503] {
+        let s = Setup::new();
+        let mut app = s.join("wallet").await;
+        s.w.dispatch.fail_next(unknown_code("ops", status, None));
+        let error = app
+            .submit_batch(OpBatch::new().op(OpKind::DenyPut { pubky: [9; 32] }))
+            .await
+            .unwrap_err();
+        assert!(error.kept_batch().is_some(), "{status}: {error:?}");
+        assert_eq!(error.code_text(), Some("teapot"), "{status}: {error:?}");
+        assert_eq!(denied(&s, [9; 32]), 0, "{status}");
+        s.w.dispatch.fail_next(unknown_code("ops", status, None));
+        let report = app.receive(None).await.unwrap();
+        assert!(
+            waiting_on_teapot(&report.events),
+            "{status}: {:?}",
+            report.events
+        );
+        assert_eq!(app.kept_batches().await.unwrap().len(), 1, "{status}");
+        app.receive(None).await.unwrap();
+        assert!(app.kept_batches().await.unwrap().is_empty(), "{status}");
+        assert_eq!(denied(&s, [9; 32]), 1, "{status}");
+    }
+}
+
+/// An unknown `429` with a `retry_after` is waited out as `rate_limited` is.
+#[tokio::test]
+async fn test_receive_waits_out_the_retry_after_of_an_unknown_code() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    keep_lost_batch(&s, &mut app, [9; 32]).await;
+    s.w.dispatch.fail_next(unknown_code("ops", 429, Some(60)));
+    let report = app.receive(None).await.unwrap();
+    assert!(waiting_on_teapot(&report.events), "{:?}", report.events);
+    s.w.clock.advance_ms(59_000);
+    app.receive(None).await.unwrap();
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1, "not sent yet");
+    s.w.clock.advance_ms(1_000);
+    app.receive(None).await.unwrap();
+    assert!(app.kept_batches().await.unwrap().is_empty());
 }
 
 /// A refusal about the caller, such as `403 cert_expired`, comes when a request is

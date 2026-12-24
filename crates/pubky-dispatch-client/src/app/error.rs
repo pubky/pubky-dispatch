@@ -410,6 +410,15 @@ impl AppError {
         }
     }
 
+    /// The text of the error code [`AppError::code`] names, for a log: also of a code this
+    /// client doesn't know ([`ClientError::UnknownCode`]), which that leaves out.
+    pub fn code_text(&self) -> Option<&str> {
+        match self.unkept() {
+            AppError::Dispatch(error) => error.code_text(),
+            _ => None,
+        }
+    }
+
     /// The error, without the [`AppError::Kept`] or [`AppError::Ahead`] around it.
     pub fn unkept(&self) -> &AppError {
         match self {
@@ -545,7 +554,10 @@ pub(crate) fn never_left(error: &AppError) -> bool {
 /// (the request is signed again, the body isn't), `409 identity_needed`, `410 moved`, a
 /// transport failure, an answer whose signature didn't verify or that didn't read, which
 /// may not be the service's (Dispatch wire 2.1, 7.1), or one given before the body was read
-/// ([`ClientError::BodyUnread`]), which may answer other bytes. Only a
+/// ([`ClientError::BodyUnread`]), which may answer other bytes. An answer with a code this
+/// client doesn't know ([`ClientError::UnknownCode`]) is final for no bytes, whatever its
+/// status (Dispatch wire 7.6): where the service refused isn't known, so a batch it answers
+/// stays kept, as on a refusal about the caller ([`RefusalPlace::Caller`]). Only a
 /// [`ClientError::Dispatch`] is final: an answer that verified with the request as sent, its
 /// body included (Dispatch wire 7.1, 7.6); and a body over its call's cap, which the client
 /// refuses before sending it ([`ClientError::BodyOverCap`]), as `413 too_large`.
@@ -788,6 +800,34 @@ mod tests {
             known_version: None,
             retry_after: None,
         })
+    }
+
+    /// An answer with a code no version of this client knows.
+    fn unknown(status: u16) -> AppError {
+        AppError::Dispatch(ClientError::UnknownCode {
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        })
+    }
+
+    #[test]
+    fn test_unknown_code_is_final_for_nothing() {
+        // Whatever its status: it tells nothing of an earlier send of the same bytes
+        // (Dispatch wire 7.6).
+        for status in [400, 403, 404, 408, 409, 425, 429, 500, 503] {
+            let error = unknown(status);
+            assert_eq!(refused_for_good(&error), None, "{status}");
+            assert_eq!(refused_at(&error), None, "{status}");
+            assert_eq!(error.code(), None, "{status}");
+            assert_eq!(error.code_text(), Some("teapot"), "{status}");
+            let kept = AppError::Kept {
+                batch_id: [1; 16],
+                error: Box::new(error),
+            };
+            assert_eq!(kept.code_text(), Some("teapot"), "{status}");
+        }
+        assert_eq!(answer(ErrorCode::Moved).code_text(), Some("moved"));
     }
 
     #[test]
