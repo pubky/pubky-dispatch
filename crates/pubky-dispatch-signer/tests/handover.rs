@@ -4413,6 +4413,55 @@ async fn test_take_over_saved_is_replaced_only_once_its_one_time_key_is() {
 }
 
 #[tokio::test]
+async fn test_take_over_that_won_goes_on_after_a_new_start_replaced_its_key() {
+    // It won and stored the identity key, but couldn't delete its one-time key, which a new
+    // start then replaced. The Dispatch holds no hand-over any more, so nothing takes its place.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.hand_over().await.unwrap();
+    let (store, vault) = (Arc::new(MemoryStore::new()), empty_vault());
+    let one_time = one_time_vault();
+    let start = || {
+        let env = world.env(store.clone());
+        Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+    };
+    *one_time.failing_deletes.lock().unwrap() = true;
+    assert_eq!(start().await.unwrap_err(), one_time_key_locked());
+    *one_time.failing_deletes.lock().unwrap() = false;
+    let ns = signer_namespace(&world.key.public());
+    let kept = || store.scan(&ns, b"", None, 1000).unwrap();
+    let (records, sends) = (kept(), puts(&world, "/identity"));
+    assert!(!records.is_empty());
+
+    new_handover_key(one_time.as_ref()).unwrap();
+    assert_eq!(world.dispatch.stored_handover(), None);
+    let none = start().await.unwrap_err();
+    assert!(
+        matches!(
+            none,
+            SignerError::Dispatch(pubky_dispatch_client::ClientError::Dispatch {
+                code: ErrorCode::NotFound,
+                ..
+            })
+        ),
+        "{none:?}"
+    );
+    assert_eq!(kept(), records);
+    assert_eq!(*vault.0.lock().unwrap(), Some(SECRET));
+
+    let env = world.env(store.clone());
+    let new = Signer::resume_take_over(env, world.key.public(), one_time.clone(), vault.clone())
+        .await
+        .unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    assert!(one_time.is_empty());
+    let first = new.identity_doc().unwrap().unwrap();
+    assert_eq!(first.version(), s.handed.version() + 1);
+    assert_eq!(world.published().unwrap().signed(), first.signed());
+    assert_eq!(puts(&world, "/identity"), sends, "nothing sent again");
+}
+
+#[tokio::test]
 async fn test_take_over_records_hold_no_secret() {
     let world = World::new();
     let mut s = setup(&world).await;
