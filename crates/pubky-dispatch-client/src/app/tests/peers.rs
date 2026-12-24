@@ -17,6 +17,7 @@ use super::moves::{NEXT, has, next_key};
 use super::shared_flows::ItemsProtocol;
 use super::*;
 use crate::app::directory::CopySource;
+use crate::app::peer::StoredTurn;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
     Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, MAX_UNVERIFIED_AGE_MS,
@@ -1229,6 +1230,56 @@ async fn test_peers_answer_after_a_sleep_has_the_sender_asked_at_once() {
         assert_eq!(app.feed_wait(1).wait().await, Woken::Ready);
         let report = app.receive(None).await.unwrap();
         assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+        assert!(!app.awaits_first_answers());
+    }
+}
+
+/// A stored message's sender answered, and the try that went first for it fails. It waits for
+/// its turn among the others, so it doesn't end every read, but it isn't judged yet: that
+/// counts until a try is committed, or the message is gone, and ends no wait for the feed.
+#[tokio::test]
+async fn test_peers_failed_first_try_is_still_to_be_judged() {
+    for forgotten in [false, true] {
+        let s = Setup::new(false);
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()),
+            StoreFault::None,
+        ));
+        let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
+        let me = app.app_id();
+        app.config.park_after_ms = 0;
+        let [carol, dave] = ["carol", "dave"].map(|name| Sender::new(&s.w, name));
+        let seqs = [&dave, &carol, &dave].map(|sender| sender.note(&s.w, me));
+        while app.receive(None).await.unwrap().more {}
+        assert_eq!(app.stored_seqs(), seqs);
+        let (work, ask) = ask_of(&mut app, &dave).await;
+        s.w.homeserver.set_down(true);
+        let answer = ask.ask().await;
+        take(&mut app, &work, answer).await;
+        s.w.homeserver.set_down(false);
+        let (work, ask) = ask_of(&mut app, &carol).await;
+        take(&mut app, &work, ask.ask().await).await;
+        // Those of dave's are in the round of them all, and a read tries one.
+        let ids: Vec<u64> = app.state.parked.keys().copied().collect();
+        for id in [ids[0], ids[2]] {
+            app.peer_requests.set_turn(id, StoredTurn::Round);
+        }
+        app.config.call_budget_ms = 0;
+        store.fail_put_once(b"pending/effect");
+        app.receive(None).await.unwrap_err();
+        assert!(app.awaits_first_answers());
+        let report = app.receive(None).await.unwrap();
+        assert!(received(&report.events).is_empty(), "another's turn");
+        assert!(!report.more && app.awaits_first_answers());
+        assert_ne!(app.feed_wait(1).wait().await, Woken::Ready, "it pauses");
+        if forgotten {
+            let entries = app.parked_entries().await.unwrap();
+            let entry = entries.iter().find(|e| e.stored_id == ids[1]).unwrap();
+            app.forget_parked(ids[1], &entry.hash).await.unwrap();
+        } else {
+            let report = app.receive(None).await.unwrap();
+            assert_eq!(received(&report.events), seqs[1..2]);
+        }
         assert!(!app.awaits_first_answers());
     }
 }

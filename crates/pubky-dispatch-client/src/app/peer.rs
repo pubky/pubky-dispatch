@@ -245,6 +245,8 @@ pub(super) enum StoredTurn {
     Round,
     /// At the next read, before the round: its sender's document came.
     First,
+    /// In the round, but not judged by that document yet: no try since was committed.
+    Again,
     /// Not before its sender's document comes. So the entries of senders who don't answer use
     /// up no turn of another's.
     Waits,
@@ -311,6 +313,23 @@ impl PeerRequests {
     pub(super) fn set_turn(&mut self, id: u64, turn: StoredTurn) {
         if let Some(entry) = self.stored.get_mut(&id) {
             entry.turn = turn;
+        }
+    }
+
+    /// The entry stored at `id` is tried. One whose turn was first isn't again if that fails,
+    /// so it doesn't end every read at the same place, but it counts until a try is committed.
+    pub(super) fn try_begins(&mut self, id: u64) {
+        let turn = match self.turn_of(id) {
+            StoredTurn::First | StoredTurn::Again => StoredTurn::Again,
+            StoredTurn::Round | StoredTurn::Waits => StoredTurn::Round,
+        };
+        self.set_turn(id, turn);
+    }
+
+    /// That try was committed, or the entry isn't tried any more.
+    pub(super) fn try_ended(&mut self, id: u64) {
+        if self.turn_of(id) == StoredTurn::Again {
+            self.set_turn(id, StoredTurn::Round);
         }
     }
 
@@ -423,6 +442,12 @@ impl PeerRequests {
             now.saturating_sub(read.began.at_ms) < super::DOC_CACHE_MS
                 || (read.end != ReadEnd::Taken && awaited.contains_key(pubky))
         });
+    }
+
+    /// Whether an entry stored locally is still to be judged by its sender's document, which
+    /// came: the try that went first for it failed.
+    fn tries_again(&self) -> bool {
+        self.stored.values().any(|e| e.turn == StoredTurn::Again)
     }
 
     /// Whether a sender is to be asked, or being asked, whose last read wasn't in vain.
@@ -716,9 +741,10 @@ impl App {
 
     /// Whether an entry may still be judged once its sender answers: a sender is to be asked, or
     /// being asked, and wasn't asked in vain the last time, or an answer came that the next
-    /// read judges by. After a restore a host is caught up only once a read reached the end of
-    /// the feed and this is `false`: until then such an entry may be the very one the restored
-    /// protocol has to know of before it goes on (Dispatch spec 12.4).
+    /// read judges by, or a stored entry's first try by one failed and none was committed since.
+    /// After a restore a host is caught up only once a read reached the end of the feed and this
+    /// is `false`: until then such an entry may be the very one the restored protocol has to
+    /// know of before it goes on (Dispatch spec 12.4).
     ///
     /// A sender who can't be read, or whose server gives an older copy than the one held, holds
     /// this up for that one request, and once more after a load, though
@@ -730,8 +756,9 @@ impl App {
     /// From memory alone.
     #[must_use]
     pub fn awaits_first_answers(&self) -> bool {
+        let requests = &self.peer_requests;
         self.refuse_when_stopped().is_ok()
-            && (self.peer_requests.answers_count() || self.peer_requests.asks_first())
+            && (requests.answers_count() || requests.tries_again() || requests.asks_first())
     }
 
     /// [`PeerRequests::note_ended`]. The last of those a restored app waits for has the next
