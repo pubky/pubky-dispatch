@@ -2910,6 +2910,32 @@ async fn test_flush_outbox_apart_leaves_a_recipient_whose_copy_grew_old_meanwhil
     assert_eq!(s.reads_of(&carol), reads);
 }
 
+/// A try that finds its recipient still out of reach writes nothing and isn't counted. One in
+/// a pass is, since the pass then goes on without the message.
+#[tokio::test]
+async fn test_flush_message_writes_nothing_while_its_recipient_is_out_of_reach() {
+    let s = Setup::new(false);
+    let store = Arc::new(crate::store::FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        crate::store::Fault::None,
+    ));
+    let (mut app, _) = s.join_latent(store.clone()).await;
+    let carol = identity("carol").public();
+    let ids = queue_to(&s, &mut app, &[carol]).await;
+    for first in [true, false, false] {
+        let copy = look_up(&mut app, &carol).await;
+        app.receive(None).await.unwrap();
+        let _held = app.take_recipient(copy).await.unwrap();
+        let before = store.commits();
+        app.flush_message(&ids[0]).await.unwrap();
+        // The first try marks the message.
+        assert!(first || store.commits() == before);
+        assert_eq!(tries(&app, &ids).await, [1]);
+    }
+    app.flush_outbox().await.unwrap();
+    assert_eq!(tries(&app, &ids).await, [2]);
+}
+
 /// A payee's document looked up just now, whose Homeserver didn't answer, isn't asked for again
 /// while the answer is held, also not for its app records.
 #[tokio::test]

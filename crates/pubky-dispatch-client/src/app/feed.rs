@@ -2375,6 +2375,7 @@ impl App {
     }
 
     fn received_event(&mut self, entry: &Entry, received: &Received) {
+        self.retry_refused_by(&entry.sender);
         self.events.push(AppEvent::MessageReceived {
             receipt: entry.receipt,
             seq: entry.seq,
