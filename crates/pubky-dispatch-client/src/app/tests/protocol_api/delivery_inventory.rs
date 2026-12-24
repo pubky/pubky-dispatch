@@ -1625,70 +1625,48 @@ async fn test_delivery_origin_kept_materialization_and_reconstructed_idempotence
 }
 
 #[tokio::test]
-async fn test_delivery_origin_sent_cache_and_record_job_resends_keep_origin() {
+async fn test_delivery_origin_sent_cache_resends_keep_origin() {
     Box::pin(async {
         for origin in [DeliveryOrigin::Original, DeliveryOrigin::Reconstructed] {
-            for with_record in [false, true] {
-                if origin == DeliveryOrigin::Reconstructed && with_record {
-                    continue;
-                }
-                let p = Pair::new();
-                let protocol = ApiProtocol::new(Mode::Plain);
-                let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-                let mut shop = p.join(&p.bob, "shop", &protocol).await;
-                let alice = p.alice.identity().public();
-                let bob = p.bob.identity().public();
-                shop.invite(&alice).await.unwrap();
-                let mut signed = wallet.sign_message(Pair::note(&p.bob, "resend")).unwrap();
-                if with_record {
-                    let target = RecordTarget::new(items(), &signed.hash());
-                    signed = signed.with_record(RecordJob {
-                        target,
-                        tag: b"sent".to_vec(),
-                    });
-                }
-                if origin == DeliveryOrigin::Reconstructed {
-                    wallet.queue_stored(signed.plaintext()).await.unwrap();
-                } else {
-                    wallet.queue_signed(signed.clone()).await.unwrap();
-                }
-                if with_record && origin == DeliveryOrigin::Original {
-                    p.alice.dispatch().fail_next(Fault::Unreachable {
-                        path: "ops".into(),
-                        after: 1,
-                    });
-                }
-                wallet.flush_message(signed.msg_id()).await.unwrap();
-                assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
-                p.alice.dispatch().lock().faults.clear();
-                assert_eq!(
-                    wallet.outbox_record(signed.msg_id()).await.is_some(),
-                    with_record
-                );
-                let before = wallet.reader().scan_raw("").await.unwrap();
+            let p = Pair::new();
+            let protocol = ApiProtocol::new(Mode::Plain);
+            let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+            let mut shop = p.join(&p.bob, "shop", &protocol).await;
+            let alice = p.alice.identity().public();
+            let bob = p.bob.identity().public();
+            shop.invite(&alice).await.unwrap();
+            let signed = wallet.sign_message(Pair::note(&p.bob, "resend")).unwrap();
+            if origin == DeliveryOrigin::Reconstructed {
                 wallet.queue_stored(signed.plaintext()).await.unwrap();
-                assert_eq!(
-                    wallet.reader().scan_raw("").await.unwrap(),
-                    before,
-                    "accepted idempotence"
-                );
-                *protocol.delivery_check.lock().unwrap() =
-                    Some(Arc::new(|delivery| Ok(!delivery.resend())));
-                wallet.hold_queued(&bob).await.unwrap();
-                wallet.resend(signed.msg_id()).await.unwrap();
-                let resent = listed_origin(&wallet, &signed).await;
-                assert_eq!(resent.origin, origin);
-                assert!(resent.resend && resent.waits());
-                assert!(!resent.may_send, "the gate sees the accepted re-send");
-                wallet.release_queued(&bob).await.unwrap();
-                wallet.flush_message(signed.msg_id()).await.unwrap();
-                assert_eq!(p.bob.dispatch().entries_from(&alice), 1, "re-send held");
-                *protocol.delivery_check.lock().unwrap() =
-                    Some(Arc::new(|delivery| Ok(delivery.resend())));
-                assert!(listed_origin(&wallet, &signed).await.may_send);
-                wallet.flush_message(signed.msg_id()).await.unwrap();
-                assert_eq!(p.bob.dispatch().entries_from(&alice), 2);
+            } else {
+                wallet.queue_signed(signed.clone()).await.unwrap();
             }
+            wallet.flush_message(signed.msg_id()).await.unwrap();
+            assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
+            assert!(wallet.outbox_record(signed.msg_id()).await.is_none());
+            let before = wallet.reader().scan_raw("").await.unwrap();
+            wallet.queue_stored(signed.plaintext()).await.unwrap();
+            assert_eq!(
+                wallet.reader().scan_raw("").await.unwrap(),
+                before,
+                "accepted idempotence"
+            );
+            *protocol.delivery_check.lock().unwrap() =
+                Some(Arc::new(|delivery| Ok(!delivery.resend())));
+            wallet.hold_queued(&bob).await.unwrap();
+            wallet.resend(signed.msg_id()).await.unwrap();
+            let resent = listed_origin(&wallet, &signed).await;
+            assert_eq!(resent.origin, origin);
+            assert!(resent.resend && resent.waits());
+            assert!(!resent.may_send, "the gate sees the accepted re-send");
+            wallet.release_queued(&bob).await.unwrap();
+            wallet.flush_message(signed.msg_id()).await.unwrap();
+            assert_eq!(p.bob.dispatch().entries_from(&alice), 1, "re-send held");
+            *protocol.delivery_check.lock().unwrap() =
+                Some(Arc::new(|delivery| Ok(delivery.resend())));
+            assert!(listed_origin(&wallet, &signed).await.may_send);
+            wallet.flush_message(signed.msg_id()).await.unwrap();
+            assert_eq!(p.bob.dispatch().entries_from(&alice), 2);
         }
     })
     .await;

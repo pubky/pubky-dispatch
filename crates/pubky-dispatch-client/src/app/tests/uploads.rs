@@ -15,6 +15,7 @@ use super::moves::{
     ATTEMPT, CLAIM, Lost, NEXT, follow_loss, lost_world_with, third_recovering, upload_at_next,
     upload_beside,
 };
+use super::shared_flows::collection_index::needing_care;
 use super::shared_flows::{ids, items, value};
 use super::*;
 use crate::app::{
@@ -638,6 +639,70 @@ async fn test_upload_divergent_record_is_cleared_by_a_newer_write_in_the_feed() 
     let held = app.shared_record(&key).await.unwrap().unwrap();
     assert_eq!(ids(held.content.value()), vec!["c"]);
     assert!(!held.divergent);
+}
+
+/// A record whose version only the service's word gives needs care until a proved write is
+/// taken over it.
+#[tokio::test]
+async fn test_upload_unproved_record_needs_care_until_a_proved_write() {
+    let store = Arc::new(MemoryStore::new());
+    let (lost, mut app) = followed(&store, false).await;
+    let key = upload_unheld_record(&lost, &mut app).await;
+    app.receive(None).await.unwrap();
+    let held = app.shared_record(&key).await.unwrap().unwrap();
+    assert!(!held.authenticated && !held.divergent);
+    assert_eq!(needing_care(&app, &items()).await, [key]);
+    let target = RecordTarget::new(items(), b"uploaded");
+    app.put_record(&target, &value(&["u", "v"]), vec![])
+        .await
+        .unwrap();
+    assert!(needing_care(&app, &items()).await.is_empty());
+}
+
+/// A record with divergent uploads needs care until a newer write clears them. The list
+/// keeps it across a provider loss, which clears the flag alone, until the next service
+/// shows the record.
+#[tokio::test]
+async fn test_upload_divergent_record_needs_care_until_observed_without() {
+    let store = Arc::new(MemoryStore::new());
+    let (lost, mut app) = followed(&store, true).await;
+    assert!(needing_care(&app, &items()).await.is_empty());
+    let key = upload_fork(&lost, [99; 16]);
+    app.receive(None).await.unwrap();
+    assert_eq!(needing_care(&app, &items()).await, [key]);
+    // Shown again, still divergent.
+    app.list_collection(&items()).await.unwrap();
+    assert!(app.shared_record(&key).await.unwrap().unwrap().divergent);
+    assert_eq!(needing_care(&app, &items()).await, [key]);
+    let id = app.app_id();
+    drop(app);
+    let app = App::load(
+        lost.router
+            .env(&lost.w, Arc::clone(&store) as Arc<dyn StateStore>),
+        Arc::clone(&lost.protocol) as Arc<dyn crate::app::Protocol>,
+        World::config(),
+        id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(needing_care(&app, &items()).await, [key]);
+    drop(app);
+    lost.router.remove(NEXT);
+    let third = third_recovering(&lost.w, &lost.router, 3, 2);
+    third.fail_next(Fault::Error {
+        path: "/records/".into(),
+        code: ErrorCode::Unavailable,
+        current: Value::Null,
+    });
+    let (mut app, _) = follow_loss(&lost, Arc::clone(&store) as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    assert_eq!(app.cursor().generation, 3);
+    assert!(!app.shared_record(&key).await.unwrap().unwrap().divergent);
+    assert_eq!(needing_care(&app, &items()).await, [key]);
+    app.list_collection(&items()).await.unwrap();
+    assert!(!app.shared_record(&key).await.unwrap().unwrap().divergent);
+    assert!(needing_care(&app, &items()).await.is_empty());
 }
 
 #[tokio::test]
