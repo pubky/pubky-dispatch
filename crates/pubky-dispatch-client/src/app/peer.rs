@@ -589,10 +589,7 @@ impl App {
                 return Ok(report);
             }
             self.events = std::mem::take(&mut report.events);
-            {
-                let app = &TurnLock::new(&mut *self);
-                drive_peers(|turn| async move { turn.run(&mut **app.lock().await).await }).await?;
-            }
+            self.drive_own_peers().await?;
             if self.peer_requests.to_judge() {
                 self.events
                     .retain(|event| !matches!(event, AppEvent::Held { .. }));
@@ -603,6 +600,14 @@ impl App {
             Ok(report)
         })
         .await
+    }
+
+    /// [`drive_peers`] with this app held. Boxed where it is made, as `receive_inner` says.
+    fn drive_own_peers(&mut self) -> BoxFuture<'_, Result<(), AppError>> {
+        Box::pin(async move {
+            let app = &TurnLock::new(self);
+            drive_peers(|turn| async move { turn.run(&mut **app.lock().await).await }).await
+        })
     }
 
     /// The ask for the sender `pubky`, whose entries wait. None for one there is no copy to
