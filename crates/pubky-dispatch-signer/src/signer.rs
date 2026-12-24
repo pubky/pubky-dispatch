@@ -3486,8 +3486,13 @@ impl Signer {
         Err(Refusal::RecordsBehind { version }.into())
     }
 
-    /// Another install is the signer: this one stops signing (Dispatch spec 4.3, 12.8).
+    /// Another install is the signer: this one stops signing (Dispatch spec 4.3, 12.8). A
+    /// restore or a take-over that comes next reads who signs again, and replaces these
+    /// records or leaves them as they are, so nothing is kept for it here.
     async fn managed_by(&mut self, install: [u8; 16]) -> Result<()> {
+        if self.restores_next {
+            return Err(SignerError::NotNamed { install });
+        }
         let mut state = self.state.clone();
         Self::managed_in(&mut state, install);
         // An erasure in progress ends without erasing, in the same commit (Dispatch spec 12.7).

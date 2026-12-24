@@ -154,18 +154,18 @@ fn env_refusing(
     answer: (ErrorCode, Value),
     headed: bool,
 ) -> SignerEnv {
-    env_refusing_seen(world, store, times, answer, headed, |_, _| {})
+    env_refusing_seen(world, store, times, answer, headed, |_, _, _| {})
 }
 
-/// [`env_refusing`], where `seen` is told the method and path of each request refused, right
-/// before its answer.
+/// [`env_refusing`], where `seen` is told the method and path of each request from the first
+/// refused on, right before its answer, and whether it is refused.
 fn env_refusing_seen(
     world: &World,
     store: Arc<dyn StateStore>,
     (after, times): (usize, usize),
     (code, current): (ErrorCode, Value),
     headed: bool,
-    seen: impl Fn(&str, &str) + Send + Sync + 'static,
+    seen: impl Fn(&str, &str, bool) + Send + Sync + 'static,
 ) -> SignerEnv {
     use pubky_dispatch_client::client::SentRequest;
     use pubky_dispatch_client::transport::{Header, Response};
@@ -189,10 +189,13 @@ fn env_refusing_seen(
             *asked += named;
             *asked - named
         };
-        if named == 0 || before < after || before - after >= times {
+        let refused = named == 1 && before >= after && before - after < times;
+        if before + named > after {
+            seen(&request.method, &request.path_and_query, refused);
+        }
+        if !refused {
             return dispatch.handle(request);
         }
-        seen(&request.method, &request.path_and_query);
         let body = serde_json::json!({ "code": code.as_str(), "message": "m", "current": current });
         let body = serde_json::to_vec(&body).unwrap();
         let server_time = rfc3339(clock.now_ms());
@@ -1894,10 +1897,11 @@ async fn test_role_account_started_again_elsewhere_is_taken_over() {
 }
 
 /// What this install's records hold when the account they name is lost.
-const HELD: [&str; 6] = [
+const HELD: [&str; 7] = [
     "a version not sent",
     "a version not answered",
     "a renewal",
+    "a removal",
     "a key recovery",
     "a provider loss",
     "a provider loss not enrolled",
@@ -1942,6 +1946,14 @@ impl Enrolled {
                     expires_at: Some(START_MS + 400 * 86_400_000),
                 };
                 signer.renew(self.kept, change).await
+            }
+            "a removal" => {
+                world.dispatch.fail_next(unsent("/revoke"));
+                let confirmed = UserConfirmed::shown_and_confirmed();
+                let stopped = signer.revoke(self.lost_id(), None, confirmed).await;
+                // The next run writes the backup that holds it.
+                signer.resume().await.unwrap();
+                stopped
             }
             _ => {
                 let not_enrolled = held == "a provider loss not enrolled";
@@ -2004,9 +2016,13 @@ async fn test_role_account_started_again_replaces_what_the_records_still_held() 
                     assert_eq!(own().await.unwrap_err(), ended.into(), "{label}");
                 }
                 let (at_service, records) = (case.held(), snapshot(world, &store));
-                let sent = world.sent_docs().len();
+                let (sent, asked) = (world.sent_docs().len(), world.transport.requests().len());
                 assert_eq!(own().await.unwrap_err(), not_named(other), "{label}");
                 assert_eq!(snapshot(world, &store), records, "{label}");
+                world.assert_request_attempts(asked, "POST", "/revoke", 0);
+                if held != "a provider loss not enrolled" {
+                    world.assert_request_attempts(asked, "POST", "/enroll", 0);
+                }
                 assert_eq!(case.held(), at_service, "{label}");
                 // A version signed before is sent again, and no other.
                 let resent = &world.sent_docs()[sent..];
@@ -2025,6 +2041,35 @@ async fn test_role_account_started_again_replaces_what_the_records_still_held() 
                 case.is_not_named(&other_store, other, install).await;
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn test_restore_own_with_a_removal_not_backed_up_changes_nothing() {
+    // The backup on the Homeserver still lacks the removal, so it is read to be written again
+    // before the service is asked for anything: the other install it shows, or the service's
+    // conflict where it shows none, ends the call with the records as they were.
+    for shown in ["all", "missing", "unreadable"] {
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        let env = world.env(case.store.clone());
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        world.dispatch.fail_next(Fault::Unreachable {
+            path: "/revoke".into(),
+            after: 0,
+        });
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        let pending = signer.revoke(case.lost_id(), None, confirmed).await;
+        assert!(matches!(pending, Err(SignerError::Dispatch(_))), "{shown}");
+        drop(signer);
+        let (_, other) = case.started_again(Gone::Notice, shown).await;
+        let (held, records) = (case.held(), snapshot(world, &case.store));
+        let refused = case.call(true).on(world, &case.store).await.unwrap_err();
+        assert_eq!(refused, not_named(other), "{shown}");
+        assert_eq!(snapshot(world, &case.store), records, "{shown}");
+        assert_eq!(case.held(), held, "{shown}");
+        let mut taken = Call::TakeOver.on(world, &case.store).await.expect(shown);
+        case.signs_with_kept(&mut taken).await;
     }
 }
 
@@ -2586,19 +2631,21 @@ async fn test_role_account_started_again_ends_an_erasure_but_no_hand_over() {
 }
 
 /// What a signer sends its service, one step for each kind of work.
-const STEPS: [&str; 13] = [
+const STEPS: [&str; 15] = [
     "a policy",
     "an approval",
     "a removal",
     "a removal not sent before",
     "a clean-up",
     "a renewal",
-    "a renewal due",
+    "renewals due",
     "a full bundle",
     "an owed backup",
     "the end of a staged admission",
     "an erasure",
     "a provider loss",
+    "a provider loss with a removal pending",
+    "a run with everything due",
     "a hand-over",
 ];
 
@@ -2636,7 +2683,17 @@ impl Enrolled {
                 signer.revoke(self.kept, None, confirmed()).await.unwrap();
                 failing.lock().unwrap().clear();
             }
-            "a renewal due" => world.clock.advance_ms(183 * 86_400_000),
+            "renewals due" => world.clock.advance_ms(183 * 86_400_000),
+            "a provider loss with a removal pending" | "a run with everything due" => {
+                let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+                fail("/revoke");
+                let removed = signer.revoke(self.lost_id(), None, confirmed()).await;
+                removed.unwrap_err();
+                if step == "a run with everything due" {
+                    world.dispatch.request_full_bundle(self.kept);
+                    world.clock.advance_ms(183 * 86_400_000);
+                }
+            }
             "a full bundle" => world.dispatch.request_full_bundle(self.kept),
             "an owed backup" => {
                 let store = empty();
@@ -2670,11 +2727,12 @@ impl Enrolled {
             "an approval" => ordinary(self, signer, "approve").await,
             "a removal" => ordinary(self, signer, "remove").await,
             "a renewal" => ordinary(self, signer, "renew").await,
-            "a renewal due" => ordinary(self, signer, "run").await,
+            "renewals due" => signer.renew_expiring().await.map(drop),
+            "a run with everything due" => ordinary(self, signer, "run").await,
             "a full bundle" => signer.serve_full_bundles().await.map(drop),
             "an erasure" => signer.close_account(confirmed()).await,
             "a hand-over" => signer.hand_over_to(self.kept, confirmed()).await.map(drop),
-            "a provider loss" => signer
+            "a provider loss" | "a provider loss with a removal pending" => signer
                 .declare_provider_loss(DISPATCH_ORIGIN, confirmed())
                 .await
                 .map(drop),
@@ -2697,10 +2755,18 @@ impl Enrolled {
                 self.world.homeserver.file(&record).is_none()
             }
             "a renewal" => doc.listed_cert(&self.kept) != before.listed_cert(&self.kept),
-            "a renewal due" => [self.kept, self.lost_id()]
+            "renewals due" => [self.kept, self.lost_id()]
                 .iter()
                 .all(|app| doc.listed_cert(app) != before.listed_cert(app)),
             "a full bundle" => service.app(&self.kept).full_requested.is_none(),
+            "a provider loss with a removal pending" => {
+                doc.generation() > before.generation() && doc.listed_cert(&self.lost_id()).is_none()
+            }
+            "a run with everything due" => {
+                service.app(&self.kept).full_requested.is_none()
+                    && doc.listed_cert(&self.lost_id()).is_none()
+                    && doc.listed_cert(&self.kept) != before.listed_cert(&self.kept)
+            }
             "an owed backup" => self.world.homeserver.file(SIGNER_BACKUP_PATH).is_some(),
             "the end of a staged admission" => !service.admission_staged(),
             "an erasure" => false,
@@ -2810,7 +2876,8 @@ async fn test_role_conflict_at_any_request_drops_nothing() {
     // account, once or from then on. No step takes that as a refusal of what it sent: it is
     // the error, no alert says that something was refused or is owed, and the work goes on
     // once the service answers for the account again. Where the Homeserver shows by then that
-    // another install signs, the call says so.
+    // another install signs, the call says so. Met once, it ends the call all the same: nothing
+    // more is sent.
     let requests = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
     for step in STEPS {
         for (times, elsewhere) in [(usize::MAX, false), (1, false), (usize::MAX, true)] {
@@ -2835,17 +2902,26 @@ async fn test_role_conflict_at_any_request_drops_nothing() {
                 let later = rfc3339(world.dispatch.created() + 5_000);
                 let conflict = serde_json::json!({ "created": later });
                 let met = Arc::new(Mutex::new(false));
-                let (homeserver, asked, seen) =
-                    (world.homeserver.clone(), requests.clone(), met.clone());
+                let past = Arc::new(Mutex::new(Vec::new()));
+                let (homeserver, asked, seen, sent_past) = (
+                    world.homeserver.clone(),
+                    requests.clone(),
+                    met.clone(),
+                    past.clone(),
+                );
                 let env = env_refusing_seen(
                     world,
                     store.clone(),
                     (after, times),
                     (ErrorCode::Conflict, conflict),
                     false,
-                    move |method, path| {
-                        *seen.lock().unwrap() = true;
+                    move |method, path, refused| {
                         let last = path.rsplit('/').next().unwrap();
+                        if !refused {
+                            sent_past.lock().unwrap().push(format!("{method} {last}"));
+                            return;
+                        }
+                        *seen.lock().unwrap() = true;
                         asked.lock().unwrap().insert(format!("{method} {last}"));
                         if elsewhere {
                             homeserver.set(IDENTITY_PATH, theirs.clone());
@@ -2869,15 +2945,18 @@ async fn test_role_conflict_at_any_request_drops_nothing() {
                 }
                 match answered {
                     Err(error) => assert!(names_another_account(&error), "{label}: {error:?}"),
-                    // Asked again within the call, or met only once the work was done.
-                    Ok(()) => assert!(times == 1 || case.is_done(step, &before), "{label}"),
+                    // Met only once the work was done.
+                    Ok(()) => assert!(case.is_done(step, &before), "{label}"),
                 }
+                assert_eq!(*past.lock().unwrap(), Vec::<String>::new(), "{label}");
                 // A removal the user asked for is told as pending until it is done. It asks for
                 // the end of the app's grant once done, as an erasure does for every app.
                 let own = |alert: &Alert| match alert {
                     Alert::RevocationPending { .. } => step == "a removal",
                     Alert::GrantRevocationOwed { .. } => {
-                        step == "an erasure" || step.starts_with("a removal")
+                        step == "an erasure"
+                            || step.contains("a removal")
+                            || step.starts_with("a run")
                     }
                     _ => false,
                 };

@@ -515,7 +515,8 @@ impl Signer {
     /// - A backup that can't be read, is missing, doesn't open or was written by a later version
     ///   ([`Refusal::WrittenByLaterVersion`]) adds nothing: nothing is written over it. Nor does a
     ///   Dispatch's copy that can't be read, whatever the Dispatch answered instead, a signed
-    ///   error included, or that doesn't verify for the identity. With neither copy read, the
+    ///   error included, or that doesn't verify for the identity. Only a creation conflict ends
+    ///   the send ([`Signer::answered`]). With neither copy read, the
     ///   revocation goes on with the records alone: it is the user's confirmed safety step,
     ///   it may answer a compromise (Dispatch spec 12.2), and it signs nothing new.
     /// - The version that removes the app is signed only after a read of the Dispatch's copy
@@ -526,6 +527,7 @@ impl Signer {
         self.check_named()?;
         let (held, statuses) = match self.read_apps().await {
             Ok(read) => (Some(read.answer.identity), Some(read.answer.apps)),
+            Err(error) if error.is_creation_conflict() => return Err(error),
             Err(SignerError::Dispatch(_)) => (None, None),
             Err(error) => return Err(error),
         };
