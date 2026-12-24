@@ -32,13 +32,15 @@ use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::records::IdentityDoc;
 
-use super::directory::{DirectoryRead, HandedOver};
+use super::directory::{Address, DirectoryRead, HandedOver};
 use super::identity;
 use super::peer::{IdentityAnswer, PEERS_ASKED_AT_ONCE, PeerAsk, read_of};
 use super::send::{Appended, Place, Trying, diagnostic, is_local};
 use super::state::SourceReads;
 use super::{App, AppError, Refusal, ServiceTimeSample};
-use crate::error::StoreError;
+use crate::client::StartedCall;
+use crate::client::answers::AppendAnswer;
+use crate::error::{ClientError, StoreError};
 use crate::transport::{BoxFuture, TimeoutClass};
 
 /// A request of a lane, made without the app.
@@ -72,8 +74,22 @@ pub(super) enum LaneAnswer {
     Directory(Box<DirectoryRead>),
     /// A message, appended to its inbox.
     Appended(Box<Appended>),
+    /// Refused for its timestamp by a verified answer.
+    Corrected(Box<Corrected>),
     /// Nothing was asked: the app was only free for its other calls in between.
     Nothing,
+}
+
+/// A request to a counterparty's Dispatch signed once more, under the time its refusal named,
+/// and not made yet. It goes only while the app still acts by the same document and certificate
+/// and may ask that Dispatch; otherwise the lane asks for the same thing anew.
+pub(super) struct Corrected {
+    at: Address,
+    /// The app's authority it presents ([`App::authority`]).
+    authority: [[u8; 32]; 2],
+    /// Whether it appends a message, which is judged again before it goes.
+    pub(super) appends: bool,
+    pub(super) request: LaneRequest,
 }
 
 /// The lane of one counterparty, which goes along with its request.
@@ -85,7 +101,9 @@ pub(super) struct Lane {
     /// How the request this try asked for failed.
     pub(super) failed: Option<AppError>,
     /// What the append this try asked for came to.
-    pub(super) appended: Option<Box<Appended>>,
+    pub(super) appended: Option<Result<AppendAnswer, AppError>>,
+    /// The request to make once more, if what it was for is still wanted.
+    pub(super) corrected: Option<Box<Corrected>>,
     /// Why its Dispatch gave no answer to the last request: the messages after the one that
     /// asked it don't ask it again, which would take as long for each.
     pub(super) silent: Option<String>,
@@ -228,6 +246,7 @@ impl Lanes {
             trying: None,
             failed: None,
             appended: None,
+            corrected: None,
             silent: None,
             reread: false,
         })
@@ -345,6 +364,15 @@ impl App {
             lane.silent = None;
         }
         lane.failed = self.take_lane_answer(lane, answer).await?;
+        if lane.trying.is_none() {
+            // The delivery that was owed after the messages: how it went is no message's.
+            lane.failed = None;
+            if let Some(corrected) = lane.corrected.take()
+                && self.may_ask_others().await?.is_ok()
+            {
+                return Ok(Some(corrected.request));
+            }
+        }
         loop {
             let next = || self.lanes.next_message(&lane.to).map(Trying::of);
             let Some(mut trying) = lane.trying.take().or_else(next) else {
@@ -405,14 +433,22 @@ impl App {
                 }
                 self.take_identity(&answer.read).await
             }
+            // Also from an equivocating counterparty: nothing more is asked of it for this, and its
+            // Dispatch may show that the own document was signed twice at one version.
             LaneAnswer::HandedOver(handed) => {
                 if !self.is_at(&lane.to, &handed.at).await? {
                     return Ok(None);
                 }
-                self.take_handed_over(&lane.to, *handed).await
+                let taken = self.take_handed_over(&lane.to, *handed).await;
+                if let (Ok(()), Some(trying)) = (&taken, &mut lane.trying) {
+                    trying.handed_over();
+                }
+                taken
             }
             LaneAnswer::Directory(read) => {
-                if !self.is_at(&lane.to, &read.at()).await? {
+                // No copy of an equivocating counterparty's document counts, nor a directory
+                // that shows one (Dispatch spec 4.3).
+                if !self.still_at(&lane.to, &read.at()).await? {
                     return Ok(None);
                 }
                 let taken = self.take_directory_read(&lane.to, *read).await;
@@ -422,11 +458,18 @@ impl App {
                     }
                 })
             }
+            LaneAnswer::Corrected(corrected) => {
+                let Corrected { at, authority, .. } = &*corrected;
+                if *authority == self.authority() && self.still_at(&lane.to, at).await? {
+                    lane.corrected = Some(corrected);
+                }
+                return Ok(None);
+            }
             LaneAnswer::Appended(appended) => {
                 if self.is_at(&lane.to, &appended.at).await? {
-                    let failed = appended.failed().filter(|error| no_answer(error));
-                    lane.silent = failed.map(diagnostic);
-                    lane.appended = Some(appended);
+                    let failed = appended.result.as_ref().err();
+                    lane.silent = failed.filter(|error| no_answer(error)).map(diagnostic);
+                    lane.appended = Some(appended.result);
                 } else if let Some(trying) = &mut lane.trying {
                     // Accepted where nobody of the counterparty may read it any more: the
                     // message goes again, to the address named now.
@@ -449,6 +492,12 @@ impl App {
                 Ok(Some(error))
             }
         }
+    }
+
+    /// Whether `to` may still be asked at `at`: that is the Dispatch named now, and `to` wasn't
+    /// seen equivocating since.
+    async fn still_at(&self, to: &[u8; 32], at: &Address) -> Result<bool, AppError> {
+        Ok(self.is_at(to, at).await? && !self.has_equivocated(to).await?)
     }
 
     /// The copy of `to`'s `identity.json` its lane goes by: the one held while it is fresh, or
@@ -481,17 +530,39 @@ impl App {
         LaneRequest::apart(async move { LaneAnswer::Identity(read_of(read).await) })
     }
 
-    /// A request of a lane to its counterparty's Dispatch that makes at most `calls` calls.
-    pub(super) fn lane_request(
+    /// A request of a lane to its counterparty's Dispatch `at`: `start` makes the call, and
+    /// `finish` takes its answer. After a refusal for its timestamp `finish` makes the second
+    /// call, which is another request ([`LaneAnswer::Corrected`]).
+    pub(super) fn lane_request<F>(
         &self,
-        calls: u64,
-        call: impl Future<Output = LaneAnswer> + Send + 'static,
-    ) -> LaneRequest {
-        let limit = self.env.transport.limit_ms(TimeoutClass::Bulk);
-        LaneRequest {
-            call: Box::pin(call),
-            limit_ms: limit.and_then(|limit| limit.checked_mul(calls)),
-        }
+        at: Address,
+        appends: bool,
+        start: impl Future<Output = Result<StartedCall, ClientError>> + Send + 'static,
+        finish: impl FnOnce(Result<StartedCall, ClientError>) -> F + Send + 'static,
+    ) -> LaneRequest
+    where
+        F: Future<Output = LaneAnswer> + Send + 'static,
+    {
+        let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
+        let authority = self.authority();
+        let call = Box::pin(async move {
+            let started = start.await;
+            let corrected = started.as_ref().is_ok_and(StartedCall::needs_retry);
+            let finish = finish(started);
+            if !corrected {
+                return finish.await;
+            }
+            LaneAnswer::Corrected(Box::new(Corrected {
+                at,
+                authority,
+                appends,
+                request: LaneRequest {
+                    call: Box::pin(finish),
+                    limit_ms,
+                },
+            }))
+        });
+        LaneRequest { call, limit_ms }
     }
 
     /// The delivery of the own `identity.json` that `lane` still owes once its messages went.
@@ -502,7 +573,7 @@ impl App {
             return Ok(None);
         }
         let request = match self.lane_doc(&lane.to).await {
-            Ok(Some(doc)) => self.ask_lane_hand_over(&lane.to, &doc, None),
+            Ok(Some(doc)) => self.ask_hand_over(&lane.to, &doc, None),
             Ok(None) => {
                 self.lanes.identity_due(lane.to);
                 Ok(self.ask_lane_doc(&lane.to))

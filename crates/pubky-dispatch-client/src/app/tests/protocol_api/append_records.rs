@@ -178,6 +178,62 @@ async fn test_append_records_are_local_during_enumeration_and_read_for_each_time
     .await;
 }
 
+/// A message refused for its timestamp and held meanwhile, by the host or by its protocol, has
+/// none of its records read, and nothing is noted of a failure.
+#[tokio::test]
+async fn test_append_records_of_a_message_held_since_its_refusal_are_not_read() {
+    for by_protocol in [false, true] {
+        Box::pin(async {
+            let mut setup = Sending::new().await;
+            let id = setup.signed.msg_id().to_owned();
+            let now = pubky_dispatch_core::time::rfc3339(setup.pair.clock.now_ms());
+            setup.pair.bob.dispatch().fail_next(Fault::Error {
+                path: "/inbox".into(),
+                code: ErrorCode::StaleTimestamp,
+                current: json!({ "server_time": now }),
+            });
+            let from = setup.pair.router.log().len();
+            let app = &mut setup.wallet;
+            app.flush_outbox_apart().await.unwrap();
+            let work = app.work_due().remove(0);
+            let mut ask = app.peer_step(&work, None).await.unwrap().unwrap();
+            let answer = loop {
+                let answer = ask.ask().await;
+                let made = requests(&setup.pair, from);
+                if made.last().is_some_and(|line| line == "append") {
+                    break answer;
+                }
+                ask = app.peer_step(&work, Some(answer)).await.unwrap().unwrap();
+            };
+            if by_protocol {
+                *setup.protocol.delivery_check.lock().unwrap() = Some(Arc::new(|_| Ok(false)));
+            } else {
+                assert!(app.hold_message("sample", &id).await.unwrap());
+            }
+            setup.pair.alice.dispatch().fail_next(Fault::Unreachable {
+                path: "/records/".into(),
+                after: 0,
+            });
+            let from = setup.pair.router.log().len();
+            assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+            assert_eq!(setup.pair.router.log().len(), from);
+            let kept = app.delivery(&id).await.unwrap();
+            assert!(
+                matches!(
+                    kept,
+                    Some(Delivery::Queued {
+                        tries: 1,
+                        last_error: None,
+                        ..
+                    })
+                ),
+                "{kept:?}"
+            );
+        })
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn test_delivery_view_tracks_the_signed_recovery_cutoff_after_reload() {
     Box::pin(async {

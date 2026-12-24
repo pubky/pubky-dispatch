@@ -64,6 +64,7 @@
 //! other answer keep it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
@@ -81,14 +82,13 @@ use super::directory::{Address, CachedDirectory, Route, names_unlisted_app, no_r
 use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
 use super::identity;
-use super::lane::{Lane, LaneAnswer, LaneRequest, Step, no_answer};
+use super::lane::{Corrected, Lane, LaneAnswer, LaneRequest, Step, no_answer};
 use super::peer::Part;
 use super::state::key;
 use super::{
     App, AppError, KeptReason, LocalWrite, MAX_STEP_LOCAL_BYTES, RecordRead, local_writes_bytes,
 };
 use crate::client::answers::AppendAnswer;
-use crate::client::{AppendCall, DispatchClient};
 use crate::error::{ClientError, StoreError};
 
 /// How long a sent message is kept for re-sends: 30 days from its first acceptance (Dispatch
@@ -1503,9 +1503,10 @@ pub(super) struct Trying {
     sets_deadline: bool,
     /// An append of this try may have been accepted, so that deadline stays.
     maybe_accepted: bool,
-    /// Where the message goes, as far as the try got.
-    at: Option<Address>,
-    /// Whether the own `identity.json` went there.
+    /// Where the message goes, as far as the try got, and the version of the own
+    /// `identity.json` then.
+    at: Option<(Address, u64)>,
+    /// Whether that version went there.
     own_identity: OwnIdentity,
     /// The directory read for the next seal, until it is used.
     pub(super) directory: Option<Box<CachedDirectory>>,
@@ -1541,24 +1542,7 @@ enum Reread {
 /// What an append to a counterparty's inbox came to, for the address it was made at.
 pub(super) struct Appended {
     pub(super) at: Address,
-    sent: Sent,
-}
-
-enum Sent {
-    Answered(Result<AppendAnswer, AppError>),
-    /// `401 stale_timestamp`, verified: the request goes once more under the time it named, if
-    /// the message still goes ([`AppendCall::needs_retry`]).
-    Corrected(Box<(DispatchClient, AppendCall)>),
-}
-
-impl Appended {
-    /// How the append failed, if it did.
-    pub(super) fn failed(&self) -> Option<&AppError> {
-        match &self.sent {
-            Sent::Answered(Err(error)) => Some(error),
-            _ => None,
-        }
-    }
+    pub(super) result: Result<AppendAnswer, AppError>,
 }
 
 impl Trying {
@@ -1580,6 +1564,14 @@ impl Trying {
     /// The append went to an address the recipient left since, which may have accepted it.
     pub(super) fn answer_lost(&mut self) {
         self.maybe_accepted = true;
+    }
+
+    /// The recipient's Dispatch answered to the own `identity.json`.
+    pub(super) fn handed_over(&mut self) {
+        self.own_identity = match self.own_identity {
+            OwnIdentity::Needed | OwnIdentity::DeliveredAgain => OwnIdentity::DeliveredAgain,
+            OwnIdentity::IfOlder | OwnIdentity::Delivered => OwnIdentity::Delivered,
+        };
     }
 }
 
@@ -3295,19 +3287,18 @@ impl App {
         trying: &mut Trying,
     ) -> Result<Step, AppError> {
         let failed = lane.failed.take();
-        let appended = lane.appended.take().map(|appended| *appended);
+        let appended = lane.appended.take();
+        let corrected = lane.corrected.take();
         let item = self.read_row(&trying.msg_id, &[]).await?;
         let Some(mut item) = item.filter(OutboxItem::delivery_pending) else {
             return Ok(Step::Over);
         };
-        // Accepted is accepted, whatever came to hold the message or end its time meanwhile.
-        if let Some(Appended {
-            sent: Sent::Answered(Ok(answer)),
-            ..
-        }) = &appended
-        {
-            return self.accepted(trying, item, answer).await;
-        }
+        let refused = match appended {
+            // Accepted is accepted, whatever came to hold the message or end its time meanwhile.
+            Some(Ok(answer)) => return self.accepted(trying, item, &answer).await,
+            Some(Err(error)) => Some(error),
+            None => None,
+        };
         // A delivery to a counterparty the host holds, of a message it holds, or one its
         // protocol holds back, isn't tried, a first one or a re-send ([`App::hold_queued`],
         // [`App::hold_message`], [`super::Protocol::may_send`]). Its replay deadline and the
@@ -3325,7 +3316,7 @@ impl App {
         }
         // Without an answer to its look at its own entry the app asks nobody: the message
         // stays queued, untried. What the recipient answered before counts all the same.
-        let answered = failed.is_some() || appended.is_some();
+        let answered = failed.is_some() || refused.is_some();
         if !held
             && !answered
             && let Err(why) = self.may_ask_others().await?
@@ -3340,14 +3331,16 @@ impl App {
             trying.begun = true;
             trying.sets_deadline = item.replay_until_ms.is_none();
         }
-        let tried = match (failed, appended) {
-            (Some(error), _) => self.try_failed(lane, trying, &mut item, error).await?,
-            (None, Some(appended)) => {
-                self.append_answered(lane, trying, &mut item, appended)
+        let tried = match (failed, refused, corrected) {
+            (Some(error), ..) => self.try_failed(lane, trying, &mut item, error).await?,
+            (_, Some(error), _) => self.append_failed(lane, trying, &mut item, error).await?,
+            _ if held => Tried::Held,
+            (.., Some(corrected)) => {
+                let enforce_deadline = !trying.sets_deadline;
+                self.ask_corrected(&item, *corrected, enforce_deadline)
                     .await?
             }
-            _ if held => Tried::Held,
-            (None, None) => self.deliver(lane, trying, &mut item).await?,
+            _ => self.deliver(lane, trying, &mut item).await?,
         };
         let tried = match tried {
             Tried::Ask(_) | Tried::Again if held => Tried::Held,
@@ -3680,8 +3673,9 @@ impl App {
             }
             Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
         }
-        // What an earlier address was given says nothing about this one.
-        let at = Address::of(&doc);
+        // What an earlier address was given says nothing about this one, nor does the delivery of
+        // an earlier own document: the certificate presented now may only be in the newer one.
+        let at = (Address::of(&doc), self.state.own_doc.version());
         if trying.at.as_ref() != Some(&at) {
             trying.at = Some(at);
             trying.own_identity = OwnIdentity::IfOlder;
@@ -3702,11 +3696,7 @@ impl App {
             OwnIdentity::Delivered | OwnIdentity::DeliveredAgain => false,
         };
         if hands_over {
-            trying.own_identity = match trying.own_identity {
-                OwnIdentity::Needed => OwnIdentity::DeliveredAgain,
-                _ => OwnIdentity::Delivered,
-            };
-            return asked(self.ask_lane_hand_over(&to, &doc, invite));
+            return asked(self.ask_hand_over(&to, &doc, invite));
         }
         let mut routed = None;
         if item.sealed.is_none() {
@@ -3742,7 +3732,7 @@ impl App {
                     }
                 }
                 if routed.is_none() {
-                    return asked(self.ask_lane_directory(&to, &doc, invite));
+                    return asked(self.ask_directory(&to, &doc, invite));
                 }
             }
         }
@@ -3952,21 +3942,27 @@ impl App {
         }
         let (envelope, apps_version) = (sealed.envelope.as_bytes().to_vec(), sealed.apps_version);
         if item.to != self.state.meta.identity {
-            let client = self.peer_client(&item.to, doc)?;
+            let client = Arc::new(self.peer_client(&item.to, doc)?);
             let at = Address::of(doc);
-            let invite = item.invite_code.clone();
-            // Without its second call: that is another request.
-            return Ok(Tried::Ask(self.lane_request(1, async move {
+            let (asks, invite) = (Arc::clone(&client), item.invite_code.clone());
+            let start = async move {
                 let invite = invite.as_deref();
-                let sent = match client.start_append(envelope, apps_version, invite).await {
-                    Ok(call) if call.needs_retry() => Sent::Corrected(Box::new((client, call))),
-                    Ok(call) => {
-                        Sent::Answered(client.finish_append(call).await.map_err(Into::into))
-                    }
-                    Err(error) => Sent::Answered(Err(error.into())),
+                asks.start_append(envelope, apps_version, invite).await
+            };
+            let finish = async move |started| {
+                let result = match started {
+                    Ok(call) => client.finish_append(call).await,
+                    Err(error) => Err(error),
                 };
-                LaneAnswer::Appended(Box::new(Appended { at, sent }))
-            })));
+                let result = result.map_err(Into::into);
+                LaneAnswer::Appended(Box::new(Appended { at, result }))
+            };
+            return Ok(Tried::Ask(self.lane_request(
+                Address::of(doc),
+                true,
+                start,
+                finish,
+            )));
         }
         // The own Dispatch is asked with the app, as for every other write.
         let started = self.client.start_append(envelope, apps_version, None).await;
@@ -3994,31 +3990,20 @@ impl App {
         }
     }
 
-    /// Go on after an append the recipient's Dispatch didn't accept. One refused for its
-    /// timestamp by a verified answer goes once more, under the time that answer named, if the
-    /// message still goes.
-    async fn append_answered(
+    /// Make the last request of the try once more, under the time its refusal named. An append
+    /// is judged again first.
+    async fn ask_corrected(
         &mut self,
-        lane: &mut Lane,
-        trying: &mut Trying,
-        item: &mut OutboxItem,
-        appended: Appended,
+        item: &OutboxItem,
+        corrected: Corrected,
+        enforce_deadline: bool,
     ) -> Result<Tried, AppError> {
-        let Appended { at, sent } = appended;
-        let (client, call) = match sent {
-            Sent::Corrected(call) => *call,
-            Sent::Answered(Err(error)) => {
-                return self.append_failed(lane, trying, item, error).await;
-            }
-            Sent::Answered(Ok(answer)) => return Ok(Tried::Accepted(answer)),
-        };
-        if let Some(stopped) = self.before_append(item, !trying.sets_deadline).await? {
+        if corrected.appends
+            && let Some(stopped) = self.before_append(item, enforce_deadline).await?
+        {
             return Ok(stopped);
         }
-        Ok(Tried::Ask(self.lane_request(1, async move {
-            let sent = Sent::Answered(client.finish_append(call).await.map_err(Into::into));
-            LaneAnswer::Appended(Box::new(Appended { at, sent }))
-        })))
+        Ok(Tried::Ask(corrected.request))
     }
 
     /// The append was refused, or its answer lost.
@@ -4070,34 +4055,6 @@ impl App {
             }
             error => self.try_failed(lane, trying, item, error).await,
         }
-    }
-
-    /// [`App::ask_hand_over`] for the lane of `to`.
-    pub(super) fn ask_lane_hand_over(
-        &self,
-        to: &[u8; 32],
-        doc: &IdentityDoc,
-        invite_code: Option<String>,
-    ) -> Result<LaneRequest, AppError> {
-        let request = self.ask_hand_over(to, doc, invite_code)?;
-        Ok(self.lane_request(
-            2,
-            async move { LaneAnswer::HandedOver(Box::new(request.await)) },
-        ))
-    }
-
-    /// [`App::ask_directory`] for the lane of `to`.
-    fn ask_lane_directory(
-        &self,
-        to: &[u8; 32],
-        doc: &IdentityDoc,
-        invite_code: Option<String>,
-    ) -> Result<LaneRequest, AppError> {
-        let request = self.ask_directory(to, doc, invite_code)?;
-        Ok(self.lane_request(
-            2,
-            async move { LaneAnswer::Directory(Box::new(request.await)) },
-        ))
     }
 
     /// Whether the delivery of an outbox message waits: the host holds its counterparty
@@ -4262,7 +4219,7 @@ impl App {
         if let Some(why) = &self.lanes.own_silent {
             return Ok(Some(Tried::Queued(why.clone())));
         }
-        let authority = (self.state.own_doc.hash(), self.state.cert.hash());
+        let authority = self.authority();
         let mut records = Vec::with_capacity(targets.len());
         for target in targets {
             let read = Box::pin(self.read_record_fresh(&target)).await?;
@@ -4275,9 +4232,7 @@ impl App {
             }
             records.push((target, read));
         }
-        if authority != (self.state.own_doc.hash(), self.state.cert.hash())
-            || self.delivery_waits(item).await?
-        {
+        if authority != self.authority() || self.delivery_waits(item).await? {
             return Ok(Some(Tried::Held));
         }
         Ok(
@@ -4287,6 +4242,11 @@ impl App {
                 _ => Some(Tried::Held),
             },
         )
+    }
+
+    /// What the app acts by: the hashes of its own `identity.json` and of its certificate.
+    pub(super) fn authority(&self) -> [[u8; 32]; 2] {
+        [self.state.own_doc.hash(), self.state.cert.hash()]
     }
 
     /// Seal the item's signed plaintext to the recipient apps `routes` of `doc`'s identity,

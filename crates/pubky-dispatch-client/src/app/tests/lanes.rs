@@ -17,8 +17,8 @@ use super::feed_wait::{
 use super::*;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
-    AppError, AppEvent, DOC_CACHE_MS, Delivery, PEERS_ASKED_AT_ONCE, PeerAsk, PeerWork, Refusal,
-    ReplyGrantOnRelease, SENT_RETENTION_MS, drive_peers,
+    Alarm, AppError, AppEvent, DOC_CACHE_MS, Delivery, PEERS_ASKED_AT_ONCE, PeerAsk, PeerWork,
+    Refusal, ReplyGrantOnRelease, SENT_RETENTION_MS, drive_peers,
 };
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -111,11 +111,28 @@ impl Contact {
         *self.silent.route.lock().unwrap() = None;
     }
 
+    /// Refuse the next request to `route` for its timestamp, naming the time now.
+    fn refuse_time(&self, s: &Setup, route: &str) {
+        let at = pubky_dispatch_core::time::rfc3339(s.w.clock.now_ms());
+        let current = json!({ "server_time": at });
+        let refused = ErrorCode::StaleTimestamp;
+        self.dispatch.fail_next(route, refused, current);
+    }
+
     /// How often `route` was asked, as `"METHOD route"`.
     fn asked(&self, route: &str) -> usize {
         let routes = self.dispatch.routes();
         routes.iter().filter(|asked| *asked == route).count()
     }
+}
+
+/// Show `app` another document of the contact `name` at the version it holds.
+async fn contradict(s: &Setup, app: &mut App, name: &str) {
+    let pubky = identity(name).public();
+    let version = s.w.homeserver.identity_doc(&pubky).unwrap().version();
+    let other = document(name, version, "https://two.example");
+    s.w.homeserver.publish(&other).unwrap();
+    app.peer_identity(&pubky, true).await.unwrap_err();
 }
 
 async fn latent_app(s: &Setup) -> (App, Arc<Latent>) {
@@ -737,22 +754,27 @@ async fn test_lanes_flush_reads_the_outbox_once() {
 }
 
 /// A lane sends nothing to an identity whose documents contradict each other, which it reads no
-/// more, and an app stopped meanwhile takes no answer and asks nobody.
+/// more, and keeps no directory it had asked for. An app stopped meanwhile takes no answer and
+/// asks nobody.
 #[tokio::test]
 async fn test_lanes_leave_equivocating_and_stopped_alone() {
     let s = Setup::new(false);
     let (mut app, _) = latent_app(&s).await;
-    let [carol, dave] = ["carol", "dave"].map(|name| Contact::new(&s, name));
-    let ids = queue_to(&s, &mut app, &[carol.pubky, dave.pubky]).await;
+    let [carol, dave, erin] = ["carol", "dave", "erin"].map(|name| Contact::new(&s, name));
+    let to = [carol.pubky, dave.pubky, erin.pubky];
+    let ids = queue_to(&s, &mut app, &to).await;
     app.flush_outbox_apart().await.unwrap();
-    let (work, ask) = lane_after(&mut app, &carol.pubky, 1).await;
-    let version = s.w.homeserver.identity_doc(&carol.pubky).unwrap().version();
-    let publish = |doc| s.w.homeserver.publish(&doc).unwrap();
-    publish(document("carol", version, "https://two.example"));
-    app.peer_identity(&carol.pubky, true).await.unwrap_err();
-    finish(&mut app, &work, ask).await;
-    assert!(carol.dispatch.received().is_empty());
-    assert_eq!(tries(&app, &ids).await, [1, 0]);
+    for (name, contact, answered) in [("carol", &carol, 1), ("erin", &erin, 2)] {
+        let (work, ask) = lane_after(&mut app, &contact.pubky, answered).await;
+        let answer = ask.ask().await;
+        contradict(&s, &mut app, name).await;
+        let next = app.peer_step(&work, Some(answer)).await.unwrap();
+        assert!(next.is_none(), "{name}");
+        assert_eq!(contact.dispatch.routes().len(), answered, "{name}");
+        let directory = app.cached_directory(&contact.pubky).await.unwrap();
+        assert_eq!(directory, None, "{name}");
+    }
+    assert_eq!(tries(&app, &ids).await, [1, 0, 1]);
     let reads = s.reads_of(&carol.pubky);
 
     app.flush_outbox_apart().await.unwrap();
@@ -966,13 +988,10 @@ async fn test_lanes_acceptance_of_a_message_taken_back_changes_nothing() {
 }
 
 /// A contact held while a message is out: its acceptance counts, a refusal is noted, and one the
-/// app would answer by sending again leads to no request. The next message isn't sent.
+/// app would answer by sending again, or by reading what the contact added since, leads to no
+/// request. The next message isn't sent.
 #[tokio::test]
 async fn test_lanes_contact_held_meanwhile_gets_no_more_than_the_message_out() {
-    let server_time = |s: &Setup| {
-        let at = pubky_dispatch_core::time::rfc3339(s.w.clock.now_ms());
-        json!({ "server_time": at })
-    };
     let refused = [
         None,
         Some(ErrorCode::NotAdmitted),
@@ -988,19 +1007,26 @@ async fn test_lanes_contact_held_meanwhile_gets_no_more_than_the_message_out() {
         let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
         app.flush_outbox_apart().await.unwrap();
         let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
-        if let Some(code) = code {
-            let current = match code {
-                ErrorCode::StaleTimestamp => server_time(&s),
-                _ => json!(null),
-            };
-            carol.dispatch.fail_next("inbox", code, current);
+        match code {
+            None => {}
+            Some(ErrorCode::StaleTimestamp) => carol.refuse_time(&s, "inbox"),
+            Some(ErrorCode::StaleKey) => {
+                let app = AppSpec::new(&["sample-a"]);
+                let accepts = &["sample.note"];
+                carol
+                    .dispatch
+                    .add_app("phone", &app, accepts, true)
+                    .unwrap();
+            }
+            Some(code) => carol.dispatch.fail_next("inbox", code, json!(null)),
         }
         app.hold_queued(&carol.pubky).await.unwrap();
         let answer = ask.ask().await;
-        let requests = s.router.log().len();
+        let requests = (s.router.log().len(), s.reads_of(&carol.pubky));
         let next = app.peer_step(&work, Some(answer)).await.unwrap();
         assert!(next.is_none(), "{code:?}");
-        assert_eq!(s.router.log().len(), requests, "{code:?}");
+        let since = (s.router.log().len(), s.reads_of(&carol.pubky));
+        assert_eq!(since, requests, "{code:?}");
         let first = app.delivery(&ids[0]).await.unwrap().unwrap();
         match (code, &first) {
             (None, Delivery::Accepted { .. }) => {}
@@ -1137,38 +1163,120 @@ async fn test_lanes_acceptance_counts_past_the_replay_deadline() {
     assert_eq!(sent, Some(Delivery::Accepted { accepted_at_ms }));
 }
 
-/// Refused for its time by a verified answer, a message goes once more under the time that one
-/// named, as another request of its lane, and a second refusal is the answer. What happened in
-/// between is looked at first: taken back, it doesn't go again.
+/// What came about while a request refused for its timestamp was out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meanwhile {
+    Nothing,
+    TakenBack,
+    MessageHeld,
+    ContactHeld,
+    Equivocated,
+    Renewed,
+}
+
+/// Refused for its time by a verified answer, a request goes once more under the time that one
+/// named, as another request of its lane, whichever it is, and a second refusal is the answer.
+/// What came about in between is looked at first: nothing goes for a message taken back or held,
+/// nor to a contact held or seen equivocating, and an app that took another certificate begins
+/// again under that one.
 #[tokio::test]
 async fn test_lanes_corrected_time_is_another_request() {
-    for (refusals, taken_back) in [(1, false), (2, false), (1, true)] {
+    let routes = ["PUT peers", "GET directory", "POST inbox"];
+    let cases = [
+        (1, Meanwhile::Nothing),
+        (2, Meanwhile::Nothing),
+        (1, Meanwhile::TakenBack),
+        (1, Meanwhile::MessageHeld),
+        (1, Meanwhile::ContactHeld),
+        (1, Meanwhile::Equivocated),
+        (1, Meanwhile::Renewed),
+    ];
+    let asked_for = (1..=APPEND).flat_map(|answered| cases.map(|case| (answered, case)));
+    for (answered, (refusals, meanwhile)) in asked_for {
+        let case = format!("{} {refusals} {meanwhile:?}", routes[answered - 1]);
         let s = Setup::new(false);
         let (mut app, _) = latent_app(&s).await;
         let carol = Contact::new(&s, "carol");
         let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
         app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
         for _ in 0..refusals {
-            let at = pubky_dispatch_core::time::rfc3339(s.w.clock.now_ms());
-            let current = json!({ "server_time": at });
-            carol
-                .dispatch
-                .fail_next("inbox", ErrorCode::StaleTimestamp, current);
+            carol.refuse_time(&s, FIRST_MESSAGE[answered]);
         }
         let answer = ask.ask().await;
-        assert_eq!(carol.asked("POST inbox"), 1);
-        if taken_back {
-            assert!(app.withdraw_message("sample", &ids[0]).await.unwrap());
+        assert_eq!(carol.dispatch.routes(), routes[..answered], "{case}");
+        match meanwhile {
+            Meanwhile::Nothing => {}
+            Meanwhile::TakenBack => {
+                assert!(app.withdraw_message("sample", &ids[0]).await.unwrap());
+            }
+            Meanwhile::MessageHeld => {
+                assert!(app.hold_message("sample", &ids[0]).await.unwrap());
+            }
+            Meanwhile::ContactHeld => app.hold_queued(&carol.pubky).await.unwrap(),
+            Meanwhile::Equivocated => contradict(&s, &mut app, "carol").await,
+            Meanwhile::Renewed => {
+                s.w.clock.advance_ms(1_000);
+                let renewed = super::flows::renew_listed(&s.w, &app);
+                app.receive(None).await.unwrap();
+                app.receive(None).await.unwrap();
+                assert_eq!(app.cert().hash(), renewed.hash());
+            }
         }
+        let requests = s.router.log().len();
         let next = app.peer_step(&work, Some(answer)).await.unwrap();
-        assert_eq!(next.is_none(), taken_back);
+        assert_eq!(s.router.log().len(), requests, "{case}");
+        let goes = matches!(meanwhile, Meanwhile::Nothing | Meanwhile::Renewed);
+        assert_eq!(next.is_some(), goes, "{case}");
         if let Some(ask) = next {
             finish(&mut app, &work, ask).await;
         }
-        assert_eq!(carol.asked("POST inbox"), 1 + usize::from(!taken_back));
-        let arrives = refusals == 1 && !taken_back;
-        assert_eq!(carol.dispatch.received().len(), usize::from(arrives));
+        let mut expected = routes[..answered].to_vec();
+        match (meanwhile, refusals) {
+            (Meanwhile::Nothing, 1) => expected.extend(&routes[answered - 1..]),
+            (Meanwhile::Nothing, _) => expected.push(routes[answered - 1]),
+            // The certificate comes with another `identity.json`, which goes first.
+            (Meanwhile::Renewed, _) => {
+                expected.push(routes[0]);
+                expected.extend(&routes[1.max(answered - 1)..]);
+            }
+            _ => {}
+        }
+        assert_eq!(carol.dispatch.routes(), expected, "{case}");
+        let arrives = usize::from(goes && refusals == 1);
+        assert_eq!(carol.dispatch.received(), ids[..arrives], "{case}");
+    }
+}
+
+/// The delivery of the own `identity.json` can bring the proof that it was signed twice at one
+/// version. The app stops at it, whoever's Dispatch shows it: also that of a contact seen
+/// equivocating meanwhile, whom it asks nothing more.
+#[tokio::test]
+async fn test_lanes_own_document_signed_twice_stops_the_app() {
+    for equivocated in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, 1).await;
+        let version = app.own_identity().version();
+        let mut body = app.own_identity().body().clone();
+        body.data_epoch += 1;
+        let other = IdentityDoc::sign(&s.w.alice, body).unwrap();
+        let held = carol
+            .dispatch
+            .lock()
+            .peers
+            .insert(s.w.alice.public(), other);
+        assert_eq!(held, None);
+        let answer = ask.ask().await;
+        if equivocated {
+            contradict(&s, &mut app, "carol").await;
+        }
+        let stopped = app.peer_step(&work, Some(answer)).await;
+        let alarm = AppError::Alarm(Alarm::Equivocation { version });
+        assert_eq!(stopped.unwrap_err(), alarm, "equivocated: {equivocated}");
     }
 }
 
@@ -1190,10 +1298,7 @@ async fn test_lanes_request_older_than_its_limit_is_replaced() {
             let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
             app.flush_outbox_apart().await.unwrap();
             let (work, late) = lane_after(&mut app, &carol.pubky, answered).await;
-            // The delivery of the own document and the read of the directory may be made once
-            // more, at the time a refusal names.
-            let calls = if answered == APPEND { 1 } else { 2 };
-            s.w.clock.advance_ms(calls * limit);
+            s.w.clock.advance_ms(limit);
             assert!(app.work_due().is_empty(), "{answered}");
             s.w.clock.advance_ms(1);
             if !knows_limit || answered == 0 {
@@ -1311,7 +1416,8 @@ async fn test_lanes_work_put_off_waits_for_the_next_flush() {
 }
 
 /// A message a call sends by itself isn't listed to be sent while it is held. Past its replay
-/// deadline the call ends it, with nobody asked and the contact's lane as it was.
+/// deadline the call ends it, with nobody asked, and another message out to the same contact
+/// goes on.
 #[tokio::test]
 async fn test_lanes_message_sent_by_itself_is_judged_at_the_call() {
     let s = Setup::new(false);
@@ -1339,4 +1445,19 @@ async fn test_lanes_message_sent_by_itself_is_judged_at_the_call() {
         "{told:?}"
     );
     assert_eq!(s.router.log().len(), requests);
+
+    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+    let limited = ErrorCode::RateLimited;
+    carol.dispatch.fail_next("inbox", limited, json!(null));
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    drive(&mut app).await;
+    s.w.clock.advance_ms(SENT_RETENTION_MS);
+    app.flush_message_apart(&ids[1]).await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+    s.w.clock.advance_ms(1);
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    assert_eq!(app.outbox_delivery(&ids[0]).await.unwrap(), None);
+    assert_eq!(app.messages_to_send(), [ids[1].clone()].into());
+    finish(&mut app, &work, ask).await;
+    assert_eq!(carol.dispatch.received(), ids[1..]);
 }

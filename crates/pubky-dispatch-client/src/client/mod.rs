@@ -19,7 +19,7 @@ pub(crate) mod own;
 pub(crate) mod read;
 
 pub use batch::{Batch, Submitted};
-pub(crate) use calls::AppendCall;
+pub(crate) use calls::StartedCall;
 
 use std::sync::{Arc, Mutex, PoisonError};
 

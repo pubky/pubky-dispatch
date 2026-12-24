@@ -39,6 +39,7 @@ use super::context::LocalView;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::identity::{self, DOC_CACHE_MS};
+use super::lane::{LaneAnswer, LaneRequest};
 use super::peer::{IdentityRead, ReadBegan, ReadEnd};
 use super::state::{SourceReads, Tx};
 use super::{App, AppError};
@@ -46,7 +47,6 @@ use crate::client::answers::{Directory, PeersAnswer};
 use crate::client::read::Obj;
 use crate::client::{Credentials, DispatchClient};
 use crate::error::{ClientError, StoreError};
-use crate::transport::BoxFuture;
 
 /// How long the app keeps delivering its own `identity.json` to the Dispatches it wrote to:
 /// the 30 days senders keep sent messages (Dispatch spec 12.2 step 5).
@@ -1088,26 +1088,32 @@ impl App {
         Ok(cached.filter(|cached| !cached.stale && cached.is_under(doc)))
     }
 
-    /// The read of `pubky`'s directory at the Dispatch `doc` names, made without the app.
+    /// The read of `pubky`'s directory at the Dispatch `doc` names, for the lane to `pubky`.
     /// [`App::take_directory_read`] takes what it gives.
     pub(super) fn ask_directory(
         &self,
         pubky: &[u8; 32],
         doc: &IdentityDoc,
         invite_code: Option<String>,
-    ) -> Result<BoxFuture<'static, DirectoryRead>, AppError> {
-        let client = self.peer_client(pubky, doc)?;
-        let clock = Arc::clone(&self.env.clock);
+    ) -> Result<LaneRequest, AppError> {
+        let client = Arc::new(self.peer_client(pubky, doc)?);
         let doc = doc.clone();
-        Ok(Box::pin(async move {
-            let began_ms = clock.now_ms();
-            let result = client.directory(invite_code.as_deref()).await;
-            DirectoryRead {
-                doc,
-                began_ms,
-                result,
-            }
-        }))
+        let (at, began_ms) = (Address::of(&doc), self.now());
+        let asks = Arc::clone(&client);
+        let start = async move { asks.start_directory(invite_code.as_deref()).await };
+        Ok(
+            self.lane_request(at, false, start, move |started| async move {
+                let result = match started {
+                    Ok(call) => client.finish_directory(call).await,
+                    Err(error) => Err(error),
+                };
+                LaneAnswer::Directory(Box::new(DirectoryRead {
+                    doc,
+                    began_ms,
+                    result,
+                }))
+            }),
+        )
     }
 
     /// Take a directory read without the app, at an address that still stands
@@ -1147,13 +1153,16 @@ impl App {
         doc: &IdentityDoc,
         invite_code: Option<&str>,
     ) -> Result<CachedDirectory, AppError> {
+        let began_ms = self.now();
         if *pubky != self.state.meta.identity {
-            let read = self
-                .ask_directory(pubky, doc, invite_code.map(str::to_owned))?
-                .await;
+            let client = self.peer_client(pubky, doc)?;
+            let read = DirectoryRead {
+                doc: doc.clone(),
+                began_ms,
+                result: client.directory(invite_code).await,
+            };
             return self.take_directory_read(pubky, read).await;
         }
-        let began_ms = self.now();
         let result = self.client.directory(None).await;
         let directory = self.take(result).await?;
         self.keep_read_directory(pubky, doc, began_ms, directory)
@@ -1616,20 +1625,31 @@ impl App {
     }
 
     /// The delivery of the own `identity.json` to the Dispatch `doc` names (`PUT /peers`,
-    /// Dispatch wire 7.4.5), made without the app. [`App::take_handed_over`] takes the answer.
+    /// Dispatch wire 7.4.5), for the lane to `pubky`. [`App::take_handed_over`] takes the
+    /// answer.
     pub(super) fn ask_hand_over(
         &self,
         pubky: &[u8; 32],
         doc: &IdentityDoc,
         invite_code: Option<String>,
-    ) -> Result<BoxFuture<'static, HandedOver>, AppError> {
-        let client = self.peer_client(pubky, doc)?;
+    ) -> Result<LaneRequest, AppError> {
+        let client = Arc::new(self.peer_client(pubky, doc)?);
         let own = self.state.own_doc.clone();
         let at = Address::of(doc);
-        Ok(Box::pin(async move {
-            let result = client.put_peers(own.signed(), invite_code.as_deref()).await;
-            HandedOver { at, own, result }
-        }))
+        let (asks, signed) = (Arc::clone(&client), own.signed().clone());
+        let start = async move {
+            let invite_code = invite_code.as_deref();
+            asks.start_put_peers(&signed, invite_code).await
+        };
+        Ok(
+            self.lane_request(at.clone(), false, start, move |started| async move {
+                let result = match started {
+                    Ok(call) => client.finish_put_peers(call).await,
+                    Err(error) => Err(error),
+                };
+                LaneAnswer::HandedOver(Box::new(HandedOver { at, own, result }))
+            }),
+        )
     }
 
     /// Take the answer to a delivery of the own `identity.json`, at an address that still
@@ -1672,7 +1692,13 @@ impl App {
     {
         // Boxed where it is made, as `App::try_item` says.
         Box::pin(async move {
-            let handed = self.ask_hand_over(pubky, doc, None)?.await;
+            let client = self.peer_client(pubky, doc)?;
+            let own = self.state.own_doc.clone();
+            let handed = HandedOver {
+                at: Address::of(doc),
+                result: client.put_peers(own.signed(), None).await,
+                own,
+            };
             self.take_handed_over(pubky, handed).await
         })
     }
