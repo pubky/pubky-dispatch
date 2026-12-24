@@ -46,7 +46,7 @@ pub use inventory::CurrentCollection;
 
 use pubky_dispatch_core::Error as CoreError;
 use pubky_dispatch_core::chain::{ChainEnvelope, SignedHead, TransitionProof};
-use pubky_dispatch_core::enc::{b64, serde_b64, serde_b64_vec, unb64_array};
+use pubky_dispatch_core::enc::{b64, serde_b64, serde_text, unb64_array};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ident::{NamingKey, Policy};
 use pubky_dispatch_core::ops::{
@@ -470,7 +470,7 @@ pub enum Unopened {
 /// `Unreadable`, its data epoch read from the kept operation.
 #[derive(Serialize, Deserialize)]
 enum StoredContent {
-    Value(#[serde(with = "serde_b64_vec")] Vec<u8>),
+    Value(#[serde(with = "serde_text")] Vec<u8>),
     Deleted,
     Unreadable,
     DoesNotOpen,
@@ -700,6 +700,37 @@ mod revision_serde {
     }
 }
 
+/// A signed document as the store holds it: its body as the text it is ([`serde_text`]), not
+/// as the base64url that carries it.
+mod stored_doc {
+    use pubky_dispatch_core::enc::{b64, serde_text};
+    use pubky_dispatch_core::sig::SignedDoc;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Stored {
+        #[serde(with = "serde_text")]
+        body: Vec<u8>,
+        sig: String,
+    }
+
+    pub(super) fn serialize<S: Serializer>(doc: &SignedDoc, s: S) -> Result<S::Ok, S::Error> {
+        let body = doc.body_bytes().map_err(ser::Error::custom)?;
+        let sig = doc.sig.clone();
+        Stored { body, sig }.serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<SignedDoc, D::Error> {
+        let Stored { body, sig } = Stored::deserialize(d)?;
+        // The one base64url of these bytes, so the document is the one that was stored.
+        Ok(SignedDoc {
+            body: b64(&body),
+            sig,
+        })
+    }
+}
+
 /// `rec/<key>`: the write the app took for a record. Sensitive: it holds the opened value.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
@@ -708,6 +739,7 @@ pub(crate) struct HeldRecord {
     pub(super) blinded_key: [u8; 32],
     pub(super) collection: String,
     pub(super) policy: Policy,
+    #[serde(with = "stored_doc")]
     op: SignedDoc,
     cert: SignedDoc,
     proof: Option<SignedDoc>,
@@ -6124,7 +6156,7 @@ pub(crate) fn pending_name_key(key: &[u8; 32]) -> String {
 /// `hw/<key>`: the protocol's mark of what the app has seen in a record.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SeenMark {
-    #[serde(with = "serde_b64_vec")]
+    #[serde(with = "serde_text")]
     pub(crate) mark: Vec<u8>,
 }
 

@@ -4231,7 +4231,11 @@ async fn test_records_first_refused_write_promotes_authenticated_metadata() {
     assert!(proved.flagged && !proved.not_taken);
     assert!(phone.record_seen(&key).await.unwrap().is_none());
     let held = serde_json::to_value(phone.held_record(&key).await.unwrap().unwrap()).unwrap();
-    assert_eq!(held["op"], json!(original.op));
+    let body = String::from_utf8(original.op.body_bytes().unwrap()).unwrap();
+    assert_eq!(
+        held["op"],
+        json!({ "body": format!(":{body}"), "sig": original.op.sig })
+    );
     assert_eq!(held["cert"], json!(original.cert));
     assert_eq!(held["proof"], json!(original.proof));
 

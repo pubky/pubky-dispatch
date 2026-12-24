@@ -374,6 +374,58 @@ pub mod serde_b64_vec {
     }
 }
 
+/// Serde helpers for bytes that are usually JSON text, as an app's local store keeps them:
+/// the text itself after a `:`, which base64url never holds, or, for bytes that aren't text
+/// or whose text takes more once escaped, base64url ([`serde_b64_vec`]). So the stored
+/// string is never longer than the bytes' base64url. No wire format uses it.
+pub mod serde_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// The characters `bytes` take in the JSON string written for them, its quotes aside.
+    pub fn stored_len(bytes: &[u8]) -> usize {
+        text_of(bytes).map_or_else(|| b64_len(bytes), |(_, len)| len)
+    }
+
+    fn b64_len(bytes: &[u8]) -> usize {
+        bytes.len().saturating_mul(4).div_ceil(3)
+    }
+
+    /// The text of `bytes` and what it takes, if that is no more than their base64url.
+    fn text_of(bytes: &[u8]) -> Option<(&str, usize)> {
+        let escaped: usize = bytes
+            .iter()
+            .map(|byte| match byte {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+                0..0x20 => 6,
+                _ => 1,
+            })
+            .sum();
+        let len = escaped.saturating_add(1);
+        if len > b64_len(bytes) {
+            return None;
+        }
+        Some((std::str::from_utf8(bytes).ok()?, len))
+    }
+
+    /// Serialize bytes as their text after a `:`, or as base64url without padding.
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        match text_of(bytes) {
+            Some((text, _)) => serializer.collect_str(&format_args!(":{text}")),
+            None => super::serde_b64_vec::serialize(bytes, serializer),
+        }
+    }
+
+    /// Deserialize what [`serialize`] writes.
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let mut stored = String::deserialize(deserializer)?;
+        if stored.starts_with(':') {
+            stored.remove(0);
+            return Ok(stored.into_bytes());
+        }
+        super::unb64(&stored).map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +439,38 @@ mod tests {
         assert_eq!(material, vec![0; length]);
         // The same key as the derivation that lays the material out itself.
         assert_eq!(key, derive("a test context", &[&secret, b"part"]));
+    }
+
+    #[test]
+    fn test_serde_text_round_trips_never_longer_than_base64() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Held(#[serde(with = "serde_text")] Vec<u8>);
+        let long = "a".repeat(40);
+        let controls: String = (0..0x20u8).map(char::from).collect();
+        let as_text = [
+            b"a".to_vec(),
+            br#"{"items":["a","b"]}"#.to_vec(),
+            b":starts with the mark".to_vec(),
+            format!("{long}\"\\\n\r\t\u{8}\u{c}\u{1}\u{7f}").into_bytes(),
+            "\u{e9}\u{20ac}\u{1f600} and more".as_bytes().to_vec(),
+        ];
+        let as_base64 = [
+            Vec::new(),
+            vec![0xff; 30],
+            controls.into_bytes(),
+            br#""""""""""""#.to_vec(),
+        ];
+        for (text, cases) in [(true, &as_text[..]), (false, &as_base64[..])] {
+            for bytes in cases {
+                let stored = serde_json::to_string(&Held(bytes.clone())).unwrap();
+                assert_eq!(stored.starts_with("\":"), text, "{stored}");
+                assert_eq!(stored.len(), serde_text::stored_len(bytes) + 2, "{stored}");
+                assert!(stored.len() <= b64(bytes).len() + 2, "{stored}");
+                let read: Held = serde_json::from_str(&stored).unwrap();
+                assert_eq!(read.0, *bytes);
+            }
+        }
+        assert!(serde_json::from_str::<Held>("\"a:b\"").is_err());
     }
 
     #[test]
