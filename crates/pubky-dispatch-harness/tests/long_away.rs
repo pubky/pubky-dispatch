@@ -47,7 +47,7 @@ async fn join(
     ))
     .await
     .unwrap();
-    Box::pin(app.receive(None)).await.unwrap();
+    Box::pin(app.receive_and_look_up(None)).await.unwrap();
     (app, store)
 }
 

@@ -21,6 +21,7 @@ mod own_store;
 mod parked;
 mod passed;
 mod pause;
+mod peers;
 mod protocol_api;
 mod protocol_reads;
 mod protocol_set;
@@ -447,6 +448,13 @@ impl World {
     }
 
     pub(crate) async fn join(&self, name: &str) -> App {
+        let mut app = self.join_knowing_nobody(name).await;
+        app.know(&self.bob.public()).await;
+        app
+    }
+
+    /// As [`World::join`], but the app holds no copy of bob's document yet.
+    pub(crate) async fn join_knowing_nobody(&self, name: &str) -> App {
         let request = self.approve(&app_keys(name), &["sample-a"]);
         App::join(self.env(), self.protocol.clone(), Self::config(), request)
             .await
@@ -484,6 +492,26 @@ impl World {
 }
 
 impl App {
+    /// Hold a fresh copy of `pubky`'s document, so a read of the feed judges its messages.
+    pub(crate) async fn know(&mut self, pubky: &[u8; 32]) {
+        let answer = self.ask_identity(pubky).ask().await;
+        self.take_identity(&answer.read).await.unwrap();
+    }
+
+    /// [`App::receive`] as a host calls it that had bob asked before: bob is who writes to the
+    /// app in most tests. While his Homeserver doesn't answer, his messages are held.
+    pub(crate) async fn receive_known(
+        &mut self,
+        wait: Option<u32>,
+    ) -> Result<super::ReceiveReport, super::AppError> {
+        let bob = identity("bob").public();
+        if self.read_is_due(&bob).await.unwrap_or(false) {
+            let answer = self.ask_identity(&bob).ask().await;
+            let _ = self.take_identity(&answer.read).await;
+        }
+        self.receive(wait).await
+    }
+
     /// End reconcile mode as each registered protocol does, in turn.
     pub(crate) async fn end_reconcile_all(&mut self) -> Result<(), super::AppError> {
         for name in self.protocols.names() {

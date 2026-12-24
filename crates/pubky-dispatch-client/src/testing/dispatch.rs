@@ -1936,6 +1936,14 @@ impl ScriptedDispatch {
         seq
     }
 
+    /// The entry at `seq` is lost: a `missed` item says so at a `seq` of its own. Returns
+    /// that.
+    pub fn lose_entry(&self, seq: u64) -> u64 {
+        self.lock().items.retain(|item| item.seq() != seq);
+        let now = self.lock().clock.now_ms();
+        self.push_missed(1, now, now)
+    }
+
     /// An operation of the signer (identity key, `app_id` null), in a batch of its own,
     /// applied as a submitted batch is. Returns the `seq` after it.
     ///

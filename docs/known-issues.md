@@ -264,6 +264,8 @@ Cooperative moves between providers and a public generator for the complete test
 
 The service's store begins every transaction through a helper of its own, because sqlx 0.8 can leave a transaction open on a connection when its `BEGIN` is cut short. Once the store moves to an sqlx release that fixes this, the helper can go, and the store can use sqlx's own `begin`. The check that closes a connection handed back inside a transaction stays.
 
+`App::receive` no longer reads a sender's `identity.json` from their Homeserver. A message of a sender whose copy is missing or over 10 minutes old is held until the host has the sender asked: run `drive_peers` after a `receive` whose `ReceiveReport::senders_awaited` isn't 0, or call `App::receive_and_look_up` in its place. `RecipientLookup` is now `PeerAsk`, with `ask` for `read`, and `RecipientCopy` is `PeerAnswer`. `Woken::Ready` also says that such a message can be judged. More kinds of requests to other people's servers are to leave the app the same way, behind the same calls.
+
 ## Known issues
 
 ### Service

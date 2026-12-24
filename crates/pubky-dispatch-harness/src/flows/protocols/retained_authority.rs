@@ -35,7 +35,7 @@ async fn backup_layer(world: &World, corrupt: bool) -> FlowResult {
     ))
     .await?;
     world.advance_ms(STEP_MS);
-    wallet.receive(None).await?;
+    wallet.receive_and_look_up(None).await?;
     assert_eq!(wallet.protocol_scan(CHAT, b"").await?.len(), 1);
     let backup = wallet.backup_layered().await?;
     let mut json: Value = serde_json::from_slice(&backup.to_bytes()?)?;

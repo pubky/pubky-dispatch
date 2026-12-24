@@ -276,7 +276,7 @@ async fn test_protocol_api_two_identities_message_and_record_each_message() {
     // Bob's receive step writes the note's record in the batch that moves the cursor
     // (item 1): the Dispatch holds the cursor past the entry with the one record write.
     let puts = record_puts(&w.bob);
-    desk.receive(None).await.unwrap();
+    desk.receive_and_look_up(None).await.unwrap();
     assert_eq!(record_puts(&w.bob), puts + 1);
     assert_eq!(desk.service_cursor(), desk.cursor());
     let received = desk.record_key(&note_record(&hash)).unwrap();
@@ -306,11 +306,11 @@ async fn test_protocol_api_two_identities_message_and_record_each_message() {
         matches!(delivery, Delivery::Accepted { .. }),
         "{delivery:?}"
     );
-    phone.receive(None).await.unwrap();
+    phone.receive_and_look_up(None).await.unwrap();
     assert!(bob_protocol.received.lock().unwrap().contains(&second));
     // The desk finds the phone's record of it, and writes nothing more.
     let puts = record_puts(&w.bob);
-    desk.receive(None).await.unwrap();
+    desk.receive_and_look_up(None).await.unwrap();
     assert_eq!(record_puts(&w.bob), puts);
 
     // A kiosk holding only `notes:kiosk` writes under its sub-scope's policy; the desk,

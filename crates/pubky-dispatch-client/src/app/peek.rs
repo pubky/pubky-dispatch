@@ -282,18 +282,21 @@ impl App {
         }))
     }
 
-    /// The sender's `identity.json` for the peek: the own one, or a held copy at most 10
-    /// minutes old of an identity not marked as equivocating. Nothing is fetched.
-    async fn fresh_sender_doc(&self, sender: &[u8; 32]) -> Result<Option<IdentityDoc>, AppError> {
+    /// The `identity.json` a sender is judged by, in a peek and in a read of the feed: the own
+    /// one, or a held copy at most 10 minutes old of an identity not marked as equivocating.
+    /// Nothing is fetched.
+    pub(super) async fn fresh_sender_doc(
+        &self,
+        sender: &[u8; 32],
+    ) -> Result<Option<IdentityDoc>, AppError> {
         if *sender == self.state.meta.identity {
             return Ok(Some(self.state.own_doc.clone()));
         }
-        let reader = self.reader();
-        if reader.exists(&key::ident_equivocated(sender)).await? {
+        if self.has_equivocated(sender).await? {
             return Ok(None);
         }
         let now = self.now();
-        Ok(identity::held_copy(&reader, sender)
+        Ok(identity::held_copy(&self.reader(), sender)
             .await?
             .filter(|(_, reads)| reads.is_fresh(now))
             .map(|(doc, _)| doc))

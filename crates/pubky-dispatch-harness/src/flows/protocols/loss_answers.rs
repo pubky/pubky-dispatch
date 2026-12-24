@@ -89,7 +89,7 @@ async fn restore_answers(world: &World) -> FlowResult {
         Some(evidence(&before.loss))
     );
     assert!(wallet.protocol_get(CHAT, b"resend").await?.is_none());
-    let report = Box::pin(wallet.receive(None)).await?;
+    let report = Box::pin(wallet.receive_and_look_up(None)).await?;
     assert_eq!(
         report
             .events
@@ -105,7 +105,7 @@ async fn restore_answers(world: &World) -> FlowResult {
     drop(wallet);
 
     let mut wallet = Box::pin(App::load(env, protocols, AppConfig::default(), id)).await?;
-    Box::pin(wallet.receive(None)).await?;
+    Box::pin(wallet.receive_and_look_up(None)).await?;
     assert!(wallet.recovery_info().await?.unwrap().steps_done);
     assert!(wallet.protocol_get("mail", b"resend").await?.is_none());
     let list = Box::pin(wallet.allow_list()).await?;

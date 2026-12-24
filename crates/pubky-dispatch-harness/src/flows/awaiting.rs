@@ -138,7 +138,7 @@ async fn joined_wallet(
         asking.join_request(identity.public(), &approved)?,
     )
     .await?;
-    app.receive(None).await?;
+    app.receive_and_look_up(None).await?;
     world.outcome("the wallet joined", &app_status(&mut app));
     world.advance_ms(STEP_MS);
     Ok(app)
@@ -153,7 +153,7 @@ async fn read(
     msg_id: &str,
     name: &str,
 ) -> FlowResult {
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     let target = RecordTarget::new(notes_collection(), msg_id.as_bytes());
     let held = wallet.shared_record(&wallet.record_key(&target)?).await?;
     let stored = wallet
@@ -366,7 +366,7 @@ pub async fn awaiting_current_key(world: &World) -> FlowResult {
     .await?;
     let (mut shop, _) = joined(world, &bob, &mut bob_signer, "shop").await?;
     wallet.keep_peer(&bob.public()).await?;
-    wallet.receive(None).await?;
+    wallet.receive_and_look_up(None).await?;
     wallet.flush_cursor().await?;
     let backup = wallet.backup().await?;
     world.outcome("the wallet took a backup", &app_status(&mut wallet));
@@ -384,7 +384,7 @@ pub async fn awaiting_current_key(world: &World) -> FlowResult {
         }),
     );
     world.advance_ms(STEP_MS);
-    wallet.receive(None).await?;
+    wallet.receive_and_look_up(None).await?;
     wallet.flush_cursor().await?;
     world.outcome("the wallet read the rotation", &app_status(&mut wallet));
     world.advance_ms(STEP_MS);

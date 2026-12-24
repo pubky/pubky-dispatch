@@ -118,7 +118,7 @@ async fn two_wallets(world: &World) -> FlowResult {
         first_store.clone(),
     ))
     .await?;
-    Box::pin(first.receive(None)).await?;
+    Box::pin(first.receive_and_look_up(None)).await?;
     let snapshot = Box::pin(world.snapshot_account(ORIGIN, &alice)).await?;
     let second_store = Arc::new(MemoryStore::new());
     let mut second = Box::pin(join_member(
@@ -129,7 +129,7 @@ async fn two_wallets(world: &World) -> FlowResult {
         second_store.clone(),
     ))
     .await?;
-    Box::pin(second.receive(None)).await?;
+    Box::pin(second.receive_and_look_up(None)).await?;
     assert_ne!(first.app_id(), second.app_id());
     if let AccountSnapshot::Database(copy) = &snapshot {
         use sqlx::Connection;
@@ -143,7 +143,7 @@ async fn two_wallets(world: &World) -> FlowResult {
     }
     let friend = world.identity("bob")?;
     Box::pin(first.keep_peer(&friend.public())).await?;
-    Box::pin(first.receive(None)).await?;
+    Box::pin(first.receive_and_look_up(None)).await?;
     Box::pin(world.restore_account(ORIGIN, &alice, snapshot)).await?;
     let mut first = Box::pin(receive_notice(world, first, "wallet", first_store)).await?;
     world.advance_ms(STEP_MS);
