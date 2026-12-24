@@ -258,7 +258,9 @@ Cooperative moves between providers and a public generator for the complete test
 
 The service's store begins every transaction through a helper of its own, because sqlx 0.8 can leave a transaction open on a connection when its `BEGIN` is cut short. Once the store moves to an sqlx release that fixes this, the helper can go, and the store can use sqlx's own `begin`. The check that closes a connection handed back inside a transaction stays.
 
-`App::receive` no longer reads a sender's `identity.json` from their Homeserver. A message of a sender whose copy is missing or over 10 minutes old is held until the host has the sender asked: run `drive_peers` after a `receive` whose `ReceiveReport::senders_awaited` isn't 0, or call `App::receive_and_look_up` in its place. `RecipientLookup` is now `PeerAsk`, with `ask` for `read`, and `RecipientCopy` is `PeerAnswer`. `Woken::Ready` also says that such a message can be judged. More kinds of requests to other people's servers are to leave the app the same way, behind the same calls.
+`App::receive` no longer reads a sender's `identity.json` from their Homeserver. A message of a sender whose copy is missing or over 10 minutes old is held until the host has the sender asked: run `drive_peers` after a `receive` whose `ReceiveReport::senders_awaited` isn't 0, or call `App::receive_and_look_up` in its place. `Woken::Ready` also says that such a message can be judged.
+
+Messages are sent through the same `drive_peers`. `App::flush_outbox_apart` no longer sends: it notes what the outbox owes, takes no argument and returns nothing, and `App::flush_message_apart` does so for one message. Run `drive_peers` after either. `App::recipient_lookup`, `App::take_recipient` and `LookedUpRecipient` are gone, as `drive_peers` reads the recipients' documents too. `App::flush_outbox` tries every message in one call, so `OUTBOX_TRIES_PER_FLUSH`, `OutboxReport::more` and `OutboxReport::apart` are gone: a host flushes once, not until `more` is false. `App::flush_message`, and `App::send` with it, first sends the older messages queued for the same recipient.
 
 ## Known issues
 
