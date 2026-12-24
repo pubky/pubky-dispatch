@@ -194,7 +194,7 @@ pub async fn app_retries(world: &World) -> FlowResult {
         asking.keys.app_id_bytes(),
     )
     .await?;
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     world.outcome(
         "loaded, and the registration sent again",
         &json!({ "events": events(&report.events), "app": app_status(&mut wallet) }),
@@ -210,7 +210,7 @@ pub async fn app_retries(world: &World) -> FlowResult {
         &json!({ "ended": ended(&lost), "admits": wallet.admits(&bob.public()).await? }),
     );
     world.advance_ms(STEP_MS);
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     world.outcome(
         "the wallet finds its kept peer in its feed",
         &json!({
@@ -236,7 +236,7 @@ pub async fn app_retries(world: &World) -> FlowResult {
     // wallet reads from its feed, which leaves the wallet's cursor to move.
     signer.set_record_max_age(Some(7 * 24 * 3_600)).await?;
     world.advance_ms(STEP_MS);
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     world.outcome(
         "the wallet read a new version",
         &json!({ "events": events(&report.events), "app": app_status(&mut wallet) }),
@@ -324,7 +324,7 @@ pub async fn append_retry(world: &World) -> FlowResult {
     );
     world.advance_ms(STEP_MS);
 
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     wallet.flush_cursor().await?;
     world.outcome(
         "the recipient reads its feed",
@@ -524,9 +524,9 @@ pub async fn claim_and_read_retries(world: &World) -> FlowResult {
 
     // A feed read whose answer was lost.
     world.lose_answer("GET", "/feed");
-    let lost = wallet.receive(None).await;
+    let lost = wallet.receive_and_look_up(None).await;
     world.outcome("the feed read's answer was lost", &ended(&lost));
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     wallet.flush_cursor().await?;
     world.outcome(
         "the feed read again",

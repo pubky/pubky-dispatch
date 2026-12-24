@@ -955,14 +955,14 @@ pub async fn signer_key_recovery_backup_gone(world: &World) -> FlowResult {
 
     // The phone goes on: it reads the recovery's versions and its keys, takes the renewal the
     // recovering install signs for it, and its write is accepted.
-    phone.receive(None).await?;
+    phone.receive_and_look_up(None).await?;
     let renewed = new
         .renew(phone.app_id(), CertChange::default())
         .await?
         .listed_cert(&phone.app_id());
     world.advance_ms(STEP_MS);
     for _ in 0..2 {
-        phone.receive(None).await?;
+        phone.receive_and_look_up(None).await?;
         phone.fetch_key_bundle().await?;
         world.advance_ms(STEP_MS);
     }

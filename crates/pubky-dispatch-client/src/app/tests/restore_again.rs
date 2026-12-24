@@ -20,7 +20,7 @@ async fn backed_up(w: &World) -> ([u8; 16], AppBackup) {
     let mut app = w.join("wallet").await;
     let me = app.app_id();
     w.note(me, "before the backup");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     (me, app.backup_layered().await.unwrap())
 }
@@ -44,7 +44,7 @@ async fn restore(w: &World, backup: &AppBackup) -> App {
 /// The restored app's first read, once its newest `identity.json` is confirmed.
 async fn first_read(app: &mut App) -> Vec<AppEvent> {
     app.refresh_identity().await.unwrap();
-    app.receive(None).await.unwrap().events
+    app.receive_known(None).await.unwrap().events
 }
 
 /// Everything the store holds of the app.
@@ -115,7 +115,7 @@ async fn test_restore_again_keeps_what_the_app_did_since() {
     assert!(first.end_reconcile_for("sample").await.unwrap());
     // It received a message, wrote a record and queued a message since.
     w.note(me, "since the restore");
-    first.receive(None).await.unwrap();
+    first.receive_known(None).await.unwrap();
     let target = RecordTarget::new(items(), b"since");
     first.put_record(&target, b"{}", vec![]).await.unwrap();
     let body = json!({ "text": "hello" }).as_object().unwrap().clone();
@@ -348,7 +348,7 @@ async fn test_restore_again_after_a_read_cut_off_registers_one_key() {
     first.refresh_identity().await.unwrap();
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(first.receive(None).await.is_err());
+    assert!(first.receive_known(None).await.is_err());
     drop(first);
     let (sealed, _) = w.note(me, "sealed to the first restore's key");
     let mut again = restore(&w, &backup).await;

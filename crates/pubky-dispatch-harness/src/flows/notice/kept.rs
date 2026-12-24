@@ -230,7 +230,7 @@ pub async fn notice_kept_batch(world: &World) -> FlowResult {
     if followed != ProviderStatus::Current || wallet.recovery_required().is_some() || !told {
         return Err("the notice didn't clear once the account was back".into());
     }
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     let status = wallet.kept_batch(kept).await?;
     let admits = wallet.admits(&bob.public()).await?;
     world.outcome(
@@ -314,7 +314,7 @@ pub async fn notice_kept_batches_recovered(world: &World) -> FlowResult {
     let mut signer = enroll(world, &alice, ORIGIN).await?;
     let (mut wallet, _) = joined(world, &alice, &mut signer, "wallet").await?;
     let (mut phone, _) = joined(world, &alice, &mut signer, "phone").await?;
-    wallet.receive(None).await?;
+    wallet.receive_and_look_up(None).await?;
 
     world.lose_answer("POST", "/ops");
     let lost = wallet
@@ -434,7 +434,7 @@ pub async fn notice_kept_batches_recovered(world: &World) -> FlowResult {
     }
     // Never signed again for the new generation: the wallet's only batch there is its
     // registration, also after a read.
-    let read = wallet.receive(None).await?;
+    let read = wallet.receive_and_look_up(None).await?;
     world.outcome(
         "the wallet read its feed at the new service",
         &json!({ "events": events(&read.events), "app": app_status(&mut wallet) }),
@@ -451,7 +451,7 @@ pub async fn notice_kept_batches_recovered(world: &World) -> FlowResult {
 
     // The phone: the kept peer signed again, then sent at the new service.
     let status = phone.kept_batch(kept_peer).await?;
-    let report = phone.receive(None).await?;
+    let report = phone.receive_and_look_up(None).await?;
     let carol = world.identity("carol")?;
     phone.keep_peer(&carol.public()).await?;
     let ended_as = phone.kept_batch(kept_peer).await?;

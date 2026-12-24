@@ -30,7 +30,7 @@ pub async fn lists_without_read(world: &World) -> FlowResult {
     world.outcome("kept peer saved", &app_status(&mut pad));
     world.advance_ms(STEP_MS);
 
-    let report = pad.receive(None).await?;
+    let report = pad.receive_and_look_up(None).await?;
     pad.flush_cursor().await?;
     world.outcome(
         "received",

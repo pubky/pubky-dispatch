@@ -88,7 +88,7 @@ async fn join(world: &World, who: &TestIdentity, name: &str, protocol: Arc<dyn P
     ))
     .await
     .unwrap();
-    Box::pin(app.receive(None)).await.unwrap();
+    Box::pin(app.receive_and_look_up(None)).await.unwrap();
     app
 }
 
@@ -144,7 +144,7 @@ async fn flow(world: &World) -> Vec<(DeliveryOrigin, bool)> {
     .await
     .unwrap();
     restored.refresh_identity().await.unwrap();
-    Box::pin(restored.receive(None)).await.unwrap();
+    Box::pin(restored.receive_and_look_up(None)).await.unwrap();
     let restored_list = restored.queued_messages("notes").await.unwrap();
     assert_eq!(restored_list.len(), 2);
     let own = restored_list
@@ -285,10 +285,10 @@ async fn restore_consumer(world: &World) -> (Vec<u64>, Vec<bool>, bool) {
     );
     assert!(restored.held_messages("notes").await.unwrap().is_empty());
     restored.refresh_identity().await.unwrap();
-    Box::pin(restored.receive(None)).await.unwrap();
+    Box::pin(restored.receive_and_look_up(None)).await.unwrap();
     // Nothing goes before the consumer decides.
     Box::pin(restored.flush_outbox()).await.unwrap();
-    Box::pin(recipient.receive(None)).await.unwrap();
+    Box::pin(recipient.receive_and_look_up(None)).await.unwrap();
     assert!(received.received().is_empty());
     // Its own first read of the shared state, then a release or a withdrawal for each.
     for msg_id in restored.restore_held_messages("notes").await.unwrap() {
@@ -311,7 +311,7 @@ async fn restore_consumer(world: &World) -> (Vec<u64>, Vec<bool>, bool) {
         }
     }
     Box::pin(restored.flush_outbox()).await.unwrap();
-    Box::pin(recipient.receive(None)).await.unwrap();
+    Box::pin(recipient.receive_and_look_up(None)).await.unwrap();
     let got: Vec<bool> = received
         .received()
         .iter()
@@ -394,7 +394,7 @@ async fn message_reply_grant(world: &World) {
     .await
     .unwrap();
     previous.refresh_identity().await.unwrap();
-    Box::pin(previous.receive(None)).await.unwrap();
+    Box::pin(previous.receive_and_look_up(None)).await.unwrap();
     let carried = previous.queue(note("")).await.unwrap();
     let backup = previous.backup().await.unwrap();
     drop(previous);
@@ -407,7 +407,7 @@ async fn message_reply_grant(world: &World) {
     .await
     .unwrap();
     sender.refresh_identity().await.unwrap();
-    Box::pin(sender.receive(None)).await.unwrap();
+    Box::pin(sender.receive_and_look_up(None)).await.unwrap();
     // The protocol, after its read, still wants the message the restore holds.
     sender
         .release_restore_hold(
@@ -455,7 +455,7 @@ async fn message_reply_grant(world: &World) {
     .await
     .unwrap();
     sender.refresh_identity().await.unwrap();
-    Box::pin(sender.receive(None)).await.unwrap();
+    Box::pin(sender.receive_and_look_up(None)).await.unwrap();
     for id in [from_record.msg_id(), batched.msg_id()] {
         sender
             .release_restore_hold(

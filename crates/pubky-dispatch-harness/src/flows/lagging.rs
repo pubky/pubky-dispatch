@@ -61,7 +61,7 @@ async fn raised(
     app: &mut App,
     protocol: &TestProtocol,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let report = app.receive(None).await?;
+    let report = app.receive_and_look_up(None).await?;
     app.flush_cursor().await?;
     let raised = events(&report.events);
     world.outcome(

@@ -90,7 +90,7 @@ async fn join(
     ))
     .await
     .unwrap();
-    Box::pin(app.receive(None)).await.unwrap();
+    Box::pin(app.receive_and_look_up(None)).await.unwrap();
     app
 }
 
@@ -132,7 +132,7 @@ async fn flow(world: &World) -> Vec<u8> {
     }
     let mut events = Vec::new();
     for _ in 0..16 {
-        let report = wallet.receive(None).await.unwrap();
+        let report = wallet.receive_and_look_up(None).await.unwrap();
         events.extend(report.events);
         if !report.more {
             break;
@@ -193,7 +193,7 @@ async fn flow(world: &World) -> Vec<u8> {
     restored.refresh_identity().await.unwrap();
     protocol.consume.store(true, Ordering::SeqCst);
     for _ in 0..5 {
-        restored.receive(None).await.unwrap();
+        restored.receive_and_look_up(None).await.unwrap();
     }
     assert!(
         restored.parked_entries().await.unwrap().is_empty(),

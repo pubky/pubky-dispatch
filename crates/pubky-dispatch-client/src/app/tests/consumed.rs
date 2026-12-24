@@ -148,7 +148,7 @@ async fn wallet(w: &World, p: &Arc<Consuming>, store: Arc<dyn StateStore>) -> Ap
     let mut app = App::join(w.env_on(store), p.clone(), World::config(), request)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app
 }
 
@@ -194,13 +194,13 @@ async fn test_consume_feed_locals_forgets_and_resend() {
     let mut app = wallet(&w, &p, w.store.clone()).await;
     p.set(Mode::Apply);
     let (_, old) = w.note(app.app_id(), "old");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(pair(&app, &w, &old).await);
     let effects = w.effects();
     p.set(Mode::Consume);
     let (_, current) = note(&w, &app, json!({"text":"consume", "forget":old.msg_id}));
     let copy = resend(&w, &app, &current);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(
         !pair(&app, &w, &current).await,
         "the consumed pair is not recorded"
@@ -237,7 +237,7 @@ async fn test_consume_feed_locals_forgets_and_resend() {
         .await
         .unwrap();
     resend(&w, &app, &current);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         consumed(&app).await,
         Some(vec![3]),
@@ -253,17 +253,17 @@ async fn test_consume_stored_retry_retires_atomically_and_preserves_duties() {
     let mut app = wallet(&w, &p, w.store.clone()).await;
     p.set(Mode::Retry);
     let (seq, message) = w.note(app.app_id(), "stored");
-    app.receive(None).await.unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
     assert!(app.state.stored_retries.contains_key(&id));
     let duties = app.reader().scan_raw("duty/").await.unwrap();
     p.set(Mode::Pass);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_id_at(seq), Some(id));
     assert_eq!(consumed(&app).await, None, "Pass still discards locals");
     p.set(Mode::Consume);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(consumed(&app).await, Some(vec![1]));
     assert_eq!(
         app.stored_id_at(seq),
@@ -276,7 +276,7 @@ async fn test_consume_stored_retry_retires_atomically_and_preserves_duties() {
     assert!(!pair(&app, &w, &message).await);
     assert_eq!(app.reader().scan_raw("duty/").await.unwrap(), duties);
     resend(&w, &app, &message);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(consumed(&app).await, Some(vec![2]));
     assert_eq!(w.effects(), 0);
 }
@@ -292,14 +292,14 @@ async fn test_consume_unanswered_uncertain_and_released_input() {
         path: "ops".into(),
         after: 0,
     });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert!(app.state.pending_effect.is_some());
     p.set(Mode::Consume);
     w.dispatch.fail_next(Fault::Unanswered {
         path: "ops".into(),
         after: 0,
     });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert_eq!(
         p.calls(&message.msg_id),
         1,
@@ -307,7 +307,7 @@ async fn test_consume_unanswered_uncertain_and_released_input() {
     );
     assert_eq!(consumed(&app).await, None);
     w.clock.advance_ms(31 * DAY_MS);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
     let stored = app
         .parked_entries()
@@ -330,7 +330,7 @@ async fn test_consume_unanswered_uncertain_and_released_input() {
         "the host can establish the effect was not applied"
     );
     app.release_parked(id, &stored.hash).await.unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         consumed(&app).await,
         Some(vec![1]),
@@ -358,7 +358,7 @@ async fn test_consume_commit_failure_keeps_locals_pairs_and_stored_retry_togethe
         let mut app = wallet(&w, &p, fault.clone()).await;
         p.set(Mode::Apply);
         let (_, old) = w.note(app.app_id(), "old");
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         if stored {
             p.set(Mode::Retry);
         } else {
@@ -366,13 +366,13 @@ async fn test_consume_commit_failure_keeps_locals_pairs_and_stored_retry_togethe
         }
         let (seq, current) = note(&w, &app, json!({"text":"consume", "forget":old.msg_id}));
         if stored {
-            app.receive(None).await.unwrap();
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
         }
         let id = app.stored_id_at(seq);
         p.set(Mode::Consume);
         fault.fail_put_once(b"p/sample/consumed");
-        assert!(app.receive(None).await.is_err());
+        assert!(app.receive_known(None).await.is_err());
         assert_eq!(consumed(&app).await, None);
         assert!(
             pair(&app, &w, &old).await,
@@ -394,7 +394,7 @@ async fn test_consume_commit_failure_keeps_locals_pairs_and_stored_retry_togethe
             );
         }
         // The same App reloads before retrying after a failed commit.
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         assert_eq!(
             consumed(&app).await,
             Some(vec![1]),
@@ -416,7 +416,7 @@ async fn test_consume_local_bound_is_atomic() {
         let bytes = MAX_STEP_LOCAL_BYTES - b"sized".len() - crate::app::LOCAL_WRITE_OVERHEAD_BYTES
             + usize::from(over);
         let (seq, message) = note(&w, &app, json!({"text":"sized", "bytes":bytes}));
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         let value = app.protocol_get("sample", b"sized").await.unwrap();
         if over {
             assert_eq!(
@@ -514,17 +514,17 @@ async fn test_consume_crash_before_and_after_commit_reopens_one_complete_decisio
             let mut app = wallet(&w, &p, failing.clone()).await;
             p.set(Mode::Apply);
             let (_, old) = w.note(app.app_id(), "old");
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
             p.set(if stored { Mode::Retry } else { Mode::Consume });
             let (seq, current) = note(&w, &app, json!({"text":"consume", "forget":old.msg_id}));
             if stored {
-                app.receive(None).await.unwrap();
-                app.receive(None).await.unwrap();
+                app.receive_known(None).await.unwrap();
+                app.receive_known(None).await.unwrap();
             }
             let id = app.stored_id_at(seq);
             let me = app.app_id();
             p.set(Mode::Consume);
-            assert!(app.receive(None).await.is_err());
+            assert!(app.receive_known(None).await.is_err());
             assert!(failing.fired.load(std::sync::atomic::Ordering::SeqCst));
             drop(app);
             let mut app = App::load(w.env(), p.clone(), World::config(), me)
@@ -546,7 +546,7 @@ async fn test_consume_crash_before_and_after_commit_reopens_one_complete_decisio
             } else {
                 assert_eq!(app.cursor().seq >= seq, after);
             }
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
             assert_eq!(
                 consumed(&app).await,
                 Some(vec![1]),
@@ -556,7 +556,7 @@ async fn test_consume_crash_before_and_after_commit_reopens_one_complete_decisio
             assert!(!pair(&app, &w, &current).await);
             assert_eq!(app.stored_id_at(seq), None);
             resend(&w, &app, &current);
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
             assert_eq!(consumed(&app).await, Some(vec![2]));
         }
     }
@@ -569,14 +569,14 @@ async fn test_consume_forget_without_pair_keeps_stored_input_and_matches_sender(
     let mut app = wallet(&w, &p, w.store.clone()).await;
     p.set(Mode::Apply);
     let (_, prior) = w.note(app.app_id(), "prior");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     p.set(Mode::Consume);
     let (_, wrong) = note(
         &w,
         &app,
         json!({"text":"consume", "forget":prior.msg_id, "other_sender":true}),
     );
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(p.forgets.lock().unwrap().last(), Some(&Ok(false)));
     assert!(
         pair(&app, &w, &prior).await,
@@ -584,10 +584,10 @@ async fn test_consume_forget_without_pair_keeps_stored_input_and_matches_sender(
     );
     assert!(!pair(&app, &w, &wrong).await);
     let (seq, held) = note(&w, &app, json!({"text":"held", "park":true}));
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
     let (_, current) = note(&w, &app, json!({"text":"consume", "forget":held.msg_id}));
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         p.forgets.lock().unwrap().last(),
         Some(&Ok(false)),
@@ -625,7 +625,7 @@ async fn test_consume_requires_authenticated_input_and_preserves_applied_identit
     w.dispatch
         .send_plaintext(w.bob.public(), &w.bob_cert, &forged, &[app.app_id()])
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         p.calls(&message.msg_id),
         1,
@@ -635,11 +635,11 @@ async fn test_consume_requires_authenticated_input_and_preserves_applied_identit
     assert!(!pair(&app, &w, &message).await);
     p.set(Mode::Apply);
     resend(&w, &app, &message);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(pair(&app, &w, &message).await);
     p.set(Mode::Consume);
     resend(&w, &app, &message);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         consumed(&app).await,
         Some(vec![1]),
@@ -675,7 +675,7 @@ async fn test_receive_context_shows_the_cursor_the_service_held() {
         .unwrap();
     assert!(before < seq);
     p.set(Mode::Retry);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     p.set(Mode::Consume);
     app.receive(None).await.unwrap();
     assert_eq!(
@@ -690,6 +690,6 @@ async fn test_receive_context_shows_the_cursor_the_service_held() {
     let mut restored = App::restore(env, p.clone(), World::config(), &backup)
         .await
         .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_and_look_up(None).await.unwrap();
     assert_eq!(*p.cursors.lock().unwrap(), [(seq, Some(held))]);
 }

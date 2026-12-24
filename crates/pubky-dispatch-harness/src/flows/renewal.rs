@@ -60,7 +60,7 @@ async fn renew_and_close(
     // The app learns of it from its feed, and fetches the bundle stored for it.
     for step in ["received after the renewal", "received again"] {
         let step = format!("{round}{step}");
-        let report = wallet.receive(None).await?;
+        let report = wallet.receive_and_look_up(None).await?;
         world.outcome(
             &step,
             &json!({
@@ -82,7 +82,7 @@ async fn renew_and_close(
     world.outcome(&format!("{round}signer ran what is due"), &status(signer)?);
     world.advance_ms(STEP_MS);
 
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     world.outcome(
         &format!("{round}received after the closing"),
         &json!({

@@ -7,7 +7,7 @@
 //!   check part 1 keeps (`ident/`). A copy older than 10 minutes is read again before a send;
 //!   if the Homeserver can't be read the held copy still routes, as a cached directory may.
 //!   A flush of the outbox reads those of the messages it is about to try at the same time,
-//!   and a host can have them read before it, without the app ([`RecipientLookup`]).
+//!   and a host can have them read before it, without the app ([`PeerAsk`]).
 //!   One public call asks a Homeserver that didn't give one no second time
 //!   ([`App::begin_reads`]).
 //! - **A directory** (`dir/<pubky>`) is cached while the counterparty's `identity.json`
@@ -40,12 +40,12 @@ use super::context::LocalView;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::identity::{self, DOC_CACHE_MS};
+use super::peer::{IdentityRead, PeerAnswer, PeerAsk, ReadBegan, ReadEnd};
 use super::state::{SourceReads, Tx};
-use super::{App, AppError, HomeserverReader};
+use super::{App, AppError};
 use crate::client::answers::Directory;
 use crate::client::read::Obj;
 use crate::client::{Credentials, DispatchClient};
-use crate::clock::Clock;
 use crate::error::{ClientError, StoreError};
 
 /// How long the app keeps delivering its own `identity.json` to the Dispatches it wrote to:
@@ -175,10 +175,10 @@ fn dispatch_lookups_key(pubky: &[u8; 32]) -> String {
 }
 
 /// Where a counterparty's copy came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) enum CopySource {
-    /// Its Homeserver, read now.
-    Homeserver(u64),
+    /// Its Homeserver, by this read.
+    Homeserver(ReadBegan),
     /// Its Dispatch's public read (Dispatch wire 7.4.15), bounded by request and service time.
     Dispatch(u64),
     /// A directory answer of its Dispatch: no fresh read of the document.
@@ -426,67 +426,7 @@ fn lookup_failure(error: &ClientError) -> DispatchCopy {
     }
 }
 
-/// A read of the `identity.json` of one identity the app is about to send to, from its
-/// Homeserver ([`App::recipient_lookup`]). It is owned, `Send` and `'static`, so the app
-/// stays free for other calls while [`RecipientLookup::read`] waits for a Homeserver that
-/// doesn't answer, and each recipient's messages go once its own answer is there. It holds
-/// the host's reader and the identity to be read, and nothing secret. Dropping it, or its
-/// read, changes nothing.
-///
-/// Its shape isn't final: the other requests to a recipient are to leave the app as this one
-/// does.
-///
-/// ```text
-/// let mut held = None;
-/// if let Some(lookup) = app.recipient_lookup(&to).await? {
-///     let copy = lookup.read().await;                // the app is free meanwhile
-///     held = Some(app.take_recipient(copy).await?);  // held while the messages to it go
-/// }
-/// app.flush_message(&msg_id).await?;
-/// drop(held);
-/// ```
-pub struct RecipientLookup {
-    homeserver: Arc<dyn HomeserverReader>,
-    clock: Arc<dyn Clock>,
-    pubky: [u8; 32],
-}
-
-impl std::fmt::Debug for RecipientLookup {
-    // Not whom the user writes to.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RecipientLookup")
-    }
-}
-
-impl RecipientLookup {
-    /// Read the document, which takes as long as the host's reader allows.
-    pub async fn read(self) -> RecipientCopy {
-        let started_ms = self.clock.now_ms();
-        let read = identity::read_homeserver(self.homeserver.as_ref(), &self.pubky).await;
-        RecipientCopy {
-            pubky: self.pubky,
-            started_ms,
-            copy: read.ok().flatten(),
-        }
-    }
-}
-
-/// What a [`RecipientLookup`] read, for [`App::take_recipient`]: the copy verified with its
-/// identity's key, which still goes through the version floor and the equivocation check
-/// there, or that it couldn't be read.
-pub struct RecipientCopy {
-    pubky: [u8; 32],
-    started_ms: u64,
-    copy: Option<IdentityDoc>,
-}
-
-impl std::fmt::Debug for RecipientCopy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RecipientCopy")
-    }
-}
-
-/// A recipient a [`RecipientLookup`] asked for ([`App::take_recipient`]). While the caller
+/// A recipient just looked up ([`App::take_recipient`]). While the caller
 /// holds it, the app's sends don't read one that couldn't be read again and go on the copy
 /// held, or stay queued, and there is no other lookup of it. That ends when it is dropped, and
 /// at the latest when a copy read with it would be read again ([`super::DOC_CACHE_MS`]).
@@ -570,17 +510,8 @@ impl App {
         if *pubky == self.state.meta.identity {
             return Ok(self.state.own_doc.clone());
         }
-        let reader = self.reader();
-        if reader
-            .exists(&super::state::key::ident_equivocated(pubky))
-            .await?
-        {
-            return Err(Refusal::NotNow(
-                "Dispatch spec 4.3: the counterparty's identity.json equivocated".into(),
-            )
-            .into());
-        }
-        let held = identity::held_copy(&reader, pubky).await?;
+        self.refuse_equivocated(pubky).await?;
+        let held = identity::held_copy(&self.reader(), pubky).await?;
         let now = self.now();
         if let Some((doc, reads)) = &held
             && !force
@@ -589,10 +520,7 @@ impl App {
             return Ok(doc.clone());
         }
         match self.read_once(pubky).await {
-            Some(fetched) => {
-                self.take_peer_copy(pubky, fetched, CopySource::Homeserver(now))
-                    .await
-            }
+            Some((fetched, source)) => self.take_peer_copy(pubky, fetched, source).await,
             None => held.map(|(doc, _)| doc).ok_or_else(|| {
                 AppError::Refused(Refusal::NotNow(
                     "Dispatch spec 4.3: no identity.json of the counterparty can be read".into(),
@@ -621,24 +549,32 @@ impl App {
         self.failed_reads.call.strong_count() > 0 && self.failed_reads.identities.contains(pubky)
     }
 
-    /// `pubky`'s `identity.json` as its Homeserver gives it now; `None` when it can't be read
-    /// or there is none, which stands for the rest of the call ([`App::begin_reads`]). One a
-    /// lookup just couldn't read ([`LookedUpRecipient`]) isn't asked for either.
-    pub(super) async fn read_once(&mut self, pubky: &[u8; 32]) -> Option<IdentityDoc> {
+    /// `pubky`'s `identity.json` as its Homeserver gives it now ([`App::ask_identity`]), while
+    /// the app waits; `None` when it can't be read or there is none, which stands for the rest
+    /// of the call ([`App::begin_reads`]). One a lookup just couldn't read
+    /// ([`LookedUpRecipient`]) isn't asked for either.
+    pub(super) async fn read_once(
+        &mut self,
+        pubky: &[u8; 32],
+    ) -> Option<(IdentityDoc, CopySource)> {
         if self.just_looked_up(pubky, self.now()) == Some(true) {
             return None;
         }
-        let read = identity::read_homeserver(self.env.homeserver.as_ref(), pubky).await;
-        let read = read.ok().flatten();
-        if read.is_none() && self.failed_reads.call.strong_count() > 0 {
-            self.failed_reads.identities.insert(*pubky);
-        }
-        read
+        let answer = self.ask_identity(pubky).ask().await;
+        let began = answer.read.began;
+        let Some(copy) = answer.read.copy else {
+            self.peer_read_ended(pubky, began, ReadEnd::Failed);
+            if self.failed_reads.call.strong_count() > 0 {
+                self.failed_reads.identities.insert(*pubky);
+            }
+            return None;
+        };
+        Some((copy, CopySource::Homeserver(began)))
     }
 
     /// Whether this call couldn't read `pubky`'s `identity.json`, or a lookup of it whose
     /// [`LookedUpRecipient`] is still held was made, and then whether the latest one couldn't.
-    fn just_looked_up(&self, pubky: &[u8; 32], now: u64) -> Option<bool> {
+    pub(super) fn just_looked_up(&self, pubky: &[u8; 32], now: u64) -> Option<bool> {
         if self.read_failed(pubky) {
             return Some(true);
         }
@@ -660,20 +596,28 @@ impl App {
     pub(super) async fn read_is_due(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         let (reader, now) = (self.reader(), self.now());
         Ok(*pubky != self.state.meta.identity
-            && !reader
-                .exists(&super::state::key::ident_equivocated(pubky))
-                .await?
+            && !self.has_equivocated(pubky).await?
             && !identity::held_copy(&reader, pubky)
                 .await?
                 .is_some_and(|(_, reads)| reads.is_fresh(now)))
     }
 
     /// The `identity.json` a send to `recipient` would read, as a read that runs without the
-    /// app ([`RecipientLookup`]). `None` when it would read none: for a copy held for at most
+    /// app ([`PeerAsk`]). `None` when it would read none: for a copy held for at most
     /// 10 minutes ([`super::DOC_CACHE_MS`]), the own identity, one seen equivocating, and one
     /// just looked up ([`LookedUpRecipient`]). A host looks up before a call that sends, such
     /// as [`App::flush_message`]: the call then waits for no Homeserver. It is never needed: a
     /// send reads for itself what is still due.
+    ///
+    /// ```text
+    /// let mut held = None;
+    /// if let Some(ask) = app.recipient_lookup(&to).await? {
+    ///     let answer = ask.ask().await;                    // the app is free meanwhile
+    ///     held = Some(app.take_recipient(answer).await?);  // held while the messages to it go
+    /// }
+    /// app.flush_message(&msg_id).await?;
+    /// drop(held);
+    /// ```
     ///
     /// # Errors
     ///
@@ -681,7 +625,7 @@ impl App {
     pub async fn recipient_lookup(
         &mut self,
         recipient: &[u8; 32],
-    ) -> Result<Option<RecipientLookup>, AppError> {
+    ) -> Result<Option<PeerAsk>, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
@@ -693,32 +637,28 @@ impl App {
     /// The lookups of those of `recipients` a send would read now.
     async fn lookups_due(
         &mut self,
-        recipients: BTreeSet<[u8; 32]>,
-    ) -> Result<Vec<RecipientLookup>, AppError> {
-        let mut due = Vec::new();
-        for pubky in recipients {
+        mut recipients: BTreeSet<[u8; 32]>,
+    ) -> Result<Vec<PeerAsk>, AppError> {
+        for pubky in recipients.clone() {
             let asked = self.just_looked_up(&pubky, self.now()).is_some();
-            if !asked && self.read_is_due(&pubky).await? {
-                due.push(RecipientLookup {
-                    homeserver: Arc::clone(&self.env.homeserver),
-                    clock: Arc::clone(&self.env.clock),
-                    pubky,
-                });
+            if asked || !self.read_is_due(&pubky).await? {
+                recipients.remove(&pubky);
             }
         }
-        if due.is_empty() {
-            return Ok(due);
+        if recipients.is_empty() {
+            return Ok(Vec::new());
         }
         // A try looks at the own entry before it reads its recipient's document, and goes no
         // further when that fails. One look stands for all of them.
         match self.check_own_key().await {
-            Ok(_) => Ok(due),
+            Ok(_) => Ok(recipients.iter().map(|to| self.ask_identity(to)).collect()),
             Err(error) if super::send::is_local(&error) => Err(error),
             Err(_) => Ok(Vec::new()),
         }
     }
 
-    /// Take what a [`RecipientLookup`] read, however long ago and whatever the app did since:
+    /// Take what a [`PeerAsk`] of [`App::recipient_lookup`] read, however long ago and whatever
+    /// the app did since:
     /// the copy as a send would take it now, from the time its read began, so it replaces no
     /// newer one and lowers no floor (Dispatch spec 4.3). The caller holds the answer while it
     /// sends: until then a recipient that couldn't be read isn't read again.
@@ -728,59 +668,68 @@ impl App {
     /// An alarm, a refusal of a stopped app or a store failure.
     pub async fn take_recipient(
         &mut self,
-        copy: RecipientCopy,
+        answer: PeerAnswer,
     ) -> Result<LookedUpRecipient, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            self.take_copy(copy).await
+            self.take_look_up(answer).await
         })
         .await
     }
 
-    async fn take_copy(&mut self, read: RecipientCopy) -> Result<LookedUpRecipient, AppError> {
-        let pubky = read.pubky;
-        let unread = match read.copy {
-            // Unless the app holds a fresh copy since.
-            None => self.read_is_due(&pubky).await?,
-            Some(copy) => {
-                // No copy is taken of an identity seen equivocating since, nor ever of the own
-                // one here, whose copies have checks of their own.
-                if pubky != self.state.meta.identity
-                    && !self
-                        .reader()
-                        .exists(&super::state::key::ident_equivocated(&pubky))
-                        .await?
-                {
-                    let source = CopySource::Homeserver(read.started_ms);
-                    match self.take_peer_copy(&pubky, copy, source).await {
-                        // Its message's try meets the same refusal and gives the message up.
-                        Err(AppError::Store(StoreError::TooLarge { .. })) => {
-                            self.reload_now().await?;
-                        }
-                        Err(error) if super::send::is_local(&error) => return Err(error),
-                        // Taken, or equivocating, which the try is refused for.
-                        _ => {}
-                    }
-                }
-                false
-            }
-        };
+    async fn take_look_up(&mut self, answer: PeerAnswer) -> Result<LookedUpRecipient, AppError> {
+        let read = answer.read;
+        self.take_identity(&read).await?;
         let held = Arc::new(LookedUp {
-            pubky,
+            pubky: read.pubky,
             read: SourceReads {
-                homeserver_ms: Some(read.started_ms),
+                homeserver_ms: Some(read.began.at_ms),
                 dispatch_ms: None,
             },
-            unread,
+            // Unless the app holds a fresh copy since, or an earlier app value asked.
+            unread: read.copy.is_none()
+                && self.asked_here(&read.began.load)
+                && self.read_is_due(&read.pubky).await?,
         });
         self.looked_up.retain(|held| held.strong_count() > 0);
         self.looked_up.push(Arc::downgrade(&held));
         Ok(LookedUpRecipient { _held: held })
     }
 
+    /// Whether this app value asked what marked its answer `load`.
+    pub(super) fn asked_here(&self, load: &Weak<()>) -> bool {
+        std::ptr::eq(load.as_ptr(), Arc::as_ptr(&self.peer_requests.load))
+    }
+
+    /// Take what a [`PeerAsk`] read of an `identity.json`.
+    pub(super) async fn take_identity(&mut self, read: &IdentityRead) -> Result<(), AppError> {
+        // No copy is taken of an identity seen equivocating since, nor ever of the own one
+        // here, whose copies have checks of their own.
+        if let Some(copy) = &read.copy
+            && read.pubky != self.state.meta.identity
+            && !self.has_equivocated(&read.pubky).await?
+        {
+            let source = CopySource::Homeserver(read.began.clone());
+            let copy = copy.clone();
+            match self.observe_peer_copy(&read.pubky, copy, source).await {
+                // Taken, or equivocating, which its message's try is refused for: how the read
+                // ended is noted with it.
+                Ok(_) => return Ok(()),
+                // Its message's try meets the same refusal and gives the message up.
+                Err(AppError::Store(StoreError::TooLarge { .. })) => self.reload_now().await?,
+                // The read counts as not made: a sender is due again.
+                Err(error) if super::send::is_local(&error) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        // It brought no copy that could be taken.
+        self.peer_read_ended(&read.pubky, read.began.clone(), ReadEnd::Failed);
+        Ok(())
+    }
+
     /// Before a flush tries its messages, look up those of `recipients` that are still due, all
-    /// at the same time, and take their copies, as a host does with a [`RecipientLookup`]. So
+    /// at the same time, and take their copies, as a host does with [`App::recipient_lookup`]. So
     /// recipients that can't be reached cost the flush the slowest of these reads, not their
     /// sum.
     ///
@@ -798,12 +747,12 @@ impl App {
     ) -> Result<Vec<LookedUpRecipient>, AppError> {
         let lookups = self.lookups_due(recipients).await?;
         let started = self.now();
-        let reads = lookups.into_iter().map(RecipientLookup::read);
-        let copies = futures_util::future::join_all(reads).await;
+        let asks = lookups.into_iter().map(PeerAsk::ask);
+        let answers = futures_util::future::join_all(asks).await;
         budget.leave_out(self.now().saturating_sub(started));
-        let mut held = Vec::with_capacity(copies.len());
-        for copy in copies {
-            held.push(self.take_copy(copy).await?);
+        let mut held = Vec::with_capacity(answers.len());
+        for answer in answers {
+            held.push(self.take_look_up(answer).await?);
         }
         Ok(held)
     }
@@ -880,12 +829,14 @@ impl App {
         Box::pin(self.finish_inner(answer)).await
     }
 
+    /// Whether `pubky` was seen equivocating: no copy of its `identity.json` counts then.
+    pub(super) async fn has_equivocated(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
+        let mark = super::state::key::ident_equivocated(pubky);
+        self.reader().exists(&mark).await
+    }
+
     async fn refuse_equivocated(&self, pubky: &[u8; 32]) -> Result<(), AppError> {
-        if self
-            .reader()
-            .exists(&super::state::key::ident_equivocated(pubky))
-            .await?
-        {
+        if self.has_equivocated(pubky).await? {
             return Err(Refusal::NotNow(
                 "Dispatch spec 4.3: the counterparty's identity.json equivocated".into(),
             )
@@ -950,13 +901,9 @@ impl App {
             });
         }
         // The Homeserver's copy first; one that can't be read leaves the copy held.
-        let home_started = self.now();
         let (named, homeserver) = match self.read_once(pubky).await {
-            Some(fetched) => (
-                Some(
-                    self.take_peer_copy(pubky, fetched, CopySource::Homeserver(home_started))
-                        .await?,
-                ),
+            Some((fetched, source)) => (
+                Some(self.take_peer_copy(pubky, fetched, source).await?),
                 HomeserverCopy::Read,
             ),
             None => (held.map(|(doc, _)| doc), HomeserverCopy::Unavailable),
@@ -1136,7 +1083,6 @@ impl App {
     ) -> Result<IdentityDoc, AppError> {
         self.observe_peer_copy(pubky, doc, source)
             .await?
-            .map(|(doc, _)| doc)
             .ok_or_else(|| {
                 Refusal::NotNow(
                     "Dispatch spec 4.3: the counterparty's identity.json equivocated".into(),
@@ -1151,21 +1097,36 @@ impl App {
         pubky: &[u8; 32],
         doc: IdentityDoc,
         source: CopySource,
-    ) -> Result<Option<(IdentityDoc, Option<u64>)>, AppError> {
+    ) -> Result<Option<IdentityDoc>, AppError> {
         let reader = self.reader();
         let held = identity::held_copy(&reader, pubky).await?;
         let now = self.now();
+        let version = doc.version();
         let mut tx = self.tx()?;
         let mut observed = SourceReads::default();
-        match source {
-            CopySource::Homeserver(at) => observed.homeserver_ms = Some(at.min(now)),
-            CopySource::Dispatch(at) => observed.dispatch_ms = Some(at.min(now)),
+        match &source {
+            CopySource::Homeserver(began) => observed.homeserver_ms = Some(began.at_ms.min(now)),
+            CopySource::Dispatch(at) => observed.dispatch_ms = Some((*at).min(now)),
             CopySource::Directory => {}
         }
         let taken = identity::take_peer_read(&reader, &mut tx, doc, held, observed, now).await?;
         self.commit(tx).await?;
+        // Only now can an entry be judged by it, if it is still fresh.
+        let now = self.now();
+        if let CopySource::Homeserver(began) = source {
+            let end = match &taken {
+                Ok((_, reads)) if reads.is_fresh(now) => ReadEnd::Taken,
+                Ok((held, _)) if held.version() == version => ReadEnd::Aged,
+                Ok(_) => ReadEnd::Older,
+                Err(_) => ReadEnd::Taken,
+            };
+            self.peer_read_ended(pubky, began, end);
+        }
         match taken {
-            Ok((doc, reads)) => Ok(Some((doc, reads.latest()))),
+            Ok((doc, reads)) => {
+                self.sender_read(pubky, reads.is_fresh(now).then(|| doc.version()));
+                Ok(Some(doc))
+            }
             Err(equivocation) => {
                 self.events.push(AppEvent::PeerEquivocation {
                     identity: *pubky,

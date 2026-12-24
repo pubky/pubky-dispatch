@@ -16,7 +16,11 @@
 //!   pairs processed in the current read count before they are committed, so the same pair
 //!   twice on one page is applied once.
 //! - **An entry whose sender can't be checked** is held: later items go on, the cursor stays
-//!   before it, and the entries processed past it are remembered. After the bounded wait it
+//!   before it, and the entries processed past it are remembered. A read makes no request to
+//!   a sender's Homeserver: it judges by the copy held while that is under 10 minutes old,
+//!   and otherwise notes the sender, for the host to have asked without the app (`peer.rs`).
+//!   A copy that doesn't list an entry's certificate drops it only if its request began after
+//!   the entry was first held; until then the entry is held too. After the bounded wait it
 //!   is stored locally and passed. An entry whose write hits a quota is stored and passed
 //!   too, and applied once there is room. So is an entry whose effect the Dispatch refuses for
 //!   good, or that has more operations than one batch takes, which isn't tried again: a
@@ -89,8 +93,9 @@ use super::claims::ObligationDeadline;
 use super::context::{ClaimFetch, ContextWrites, ReceiveContext};
 use super::error::{Alarm, Refusal, RefusalPlace, refused_at, refused_for_good};
 use super::events::{AppEvent, DropReason, Duty, KeptRefusal, ParkReason};
-use super::identity::{self, DOC_CACHE_MS, Taken};
+use super::identity::{self, Taken};
 use super::order::{Handover, Kept, Walk};
+use super::peer::StoredTurn;
 use super::protocol::{
     DeferCustody, DenyListChange, Effect, EntryReceipt, FeedPosition, LocalWrite, MAX_CLAIM_READS,
     MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, MAX_STEP_LOCAL_BYTES, Need, OpaqueRule,
@@ -162,7 +167,8 @@ pub struct ReceiveReport {
     /// listing the next read makes, feed pages beyond [`FEED_PAGES_PER_READ`], claims or
     /// records to read again beyond [`CLAIM_REREADS_PER_READ`](super::CLAIM_REREADS_PER_READ)
     /// or [`RECORD_REREADS_PER_READ`](super::RECORD_REREADS_PER_READ), or any of these left
-    /// once the time budget was spent ([`super::AppConfig::call_budget_ms`]). Entries stored
+    /// once the time budget was spent ([`super::AppConfig::call_budget_ms`]). So does a read
+    /// that asked for no new page ([`ReceiveReport::page_kept`]). Entries stored
     /// locally that a read didn't retry don't set it: they are retried at the next read
     /// whenever it comes. The host calls [`App::receive`] again without waiting.
     pub more: bool,
@@ -170,6 +176,28 @@ pub struct ReceiveReport {
     /// committed or sent, the worst of the read's pages (Dispatch spec 8.3); `None` when the
     /// read read no page.
     pub held_cursor: Option<super::HeldCursor>,
+    /// How many senders have an entry waiting for their `identity.json`, which the host has
+    /// asked for with [`super::drive_peers`], or [`App::work_due`] and [`App::peer_step`]: to
+    /// be asked, or being asked. Until then their entries are held ([`AppEvent::Held`]), and
+    /// all others go on. Nothing of them is lost or dropped before the bounds of Dispatch
+    /// spec 8.2, also when nobody asks.
+    pub senders_awaited: usize,
+    /// The read judged again the page the read before it got, once a sender's `identity.json`
+    /// came, and asked for no new one: it shows nothing the feed got since, and no newer
+    /// service time. [`App::receive`] then says `more`.
+    pub page_kept: bool,
+}
+
+impl ReceiveReport {
+    /// The report of two reads made by one call, this one after `first`, whose events this one
+    /// has already. All else is as this read left it, but for what is told of every page.
+    pub(super) fn after(mut self, first: &Self) -> Self {
+        self.held_cursor = match (first.held_cursor, self.held_cursor) {
+            (Some(first), Some(second)) => Some(first.worse(second)),
+            (first, second) => second.or(first),
+        };
+        self
+    }
 }
 
 /// The authenticated final page of one completed receive on this app instance.
@@ -364,21 +392,13 @@ impl Read {
 }
 
 /// The least time, device clock, between two reads of one identity's `identity.json` that
-/// a failed check makes: of a sender's, a failed check 7 against a held copy (Dispatch wire
+/// a failed check makes: of a sender's, a failed check 7 against a fresh copy (Dispatch wire
 /// 5.1 check 7), and of a recipient's, an answer of its Dispatch that doesn't verify with the
-/// key the held copy names (Dispatch spec 4.3). Within it, an entry of the sender failing the
-/// check in a later read is held, not dropped, until the first read after it reads the
-/// document again; a message to the recipient stays queued.
+/// key the held copy names (Dispatch spec 4.3). Within it, an entry that came after the
+/// sender's document was asked for and fails the check is held, not dropped, and the first
+/// read of the feed after it has the document asked for again; a message to the recipient
+/// stays queued.
 pub const SENDER_REREAD_MS: u64 = 60_000;
-
-/// When a failed check 7 last had a sender's `identity.json` read again: the device time,
-/// the read it came in ([`App::receive`]'s count), and whether the document could be read.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SenderReread {
-    at_ms: u64,
-    read: u64,
-    reached: bool,
-}
 
 /// Whether `stored` is tried again now: an entry tried again at all, and, for one that
 /// waits for a scope key, once no key of its epoch is missing (`gaps`) and the keys held
@@ -413,9 +433,7 @@ impl App {
     /// claim reads and, for a proof of another state, the `failed` write; a stored entry's
     /// own requests, as a feed item's), so no step waits for ever behind a slow one. It doesn't
     /// bound the whole read:
-    /// - an item processed after it still makes its own requests, its sender's
-    ///   `identity.json` and its effect's batch. A sender's document that couldn't be read is
-    ///   asked for once a read, however many of its messages wait for it;
+    /// - an item processed after it still makes its own requests, such as its effect's batch;
     /// - the read's other steps take no budget and make their requests whatever the time,
     ///   among them the admission lists' refresh, the kept effect, the owed record
     ///   delivery, the owed calls, the scope keys and key bundle parts, the records'
@@ -428,6 +446,14 @@ impl App {
     /// requests of the item it stopped on and of those other steps, each request within its
     /// timeout. Once the budget is spent, the rest of a page already downloaded is dropped,
     /// past the items processed, and the next read downloads that page again.
+    ///
+    /// **Senders.** A read asks the own Dispatch and the own Homeserver only, never another
+    /// person's server. An entry whose sender the app holds no fresh `identity.json` of is
+    /// held, and later entries go on. The host then has the sender asked while the app is free
+    /// ([`ReceiveReport::senders_awaited`]), the wait for the feed ends once the answer is
+    /// taken ([`super::Woken::Ready`]), and the next read judges the entry. For a host that
+    /// asks nobody it stays held, and after the bounded wait stored locally: such a host calls
+    /// [`App::receive_and_look_up`] instead.
     ///
     /// **Order.** The kept batches go before the feed, oldest first, and no later write
     /// through [`App::submit_batch`], [`App::write_claim`], the record writes or the
@@ -447,10 +473,18 @@ impl App {
     /// restored; a failed call or commit, after which nothing past the last commit counts
     /// and the next read resumes from the store.
     pub async fn receive(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
+        let mut report = self.read_feed(wait).await?;
+        report.more |= report.page_kept;
+        Ok(report)
+    }
+
+    /// [`App::receive`], which may leave `more` unset for a page kept
+    /// ([`ReceiveReport::page_kept`]).
+    pub(super) async fn read_feed(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
-            let _reads = self.begin_reads();
-            self.last_collection_read = None;
+            let last_read = self.last_collection_read.take();
             self.ready_local().await?;
+            self.peer_requests.read_begins(last_read);
             let paused = self.state.pause.is_some();
             // Local age selection runs even when an alarm forbids intake or callbacks.
             self.bound_unverified().await?;
@@ -474,6 +508,7 @@ impl App {
             if result.is_err() {
                 self.reload = true;
             }
+            self.forget_unawaited();
             let mut report = match result {
                 // A write of this read found the app left behind: the read stopped there,
                 // and the report and the memory show what the store holds.
@@ -494,6 +529,7 @@ impl App {
                 self.next_wait = super::wait::NextWait::Later;
             }
             self.read_done_ms = Some(self.now());
+            report.senders_awaited = self.senders_awaited();
             report.events = self.take_events();
             Ok(report)
         })
@@ -779,6 +815,10 @@ impl App {
             if !self.reader().exists(super::records::REOPEN_DUE).await? {
                 due_at_start = self.awaiting_due();
             }
+            let resumed: Option<FeedAt> = self.reader().get(FEED_AT).await?;
+            if resumed.is_none() {
+                self.peer_requests.walk_begins();
+            }
             self.retry_parked(Some(budget), admission_declined).await?;
             let mut wait = wait.map(|seconds| self.long_poll_seconds(seconds).0);
             // The read position moves on page by page, past a held entry, while the cursor
@@ -803,7 +843,6 @@ impl App {
                         .fold(after, |front, (_, seq)| front.max(*seq));
                 }
             }
-            let resumed: Option<FeedAt> = self.reader().get(FEED_AT).await?;
             if let Some(at) = resumed
                 && at.generation == self.state.cursor.generation
                 && at.after >= after
@@ -835,20 +874,28 @@ impl App {
                 }
                 feed_pages += 1;
                 let generation = self.state.cursor.generation;
-                let query = FeedQuery {
-                    after: Some(Position {
-                        generation,
-                        seq: after,
-                    }),
-                    limit: Some(self.config.page()),
-                    wait: wait.take(),
+                let first = feed_pages == 1 && after == self.state.cursor.seq;
+                let kept = if first { self.take_page() } else { None };
+                report.page_kept = kept.is_some();
+                let page = match kept {
+                    Some(page) => page,
+                    None => {
+                        let query = FeedQuery {
+                            after: Some(Position {
+                                generation,
+                                seq: after,
+                            }),
+                            limit: Some(self.config.page()),
+                            wait: wait.take(),
+                        };
+                        let result = self.client.feed(query).await;
+                        self.take(result).await?
+                    }
                 };
-                let result = self.client.feed(query).await;
-                let page = self.take(result).await?;
                 let scanned = page.scanned_through;
                 let head = page.head;
                 let ended = self
-                    .process_page(page, after, &mut blocked, Some(budget), admission_declined)
+                    .process_page(&page, after, &mut blocked, Some(budget), admission_declined)
                     .await;
                 self.listed_before_items = false;
                 match ended? {
@@ -861,10 +908,17 @@ impl App {
                         // cursor again, and meets them.
                         let seq = after.max(scanned);
                         reached = Some(Position { generation, seq });
+                        self.peer_requests.walk_ends();
+                        if report.page_kept {
+                            break;
+                        }
                         if scanned >= after {
                             end_head = Some(head);
                         }
                         self.feed_read_to_end().await?;
+                        if first {
+                            self.keep_page(page);
+                        }
                         break;
                     }
                     Some(PageEnd::Budget(through)) => {
@@ -942,7 +996,7 @@ impl App {
         // An own entry that didn't verify is read a second time once the feed's end is
         // reached, and gone on over; the record signed for it goes now, and is published
         // below (Dispatch spec 4.2, 12.4).
-        if reached.is_some() && self.state.alarm.is_none() {
+        if reached.is_some() && !report.page_kept && self.state.alarm.is_none() {
             if Box::pin(self.go_on_from_held_record()).await? {
                 self.deliver_pending_record().await?;
             } else {
@@ -954,7 +1008,7 @@ impl App {
         }
         // A member change the read after a load took whose item the walk didn't meet, once
         // the feed's end is reached.
-        if !report.more && !report.stopped {
+        if !report.more && !report.stopped && !report.page_kept {
             self.tell_owed_member_changes().await?;
         }
         if self.state.alarm.is_none() {
@@ -983,7 +1037,7 @@ impl App {
                 let records_left = self.reread_records(Some(budget)).await?;
                 report.more |= claims_left || records_left;
                 self.fetch_entry_writers().await?;
-                if !published {
+                if !published && !report.page_kept {
                     self.publish_owed(false, true).await?;
                 }
             }
@@ -1010,7 +1064,10 @@ impl App {
         };
         report.cursor = self.cursor();
         report.held_cursor = self.held_cursor_read.take();
-        if !report.stopped
+        if report.page_kept {
+            // The last completed read is still the one that got the page.
+            report.coverage = self.last_collection_read.clone();
+        } else if !report.stopped
             && !report.more
             && let Some((through, head)) = reached.zip(end_head)
             && through.generation == self.state.meta.generation
@@ -1031,7 +1088,7 @@ impl App {
         // unread page may hold a removal the upload must leave out. A read a protocol holds,
         // at a deny gap or a key wait, still runs it, since only the protocol's answer ends
         // that (Dispatch spec 12.6 step 3).
-        if !report.more && !unfinished && !self.read_short {
+        if !report.more && !report.page_kept && !unfinished && !self.read_short {
             self.list_step_after_read().await?;
         }
         Ok(report)
@@ -1065,7 +1122,7 @@ impl App {
     /// ended, or `None` when the read stops on it.
     fn process_page<'a>(
         &'a mut self,
-        page: FeedPage,
+        page: &'a FeedPage,
         after: u64,
         blocked: &'a mut Option<u64>,
         budget: Option<&'a super::CallBudget>,
@@ -1077,7 +1134,7 @@ impl App {
 
     async fn process_page_body(
         &mut self,
-        page: FeedPage,
+        page: &FeedPage,
         after: u64,
         blocked: &mut Option<u64>,
         budget: Option<&super::CallBudget>,
@@ -1089,7 +1146,7 @@ impl App {
             return Err(Refusal::NotNow("the app isn't registered".into()).into());
         };
         let restore_at_read = chain.restore;
-        let checked = match chain.feed_page(&page, now, multi) {
+        let checked = match chain.feed_page(page, now, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),
@@ -1102,7 +1159,7 @@ impl App {
         // verified answer: the cursor and the observation stay as they were, the chain view
         // is read again from the store at the next call, and the alarm stops the app until
         // the user resolves it (Dispatch spec 10.1, wire 7.4.4).
-        if let Some(seq) = self.contradicted_observation(&page) {
+        if let Some(seq) = self.contradicted_observation(page) {
             return Err(self
                 .raise(Alarm::Rollback {
                     reason: format!(
@@ -1310,7 +1367,7 @@ impl App {
             }
             let step = match item {
                 FeedItem::Entry(entry) => {
-                    let receipt = self.observe_entry(entry, &page, &mut read.tx)?;
+                    let receipt = self.observe_entry(entry, page, &mut read.tx)?;
                     if kept_call || self.state.seen.contains(&seq) {
                         Step::Pass
                     } else {
@@ -1621,6 +1678,7 @@ impl App {
             service_key: page.service_key,
             read_at_ms: page.server_time_ms,
         };
+        self.peer_requests.entry_met(entry.seq);
         let held = HeldEntry {
             since_ms: self.now(),
             receipt,
@@ -1800,22 +1858,18 @@ impl App {
             read.left.insert(owner);
             return Ok(Step::Hold);
         }
-        let held = self.sender_doc(&entry.sender, false).await?;
-        let read_now = held.as_ref().is_some_and(|(_, read_now)| *read_now);
-        let doc = held.map(|(doc, _)| doc);
+        let doc = self.fresh_sender_doc(&entry.sender).await?;
         // Only the opaque members of the kind's own protocol apply to its body.
         let opaque = self.protocols.opaque_of_json(plaintext.json());
         let mut checked = self.check_entry(entry, &plaintext, doc.as_ref(), &opaque);
         // Check 7 judges the standing in the sender's newest `identity.json` (Dispatch wire 5.1):
-        // a held copy that doesn't list the certificate may be older than a renewal or a new
-        // app, so it is read again once before the entry is dropped.
-        if doc.is_some()
-            && !read_now
-            && matches!(&checked, Err(CheckRefusal::Dropped { check: 7, .. }))
+        // a copy asked for before the entry was first held may be older than a renewal or a new
+        // app, so it drops nothing.
+        if matches!(&checked, Err(CheckRefusal::Dropped { check: 7, .. }))
+            && entry.sender != self.state.meta.identity
+            && !self.sender_read_since_held(entry)
         {
-            checked = self
-                .check_against_newer_copy(entry, &plaintext, checked, &opaque)
-                .await?;
+            checked = Err(CheckRefusal::SenderUnverifiable);
         }
         let received = match checked {
             Ok(received) => received,
@@ -1854,7 +1908,11 @@ impl App {
                         "the pair is processed; the copy's sender standing is unchecked".into(),
                     ));
                 }
-                if parked {
+                let unlisted = doc.as_ref().map(IdentityDoc::version);
+                self.await_sender(&entry.sender, unlisted).await?;
+                if let Some(id) = entry.stored {
+                    self.peer_requests.stored_met(id);
+                    self.peer_requests.set_turn(id, StoredTurn::Waits);
                     return Ok(Step::Hold);
                 }
                 return self.hold_or_park(entry, &plaintext, read).await;
@@ -1918,47 +1976,18 @@ impl App {
         )
     }
 
-    /// Check 7 failed against a held copy of the sender's `identity.json` (`failed`): the
-    /// checks run again against the copy read from the Homeserver now, at most once per
-    /// [`SENDER_REREAD_MS`] for one sender, so neither a sender sending certificates its
-    /// document doesn't list, nor a Homeserver serving one new version after another, makes
-    /// the app read more. No entry is dropped on an answer older than the read it came in:
-    /// later entries of the sender in the read that read it again are judged against that
-    /// copy, or held when it couldn't be read; in a later read within the window they are
-    /// held, and judged against the copy the first read after the window takes. A copy that
-    /// can't be read holds the entry, as an unreachable `identity.json` does (Dispatch wire
-    /// 5.1 "A sender that can't be checked", Dispatch spec 8.2), with later entries processed
-    /// past it.
-    async fn check_against_newer_copy(
-        &mut self,
-        entry: &Entry,
-        plaintext: &MessagePlaintext,
-        failed: Result<Received, CheckRefusal>,
-        opaque: &[OpaqueRule],
-    ) -> Result<Result<Received, CheckRefusal>, AppError> {
-        let now = self.now();
-        let read = self.reads_begun;
-        let lately = |at: u64| at <= now && now - at < SENDER_REREAD_MS;
-        match self.sender_rereads.get(&entry.sender) {
-            // Read again in this read: the copy held is the one it took.
-            Some(again) if again.read == read && again.reached => return Ok(failed),
-            Some(again) if lately(again.at_ms) => {
-                return Ok(Err(CheckRefusal::SenderUnverifiable));
-            }
-            _ => {}
-        }
-        let again = self.sender_doc(&entry.sender, true).await?;
-        self.sender_rereads.retain(|_, again| lately(again.at_ms));
-        self.sender_rereads.insert(
-            entry.sender,
-            SenderReread {
-                at_ms: now,
-                read,
-                reached: again.is_some(),
-            },
-        );
-        let doc = again.map(|(doc, _)| doc);
-        Ok(self.check_entry(entry, plaintext, doc.as_ref(), opaque))
+    /// Whether the Homeserver of the sender of `entry` answered a request made after the entry
+    /// was first held, or, stored locally, after this app value first tried it or had it
+    /// stored: only then may the newest copy held drop it. So no entry is dropped on an answer
+    /// older than itself, and one whose sender's Homeserver doesn't answer waits (Dispatch wire
+    /// 5.1 "A sender that can't be checked", Dispatch spec 8.2).
+    fn sender_read_since_held(&mut self, entry: &Entry) -> bool {
+        let requests = &mut self.peer_requests;
+        let met = match entry.stored {
+            Some(id) => requests.stored_met(id),
+            None => requests.met(entry.seq),
+        };
+        requests.answered_since(&entry.sender, met)
     }
 
     /// An entry whose message was processed before (check 9): passed, and gone if it was
@@ -3019,8 +3048,14 @@ impl App {
         // Held since its first hold, whatever that waited for; the read keeps its
         // observation as it holds it.
         if self.feed_wait_elapsed(entry.seq) {
-            self.park_waiting(entry, plaintext, ParkReason::Unverifiable, None, &[], read)
+            let custody = self
+                .park_waiting(entry, plaintext, ParkReason::Unverifiable, None, &[], read)
                 .await?;
+            if custody.retained {
+                let met = self.peer_requests.met(entry.seq);
+                self.peer_requests.store_met(custody.id, met);
+                self.peer_requests.set_turn(custody.id, StoredTurn::Waits);
+            }
             return Ok(Step::Pass);
         }
         self.events.push(AppEvent::Held { seq: entry.seq });
@@ -3405,7 +3440,9 @@ impl App {
     /// a read nothing.
     ///
     /// At most [`PARKED_RETRIES_PER_READ`] each read, starting where the last read stopped
-    /// and going round, so none waits for ever behind others the store keeps failing.
+    /// and going round, so none waits for ever behind others the store keeps failing. An entry
+    /// whose sender's document the app waits for isn't tried until it comes, and then before
+    /// the others ([`StoredTurn`]).
     ///
     /// Past the call's time budget it stops once it has tried one, and the round moves on
     /// only past the entries it reached: the next read starts at the first one it left. So
@@ -3423,7 +3460,7 @@ impl App {
         // An entry that waits for a key may read the records a reopening still owes: it
         // waits for that too, its count of keys untouched, so it is due once it is done.
         let reopen_owed = self.reader().exists(super::records::REOPEN_DUE).await?;
-        let due: Vec<(u64, u64)> = self
+        let mut due: Vec<(u64, u64)> = self
             .state
             .parked
             .iter()
@@ -3433,20 +3470,42 @@ impl App {
             })
             .map(|(id, stored)| (*id, stored.round))
             .collect();
-        if due.is_empty() {
+        self.peer_requests
+            .keep_stored(|id| due.iter().any(|(due, _)| *due == id));
+        // One whose sender's document came goes first, while that copy is fresh. One whose
+        // sender's document didn't is left alone, so it takes no turn of another sender's.
+        let (mut ids, mut waiting) = (Vec::new(), Vec::new());
+        due.retain(|(id, _)| {
+            match self.peer_requests.turn_of(*id) {
+                StoredTurn::Round | StoredTurn::Again => return true,
+                StoredTurn::First => ids.push(*id),
+                StoredTurn::Waits => waiting.push(*id),
+            }
+            false
+        });
+        self.await_stored_senders(&waiting).await?;
+        if ids.is_empty() && due.is_empty() {
             return Ok(());
         }
+        ids.truncate(PARKED_RETRIES_PER_READ);
+        let first = ids.len();
         let before = self.state.parked_round;
-        let (ids, round) = before.turn(&due, PARKED_RETRIES_PER_READ);
+        let (others, round) = if due.is_empty() {
+            (Vec::new(), before)
+        } else {
+            before.turn(&due, PARKED_RETRIES_PER_READ - first)
+        };
+        ids.extend(others);
         // Committed before the retries, so an entry whose retry fails the read doesn't
         // hold the round at it.
         self.commit_parked_round(round).await?;
         let given = ids.len();
         let reached = self.retry_stored(ids, budget, admission_declined).await?;
+        self.peer_requests.stored_tried();
         if reached < given {
             // A smaller turn takes the same first entries: the round stands past those
             // reached, and the next read starts at the first one left.
-            self.commit_parked_round(before.turn(&due, reached).1)
+            self.commit_parked_round(before.turn(&due, reached.saturating_sub(first)).1)
                 .await?;
         }
         Ok(())
@@ -3536,14 +3595,14 @@ impl App {
             if index > 0 && budget.is_some_and(|budget| self.spent(budget)) {
                 return Ok(index);
             }
-            let Some(stored) = self.state.parked.get(&id).cloned() else {
-                continue;
-            };
+            self.peer_requests.try_begins(id);
             // A refusal for good, an effect over one batch, a step that asked for more reads
             // than an entry gets, or an effect whose fate can't be known, isn't tried again.
-            if !stored.reason.tried_again() {
+            let stored = self.state.parked.get(&id);
+            let Some(stored) = stored.filter(|e| e.reason.tried_again()).cloned() else {
+                self.peer_requests.try_ended(id);
                 continue;
-            }
+            };
             let plaintext = MessagePlaintext::decode(&stored.plaintext)
                 .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
             let entry = Entry {
@@ -3561,6 +3620,7 @@ impl App {
                 .await?;
             admission_declined.append(&mut read.admission_declined);
             self.commit(read.tx).await?;
+            self.peer_requests.try_ended(id);
             self.reopen_if_due().await?;
             if step == Step::Pass && !self.state.parked.contains_key(&id) {
                 self.events.push(AppEvent::Unparked {
@@ -3570,54 +3630,6 @@ impl App {
             }
         }
         Ok(given)
-    }
-
-    /// The sender's newest `identity.json` for check 7: the own one, or a copy at most 10
-    /// minutes old, read again from the Homeserver otherwise (`force` reads it again
-    /// whatever its age), with whether it was read in this call. `None` when it can't be
-    /// read now, the read gave no copy under 10 minutes old, or the identity equivocated. One
-    /// this read of the feed couldn't read isn't read again, `force` or not
-    /// ([`App::begin_reads`]).
-    async fn sender_doc(
-        &mut self,
-        sender: &[u8; 32],
-        force: bool,
-    ) -> Result<Option<(IdentityDoc, bool)>, AppError> {
-        if *sender == self.state.meta.identity {
-            return Ok(Some((self.state.own_doc.clone(), true)));
-        }
-        let reader = self.reader();
-        if reader.exists(&key::ident_equivocated(sender)).await? {
-            return Ok(None);
-        }
-        let held = identity::held_copy(&reader, sender).await?;
-        let now = self.now();
-        if let Some((doc, reads)) = &held
-            && !force
-            && reads.is_fresh(now)
-        {
-            return Ok(Some((doc.clone(), false)));
-        }
-        let Some(fetched) = self.read_once(sender).await else {
-            return Ok(None);
-        };
-        let Some((doc, read_ms)) = self
-            .observe_peer_copy(
-                sender,
-                fetched,
-                super::directory::CopySource::Homeserver(now),
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        if !read_ms
-            .and_then(|at| self.now().checked_sub(at))
-            .is_some_and(|age| age < DOC_CACHE_MS)
-        {
-            return Ok(None);
-        }
-        Ok(Some((doc, true)))
     }
 
     // ---------------------------------------------------------------------------------
@@ -3943,9 +3955,15 @@ impl App {
     }
 
     /// A deny list gap owed, told now, after the owed calls and before anything later
-    /// (Dispatch spec 8.3): the lists are read (`GET /allow`) for it, however long the copy
-    /// of the lists waits after one too large for a commit, and the gap is told with the
-    /// deny list they give, in a commit of its own. The copy of the lists is then replaced
+    /// (Dispatch spec 8.3).
+    ///
+    /// The gap of the app's own list read is told from that read's answer while it stands
+    /// (`App::take_own_lists`): no request is made, and the copy, taken from the same answer,
+    /// stays complete.
+    ///
+    /// For every other gap the lists are read (`GET /allow`), however long the copy of the
+    /// lists waits after one too large for a commit, and the gap is told with the deny list
+    /// they give, in a commit of its own. The copy of the lists is then replaced
     /// from the same answer, best effort. Completing the gap deletes `lc/lists_at` in the
     /// same commit: only the replacement can mark the new baseline complete. A failed
     /// replacement leaves it unknown, so the next read owes a gap again unless a whole
@@ -3983,31 +4001,40 @@ impl App {
             return Ok(true);
         }
         let (generation, seq) = (owed.generation, owed.seq);
-        let result = self.client.observed_allow().await;
-        let list = match self.take(result).await {
-            Ok(list) => Some(list),
-            // An answer that verifies but doesn't read: the gap is told without the list.
-            Err(
-                AppError::Dispatch(crate::error::ClientError::InvalidResponse(_))
-                | AppError::InvalidData(_),
-            ) => None,
-            // So is one refused with a code this client doesn't know, which may last as long
-            // as this version runs: the read goes on (Dispatch wire 7.6).
-            Err(AppError::Dispatch(answer)) if answer.unknown_refusal().is_some() => None,
-            // What may pass later unchanged, a transport failure, `503`, `429` or a limit
-            // that frees: the gap stays owed, and the read holds.
-            Err(error) if may_pass_unchanged(&error) => {
-                self.read_short = true;
-                return Ok(true);
+        let own = self.take_own_lists().await?;
+        let from_own = own.is_some();
+        let list = if from_own {
+            None
+        } else {
+            let result = self.client.observed_allow().await;
+            match self.take(result).await {
+                Ok(list) => Some(list),
+                // An answer that verifies but doesn't read: the gap is told without the list.
+                Err(
+                    AppError::Dispatch(crate::error::ClientError::InvalidResponse(_))
+                    | AppError::InvalidData(_),
+                ) => None,
+                // So is one refused with a code this client doesn't know, which may last as long
+                // as this version runs: the read goes on (Dispatch wire 7.6).
+                Err(AppError::Dispatch(answer)) if answer.unknown_refusal().is_some() => None,
+                // What may pass later unchanged, a transport failure, `503`, `429` or a limit
+                // that frees: the gap stays owed, and the read holds.
+                Err(error) if may_pass_unchanged(&error) => {
+                    self.read_short = true;
+                    return Ok(true);
+                }
+                // Anything else is the read's error, as for the feed's own call, so the read's
+                // handling of it runs: a revocation, a key change, an erasure or a move is
+                // followed, never held as a call the protocol owes (`App::take_over`).
+                Err(error) => return Err(error),
             }
-            // Anything else is the read's error, as for the feed's own call, so the read's
-            // handling of it runs: a revocation, a key change, an erasure or a move is
-            // followed, never held as a call the protocol owes (`App::take_over`).
-            Err(error) => return Err(error),
         };
-        let mut denied = list
-            .as_ref()
-            .map(|observation| observation.list.deny.clone())
+        let list_read = from_own || list.is_some();
+        let mut denied = own
+            .or_else(|| {
+                list.as_ref()
+                    .map(|observation| observation.list.deny.clone())
+            })
             .unwrap_or_default();
         // While a provider loss's list upload is still owed, the new service's list doesn't
         // yet hold this app's own deny entries, which the read sends after its feed: the gap
@@ -4026,7 +4053,7 @@ impl App {
             generation,
             seq,
             denied,
-            list_read: list.is_some(),
+            list_read,
         };
         // Each protocol owed the gap commits its own response. One that fails keeps the
         // gap owed to every one of them, and the read holds.
@@ -4077,6 +4104,11 @@ impl App {
             return Ok(true);
         }
         tx.delete(DENY_GAP)?;
+        if from_own {
+            // The copy was taken from this answer already, and stays complete.
+            self.commit(tx).await?;
+            return Ok(false);
+        }
         // The gap's baseline replaces any previous complete copy, including one refreshed
         // by `allow_list` while this gap was owed. Retire that baseline with the gap: a
         // failed replacement must leave it unknown after reload (Dispatch spec 8.3).
@@ -5294,10 +5326,10 @@ mod tests {
         world
             .dispatch
             .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(app.receive(None).await.is_err());
+        assert!(app.receive_known(None).await.is_err());
         world.clock.advance_ms(31 * DAY_MS);
         world.dispatch.lock().batches.clear();
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         let id = app.stored_id_at(seq).unwrap();
         let entry = app
             .parked_entries()

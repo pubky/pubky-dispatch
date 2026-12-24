@@ -169,7 +169,7 @@ pub async fn revocation_held(world: &World) -> FlowResult {
         &json!({ "version": removing.version(), "signer": status(&alice_signer)? }),
     );
     world.advance_ms(STEP_MS);
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     world.outcome(
         "the wallet read the removing version",
         &json!({ "events": events(&report.events), "app": app_status(&mut wallet) }),
@@ -228,7 +228,7 @@ pub async fn revocation_held(world: &World) -> FlowResult {
     if !matches!(released, Some(Delivery::Accepted { .. })) {
         return Err(format!("the released message is {}", shown_opt(released.as_ref())).into());
     }
-    let report = shop.receive(None).await?;
+    let report = shop.receive_and_look_up(None).await?;
     shop.flush_cursor().await?;
     world.outcome(
         "bob's shop read alice's messages",
@@ -259,7 +259,7 @@ fn shown_opt(delivery: Option<&Delivery>) -> String {
 
 /// `app` follows its feed and fetches its key bundle, with what it shows after each.
 pub(crate) async fn follow(world: &World, app: &mut App, name: &str) -> FlowResult {
-    let report = app.receive(None).await?;
+    let report = app.receive_and_look_up(None).await?;
     world.outcome(
         &format!("{name}: received"),
         &json!({
