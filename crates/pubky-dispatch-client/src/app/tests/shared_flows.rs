@@ -25051,47 +25051,173 @@ async fn test_records_read_fresh_with_head_gives_the_answers_head() {
     assert_eq!(phone.read_record_fresh(&target).await.unwrap(), read);
 }
 
-/// A read that keeps the earlier copy gives no position: no answer read now dates it.
+/// A `404` gives the position of its own head, for a key the app never held a record at: one
+/// verified at an earlier head compares before a later one (Dispatch wire 6.7, 7.4.9;
+/// Dispatch spec 8.3).
 #[tokio::test]
-async fn test_records_read_fresh_with_head_kept_read_gives_no_position() {
+async fn test_records_read_fresh_with_head_absent_record_gives_the_answers_head() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let absent = s.target("absent");
+    let earlier = tip_position(&s);
+    wallet
+        .put_record(&s.target("n1"), &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    let not_found = RecordRead::Kept {
+        record: None,
+        reason: KeptReason::NotFound,
+    };
+    s.w.dispatch.fail_next(Fault::Head {
+        path: "/records/".into(),
+        at: Some(earlier.seq),
+        forked: false,
+    });
+    let (read, old) = phone.read_record_fresh_with_head(&absent).await.unwrap();
+    assert_eq!(read, not_found);
+    assert_eq!(old, Some(earlier));
+    let (read, now) = phone.read_record_fresh_with_head(&absent).await.unwrap();
+    assert_eq!(read, not_found);
+    assert_eq!(now, Some(tip_position(&s)));
+    assert!(phone.cursor().seq < tip_position(&s).seq);
+    assert_eq!(
+        phone.received_order(old.unwrap(), now.unwrap()),
+        Some(std::cmp::Ordering::Less)
+    );
+}
+
+/// A `404` at a head before the write the app holds says nothing of the record now, so it
+/// gives no position; one that covers that write gives its own, beside the copy the app
+/// keeps (Dispatch spec 10.3, 10.3.1 "Absence").
+#[tokio::test]
+async fn test_records_read_fresh_with_head_absence_before_the_held_write_gives_no_position() {
     let s = Setup::new();
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
+    let before = tip_position(&s);
     wallet
         .put_record(&target, &value(&["a"]), vec![])
         .await
         .unwrap();
     phone.receive(None).await.unwrap();
-    let (read, head) = phone
-        .read_record_fresh_with_head(&s.target("absent"))
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            read,
-            RecordRead::Kept {
-                record: None,
-                reason: KeptReason::NotFound
-            }
-        ),
-        "{read:?}"
-    );
-    assert_eq!(head, None);
-    s.w.dispatch.fail_next(Fault::Unreachable {
+    let key = phone.record_key(&target).unwrap();
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    s.w.dispatch.drop_record(&key).unwrap();
+    s.w.dispatch.fail_next(Fault::Head {
         path: "/records/".into(),
-        after: 0,
+        at: Some(before.seq),
+        forked: false,
     });
+    assert_eq!(
+        phone.read_record_fresh_with_head(&target).await.unwrap(),
+        (
+            RecordRead::Kept {
+                record: Some(held),
+                reason: KeptReason::Inconclusive
+            },
+            None
+        )
+    );
     let (read, head) = phone.read_record_fresh_with_head(&target).await.unwrap();
     assert!(
         matches!(
             read,
             RecordRead::Kept {
                 record: Some(_),
-                reason: KeptReason::Unreachable(_)
+                reason: KeptReason::NotFound
             }
         ),
         "{read:?}"
     );
+    assert_eq!(head, Some(tip_position(&s)));
+}
+
+/// Of the reads that keep the earlier copy, only the one that finds no record gives a
+/// position: with every other reason no answer read now confirmed the copy or the absence.
+#[tokio::test]
+async fn test_records_read_fresh_with_head_kept_read_gives_a_position_only_when_not_found() {
+    let (s, mut wallet, mut phone, target, _, older) = Box::pin(older_write_held()).await;
+    let another = wallet
+        .put_record(&s.target("n2"), &value(&["c"]), vec![])
+        .await
+        .unwrap();
+    let another = raw_view(&wallet, &another.key).await;
+    let mut limited = join_scoped(&s, "tablet", &["sample-b"]).await;
+    let kept = |(read, head): (RecordRead, Option<crate::app::FeedPosition>)| match read {
+        RecordRead::Kept { reason, .. } => (reason, head),
+        fresh => panic!("not kept: {fresh:?}"),
+    };
+    let error = |code, current| Fault::Error {
+        path: "/records/".into(),
+        code,
+        current,
+    };
+
+    show_older(&s, &phone, &target, older.clone(), true);
+    s.w.dispatch.fail_next(Fault::Head {
+        path: "/records/".into(),
+        at: Some(older.seq),
+        forked: false,
+    });
+    let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+    assert!(matches!(reason, KeptReason::Overtaken { .. }), "{reason:?}");
     assert_eq!(head, None);
+
+    show_older(&s, &phone, &target, older, false);
+    let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+    assert!(matches!(reason, KeptReason::Older(_)), "{reason:?}");
+    assert_eq!(head, None);
+
+    s.w.dispatch.fail_next(Fault::Replace {
+        path: "/records/".into(),
+        member: "op".into(),
+        value: another["op"].clone(),
+    });
+    let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+    assert_eq!((reason, head), (KeptReason::Refused, None));
+
+    s.w.dispatch
+        .fail_next(error(ErrorCode::BadRequest, Value::Null));
+    let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+    let code = ErrorCode::BadRequest;
+    assert_eq!((reason, head), (KeptReason::DispatchRefused { code }, None));
+
+    // No answer, a `503`, a `404` for an identity the Dispatch doesn't host, and a `404`
+    // without a head.
+    for fault in [
+        Fault::Unreachable {
+            path: "/records/".into(),
+            after: 0,
+        },
+        error(ErrorCode::Unavailable, Value::Null),
+        error(
+            ErrorCode::NotFound,
+            pubky_dispatch_core::http::not_hosted_current(),
+        ),
+        Fault::Head {
+            path: "/records/".into(),
+            at: None,
+            forked: false,
+        },
+    ] {
+        if matches!(fault, Fault::Head { .. }) {
+            let key = phone.record_key(&target).unwrap();
+            s.w.dispatch.drop_record(&key).unwrap();
+        }
+        s.w.dispatch.fail_next(fault);
+        let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+        assert!(matches!(reason, KeptReason::Unreachable(_)), "{reason:?}");
+        assert_eq!(head, None);
+    }
+
+    // The same `404`: to an app without the record's read scope, and to one with it.
+    let (reason, head) = kept(limited.read_record_fresh_with_head(&target).await.unwrap());
+    assert_eq!((reason, head), (KeptReason::Inconclusive, None));
+    let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+    assert_eq!(
+        (reason, head),
+        (KeptReason::NotFound, Some(tip_position(&s)))
+    );
 }
