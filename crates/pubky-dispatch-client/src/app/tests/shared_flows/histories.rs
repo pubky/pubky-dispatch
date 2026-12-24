@@ -83,7 +83,7 @@ fn put_file(s: &Setup, app: &App, records: &[(&str, &[&str])]) -> ListedFile {
         );
     }
     let name = put_stored(s, app, StoredKind::File, &file.to_json().unwrap());
-    file.listed(name)
+    file.listed(name).unwrap()
 }
 
 /// An index of these files: the name of its root.
@@ -621,7 +621,7 @@ async fn test_history_look_up_of_a_file_without_the_record_goes_by_the_index_now
     let mut phone = joined(&s, "phone").await;
     let first = put_file(&s, &phone, &[("a", &["1"])]);
     let keys = ["a", "b"].map(|natural| phone.record_key(&s.target(natural)).unwrap());
-    let first = ListedFile::new(first.name, &keys);
+    let first = ListedFile::new(first.name, &keys).unwrap();
     let root = put_index(&s, &phone, std::slice::from_ref(&first));
     name_root(&mut phone, root).await;
     background(&s, &mut phone).await;
@@ -687,7 +687,7 @@ async fn test_history_after_a_lost_part_goes_by_the_records_date() {
     let file = put_file(&s, &phone, &[("a", &["1"])]);
     // Its page lists "c", and the file turns out not to have it.
     let keys = ["a", "c"].map(|natural| phone.record_key(&s.target(natural)).unwrap());
-    let file = ListedFile::new(file.name, &keys);
+    let file = ListedFile::new(file.name, &keys).unwrap();
     let files = std::slice::from_ref(&file);
     let root = put_index_after_a_loss(&s, &phone, files, Some(5_000));
     name_root(&mut phone, root).await;
@@ -1128,7 +1128,9 @@ async fn test_history_of_a_sub_scope_is_read_under_its_parent() {
         let mut file = HistoryFile::default();
         file.add(&shop.name, gone, &value(&["2"])).unwrap();
         let put = |kind, json: Vec<u8>| put_stored_of(&s, &phone, &shop.policy, kind, &json);
-        let file = file.listed(put(StoredKind::File, file.to_json().unwrap()));
+        let file = file
+            .listed(put(StoredKind::File, file.to_json().unwrap()))
+            .unwrap();
         let update = Index::with_files(None, [&file], None).unwrap().unwrap();
         let page = put(StoredKind::Page, update.pages[0].to_json().unwrap());
         let root = update.root(&[page]).unwrap();
@@ -1356,7 +1358,7 @@ async fn test_history_lets_a_copy_go_that_a_file_accounts_for() {
             .add(&target.collection.name, key, &value(filed))
             .unwrap();
         let name = put_stored(&s, &phone, StoredKind::File, &content.to_json().unwrap());
-        let root = put_index(&s, &phone, &[content.listed(name)]);
+        let root = put_index(&s, &phone, &[content.listed(name).unwrap()]);
         name_root(&mut phone, root).await;
         s.w.dispatch
             .app_op(&app_keys("creator"), delete)

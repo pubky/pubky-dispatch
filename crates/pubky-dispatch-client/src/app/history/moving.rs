@@ -177,7 +177,7 @@ impl App {
             };
             let sealed = self.seal_history(place, StoredKind::File, &file.to_json()?)?;
             at.moving.written = Some(Written {
-                file: file.listed(sealed.name),
+                file: file.listed(sealed.name)?,
                 filed: self.filed_in(&file, &at.moving).await?,
                 stored: Some(sealed),
                 index: None,
@@ -322,7 +322,7 @@ impl App {
         let filed = self.filed_in(file, moving).await?;
         if moving.noted == Some(name) {
             moving.written = Some(Written {
-                file: file.listed(name),
+                file: file.listed(name)?,
                 stored: None,
                 filed,
                 index: None,

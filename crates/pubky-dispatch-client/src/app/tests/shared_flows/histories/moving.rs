@@ -689,7 +689,7 @@ async fn test_history_deletes_a_record_a_listed_file_has() {
         assert!(content.add(&target.collection.name, key, &value).unwrap());
     }
     let name = put_stored(&s, &phone, StoredKind::File, &content.to_json().unwrap());
-    let root = put_index(&s, &phone, &[content.listed(name)]);
+    let root = put_index(&s, &phone, &[content.listed(name).unwrap()]);
     name_root(&mut phone, root).await;
     let finished = finished_since(&s, &phone, 0).await;
     let mut run = HistoryRun::moving(finished[..2].to_vec());
@@ -726,7 +726,7 @@ async fn test_history_keeps_a_record_only_an_earlier_index_has() {
     let added = content.add(&target.collection.name, key, &big("r0"));
     assert!(added.unwrap());
     let name = put_stored(&s, &phone, StoredKind::File, &content.to_json().unwrap());
-    let root = put_index(&s, &phone, &[content.listed(name)]);
+    let root = put_index(&s, &phone, &[content.listed(name).unwrap()]);
     name_root(&mut phone, root).await;
     background(&s, &mut phone).await;
     let other = put_file(&s, &phone, &[("z", &["1"])]);

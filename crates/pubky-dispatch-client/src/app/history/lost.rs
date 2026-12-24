@@ -110,7 +110,7 @@ impl App {
         for (name, bytes) in files {
             let file = bytes.and_then(|bytes| self.open_history_file(place, &name, &bytes));
             lost.unlisted
-                .insert(name, file.map(|file| file.listed(name)));
+                .insert(name, file.and_then(|file| file.listed(name).ok()));
         }
     }
 }
