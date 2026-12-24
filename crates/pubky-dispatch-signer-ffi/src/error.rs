@@ -113,7 +113,7 @@ pub enum SignerFfiError {
         /// 64 characters `a` to `z`, `0` to `9` and `_` (Dispatch wire 7.1, 7.6).
         code: Option<String>,
         /// The service retry interval in seconds, on `429 rate_limited`, or with a code this
-        /// build doesn't know (Dispatch wire 7.6).
+        /// build doesn't know whose status asks to try again later (Dispatch wire 7.6).
         retry_after_s: Option<u64>,
         /// The retry rule for a fully bound error (Dispatch wire 7.1). For a code this build
         /// doesn't know its status gives it, and it is absent for a refusal that asks for no
@@ -1476,7 +1476,8 @@ impl From<ClientError> for SignerFfiError {
             } => {
                 status = Some(http);
                 code = Some(text);
-                retry_after_s = retry_after;
+                // Read only where the status asks to try again later (Dispatch wire 7.6).
+                retry_after_s = retry_after.filter(|_| retry.is_some());
             }
             ClientError::BodyUnread {
                 status: http,
@@ -2025,6 +2026,7 @@ mod tests {
             current,
             known_version: Some(81),
             retry_after: Some(23),
+            head_present: false,
         }
     }
 
@@ -2086,9 +2088,9 @@ mod tests {
         // (Dispatch wire 7.6).
         for (status, retry) in [
             (403, None),
-            (408, Some(RetryKind::Yes)),
+            (408, Some(RetryKind::AfterRetryAfter)),
             (429, Some(RetryKind::AfterRetryAfter)),
-            (503, Some(RetryKind::Yes)),
+            (503, Some(RetryKind::AfterRetryAfter)),
         ] {
             let error = ClientError::UnknownCode {
                 status,
@@ -2112,7 +2114,7 @@ mod tests {
             assert_eq!(shown, Some(status));
             assert!(authenticated && !not_hosted);
             assert_eq!(code.as_deref(), Some("teapot"));
-            assert_eq!(retry_after_s, Some(9));
+            assert_eq!(retry_after_s, retry.is_some().then_some(9));
             assert_eq!(told, retry);
         }
     }
@@ -2126,6 +2128,7 @@ mod tests {
             current: not_hosted_current(),
             known_version: None,
             retry_after: None,
+            head_present: false,
         };
         assert!(
             matches!(checked(missing.into()), SignerFfiError::Service { kind: ServiceFailure::ErrorAnswer, not_hosted: true, authenticated: true, status: Some(404), code: Some(code), .. } if code == "not_found")

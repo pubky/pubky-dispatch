@@ -1,6 +1,7 @@
 //! A recovery that stopped half way, and a service that was away meanwhile, changed its key,
-//! or no longer has the account (Dispatch spec 12.5, 12.6, 12.8; account binding 3). In
-//! every case the holder of the identity key goes on, or stops and recovers another way.
+//! or no longer has the account (Dispatch spec 12.5, 12.6, 12.8; account binding 3); and an
+//! install that comes back after another one started its lost account again. In every case the
+//! holder of the identity key goes on, or stops and recovers another way.
 
 use super::*;
 use crate::Backend;
@@ -659,4 +660,105 @@ async fn test_pending_key_recovery_stays_on_a_refusal_its_service_didnt_sign() {
             }
         }
     }
+}
+
+/// The service lost the account for good, with a permanent notice or, for `erased`, holding
+/// nothing of the identity any more, and another install that holds the identity key starts it
+/// again there. The first install comes back with its records: its calls name the other one,
+/// which its own restore leaves in place, and it signs once the user takes over there.
+async fn started_again(world: &World, erased: bool) -> FlowResult {
+    use pubky_dispatch_client::{Credentials, DispatchClient};
+    let alice = world.identity("alice")?;
+    world.add_dispatch(ORIGIN, &[&alice]).await?;
+    let created = world.now_ms();
+    let (mut signer, env) = Box::pin(set_up(world, &alice)).await?;
+    let asking = Asking::new(world.app_keys(&alice, "phone")?)?;
+    let app = asking.keys.app_id_bytes();
+    let review = signer.review(asking.request.signed(), &asking.auth)?;
+    Box::pin(signer.approve(review)).await?;
+    let install = signer.install_id();
+    let doc = signer.identity_doc()?.ok_or("missing document")?;
+    drop(signer);
+    if erased {
+        let key = pubky_dispatch_core::keys::IdentityKey::from_secret(alice.key().secret_bytes());
+        let client = DispatchClient::new(
+            ORIGIN,
+            alice.public(),
+            Credentials::Signer {
+                identity: alice.public(),
+                key: Arc::new(key),
+            },
+            Some(doc.inbox().service_key),
+            world.transport(),
+            world.clock().clone(),
+        )?
+        .with_account_created(created)?;
+        client.erase(Some(created), Some(doc.hash())).await?;
+    } else {
+        world.lose_account(ORIGIN, &alice).await?;
+        world.retire(ORIGIN, &alice, doc.generation()).await?;
+    }
+    world.advance_ms(STEP_MS);
+
+    let other = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
+    let keyring = || world.keyring(&alice);
+    let survey = Signer::survey_provider_loss_with_key(other.clone(), keyring()?, ORIGIN);
+    let shown = KeyRecoveryConfirmed::shown_and_confirmed(&Box::pin(survey).await?, &[]);
+    let declared = Signer::declare_provider_loss_with_key(other.clone(), keyring()?, shown);
+    let named = Box::pin(declared).await?.install_id();
+    let not_named = |install| SignerError::NotNamed { install };
+
+    let own = || async {
+        let own = Signer::restore_own(env.clone(), keyring()?, install, UserAction::started());
+        Ok::<_, Failure>(
+            Box::pin(own)
+                .await
+                .map(|restored| restored.signer.install_id()),
+        )
+    };
+    assert_eq!(own().await?, Err(not_named(named)));
+    let mut signer = Signer::open(env.clone(), keyring()?).await?;
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let refused = Box::pin(signer.set_record_max_age(Some(60))).await;
+    assert_eq!(refused.err(), Some(not_named(named)));
+    drop(signer);
+    assert_eq!(own().await?, Err(not_named(named)));
+
+    let taken = Signer::take_over_signing(env.clone(), keyring()?, UserAction::started());
+    let mut taken = Box::pin(taken).await?;
+    assert_eq!(taken.cut_off, Vec::<[u8; 16]>::new());
+    let doc = taken.signer.identity_doc()?.ok_or("missing document")?;
+    assert!(doc.listed_cert(&app).is_some());
+    let install = taken.signer.install_id();
+    assert_ne!(install, named);
+    Box::pin(signs_at(world, &alice, &mut taken.signer, ORIGIN)).await?;
+    drop(taken);
+    let mut other = Signer::open(other, keyring()?).await?;
+    let refused = Box::pin(other.set_record_max_age(Some(60))).await;
+    assert_eq!(refused.err(), Some(not_named(install)));
+    Ok(())
+}
+
+async fn check_started_again(backend: Backend) {
+    for erased in [false, true] {
+        let result = Box::pin(crate::run_here(backend, async |world: &World| {
+            Box::pin(started_again(world, erased)).await
+        }))
+        .await;
+        assert!(
+            matches!(result, Ok(Some(_))),
+            "erased {erased}: {:?}",
+            result.err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_account_started_again_elsewhere_is_taken_over_scripted() {
+    check_started_again(Backend::Scripted).await;
+}
+
+#[tokio::test]
+async fn test_account_started_again_elsewhere_is_taken_over_service() {
+    check_started_again(Backend::Service).await;
 }

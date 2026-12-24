@@ -69,6 +69,15 @@ pub enum SignerError {
     },
 }
 
+impl SignerError {
+    /// Whether this is the service's answer that it holds another account of the identity
+    /// than the records name ([`ClientError::is_creation_conflict`]): no answer to what was
+    /// asked, so no step goes on past it as past a failed request (Dispatch spec 12.8).
+    pub(crate) fn is_creation_conflict(&self) -> bool {
+        matches!(self, Self::Dispatch(error) if error.is_creation_conflict())
+    }
+}
+
 impl From<pubky_dispatch_core::Error> for SignerError {
     fn from(error: pubky_dispatch_core::Error) -> Self {
         match error {

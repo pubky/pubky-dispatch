@@ -7817,7 +7817,8 @@ async fn test_claims_open_missing_is_doubtful_whatever_its_orphan_after() {
     assert_eq!(doubt.orphaned, vec![ATTEMPT]);
     assert!(doubt.doubtful());
     assert_eq!(app.doubtful_claims().await.unwrap().len(), 1);
-    // Another attempt is taken, so the claim is there again and its attempt isn't orphaned.
+    // Another attempt is taken, so the claim is there again and its attempt isn't orphaned. The
+    // one before may still have been carried out.
     let later = deadline + 60 * DAY_MS;
     app.write_claim(
         ClaimOp::attempt(CLAIM, 0, [7; 16], long, Some(later)),
@@ -7827,7 +7828,7 @@ async fn test_claims_open_missing_is_doubtful_whatever_its_orphan_after() {
     .await
     .unwrap();
     let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
-    assert!(!doubt.doubtful(), "{doubt:?}");
+    assert_eq!(doubt.orphaned, vec![ATTEMPT]);
 }
 
 #[tokio::test]
@@ -7854,7 +7855,10 @@ async fn test_claims_finished_missing_counts_from_the_last_read_that_showed_it_o
         report_as(&mut phone, CLAIM, 1, ATTEMPT, true).await;
         let read = wallet.read_claim(&CLAIM).await.unwrap().unwrap();
         assert!(read.view.tombstone && read.entries.is_empty());
+        // The evidence that tells the two apart stays at least as long.
         s.w.clock.set_ms(gone_at);
+        wallet.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(wallet.prune_claim_evidence().await.unwrap(), 0, "{gone_at}");
         s.w.dispatch.lock().shared.claims.remove(&CLAIM);
         let read = wallet.read_claim_with_evidence(&CLAIM).await;
         if rollback {
@@ -8374,21 +8378,34 @@ async fn test_batch_unknown_code_stays_kept_and_goes_again() {
     }
 }
 
-/// An unknown `429` with a `retry_after` is waited out as `rate_limited` is.
+/// An unknown code that asks to try again later, with a `retry_after`, is waited out as
+/// `rate_limited` is, and each read meanwhile gives its code. A refusal is not: its
+/// `retry_after` holds nothing back (Dispatch wire 7.6).
 #[tokio::test]
 async fn test_receive_waits_out_the_retry_after_of_an_unknown_code() {
-    let s = Setup::new();
-    let mut app = s.join("wallet").await;
-    keep_lost_batch(&s, &mut app, [9; 32]).await;
-    s.w.dispatch.fail_next(unknown_code("ops", 429, Some(60)));
-    let report = app.receive(None).await.unwrap();
-    assert!(waiting_on_teapot(&report.events), "{:?}", report.events);
-    s.w.clock.advance_ms(59_000);
-    app.receive(None).await.unwrap();
-    assert_eq!(app.kept_batches().await.unwrap().len(), 1, "not sent yet");
-    s.w.clock.advance_ms(1_000);
-    app.receive(None).await.unwrap();
-    assert!(app.kept_batches().await.unwrap().is_empty());
+    for (status, waits) in [
+        (403, false),
+        (408, true),
+        (425, true),
+        (429, true),
+        (503, true),
+    ] {
+        let s = Setup::new();
+        let mut app = s.join("wallet").await;
+        keep_lost_batch(&s, &mut app, [9; 32]).await;
+        s.w.dispatch
+            .fail_next(unknown_code("ops", status, Some(60)));
+        let report = app.receive(None).await.unwrap();
+        assert!(waiting_on_teapot(&report.events), "{:?}", report.events);
+        s.w.clock.advance_ms(59_000);
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(waiting_on_teapot(&report.events), waits, "{status}");
+        let kept = app.kept_batches().await.unwrap().len();
+        assert_eq!(kept, usize::from(waits), "{status}");
+        s.w.clock.advance_ms(1_000);
+        app.receive(None).await.unwrap();
+        assert!(app.kept_batches().await.unwrap().is_empty(), "{status}");
+    }
 }
 
 /// A refusal about the caller, such as `403 cert_expired`, comes when a request is

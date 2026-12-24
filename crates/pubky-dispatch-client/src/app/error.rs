@@ -760,6 +760,7 @@ mod tests {
                 current: serde_json::Value::Null,
                 known_version: None,
                 retry_after: None,
+                head_present: false,
             });
             assert_eq!(
                 refused_for_good(&error).is_some(),
@@ -799,6 +800,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         })
     }
 

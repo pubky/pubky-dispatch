@@ -2079,14 +2079,19 @@ impl App {
                     self.note_processed(entry, &received, &[], read)?;
                     return Ok(self.dropped(entry.seq, 10, reason));
                 }
-                Outcome::Need(needs) => match self.read_needs(&needs, &mut fetched).await? {
-                    Needs::Read => continue,
-                    Needs::Wait => return Ok(Step::Hold(HoldReason::ClaimRead)),
-                    Needs::TooMany => {
-                        self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
-                        return Ok(Step::Pass);
+                Outcome::Need(needs) => {
+                    // A claim is read, and kept, over what the store holds of it: the entries
+                    // passed before are committed first.
+                    self.commit_read(read).await?;
+                    match self.read_needs(&needs, &mut fetched).await? {
+                        Needs::Read => continue,
+                        Needs::Wait => return Ok(Step::Hold(HoldReason::ClaimRead)),
+                        Needs::TooMany => {
+                            self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
+                            return Ok(Step::Pass);
+                        }
                     }
-                },
+                }
                 Outcome::Retry(failure) => {
                     return self.retry_later(entry, &received.plaintext, parked, failure, read);
                 }

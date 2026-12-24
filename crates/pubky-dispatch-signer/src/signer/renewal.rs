@@ -540,7 +540,8 @@ impl Signer {
                 self.commit(state, None).await?;
                 return Ok(());
             }
-            match client.submit(&signed).await {
+            let answer = client.submit(&signed).await;
+            match self.answered(answer).await? {
                 Ok(_) => {
                     // Each stored part replaces those whose range it overlaps (Dispatch wire
                     // 6.2 `key_bundle.put`).

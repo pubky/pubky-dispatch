@@ -76,23 +76,24 @@ impl AskedRenewal {
                 .cloned()
                 .collect()
         };
+        // By the names as signed, one this version doesn't know included, as
+        // [`Self::met_by`] and a reduction compare them (Dispatch wire 3.8 "Reductions").
+        let missing_permissions = |held: &AppCert, from: &AppCert| -> Vec<String> {
+            let held = &held.body().permissions;
+            from.body()
+                .permissions
+                .iter()
+                .filter(|name| !held.contains(name))
+                .cloned()
+                .collect()
+        };
         Self {
             app_id,
             remove: missing(new, old),
-            remove_permissions: old
-                .permissions()
-                .iter()
-                .filter(|permission| !new.has_permission(**permission))
-                .map(|permission| permission.as_str().to_owned())
-                .collect(),
+            remove_permissions: missing_permissions(new, old),
             expires_by: (new.expires_at() < old.expires_at()).then(|| new.expires_at()),
             add: missing(old, new),
-            add_permissions: new
-                .permissions()
-                .iter()
-                .filter(|permission| !old.has_permission(**permission))
-                .map(|permission| permission.as_str().to_owned())
-                .collect(),
+            add_permissions: missing_permissions(old, new),
             expires_from: (new.expires_at() > old.expires_at()).then(|| new.expires_at()),
         }
     }
@@ -154,8 +155,8 @@ impl AskedRenewal {
 
     /// Whether `cert` holds what the user asked: for a reduction, none of the scopes to
     /// remove, by the scope hierarchy, none of the Dispatch permissions to remove, and an expiry
-    /// no later than asked; otherwise every scope to add and an expiry no earlier than asked,
-    /// when something was asked.
+    /// no later than asked; otherwise every scope and Dispatch permission to add and an expiry
+    /// no earlier than asked, when something was asked.
     pub(crate) fn met_by(&self, cert: &AppCert) -> bool {
         if self.reduction() {
             self.remove
@@ -167,11 +168,17 @@ impl AskedRenewal {
                     .all(|name| !cert.body().permissions.contains(name))
                 && self.expires_by.is_none_or(|by| cert.expires_at() <= by)
         } else {
-            (!self.add.is_empty() || self.expires_from.is_some())
+            (!self.add.is_empty()
+                || !self.add_permissions.is_empty()
+                || self.expires_from.is_some())
                 && self
                     .add
                     .iter()
                     .all(|scope| scopes::holds(cert.scopes(), scope))
+                && self
+                    .add_permissions
+                    .iter()
+                    .all(|name| cert.body().permissions.contains(name))
                 && self
                     .expires_from
                     .is_none_or(|from| cert.expires_at() >= from)
@@ -1889,6 +1896,52 @@ mod tests {
         assert_eq!(state.claims, [claim(kept)]);
     }
 
+    /// What a renewal asked is told by the names as signed, one a later version gave included,
+    /// so it is judged as `met_by` judges it (Dispatch wire 3.8 "Reductions").
+    #[test]
+    fn test_state_asked_renewal_compares_the_permission_names_as_signed() {
+        use pubky_dispatch_core::{
+            keys::{AppKeys, IdentityKey},
+            labels::sig,
+            records::AppCertBody,
+        };
+        let key = IdentityKey::from_secret([1; 32]);
+        let keys = AppKeys::from_secrets([3; 32], [4; 32]);
+        let cert = |permissions: &[&str]| {
+            let mut body = AppCertBody::new(
+                key.public(),
+                keys.signing_public(),
+                keys.bundle_public(),
+                vec!["notes".into()],
+                &[],
+                1_000,
+                2_000,
+            );
+            body.permissions = permissions.iter().map(|name| (*name).to_owned()).collect();
+            let signed = key.sign_doc(sig::APP_CERT, &[], body.to_json().unwrap());
+            AppCert::verify(&signed, &key.public()).unwrap()
+        };
+        let (plain, later) = (
+            cert(&["claims.write"]),
+            cert(&["claims.write", "claims.admin"]),
+        );
+        let app_id = plain.app_id();
+
+        let reduced = AskedRenewal::between(app_id, &later, &plain);
+        assert_eq!(reduced.remove_permissions, ["claims.admin"]);
+        assert!(reduced.add_permissions.is_empty());
+        assert!(reduced.reduction());
+        assert!(reduced.met_by(&plain));
+        assert!(!reduced.met_by(&later));
+
+        let extended = AskedRenewal::between(app_id, &plain, &later);
+        assert_eq!(extended.add_permissions, ["claims.admin"]);
+        assert!(!extended.reduction());
+
+        let same = AskedRenewal::between(app_id, &later, &later);
+        assert!(same.remove_permissions.is_empty() && same.add_permissions.is_empty());
+    }
+
     #[test]
     fn test_state_ends_an_approval_with_its_own_claim_only() {
         let claim = |request: [u8; 32]| PendingClaim {
@@ -1964,5 +2017,45 @@ mod tests {
         assert_eq!(state.alerts, [near(limit + 10)]);
         state.note_size(1_000, limit);
         assert!(state.alerts.is_empty());
+    }
+
+    /// A renewal that asked for a permission and a later expiry isn't met by a certificate
+    /// that lasts as long but lacks the permission (Dispatch spec 3.2).
+    #[test]
+    fn test_state_asked_renewal_is_met_only_with_the_permissions_to_add() {
+        use pubky_dispatch_core::{
+            keys::{AppKeys, IdentityKey},
+            labels::sig,
+            records::AppCertBody,
+        };
+        let key = IdentityKey::from_secret([1; 32]);
+        let keys = AppKeys::from_secrets([3; 32], [4; 32]);
+        let cert = |permissions: &[&str], expires_at: u64| {
+            let mut body = AppCertBody::new(
+                key.public(),
+                keys.signing_public(),
+                keys.bundle_public(),
+                vec!["notes".into()],
+                &[],
+                1_000,
+                expires_at,
+            );
+            body.permissions = permissions.iter().map(|name| (*name).to_owned()).collect();
+            let signed = key.sign_doc(sig::APP_CERT, &[], body.to_json().unwrap());
+            AppCert::verify(&signed, &key.public()).unwrap()
+        };
+        let (held, wanted) = (cert(&[], 2_000), cert(&["claims.write"], 3_000));
+        let asked = AskedRenewal::between(held.app_id(), &held, &wanted);
+        assert!(!asked.reduction());
+        assert!(!asked.met_by(&cert(&[], 3_000)), "no permission");
+        assert!(
+            !asked.met_by(&cert(&["claims.write"], 2_500)),
+            "expires early"
+        );
+        assert!(asked.met_by(&wanted));
+        // Asked alone, the permission decides.
+        let asked = AskedRenewal::between(held.app_id(), &held, &cert(&["claims.write"], 2_000));
+        assert!(!asked.met_by(&cert(&[], 3_000)));
+        assert!(asked.met_by(&wanted));
     }
 }
