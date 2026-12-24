@@ -317,8 +317,7 @@ The client keeps the index of each such history on the device, so `App::moved` s
 | `Moved::NoHistory` | No record of this history ever moved. A record the Dispatch doesn't hold was never written, or was deleted. |
 | `Moved::Listed` | The index lists it in these history files. Look it up to read its values. |
 | `Moved::NotListed` | The app has the whole current index, and it doesn't list the record. Read it as `NoHistory`. |
-| `Moved::CantTell { later: true }` | The app hasn't read the current index or can't go by it yet, or the Homeserver didn't answer. Never take it for a record that was never written: run the background work below and ask again. |
-| `Moved::CantTell { later: false }` | The Homeserver answered, and asking again doesn't help: the part of the index that may have listed the record is lost, or the app has no access to the history's folder. Decide without the history, and still never take it for a record that was never written. |
+| `Moved::CantTell` | Never take it for a record that was never written. With `later: true` the app hasn't read the current index or can't go by it yet, or the Homeserver didn't answer: run the background work below and ask again. With `later: false` the Homeserver answered, and asking again doesn't help: the part of the index that may have listed the record is lost, or the app has no access to the history's folder. Decide without the history. |
 
 To read the values, call `App::look_up` with the records, `LookUp::read` with your `HistoryHomeserver`, and `App::finish_look_up`. One look-up reads each file once and up to eight at a time, so ask for many records together. `LookUp::read` doesn't borrow the app, so its other calls go on meanwhile.
 
