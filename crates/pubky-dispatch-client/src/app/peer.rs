@@ -241,8 +241,18 @@ struct AwaitedSender {
     /// The copy held is fresh but doesn't list an entry's certificate: only a read asked for
     /// since this count helps. `None` where any fresh copy does.
     asked_since: Option<u64>,
-    /// To be asked for now. Otherwise the next read of the feed that meets the entry says so.
-    due: bool,
+    due: Due,
+}
+
+/// When a sender is to be asked for.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Due {
+    /// Once a read of the feed that meets the entry says so.
+    #[default]
+    No,
+    Now,
+    /// Still, but only after a read of the feed that meets the entry ([`App::put_off`]).
+    AfterRead,
 }
 
 struct AwaitingEntry {
@@ -402,7 +412,7 @@ impl PeerRequests {
         if let Some(sender) = &mut sender
             && again.is_none_or(|since| began.number > since)
         {
-            sender.due = false;
+            sender.due = Due::No;
         }
     }
 
@@ -426,11 +436,17 @@ impl PeerRequests {
         });
     }
 
+    /// Whether `pubky` is a sender to be asked now, or being asked.
+    fn is_due(&self, pubky: &[u8; 32]) -> bool {
+        let sender = self.awaited.get(pubky);
+        sender.is_some_and(|sender| sender.due == Due::Now)
+    }
+
     /// Whether a sender is to be asked, or being asked, whose last read didn't fail.
     fn asks_first(&self) -> bool {
         let failed = |pubky| self.ended.get(pubky).is_some_and(|read| !read.answered);
         let mut awaited = self.awaited.iter();
-        awaited.any(|(pubky, sender)| sender.due && !failed(pubky))
+        awaited.any(|(pubky, sender)| sender.due != Due::No && !failed(pubky))
     }
 
     /// Whether `sender`'s entries can be judged by the fresh copy held.
@@ -664,10 +680,9 @@ impl App {
             contact: *pubky,
             unreached: requests.ended.get(pubky).is_some_and(|r| !r.answered),
         };
-        let is_due = |pubky| requests.awaited.get(pubky).is_some_and(|sender| sender.due);
         let open = requests.open.iter();
         let asked: BTreeMap<_, _> = open
-            .filter(|(pubky, read)| is_due(*pubky) && read.upgrade().is_some())
+            .filter(|(pubky, read)| requests.is_due(pubky) && read.upgrade().is_some())
             .map(|(pubky, _)| (*pubky, work(pubky)))
             .collect();
         let places = |unreached| {
@@ -677,7 +692,7 @@ impl App {
         let (mut others, mut unreached) = (places(false), places(true));
         let due = requests.awaited.iter();
         let senders = due
-            .filter(|(pubky, sender)| sender.due && !asked.contains_key(*pubky))
+            .filter(|(pubky, sender)| sender.due == Due::Now && !asked.contains_key(*pubky))
             .map(|(pubky, _)| work(pubky))
             .filter(|work| {
                 let places = if work.unreached {
@@ -746,15 +761,18 @@ impl App {
     /// Leave `work` for later, whatever the clock says: its messages stay in the outbox, and
     /// the next [`App::flush_outbox`] or [`App::flush_outbox_apart`] makes them due again, as
     /// does the first one after a load; a sender is due again once a read of the feed meets an
-    /// entry of theirs, and after a load. An answer still under way for its lane counts for
+    /// entry of theirs, and after a load, and until then counts as still to be asked
+    /// ([`App::awaits_first_answers`]). An answer still under way for its lane counts for
     /// nothing any more. For a host that can't go on with it now, since [`App::work_due`] would
     /// list it again at once.
     pub fn put_off(&mut self, work: &PeerWork) {
         match work.kind {
             WorkKind::Lane => self.lanes.close(&work.contact),
             WorkKind::Sender => {
-                if let Some(sender) = self.peer_requests.awaited.get_mut(&work.contact) {
-                    sender.due = false;
+                if let Some(sender) = self.peer_requests.awaited.get_mut(&work.contact)
+                    && sender.due == Due::Now
+                {
+                    sender.due = Due::AfterRead;
                 }
             }
         }
@@ -867,7 +885,7 @@ impl App {
             return 0;
         }
         let awaited = self.peer_requests.awaited.values();
-        awaited.filter(|sender| sender.due).count()
+        awaited.filter(|sender| sender.due != Due::No).count()
     }
 
     /// Forget what no entry waits for any more, however the entries left: an awaited sender
@@ -907,7 +925,8 @@ impl App {
     /// take of, one just looked up, and one a copy came of since.
     async fn ask_sender(&mut self, pubky: &[u8; 32]) -> Result<Option<PeerAsk>, AppError> {
         let requests = &self.peer_requests;
-        let Some(sender) = requests.awaited.get(pubky).filter(|sender| sender.due) else {
+        let sender = requests.awaited.get(pubky);
+        let Some(sender) = sender.filter(|sender| sender.due == Due::Now) else {
             return Ok(None);
         };
         let helps = requests.helps(pubky, sender);
@@ -920,7 +939,7 @@ impl App {
             self.sender_read(pubky, fresh);
         }
         if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
-            sender.due = false;
+            sender.due = Due::No;
         }
         Ok(None)
     }
@@ -934,7 +953,7 @@ impl App {
         let stored = ids.iter().filter_map(|id| self.state.parked.get(id));
         let senders: BTreeSet<[u8; 32]> = stored
             .map(|entry| entry.sender)
-            .filter(|sender| !requests.awaited.get(sender).is_some_and(|s| s.due))
+            .filter(|sender| !requests.is_due(sender))
             .collect();
         let last = requests.stored_noted;
         let turn: Vec<[u8; 32]> = senders
@@ -977,7 +996,9 @@ impl App {
         };
         let count = self.peer_requests.reads;
         let sender = self.peer_requests.awaited.entry(*pubky).or_default();
-        sender.due |= due;
+        if due {
+            sender.due = Due::Now;
+        }
         if unlisted {
             sender.asked_since.get_or_insert(count);
         }
@@ -1011,7 +1032,7 @@ impl App {
             if !self.has_equivocated(&pubky).await? {
                 let sender = AwaitedSender {
                     asked_since: None,
-                    due: true,
+                    due: Due::Now,
                 };
                 self.peer_requests.awaited.insert(pubky, sender);
             }

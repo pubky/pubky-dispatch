@@ -479,9 +479,11 @@ async fn test_peers_answer_that_is_not_committed_drops_nothing() {
             found.is_err()
         } else {
             let (work, ask) = ask_of(&mut app, &carol).await;
-            app.peer_step(&work, Some(ask.ask().await)).await.is_err()
+            let failed = app.peer_step(&work, Some(ask.ask().await)).await.is_err();
+            assert!(app.work_due().is_empty(), "not before the next read");
+            failed
         };
-        assert!(failed);
+        assert!(failed && app.awaits_first_answers());
         let report = app.receive(None).await.unwrap();
         assert_eq!(held(&report.events), [seq], "{:?}", report.events);
         assert_eq!(report.senders_awaited, 1);
@@ -969,6 +971,38 @@ async fn test_peers_restored_app_is_caught_up_once_all_were_asked() {
         w.homeserver.set_down(false);
     }
     assert_eq!(woken, [Woken::Ready; 2]);
+}
+
+/// A sender the host put off, asked already or not, is left until the next read of the feed.
+/// They still count as one to be asked, so a restored app isn't caught up without them.
+#[tokio::test]
+async fn test_peers_sender_put_off_is_still_to_be_asked() {
+    for (asked, stored) in [(false, false), (true, false), (false, true)] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        if stored {
+            app.config.park_after_ms = 0;
+        }
+        let carol = Sender::new(&s.w, "carol");
+        let seq = carol.note(&s.w, app.app_id());
+        app.receive(None).await.unwrap();
+        assert_eq!(app.stored_seqs() == [seq], stored);
+        let work = app.work_due().remove(0);
+        if asked {
+            drop(app.peer_step(&work, None).await.unwrap().unwrap());
+        }
+        for _ in 0..2 {
+            app.put_off(&work);
+            assert!(app.work_due().is_empty() && app.awaits_first_answers());
+        }
+        assert!(app.peer_step(&work, None).await.unwrap().is_none());
+        assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+        assert_eq!(app.work_due(), std::slice::from_ref(&work));
+        drive(&mut app).await;
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [seq]);
+        assert!(!app.awaits_first_answers());
+    }
 }
 
 /// An answer that was taken counts until a read judged the message by it.
