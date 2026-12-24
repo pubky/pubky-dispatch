@@ -125,6 +125,52 @@ async fn test_moved_record_keeps_the_copy_and_names_nobody() {
     }
 }
 
+/// One listing can find many of them gone.
+#[tokio::test]
+async fn test_moved_records_missing_from_one_listing_all_need_care() {
+    let s = Setup::new();
+    let mut phone = s.join("phone").await;
+    let mut keys = Vec::new();
+    for natural in ["a", "b", "c"] {
+        let target = s.target(natural);
+        phone
+            .put_record(&target, &value(&[natural]), vec![])
+            .await
+            .unwrap();
+        keys.push(phone.record_key(&target).unwrap());
+    }
+    s.protocol.has_history.store(true, SeqCst);
+    s.w.dispatch.drop_record(&keys[0]).unwrap();
+    s.w.dispatch.drop_record(&keys[2]).unwrap();
+    phone.list_collection(&items()).await.unwrap();
+    let care = phone.records_needing_care(&items().name).await.unwrap();
+    assert!(care.iter().all(|record| record.deleted));
+    let care = std::collections::BTreeSet::from_iter(care.iter().map(|record| record.key));
+    assert_eq!(care, [keys[0], keys[2]].into());
+}
+
+/// A copy whose key arrives after its record was gone still needs care once it opens.
+#[tokio::test]
+async fn test_moved_record_opened_late_still_needs_care() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let key = record_at_a_new_epoch(&s, &mut wallet, &mut phone).await;
+    wallet.receive(None).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    s.w.dispatch.drop_record(&key).unwrap();
+    wallet.list_collection(&items()).await.unwrap();
+    let record = held(&wallet, &key).await;
+    assert!(record.deleted && record.content.value().is_none());
+    store_parts_for(&s, &wallet.cert().clone());
+    wallet.receive(None).await.unwrap();
+    let record = held(&wallet, &key).await;
+    assert!(record.deleted);
+    assert_eq!(ids(record.content.value()), ["a"]);
+    let care = wallet.records_needing_care(&items().name).await.unwrap();
+    assert_eq!(care, [record]);
+}
+
 #[tokio::test]
 async fn test_moved_record_is_written_again_from_the_copy() {
     for how in [

@@ -802,12 +802,13 @@ pub(crate) struct DeleteBase {
 
 impl HeldRecord {
     /// Whether the record as held needs care ([`App::records_needing_care`]), whatever its
-    /// view shows: its value isn't open, no proof or verified stub gives its version, or its
-    /// next write builds on another write than the one held.
-    fn needs_care(&self) -> bool {
+    /// view shows: its value isn't open, no proof or verified stub gives its version, its next
+    /// write builds on another write than the one held, or it is a copy kept over a delete.
+    fn needs_care(&self, protocols: &super::ProtocolSet) -> bool {
         matches!(self.content, RecordContent::Unreadable(_))
             || !self.authenticated
             || self.follow.is_some()
+            || self.kept_over_delete(protocols)
     }
 
     /// Whether the app holds a copy of the record, not its delete.
@@ -1683,7 +1684,7 @@ impl App {
         tx.put(&record_key_of(key), held)?;
         let index = collection_prefix(&self.collection_id(&held.collection));
         tx.put(&format!("{index}{}", b64(key)), &held.live())?;
-        if held.needs_care() || held.kept_over_delete(&self.protocols) {
+        if held.needs_care(&self.protocols) {
             self.set_care(key, &held.collection, true, tx).await?;
         }
         Ok(())
@@ -5244,7 +5245,7 @@ impl App {
         // The only place a record leaves the list of those needing care: here its protocol
         // was given the value as held. A write that proves or opens it elsewhere keeps the
         // record listed until it comes through here ([`App::records_needing_care`]).
-        if !divergent && !record.needs_care() {
+        if !divergent && !record.needs_care(&self.protocols) {
             self.set_care(key, &record.collection, false, tx).await?;
         }
         Ok(())
@@ -5419,10 +5420,16 @@ impl App {
                     .await?
                     .is_none_or(|upload| self.covers_upload(upload_at, upload))
             {
-                let mut omitted = Tx::new(&self.ns);
+                // In the page's own transaction: a copy kept here is counted among the records
+                // that need care, on the count the one before it left.
+                if tx.size().saturating_add(LISTED_RECORD_ROOM_BYTES)
+                    > crate::store::MAX_BATCH_BYTES
+                {
+                    let full = std::mem::replace(tx, self.tx()?);
+                    self.commit(full).await?;
+                }
                 let from = MissingFrom::LiveListing(collection);
-                Box::pin(self.note_absent(&key, at, from, &mut omitted)).await?;
-                self.append_listing_writes(tx, omitted).await?;
+                Box::pin(self.note_absent(&key, at, from, tx)).await?;
             }
         }
         Ok(())
