@@ -141,7 +141,7 @@ pub trait Protocol: Send + Sync {
 | tombstones: every App ID revoked or seen departing, kept for good | refusing approvals; `revoked_apps` in every enrollment | 12.2, wire 3.7 |
 | stored key bundle parts per app: range and certificate hash | where a rotation's catch-up starts, `bundle_parts` | wire 3.5 |
 | the last backup: its signed bytes, the version it holds and its `prev` | sign once; rewriting after key bundle parts | wire 3.13 |
-| `managed_by`: another install's ID, when a newer document names it | refuse every signing call, offer take-over | 4.3 |
+| `managed_by`: another install's ID, when a newer document names it | refuse every signing call, offer take-over. Beside `taking_over`: the take-over ended without winning, and only its deletion is left (`receive_hand_over`, section 5) | 4.3, wire 3.12 |
 | settings: certificate lifetime, `record_max_age`, policy | | 3.2, 4.3 |
 | the flow in progress (below) and its signed artifacts | crash recovery | |
 | the previous service and its pointer window | offering erasure | 12.5, 12.7 |
@@ -371,10 +371,11 @@ async fn resume_take_over(env: SignerEnv, identity: [u8; 32],
   - After a refusal of checks 1 to 3, it keeps nothing it opened (wire 3.12). Check 3 also refuses a Dispatch that holds no copy, or an older one: it went back.
   - It commits a take-over flow holding the hand-over as received, sealed to its one-time key, never the opened secret. The one-time key is in the host's `HandoverKeyVault`, not in the records, so a copy of the store opens nothing. The secret is opened in memory from that flow only, at the start and by `resume_take_over`, as the keyring's received form, and the gate lets that form sign only the first delivery.
   - The delivery loses only to a `409` whose copy verifies, is at or above its version and names another install (wire 3.12): then the records and the flow go. A `409` carrying the delivery itself, or a later version of this install's own, is a win. Any other answer deletes nothing.
+  - A take-over that check 3 refuses, or that loses, ends in three steps: a commit that sets `managed_by`, the install that signs, beside `taking_over` and the flow; the deletion of the one-time key; the deletion of the records. No other step writes that pair. A stop or a failure after the first step leaves it in the store, and `resume_take_over` finishes the deletion, with the one-time key or without, and answers `StaleHandOver` where no delivery was signed, else `TakeOverCancelled`. Until then every other call takes the pair as a take-over in progress: it shows `SignerStatus::TakingOver`, and signs and sends nothing.
   - On a win, it adds the secret to the vault, reads it back and checks it, deletes the one-time key, and only then drops the flow. A vault that fails keeps the flow with `KeyNotInstalled`.
   - Only the received form and `resume_take_over` drop the flow. A signer opened with the identity's vault, which holds the key once the take-over has won, refuses each step with `Refusal::TakingOver`: it doesn't know the one-time key's vault, and would leave that key behind.
   - `resume_take_over` deletes only the key the saved hand-over is sealed to, so a key of a request still waiting survives it.
-  - A take-over that hasn't won may have lost its one-time key for good. `receive_hand_over` replaces it with a hand-over asked for with another key, and `restore_own` and `take_over_signing` replace it with the version they sign, in that version's own commit. They keep its signed version as spent, and leave it untouched where they end without signing.
+  - A take-over that hasn't won may have lost its one-time key for good. `receive_hand_over` replaces it with a hand-over asked for with another key, and `restore_own` and `take_over_signing` replace it with the version they sign, in that version's own commit. They keep its signed version as spent, and leave it untouched where they end without signing. `receive_hand_over` refuses a hand-over whose first delivery wouldn't be above that version with `StaleHandOver`, before it changes anything: only an old signer whose records went back seals one, and its abort is the way on.
 
 ### 5.1 Alerts
 

@@ -5465,6 +5465,9 @@ mod tests {
         let mut state = SignerState::new([1; 32], [2; 16]);
         state.taking_over = true;
         assert_eq!(status_of(&state), SignerStatus::TakingOver);
+        // Also once it ended without winning, until what it received is deleted.
+        state.managed_by = Some([7; 16]);
+        assert_eq!(status_of(&state), SignerStatus::TakingOver);
     }
 
     /// Build a body padded right up to `SizeCheck::LeaveRemovalRoom` (conservatively priced

@@ -341,7 +341,9 @@ pub(crate) struct SignerState {
     pub(crate) certs: Vec<SignedDoc>,
     /// The key bundle parts stored for each listed app (Dispatch wire 3.5).
     pub(crate) bundle_parts: Vec<StoredPart>,
-    /// Another install that the newest document or the backup names as the signer.
+    /// Another install that the newest document or the backup names as the signer. Beside
+    /// `taking_over`, the one that signs after a take-over ended without winning
+    /// ([`SignerState::ended_take_over`]).
     pub(crate) managed_by: Option<[u8; 16]>,
     /// The version of a newer `identity.json` this install signed itself that the Dispatch or
     /// the Homeserver holds: the records are behind, and nothing is signed until a restore
@@ -377,7 +379,8 @@ pub(crate) struct SignerState {
     /// 3.12): it signs nothing for the identity but the abort meanwhile.
     pub(crate) handing_over: Option<HandingOver>,
     /// This install is taking the identity over from a hand-over, until its first delivery
-    /// has won and the received secret is in the vault (Dispatch wire 3.12).
+    /// has won and the received secret is in the vault (Dispatch wire 3.12). With `managed_by`
+    /// it ended without winning ([`SignerState::ended_take_over`]).
     pub(crate) taking_over: bool,
     /// A take-over's or abort's version won, and its publication waits for its backup (Dispatch
     /// wire 3.12, 3.13): the old signer's deletion and split-brain check rely on that order.
@@ -930,6 +933,14 @@ impl SignerState {
     /// This installation has neither selected an account nor spent a document version.
     pub(crate) fn before_first_version(&self) -> bool {
         self.service.is_none() && self.newest.is_none() && self.signed_through == 0
+    }
+
+    /// Whether the take-over they hold ended without winning, refused or cancelled, and only
+    /// the deletion of its one-time key and of these records is left, which
+    /// [`crate::Signer::resume_take_over`] finishes (Dispatch wire 3.12). They are written so
+    /// before anything is deleted. Until then they refuse every step as during the take-over.
+    pub(crate) fn ended_take_over(&self) -> bool {
+        self.taking_over && self.managed_by.is_some()
     }
 
     /// The account and generation these records send to now: the Dispatch they name and

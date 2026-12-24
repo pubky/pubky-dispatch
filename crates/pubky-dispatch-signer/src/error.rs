@@ -355,8 +355,10 @@ pub enum Refusal {
     /// The take-over's check 3 failed (Dispatch wire 3.12): the Dispatch's copy of `identity.json`
     /// isn't the version handed over, or the Homeserver's is newer or another at its version.
     /// An abort that won, a newer version, or a Dispatch that went back. Nothing was sent, and
-    /// nothing received is kept.
-    #[error("refused: the Dispatch's or the Homeserver's copy isn't the version handed over")]
+    /// nothing received is kept. Or the hand-over would replace a take-over whose first
+    /// delivery it isn't above, as from an old signer whose records went back: nothing changes,
+    /// and the old signer aborts it.
+    #[error("refused: the version handed over isn't the newest")]
     StaleHandOver,
     /// The Dispatch holds a newer version naming `install`, but the proof that it holds the
     /// identity isn't there yet: its signer backup on the Homeserver, holding a newer version

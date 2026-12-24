@@ -76,6 +76,9 @@ fn base_refusal(state: &SignerState) -> Option<SignerError> {
     if state.erased {
         return Some(Refusal::Erased.into());
     }
+    if state.ended_take_over() {
+        return Some(Refusal::TakingOver.into());
+    }
     if let Some(install) = state.managed_by {
         return Some(SignerError::NotNamed { install });
     }
@@ -337,6 +340,9 @@ pub(crate) fn recovery_key(
 ///
 /// The records' error, for a newest version that doesn't read.
 pub(crate) fn recovery_refusal(state: &SignerState, step: Step) -> Result<Option<SignerError>> {
+    if state.ended_take_over() {
+        return Ok(Some(Refusal::TakingOver.into()));
+    }
     if let Some(install) = state.managed_by {
         return Ok(Some(SignerError::NotNamed { install }));
     }
@@ -437,6 +443,11 @@ mod tests {
         assert_eq!(
             held(&|s| s.managed_by = Some([7; 16])),
             Some(SignerError::NotNamed { install: [7; 16] })
+        );
+        // A take-over that ended without winning still shows as one until it is deleted.
+        assert_eq!(
+            held(&|s| (s.managed_by, s.taking_over) = (Some([7; 16]), true)),
+            Some(Refusal::TakingOver.into())
         );
         assert_eq!(
             held(&|s| s.records_behind = Some(9)),
@@ -595,10 +606,11 @@ mod tests {
         );
         assert!(hand_over_key(&keyring, &state, &crate::key::tests::owned_store()).is_err());
         assert!(taking_over_key(&keyring, &state, &crate::key::tests::owned_store()).is_ok());
+        // The take-over ended, and another install signs.
         state.managed_by = Some([9; 16]);
         assert_eq!(
             taking_over_key(&keyring, &state, &crate::key::tests::owned_store()).err(),
-            Some(SignerError::NotNamed { install: [9; 16] })
+            Some(Refusal::TakingOver.into())
         );
     }
 }

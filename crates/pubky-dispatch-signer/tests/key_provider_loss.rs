@@ -415,6 +415,29 @@ async fn test_key_provider_loss_signs_above_a_take_over_whose_state_does_not_rea
 }
 
 #[tokio::test]
+async fn test_key_provider_loss_over_a_take_over_that_ended() {
+    // The service lost its copy, which ended the take-over, and then died. The one-time key
+    // couldn't be deleted, so the records wait to be: the declaration replaces them.
+    let world = World::new();
+    let (app, handed, store) = stopped_take_over(&world, Some(unreachable("/apps"))).await;
+    world.dispatch.lose_identity();
+    let one_time = one_time_vault();
+    *one_time.failing_deletes.lock().unwrap() = true;
+    let env = world.env(store.clone());
+    let locked =
+        Signer::resume_take_over(env, world.key.public(), one_time, Arc::new(LockedVault)).await;
+    let locked = locked.unwrap_err();
+    assert!(matches!(locked, SignerError::HandoverKey(_)), "{locked:?}");
+
+    let (service, router) = picked_service(&world);
+    let mut signer = lost_with_key(&world, &store, &router, &[]).await.unwrap();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(doc.version(), handed.version() + 1);
+    assert!(doc.listed_cert(&app.keys.app_id_bytes()).is_some());
+    signs_at(&world, &service, &mut signer, 1).await;
+}
+
+#[tokio::test]
 async fn test_receiving_install_resumes_with_its_sealed_key_when_the_service_returns() {
     let world = World::new();
     let (mut old, _) = world.enrolled().await;

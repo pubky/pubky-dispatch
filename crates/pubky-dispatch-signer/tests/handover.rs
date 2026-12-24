@@ -24,8 +24,8 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     AbortOutcome, AddOutcome, Alert, CertChange, IdentityKeyring, IdentitySecret, KeyError,
-    ReceivingApp, Refusal, SecretVault, Signer, SignerEnv, SignerError, SignerStatus,
-    UserConfirmed, VaultError, new_handover_key,
+    ReceivingApp, RecordsDiscarded, Refusal, SecretVault, Signer, SignerEnv, SignerError,
+    SignerStatus, UserConfirmed, VaultError, new_handover_key,
 };
 use serde_json::json;
 
@@ -1501,8 +1501,8 @@ async fn test_abort_read_back_from_the_dispatch_has_won() {
 
 #[tokio::test]
 async fn test_take_over_409_with_its_own_later_version_has_won() {
-    // A `409` whose copy names this install at or past its delivery's version means the
-    // delivery won earlier, as after a resend of stale bytes: not a cancellation.
+    // A `409` whose copy names this install past its delivery's version means the delivery won
+    // earlier, as after a resend of stale bytes: not a cancellation.
     let world = World::new();
     let mut s = setup(&world).await;
     s.hand_over().await.unwrap();
@@ -1515,14 +1515,33 @@ async fn test_take_over_409_with_its_own_later_version_has_won() {
         .await
         .unwrap_err();
     let first = world.dispatch.identity_doc().unwrap();
+    let stale = |doc: &IdentityDoc| DispatchFault::Error {
+        path: "/identity".into(),
+        code: ErrorCode::StaleIdentity,
+        current: current(doc),
+    };
+    // Another document of this install at the delivery's own version isn't the delivery, and
+    // decides nothing.
+    let mut another = first.body().clone();
+    another.record_max_age = Some(60);
+    let another = IdentityDoc::sign(&world.key, another).unwrap();
+    world.dispatch.fail_next(stale(&another));
+    let (kept, one_time) = (snapshot(&world, &store), one_time_vault());
+    let env = world.env(store.clone());
+    let undecided =
+        Signer::resume_take_over(env, world.key.public(), one_time.clone(), vault.clone()).await;
+    let undecided = undecided.unwrap_err();
+    assert!(
+        matches!(undecided, SignerError::InvalidData(_)),
+        "{undecided:?}"
+    );
+    assert_eq!(snapshot(&world, &store), kept);
+    assert!(!one_time.is_empty() && !vault_holds(&vault));
+
     let mut later = first.body().clone();
     later.version += 1;
     let later = IdentityDoc::sign(&world.key, later).unwrap();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::StaleIdentity,
-        current: current(&later),
-    });
+    world.dispatch.fail_next(stale(&later));
     let new = resume_receiving(world.env(store), world.key.public(), vault.clone())
         .await
         .unwrap();
@@ -4229,6 +4248,220 @@ async fn test_take_over_that_ends_deletes_its_one_time_key() {
         assert_eq!(vault_holds(&vault), refusal.is_none(), "{end}");
         assert_eq!(holds_records(&store).await, refusal.is_none(), "{end}");
     }
+}
+
+/// Where the end of a take-over that check 3 refused, or that an abort cancelled, stops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EndStops {
+    /// The records couldn't say that it ended.
+    BeforeItIsKept,
+    /// They say so, and the one-time key couldn't be deleted.
+    BeforeTheKey,
+    /// The one-time key is deleted, and the records couldn't be.
+    BeforeTheRecords,
+}
+
+#[tokio::test]
+async fn test_take_over_that_ended_is_finished_after_a_stop() {
+    let refused = |refusal: Refusal| SignerError::Refused(refusal);
+    for cancelled in [false, true] {
+        for stop in [
+            EndStops::BeforeItIsKept,
+            EndStops::BeforeTheKey,
+            EndStops::BeforeTheRecords,
+        ] {
+            let label = format!("{stop:?}, cancelled {cancelled}");
+            let world = World::new();
+            let mut s = setup(&world).await;
+            s.hand_over().await.unwrap();
+            let store = FlakyStore::new(Arc::new(MemoryStore::new()));
+            let (vault, one_time) = (empty_vault(), one_time_vault());
+            let stopped_at = if cancelled { "/identity" } else { "/apps" };
+            world.dispatch.fail_next(DispatchFault::Unreachable {
+                path: stopped_at.into(),
+                after: 0,
+            });
+            let env = world.env(store.clone());
+            Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+                .await
+                .unwrap_err();
+            s.old.abort_hand_over(confirmed()).await.unwrap();
+            let end = if cancelled {
+                Refusal::TakeOverCancelled
+            } else {
+                Refusal::StaleHandOver
+            };
+            let resume = || {
+                let env = world.env(store.clone());
+                Signer::resume_take_over(env, world.key.public(), one_time.clone(), vault.clone())
+            };
+            let before = snapshot(&world, &store.inner);
+
+            let failure = match stop {
+                EndStops::BeforeItIsKept => {
+                    store.fail_after(Some(0));
+                    SignerError::Store(StoreError::Unavailable)
+                }
+                EndStops::BeforeTheKey => {
+                    *one_time.failing_deletes.lock().unwrap() = true;
+                    one_time_key_locked()
+                }
+                EndStops::BeforeTheRecords => {
+                    store.fail_after(Some(1));
+                    SignerError::Store(StoreError::Unavailable)
+                }
+            };
+            assert_eq!(resume().await.unwrap_err(), failure, "{label}");
+            store.fail_after(None);
+            *one_time.failing_deletes.lock().unwrap() = false;
+            let kept = snapshot(&world, &store.inner);
+            assert_eq!(kept == before, stop == EndStops::BeforeItIsKept, "{label}");
+            let key_deleted = stop == EndStops::BeforeTheRecords;
+            assert_eq!(one_time.is_empty(), key_deleted, "{label}");
+
+            // Any other start shows the take-over still, and changes and sends nothing.
+            let requests = world.transport.requests().len();
+            let mut opened = Signer::open(world.env(store.clone()), world.keyring())
+                .await
+                .unwrap();
+            assert_eq!(opened.status(), SignerStatus::TakingOver, "{label}");
+            let waits = refused(Refusal::TakingOver);
+            assert_eq!(opened.resume().await.unwrap_err(), waits, "{label}");
+            assert_eq!(opened.run_due().await.unwrap_err(), waits, "{label}");
+            let in_progress = refused(Refusal::FlowInProgress);
+            let change = opened.set_record_max_age(Some(60)).await;
+            assert_eq!(change.unwrap_err(), in_progress, "{label}");
+            let revoked = opened.revoke(s.app_id(), None, confirmed()).await;
+            assert_eq!(revoked.unwrap_err(), waits, "{label}");
+            let lost = opened
+                .declare_provider_loss("https://recovery.example", confirmed())
+                .await;
+            assert_eq!(lost.unwrap_err(), waits, "{label}");
+            assert_eq!(
+                opened.restore(confirmed()).await.unwrap_err(),
+                in_progress,
+                "{label}"
+            );
+            opened.close().await.unwrap();
+            let set_up = refused(Refusal::AlreadySetUp);
+            let new = Signer::restore_new(world.env(store.clone()), world.keyring(), confirmed());
+            assert_eq!(new.await.unwrap_err(), set_up, "{label}");
+            let survey =
+                Signer::survey_key_recovery_new(world.env(store.clone()), world.keyring()).await;
+            assert_eq!(survey.unwrap_err(), set_up, "{label}");
+            let discarded = RecordsDiscarded::shown_and_confirmed();
+            let env = world.env(store.clone());
+            let over = Signer::restore_over_unusable(env, world.keyring(), discarded).await;
+            assert_eq!(over.unwrap_err(), set_up, "{label}");
+            assert_eq!(world.transport.requests().len(), requests, "{label}");
+            assert_eq!(snapshot(&world, &store.inner), kept, "{label}");
+
+            // Its own call ends it, with the one-time key or without, and says why it ended.
+            // Only a take-over not known to have ended asks the Dispatch again.
+            assert_eq!(resume().await.unwrap_err(), refused(end), "{label}");
+            let asked = world.transport.requests().len() > requests;
+            assert_eq!(asked, stop == EndStops::BeforeItIsKept, "{label}");
+            assert!(one_time.is_empty(), "{label}");
+            assert!(!holds_records(&store.inner).await, "{label}");
+            assert!(!vault_holds(&vault), "{label}");
+            let nothing = refused(Refusal::NotSetUp);
+            assert_eq!(resume().await.unwrap_err(), nothing, "{label}");
+            s.old.set_record_max_age(Some(60)).await.unwrap();
+            world.assert_no_version_sent_twice();
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_take_over_that_ended_gives_way_to_a_new_request() {
+    // It ended, and its one-time key or its records couldn't be deleted. A new request replaces
+    // the key, and its hand-over the records, without the earlier end being finished first.
+    for key_deleted in [false, true] {
+        let world = World::new();
+        let mut s = setup(&world).await;
+        s.hand_over().await.unwrap();
+        let store = FlakyStore::new(Arc::new(MemoryStore::new()));
+        let (vault, one_time) = (empty_vault(), one_time_vault());
+        let start = || {
+            let env = world.env(store.clone());
+            Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+        };
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        });
+        start().await.unwrap_err();
+        s.old.abort_hand_over(confirmed()).await.unwrap();
+        *one_time.failing_deletes.lock().unwrap() = !key_deleted;
+        store.fail_after(key_deleted.then_some(1));
+        let env = world.env(store.clone());
+        Signer::resume_take_over(env, world.key.public(), one_time.clone(), vault.clone())
+            .await
+            .unwrap_err();
+        *one_time.failing_deletes.lock().unwrap() = false;
+        store.fail_after(None);
+        assert_eq!(one_time.is_empty(), key_deleted);
+        assert!(holds_records(&store.inner).await);
+
+        let again = asks_with(&s.target.keys, new_handover_key(one_time.as_ref()).unwrap());
+        s.old.hand_over_to(&again, confirmed()).await.unwrap();
+        let new = start().await.unwrap();
+        assert_eq!(new.status(), SignerStatus::Signing);
+        let first = new.identity_doc().unwrap().unwrap();
+        assert_eq!(first.version(), s.handed.version() + 3);
+        assert!(one_time.is_empty());
+        world.assert_no_version_sent_twice();
+    }
+}
+
+#[tokio::test]
+async fn test_take_over_never_signs_at_the_version_of_the_one_it_replaces() {
+    // The take-over signed its first delivery and couldn't send it. The old signer's records
+    // then go back to before the hand-over, and it hands the same version over again, to the
+    // key of a new request.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let old_records = snapshot(&world, &s.old_store);
+    s.hand_over().await.unwrap();
+    let (store, vault) = (Arc::new(MemoryStore::new()), empty_vault());
+    let one_time = one_time_vault();
+    let start = || {
+        let env = world.env(store.clone());
+        Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+    };
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    start().await.unwrap_err();
+    let sends = puts(&world, "/identity");
+    drop(s.old);
+    replace(&world, &s.old_store, &old_records);
+    let mut old = Signer::open(world.env(s.old_store.clone()), world.keyring())
+        .await
+        .unwrap();
+    let asked = new_handover_key(one_time.as_ref()).unwrap();
+    old.hand_over_to(&asks_with(&s.target.keys, asked), confirmed())
+        .await
+        .unwrap();
+
+    let kept = snapshot(&world, &store);
+    let stale = SignerError::Refused(Refusal::StaleHandOver);
+    assert_eq!(start().await.unwrap_err(), stale);
+    assert_eq!(snapshot(&world, &store), kept);
+    assert_eq!(one_time.public(), Some(asked));
+    assert_eq!(puts(&world, "/identity"), sends, "nothing signed or sent");
+
+    // The user calls it off, which signs a version above, and starts again.
+    old.abort_hand_over(confirmed()).await.unwrap();
+    let asked = new_handover_key(one_time.as_ref()).unwrap();
+    old.hand_over_to(&asks_with(&s.target.keys, asked), confirmed())
+        .await
+        .unwrap();
+    let new = start().await.unwrap();
+    let first = new.identity_doc().unwrap().unwrap();
+    assert_eq!(first.version(), s.handed.version() + 3);
+    world.assert_no_version_sent_twice();
 }
 
 /// The error of a vault that couldn't delete the one-time key.

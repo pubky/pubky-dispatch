@@ -3747,3 +3747,35 @@ async fn test_role_signs_over_a_take_over_whose_records_do_not_read() {
         assert_eq!(first.version(), case.handed.version() + 2, "{damaged}");
     }
 }
+
+#[tokio::test]
+async fn test_role_signs_over_a_take_over_that_ended() {
+    // An abort got ahead of the take-over, before its first delivery was signed or after, and
+    // the one-time key couldn't be deleted. Its records say that it ended, and only wait to be
+    // deleted: whoever holds the identity key signs over them as over any that hasn't won.
+    for reached in [Reached::Saved, Reached::Signed] {
+        let mut case = Stopped::at(reached).await;
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        case.old.abort_hand_over(confirmed).await.unwrap();
+        let aborted = case.old.identity_doc().unwrap().unwrap();
+        let one_time = one_time_vault();
+        *one_time.failing_deletes.lock().unwrap() = true;
+        let locked = case.resume(one_time).await.unwrap_err();
+        assert!(matches!(locked, SignerError::HandoverKey(_)), "{locked:?}");
+
+        let label = format!("{reached:?}");
+        let records = snapshot(&case.world, &case.store);
+        let own = Call::Own(case.install).on(&case.world, &case.store).await;
+        assert_eq!(
+            own.unwrap_err(),
+            not_named(case.old.install_id()),
+            "{label}"
+        );
+        assert_eq!(snapshot(&case.world, &case.store), records, "{label}");
+        let restored = case.signs_with(Call::TakeOver, &label).await;
+        assert!(!restored.records_replaced, "{label}");
+        assert_eq!(restored.signer.alerts(), [], "{label}");
+        let first = case.world.sent_docs().into_iter().rev().nth(1).unwrap();
+        assert_eq!(first.version(), aborted.version() + 1, "{label}");
+    }
+}

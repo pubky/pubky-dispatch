@@ -489,9 +489,14 @@ impl SignerEnvironment {
     ///
     /// `hand_over_key_vault` is the one [`new_hand_over_key`] filled for the request the
     /// current signer was shown. The key is deleted from it once the identity secret is in
-    /// `vault`, and when the take-over is refused or cancelled as below. Its failures answer
-    /// [`SignerFfiError::HandOverKey`], with nothing sent: `Missing` for an empty vault, as on
-    /// a device restored from a backup, where the user starts again with a new request.
+    /// `vault`, and when the take-over is refused or cancelled as below. An empty one, as on a
+    /// device restored from a backup, answers [`SignerFfiError::HandOverKey`] with `Missing`,
+    /// and nothing is sent: the user starts again with a new request. A failure of the vault
+    /// itself, as while the device is locked, answers it with `Vault`: before anything is sent
+    /// when the key can't be read, but also when it can't be deleted, once the take-over has
+    /// won, or was refused or cancelled. Once the vault works, the host calls
+    /// [`SignerEnvironment::resume_take_over`], or this again where that answers
+    /// `RefusalKind::NotSetUp`.
     ///
     /// `app_keys_vault` holds the app's keys: [`APP_KEYS_BYTES`] bytes, its signing seed then
     /// its bundle secret. The bindings only read it, on the call's own thread once the call
@@ -507,13 +512,16 @@ impl SignerEnvironment {
     /// sealed to an earlier request's key does,
     /// `RefusalKind::WrittenByLaterVersion` for one a later version of the signer sealed,
     /// `RefusalKind::StaleHandOver` when the Dispatch or the Homeserver moved past the
-    /// version handed over, and `RefusalKind::TakeOverCancelled` when the delivery lost.
+    /// version handed over, or when that version isn't past what a take-over this one would
+    /// replace signed, which changes nothing, and `RefusalKind::TakeOverCancelled` when the
+    /// delivery lost.
     /// The take-over is kept in the store only once the hand-over was fetched and passed
     /// checks 1 and 2: a failure before then, such as a Dispatch that didn't answer the fetch,
     /// keeps nothing, and the host calls this again, while
     /// [`SignerEnvironment::resume_take_over`] answers `RefusalKind::NotSetUp`. Once it is
     /// kept, `StaleHandOver` and `TakeOverCancelled` end it: the one-time key, the take-over
-    /// and its records are deleted, and a resume answers `NotSetUp` too. The attempt is over
+    /// and its records are deleted, and a resume answers `NotSetUp` too, or the same refusal
+    /// where a failure cut the deletion short, which that resume finishes. The attempt is over
     /// then, and if the user still wants the identity here, this install asks again, with a
     /// new key and a new request. Any other failure after the take-over is kept leaves it in the
     /// store, and `resume_take_over` goes on with it. A signer call, as `open_signer` is.
