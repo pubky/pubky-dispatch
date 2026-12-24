@@ -562,7 +562,7 @@ impl Inner {
         // And judged again with the entry in.
         self.judge_lagging();
         let answer = json!({
-            "entry_id": Self::entry_id(seq),
+            "entry_id": self.entry_id(seq),
             "accepted_at": rfc3339(accepted_at),
             "directory_version": self.directory_version,
             "known_version": if sender.is_some() { self.known(&identity) } else { Value::Null },
