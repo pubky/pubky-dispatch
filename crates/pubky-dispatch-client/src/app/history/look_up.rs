@@ -115,19 +115,16 @@ impl App {
     /// each record, from the device alone. Then read them ([`LookUp::read`]), and give what came
     /// of it to [`App::finish_look_up`].
     ///
-    /// **After a read by key** that found the record gone, the history record the app holds may be
-    /// from before the move, and this call doesn't read it. Read it by its key first, with
-    /// [`App::read_record_fresh`]. Go on at [`RecordRead::Fresh`], and at
-    /// [`KeptReason::NotFound`] where the app holds none. After anything else the record can't be
-    /// told. An app that has read the feed on to its head since needs no such read.
-    ///
-    /// [`RecordRead::Fresh`]: super::super::RecordRead::Fresh
-    /// [`KeptReason::NotFound`]: super::super::KeptReason::NotFound
+    /// **After a read by key** that found the record gone ahead of the feed, the history record the
+    /// app holds may be from before the move, so the record can't be told. This call reads
+    /// nothing: read the history record by its key first, with [`App::read_record_fresh`], or the
+    /// feed on ([`App::receive`]).
     ///
     /// # Errors
     ///
     /// As [`App::moved`].
     pub async fn look_up(&self, wanted: &[Wanted]) -> Result<LookUp, AppError> {
+        self.require_loaded()?;
         let view = self.history_view();
         let mut index = Judge::new(&view);
         let mut seen = BTreeSet::new();
@@ -153,13 +150,14 @@ impl App {
     }
 
     /// What the files say of each wanted record, in the order they were asked for. An index that
-    /// changed since [`App::look_up`] turns a record it didn't list into [`Found::CantTell`]:
+    /// changed since [`App::look_up`] turns a record that isn't in them into [`Found::CantTell`]:
     /// look it up again.
     ///
     /// # Errors
     ///
     /// As [`App::moved`].
     pub async fn finish_look_up(&self, read: LookUpRead) -> Result<Vec<Found>, AppError> {
+        self.require_loaded()?;
         let LookUpRead { look_up, files } = read;
         let view = self.history_view();
         let mut index = Judge::new(&view);
@@ -174,7 +172,7 @@ impl App {
         let mut found = Vec::with_capacity(look_up.wanted.len());
         for (wanted, judged) in look_up.wanted {
             let place = self.place_of(&wanted.collection, &wanted.policy)?;
-            found.push(match (judged.moved, place) {
+            let said = match (&judged.moved, &place) {
                 (Moved::Listed(names), Some(place)) => {
                     let files: Option<Vec<&HistoryFile>> = names
                         .iter()
@@ -186,15 +184,19 @@ impl App {
                         None => Found::CantTell,
                     }
                 }
-                (moved, place) => {
-                    let now = index.judge(place.as_ref(), &wanted.key, wanted.dated_ms)?;
-                    match moved {
-                        Moved::NoHistory if now.moved == moved => Found::NoHistory,
-                        Moved::NotListed if now.moved == moved => Found::NotListed,
-                        _ => Found::CantTell,
-                    }
+                (Moved::NoHistory, _) => Found::NoHistory,
+                (Moved::NotListed, _) => Found::NotListed,
+                _ => Found::CantTell,
+            };
+            // That it is in no file has to hold now too: it may have moved while the files were
+            // read.
+            let stands = match said {
+                Found::Values(_) | Found::CantTell => true,
+                Found::NoHistory | Found::NotListed => {
+                    index.judge(place.as_ref(), &wanted.key, wanted.dated_ms)? == judged
                 }
-            });
+            };
+            found.push(if stands { said } else { Found::CantTell });
         }
         Ok(found)
     }

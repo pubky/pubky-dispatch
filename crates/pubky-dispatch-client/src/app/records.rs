@@ -925,6 +925,23 @@ impl HeldRecord {
         }
     }
 
+    /// Which write the next one goes over ([`HeldRecord::base_write`]).
+    pub(super) fn base_application(&self) -> ApplicationRef {
+        self.base_write().1
+    }
+
+    /// Where the app saw the record as it holds it.
+    pub(super) fn observed(&self) -> FeedPosition {
+        self.observed
+    }
+
+    /// Where the app saw that the Dispatch holds the record no more: its delete, or an answer
+    /// without it. `None` while it holds the record as far as the app knows.
+    pub(super) fn gone_at(&self) -> Option<FeedPosition> {
+        let (_, _, deleted) = self.base_write();
+        (self.gone || deleted).then_some(self.observed)
+    }
+
     /// Reconcile the next write's base with a covering observation (Dispatch spec 10.3).
     /// The held operation, its content and the protocol's seen mark stay separate.
     fn reconcile_base(&mut self, at: FeedPosition, current: Option<(FollowedWrite, Option<u64>)>) {
@@ -3052,15 +3069,28 @@ impl App {
         Ok(())
     }
 
-    /// The collections of protocol `name` the app's certificate reads.
+    /// The collections of protocol `name` the app's certificate reads, in the order to list
+    /// them.
     fn readable_collections(&self, name: &str) -> Vec<Collection> {
-        self.protocols
+        let collections = self
+            .protocols
             .get(name)
             .map(|protocol| protocol.collections())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.to_list(collections)
+    }
+
+    /// Those of `collections` the app's certificate reads, the history records last: one listed
+    /// before the records of its history could be from before a move that took a record out of
+    /// their listing (Dispatch spec 10.4).
+    fn to_list(&self, collections: Vec<Collection>) -> Vec<Collection> {
+        let histories = self.protocols.history_collections();
+        let mut readable: Vec<_> = collections
             .into_iter()
             .filter(|c| c.readable_by(&self.state.cert))
-            .collect()
+            .collect();
+        readable.sort_by_key(|c| histories.contains(&c.name));
+        readable
     }
 
     /// The calls kept for protocols (`owed/`), in feed order, each with the protocols it
@@ -3116,10 +3146,7 @@ impl App {
         );
         let registered = self.protocols.collections();
         let has_collections = !registered.is_empty();
-        let collections: Vec<Collection> = registered
-            .into_iter()
-            .filter(|c| c.readable_by(&self.state.cert))
-            .collect();
+        let collections = self.to_list(registered);
         let before = *pages;
         for collection in &collections {
             let id = collection.id(&self.state.meta.identity, &self.state.naming);

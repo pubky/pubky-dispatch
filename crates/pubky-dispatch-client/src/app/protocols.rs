@@ -22,6 +22,7 @@
 //! app qualifies every write where it enters, so one protocol's writes, a
 //! `DeletePrefix` of everything included, never reach another's state.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pubky_dispatch_core::ident::Policy;
@@ -371,6 +372,15 @@ impl ProtocolSet {
     pub(crate) fn history_of(&self, collection: &str, policy: &Policy) -> Option<super::History> {
         self.of_collection(collection)
             .and_then(|r| r.protocol.history_of(collection, policy))
+    }
+
+    /// The names of the collections that hold history records.
+    pub(crate) fn history_collections(&self) -> BTreeSet<String> {
+        self.collections()
+            .iter()
+            .filter_map(|c| self.history_of(&c.name, &c.policy))
+            .map(|history| history.record.collection.name)
+            .collect()
     }
 
     /// Refuse a local delete in a collection whose protocol forbids it, or whose records leave

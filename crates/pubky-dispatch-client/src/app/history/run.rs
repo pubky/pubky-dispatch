@@ -16,10 +16,12 @@ use pubky_dispatch_core::history::{
 };
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ident::Policy;
-use pubky_dispatch_core::ops::RecordVersion;
+use pubky_dispatch_core::ops::{OpKind, RecordVersion, SignedOp};
 use pubky_dispatch_core::scopes::split;
+use pubky_dispatch_core::sealed::RecordValue;
+use pubky_dispatch_core::shared::ApplicationRef;
 
-use super::super::records::{Collection, refuse_unmarkable};
+use super::super::records::{Collection, PolicyFamily, RecordAnswer, refuse_unmarkable};
 use super::super::{App, AppError, SharedRecord, WriteBase};
 use super::index::{KeptIndex, Standing, pointer, standing};
 use super::look_up::{FileRead, READS_AT_ONCE, read_all};
@@ -53,6 +55,8 @@ struct At {
     listed: Option<BTreeSet<[u8; 32]>>,
     /// Whether it listed them again.
     listed_again: bool,
+    /// The write of the history record the app doesn't take, once read, with the root it names.
+    refused: Option<(ApplicationRef, Option<[u8; 32]>)>,
     /// The history files whose records were compared with the copies.
     compared: BTreeSet<[u8; 32]>,
 }
@@ -108,10 +112,14 @@ enum Work {
     Write(Box<NewIndex>),
 }
 
+/// The history record as the app holds it, with the write that the next one goes over, `None`
+/// where it holds none.
+type HistoryBase = Option<(SharedRecord, ApplicationRef)>;
+
 /// An index this app writes, sealed: its new pages, then its root.
 struct NewIndex {
-    /// The version of the history record it goes over, `None` where there is none yet.
-    base: Option<RecordVersion>,
+    /// What the app held of the history record when it made the index.
+    base: HistoryBase,
     pages: Vec<(Stored, IndexPage)>,
     root: (Stored, IndexRoot),
 }
@@ -196,13 +204,15 @@ async fn write(
             .put(identity, path.clone(), file.bytes.clone())
             .await?;
     }
-    let paths = files.iter().map(|(path, _)| path.clone()).collect();
-    let back = read_all(homeserver, identity, paths).await;
-    for ((_, file), back) in files.iter().zip(back) {
-        if back?.as_ref() != Some(&file.bytes) {
-            return Err(TransportError::Other(
-                "the Homeserver gives back other bytes than were written".into(),
-            ));
+    for part in files.chunks(READS_AT_ONCE) {
+        let paths = part.iter().map(|(path, _)| path.clone()).collect();
+        let back = read_all(homeserver, identity, paths).await;
+        for ((_, file), back) in part.iter().zip(back) {
+            if back?.as_ref() != Some(&file.bytes) {
+                return Err(TransportError::Other(
+                    "the Homeserver gives back other bytes than were written".into(),
+                ));
+            }
         }
     }
     current(homeserver, identity).await?;
@@ -335,8 +345,10 @@ impl App {
         }
     }
 
-    /// The histories this app reads: those of its collections, each sub-scope of a family that
-    /// a certificate of an own app names included, and those of the copies it holds.
+    /// The histories this app reads: those of its collections, with each sub-scope of a family
+    /// that a certificate of an own app or a record it holds names. After a provider loss a
+    /// history of a sub-scope may have no record any more, so there the records that belong to it
+    /// count too.
     async fn history_places(&self) -> Result<VecDeque<Place>, AppError> {
         let scopes: BTreeSet<String> = self
             .own_certs()
@@ -345,6 +357,8 @@ impl App {
             .chain([&self.state.cert])
             .flat_map(|cert| cert.scopes().iter().cloned())
             .collect();
+        let histories = self.protocols.history_collections();
+        let lost = self.state.own_doc.body().recovery_from.is_some();
         let mut members = Vec::new();
         for collection in self.protocols.collections() {
             for scope in &scopes {
@@ -353,6 +367,13 @@ impl App {
                     && let Ok(member) = collection.sub_scope(sub)
                 {
                     members.push(member);
+                }
+            }
+            if collection.family == PolicyFamily::SubScopes
+                && (lost || histories.contains(&collection.name))
+            {
+                for record in self.records_of(&collection.name).await? {
+                    members.push(Collection::new(&collection.name, record.policy));
                 }
             }
             for record in self.records_needing_care(&collection.name).await? {
@@ -443,13 +464,21 @@ impl App {
         let Some(listed) = &at.listed else {
             return Ok(Step::Task(Work::List));
         };
-        let record = self.shared_record(&place.key).await?;
-        let over = record.as_ref().map(|record| record.version);
-        let named = record.as_ref().and_then(pointer);
+        // This app writes over the history record, so the roots it names count however far the
+        // app goes by it: no listing may show them.
         let mut roots = listed.clone();
-        roots.extend(named.as_ref().map(|pointer| pointer.index));
+        let over = self.history_base(place).await?;
+        if let Some((record, current)) = &over {
+            roots.extend(pointer(record).map(|pointer| pointer.index));
+            if record.flagged || record.not_taken {
+                let Some(refused) = self.refused_root(place, *current, at).await? else {
+                    return Ok(Step::Done);
+                };
+                roots.extend(refused);
+            }
+        }
         if roots.is_empty() {
-            if record.is_none()
+            if over.is_none()
                 && let Some(lost) = self.state.own_doc.body().recovery_from
             {
                 self.keep_no_root(place, lost).await?;
@@ -459,53 +488,89 @@ impl App {
         }
         // An app that may not write the history record waits until another one joined them.
         let policy = &place.target.collection.policy;
-        if !policy.allows_write(over.unwrap_or(RecordVersion::NONE), false, &self.state.cert) {
+        let version = over
+            .as_ref()
+            .map_or(RecordVersion::NONE, |(record, _)| record.version);
+        if !policy.allows_write(version, false, &self.state.cert) {
             return Ok(Step::Done);
         }
         if let Some(work) = self.unread(place, &roots, at)? {
             return Ok(Step::Task(work));
         }
-        // In the order of their names.
+        // The device keeps the pages of all of them, each once, so they name every file there is.
         let kept = self.kept_pages(place)?;
-        let mut indexes = Vec::with_capacity(roots.len());
+        let mut lost_before = self.kept_lost_before(place)?;
         for name in &roots {
             let Some(root) = at.roots.get(name) else {
                 return Ok(Step::Done);
             };
-            let pages: Option<Vec<IndexPage>> = root
-                .pages()
-                .iter()
-                .map(|page| kept.get(page).cloned())
-                .collect();
-            let Some(pages) = pages else {
+            if !root.pages().iter().all(|page| kept.contains_key(page)) {
                 return Ok(Step::Done);
-            };
-            indexes.push((*name, Index::new(root.clone(), pages)?));
+            }
+            lost_before = lost_before.max(root.lost_before());
         }
-        let files = indexes
-            .iter()
-            .flat_map(|(_, index)| index.files())
-            .chain(kept.values().flat_map(IndexPage::files));
-        let lost_before = indexes.iter().map(|(_, index)| index.root().lost_before());
-        let lost_before = lost_before.max().flatten();
-        let Some((first, base)) = indexes.first() else {
+        let Some((first, root)) = roots.first().and_then(|name| at.roots.get_key_value(name))
+        else {
             return Ok(Step::Done);
         };
-        match self.new_index(place, over, Some(base), files, lost_before)? {
+        let pages = root.pages().iter().filter_map(|page| kept.get(page));
+        let base = Index::new(root.clone(), pages.cloned().collect())?;
+        let files = kept.values().flat_map(IndexPage::files);
+        match self.new_index(place, over.clone(), Some(&base), files, lost_before)? {
             Some(new) => Ok(Step::Task(Work::Write(Box::new(new)))),
-            None => {
-                let (first, root) = (*first, base.root().clone());
-                self.name_index(place, over, first, &root).await
-            }
+            None => self.name_index(place, over, *first, root).await,
         }
     }
 
-    /// The index of `index` and `files`, sealed, for a history record written over `base`; `None`
+    /// The history record of `place` as the app holds it.
+    async fn history_base(&self, place: &Place) -> Result<HistoryBase, AppError> {
+        let current = self.held_record(&place.key).await?;
+        let current = current.map(|held| held.base_application());
+        Ok(self.shared_record(&place.key).await?.zip(current))
+    }
+
+    /// The root that `current` names, the Dispatch's write of the history record that this app
+    /// doesn't take: `Some(None)` where its value says none. `None` where the app can't read it
+    /// now, or not at all, for its later version or a key the app lacks: nothing goes over it.
+    async fn refused_root(
+        &mut self,
+        place: &Place,
+        current: ApplicationRef,
+        at: &mut At,
+    ) -> Result<Option<Option<[u8; 32]>>, AppError> {
+        if let Some((_, root)) = at.refused.filter(|(write, _)| *write == current) {
+            return Ok(Some(root));
+        }
+        let RecordAnswer::View(answer) = self.record_answer(&place.key, [None, None]).await? else {
+            return Ok(None);
+        };
+        let mut root = None;
+        if let Ok(op) = SignedOp::peek(&answer.view.op)
+            && let OpKind::RecordPut(put) = &op.body().kind
+        {
+            let (sealed, keys) = (&put.value_sealed, &self.state.scope_keys);
+            if keys.get(sealed.data_epoch, &sealed.scope).is_none() {
+                return Ok(None);
+            }
+            let value = sealed.open_with(keys, &self.state.meta.identity, &place.key);
+            if let Ok(RecordValue::Json(json)) = value {
+                root = match HistoryPointer::read(&json) {
+                    Ok(pointer) => Some(pointer.index),
+                    Err(Error::LaterVersion(_)) => return Ok(None),
+                    Err(_) => None,
+                };
+            }
+        }
+        at.refused = Some((current, root));
+        Ok(Some(root))
+    }
+
+    /// The index of `index` and `files`, sealed, for a history record written over `base`. `None`
     /// when `index` names them all and has `lost_before` ([`Index::with_files`]).
     fn new_index<'a>(
         &self,
         place: &Place,
-        base: Option<RecordVersion>,
+        base: HistoryBase,
         index: Option<&Index>,
         files: impl IntoIterator<Item = &'a ListedFile>,
         lost_before: Option<u64>,
@@ -543,21 +608,20 @@ impl App {
     }
 
     /// Write the history record so that it names `root`, whose files are all at the Homeserver
-    /// and whose pages the device keeps. Where another app wrote the record since `base`, nothing
-    /// changes, and the run goes on from what that app wrote: its index may name files that this
-    /// one doesn't.
+    /// and whose pages the device keeps. Where the app holds the record otherwise than as `base`,
+    /// or another app wrote it meanwhile, nothing changes, and the run goes on from there: that
+    /// write's index may name files that this one doesn't.
     async fn name_index(
         &mut self,
         place: &Place,
-        base: Option<RecordVersion>,
+        base: HistoryBase,
         name: [u8; 32],
         root: &IndexRoot,
     ) -> Result<Step, AppError> {
-        let held = self.shared_record(&place.key).await?;
-        if held.as_ref().map(|record| record.version) != base {
+        if self.history_base(place).await? != base {
             return Ok(Step::Again);
         }
-        let value = match held.as_ref().and_then(pointer) {
+        let value = match base.as_ref().and_then(|(record, _)| pointer(record)) {
             Some(pointer) => pointer.with_index(name),
             None => HistoryPointer::new(name),
         };
@@ -569,17 +633,25 @@ impl App {
                 self.keep_root(place, name, root).await?;
                 Ok(Step::Again)
             }
-            Err(error) if error.code() == Some(ErrorCode::Conflict) => self.read_again(place).await,
+            // The refused write read the record again already.
+            Err(error) if error.code() == Some(ErrorCode::Conflict) => {
+                self.changed_since(place, &base).await
+            }
             Err(error) => Err(error),
         }
     }
 
+    /// Go on from the history record as the app holds it, where that is another than `before`.
+    async fn changed_since(&self, place: &Place, before: &HistoryBase) -> Result<Step, AppError> {
+        let changed = self.history_base(place).await? != *before;
+        Ok(if changed { Step::Again } else { Step::Done })
+    }
+
     /// Read the history record from the Dispatch: whether there is another one to go on from.
     async fn read_again(&mut self, place: &Place) -> Result<Step, AppError> {
-        let before = self.shared_record(&place.key).await?;
-        let now = self.read_record(&place.target).await?;
-        let changed = now.map(|record| record.version) != before.map(|record| record.version);
-        Ok(if changed { Step::Again } else { Step::Done })
+        let before = self.history_base(place).await?;
+        self.read_record(&place.target).await?;
+        self.changed_since(place, &before).await
     }
 
     /// Read the history files of the copies kept over a delete.
@@ -638,10 +710,11 @@ impl App {
     ) -> Result<(), AppError> {
         let HistoryAnswer { place, outcome } = answer;
         match outcome {
-            // A name that isn't a hash is no file of an index.
-            Outcome::Listed(names) => {
-                run.at.listed = Some(names.iter().filter_map(|n| unb64_array(n).ok()).collect());
-            }
+            // A name that doesn't read may stand for a root, so the listing says nothing.
+            Outcome::Listed(names) => match names.iter().map(|name| unb64_array(name)).collect() {
+                Ok(names) => run.at.listed = Some(names),
+                Err(_) => run.leave(),
+            },
             Outcome::Read(kind, files) => {
                 let mut opened = Vec::with_capacity(files.len());
                 let mut failed = None;
