@@ -1221,6 +1221,11 @@ async fn test_queued_messages_lists_the_outbox_and_a_kept_batch_with_their_holds
             .collect::<Vec<_>>(),
         [None, None, Some(batch_id)]
     );
+    // Each is told the same alone.
+    for told in &listed {
+        let one = wallet.queued_message("sample", &told.msg_id).await.unwrap();
+        assert_eq!(one.as_ref(), Some(told));
+    }
     // The flush sends the kept batch again first, which queues its message, then tries
     // every message not held: those the listing said.
     let report = wallet.flush_outbox().await.unwrap();

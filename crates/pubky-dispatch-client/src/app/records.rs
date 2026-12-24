@@ -176,6 +176,19 @@ pub(crate) fn owe_listing(tx: &mut Tx, names: &[String]) -> Result<(), AppError>
     put_list_due(tx, &due)
 }
 
+/// [`owe_listing`], still covering the upload an earlier listing owed has to cover.
+pub(crate) async fn owe_listing_again(
+    reader: &super::state::Reader,
+    tx: &mut Tx,
+    names: &[String],
+) -> Result<(), AppError> {
+    let due = ListDue {
+        to: names.iter().map(|name| (name.clone(), None)).collect(),
+        upload: list_due_in(reader, tx).await?.upload,
+    };
+    put_list_due(tx, &due)
+}
+
 /// Keep the listings owed as `due` names them, in `tx`, each from its beginning
 /// ([`owe_listing`]).
 pub(crate) fn put_list_due(tx: &mut Tx, due: &ListDue) -> Result<(), AppError> {
@@ -252,6 +265,10 @@ pub(crate) struct ListProgress {
     done: Vec<String>,
     /// The collection being listed, and the last key of its last page taken.
     at: Option<(String, String)>,
+    /// The lowest `seq` any page taken was read at, `None` before the first: the listing
+    /// misses nothing written up to there.
+    #[serde(deserialize_with = "Option::deserialize")]
+    since: Option<u64>,
 }
 
 impl ListProgress {
@@ -263,6 +280,7 @@ impl ListProgress {
                 generation,
                 done: Vec::new(),
                 at: None,
+                since: None,
             })
     }
 
@@ -277,9 +295,10 @@ impl ListProgress {
         }
     }
 
-    /// A page of the collection `id` was taken; `next` is where the listing goes on, `None`
-    /// at the collection's end.
-    fn reached(&mut self, id: &[u8; 32], next: Option<&[u8; 32]>) {
+    /// A page of the collection `id`, read at `seq`, was taken; `next` is where the listing
+    /// goes on, `None` at the collection's end.
+    fn reached(&mut self, id: &[u8; 32], next: Option<&[u8; 32]>, seq: u64) {
+        self.since = Some(self.since.map_or(seq, |since| since.min(seq)));
         let id = b64(id);
         match next {
             Some(next) => self.at = Some((id, b64(next))),
@@ -348,8 +367,9 @@ fn listing_scope(
 pub(super) enum RecordAnswer {
     /// The record's view, with what it is current at.
     View(Box<ObservedView>),
-    /// A hosted `404` covering the observations at this key.
-    Absent,
+    /// A hosted `404` covering the observations at this key, with the position of its signed
+    /// head, checked as a view's is.
+    Absent(FeedPosition),
     /// The answer does not cover the applicable record or upload observation.
     Inconclusive,
     /// `404` with `current: { "hosted": false }`: the Dispatch doesn't host the identity
@@ -367,8 +387,9 @@ type CurrentRead = (RecordVersion, ApplicationRef, FeedPosition);
 pub(crate) enum Fetched {
     /// The Dispatch's view, and what reading its write came to.
     Read(WriteRead),
-    /// `404` at an account the Dispatch hosts: it holds no record at the key.
-    Absent,
+    /// `404` at an account the Dispatch hosts: it holds no record at the key, as of the
+    /// answer's signed head.
+    Absent(FeedPosition),
     /// The signed `404` saying the Dispatch doesn't host the identity: the service reads as
     /// unreachable, and the record isn't absent (Dispatch spec 10.3.1 "Absence", 12.7 step 5).
     NotHosted(Box<ClientError>),
@@ -1992,10 +2013,12 @@ impl App {
         let uploads = self.record_uploads(key, collection).await?;
         let record = match Box::pin(self.record_answer(key, uploads)).await? {
             RecordAnswer::View(record) => record,
-            RecordAnswer::Absent if self.state.cert.holds_scope(&collection.policy.read_scope) => {
-                return Ok((Fetched::Absent, None));
+            RecordAnswer::Absent(head)
+                if self.state.cert.holds_scope(&collection.policy.read_scope) =>
+            {
+                return Ok((Fetched::Absent(head), None));
             }
-            RecordAnswer::Absent | RecordAnswer::Inconclusive => {
+            RecordAnswer::Absent(_) | RecordAnswer::Inconclusive => {
                 return Ok((Fetched::Read(WriteRead::Unordered), None));
             }
             // It doesn't host the identity: that says nothing of the record, and the
@@ -2059,12 +2082,14 @@ impl App {
         Ok(self.read_record_fresh_with_head(target).await?.0)
     }
 
-    /// [`Self::read_record_fresh`], with the position of the signed head a
-    /// [`RecordRead::Fresh`] read was verified at (Dispatch wire 6.7, 7.4.9): its
-    /// `generation` and `seq`. An app compares the positions of two reads with
-    /// [`Self::received_order`] (Dispatch spec 8.3) to tell whether one reflects an earlier
-    /// state than the other, and reads again. `None` with [`RecordRead::Kept`]: no answer
-    /// read now confirmed the copy, so no head dates it.
+    /// [`Self::read_record_fresh`], with the position of the signed head the answer was
+    /// verified at (Dispatch wire 6.7, 7.4.9): its `generation` and `seq`. It is given with
+    /// [`RecordRead::Fresh`], and with [`RecordRead::Kept`] for [`KeptReason::NotFound`]: the
+    /// Dispatch held no record at the key as of that head, whether or not the app keeps a
+    /// copy. An app compares the positions of two reads with [`Self::received_order`]
+    /// (Dispatch spec 8.3) to tell whether one reflects an earlier state than the other, and
+    /// reads again. `None` with every other [`KeptReason`]: no answer read now confirmed the
+    /// copy or the record's absence, so no head dates it.
     ///
     /// # Errors
     ///
@@ -2077,6 +2102,7 @@ impl App {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             let key = self.record_key(target)?;
+            let mut absent_at = None;
             let reason = match Box::pin(self.fetch_record_application(
                 &key,
                 &target.collection,
@@ -2109,7 +2135,10 @@ impl App {
                     ),
                     _,
                 )) => KeptReason::Refused,
-                Ok((Fetched::Absent, _)) => KeptReason::NotFound,
+                Ok((Fetched::Absent(head), _)) => {
+                    absent_at = Some(head);
+                    KeptReason::NotFound
+                }
                 // A Dispatch that doesn't host the identity says nothing of the record: it
                 // reads as unreachable (Dispatch spec 10.3.1 "Absence", 12.7 step 5).
                 Ok((Fetched::NotHosted(error), _)) => {
@@ -2128,7 +2157,7 @@ impl App {
             let record = self
                 .shared_record_for(&key, Some(&target.natural_key))
                 .await?;
-            Ok((RecordRead::Kept { record, reason }, None))
+            Ok((RecordRead::Kept { record, reason }, absent_at))
         })
         .await
     }
@@ -2197,7 +2226,7 @@ impl App {
         let uploads = self.record_uploads(key, collection).await?;
         match Box::pin(self.record_answer(key, uploads)).await? {
             RecordAnswer::View(record) => Ok(Some(record)),
-            RecordAnswer::Absent | RecordAnswer::Inconclusive => Ok(None),
+            RecordAnswer::Absent(_) | RecordAnswer::Inconclusive => Ok(None),
             RecordAnswer::NotHosted(error) => Err(AppError::Dispatch(*error)),
         }
     }
@@ -2375,15 +2404,17 @@ impl App {
             self.commit(tx).await?;
         }
         Ok(if current {
-            RecordAnswer::Absent
+            RecordAnswer::Absent(position(head.generation, head.seq))
         } else {
             RecordAnswer::Inconclusive
         })
     }
 
-    /// Keep the newest observed head before a key read takes effect. A listing can
-    /// learn it in memory before a local read interrupts its first commit. Only a tip
-    /// already saved by an earlier observation can confirm an inbox-only advance.
+    /// Keep the observed head before a key read takes effect: the newest one, and one before
+    /// it that the stubs haven't reached, so that a fork it shows is still found after a
+    /// restart (Dispatch wire 6.7). A listing can learn the newest in memory before a local
+    /// read interrupts its first commit. Only a tip already saved by an earlier observation
+    /// can confirm an inbox-only advance.
     async fn keep_record_tip(&mut self, head: SignedHead) -> Result<bool, AppError> {
         let Some(chain) = &self.state.chain else {
             return Ok(false);
@@ -2399,7 +2430,9 @@ impl App {
             if saved.last_seq > tip.seq {
                 return Ok(false);
             }
-            if let Some(value) = saved.newest {
+            let kept =
+                head.seq <= chain.verified_seq() || saved.pending_heads.contains(&head.to_value());
+            if let Some(value) = saved.newest.filter(|_| kept) {
                 let prior = SignedHead::from_value(&value)
                     .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
                 if prior == tip {
@@ -2694,7 +2727,7 @@ impl App {
                     &mut checkpoint,
                 )?;
             }
-            progress.reached(&scope, next.as_ref());
+            progress.reached(&scope, next.as_ref(), page.seq);
             checkpoint.put(progress_key, progress)?;
             self.append_listing_writes(&mut tx, checkpoint).await?;
             if !tx.is_empty() {
@@ -2708,9 +2741,10 @@ impl App {
     }
 
     /// Whether a listing of the collections is owed (`list_due`): from joining or a restore,
-    /// a certificate taken that reads a collection the one before didn't, a `missed` item, or
-    /// an `upload` transition past [`super::MAX_RECORD_MARKS`], until a listing has run
-    /// (Dispatch spec 8.2, 8.3, 12.1 step 3). While it is true, the app's copy of the shared
+    /// a certificate taken that reads a collection the one before didn't, a `missed` item, a
+    /// gap in the chain before a checkpoint, or an `upload` transition past
+    /// [`super::MAX_RECORD_MARKS`], until a listing has run (Dispatch spec 8.2, 8.3, 12.1
+    /// step 3). While it is true, the app's copy of the shared
     /// records may lack records the Dispatch holds: a record's absence from the copy decides
     /// nothing. Read-only; the app makes the listing itself, at its next read.
     ///
@@ -2749,8 +2783,8 @@ impl App {
     }
 
     /// List the collections when a listing is owed: after joining, a restore, a `missed`
-    /// item, and a certificate taken that reads a collection the one before didn't (Dispatch
-    /// spec 8.2, 8.3).
+    /// item, a gap in the chain before a checkpoint, and a certificate taken that reads a
+    /// collection the one before didn't (Dispatch spec 8.2, 8.3).
     ///
     /// A listing waits while the certificate lacks the key, at the current data epoch, of
     /// a read scope of a collection it lists, such as after a renewal that adds one: listed
@@ -2887,14 +2921,28 @@ impl App {
             }
         }
         // One owed outside the feed that waits for a key while the read goes on for the
-        // others takes its protocol's own position as its place: that protocol stays there,
-        // told nothing further, until the listing is made.
+        // others takes its protocol's own position as its place, or that of a deny list gap
+        // owed before it in the same sequence, which waits for the listing: that protocol
+        // stays there, told nothing further, until the listing is made. The gap a provider
+        // loss leaves lies in the sequence it ended, and waits for no listing of this one.
+        let gap = self
+            .reader()
+            .get::<super::feed::OwedGap>(super::feed::DENY_GAP)
+            .await?
+            .map(|gap| (gap.generation, gap.seq));
         for (name, at) in &waiting {
             if at.is_none() {
-                let place = self.told(name);
+                let told = self.told(name);
+                let order = self.feed_order(told.0, told.1);
+                let place = gap
+                    .filter(|gap| {
+                        let gap = self.feed_order(gap.0, gap.1);
+                        gap.0 == order.0 && gap < order
+                    })
+                    .or(Some(told));
                 for owed in &mut left.to {
                     if owed.0 == *name {
-                        owed.1 = Some(place);
+                        owed.1 = place;
                     }
                 }
             }
@@ -2924,6 +2972,7 @@ impl App {
         self.put_told(&mut tx)?;
         self.commit(tx).await?;
         self.listed_every = listing.len() == self.protocols.names().len();
+        self.listed_since = progress.since.map(|seq| (progress.generation, seq));
         Ok(if listing.is_empty() {
             Listing::NotDue
         } else {
@@ -5293,7 +5342,9 @@ impl App {
     /// that the page didn't list.
     ///
     /// Check the collection's records the index (`recc/`) says are held live at a permanent
-    /// policy. Deleted keys are normally absent from these pages (Dispatch wire 7.4.9).
+    /// policy. Deleted keys are absent from these pages (Dispatch wire 7.4.9): a record held
+    /// live from before the checkpoint of a gap may be one whose delete never comes in the
+    /// feed, so it is marked for reading again by its key ([`App::mark_unlisted`]).
     async fn note_unlisted(
         &mut self,
         collection: &str,
@@ -5309,16 +5360,35 @@ impl App {
             .reader()
             .scan_after::<bool>(&index, after.as_deref(), last.as_deref())
             .await?;
+        let generation = self.state.meta.generation;
+        let chain = self.state.chain.as_ref();
+        let unlinked = position(generation, chain.map_or(0, |chain| chain.unlinked_through));
         for (rest, live_permanent) in rows {
-            if !live_permanent {
+            if !live_permanent && unlinked.seq == 0 {
                 continue;
             }
             let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
-            if !listed.contains(&key)
-                && self
-                    .record_upload(&key)
-                    .await?
-                    .is_none_or(|upload| self.covers_upload(upload_at, upload))
+            if listed.contains(&key) {
+                continue;
+            }
+            if !live_permanent {
+                let live = self.held_record(&key).await?.is_some_and(|held| {
+                    held.content != RecordContent::Deleted
+                        && !held.gone
+                        && self.state.cert.holds_scope(&held.policy.read_scope)
+                        && self.covers(unlinked, held.observed)
+                });
+                if live {
+                    let mut marked = Tx::new(&self.ns);
+                    self.mark_unlisted(&key, unlinked, &mut marked).await?;
+                    self.append_listing_writes(tx, marked).await?;
+                }
+                continue;
+            }
+            if self
+                .record_upload(&key)
+                .await?
+                .is_none_or(|upload| self.covers_upload(upload_at, upload))
             {
                 let mut omitted = Tx::new(&self.ns);
                 let from = MissingFrom::LiveListing(collection);

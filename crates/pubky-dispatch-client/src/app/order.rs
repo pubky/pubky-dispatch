@@ -115,6 +115,10 @@ pub(crate) enum Handover {
     Call,
     /// Everything through the position precedes the next handover.
     Through,
+    /// A deny list gap waits for what is kept at or before its position, not for the
+    /// protocol to be told through it: the feed isn't read while a gap is owed, so what
+    /// isn't kept there comes after the gap, or never.
+    Gap,
 }
 
 impl App {
@@ -139,6 +143,18 @@ impl App {
             .map(|registered| self.told_order(&registered.name))
             .max()
             .unwrap_or(cursor)
+    }
+
+    /// The furthest `seq` of the cursor's sequence any protocol has been told through, the
+    /// cursor at least.
+    pub(crate) fn furthest_told(&self) -> u64 {
+        let cursor = self.feed_order(self.state.cursor.generation, self.state.cursor.seq);
+        let front = self.front().max(cursor);
+        if front.0 == cursor.0 {
+            front.2
+        } else {
+            cursor.2
+        }
     }
 
     /// The position a protocol must be told through to be told something now: inside a
@@ -168,12 +184,14 @@ impl App {
     /// work explicitly even at zero, where there is no preceding position (Dispatch spec 8.3).
     pub(crate) fn ready_at(&self, name: &str, at: FeedOrder, handover: Handover) -> bool {
         let through = match handover {
-            Handover::Listing | Handover::Call => (at.0, at.1, at.2.saturating_sub(1)),
-            Handover::Through => at,
+            Handover::Listing | Handover::Call => Some((at.0, at.1, at.2.saturating_sub(1))),
+            Handover::Through => Some(at),
+            Handover::Gap => None,
         };
-        if self.told_order(name) < through {
+        if through.is_some_and(|through| self.told_order(name) < through) {
             return false;
         }
+        let with_it = matches!(handover, Handover::Through | Handover::Gap);
         if handover != Handover::Listing
             && self.listing_due.at(name).is_some_and(|listing| {
                 listing.is_none_or(|(generation, seq)| self.feed_order(generation, seq) <= at)
@@ -183,14 +201,13 @@ impl App {
         }
         if self.owed_deletions().any(|d| {
             let order = self.feed_order(d.generation, d.seq);
-            d.owner == name && (order < at || (order == at && handover == Handover::Through))
+            d.owner == name && (order < at || (order == at && with_it))
         }) {
             return false;
         }
         !self.pending_calls.iter().any(|kept| {
             let order = self.feed_order(kept.generation, kept.seq);
-            kept.names.iter().any(|owner| owner == name)
-                && (order < at || (handover == Handover::Through && order == at))
+            kept.names.iter().any(|owner| owner == name) && (order < at || (with_it && order == at))
         })
     }
 

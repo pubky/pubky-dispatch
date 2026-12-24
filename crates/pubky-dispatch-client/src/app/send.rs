@@ -2200,7 +2200,7 @@ impl App {
     /// [`Refusal::Usage`] for an unregistered protocol; [`Refusal::NotNow`] while a failed
     /// commit requires reload; a store failure or inconsistent retained copies.
     pub async fn queued_messages(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
-        self.queued_where(protocol, None, |_| true).await
+        self.queued_where(protocol, |_| true).await
     }
 
     /// The messages of [`App::queued_messages`] that the next pass over the outbox looks at:
@@ -2212,7 +2212,7 @@ impl App {
     /// Those of [`App::queued_messages`].
     pub async fn queued_for_flush(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
         let looks_at = |item: &OutboxItem| !self.rests(item);
-        self.queued_where(protocol, None, looks_at).await
+        self.queued_where(protocol, looks_at).await
     }
 
     /// The message `msg_id` of [`App::queued_messages`]; `None` when its delivery isn't owed.
@@ -2225,24 +2225,36 @@ impl App {
         protocol: &str,
         msg_id: &str,
     ) -> Result<Option<QueuedMessage>, AppError> {
-        let queued = self.queued_where(protocol, Some(msg_id), |_| true);
-        Ok(queued.await?.pop())
+        self.check_registered(protocol)?;
+        self.require_loaded()?;
+        self.check_message(msg_id).await?;
+        let reader = self.reader();
+        let owed = match reader.get::<OutboxItem>(&out_key(msg_id)).await? {
+            Some(item) => item.delivery_pending().then_some((item, None)),
+            None if kept_message_owed(&reader, msg_id, self.now()).await? => {
+                let kept = self.kept_in_order().await?;
+                kept.into_iter().find_map(|(id, pending)| {
+                    let item = pending.queued.into_iter().find(|i| i.msg_id == msg_id)?;
+                    Some((item, Some(id)))
+                })
+            }
+            None => None,
+        };
+        match owed.filter(|(item, _)| self.owns_kind(protocol, &item.kind)) {
+            Some((item, kept_batch)) => Ok(Some(self.queued_view(item, kept_batch).await?)),
+            None => Ok(None),
+        }
     }
 
-    /// The owed deliveries of `protocol`, or only that of the message `only`, for which
-    /// `counts` holds.
+    /// The owed deliveries of `protocol` for which `counts` holds.
     async fn queued_where(
         &self,
         protocol: &str,
-        only: Option<&str>,
         counts: impl Fn(&OutboxItem) -> bool,
     ) -> Result<Vec<QueuedMessage>, AppError> {
         self.check_registered(protocol)?;
         self.require_loaded()?;
-        match only {
-            Some(msg_id) => self.check_message(msg_id).await?,
-            None => self.check_queued().await?,
-        }
+        self.check_queued().await?;
         let reader = self.reader();
         let mut outbox = reader.scan::<OutboxItem>(OUT_PREFIX).await?;
         outbox.sort_by(|a, b| (a.1.queued_ms, &a.0).cmp(&(b.1.queued_ms, &b.0)));
@@ -2251,10 +2263,8 @@ impl App {
             .filter(|(_, item)| item.delivery_pending())
             .map(|(_, item)| (item, None))
             .collect();
-        let mut batches = self.kept_batches().await?;
-        batches.sort_by_key(|(id, pending)| (pending.queued_n, *id));
         let mut listed = BTreeSet::new();
-        for (batch_id, pending) in batches {
+        for (batch_id, pending) in self.kept_in_order().await? {
             for item in pending.queued {
                 if kept_message_owed(&reader, &item.msg_id, self.now()).await?
                     && listed.insert(item.msg_id.clone())
@@ -2265,29 +2275,34 @@ impl App {
         }
         let mut result = Vec::new();
         for (item, kept_batch) in owed {
-            if only.is_some_and(|only| only != item.msg_id)
-                || !self.owns_kind(protocol, &item.kind)
-                || !counts(&item)
-            {
-                continue;
+            if self.owns_kind(protocol, &item.kind) && counts(&item) {
+                result.push(self.queued_view(item, kept_batch).await?);
             }
-            let holds = self.delivery_holds(&item).await?;
-            let hash = item.plaintext()?.hash();
-            result.push(QueuedMessage {
-                msg_id: item.msg_id,
-                to: item.to,
-                kind: item.kind,
-                hash,
-                origin: item.origin,
-                resend: item.resend_queued,
-                kept_batch,
-                held: holds.message,
-                restore_held: holds.restore,
-                counterparty_held: holds.counterparty,
-                may_send: holds.may_send,
-            });
         }
         Ok(result)
+    }
+
+    /// An owed delivery as a protocol sees it, with what holds it back now.
+    async fn queued_view(
+        &self,
+        item: OutboxItem,
+        kept_batch: Option<[u8; 16]>,
+    ) -> Result<QueuedMessage, AppError> {
+        let holds = self.delivery_holds(&item).await?;
+        let hash = item.plaintext()?.hash();
+        Ok(QueuedMessage {
+            msg_id: item.msg_id,
+            to: item.to,
+            kind: item.kind,
+            hash,
+            origin: item.origin,
+            resend: item.resend_queued,
+            kept_batch,
+            held: holds.message,
+            restore_held: holds.restore,
+            counterparty_held: holds.counterparty,
+            may_send: holds.may_send,
+        })
     }
 
     /// The kind of the message `msg_id` when the app owes its delivery, checked to be a
