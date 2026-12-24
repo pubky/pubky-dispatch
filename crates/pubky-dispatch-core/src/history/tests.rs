@@ -57,6 +57,13 @@ fn names_of(index: &Index) -> Vec<[u8; 32]> {
     index.files().map(|file| file.name).collect()
 }
 
+fn padded(mut value: Value, len: usize) -> Vec<u8> {
+    value["more"] = Value::String(String::new());
+    let left = len - write_json(&value).unwrap().len();
+    value["more"] = Value::String("a".repeat(left));
+    write_json(&value).unwrap()
+}
+
 #[test]
 fn test_history_stored_file_opens_as_its_own_kind_and_in_its_own_history_only() {
     let (identity, keys) = keys();
@@ -120,12 +127,17 @@ fn test_history_stored_file_refuses_a_delete_and_a_long_one() {
             .is_err()
     );
 
-    let longest = vec![b'1'; MAX_JSON_LEN];
+    let longest = write_json(&"a".repeat(MAX_JSON_LEN - 2)).unwrap();
     let stored = history.seal(kind, &keys, 1, &longest).unwrap();
     assert!(stored.bytes.len() <= MAX_STORED_LEN);
     assert_eq!(MAX_STORED_LEN, 350_571);
     let mut padded = stored.bytes;
-    padded.resize(MAX_STORED_LEN + 1, b' ');
+    padded.resize(MAX_STORED_LEN, b' ');
+    let name = stored_name(&padded);
+    assert_eq!(history.open(kind, &keys, &name, &padded).unwrap(), longest);
+    assert_eq!(stored_epoch(&padded).unwrap(), 1);
+
+    padded.push(b' ');
     let name = stored_name(&padded);
     assert!(history.open(kind, &keys, &name, &padded).is_err());
     assert!(stored_epoch(&padded).is_err());
@@ -203,6 +215,18 @@ fn test_history_file_keeps_values_byte_for_byte() {
 }
 
 #[test]
+fn test_history_file_ignores_unknown_members_in_the_file_and_record() {
+    let mut file = HistoryFile::default();
+    file.add("tasks.open", key(1), b"{}").unwrap();
+    let read = |json: &Value| HistoryFile::read(&write_json(json).unwrap()).unwrap();
+    let mut json: Value = parse_json(&file.to_json().unwrap()).unwrap();
+    json["more"] = 2.into();
+    assert_eq!(read(&json), file);
+    json["records"][0]["more"] = 3.into();
+    assert_eq!(read(&json), file);
+}
+
+#[test]
 fn test_history_file_refuses_a_broken_one() {
     let entry = |collection: &str, n: u8| {
         format!(
@@ -222,6 +246,10 @@ fn test_history_file_refuses_a_broken_one() {
     let other = one.replace("{}", "[]");
     assert_ne!(other, one);
     assert!(file(1, &[other]).is_err());
+    let duplicate = [one.replace("{}", r#"{"a":1,"a":2}"#)];
+    for v in [1, 2] {
+        assert!(matches!(file(v, &duplicate), Err(Error::Invalid(_))));
+    }
     assert!(
         HistoryFile::default()
             .add("tasks.open", [1; 32], b"[]")
@@ -311,6 +339,31 @@ fn test_history_index_page_and_root_read_back() {
     ));
 }
 
+#[test]
+fn test_history_index_page_takes_an_entry_up_to_the_exact_limit() {
+    let next = [listed(2, 1)];
+    let entry_len = 1 + write_json(&next[0]).unwrap().len();
+    let add = |len| {
+        let json = padded(serde_json::json!({"v": 1, "files": [listed(1, 1)]}), len);
+        let page = IndexPage::read(&json).unwrap();
+        let root = IndexRoot::new(vec![stored_name(&json)]).unwrap();
+        let index = Index::new(root, vec![page]).unwrap();
+        with_files(Some(&index), &next)
+    };
+    let full = add(MAX_JSON_LEN - entry_len);
+    assert_eq!(full.pages().len(), 1);
+    assert_eq!(full.pages()[0].to_json().unwrap().len(), MAX_JSON_LEN);
+    assert_eq!(names_of(&full), [key(1), key(2)]);
+
+    let split = add(MAX_JSON_LEN + 1 - entry_len);
+    assert_eq!(split.pages().len(), 2);
+    assert_eq!(
+        split.pages()[0].to_json().unwrap().len() + entry_len,
+        MAX_JSON_LEN + 1
+    );
+    assert_eq!(split.pages()[1].files(), next);
+}
+
 /// Adding a file stores one page and one root: the last page with the file, or a new page once
 /// it has no room.
 #[test]
@@ -344,6 +397,16 @@ fn test_history_index_adds_many_files_at_once() {
 }
 
 #[test]
+fn test_history_index_adds_a_file_named_twice_only_once() {
+    let file = listed(1, 1);
+    let update = Index::with_files(None, [&file, &file], None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.pages.len(), 1);
+    assert_eq!(update.pages[0].files(), [file]);
+}
+
+#[test]
 fn test_history_index_joins_two_that_grew_apart() {
     let shared = with_files(None, &[listed(1, 2)]);
     let one = with_files(Some(&shared), &[listed(2, 2)]);
@@ -354,6 +417,15 @@ fn test_history_index_joins_two_that_grew_apart() {
     // Nothing is stored where the index names every file already.
     assert_eq!(Index::with_files(Some(&joined), &two, None).unwrap(), None);
     assert_eq!(Index::with_files(None, &[], None).unwrap(), None);
+}
+
+#[test]
+fn test_history_first_index_takes_the_time_of_a_loss() {
+    let update = Index::with_files(None, &[listed(1, 1)], Some(2_000))
+        .unwrap()
+        .unwrap();
+    let name = stored_name(&update.pages[0].to_json().unwrap());
+    assert_eq!(update.root(&[name]).unwrap().lost_before(), Some(2_000));
 }
 
 /// Once a part of the index was lost, every later root says so, with the latest time of all.
@@ -378,9 +450,11 @@ fn test_history_root_keeps_the_latest_time_of_a_loss() {
     );
     assert_eq!(IndexRoot::read(json.as_bytes()).unwrap(), root);
 
+    assert_eq!(root.clone().with_lost_before(Some(1_999)), root);
     let index = Index::new(root, index.pages().to_vec()).unwrap();
     assert_eq!(update(&index, None), None);
     assert_eq!(update(&index, Some(1_999)), None);
+    assert_eq!(update(&index, Some(2_000)), None);
     let later = update(&index, Some(2_001)).unwrap().root(&[]).unwrap();
     assert_eq!(later.lost_before(), Some(2_001));
     let more = with_files(Some(&index), &[listed(2, 1)]);
@@ -394,6 +468,16 @@ fn test_history_root_keeps_the_latest_time_of_a_loss() {
     assert_eq!(root("null").unwrap().lost_before(), None);
     assert!(root("2000").is_err());
     assert!(root("\"yesterday\"").is_err());
+}
+
+#[test]
+fn test_history_root_takes_up_to_the_exact_limit() {
+    let root = |len| {
+        let json = padded(serde_json::json!({"v": 1, "pages": [b64(&key(1))]}), len);
+        IndexRoot::read(&json).unwrap()
+    };
+    assert_eq!(root(MAX_JSON_LEN).to_json().unwrap().len(), MAX_JSON_LEN);
+    assert!(root(MAX_JSON_LEN + 1).to_json().is_err());
 }
 
 #[test]
