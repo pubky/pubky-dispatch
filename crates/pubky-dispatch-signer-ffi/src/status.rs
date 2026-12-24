@@ -12,7 +12,6 @@ use crate::{AlertKind, CoreFailure, Signer, SignerFfiError};
 use pubky_dispatch_core::{
     json::MAX_INT,
     records::{AppCert, ConnectRequests, IdentityDoc, SuiteKey},
-    scopes::permission_names,
 };
 use pubky_dispatch_signer::{AppStanding, AppSummary, HighWater};
 use std::fmt;
@@ -116,7 +115,8 @@ pub struct AppCertView {
     pub bundle_key: Vec<u8>,
     /// The protocol's scopes, opaque strings to the Dispatch (Dispatch wire 3.1).
     pub scopes: Vec<String>,
-    /// The Dispatch permissions, by name, in the fixed order (Dispatch wire 3.1).
+    /// The Dispatch permissions, by name, as the certificate lists them: one a later version of
+    /// the signer issued may name permissions this version doesn't know (Dispatch wire 3.1).
     pub permissions: Vec<String>,
     /// When the certificate was issued, in Unix milliseconds (Dispatch wire 3.1).
     pub issued_at: u64,
@@ -136,7 +136,7 @@ impl From<AppCert> for AppCertView {
             signing_key: cert.signing_key().to_vec(),
             bundle_key: cert.bundle_key().to_vec(),
             scopes: cert.scopes().to_vec(),
-            permissions: permission_names(cert.permissions()),
+            permissions: cert.body().permissions.clone(),
             issued_at: cert.issued_at(),
             expires_at: cert.expires_at(),
             suite_keys: cert

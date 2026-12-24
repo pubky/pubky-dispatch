@@ -263,6 +263,7 @@ impl Signer {
             state,
             flow: Some(flow),
             unsure: false,
+            restores_next: false,
             left: super::RunDue::default(),
             run: std::sync::Arc::default(),
         };

@@ -12,9 +12,12 @@
 //! - The app keeps, per claim key, the newest claim view and the proof that shows it
 //!   SETTLED, with the deadline it computes itself for the obligation, as evidence until
 //!   the later of the bounds of Dispatch wire 6.8 "Pinned deadline and evidence" has passed
-//!   (`claim/<claim_key>`), and the signed entries it saw (`clent/<claim_key>/<step>`).
+//!   (`claim/<claim_key>`), and the signed entries it saw
+//!   (`clent/<claim_key>/<generation>/<step>`).
 //!   Entries in the feed update both. A Dispatch that shows nothing for a claim the app holds
-//!   evidence of, before the service may delete it, has rolled back (Dispatch spec 6.3).
+//!   evidence of, before the service may delete it, has rolled back (Dispatch spec 6.3),
+//!   unless the app took a provider loss since it last saw the claim (`clloss`,
+//!   `clseen/<claim_key>`; Dispatch spec 12.6 step 5).
 //! - [`App::claim_doubt`] answers the doubtful and orphaned rules (Dispatch spec 10.2, 12.2
 //!   step 3; Dispatch wire 6.8 "Doubtful claims"): no automatic attempt on such a claim.
 
@@ -23,7 +26,7 @@ use pubky_dispatch_core::claims::{
     Basis, ClaimEntry, ClaimStatus, ClaimView, EntryKind, MAX_CLAIM_AGE_MS, Outcome,
     RECONCILIATION_MS, SERVICE_AHEAD_BOUND_MS,
 };
-use pubky_dispatch_core::enc::{b64, unb64_array};
+use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind, SignedOp};
 use pubky_dispatch_core::records::{AppCert, Standing};
@@ -51,6 +54,13 @@ const REREAD_PREFIX: &str = "clread/";
 /// marked to read again (`clstub`).
 pub(crate) const STUB_SEEN: &str = "clstub";
 
+/// The generation the newest provider loss the app took ended (`clloss`), written in the
+/// commit that takes the loss: from then on the app notes where it sees each claim
+/// ([`SeenAt`]). Absent before one.
+pub(super) const LAST_LOSS: &str = "clloss";
+/// Where the app saw a claim, once it took a provider loss (`clseen/<claim_key>`).
+const SEEN_PREFIX: &str = "clseen/";
+
 /// The most claims one read reads again after its feed showed the stub of an operation
 /// (Dispatch wire 7.5). Each is a request of its own (`GET /claims/{claim_key}`), so the
 /// bound keeps a read's cost and time bounded when the app follows many claims at once,
@@ -68,8 +78,20 @@ pub(super) fn reread_key(claim_key: &[u8; 32]) -> String {
     format!("{REREAD_PREFIX}{}", b64(claim_key))
 }
 
-fn entry_key(claim_key: &[u8; 32], step: u64) -> String {
-    format!("{ENTRY_PREFIX}{}/{}", b64(claim_key), key::num(step))
+fn seen_key(claim_key: &[u8; 32]) -> String {
+    format!("{SEEN_PREFIX}{}", b64(claim_key))
+}
+
+/// The entries the app keeps of a claim.
+fn entries_prefix(claim_key: &[u8; 32]) -> String {
+    format!("{ENTRY_PREFIX}{}/", b64(claim_key))
+}
+
+/// An entry by its step at the service of `generation`, whose proof it carries: the steps
+/// start anew after a provider loss, and the lost service's entries are still evidence.
+fn entry_key(claim_key: &[u8; 32], generation: u64, step: u64) -> String {
+    let prefix = entries_prefix(claim_key);
+    format!("{prefix}{}/{}", key::num(generation), key::num(step))
 }
 
 /// The deadline the app computes itself for an obligation, which decides with the claim's
@@ -174,13 +196,12 @@ impl ClaimOp {
     }
 }
 
-/// `claim/<claim_key>`: what the app keeps of a claim.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct KeptClaim {
+/// What a service showed of a claim, with the times, on its clock, that say from when it may
+/// delete the claim (Dispatch wire 6.8).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Shown {
     /// The newest claim view seen.
     view: Value,
-    /// The proof that shows the claim SETTLED, the newest one.
-    settled_proof: Option<SignedDoc>,
     /// The service time of the newest entry seen, from its stub.
     last_entry_ms: Option<u64>,
     /// The service time when this claim was first observed without entries (such as a
@@ -192,8 +213,6 @@ pub(crate) struct KeptClaim {
     /// last entry comes no earlier (Dispatch wire 6.8).
     #[serde(default)]
     unresolved_at_ms: Option<u64>,
-    /// The deadline the app computes itself.
-    own_deadline: ObligationDeadline,
     /// Whether a read found the claim of this view gone once the service may have deleted it.
     /// An attempt the view shows open is orphaned from then on, and
     /// [`AppEvent::ClaimPinDiffers`] isn't raised again at each such read.
@@ -201,15 +220,57 @@ pub(crate) struct KeptClaim {
     deleted: bool,
 }
 
-impl KeptClaim {
-    pub(crate) fn view(&self) -> Result<ClaimView, AppError> {
+impl Shown {
+    fn view(&self) -> Result<ClaimView, AppError> {
         Ok(ClaimView::from_value(&self.view)?)
     }
 
-    /// Time base for local evidence retention: the newest entry's time when known, otherwise
-    /// the observation time recorded for an entryless tombstone (Dispatch wire 6.8).
+    /// Hold `view`, of the same claim, unless the held one is of a later step. Returns whether
+    /// it did.
+    fn hold(&mut self, view: &ClaimView) -> bool {
+        let newer = self.view().ok().is_none_or(|held| view.step >= held.step);
+        if newer {
+            self.view = view.to_value();
+        }
+        newer
+    }
+
+    /// Whether `view`, shown at `at`, is of a claim started again since the service deleted the
+    /// held one: a `read` shows it where one found that gone, or it lacks an attempt of the held
+    /// claim, comes after everything seen of it, and the service may have deleted it by then.
+    fn started_again(&self, view: &ClaimView, at: u64, read: bool) -> bool {
+        read && self.deleted
+            || self.view().is_ok_and(|held| {
+                lacks_attempt_of(view, &held)
+                    && self.last_entry_from_ms(false) < Some(at)
+                    && self.may_have_deleted(&held, at)
+            })
+    }
+
+    /// The times of a read at `now`, whose view was taken before ([`KeptClaim::take`]).
+    fn note_read(&mut self, read: &ClaimRead, now: u64) {
+        if !finished_or_failed(&read.view) && self.view == read.view.to_value() {
+            self.unresolved_at_ms = self.unresolved_at_ms.max(Some(now));
+        }
+        if read.entries.is_empty() {
+            self.observed_at_ms.get_or_insert(now);
+        }
+        for entry in &read.entries {
+            self.note_entry(entry.at_ms);
+        }
+    }
+
+    /// The time of an entry seen.
+    fn note_entry(&mut self, at_ms: u64) {
+        self.last_entry_ms = self.last_entry_ms.max(Some(at_ms));
+    }
+
+    /// Time base for local evidence retention: the time a finished claim's last entry is known
+    /// to come no earlier than, otherwise the observation time recorded for an entryless
+    /// tombstone (Dispatch wire 6.8). So the evidence stays as long as the service keeps the
+    /// claim.
     fn evidence_time_ms(&self) -> Option<u64> {
-        self.last_entry_ms.or(self.observed_at_ms)
+        self.last_entry_from_ms(true).or(self.observed_at_ms)
     }
 
     /// The latest service time the claim's last entry is known to come no earlier than
@@ -224,9 +285,266 @@ impl KeptClaim {
             known.max(self.observed_at_ms)
         }
     }
+
+    /// From when the service may delete the claim, as far as it showed ([`deletable_from`]).
+    fn deletable_from(&self, view: &ClaimView) -> Option<u64> {
+        deletable_from(view, self.last_entry_from_ms(finished_or_failed(view)))
+    }
+
+    /// Whether the service may have deleted the claim of `view`, the held one, by `at`. A finished
+    /// one without that time is pinned to "none" and shown without its entries, such as a SETTLED
+    /// tombstone read by a second app: the app doesn't know the last entry's time, so nothing
+    /// proves a deletion early (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
+    fn may_have_deleted(&self, view: &ClaimView, at: u64) -> bool {
+        self.deletable_from(view)
+            .map_or(finished_or_failed(view), |from| at >= from)
+    }
 }
 
-/// `clent/<claim_key>/<step>`: a signed entry and its proof, as evidence for uploads.
+/// `claim/<claim_key>`: what the app keeps of a claim.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct KeptClaim {
+    /// The newest view, of the last service that showed one, but a SETTLED one stays.
+    #[serde(flatten)]
+    shown: Shown,
+    /// The proof that shows the claim SETTLED, the newest one.
+    settled_proof: Option<SignedDoc>,
+    /// The deadline the app computes itself.
+    own_deadline: ObligationDeadline,
+    /// What still counts of the claims before the one of `shown`.
+    earlier: Option<Earlier>,
+}
+
+impl KeptClaim {
+    pub(crate) fn view(&self) -> Result<ClaimView, AppError> {
+        self.shown.view()
+    }
+
+    /// Take `view`, which the service of `generation` showed at `at`, in a `read` of the claim or
+    /// in an entry, unless the held one is of a later step. Returns what the times of the answer
+    /// that showed `view` go to, or `None` where it isn't of what the app holds.
+    ///
+    /// A claim starts anew, whatever its step, at the service after a provider loss, and once its
+    /// service deleted the one before ([`Shown::started_again`]). What then still counts of the
+    /// claim before stays in `earlier`. Any other view that lacks an attempt of the held one is
+    /// from before it, or of a claim the service started before it might: it changes nothing,
+    /// unless it is the first to show the obligation SETTLED.
+    ///
+    /// Once this app has seen a claim SETTLED, never let a non-SETTLED view (such as a
+    /// recreated FREE claim at a later step) replace it (Dispatch spec 6.3, 10.2; Dispatch
+    /// wire 6.8). Beside the SETTLED view of a lost service, `loss` then holds what the next
+    /// one shows ([`SeenAt::beside`]); beside one of the same service nothing is held.
+    fn take<'a>(
+        &'a mut self,
+        view: &ClaimView,
+        at: u64,
+        read: bool,
+        generation: u64,
+        mut loss: Option<&'a mut SinceLoss>,
+    ) -> Option<&'a mut Shown> {
+        let settled = view.status == ClaimStatus::Settled;
+        let held = self.view().ok();
+        let held_settled = held
+            .as_ref()
+            .is_some_and(|held| held.status == ClaimStatus::Settled);
+        let lost = loss
+            .as_ref()
+            .is_some_and(|loss| loss.view_lost() && generation > loss.lost);
+        // What the service of `generation` showed of the claim before.
+        let shown = match &loss {
+            Some(loss) if lost => loss.seen.beside.as_ref(),
+            _ => Some(&self.shown),
+        };
+        let again = shown.is_some_and(|shown| shown.started_again(view, at, read));
+        let other = !again
+            && shown
+                .and_then(|shown| shown.view().ok())
+                .is_some_and(|held| lacks_attempt_of(view, &held));
+        if let Some(loss) = &mut loss {
+            loss.seen.claim = loss.seen.claim.max(generation);
+            loss.seen.beside.take_if(|_| again);
+        }
+        if other && (held_settled || !settled) {
+            return None;
+        }
+        if held_settled && !settled {
+            let loss = loss.filter(|_| lost)?;
+            let beside = loss.seen.beside.get_or_insert_default();
+            beside.hold(view);
+            return Some(beside);
+        }
+        if lost || again || other {
+            if let Some(held) = &held {
+                let time = self.shown.evidence_time_ms();
+                let earlier = self.earlier.get_or_insert_default();
+                if !settled {
+                    earlier.left(held, view);
+                } else if held_settled {
+                    earlier.settled(held, time);
+                }
+            }
+            // Its times are those this service showed of it before, if any: never those of the
+            // claim before.
+            let beside = loss.as_mut().and_then(|loss| loss.seen.beside.take());
+            self.shown = Shown {
+                view: Value::Null,
+                ..beside.unwrap_or_default()
+            };
+        }
+        if self.shown.hold(view) {
+            if let Some(earlier) = &mut self.earlier {
+                earlier
+                    .attempts
+                    .retain(|left| view.attempt(&left.attempt_id).is_none());
+            }
+            if let Some(loss) = loss {
+                loss.seen.view = loss.seen.view.max(generation);
+            }
+        }
+        Some(&mut self.shown)
+    }
+
+    /// Keep `proof`, which shows the claim SETTLED, unless the kept one is newer.
+    fn keep_settled_proof(&mut self, proof: &TransitionProof) {
+        let of = |proof: &TransitionProof| (proof.envelope().generation, proof.envelope().seq);
+        let kept = self.settled_proof.as_ref();
+        let kept = kept.and_then(|kept| TransitionProof::peek(kept).ok());
+        if kept.is_none_or(|kept| of(&kept) <= of(proof)) {
+            self.settled_proof = Some(proof.signed().clone());
+        }
+    }
+
+    /// Whether an attempt of a claim before still counts beside the kept `view`, which doesn't
+    /// show it: not once the claim is SETTLED.
+    fn unresolved(&self, view: &ClaimView) -> bool {
+        view.status != ClaimStatus::Settled
+            && self
+                .earlier
+                .as_ref()
+                .is_some_and(|earlier| earlier.possibly_duplicate || !earlier.attempts.is_empty())
+    }
+
+    /// What a `404` is judged by: what a service since the loss showed, else the kept view.
+    fn current<'a>(&'a mut self, loss: Option<&'a mut SinceLoss>) -> &'a mut Shown {
+        loss.and_then(|loss| loss.seen.beside.as_mut())
+            .unwrap_or(&mut self.shown)
+    }
+
+    /// Until when the evidence of `view`, the kept one, stays: `None` for good, or while an
+    /// attempt is unresolved. Never before that of the SETTLED evidence it replaced ends, or
+    /// before a service since the loss may delete what it showed beside it.
+    fn keep_until(&self, view: &ClaimView, loss: Option<&SinceLoss>) -> Option<u64> {
+        if !finished_or_failed(view) || self.unresolved(view) {
+            return None;
+        }
+        let earlier = self.earlier.as_ref();
+        if self.own_deadline == ObligationDeadline::NoDeadline
+            && earlier.is_some_and(|earlier| earlier.settled_pinned)
+        {
+            return None;
+        }
+        let until = keep_until(view, self.own_deadline, self.shown.evidence_time_ms())?;
+        let settled = earlier.and_then(|earlier| earlier.settled_until_ms);
+        let beside = loss
+            .and_then(|loss| loss.seen.beside.as_ref())
+            .and_then(|beside| beside.deletable_from(&beside.view().ok()?));
+        [Some(until), settled, beside].into_iter().flatten().max()
+    }
+}
+
+/// What still counts of the claims that came before the kept one: at a service lost since, or
+/// before a service deleted the claim and it was started again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Earlier {
+    /// The attempts left open or `unknown` that the kept view doesn't show.
+    attempts: Vec<LeftAttempt>,
+    /// Whether an attempt, which the view that replaced its own didn't show, was `failed` by an
+    /// app other than its owner: the next one is possibly a duplicate (Dispatch wire 6.8).
+    possibly_duplicate: bool,
+    /// Until when the SETTLED evidence that the kept one replaced stays, by its own pin or
+    /// times: the latest.
+    settled_until_ms: Option<u64>,
+    /// Whether that evidence had a deadline pinned: an early pin, for good, where the app
+    /// computes none.
+    settled_pinned: bool,
+}
+
+impl Earlier {
+    /// Keep what `held` leaves in doubt that `view`, of the claim after it, doesn't show.
+    fn left(&mut self, held: &ClaimView, view: &ClaimView) {
+        self.attempts.extend(LeftAttempt::left_by(held));
+        self.possibly_duplicate |= held.attempts.iter().any(|a| {
+            a.outcome == Outcome::Failed
+                && a.resolved_by.is_some_and(|by| by != a.owner)
+                && view.attempt(&a.attempt_id).is_none()
+        });
+    }
+
+    /// Keep the bound of `held`, SETTLED, whose evidence counts from `time`. One without a
+    /// bound yet stays for good.
+    fn settled(&mut self, held: &ClaimView, time: Option<u64>) {
+        let until = keep_until(held, ObligationDeadline::NotKnown, time).unwrap_or(u64::MAX);
+        self.settled_until_ms = self.settled_until_ms.max(Some(until));
+        self.settled_pinned |= held.deadline.is_some();
+    }
+}
+
+/// `clseen/<claim_key>`: where the app saw a claim since it took a provider loss (`clloss`).
+/// A claim without one was last seen before that loss, at generation 0 here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SeenAt {
+    /// The newest generation whose service showed the claim.
+    claim: u64,
+    /// The generation whose service showed the kept view.
+    view: u64,
+    /// What a service since the loss showed of the claim while the kept view is the lost one's
+    /// SETTLED one, which stays. That service must hold the claim as it showed it here.
+    beside: Option<Shown>,
+}
+
+/// An attempt last shown unresolved: it may have been carried out (Dispatch spec 12.6 step 5;
+/// Dispatch wire 6.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LeftAttempt {
+    #[serde(with = "serde_b64")]
+    attempt_id: [u8; 16],
+    /// Marked `unknown`; open otherwise.
+    unknown: bool,
+}
+
+impl LeftAttempt {
+    /// Those of `view`.
+    fn left_by(view: &ClaimView) -> impl Iterator<Item = Self> {
+        view.attempts.iter().filter_map(|a| {
+            matches!(a.outcome, Outcome::Open | Outcome::Unknown).then_some(Self {
+                attempt_id: a.attempt_id,
+                unknown: a.outcome == Outcome::Unknown,
+            })
+        })
+    }
+}
+
+/// Where the app saw a claim, against the newest provider loss it took.
+struct SinceLoss {
+    /// The generation that loss ended.
+    lost: u64,
+    seen: SeenAt,
+}
+
+impl SinceLoss {
+    /// Whether no service since the loss showed the app the claim: the one followed may never
+    /// have held it.
+    fn claim_lost(&self) -> bool {
+        self.seen.claim <= self.lost
+    }
+
+    /// Whether the kept view is the lost service's.
+    fn view_lost(&self) -> bool {
+        self.seen.view <= self.lost
+    }
+}
+
+/// `clent/<claim_key>/<generation>/<step>`: a signed entry and its proof, as evidence for uploads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct KeptEntry {
     op: SignedDoc,
@@ -286,10 +604,11 @@ pub enum ClaimLookup {
         entries: Vec<crate::client::answers::ClaimEntryItem>,
     },
     /// The Dispatch returned `404` after the claim's deletion time while this app still
-    /// keeps evidence of the claim (until its own retention bound, Dispatch wire 6.8). The
-    /// kept view may still show an attempt `open` or `unknown`: it may have been resolved
-    /// since, and this app doesn't know how. Distinct from [`Self::Absent`], because a
-    /// recovery upload can later bring the claim's attempt back.
+    /// keeps evidence of the claim (until its own retention bound, Dispatch wire 6.8), or
+    /// after a provider loss since this app last saw the claim (Dispatch spec 12.6 step 5).
+    /// The kept view may still show an attempt `open` or `unknown`: this app doesn't know its
+    /// outcome. Distinct from [`Self::Absent`], because a recovery upload can later bring the
+    /// claim's attempt back.
     DeletedAfterFinish(Box<ClaimEvidence>),
     /// The Dispatch holds nothing for the key and this app keeps no evidence of it.
     Absent,
@@ -343,8 +662,8 @@ pub struct ClaimDoubt {
     /// Attempts marked `unknown`.
     pub unknown: Vec<[u8; 16]>,
     /// Open attempts orphaned now: their owner isn't current, or `orphan_after` has passed,
-    /// or they came from a recovery upload, or a read found their claim deleted, so this
-    /// app doesn't know how they ended.
+    /// or they came from a recovery upload, or a service lost since left them open, or a read
+    /// found their claim deleted, so this app doesn't know how they ended.
     pub orphaned: Vec<[u8; 16]>,
     /// The next `attempt` would be flagged `possibly_duplicate`.
     pub next_possibly_duplicate: bool,
@@ -432,7 +751,8 @@ fn finished(view: &ClaimView) -> bool {
 /// Whether a claim the app holds is one it reads again after its feed showed the stub of an
 /// operation (Dispatch wire 7.5): any claim it doesn't hold as finished, and whose view it can
 /// read, but one whose every attempt failed past the time the service may delete it (Dispatch
-/// wire 6.8 "Failed claims"), which nothing changes any more.
+/// wire 6.8 "Failed claims"), which nothing changes any more, with no attempt of a claim before
+/// it still counting, which a SETTLED view ends.
 fn followed(kept: &KeptClaim, now: u64) -> bool {
     let Ok(view) = kept.view() else {
         return true;
@@ -441,9 +761,19 @@ fn followed(kept: &KeptClaim, now: u64) -> bool {
         return false;
     }
     let deletable = finished_or_failed(&view)
-        .then(|| deletable_from(&view, kept.last_entry_ms))
+        .then(|| kept.shown.deletable_from(&view))
         .flatten();
-    deletable.is_none_or(|from| now < from)
+    deletable.is_none_or(|from| now < from) || kept.unresolved(&view)
+}
+
+/// Whether `view` lacks an attempt that `held` shows: it is of an earlier step, or of another
+/// claim under the same key, since a claim keeps its attempts. The same ID opened at another time
+/// is another attempt, written again.
+fn lacks_attempt_of(view: &ClaimView, held: &ClaimView) -> bool {
+    held.attempts.iter().any(|held| {
+        view.attempt(&held.attempt_id)
+            .is_none_or(|a| a.opened_at != held.opened_at)
+    })
 }
 
 fn finished_or_failed(view: &ClaimView) -> bool {
@@ -463,6 +793,46 @@ impl App {
         self.reader().get(&claim_key_of(claim_key)).await
     }
 
+    /// Where the app saw a claim, against the newest provider loss it took, as `tx` leaves it;
+    /// `None` before one.
+    async fn since_loss(
+        &self,
+        claim_key: &[u8; 32],
+        tx: Option<&Tx>,
+    ) -> Result<Option<SinceLoss>, AppError> {
+        let Some(lost) = self.reader().get(LAST_LOSS).await? else {
+            return Ok(None);
+        };
+        let key = seen_key(claim_key);
+        let seen = match tx {
+            Some(tx) => self.read_in(&key, tx).await?,
+            None => self.reader().get(&key).await?,
+        };
+        let mut loss = SinceLoss {
+            lost,
+            seen: seen.unwrap_or_default(),
+        };
+        if loss.claim_lost() {
+            // The service that showed it is lost too.
+            loss.seen.beside = None;
+        }
+        Ok(Some(loss))
+    }
+
+    /// Write what the app keeps of a claim, and where it saw it.
+    fn put_claim(
+        tx: &mut Tx,
+        claim_key: &[u8; 32],
+        kept: &KeptClaim,
+        loss: Option<&SinceLoss>,
+    ) -> Result<(), AppError> {
+        tx.put(&claim_key_of(claim_key), kept)?;
+        if let Some(loss) = loss {
+            tx.put(&seen_key(claim_key), &loss.seen)?;
+        }
+        Ok(())
+    }
+
     /// The evidence the app keeps for `claim_key`.
     ///
     /// # Errors
@@ -476,11 +846,8 @@ impl App {
             return Ok(None);
         };
         let view = kept.view()?;
-        let keep_until_ms = if finished_or_failed(&view) {
-            keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
-        } else {
-            None
-        };
+        let loss = self.since_loss(claim_key, None).await?;
+        let keep_until_ms = kept.keep_until(&view, loss.as_ref());
         Ok(Some(ClaimEvidence {
             view,
             settled_proof: kept.settled_proof,
@@ -507,9 +874,12 @@ impl App {
                 return Ok(());
             };
             // The read that found the claim gone judged its pin beside the earlier one.
-            let differs = kept.deleted
-                && deadline != kept.own_deadline
-                && kept.view().is_ok_and(|view| pin_differs(&view, deadline));
+            let changed = deadline != kept.own_deadline;
+            let mut loss = self.since_loss(claim_key, None).await?;
+            let shown = kept.current(loss.as_mut());
+            let differs = shown.deleted
+                && changed
+                && shown.view().is_ok_and(|view| pin_differs(&view, deadline));
             kept.own_deadline = deadline;
             let mut tx = self.tx()?;
             tx.put(&claim_key_of(claim_key), &kept)?;
@@ -612,37 +982,33 @@ impl App {
         {
             return Ok(None);
         }
-        let Some(kept) = self
-            .reader()
-            .get::<KeptEntry>(&entry_key(&entry.claim_key, entry.expected_step))
-            .await?
-        else {
-            return Ok(None);
-        };
         let me = self.state.meta.app_id;
         let identity = self.state.meta.identity;
-        let Ok(op) = SignedOp::verify(
-            &kept.op,
-            &self.state.keys.signing_public(),
-            &identity,
-            Some(&me),
-        ) else {
+        let signing = self.state.keys.signing_public();
+        // Of any generation since the newest provider loss, the newest first: a claim keeps its
+        // entries and steps through a move or a key change. The same attempt: an own entry under
+        // another attempt ID, another device's or an effect's, is not this call's to carry out
+        // (Dispatch spec 3.1 "Several devices").
+        let lost: Option<u64> = self.reader().get(LAST_LOSS).await?;
+        let entries = self
+            .reader()
+            .scan::<KeptEntry>(&entries_prefix(&entry.claim_key))
+            .await?;
+        let own = entries.into_iter().rev().find_map(|(_, kept)| {
+            let op = SignedOp::verify(&kept.op, &signing, &identity, Some(&me)).ok()?;
+            let OpKind::Claim(fields) = &op.body().kind else {
+                return None;
+            };
+            let held = fields.check().ok()?;
+            let same = lost.is_none_or(|lost| op.body().generation > lost)
+                && held.claim_key == entry.claim_key
+                && held.expected_step == entry.expected_step
+                && held.attempt_id == entry.attempt_id;
+            same.then_some((kept, op, held))
+        });
+        let Some((kept, op, held)) = own else {
             return Ok(None);
         };
-        let Some(held) = (match &op.body().kind {
-            OpKind::Claim(fields) => fields.check().ok(),
-            _ => None,
-        }) else {
-            return Ok(None);
-        };
-        // The same attempt: an own entry under another attempt ID, another device's or an
-        // effect's, is not this call's to carry out (Dispatch spec 3.1 "Several devices").
-        if held.claim_key != entry.claim_key
-            || held.expected_step != entry.expected_step
-            || held.attempt_id != entry.attempt_id
-        {
-            return Ok(None);
-        }
         let Some(service_key) = self.service_key_of(op.body().generation).await? else {
             return Ok(None);
         };
@@ -732,8 +1098,9 @@ impl App {
     /// # Errors
     ///
     /// A rollback for an answer that contradicts itself, or for a claim the app holds
-    /// evidence of that the Dispatch shows nothing for before it may delete it (Dispatch spec
-    /// 6.3); a failed call or commit.
+    /// evidence of that the Dispatch shows nothing for before it may delete it, but for one
+    /// last seen before a provider loss (Dispatch spec 6.3, 12.6 step 5); a failed call or
+    /// commit.
     pub async fn read_claim(
         &mut self,
         claim_key: &[u8; 32],
@@ -752,10 +1119,10 @@ impl App {
 
     /// A fresh claim and the signed entries and proofs from that same checked service answer
     /// (Dispatch spec 6.3, 10.2; Dispatch wire 6.8, 7.4.8). A tombstone can have no entries.
-    /// When the Dispatch answers `404` after a claim's deletion time while this app still
-    /// keeps evidence of it, returns [`ClaimLookup::DeletedAfterFinish`] carrying that
-    /// kept evidence (retained until its own retention bound) rather than
-    /// [`ClaimLookup::Absent`].
+    /// When the Dispatch answers `404` after a claim's deletion time, or after a provider loss
+    /// since the app last saw the claim, while this app still keeps evidence of it, returns
+    /// [`ClaimLookup::DeletedAfterFinish`] carrying that kept evidence (retained until its own
+    /// retention bound) rather than [`ClaimLookup::Absent`].
     ///
     /// # Errors
     ///
@@ -789,44 +1156,19 @@ impl App {
             Err(reason) => return Err(self.raise(Alarm::Rollback { reason }).await),
         };
         let mut tx = self.tx()?;
-        let mut kept = self.kept_claim(claim_key).await?.unwrap_or(KeptClaim {
-            view: Value::Null,
-            settled_proof: None,
-            last_entry_ms: None,
-            observed_at_ms: None,
-            unresolved_at_ms: None,
-            own_deadline: ObligationDeadline::NotKnown,
-            deleted: false,
-        });
-        let held_view = kept.view();
-        let held_settled = held_view
-            .as_ref()
-            .is_ok_and(|v| v.status == ClaimStatus::Settled);
-        let step_held = held_view.map_or(0, |v| v.step);
-        // Once this app has seen a claim SETTLED, never let a non-SETTLED view (such as a
-        // recreated FREE claim at step >= step_held) overwrite the kept SETTLED view or bump
-        // its entry/observation timestamps, while still keeping returned entries and writers
-        // (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
-        let preserve_settled = held_settled && read.view.status != ClaimStatus::Settled;
-        if !preserve_settled && read.view.step >= step_held {
-            kept.view = read.view.to_value();
-            kept.deleted = false;
-            if !finished_or_failed(&read.view) {
-                kept.unresolved_at_ms = Some(self.service_now());
-            }
-        }
-        if !preserve_settled && read.entries.is_empty() && kept.observed_at_ms.is_none() {
-            kept.observed_at_ms = Some(self.service_now());
-        }
+        let mut kept = self.kept_claim(claim_key).await?.unwrap_or_default();
+        let mut loss = self.since_loss(claim_key, None).await?;
+        // A kept SETTLED view keeps its times and proof too, while the returned entries and
+        // writers are kept either way.
+        let generation = self.state.meta.generation;
+        let now = self.service_now();
+        let shown = kept.take(&read.view, now, true, generation, loss.as_mut());
+        let taken = shown.map(|shown| shown.note_read(&read, now)).is_some();
         for (entry, item) in read.entries.iter().zip(&answer.entries) {
-            if !preserve_settled {
-                kept.last_entry_ms = Some(
-                    kept.last_entry_ms
-                        .map_or(entry.at_ms, |t| t.max(entry.at_ms)),
-                );
-            }
+            // Read before, by the checks of the answer.
+            let proof = TransitionProof::peek(&item.proof)?;
             tx.put(
-                &entry_key(claim_key, entry.step),
+                &entry_key(claim_key, proof.envelope().generation, entry.step),
                 &KeptEntry {
                     op: item.op.clone(),
                     proof: item.proof.clone(),
@@ -834,14 +1176,12 @@ impl App {
                 },
             )?;
             self.note_entry_writer(&item.op, &mut tx).await?;
-            let state = TransitionProof::peek(&item.proof)
-                .ok()
-                .and_then(|p| ClaimView::from_value(&p.body().state).ok());
-            if state.is_some_and(|s| s.status == ClaimStatus::Settled) {
-                kept.settled_proof = Some(item.proof.clone());
+            let state = ClaimView::from_value(&proof.body().state).ok();
+            if taken && state.is_some_and(|s| s.status == ClaimStatus::Settled) {
+                kept.keep_settled_proof(&proof);
             }
         }
-        tx.put(&claim_key_of(claim_key), &kept)?;
+        Self::put_claim(&mut tx, claim_key, &kept, loss.as_ref())?;
         // Any read of the claim is the read again a stub asked for (Dispatch wire 7.5).
         tx.delete(&reread_key(claim_key))?;
         self.commit(tx).await?;
@@ -903,7 +1243,8 @@ impl App {
             }
             let claim_key = unb64_array::<32>(&rest)
                 .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-            let held = |kept: Option<KeptClaim>| kept.map(|kept| (kept.view, kept.settled_proof));
+            let held =
+                |kept: Option<KeptClaim>| kept.map(|kept| (kept.shown.view, kept.settled_proof));
             let before = held(self.kept_claim(&claim_key).await?);
             if before.is_none() {
                 // No longer held: its evidence went.
@@ -1055,7 +1396,9 @@ impl App {
     /// When the service may have deleted the claim honestly, returns the kept
     /// [`ClaimEvidence`] and leaves it in the store until its own retention bound. A view
     /// that shows an attempt unresolved proves nothing from then on either: an app that was
-    /// closed, or reads the claim before its feed, hasn't seen the attempt's outcome.
+    /// closed, or reads the claim before its feed, hasn't seen the attempt's outcome. Nor does
+    /// any view of a claim no service showed since a provider loss; one that showed it is held
+    /// to what it showed itself (Dispatch spec 12.6 step 5).
     async fn check_missing_claim(
         &mut self,
         claim_key: &[u8; 32],
@@ -1063,21 +1406,14 @@ impl App {
         let Some(mut kept) = self.kept_claim(claim_key).await? else {
             return Ok(None);
         };
-        let Ok(view) = kept.view() else {
+        let mut loss = self.since_loss(claim_key, None).await?;
+        let lost = loss.as_ref().is_some_and(SinceLoss::claim_lost);
+        let shown = kept.current(loss.as_mut());
+        let Ok(view) = shown.view() else {
             return Ok(None);
         };
-        let pin = pin_of(&view);
-        let resolved = finished_or_failed(&view);
-        let last_entry = kept.last_entry_from_ms(resolved);
-        let deletable = deletable_from(&view, last_entry);
-        let now = self.service_now();
-        // A finished claim pinned to "none" whose entries this app never saw (for example a
-        // SETTLED tombstone read by a second app): the app does not know the last entry's
-        // time, so a `404` cannot prove an early deletion (Dispatch spec 6.3, 10.2; Dispatch
-        // wire 6.8).
-        let unprovable_no_pin = resolved && pin == Some(None) && last_entry.is_none();
-        let honest = deletable.is_some_and(|from| now >= from) || unprovable_no_pin;
-        if !honest {
+        let honest = shown.may_have_deleted(&view, self.service_now());
+        if !honest && !lost {
             return Err(self
                 .raise(Alarm::Rollback {
                     reason:
@@ -1087,11 +1423,12 @@ impl App {
                 })
                 .await);
         }
-        // Once: a claim held unresolved is read again after every stub.
-        if !kept.deleted {
-            kept.deleted = true;
+        // Once: a claim held unresolved is read again after every stub. One missing only for the
+        // loss isn't deleted: its pin is judged from the deletion time on.
+        if honest && !shown.deleted {
+            shown.deleted = true;
             let mut tx = self.tx()?;
-            tx.put(&claim_key_of(claim_key), &kept)?;
+            Self::put_claim(&mut tx, claim_key, &kept, loss.as_ref())?;
             self.commit(tx).await?;
             if pin_differs(&view, kept.own_deadline) {
                 self.events.push(AppEvent::ClaimPinDiffers {
@@ -1130,18 +1467,20 @@ impl App {
                 let Ok(view) = kept.view() else {
                     continue;
                 };
-                if !finished_or_failed(&view) {
-                    continue;
-                }
-                let Some(until) = keep_until(&view, kept.own_deadline, kept.evidence_time_ms())
-                else {
-                    continue;
+                let past = |loss: Option<&SinceLoss>| {
+                    kept.keep_until(&view, loss)
+                        .is_some_and(|until| until < horizon)
                 };
-                if until < horizon {
+                if past(None) {
                     let claim_key = unb64_array::<32>(&rest)
                         .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+                    let loss = self.since_loss(&claim_key, None).await?;
+                    if !past(loss.as_ref()) {
+                        continue;
+                    }
+                    tx.delete(&seen_key(&claim_key))?;
                     tx.delete(&claim_key_of(&claim_key))?;
-                    tx.delete_prefix(&format!("{ENTRY_PREFIX}{}/", b64(&claim_key)))?;
+                    tx.delete_prefix(&entries_prefix(&claim_key))?;
                     tx.delete(&reread_key(&claim_key))?;
                     dropped = dropped.saturating_add(1);
                 }
@@ -1173,6 +1512,22 @@ impl App {
             divergent: view.divergent,
             ..ClaimDoubt::default()
         };
+        let loss = self.since_loss(claim_key, None).await?;
+        let lost = loss.is_some_and(|loss| loss.view_lost());
+        // An attempt a claim before left open is an orphan, as the service after a loss takes it
+        // from an upload (Dispatch spec 12.6 step 3), until the claim is SETTLED.
+        if kept.unresolved(&view)
+            && let Some(earlier) = kept.earlier
+        {
+            doubt.next_possibly_duplicate |= earlier.possibly_duplicate;
+            for attempt in earlier.attempts {
+                if attempt.unknown {
+                    doubt.unknown.push(attempt.attempt_id);
+                } else {
+                    doubt.orphaned.push(attempt.attempt_id);
+                }
+            }
+        }
         for attempt in &view.attempts {
             match attempt.outcome {
                 Outcome::Unknown => doubt.unknown.push(attempt.attempt_id),
@@ -1181,14 +1536,19 @@ impl App {
                         >= attempt
                             .opened_at
                             .saturating_add(attempt.orphan_after.saturating_mul(1000));
-                    if attempt.orphaned || aged || kept.deleted || !current(&attempt.owner) {
+                    if lost
+                        || attempt.orphaned
+                        || aged
+                        || kept.shown.deleted
+                        || !current(&attempt.owner)
+                    {
                         doubt.orphaned.push(attempt.attempt_id);
                     }
                 }
                 _ => {}
             }
         }
-        let prefix = format!("{ENTRY_PREFIX}{}/", b64(claim_key));
+        let prefix = entries_prefix(claim_key);
         for (_, entry) in self.reader().scan::<KeptEntry>(&prefix).await? {
             let (Ok(op), Ok(proof)) = (
                 SignedOp::peek(&entry.op),
@@ -1354,51 +1714,37 @@ impl App {
             return Ok(());
         };
         let claim_key = entry.claim_key;
-        let mut kept = self.kept_claim(&claim_key).await?.unwrap_or(KeptClaim {
-            view: Value::Null,
-            settled_proof: None,
-            last_entry_ms: None,
-            observed_at_ms: None,
-            unresolved_at_ms: None,
-            own_deadline: ObligationDeadline::NotKnown,
-            deleted: false,
-        });
-        let held = (kept.view.clone(), kept.settled_proof.clone());
-        let held_view = kept.view();
-        let held_settled = held_view
-            .as_ref()
-            .is_ok_and(|v| v.status == ClaimStatus::Settled);
-        let held_step = held_view.map_or(0, |v| v.step);
-        // Once this app holds a SETTLED view for the claim, a non-SETTLED entry must not
-        // overwrite the kept SETTLED view or advance `last_entry_ms`, while still recording
-        // the entry, `own_deadline`, and writer (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
-        let preserve_settled = held_settled && view.status != ClaimStatus::Settled;
-        if !preserve_settled && view.step >= held_step {
-            kept.view = view.to_value();
-            kept.deleted = false;
-        }
-        if view.status == ClaimStatus::Settled {
-            kept.settled_proof = Some(proof.signed().clone());
+        // Through `tx`: an earlier entry of the claim may be in the same commit.
+        let mut kept: KeptClaim = self
+            .read_in(&claim_key_of(&claim_key), tx)
+            .await?
+            .unwrap_or_default();
+        let held = (kept.shown.view.clone(), kept.settled_proof.clone());
+        let mut loss = self.since_loss(&claim_key, Some(tx)).await?;
+        // A kept SETTLED view keeps its `last_entry_ms` and proof too, while the entry,
+        // `own_deadline` and the writer are recorded either way.
+        let (generation, at) = (proof.envelope().generation, proof.envelope().server_time);
+        if let Some(shown) = kept.take(&view, at, false, generation, loss.as_mut()) {
+            shown.note_entry(at);
+            if view.status == ClaimStatus::Settled {
+                kept.keep_settled_proof(proof);
+            }
         }
         // Raised when what the app holds changed: an entry it already kept, met again (a
         // kept batch's answer, then its item in the feed), changes nothing.
-        let changed = held != (kept.view.clone(), kept.settled_proof.clone());
-        let at = proof.envelope().server_time;
-        if !preserve_settled {
-            kept.last_entry_ms = Some(kept.last_entry_ms.map_or(at, |t| t.max(at)));
-        }
+        let changed = held != (kept.shown.view.clone(), kept.settled_proof.clone());
         if let Some(deadline) = deadline {
             kept.own_deadline = deadline;
         }
-        tx.put(&claim_key_of(&claim_key), &kept)?;
-        tx.put(
-            &entry_key(&claim_key, entry.expected_step),
-            &KeptEntry {
-                op: op.clone(),
-                proof: proof.signed().clone(),
-                seq: proof.envelope().seq,
-            },
-        )?;
+        Self::put_claim(tx, &claim_key, &kept, loss.as_ref())?;
+        // A claim started again has the steps of the one before: the newer entry stays.
+        let key = entry_key(&claim_key, generation, entry.expected_step);
+        let seq = proof.envelope().seq;
+        let at_step: Option<KeptEntry> = self.read_in(&key, tx).await?;
+        if at_step.is_none_or(|kept| kept.seq <= seq) {
+            let (op, proof) = (op.clone(), proof.signed().clone());
+            tx.put(&key, &KeptEntry { op, proof, seq })?;
+        }
         self.note_entry_writer(op, tx).await?;
         if changed {
             self.events.push(AppEvent::ClaimChanged { claim_key });
@@ -1497,22 +1843,176 @@ mod tests {
         // A row without `unresolved_at_ms` and `deleted` reads as one that never set them, and
         // its first read without entries still counts while the view is unresolved.
         let kept = KeptClaim {
-            view: view(None, ClaimStatus::Attempting, Outcome::Open).to_value(),
+            shown: Shown {
+                view: view(None, ClaimStatus::Attempting, Outcome::Open).to_value(),
+                last_entry_ms: Some(DAY),
+                observed_at_ms: Some(2 * DAY),
+                ..Shown::default()
+            },
             settled_proof: None,
-            last_entry_ms: Some(DAY),
-            observed_at_ms: Some(2 * DAY),
-            unresolved_at_ms: None,
             own_deadline: ObligationDeadline::At(DAY),
-            deleted: false,
+            earlier: None,
         };
         let mut stored = serde_json::to_value(&kept).unwrap();
         let members = stored.as_object_mut().unwrap();
+        let mut names: Vec<&String> = members.keys().collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "deleted",
+                "earlier",
+                "last_entry_ms",
+                "observed_at_ms",
+                "own_deadline",
+                "settled_proof",
+                "unresolved_at_ms",
+                "view"
+            ]
+        );
         assert!(members.remove("unresolved_at_ms").is_some());
         assert!(members.remove("deleted").is_some());
         let read = serde_json::from_value::<KeptClaim>(stored).unwrap();
         assert_eq!(read, kept);
-        assert_eq!(read.last_entry_from_ms(false), Some(2 * DAY));
-        assert_eq!(read.last_entry_from_ms(true), Some(DAY));
+        assert_eq!(read.shown.last_entry_from_ms(false), Some(2 * DAY));
+        assert_eq!(read.shown.last_entry_from_ms(true), Some(DAY));
+    }
+
+    #[test]
+    fn test_claims_failed_is_followed_until_the_service_may_delete_it() {
+        // Pinned to "none", its last entry came no earlier than the last read that showed the
+        // attempt open.
+        let kept = KeptClaim {
+            shown: Shown {
+                view: view(None, ClaimStatus::Free, Outcome::Failed).to_value(),
+                last_entry_ms: Some(DAY),
+                unresolved_at_ms: Some(2 * DAY),
+                ..Shown::default()
+            },
+            settled_proof: None,
+            own_deadline: ObligationDeadline::NoDeadline,
+            earlier: None,
+        };
+        let deletable = 2 * DAY + MAX_CLAIM_AGE_MS;
+        assert!(followed(&kept, deletable - 1));
+        assert!(!followed(&kept, deletable));
+    }
+
+    #[test]
+    fn test_claims_last_unresolved_read_never_moves_back() {
+        let open = view(None, ClaimStatus::Attempting, Outcome::Open);
+        let mut shown = Shown::default();
+        assert!(shown.hold(&open));
+        let read = ClaimRead {
+            view: open,
+            entries: Vec::new(),
+        };
+        for now in [2 * DAY, DAY] {
+            shown.note_read(&read, now);
+            assert_eq!(shown.unresolved_at_ms, Some(2 * DAY));
+        }
+        shown.note_read(&read, 3 * DAY);
+        assert_eq!(shown.unresolved_at_ms, Some(3 * DAY));
+        assert_eq!(shown.observed_at_ms, Some(2 * DAY));
+    }
+
+    #[test]
+    fn test_claims_view_after_a_loss_notes_the_newest_generation() {
+        // The service of generation 1 was lost with an attempt open; 2 starts the claim anew,
+        // and 3, moved to, shows it before an item of 2 is read.
+        let of = |attempt_id, status, outcome| {
+            let mut of = view(None, status, outcome);
+            of.attempts[0].attempt_id = attempt_id;
+            of
+        };
+        let lost = of([9; 16], ClaimStatus::Attempting, Outcome::Open);
+        for (status, outcome, left) in [
+            (ClaimStatus::Attempting, Outcome::Open, 1),
+            (ClaimStatus::Settled, Outcome::Done, 0),
+        ] {
+            let mut kept = KeptClaim::default();
+            assert!(kept.shown.hold(&lost));
+            let mut loss = SinceLoss {
+                lost: 1,
+                seen: SeenAt::default(),
+            };
+            let anew = of([2; 16], status, outcome);
+            for (generation, newest) in [(2, 2), (3, 3), (2, 3)] {
+                assert!(
+                    kept.take(&anew, 0, false, generation, Some(&mut loss))
+                        .is_some()
+                );
+                assert_eq!((loss.seen.claim, loss.seen.view), (newest, newest));
+                assert_eq!(kept.shown.view, anew.to_value());
+            }
+            let earlier = kept.earlier.unwrap_or_default();
+            assert_eq!(earlier.attempts.len(), left, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn test_claims_settled_after_each_loss_is_kept_to_the_latest_bound() {
+        let mut kept = KeptClaim::default();
+        for (generation, pinned) in [(1, 90), (2, 30), (3, 10)] {
+            let mut loss = SinceLoss {
+                lost: generation - 1,
+                seen: SeenAt::default(),
+            };
+            let settled = view(Some(pinned * DAY), ClaimStatus::Settled, Outcome::Done);
+            kept.take(&settled, 0, false, generation, Some(&mut loss));
+            assert_eq!(kept.view().unwrap(), settled);
+            let until = Some(90 * DAY + RECONCILIATION_MS);
+            assert_eq!(kept.keep_until(&settled, Some(&loss)), until);
+        }
+    }
+
+    #[test]
+    fn test_claims_another_claim_is_taken_once_the_held_one_may_be_deleted() {
+        // Whatever the held view shows and the app knows of its times, another claim is refused
+        // only until then, at any step. An entry of the held claim met late stays refused.
+        use ClaimStatus::{Attempting, Free, Settled};
+        let read = |view: &ClaimView| ClaimRead {
+            view: view.clone(),
+            entries: Vec::new(),
+        };
+        for (status, outcome) in [
+            (Attempting, Outcome::Open),
+            (Free, Outcome::Unknown),
+            (Free, Outcome::Failed),
+            (Settled, Outcome::Done),
+        ] {
+            for pinned in [Some(10 * DAY), None] {
+                for by_read in [false, true] {
+                    let case = format!("{outcome:?}, {pinned:?}, by a read: {by_read}");
+                    let held = view(pinned, status, outcome);
+                    let mut kept = KeptClaim::default();
+                    let shown = kept.take(&held, DAY, by_read, 1, None).unwrap();
+                    if by_read {
+                        shown.note_read(&read(&held), DAY);
+                    } else {
+                        shown.note_entry(DAY);
+                    }
+                    let from = match pinned {
+                        Some(pinned) => pinned + RECONCILIATION_MS,
+                        // A finished claim whose last entry isn't known: at any time after.
+                        None if by_read && finished_or_failed(&held) => DAY + 1,
+                        None => DAY + MAX_CLAIM_AGE_MS,
+                    };
+                    for step in [1, 2, 3] {
+                        let mut other = view(None, status, outcome);
+                        other.attempts[0].attempt_id = [7; 16];
+                        other.step = step;
+                        for read in [false, true] {
+                            let mut kept = kept.clone();
+                            assert!(kept.take(&other, from - 1, read, 1, None).is_none());
+                            assert_eq!(kept.view().unwrap(), held, "{case}, {step}");
+                            assert!(kept.take(&other, from, read, 1, None).is_some());
+                            assert_eq!(kept.view().unwrap(), other, "{case}, {step}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

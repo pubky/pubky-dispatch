@@ -858,7 +858,8 @@ pub enum AppEvent {
     /// couldn't be sent now: the network failed, the Dispatch answered `429`, `503` or `410
     /// moved` (a frozen account takes no write and still serves its feed), or the answer
     /// didn't verify; or a `429` earlier asked the app to wait, and its `retry_after` hasn't
-    /// passed, so nothing was sent. The read went on to the feed; the batches stay kept, the
+    /// passed, so nothing was sent; or the Dispatch refused it with a code this client doesn't
+    /// know (Dispatch wire 7.6). The read went on to the feed; the batches stay kept, the
     /// same bytes, and go again first at the next read or write (Dispatch wire 6.4 step 5). A
     /// refusal about the caller, such as `403 cert_expired`, comes when the request is
     /// authenticated, so the feed's read is refused too, and the read fails with that error
@@ -867,7 +868,8 @@ pub enum AppEvent {
     KeptBatchesWaiting {
         /// How many batches are kept now.
         kept: u64,
-        /// The Dispatch's error code; `None` for the network or an answer that didn't verify.
+        /// The Dispatch's error code, also one this client doesn't know; `None` for the network
+        /// or an answer that didn't verify.
         code: Option<String>,
     },
     /// A kept batch wasn't carried to the new service: one holding an `attempt` after a

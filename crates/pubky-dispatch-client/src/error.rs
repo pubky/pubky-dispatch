@@ -163,6 +163,22 @@ pub enum ClientError {
         known_version: Option<u64>,
         /// `retry_after` in seconds, on `429 rate_limited` (Dispatch wire 7.6).
         retry_after: Option<u64>,
+        /// Whether the answer carried a head, which a creation conflict never does (Dispatch
+        /// wire 7.1).
+        head_present: bool,
+    },
+    /// An error answer checked as [`ClientError::Dispatch`] is, whose code this client doesn't
+    /// know, as a later service may give one: a refusal of this request, read by its status
+    /// ([`ClientError::retry`]). It is final for no bytes, so it says nothing of an earlier send
+    /// of them (Dispatch wire 7.6).
+    #[error("{code} (status {status}), a code this client doesn't know")]
+    UnknownCode {
+        /// The HTTP status, a `4xx` or `5xx`.
+        status: u16,
+        /// The code: 1 to 64 characters `a` to `z`, `0` to `9` and `_`, for a log.
+        code: String,
+        /// `retry_after` in seconds, where the answer gives one (Dispatch wire 7.6).
+        retry_after: Option<u64>,
     },
     /// The request didn't reach the Dispatch, or its answer didn't come back.
     #[error(transparent)]
@@ -228,16 +244,48 @@ pub enum ClientError {
 
 impl ClientError {
     /// Whether the same request may succeed later, by the Retry column of Dispatch spec 6.4,
-    /// for an error answer of the Dispatch; `None` for every other failure.
+    /// for an error answer of the Dispatch; `None` for every other failure. An answer with a
+    /// code this client doesn't know says so by its status: `429`, `408`, `425` and `5xx` ask
+    /// to try again later, after its `retry_after` where it gives one, and any other `4xx` is
+    /// a refusal that is final for no bytes, `None` (Dispatch wire 7.6).
     pub fn retry(&self) -> Option<Retry> {
         match self {
             ClientError::Dispatch { code, .. } => Some(code.retry()),
+            ClientError::UnknownCode { status: 429, .. }
+            | ClientError::UnknownCode {
+                status: 408 | 425 | 500..,
+                retry_after: Some(_),
+                ..
+            } => Some(Retry::AfterRetryAfter),
+            ClientError::UnknownCode {
+                status: 408 | 425 | 500..,
+                ..
+            } => Some(Retry::Yes),
             _ => None,
         }
     }
 
+    /// The code of a refusal this client doesn't know, other than one that asks to try again
+    /// later ([`ClientError::retry`]); `None` for every other failure.
+    pub(crate) fn unknown_refusal(&self) -> Option<&str> {
+        match self {
+            ClientError::UnknownCode { code, .. } if self.retry().is_none() => Some(code),
+            _ => None,
+        }
+    }
+
+    /// The text of the error code of an answer of the Dispatch, for a log: a code this client
+    /// doesn't know included, which [`ClientError::code`] leaves out.
+    pub fn code_text(&self) -> Option<&str> {
+        match self {
+            ClientError::UnknownCode { code, .. } => Some(code),
+            _ => self.code().map(ErrorCode::as_str),
+        }
+    }
+
     /// The error code of an answer of the Dispatch; `None` for every other failure, an answer
-    /// given before the body was read ([`ClientError::BodyUnread`]) included.
+    /// given before the body was read ([`ClientError::BodyUnread`]) or with a code this client
+    /// doesn't know ([`ClientError::UnknownCode`]) included.
     pub fn code(&self) -> Option<ErrorCode> {
         match self {
             ClientError::Dispatch { code, .. } => Some(*code),
@@ -260,6 +308,27 @@ impl ClientError {
             } if *current == pubky_dispatch_core::http::not_hosted_current()
         )
     }
+
+    /// The service answered that it holds another account of the identity than the one the
+    /// request names ([`pubky_dispatch_core::http::is_creation_conflict`]). It is the service's
+    /// word alone, checked with the pinned service key.
+    pub fn is_creation_conflict(&self) -> bool {
+        match self {
+            ClientError::Dispatch {
+                status,
+                code,
+                current,
+                head_present,
+                ..
+            } => pubky_dispatch_core::http::is_creation_conflict(
+                *status,
+                *code,
+                Some(current),
+                *head_present,
+            ),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +344,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: Some(37),
+            head_present: false,
         };
         assert_eq!(error.retry(), Some(Retry::AfterRetryAfter));
         assert_eq!(error.code(), Some(ErrorCode::RateLimited));
@@ -290,6 +360,7 @@ mod tests {
             current,
             known_version: None,
             retry_after: None,
+            head_present: false,
         };
         assert!(not_found(pubky_dispatch_core::http::not_hosted_current()).is_not_hosted());
         // The `404` of a missing object at a hosted account, and one nobody can check, aren't.

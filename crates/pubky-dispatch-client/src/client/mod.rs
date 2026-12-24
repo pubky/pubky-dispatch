@@ -347,7 +347,8 @@ pub(crate) struct TimestampRetry {
 /// `Dispatch-Server-Time`, the head field of the `Dispatch-Head` text as received and the body;
 /// then `Dispatch-Server-Time`; then `Dispatch-Head`, where present, as a head the service key
 /// signed for `account` (Dispatch wire 6.7). An error status is read into
-/// [`ClientError::Dispatch`].
+/// [`ClientError::Dispatch`], or [`ClientError::UnknownCode`] for a code this client doesn't
+/// know.
 ///
 /// A response that carries `Dispatch-Service-Signature`, `Dispatch-Server-Time` or `Dispatch-Head`
 /// more than once, or a `Dispatch-Head` that doesn't read or verify as a head for `account`,
@@ -362,7 +363,7 @@ pub(crate) struct TimestampRetry {
 /// [`ClientError::BadServiceSignature`] for a signature that is missing or doesn't verify,
 /// [`ClientError::InvalidResponse`] for a server time that doesn't read,
 /// [`ClientError::BodyUnread`] for an answer given before the body was read, and
-/// [`ClientError::Dispatch`] for an error answer.
+/// [`ClientError::Dispatch`] or [`ClientError::UnknownCode`] for an error answer.
 pub fn check_response(
     service_key: &[u8; 32],
     account: &[u8; 32],
@@ -435,7 +436,7 @@ fn check_response_with_head(
     };
     if !body_read {
         // Only the answers a service may give before it reads the body (Dispatch wire 7.1).
-        return match parse_error(status, &response.body) {
+        return match parse_error(status, &response.body, head.is_some()) {
             ClientError::Dispatch {
                 code: code @ (ErrorCode::TooLarge | ErrorCode::RateLimited | ErrorCode::NotFound),
                 retry_after,
@@ -456,7 +457,7 @@ fn check_response_with_head(
     })?;
     if !(200..300).contains(&status) {
         return Err(CallError {
-            error: parse_error(status, &response.body),
+            error: parse_error(status, &response.body, head.is_some()),
             head: head.map(Box::new),
         });
     }
@@ -479,9 +480,11 @@ pub(crate) fn verify_head(
 }
 
 /// Read a checked error body: `{ "code", "message", "current", "known_version",
-/// "retry_after" }` (Dispatch wire 7.1, 7.6). The code must be one the wire format defines,
-/// with the status it fixes.
-pub(crate) fn parse_error(status: u16, body: &[u8]) -> ClientError {
+/// "retry_after" }` (Dispatch wire 7.1, 7.6). A code the wire format defines must come with the
+/// status it fixes; one it doesn't define is read by its status
+/// ([`ClientError::UnknownCode`]), and nothing else of its text is kept. `head_present` is
+/// whether the answer carried a head.
+pub(crate) fn parse_error(status: u16, body: &[u8], head_present: bool) -> ClientError {
     let invalid =
         |why: &str| ClientError::InvalidResponse(format!("Dispatch wire 7.6: an error body {why}"));
     let Ok(value) = pubky_dispatch_core::json::parse_json::<Value>(body) else {
@@ -490,23 +493,41 @@ pub(crate) fn parse_error(status: u16, body: &[u8]) -> ClientError {
     let Some(code) = value.get("code").and_then(Value::as_str) else {
         return invalid("has no code");
     };
+    let Some(message) = value.get("message").and_then(Value::as_str) else {
+        return invalid("has no message");
+    };
+    let retry_after = value.get("retry_after").and_then(Value::as_u64);
     let Some(code) = ErrorCode::parse(code) else {
-        return invalid("names a code the wire format doesn't define");
+        if !(400..600).contains(&status) || !is_code(code) {
+            return invalid("names no code");
+        }
+        return ClientError::UnknownCode {
+            status,
+            code: code.to_owned(),
+            retry_after,
+        };
     };
     if code.status() != status {
         return invalid("has a code of another status");
     }
-    let Some(message) = value.get("message").and_then(Value::as_str) else {
-        return invalid("has no message");
-    };
     ClientError::Dispatch {
         status,
         code,
         message: message.to_owned(),
         current: value.get("current").cloned().unwrap_or(Value::Null),
         known_version: value.get("known_version").and_then(Value::as_u64),
-        retry_after: value.get("retry_after").and_then(Value::as_u64),
+        retry_after,
+        head_present,
     }
+}
+
+/// Whether a text has the form of an error code (Dispatch wire 7.6): 1 to 64 characters `a`
+/// to `z`, `0` to `9` and `_`.
+fn is_code(text: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// The `current.server_time` of a verified `401 stale_timestamp`: the service's time base,
@@ -575,11 +596,12 @@ impl OwnAnswer {
                 ClientError::Dispatch {
                     code: ErrorCode::Unavailable,
                     ..
-                } => Some(OwnAnswer::Unavailable),
-                error if error.is_not_hosted() => Some(OwnAnswer::NotHosted),
-                ClientError::Dispatch { .. } | ClientError::BodyUnread { .. } => {
-                    Some(OwnAnswer::Answered)
                 }
+                | ClientError::UnknownCode { status: 500.., .. } => Some(OwnAnswer::Unavailable),
+                error if error.is_not_hosted() => Some(OwnAnswer::NotHosted),
+                ClientError::Dispatch { .. }
+                | ClientError::UnknownCode { .. }
+                | ClientError::BodyUnread { .. } => Some(OwnAnswer::Answered),
                 ClientError::BadServiceSignature { .. }
                 | ClientError::InvalidResponse(_)
                 | ClientError::Chain(_) => Some(OwnAnswer::Unavailable),
@@ -795,7 +817,9 @@ impl DispatchClient {
     /// recovery_required` (7.6); every `503 unavailable`; and the `404` with `current: {
     /// "hosted": false }` of an identity the service doesn't host (7.3 step 2). Only these
     /// may carry the time base; every other answer carries a time the service stamped, or the
-    /// last time it committed for the identity, which no later answer goes behind.
+    /// last time it committed for the identity, which no later answer goes behind. An error
+    /// with a code this client doesn't know may be of a class it can't tell, and counts in no
+    /// comparison either (7.6).
     pub(crate) fn latest_compared_time(&self) -> Option<u64> {
         self.call_times
             .lock()
@@ -1399,7 +1423,7 @@ impl DispatchClient {
             && (checked.is_ok()
                 || matches!(
                     checked.as_ref().map_err(|error| &error.error),
-                    Err(ClientError::Dispatch { .. })
+                    Err(ClientError::Dispatch { .. } | ClientError::UnknownCode { .. })
                 ))
         {
             first.confirm();
@@ -1408,7 +1432,11 @@ impl DispatchClient {
             // Only an authenticated answer supplies the time for this check (Dispatch wire 7.1).
             let signed_ms = match checked.as_ref().map_err(|failure| &failure.error) {
                 Ok(answer) => Some(answer.server_time_ms),
-                Err(ClientError::Dispatch { .. } | ClientError::BodyUnread { .. }) => Some(
+                Err(
+                    ClientError::Dispatch { .. }
+                    | ClientError::UnknownCode { .. }
+                    | ClientError::BodyUnread { .. },
+                ) => Some(
                     response
                         .header(header::SERVER_TIME)
                         .and_then(|time| parse_rfc3339(time).ok())

@@ -839,10 +839,10 @@ impl Signer {
         let mut sends = 0;
         loop {
             sends += 1;
-            let error = match RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
+            let answer = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
                 .enroll(&enrollment)
-                .await
-            {
+                .await;
+            let error = match self.answered(answer).await? {
                 Ok(answer) => return Ok(answer),
                 Err(error) => error,
             };
@@ -963,7 +963,8 @@ impl Signer {
         if !staged(&self.read_apps().await?) {
             return Ok(());
         }
-        self.service_client()?.recovery_admission().await?;
+        let ended = self.service_client()?.recovery_admission().await;
+        self.answered(ended).await??;
         if staged(&self.read_apps().await?) {
             return Err(SignerError::InvalidData(
                 pubky_dispatch_core::Error::Invalid(

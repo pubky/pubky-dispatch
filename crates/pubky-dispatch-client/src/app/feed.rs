@@ -232,16 +232,19 @@ enum Sent {
 
 /// Whether a call that failed with `error` may pass later unchanged: a transport failure,
 /// or an answer that asks to try again later (`503 unavailable`, `staged`, `429
-/// rate_limited`, `quota_exceeded`; Dispatch spec 6.4). A wait on such a failure holds the
+/// rate_limited`, `quota_exceeded`, or an unknown code whose status says so; Dispatch spec
+/// 6.4, Dispatch wire 7.6). A wait on such a failure holds the
 /// read; any other failure is the read's error.
 fn may_pass_unchanged(error: &AppError) -> bool {
     match error {
         AppError::Transport(_) => true,
-        AppError::Dispatch(ClientError::Dispatch { code, .. }) => matches!(
-            code.retry(),
-            pubky_dispatch_core::http::Retry::Yes
-                | pubky_dispatch_core::http::Retry::AfterRetryAfter
-                | pubky_dispatch_core::http::Retry::WhenLimitFrees
+        AppError::Dispatch(answer) => matches!(
+            answer.retry(),
+            Some(
+                pubky_dispatch_core::http::Retry::Yes
+                    | pubky_dispatch_core::http::Retry::AfterRetryAfter
+                    | pubky_dispatch_core::http::Retry::WhenLimitFrees
+            )
         ),
         _ => false,
     }
@@ -408,7 +411,8 @@ impl App {
     /// own requests, as a feed item's), so no step waits for ever behind a slow one. It doesn't
     /// bound the whole read:
     /// - an item processed after it still makes its own requests, its sender's
-    ///   `identity.json` and its effect's batch;
+    ///   `identity.json` and its effect's batch. A sender's document that couldn't be read is
+    ///   asked for once a read, however many of its messages wait for it;
     /// - the read's other steps take no budget and make their requests whatever the time,
     ///   among them the admission lists' refresh, the kept effect, the owed record
     ///   delivery, the owed calls, the scope keys and key bundle parts, the records'
@@ -441,6 +445,7 @@ impl App {
     /// and the next read resumes from the store.
     pub async fn receive(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             self.last_collection_read = None;
             self.ready_local().await?;
             let paused = self.state.pause.is_some();
@@ -2052,14 +2057,19 @@ impl App {
                     self.note_processed(entry, &received, &[], read)?;
                     return Ok(self.dropped(entry.seq, 10, reason));
                 }
-                Outcome::Need(needs) => match self.read_needs(&needs, &mut fetched).await? {
-                    Needs::Read => continue,
-                    Needs::Wait => return Ok(Step::Hold),
-                    Needs::TooMany => {
-                        self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
-                        return Ok(Step::Pass);
+                Outcome::Need(needs) => {
+                    // A claim is read, and kept, over what the store holds of it: the entries
+                    // passed before are committed first.
+                    self.commit_read(read).await?;
+                    match self.read_needs(&needs, &mut fetched).await? {
+                        Needs::Read => continue,
+                        Needs::Wait => return Ok(Step::Hold),
+                        Needs::TooMany => {
+                            self.park(entry, &received.plaintext, ParkReason::TooManyReads, read)?;
+                            return Ok(Step::Pass);
+                        }
                     }
-                },
+                }
                 Outcome::Retry(failure) => {
                     return self.retry_later(entry, &received.plaintext, parked, failure, read);
                 }
@@ -2298,8 +2308,13 @@ impl App {
             let fetch = match self.read_claim_inner(&claim_key).await {
                 Ok(lookup) => lookup.into_fetch(),
                 Err(error) => match &error {
-                    AppError::Dispatch(_) => match refused_for_good(&error) {
-                        Some(code) => ClaimFetch::Refused(code.as_str().to_owned()),
+                    // A refusal with an unknown code is the protocol's to judge: the entry
+                    // would otherwise hold the feed for as long as the service gives it.
+                    AppError::Dispatch(answer) => match refused_for_good(&error)
+                        .map(ErrorCode::as_str)
+                        .or(answer.unknown_refusal())
+                    {
+                        Some(code) => ClaimFetch::Refused(code.to_owned()),
                         // `429`, `503`, an answer that doesn't verify: read again later.
                         None => return Ok(Needs::Wait),
                     },
@@ -3522,7 +3537,9 @@ impl App {
     /// The sender's newest `identity.json` for check 7: the own one, or a copy at most 10
     /// minutes old, read again from the Homeserver otherwise (`force` reads it again
     /// whatever its age), with whether it was read in this call. `None` when it can't be
-    /// read now, the read gave no copy under 10 minutes old, or the identity equivocated.
+    /// read now, the read gave no copy under 10 minutes old, or the identity equivocated. One
+    /// this read of the feed couldn't read isn't read again, `force` or not
+    /// ([`App::begin_reads`]).
     async fn sender_doc(
         &mut self,
         sender: &[u8; 32],
@@ -3543,9 +3560,8 @@ impl App {
         {
             return Ok(Some((doc.clone(), false)));
         }
-        let fetched = match identity::read_homeserver(self.env.homeserver.as_ref(), sender).await {
-            Ok(Some(doc)) => doc,
-            Ok(None) | Err(_) => return Ok(None),
+        let Some(fetched) = self.read_once(sender).await else {
+            return Ok(None);
         };
         let Some((doc, read_ms)) = self
             .observe_peer_copy(
@@ -3875,7 +3891,8 @@ impl App {
     /// replacement leaves it unknown, so the next read owes a gap again unless a whole
     /// copy was too large (`App::refresh_lists_if_owed`). A read that fails or is refused
     /// leaves the gap owed and the read held; only an answer that verifies but can't be
-    /// read tells the gap without the list (`list_read` false). Such a
+    /// read, or refuses with a code this client doesn't know, tells the gap without the
+    /// list (`list_read` false). Such a
     /// protocol is told `list_read` false at each read for as long as the answer can't be
     /// read, and the list once it can.
     /// Whether a gap is still owed.
@@ -3913,6 +3930,9 @@ impl App {
                 AppError::Dispatch(crate::error::ClientError::InvalidResponse(_))
                 | AppError::InvalidData(_),
             ) => None,
+            // So is one refused with a code this client doesn't know, which may last as long
+            // as this version runs: the read goes on (Dispatch wire 7.6).
+            Err(AppError::Dispatch(answer)) if answer.unknown_refusal().is_some() => None,
             // What may pass later unchanged, a transport failure, `503`, `429` or a limit
             // that frees: the gap stays owed, and the read holds.
             Err(error) if may_pass_unchanged(&error) => {

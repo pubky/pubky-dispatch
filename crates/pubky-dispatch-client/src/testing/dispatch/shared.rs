@@ -374,6 +374,12 @@ impl Shared {
         (records, entries)
     }
 
+    /// Delete the claim at `claim_key`, with its entries.
+    pub(crate) fn delete_claim(&mut self, claim_key: &[u8; 32]) {
+        self.claims.remove(claim_key);
+        self.entries.remove(claim_key);
+    }
+
     /// Whether the entry at `seq` belongs to the claim held at `claim_key`, and that claim
     /// isn't a tombstone: a compacted or deleted claim's entries are gone (Dispatch wire 6.8
     /// "Tombstones", 7.5).
@@ -1250,8 +1256,7 @@ impl Inner {
             .get(claim_key)
             .is_some_and(|claim| claim.deletable(now, MAX_CLAIM_AGE_MS))
         {
-            self.shared.claims.remove(claim_key);
-            self.shared.entries.remove(claim_key);
+            self.shared.delete_claim(claim_key);
         }
         let Some(claim) = self.shared.claims.get(claim_key) else {
             return bad(ErrorCode::NotFound, "no claim", json!(null));

@@ -3,7 +3,7 @@
 //! age limit and the signing install, with the version and generation rules, the standing of
 //! a certificate and equivocation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -231,23 +231,20 @@ impl IdentityBody {
             return invalid("Dispatch wire 3.3: version, generation and data_epoch start at 1");
         }
         self.inbox.check()?;
-        for (i, app) in self.apps.iter().enumerate() {
-            if self.apps.iter().take(i).any(|a| a.app_id == app.app_id) {
+        // `removed` only grows, so it is looked up rather than searched for each entry: all of
+        // it, past an App ID listed twice, which is named only after the rules of `apps`.
+        let removed: BTreeSet<_> = self.removed.iter().map(|r| r.app_id).collect();
+        let mut listed = BTreeSet::new();
+        for app in &self.apps {
+            if !listed.insert(app.app_id) {
                 return invalid("Dispatch wire 3.3: an App ID twice in apps");
             }
-            if self.removed.iter().any(|r| r.app_id == app.app_id) {
+            if removed.contains(&app.app_id) {
                 return invalid("Dispatch wire 3.3: an App ID in both apps and removed");
             }
         }
-        for (i, removed) in self.removed.iter().enumerate() {
-            if self
-                .removed
-                .iter()
-                .take(i)
-                .any(|r| r.app_id == removed.app_id)
-            {
-                return invalid("Dispatch wire 3.3: an App ID twice in removed");
-            }
+        if removed.len() != self.removed.len() {
+            return invalid("Dispatch wire 3.3: an App ID twice in removed");
         }
         if self.record_max_age == Some(0) {
             return invalid("Dispatch wire 3.3: record_max_age is at least 1");
@@ -882,6 +879,21 @@ mod tests {
         };
         removed_twice.removed.extend([r, r]);
         assert!(removed_twice.check(&identity().public()).is_err());
+        // With several faults the first broken rule is named: those of `apps`, app by app, and
+        // `removed` last.
+        let named = |b: &IdentityBody| b.check(&identity().public()).unwrap_err().to_string();
+        assert!(named(&removed_twice).contains("twice in removed"));
+        let mut apps_twice = removed_twice.clone();
+        apps_twice.apps.push(apps_twice.apps[0]);
+        assert!(named(&apps_twice).contains("twice in apps"));
+        // The app in both lists stands after the one removed twice.
+        for mut several in [removed_twice, apps_twice] {
+            several.removed.push(RemovedApp {
+                app_id: app().app_id_bytes(),
+                distrust_from: 0,
+            });
+            assert!(named(&several).contains("both"));
+        }
     }
 
     #[test]

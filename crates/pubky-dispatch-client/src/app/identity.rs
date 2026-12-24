@@ -187,6 +187,10 @@ impl App {
 pub trait HomeserverReader: Send + Sync {
     /// The bytes at `path` on `identity`'s Homeserver, `None` when there is no such file.
     ///
+    /// The app may have several reads of different identities under way at the same time
+    /// ([`super::App::flush_outbox`]), and a host may run some beside the app's other calls
+    /// ([`super::RecipientLookup`]).
+    ///
     /// # Errors
     ///
     /// A [`TransportError`] when the Homeserver can't be read now.

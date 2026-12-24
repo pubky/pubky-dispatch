@@ -78,7 +78,7 @@ checkpoint_at_head = false
 mark_lagging = true
 notify_per_min = 20
 connect_per_min = 5
-flag_after = 3
+flag_after = 0                         # off; refusals by its own rates that flag a sender
 
 # Trusted time (Dispatch wire 7.3).
 [trusted_time]

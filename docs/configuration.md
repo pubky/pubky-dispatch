@@ -79,11 +79,14 @@ Limits, quotas and rates, under their Dispatch wire 9.2 names, with the wire for
 - `app_limit` is between 1 and 255;
 - `max_claim_age_ms` (400 days) and `batch_proofs_ms` (30 days) may be raised but not lowered, since apps rely on them;
 - `claim_share_percent` and `sender_share_percent` are between 1 and 100;
+- `flag_after` may be 0, which turns sender flags off;
 - the other limits are at least 1.
 
 `max_deny` is not a setting: the deny list holds at most 10,000 entries at every service, so a user's deny list always fits the service they recover at (Dispatch wire 9.2). A file that names it is refused as an unknown key.
 
 **New accounts.** `new_accounts_per_source_per_min` (60) is how many accounts one network source may create a minute. Enrollments past it get `429 rate_limited`, and signers send them again by themselves. An account that exists is never refused by it, nor is an identity that takes over the mark of an account the service lost. Many users can share one address, as behind a mobile carrier, so raise it for a service that expects many sign-ups from one network. Behind a reverse proxy that `proxy.trusted` doesn't name, every client has the proxy's address and shares this one limit.
+
+**Sender flags** (Dispatch wire 9.4) are off by default: `flag_after` is 0, so no refusal is counted and `GET /v1/{id}/allow` answers an empty `flagged`. With `flag_after = 3`, a sender whose own rate limits refused it three times shows there, and apps create nothing new for its messages. Hits don't expire. One burst can be enough: with `notify_per_min` at 20, a sender's 23rd notifying message to one account within a minute is its third refusal. Turn flags on only if your users' apps let them see a flagged sender. The rate limits, a sender's share of the inbox and the user's own deny list work the same either way.
 
 **Chain stub retention** (Dispatch wire 7.4.4 "Checkpoints", 9.1) is on by default. At each request to an account from a verified caller, the service signs a checkpoint and drops the chain stubs behind it that no current app needs. A stub goes once every current app's cursor has passed it or once it is `cursor_hold_ms` old (30 days). It is never cut inside a batch, the head never goes, and nothing goes while the account's state is behind its mark. A checkpoint is signed once `checkpoint_behind` stubs (1,000) may go past the last one, at the newest of them, or, with `checkpoint_at_head`, at the head once that many chain items were added since. The batch records whose proofs are gone go with their stubs. The settings:
 
@@ -193,7 +196,7 @@ The last rule fires on any request answered with the recovery notice, `503 recov
 
 ### `[database]`
 
-PostgreSQL 14 or later. The service database role needs the `TEMPORARY` database privilege. Each writing connection uses a temporary table to compare the first and last values of the rows a request touches. Space usage grows with the rows touched in that transaction. PostgreSQL clears these entries at commit.
+PostgreSQL 14 or later. The service database role needs the `TEMPORARY` database privilege. Each writing connection opens with a temporary table, which compares the first and last values of the rows a request touches. It holds them whole and uncompressed, documents included, since compressing them took longer than the rest of a request that drops large documents. Space usage grows with the rows touched in that transaction, to about twice their documents' size. PostgreSQL clears these entries at commit.
 
 | Setting | Default | Meaning |
 |---|---|---|

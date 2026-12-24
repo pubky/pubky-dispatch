@@ -245,6 +245,9 @@ pub struct Signer {
     /// Set before a possibly committing await: cancellation or an ambiguous answer requires
     /// the records and flow to be read again before the next step.
     unsure: bool,
+    /// Set while a restore or a take-over goes on with these records: what it restores from
+    /// judges the copies of an account they don't name ([`Signer::judged`]).
+    restores_next: bool,
     /// What the [`Signer::run_due`] in progress left because a bound cut it short.
     left: RunDue,
     /// What the public call in progress may still do: one budget for the whole call, however
@@ -402,6 +405,7 @@ impl Signer {
             state,
             flow,
             unsure: false,
+            restores_next: false,
             left: RunDue::default(),
             run: Arc::default(),
         };
@@ -539,14 +543,29 @@ impl Signer {
                 // Only once published: a version waiting for an alarm to be cleared waits
                 // with it (Dispatch wire 7.4.14).
                 let published = self.state.newest.as_ref().is_some_and(|n| n.published);
-                if published
-                    && self.state.admission_owed
-                    && self.end_owed_admission().await.is_err()
-                {
-                    let mut state = self.state.clone();
-                    state.alert(Alert::AdmissionNotEnded);
-                    if state != self.state {
-                        self.commit(state, self.flow.clone()).await?;
+                if published && self.state.admission_owed {
+                    match self.end_owed_admission().await {
+                        Ok(()) => {}
+                        // The service holds another account, or a copy stops this install, as
+                        // at any other step: that is the error, and no failure of this one.
+                        Err(error)
+                            if error.is_creation_conflict()
+                                || matches!(
+                                    error,
+                                    SignerError::NotNamed { .. }
+                                        | SignerError::Refused(_)
+                                        | SignerError::Alarm(_)
+                                ) =>
+                        {
+                            return Err(error);
+                        }
+                        Err(_) => {
+                            let mut state = self.state.clone();
+                            state.alert(Alert::AdmissionNotEnded);
+                            if state != self.state {
+                                self.commit(state, self.flow.clone()).await?;
+                            }
+                        }
                     }
                 }
                 return Ok(());
@@ -2489,7 +2508,8 @@ impl Signer {
     /// `404` of an identity the service doesn't host, with no erasure of this install's in
     /// progress, is the service's word that it holds no account: it raises
     /// [`Alert::ServiceHoldsNoAccount`], which any other answer the pinned key signs clears
-    /// (Dispatch wire 7.3 step 2, 7.4.16). Neither is raised once the account is erased.
+    /// (Dispatch wire 7.3 step 2, 7.4.16). Neither is raised once the account is erased. A
+    /// creation conflict clears neither: it shows another account hosted, not this one.
     /// Nothing else changes: a `404` with no request in doubt is never an erasure (Dispatch
     /// wire 7.4.16).
     pub(crate) async fn read_apps(&mut self) -> Result<DispatchRead> {
@@ -2512,19 +2532,27 @@ impl Signer {
         // it does next (Dispatch wire 7.3 step 2, 7.4.16).
         let signed = matches!(
             &read,
-            Ok(_) | Err(ClientError::Dispatch { .. } | ClientError::InvalidResponse(_))
+            Ok(_)
+                | Err(ClientError::Dispatch { .. }
+                    | ClientError::UnknownCode { .. }
+                    | ClientError::InvalidResponse(_))
         );
         // The signed `404` of an identity the service doesn't host is its word that it holds
         // no account, never an answer that shows one hosted (Dispatch wire 7.3 step 2, 7.4.16).
         let not_held = read.as_ref().err().is_some_and(ClientError::is_not_hosted);
         let unsigned_404 = matches!(&read, Err(ClientError::BadServiceSignature { status: 404 }));
+        // Nor is a creation conflict: the account it shows is another one (Dispatch wire 7.1).
+        let conflict = read
+            .as_ref()
+            .err()
+            .is_some_and(ClientError::is_creation_conflict);
         let mut state = self.state.clone();
-        if signed {
+        if signed && !conflict {
             state
                 .alerts
                 .retain(|alert| *alert != Alert::AccountNotHosted);
         }
-        if signed && !not_held {
+        if signed && !conflict && !not_held {
             state
                 .alerts
                 .retain(|alert| *alert != Alert::ServiceHoldsNoAccount);
@@ -2578,12 +2606,79 @@ impl Signer {
         if state != self.state || flow != self.flow {
             self.commit(state, flow).await?;
         }
-        let (answer, head) = read?;
+        let (answer, head) = self.answered(read).await??;
         Ok(DispatchRead {
             answer,
             head_generation: head.filter(|head| head.seq > 0).map(|head| head.generation),
             device_ms,
         })
+    }
+
+    /// `answer`, what the service answered to a request under the account these records name.
+    /// The answer to every request a signer's own steps send goes through here before the step
+    /// looks at it: a creation conflict is about that account and says nothing of what was
+    /// asked, so it ends the step as [`Signer::judged`] says, and none takes it as a refusal.
+    /// A caller that goes on past a failed step still returns it
+    /// ([`SignerError::is_creation_conflict`]). Only an erasure's answer is recorded first. A
+    /// restore, a recovery with the key alone and a take-over received read the account they
+    /// go to with checks of their own.
+    pub(super) async fn answered<T>(
+        &mut self,
+        answer: std::result::Result<T, ClientError>,
+    ) -> Result<std::result::Result<T, ClientError>> {
+        match answer {
+            Err(error) if error.is_creation_conflict() => Err(self.judged(error).await),
+            answer => Ok(answer),
+        }
+    }
+
+    /// What a step returns for `error`, the answer it got from the service. A creation
+    /// conflict says that the service holds another account than these records name, as after
+    /// another install set the identity up there again. That is the service's word alone, so
+    /// what the identity key signed on the Homeserver decides ([`Signer::judge_signed_copies`]):
+    /// a copy that shows another install as the signer, or a newer version of this install's
+    /// own, stops this one as it does anywhere else. Where none does, or the Homeserver can't
+    /// be read, the conflict is the error and nothing changes (Dispatch spec 12.8). A hand-over
+    /// in progress judges its copies itself, and so does a restore that comes next.
+    pub(super) async fn judged(&mut self, error: ClientError) -> SignerError {
+        if !error.is_creation_conflict() || self.state.handing_over.is_some() || self.restores_next
+        {
+            return error.into();
+        }
+        match Box::pin(self.judge_signed_copies()).await {
+            Ok(()) | Err(SignerError::Homeserver(_)) => error.into(),
+            Err(stopped) => stopped,
+        }
+    }
+
+    /// Judge the signer backup and a newer `identity.json` on the Homeserver, asking the
+    /// service nothing. The backup comes first: it names the account it is of, which tells
+    /// another account's version from one of these records' own whatever its number.
+    async fn judge_signed_copies(&mut self) -> Result<()> {
+        let backup = self
+            .env
+            .homeserver
+            .get(SIGNER_BACKUP_PATH)
+            .await
+            .map_err(SignerError::Homeserver)?;
+        let found = backup.map(|bytes| self.open_backup(&bytes)).transpose()?;
+        if let Some(found) = found.flatten()
+            && !self.restored_from(&found.identity_doc)?
+        {
+            self.judge_backup(&found).await?;
+        }
+        let copy = self.published_identity().await?;
+        if let Some(mark) = self.state.newest_doc()? {
+            let newer = copy.filter(|copy| copy.version() > mark.version());
+            self.judge_homeserver_copy(&mark, newer).await?;
+        } else if let Some(copy) = copy.filter(|copy| {
+            // Before this install's first delivery there is no mark: as for a backup, any
+            // other install's version counts, and one of its own above what it signed.
+            copy.body().signer != self.state.install || copy.version() > self.state.signed_through
+        }) {
+            self.adopt(copy, Source::Homeserver).await?;
+        }
+        Ok(())
     }
 
     /// Judge the Dispatch's copy of `identity.json`, `held` as `GET /apps` gave it, against the
@@ -2781,7 +2876,8 @@ impl Signer {
             identity: doc.clone(),
             prev,
         };
-        match self.account_client(&account)?.put_identity(&delivery).await {
+        let answer = self.account_client(&account)?.put_identity(&delivery).await;
+        match self.answered(answer).await? {
             Ok(answer) => {
                 let delivered_at = answer
                     .proofs
@@ -4828,6 +4924,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         };
         for error in [
             dispatch(400, ErrorCode::BadRequest),

@@ -224,6 +224,18 @@ pub enum Fault {
         /// The answer's `current`.
         current: Value,
     },
+    /// Answer an error whose code Dispatch wire 7.6 doesn't list, as a later service may,
+    /// without applying anything.
+    UnknownCode {
+        /// A part of the request's path and query.
+        path: String,
+        /// The status answered.
+        status: u16,
+        /// The code answered.
+        code: String,
+        /// The answer's `retry_after`, in seconds.
+        retry_after: Option<u64>,
+    },
     /// Apply the request, then lose the answer: the caller sees a timeout.
     LoseAnswer {
         /// A part of the request's path and query.
@@ -460,6 +472,9 @@ pub(crate) struct Inner {
     /// The service time of the enrollment that named `kept_app_ids`, their `revoked_at` in
     /// `GET /apps` (Dispatch wire 7.4.12).
     pub(crate) kept_at: u64,
+    /// What `GET /apps` shows as an app's `listed_cert` in place of the certificate held
+    /// ([`ScriptedDispatch::show_listed_cert`]).
+    pub(crate) shown_listed_certs: BTreeMap<[u8; 16], Value>,
     /// The transition proof of the newest `identity.json` delivery, which a retry gets again
     /// (Dispatch wire 7.4.2).
     pub(crate) delivery_proof: Option<SignedDoc>,
@@ -574,6 +589,7 @@ impl Inner {
             withheld_enrollment: None,
             kept_app_ids: Vec::new(),
             kept_at: 0,
+            shown_listed_certs: BTreeMap::new(),
             delivery_proof: None,
             enroll_limits: pubky_dispatch_core::records::Limits::default(),
             listed_at_epoch: BTreeMap::new(),
@@ -733,6 +749,15 @@ pub(crate) fn bad(code: ErrorCode, message: &str, current: Value) -> Answer {
         body["retry_after"] = json!(SCRIPTED_RETRY_AFTER_S);
     }
     (code.status(), body)
+}
+
+/// The body of an error whose code Dispatch wire 7.6 doesn't list.
+pub(crate) fn unknown_code(code: &str, retry_after: Option<u64>) -> Value {
+    let mut body = json!({ "code": code, "message": "scripted" });
+    if let Some(seconds) = retry_after {
+        body["retry_after"] = json!(seconds);
+    }
+    body
 }
 
 /// `name=value` pairs joined by `&`, names and values percent-decoded; `None` for a bad
@@ -1155,6 +1180,12 @@ impl ScriptedDispatch {
         held.departed_at = None;
     }
 
+    /// A faulty service: from now on `GET /apps` shows `value` as `app`'s `listed_cert`
+    /// (Dispatch wire 7.4.12), whatever certificate it holds; `null` withholds it.
+    pub fn show_listed_cert(&self, app: [u8; 16], value: Value) {
+        self.lock().shown_listed_certs.insert(app, value);
+    }
+
     /// A faulty service, such as one set back to an earlier copy of its database: it no
     /// longer knows that `app` was revoked or departed, nor that its enrollment kept it for
     /// good, and serves it again.
@@ -1384,6 +1415,7 @@ impl ScriptedDispatch {
         let mut head_at = None;
         let matching = inner.faults.iter().position(|fault| match fault {
             Fault::Error { path: p, .. }
+            | Fault::UnknownCode { path: p, .. }
             | Fault::LoseAnswer { path: p }
             | Fault::Unanswered { path: p, .. }
             | Fault::LoseAnswerAfter { path: p, .. }
@@ -1421,6 +1453,16 @@ impl ScriptedDispatch {
                         let at = inner.stamped_ms;
                         return Ok(inner.respond_at(&inner.service, request, status, &body, at));
                     }
+                    return Ok(inner.respond(request, status, &body));
+                }
+                Some(Fault::UnknownCode {
+                    status,
+                    code,
+                    retry_after,
+                    ..
+                }) => {
+                    inner.seen(request);
+                    let body = unknown_code(&code, retry_after);
                     return Ok(inner.respond(request, status, &body));
                 }
                 Some(Fault::LoseAnswer { .. } | Fault::LoseAnswerAfter { .. }) => lose = true,

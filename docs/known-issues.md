@@ -4,15 +4,19 @@ Pubky Dispatch is in development and is not yet safe for real keys or funds. Thi
 
 ## What will still change
 
-`RecordJob`, `OutgoingMessage::record`, `SignedMessage::record`, `SignedMessage::with_record`, `Protocol::sent_record`, `AppEvent::RecordJobDropped` and `AppEvent::RecordJobStopped` are removed. Write a record that reflects a message in the batch that queues the message (`OpBatch::queue`), or call `App::update_record` after `AppEvent::MessageAccepted`. A stored outbox entry or backup that names such a write still opens, and its message is still sent, without the write. A store or backup that still holds one of the two events unacknowledged is not read: acknowledge it with the earlier build first.
+`RecordJob`, `OutgoingMessage::record`, `SignedMessage::record`, `SignedMessage::with_record`, `Protocol::sent_record`, `AppEvent::RecordJobDropped` and `AppEvent::RecordJobStopped` are removed. Write a record that reflects a message in the batch that queues the message (`OpBatch::queue`), or call `App::update_record` after `AppEvent::MessageAccepted`. A store or backup that still holds one of the two events unacknowledged is not read.
 
 For a shared record, derive the collection ID with `collection_id(&identity, &naming_key, name)` or the client's `Collection::id(&identity, &naming_key)`. Pass that ID to `NamingKey::record_blind`, `NamingKey::record_key` and `record_key_from_blinded`. `NamingKey::record_key` takes a `&Policy` and returns a `Result`. Every `RecordPut` requires `IdInputs { blinded_key }`. The derivation labels are `labels::derive::COLLECTION_ID` and `labels::derive::RECORD_BLIND`. A reader can verify the signed binding with `RecordPut::check_address()` (Dispatch wire 1.5, 6.2).
 
 Client stores and both backup forms use version 3. Version 2 and earlier are refused at open or decode. Each held record requires its signed blind. An app that learned a record by listing can use `App::held_record_op` with its key. Both backup writers carry a signed key-bundle part. A fresh restore must open a matching part from the backup or service. An in-place restore must match the installed naming key. Handle `Refusal::BackupNamingKey` by offering a backup with a signed part, reissue of the app's key bundle, or identity-key recovery and approval of the app again (Dispatch spec 12.4, Dispatch wire 3.5, 7.4.11).
 
+`AppStatus`, an app in the answer of `GET /v1/{id}/apps`, carries `listed_cert: Option<SignedDoc>`, the certificate the newest `identity.json` lists for it (Dispatch wire 7.4.12), as the service shows it and unverified. Callers that build an `AppStatus` themselves, as in a test, add it; readers change nothing.
+
 `Standing::Removed` carries `until: Option<u64>` alongside `distrust_from` (Dispatch wire 3.8). Callers matching the variant can include `..` when they need only the removal time. For dated record writes, call `Standing::counts_for_write_at(time)`. For messages, pass the original acceptance time to `Standing::counts_at(accepted_at)` so the clock tolerance is applied once.
 
 A signer builds its next version with `IdentityDoc::next_base`, which refuses a document of a later version with `Error::LaterVersion`; the signer returns it, and a signer backup or a hand-over of a later version, as `Refusal::WrittenByLaterVersion`. It replaces `KeyRecoveryStop::UnknownMembers`. Matches on `Error`, `Refusal` and `KeyRecoveryStop`, and their Kotlin and Swift counterparts, change with it.
+
+A reader takes a certificate whose `permissions` holds a name it doesn't know and grants nothing for it (Dispatch wire 3.1). `scopes::check_permissions` leaves such a name out of its result instead of refusing it; for a list about to be signed, call `scopes::check_issued_permissions`, as `AppCert::issue` does. `AppCert::permissions` and `has_permission` give only what is granted, `AppCert::body` the names as signed, and `AppCert::unknown_permissions` the others. `is_reduction` compares the signed names. The signer renews no app with such a certificate: `Refusal::WrittenByLaterVersion` from `Signer::renew` and `Signer::review`, and `RenewalSkip::WrittenByLaterVersion` in `Alert::RenewalSkipped`. Matches on `RenewalSkip` and the bindings' `RenewalSkipFacts` gain that variant, and `AppCertView::permissions` in the bindings is the list as signed.
 
 Every signed and derived value of the Pubky Dispatch changes with its name. Signature and derivation labels start with `pubky-dispatch/v1/` (`labels::PREFIX`; the reserved root `labels::ROOT` is `pubky-dispatch/`), so every signature, key ID, policy hash, record key and chain hash differs. Rebuild every stored or fixture value made under the old labels. A store, database, backup or hand-over from before the change is not read: nothing reads the old spellings.
 
@@ -100,6 +104,7 @@ The core's `taken_over` and `backup_taken_over` take the creation of the account
 
 #### App and transport integration
 
+- An error answer whose code this version doesn't know is `ClientError::UnknownCode`, with its status, code and `retry_after`, no longer `ClientError::InvalidResponse` (Dispatch wire 7.6). Handle it by `retry()`, and log `code_text()`. A message refused with such a code stays queued for a bounded time with `UndeliverableReason::UnknownCode`, and `ClaimFetch::Refused` can carry such a code. The signer bindings report it as `ErrorAnswer` with its `code`, no longer `InvalidResponse`.
 - `MessageFields::to_json_with_body` is no longer public. Pass the body as a JSON object to `Message::new`, then call `Message::to_json` to encode the message. To sign exact bytes, pass the complete encoded message to `MessagePlaintext::sign_json`.
 
 - Read `AllowList::peers` for the result of `App::allow_list` or `DispatchClient::allow`. Each peer has a `kept` flag and an optional `reply` grant. The grant records the original app or invitation hash, its creation time and its last use when known.
@@ -223,6 +228,8 @@ The signer can recover with the identity key alone, at the account's service or,
 
 - `Signer::restore_over_unusable` can recover an outstanding document delivery when its locally retained sealed backup also survives at the Homeserver. Show the usual record-loss confirmation. On `Refusal::FlowInProgress` keep the pending operation. After an interrupted replacement, reopen the same store and call `resume`.
 
+- When another install started a lost account of the identity again, the calls of a signer with records of the earlier account answer `SignerError::NotNamed`, with `Alert::ManagedByOtherInstall`, where they returned the service's `409 conflict`. `Signer::take_over_signing` signs here again over those records, and `Signer::restore_own` answers `NotNamed` and changes nothing. The conflict is still the error while the Homeserver shows no other signer or can't be read. No call takes it as a refusal of what was sent: a renewal, a full bundle, a removal or a provider loss stays pending. `ClientError::is_creation_conflict` tells it from any other. For that, `ClientError::Dispatch` has one more field, `head_present`: code that builds the variant adds it, and code that matches every field by name adds it or `..`.
+
 Hosts handling signer storage errors can offer the existing confirmed restore for `RecordsFault::Damaged`. It reports an invalid binding in the stored signer state. A failed store read or write retains its own error.
 
 ### Stores and backups
@@ -307,5 +314,5 @@ The service's store begins every transaction through a helper of its own, becaus
 
 ## Not yet covered by tests or measurements
 
-Some checks for write-lock ownership, recovery evidence and pending work still lack a test that fails when the individual check is removed. Large recovery transactions, slow connections and outbox operations that repeatedly scan and verify retained messages need measurements at realistic sizes. Cleanup remains in duplicated decision logic, test fixtures and host guidance.
+Some checks for write-lock ownership, recovery evidence and pending work still lack a test that fails when the individual check is removed. Large recovery transactions and slow connections need measurements at realistic sizes. Cleanup remains in duplicated decision logic, test fixtures and host guidance.
 

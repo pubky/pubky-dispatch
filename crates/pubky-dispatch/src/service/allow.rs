@@ -99,6 +99,14 @@ pub(super) struct AllowRead {
 }
 
 impl Service {
+    /// Count a refusal by one of `sender`'s own rates as a hit (Dispatch wire 9.4 Flags),
+    /// where the operator turned flags on: with `flag_after` 0 nothing is counted.
+    pub(super) fn note_flag_hit(&self, txn: &mut AccountTxn, sender: [u8; 32]) {
+        if self.limits.flag_after > 0 {
+            txn.note_flag_hit(sender, self.limits.max_flags);
+        }
+    }
+
     /// `GET /v1/{id}/allow` (Dispatch wire 7.4.6) under the lock, for the own app `reader`,
     /// which needs `lists.read` (`403 permission_missing`). The lists are read after the
     /// lock ([`Service::allow_body`]) from the snapshot this transaction exports under it:
@@ -134,8 +142,9 @@ impl Service {
     }
 
     /// The lists of `read`, whole (Dispatch wire 7.4.6): `flagged` holds every sender with at
-    /// least `flag_after` hits, bounded by `max_flags` (9.4), and `invite_codes` every code
-    /// with uses left and unexpired at the request's service time.
+    /// least `flag_after` hits, bounded by `max_flags`, and is empty where `flag_after` is 0,
+    /// whatever hits the store still holds (9.4); `invite_codes` holds every code with uses
+    /// left and unexpired at the request's service time.
     pub(super) async fn allow_body(read: AllowRead) -> Result<Vec<u8>, ApiError> {
         let AllowRead {
             mut snapshot,
@@ -146,10 +155,14 @@ impl Service {
         let fail = |e: &crate::store::StoreError| store_error(e);
         let peers = snapshot.admission_rows().await.map_err(|e| fail(&e))?;
         let deny = snapshot.deny_rows().await.map_err(|e| fail(&e))?;
-        let flagged = snapshot
-            .flagged_senders(flag_after)
-            .await
-            .map_err(|e| fail(&e))?;
+        let flagged = if flag_after == 0 {
+            Vec::new()
+        } else {
+            snapshot
+                .flagged_senders(flag_after)
+                .await
+                .map_err(|e| fail(&e))?
+        };
         let invites = snapshot
             .live_invite_codes(time_ms)
             .await

@@ -763,6 +763,16 @@ pub fn publish_record(world: &World, app: &App, cert: &AppCert) {
     );
 }
 
+/// No source but the signer's own records and backups shows `app`'s certificate: its record
+/// isn't on the Homeserver, and the service shows none for it (Dispatch wire 7.4.12
+/// `listed_cert`).
+pub fn withhold_certificate(world: &World, app: [u8; 16]) {
+    let mut files = world.homeserver.files.lock().unwrap();
+    files.remove(&app_record_path(&app));
+    drop(files);
+    world.dispatch.show_listed_cert(app, Value::Null);
+}
+
 /// An app holding `notes`, approved and joined, its record published, with its certificate.
 pub async fn joined(world: &World, signer: &mut Signer, seed: u8) -> (App, AppCert) {
     let app = App::with_keys(

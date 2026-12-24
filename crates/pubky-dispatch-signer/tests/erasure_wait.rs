@@ -136,30 +136,41 @@ async fn test_erasure_wait_signed_check_with_homeserver_down_ends_the_wait() {
 
 #[tokio::test]
 async fn test_erasure_wait_signed_error_to_the_check_ends_the_wait() {
-    // T0: 404. T0+2h: the Dispatch answers GET /apps with a signed 503, which ends the wait
-    // (12.7 step 5). T0+24h: 404 again: the wait starts again, and doesn't conclude.
-    let world = World::new();
-    let (mut signer, _, intermediary, _t0, _) = waiting_behind_an_intermediary(&world).await;
-    world.clock.advance_ms(2 * H);
-    intermediary.store(false, Ordering::SeqCst);
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/apps".into(),
-        code: ErrorCode::Unavailable,
-        current: serde_json::Value::Null,
-    });
-    *world.homeserver.down.lock().unwrap() = true;
-    signer.resume().await.unwrap_err();
-    *world.homeserver.down.lock().unwrap() = false;
-    let status_after_signed = signer.status();
-    intermediary.store(true, Ordering::SeqCst);
-    world.clock.advance_ms(22 * H);
-    let now = world.clock.now_ms();
-    let result = signer.resume().await;
-    assert_eq!(status_after_signed, SignerStatus::Erasing);
-    assert_eq!(
-        result.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: now })
-    );
+    // T0: 404. T0+2h: the Dispatch answers GET /apps with a signed 503, or a signed code the
+    // signer doesn't know, which ends the wait (12.7 step 5). T0+24h: 404 again: the wait
+    // starts again, and doesn't conclude.
+    for fault in [
+        DispatchFault::Error {
+            path: "/apps".into(),
+            code: ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        },
+        DispatchFault::UnknownCode {
+            path: "/apps".into(),
+            status: 403,
+            code: "teapot".into(),
+            retry_after: None,
+        },
+    ] {
+        let world = World::new();
+        let (mut signer, _, intermediary, _t0, _) = waiting_behind_an_intermediary(&world).await;
+        world.clock.advance_ms(2 * H);
+        intermediary.store(false, Ordering::SeqCst);
+        world.dispatch.fail_next(fault);
+        *world.homeserver.down.lock().unwrap() = true;
+        signer.resume().await.unwrap_err();
+        *world.homeserver.down.lock().unwrap() = false;
+        let status_after_signed = signer.status();
+        intermediary.store(true, Ordering::SeqCst);
+        world.clock.advance_ms(22 * H);
+        let now = world.clock.now_ms();
+        let result = signer.resume().await;
+        assert_eq!(status_after_signed, SignerStatus::Erasing);
+        assert_eq!(
+            result.unwrap_err(),
+            SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: now })
+        );
+    }
 }
 
 #[tokio::test]

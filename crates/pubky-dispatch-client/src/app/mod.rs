@@ -144,7 +144,7 @@ pub use claims::{
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{
     DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, IdentityLookup, Initiator,
-    MayAct, PEER_DELIVERY_MS, PeerIdentity,
+    LookedUpRecipient, MayAct, PEER_DELIVERY_MS, PeerIdentity, RecipientCopy, RecipientLookup,
 };
 pub use records::{
     Collection, CollectionListed, CurrentCollection, FlaggedWrite, KeptOp, KeptReason,
@@ -153,13 +153,14 @@ pub use records::{
 };
 pub use send::{
     AppendDecision, Delivery, DeliveryOrigin, DeliveryView, MAX_APPEND_RECORDS,
-    MAX_CARRIED_OUTBOX_BYTES, OUTBOX_TRIES_PER_FLUSH, OutboxReport, OutgoingMessage, QueuedMessage,
-    ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage, SignedMessage, UNDELIVERABLE_MAX_MS,
-    UNDELIVERABLE_MS, UNDELIVERABLE_TRIES, UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
+    MAX_CARRIED_OUTBOX_BYTES, OUTBOX_TRIES_PER_FLUSH, OutboxDelivery, OutboxReport,
+    OutgoingMessage, QueuedMessage, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage,
+    SignedMessage, UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_TRIES,
+    UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
@@ -268,6 +269,11 @@ impl CallBudget {
     /// Whether the call has spent its budget at `now_ms`: it starts no further request.
     pub(crate) fn spent(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.began_ms) >= self.budget_ms
+    }
+
+    /// Don't count `ms` of the time since the call began.
+    fn leave_out(&mut self, ms: u64) {
+        self.began_ms = self.began_ms.saturating_add(ms);
     }
 }
 
@@ -960,13 +966,13 @@ pub struct App {
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
     time_fresh_at: Option<ServiceTimeSample>,
-    /// When a kept batch was last answered `429 rate_limited`, and the end of the wait its
-    /// `retry_after` asked, both device clock: no read sends the kept batches again in
+    /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
+    /// wait, both device clock, and the answer's code: no read sends the kept batches again in
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
     /// them at its first read.
-    kept_rate_limited: Option<(u64, u64)>,
-    /// The end of the wait a recovery upload's `429 rate_limited` asked, device clock: no
-    /// upload of a provider loss's steps goes before it. In memory only.
+    kept_wait: Option<(u64, u64, String)>,
+    /// The end of the wait the answer to a recovery upload asked, device clock: no upload of a
+    /// provider loss's steps goes before it. In memory only.
     loss_upload_wait: Option<u64>,
     /// When a failed check 7 last had each sender's `identity.json` read again
     /// (`feed.rs`, [`SENDER_REREAD_MS`]). Kept in memory only: it bounds the reads, and a
@@ -976,6 +982,14 @@ pub struct App {
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
+    /// The recipients just looked up, with whether their `identity.json` couldn't be read from
+    /// their Homeservers: a send doesn't read such a one again, and there is no other lookup,
+    /// while the [`LookedUpRecipient`] is held, by the flush under way or by the host. So it
+    /// ends with a call dropped midway too.
+    looked_up: Vec<Weak<directory::LookedUp>>,
+    /// The identities whose `identity.json` the public call under way couldn't read from their
+    /// Homeservers, which it asks no second time ([`App::begin_reads`]).
+    failed_reads: directory::FailedReads,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
     /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
@@ -1371,7 +1385,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
-                kept_rate_limited: None,
+                kept_wait: None,
                 loss_upload_wait: None,
                 sender_rereads: HashMap::new(),
                 published_check: None,
@@ -1380,6 +1394,8 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                looked_up: Vec::new(),
+                failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -1587,7 +1603,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
-                kept_rate_limited: None,
+                kept_wait: None,
                 loss_upload_wait: None,
                 sender_rereads: HashMap::new(),
                 published_check: None,
@@ -1596,6 +1612,8 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                looked_up: Vec::new(),
+                failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -3595,7 +3613,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
-                kept_rate_limited: None,
+                kept_wait: None,
                 loss_upload_wait: None,
                 sender_rereads: HashMap::new(),
                 published_check: None,
@@ -3604,6 +3622,8 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                looked_up: Vec::new(),
+                failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -5673,7 +5693,12 @@ impl App {
         // An answer verified with the pinned key, an error answer included, to a request the
         // app signed: the account is there, and the erasure wait starts over (Dispatch spec
         // 12.7).
-        if bound && matches!(result, Ok(_) | Err(ClientError::Dispatch { .. })) {
+        if bound
+            && matches!(
+                result,
+                Ok(_) | Err(ClientError::Dispatch { .. } | ClientError::UnknownCode { .. })
+            )
+        {
             self.clear_erasing().await?;
         }
         if result.is_err() {

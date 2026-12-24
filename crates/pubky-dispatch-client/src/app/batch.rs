@@ -25,7 +25,7 @@
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::claims::{ClaimEntry, ClaimType, ClaimView, EntryKind};
 use pubky_dispatch_core::enc::{b64, serde_b64_vec};
-use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::http::{ErrorCode, Retry};
 use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpKind, SignedOp};
 use pubky_dispatch_core::sealed::{RecordValue, SealedValue};
 use pubky_dispatch_core::sig::SignedDoc;
@@ -978,6 +978,32 @@ impl App {
         Ok(left.is_some_and(|left| left.origin == self.state.meta.origin))
     }
 
+    /// Send the batches kept from earlier calls again, oldest first, and commit their answers,
+    /// without a try of any message: nothing goes to another identity's Homeserver or
+    /// Dispatch, so the call waits for no counterparty. For an app that acts next on what
+    /// those batches settle, such as a claim it is about to read. A message a batch queues
+    /// once applied waits in the outbox for [`App::flush_outbox`].
+    ///
+    /// At most [`KEPT_RESENDS_PER_READ`] batches go in one call, as in a read of the feed,
+    /// and none starts past the call's time budget. A batch that can't be sent now stays
+    /// kept, with those behind it, and doesn't fail the call, as in a flush.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or an alarm.
+    pub async fn send_kept_batches(&mut self) -> Result<(), AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            let budget = self.begin_budget();
+            match self.resume_kept(KEPT_RESENDS_PER_READ, Some(&budget)).await {
+                Err(error) if super::send::is_local(&error) => Err(error),
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+
     /// Send the batches kept from earlier calls, oldest first, and commit their answers: in
     /// the order the calls kept them, whether sent before or not (`kept_order`). One
     /// refused for good is dropped and reported ([`AppEvent::BatchRefused`]); any other
@@ -1144,13 +1170,13 @@ impl App {
     /// answer of its first send would have been. A resend that fails on the network or the
     /// Dispatch doesn't fail the read: the batch stays kept, and the read reports it
     /// ([`AppEvent::KeptBatchesWaiting`], returned for the read's own report) and goes on to
-    /// the feed. After a kept batch was answered `429 rate_limited`, no read sends the kept
-    /// batches again until the `retry_after` it asked has passed by the device clock: each
-    /// read until then reports them waiting with that code, and sends nothing (Dispatch wire
-    /// 7.6). An alarm, a store failure or a refusal of the app's own rules fails the read,
-    /// as any of its steps does; so does a kept batch whose record under `opq/` doesn't
-    /// read, at every read until the store is repaired or restored, since corruption must
-    /// not pass silently, and a write would meet it as well.
+    /// the feed. After a kept batch was answered `429 rate_limited`, or an unknown code that
+    /// asks to try again later, no read sends the kept batches again until the `retry_after`
+    /// it asked has passed by the device clock: each read until then reports them waiting with
+    /// that code, and sends nothing (Dispatch wire 7.6). An alarm, a store failure or a refusal of
+    /// the app's own rules fails the read, as any of its steps does; so does a kept batch whose
+    /// record under `opq/` doesn't read, at every read until the store is repaired or restored,
+    /// since corruption must not pass silently, and a write would meet it as well.
     ///
     /// At most [`KEPT_RESENDS_PER_READ`] kept batches go in one read, oldest first; the
     /// second value says more are kept, for the next read.
@@ -1167,41 +1193,49 @@ impl App {
         budget: Option<&super::CallBudget>,
     ) -> Result<(Option<AppEvent>, bool), AppError> {
         let now = self.now();
-        let waiting = |kept: usize, code: Option<ErrorCode>| AppEvent::KeptBatchesWaiting {
+        let waiting = |kept: usize, code: Option<&str>| AppEvent::KeptBatchesWaiting {
             kept: u64::try_from(kept).unwrap_or(u64::MAX),
-            code: code.map(|code| code.as_str().to_owned()),
+            code: code.map(str::to_owned),
         };
-        if self
-            .kept_rate_limited
-            .is_some_and(|(from, until)| from <= now && now < until)
+        if let Some((from, until, code)) = self.kept_wait.clone()
+            && from <= now
+            && now < until
         {
             let kept = self.reader().scan_raw(PENDING_PREFIX).await?.len();
             if kept > 0 {
-                return Ok((Some(waiting(kept, Some(ErrorCode::RateLimited))), false));
+                return Ok((Some(waiting(kept, Some(&code))), false));
             }
         }
         match self.resume_kept(KEPT_RESENDS_PER_READ, budget).await {
             Ok(left) => Ok((None, left)),
             Err(error @ (AppError::Transport(_) | AppError::Dispatch(_))) => {
                 let kept = self.reader().scan_raw(PENDING_PREFIX).await?.len();
-                Ok((Some(waiting(kept, error.code())), false))
+                Ok((Some(waiting(kept, error.code_text())), false))
             }
             Err(error) => Err(error),
         }
     }
 
-    /// Note a kept batch's send answered `429 rate_limited`: the wait its `retry_after`
-    /// asks, from now by the device clock ([`App::resume_batches_before_feed`]).
-    fn note_kept_rate_limited(&mut self, error: &AppError) {
-        if let AppError::Dispatch(ClientError::Dispatch {
-            code: ErrorCode::RateLimited,
-            retry_after: Some(seconds),
-            ..
-        }) = error
+    /// Note a kept batch's send answered `429 rate_limited`, or an unknown code that asks to
+    /// try again later (Dispatch wire 7.6): the wait its `retry_after` asks, from now by the
+    /// device clock ([`App::resume_batches_before_feed`]).
+    fn note_kept_wait(&mut self, error: &AppError) {
+        if let AppError::Dispatch(
+            answer @ (ClientError::Dispatch {
+                retry_after: Some(seconds),
+                ..
+            }
+            | ClientError::UnknownCode {
+                retry_after: Some(seconds),
+                ..
+            }),
+        ) = error
+            && answer.retry() == Some(Retry::AfterRetryAfter)
         {
             let now = self.now();
             let until = now.saturating_add(seconds.saturating_mul(1000));
-            self.kept_rate_limited = Some((now, until));
+            let code = answer.code_text().unwrap_or_default().to_owned();
+            self.kept_wait = Some((now, until, code));
         }
     }
 
@@ -1414,7 +1448,6 @@ impl App {
         batch: &Batch,
         resent: bool,
     ) -> Result<Submitted, AppError> {
-        super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
         // Before the stamp, which says the batch may have been sent.
         self.check_own_key().await?;
         let stamped;
@@ -1436,7 +1469,7 @@ impl App {
         let submitted = match self.submit_pending(id, pending, batch).await {
             Ok(submitted) => submitted,
             Err(error) => {
-                self.note_kept_rate_limited(&error);
+                self.note_kept_wait(&error);
                 if first_send
                     && matches!(
                         error,
@@ -1493,7 +1526,6 @@ impl App {
         pending: &PendingBatch,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
         tx.local(&pending.local)?;
         // A message whose delivery the app gave up meanwhile, a copy `queue_stored` queued,
         // isn't queued again: the protocol was told it wasn't delivered.
@@ -1790,21 +1822,18 @@ impl App {
         index_kept(tx, id, pending, signed)
     }
 
-    /// The batches kept under `opq/`, by ID.
+    /// The batches kept under `opq/`, by ID, every retained copy of the messages they queue
+    /// checked.
     pub(crate) async fn kept_batches(&self) -> Result<Vec<([u8; 16], PendingBatch)>, AppError> {
-        super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
-        self.reader()
-            .scan::<PendingBatch>(PENDING_PREFIX)
-            .await?
+        let batches = self.reader().scan::<PendingBatch>(PENDING_PREFIX).await?;
+        let queued: Vec<_> = batches
+            .iter()
+            .flat_map(|(_, pending)| pending.queued.iter().cloned())
+            .collect();
+        self.check_kept(&queued).await?;
+        batches
             .into_iter()
             .map(|(id, pending)| {
-                if pending
-                    .queued
-                    .iter()
-                    .any(|item| !item.is_own(&self.state.meta, &self.state.cert))
-                {
-                    return Err(AppError::Store(crate::error::StoreError::Corrupt));
-                }
                 pubky_dispatch_core::enc::unb64_array::<16>(&id)
                     .map(|id| (id, pending))
                     .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))
@@ -1841,7 +1870,7 @@ impl App {
         self.check_own_key().await?;
         let sent = self.submit_pending(id, pending, batch).await;
         if let Err(error) = &sent {
-            self.note_kept_rate_limited(error);
+            self.note_kept_wait(error);
         }
         let proofs = match sent {
             Ok(submitted) => submitted.proofs,

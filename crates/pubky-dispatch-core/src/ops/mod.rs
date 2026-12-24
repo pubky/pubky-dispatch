@@ -40,8 +40,8 @@ pub use batch::{
     check_conditions, check_cursor, ops_hash, random_batch_id, retry_check, sign_batch, unchanged,
 };
 pub use body::{
-    BatchRef, Condition, IdInputs, InviteCodePut, KeyBundlePut, MAX_OP_BYTES, OpBody, OpKind,
-    RecordPut, RecordVersion, SignedOp, carrying_len,
+    BatchRef, Condition, IdInputs, InviteCodePut, KeyBundlePut, MAX_CONDITIONS, MAX_OP_BYTES,
+    OpBody, OpKind, RecordPut, RecordVersion, SignedOp, carrying_len,
 };
 pub use bundle_parts::{StoredPart, covers, keys_through, parts_to_drop};
 pub use invite::invite_code_delete;
