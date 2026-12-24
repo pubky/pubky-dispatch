@@ -144,7 +144,7 @@ fn row_of(app: &App, collection: &Collection, key: &[u8; 32]) -> String {
     format!("{index}{}", pubky_dispatch_core::enc::b64(key))
 }
 
-async fn live_permanent(app: &App, collection: &Collection, key: &[u8; 32]) -> Option<bool> {
+async fn row_is_live(app: &App, collection: &Collection, key: &[u8; 32]) -> Option<bool> {
     app.reader()
         .get(&row_of(app, collection, key))
         .await
@@ -230,6 +230,18 @@ async fn test_collection_index_listing_scans_only_through_each_page() {
     ));
 }
 
+/// The record held at `key` as it is once it is deleted.
+async fn as_deleted(app: &App, key: &[u8; 32]) -> HeldRecord {
+    let mut held: serde_json::Value = app
+        .reader()
+        .get(&record_key_of(key))
+        .await
+        .unwrap()
+        .unwrap();
+    held["content"] = serde_json::to_value(RecordContent::Deleted).unwrap();
+    serde_json::from_value(held).unwrap()
+}
+
 #[derive(Clone, Copy, Debug)]
 enum BadRow {
     NonBoolean,
@@ -261,7 +273,12 @@ async fn with_bad_row(s: &Setup, bad: BadRow) -> App {
             tx.delete(&record_key_of(&key)).unwrap();
             tx.put(&row, &true).unwrap();
         }
-        BadRow::OtherCollection | BadRow::WrongFlag => tx.put(&row, &true).unwrap(),
+        BadRow::OtherCollection => tx.put(&row, &true).unwrap(),
+        // The record is held as a delete, and its row says that there is a copy.
+        BadRow::WrongFlag => {
+            tx.put(&record_key_of(&key), &as_deleted(&app, &key).await)
+                .unwrap();
+        }
     }
     app.commit(tx).await.unwrap();
     app
@@ -299,7 +316,7 @@ fn previous_keys(app: &App) -> Result<Vec<[u8; 32]>, AppError> {
         &app.ns,
         &app.state.cert,
         &app.state.naming,
-        "sample",
+        ("sample", &app.protocols),
         vec![items()],
     )
     .map(|record| record.map(|record| record.key))
@@ -468,29 +485,24 @@ async fn test_collection_index_follows_an_ordinary_and_a_permanent_policy() {
     let first = fill(&mut app, &ordinary, 1, 0).await[0];
     let second = fill(&mut app, &permanent, 1, 0).await[0];
     assert_ne!(first, second);
-    assert_eq!(live_permanent(&app, &ordinary, &first).await, Some(false));
-    assert_eq!(live_permanent(&app, &permanent, &second).await, Some(true));
+    assert_eq!(row_is_live(&app, &ordinary, &first).await, Some(true));
+    assert_eq!(row_is_live(&app, &permanent, &second).await, Some(true));
     let mut both = vec![first, second];
     both.sort_by_key(|key| pubky_dispatch_core::enc::b64(key));
     assert_eq!(keys_of(&app, &ordinary).await, both);
-    // Held as a delete, the permanent record is no longer live; written live again, it is.
-    let live: serde_json::Value = app
+    // Held as a delete, a record is no longer live; written live again, it is.
+    let live: HeldRecord = app
         .reader()
         .get(&record_key_of(&second))
         .await
         .unwrap()
         .unwrap();
-    let mut deleted = live.clone();
-    deleted["content"] = serde_json::to_value(RecordContent::Deleted).unwrap();
-    for (record, expected) in [(deleted, false), (live, true)] {
-        let held: HeldRecord = serde_json::from_value(record).unwrap();
+    let deleted = as_deleted(&app, &second).await;
+    for (held, expected) in [(deleted, false), (live, true)] {
         let mut tx = app.tx().unwrap();
         app.put_held(&mut tx, &second, &held).await.unwrap();
         app.commit(tx).await.unwrap();
-        assert_eq!(
-            live_permanent(&app, &permanent, &second).await,
-            Some(expected)
-        );
+        assert_eq!(row_is_live(&app, &permanent, &second).await, Some(expected));
     }
     // The ordinary record may read absent from a listing; the permanent one may not.
     let id = app.app_id();
@@ -517,7 +529,8 @@ pub(in crate::app::tests) async fn needing_care(
             || record.flagged
             || record.not_taken
             || record.different_write_at_held_version
-            || record.divergent;
+            || record.divergent
+            || (record.deleted && record.content != RecordContent::Deleted);
         assert!(!needs || listed.contains(&record), "{record:?}");
     }
     listed.into_iter().map(|record| record.key).collect()

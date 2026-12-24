@@ -691,14 +691,9 @@ impl App {
                 pubky_dispatch_core::ops::check_permanent(put, self.state.meta.generation)
                     .map_err(|refused| Refusal::Usage(refused.reason))?;
                 if put.value_sealed.looks_like_delete()
-                    && self
-                        .collection_of(put)
-                        .is_some_and(|c| self.protocols.delete_forbidden(&c.name))
+                    && let Some(collection) = self.collection_of(put)
                 {
-                    return Err(Refusal::Usage(
-                        "protocol forbids deleting records in this collection".into(),
-                    )
-                    .into());
+                    self.protocols.check_delete(&collection)?;
                 }
                 if !put.allows_writer(&self.state.cert) {
                     return Err(Refusal::Usage(

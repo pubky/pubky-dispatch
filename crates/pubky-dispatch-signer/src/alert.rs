@@ -35,11 +35,12 @@ pub enum RenewalSkip {
         now: Vec<String>,
     },
     /// A later version of the signer issued the certificate, with Dispatch permissions this one
-    /// doesn't know (Dispatch wire 3.1). A renewal here would drop them, so none is made, the
-    /// user's own included ([`crate::Refusal::WrittenByLaterVersion`]): the user updates the
-    /// app.
+    /// doesn't know or with `suite_keys` (Dispatch wire 3.1). A renewal here would drop them,
+    /// so none is made, the user's own included ([`crate::Refusal::WrittenByLaterVersion`]):
+    /// the user updates the app.
     WrittenByLaterVersion {
-        /// Those permissions, as the certificate names them.
+        /// The permissions this one doesn't know, as the certificate names them; empty when
+        /// `suite_keys` alone shows the later version.
         permissions: Vec<String>,
     },
     /// The certificate's scopes now fail a scope rule, the Dispatch's or their protocol's: a
