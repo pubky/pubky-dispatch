@@ -437,10 +437,12 @@ async fn test_restore_own_leaves_the_role_with_another_install() {
         let held = case.held();
         let sent = case.world.transport.requests().len();
         for store in [case.store.clone(), empty()] {
+            let records = snapshot(&case.world, &store);
             for _ in 0..2 {
                 let refused = Call::Own(case.install).on(&case.world, &store).await;
                 assert_eq!(refused.unwrap_err(), not_named(other_id), "{files}");
             }
+            assert_eq!(snapshot(&case.world, &store), records, "{files}");
         }
         assert_eq!(case.held(), held, "{files}");
         case.world
@@ -458,6 +460,34 @@ async fn test_restore_own_leaves_the_role_with_another_install() {
         assert!(![case.install, other_id].contains(&taken.signer.install_id()));
         assert_eq!(taken.cut_off, Vec::<[u8; 16]>::new(), "{files}");
         case.signs_with_kept(&mut taken).await;
+    }
+}
+
+#[tokio::test]
+async fn test_role_keeps_the_records_until_the_restore_replaces_them() {
+    // The service shows a newer version of this install's own, or another install's, and
+    // can't be reached once the restore asks it again. The records are as they were, and the
+    // same call then restores them.
+    for own in [true, false] {
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        let earlier = copy_of(world, &case.store);
+        if own {
+            case.signs_ahead().await;
+        } else {
+            drop(Call::TakeOver.on(world, &empty()).await.unwrap());
+        }
+        let (held, records) = (case.held(), snapshot(world, &earlier));
+        world.dispatch.fail_next(Fault::Unreachable {
+            path: "/apps".into(),
+            after: 1,
+        });
+        let stopped = case.call(own).on(world, &earlier).await.unwrap_err();
+        assert!(matches!(stopped, SignerError::Dispatch(_)), "{stopped:?}");
+        assert_eq!(snapshot(world, &earlier), records, "own {own}");
+        assert_eq!(case.held(), held, "own {own}");
+        let mut restored = case.call(own).on(world, &earlier).await.unwrap();
+        case.signs_with_kept(&mut restored).await;
     }
 }
 

@@ -3446,7 +3446,8 @@ impl Signer {
 
     /// Take `copy`, another install's verified version, as the newest, ending any hand-over and
     /// flow: this install stops as one that isn't named, keeping its key and records (Dispatch
-    /// spec 4.3; wire 3.12).
+    /// spec 4.3; wire 3.12). Nothing is kept for a restore that comes next, as in
+    /// [`Signer::managed_by`].
     pub(super) async fn named_elsewhere(
         &mut self,
         copy: &IdentityDoc,
@@ -3454,6 +3455,9 @@ impl Signer {
     ) -> Result<()> {
         let version = copy.version();
         let signer = copy.body().signer;
+        if self.restores_next {
+            return Err(SignerError::NotNamed { install: signer });
+        }
         let mut state = self.state.clone();
         // The Dispatch's copy is one it holds; any other source's may be one it never took.
         if source == Source::Dispatch {
@@ -3483,12 +3487,16 @@ impl Signer {
 
     /// A newer version of this install's own, `version` at `generation`, seen at `source`:
     /// its records are behind, and it signs nothing more until a restore, ending the flow.
+    /// Nothing is kept for a restore that comes next, as in [`Signer::managed_by`].
     async fn records_behind(
         &mut self,
         source: Source,
         version: u64,
         generation: u64,
     ) -> Result<()> {
+        if self.restores_next {
+            return Err(Refusal::RecordsBehind { version }.into());
+        }
         let mut state = self.state.clone();
         state.generation_seen = state.generation_seen.max(generation);
         // A backup owed would hold the older records: the one there is newer.
