@@ -17,6 +17,17 @@ pub(super) struct FollowedWrite {
     pub(super) written_at_ms: Option<u64>,
     pub(super) deleted: bool,
     pub(super) named: bool,
+    /// The delete itself, for a copy kept over it ([`HeldRecord::into_evidence`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) delete: Option<SignedDelete>,
+}
+
+/// A signed delete, with the certificate it was checked with.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SignedDelete {
+    #[serde(with = "stored_doc")]
+    pub(super) op: SignedDoc,
+    pub(super) cert: SignedDoc,
 }
 
 mod write_version_serde {
@@ -118,8 +129,30 @@ impl App {
                 is_upload_version(*v, write.applied, version, at.generation, Some(&self.state))
             })
             .map(|(v, _)| v.version);
-        let compare = |v: &WriteVersion, prior: ApplicationRef| {
-            compare_with_held(&version, (item, writer), v, prior.item_hash, current_at)
+        // A record deleted before a provider loss can come back without anything going back on
+        // the delete: the new service may not have it, and an own app that never read it uploads
+        // the record as it holds it (Dispatch spec 8.2, 12.6).
+        let put_back = upload_version.is_some()
+            && !write.deleted
+            && held.is_some_and(|h| {
+                h.deleted_in_history(&self.protocols)
+                    && h.base_write().0.generation < write.applied.generation
+            });
+        let shown = ShownWrite {
+            version: version.version,
+            authenticated: version.authenticated,
+            item_hash: item,
+            writer,
+        };
+        let compare = |v: &WriteVersion, prior: ApplicationRef| match compare_with_held(
+            &version,
+            (item, writer),
+            v,
+            prior.item_hash,
+            current_at,
+        ) {
+            Err(_) if put_back => Ok(Order::Older(shown)),
+            order => order,
         };
         let mut content = match held {
             Some(h) => compare(&h.write_version(), h.applied)?,
@@ -151,13 +184,14 @@ impl App {
                 && h.version.generation < h.applied.generation
                 && h.applied.generation == write.applied.generation
                 && h.applied.seq < write.applied.seq;
-            if matches!(content, Order::Older(_)) && reinstated {
+            // A copy newer than the record put back stays.
+            if matches!(content, Order::Older(_)) && (reinstated || (put_back && !h.live())) {
                 content = Order::Newer;
             }
             let selected = h.base_write().1;
             if matches!(base, Order::Older(_))
                 && self.covers(applied, position(selected.generation, selected.seq))
-                && (reinstated || !matches!(current_at, CurrentAt::Listing(_)))
+                && (reinstated || put_back || !matches!(current_at, CurrentAt::Listing(_)))
             {
                 base = Order::Newer;
             }
@@ -179,12 +213,6 @@ impl App {
                 };
                 match (observation_order, application_order) {
                     (Some(std::cmp::Ordering::Less), _) | (_, Some(std::cmp::Ordering::Less)) => {
-                        let shown = ShownWrite {
-                            version: version.version,
-                            authenticated: version.authenticated,
-                            item_hash: item,
-                            writer,
-                        };
                         Some(Historical::Overtaken(
                             shown,
                             RecordVersion::new(at.generation, at.seq),

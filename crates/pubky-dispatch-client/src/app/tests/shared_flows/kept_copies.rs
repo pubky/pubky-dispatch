@@ -472,3 +472,225 @@ async fn test_moved_record_unlisted_for_want_of_the_read_scope_stays_live() {
     wallet.list_collection(&family).await.unwrap();
     assert!(!held(&wallet, &key).await.deleted);
 }
+
+/// Follow the loss of the service: upload what the app holds, and read the new sequence.
+async fn follow_loss(app: &mut App) {
+    app.refresh_identity().await.unwrap();
+    app.receive(None).await.unwrap();
+    assert_eq!(app.alarm(), None);
+}
+
+/// Whether the service holds the record at `key` as deleted, `None` where it holds nothing.
+fn deleted_at_service(s: &Setup, key: &[u8; 32]) -> Option<bool> {
+    let record = s.w.dispatch.record(key)?;
+    let op = SignedOp::peek(&record.op).unwrap();
+    let OpKind::RecordPut(put) = &op.body().kind else {
+        panic!("not a record write");
+    };
+    Some(put.value_sealed.looks_like_delete())
+}
+
+/// After a provider loss an app uploads the delete it read, not the copy it keeps over it, and
+/// nothing for a record it only found gone: the copy would make the record live again.
+#[tokio::test]
+async fn test_moved_record_stays_deleted_after_a_provider_loss() {
+    for how in [
+        Learned::Read,
+        Learned::Feed,
+        Learned::Listing,
+        Learned::Forgotten,
+    ] {
+        let (s, _creator, mut phone, target, delete) = Box::pin(moving_record()).await;
+        phone.receive(None).await.unwrap();
+        let key = phone.record_key(&target).unwrap();
+        send_delete(&s, delete);
+        learn(&s, &mut phone, &target, how).await;
+        lose_service(&s, 1);
+        follow_loss(&mut phone).await;
+        phone.read_record_fresh(&target).await.unwrap();
+        assert_eq!(phone.alarm(), None, "{how:?}");
+        let record = held(&phone, &key).await;
+        assert!(record.deleted, "{how:?}");
+        assert_eq!(ids(record.content.value()), ["original"], "{how:?}");
+        let read_it = matches!(how, Learned::Read | Learned::Feed);
+        let there = deleted_at_service(&s, &key);
+        assert_eq!(there, read_it.then_some(true), "{how:?}");
+    }
+}
+
+/// A delete shown without the proof that dates it, by a certificate renewed since, is followed
+/// without being taken for its writer's. The app read it, so it uploads it all the same.
+#[tokio::test]
+async fn test_moved_record_uploads_a_delete_that_nothing_dates() {
+    let (s, creator, mut phone, target, delete) = Box::pin(moving_record()).await;
+    let key = phone.record_key(&target).unwrap();
+    send_delete(&s, delete);
+    let first = creator.cert().clone();
+    s.w.clock.advance_ms(HOUR);
+    let renewed = renewed_cert(&s, "creator", &["sample-a"]);
+    s.w.next_doc(|body| list_renewal(body, &first, &renewed, None));
+    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+    s.w.next_doc(|body| list_renewal(body, &first, &renewed, Some(until)));
+    phone.refresh_identity().await.unwrap();
+    s.w.dispatch.lock().shared.hide_proofs = true;
+    let read = phone.read_record_fresh(&target).await.unwrap();
+    assert!(
+        !matches!(
+            read,
+            RecordRead::Kept {
+                reason: KeptReason::NotFound,
+                ..
+            }
+        ),
+        "{read:?}"
+    );
+    assert!(held(&phone, &key).await.deleted);
+    lose_service(&s, 1);
+    follow_loss(&mut phone).await;
+    assert_eq!(deleted_at_service(&s, &key), Some(true));
+    assert!(held(&phone, &key).await.deleted);
+}
+
+/// An app that never read the delete uploads the record as it holds it. The delete another app
+/// uploads wins, whichever comes first, and the app keeps its copy over it.
+#[tokio::test]
+async fn test_moved_record_uploaded_live_and_deleted_is_deleted() {
+    for live_first in [false, true] {
+        let (s, _creator, mut phone, target, delete) = Box::pin(moving_record()).await;
+        let mut tablet = s.join("tablet").await;
+        tablet.read_record_fresh(&target).await.unwrap();
+        let key = phone.record_key(&target).unwrap();
+        send_delete(&s, delete);
+        learn(&s, &mut phone, &target, Learned::Read).await;
+        lose_service(&s, 1);
+        if live_first {
+            follow_loss(&mut tablet).await;
+            assert!(!held(&tablet, &key).await.deleted);
+            follow_loss(&mut phone).await;
+        } else {
+            follow_loss(&mut phone).await;
+            follow_loss(&mut tablet).await;
+        }
+        for app in [&mut phone, &mut tablet] {
+            app.receive(None).await.unwrap();
+            assert_eq!(app.alarm(), None, "{live_first}");
+            let record = held(app, &key).await;
+            assert!(record.deleted && !record.flagged, "{live_first}");
+            assert_eq!(ids(record.content.value()), ["original"], "{live_first}");
+        }
+        assert_eq!(deleted_at_service(&s, &key), Some(true), "{live_first}");
+    }
+}
+
+/// Where the new service has no delete, one it forgot since included, an own app that never read
+/// it puts the record back. Nothing went back on the delete: the record is live again, for an
+/// app with a copy and for one without.
+#[tokio::test]
+async fn test_moved_record_put_back_after_a_provider_loss_is_live_again() {
+    for how in [
+        Learned::Read,
+        Learned::Feed,
+        Learned::Listing,
+        Learned::Forgotten,
+    ] {
+        for listed in [false, true] {
+            let (s, _creator, mut phone, target, delete) = Box::pin(moving_record()).await;
+            phone.receive(None).await.unwrap();
+            let mut tablet = s.join("tablet").await;
+            tablet.read_record_fresh(&target).await.unwrap();
+            let key = phone.record_key(&target).unwrap();
+            send_delete(&s, delete);
+            let mut late = s.join("late").await;
+            late.read_record_fresh(&target).await.unwrap();
+            learn(&s, &mut phone, &target, how).await;
+            lose_service(&s, 1);
+            follow_loss(&mut phone).await;
+            follow_loss(&mut late).await;
+            // The delete the two uploaded, if either read it.
+            let _ = s.w.dispatch.drop_record(&key);
+            follow_loss(&mut tablet).await;
+            for (app, had_copy) in [(&mut phone, true), (&mut late, false)] {
+                app.take_events();
+                if listed {
+                    app.list_collection(&target.collection).await.unwrap();
+                } else {
+                    app.read_record_fresh(&target).await.unwrap();
+                }
+                assert_eq!(app.alarm(), None, "{how:?} {listed}");
+                let events = app.take_events();
+                assert!(
+                    events.contains(&AppEvent::RecordChanged { key }),
+                    "{how:?} {listed}: {events:?}"
+                );
+                let record = held(app, &key).await;
+                assert!(!record.deleted && !record.not_taken, "{how:?} {listed}");
+                assert_eq!(ids(record.content.value()), ["original"], "{how:?}");
+                let care = app
+                    .records_needing_care(&target.collection.name)
+                    .await
+                    .unwrap();
+                // An app that takes it anew has only the service's word for its version, as for
+                // every record of before the loss (Dispatch spec 10.3).
+                let unproved = (!had_copy).then_some(record);
+                assert_eq!(care, Vec::from_iter(unproved), "{how:?} {listed}");
+            }
+            let next = value(&["original", "next"]);
+            phone.put_record(&target, &next, vec![]).await.unwrap();
+        }
+    }
+}
+
+/// The record put back can be older than the copy. The app keeps the newer copy, and its next
+/// write brings that to the service.
+#[tokio::test]
+async fn test_moved_record_put_back_older_leaves_the_newer_copy() {
+    let (s, mut creator, mut phone, target, _) = Box::pin(moving_record()).await;
+    let mut tablet = s.join("tablet").await;
+    tablet.read_record_fresh(&target).await.unwrap();
+    let newer = value(&["original", "next"]);
+    creator.put_record(&target, &newer, vec![]).await.unwrap();
+    phone.read_record_fresh(&target).await.unwrap();
+    s.protocol.has_history.store(false, SeqCst);
+    let (_, delete) = creator.record_op(&target, None, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    let key = phone.record_key(&target).unwrap();
+    send_delete(&s, delete);
+    learn(&s, &mut phone, &target, Learned::Listing).await;
+    lose_service(&s, 1);
+    follow_loss(&mut phone).await;
+    follow_loss(&mut tablet).await;
+    phone.read_record_fresh(&target).await.unwrap();
+    assert_eq!(phone.alarm(), None);
+    let record = held(&phone, &key).await;
+    assert!(!record.deleted && record.not_taken);
+    assert_eq!(ids(record.content.value()), ["original", "next"]);
+    let written = phone.put_record(&target, &newer, vec![]).await.unwrap();
+    assert!(!written.not_taken);
+}
+
+/// A delete made at the new service stands there: showing the record of before it is a rollback,
+/// also a record that came by an upload.
+#[tokio::test]
+async fn test_moved_record_older_than_a_delete_at_the_new_service_is_a_rollback() {
+    let s = Setup::new();
+    let (mut writer, mut reader, target, _) = Box::pin(record_after_one_loss(&s)).await;
+    follow_loss(&mut reader).await;
+    let key = reader.record_key(&target).unwrap();
+    let uploaded = s.w.dispatch.lock().shared.records[&key].clone();
+    let delete = writer.record_op(&target, None, vec![]).await.unwrap();
+    let batch = OpBatch::new().entry(delete);
+    writer.submit_batch(batch).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    learn(&s, &mut reader, &target, Learned::Read).await;
+    s.w.dispatch
+        .lock()
+        .shared
+        .records
+        .insert(key, uploaded)
+        .unwrap();
+    let read = reader.read_record_fresh(&target).await;
+    assert!(
+        matches!(read, Err(AppError::Alarm(Alarm::Rollback { .. }))),
+        "{read:?}"
+    );
+}

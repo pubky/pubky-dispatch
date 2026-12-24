@@ -37,7 +37,7 @@ mod collection;
 mod evidence;
 mod inventory;
 mod page_reader;
-use evidence::{FollowedWrite, Historical, Placement, position};
+use evidence::{FollowedWrite, Historical, Placement, SignedDelete, position};
 pub(super) use page_reader::PageReader;
 pub(super) mod previous;
 
@@ -1031,6 +1031,33 @@ impl HeldRecord {
         deleted && self.live() && protocols.has_history(&self.collection, &self.policy)
     }
 
+    /// Whether the record belongs to a history and is deleted as far as the app knows, with a
+    /// copy or without.
+    fn deleted_in_history(&self, protocols: &super::ProtocolSet) -> bool {
+        self.kept_over_delete(protocols)
+            || (!self.live() && protocols.has_history(&self.collection, &self.policy))
+    }
+
+    /// What the app uploads of the record for a move or a recovery (Dispatch spec 8.2, 12.6
+    /// step 3): the write it holds, or the delete it keeps a copy over, which would make the
+    /// record live again. `None` for a copy whose delete it never read.
+    fn into_evidence(self, protocols: &super::ProtocolSet) -> Option<KeptOp> {
+        if !self.kept_over_delete(protocols) {
+            return Some(KeptOp {
+                op: self.op,
+                cert: self.cert,
+                proof: self.proof,
+            });
+        }
+        let follow = self.follow?;
+        let SignedDelete { op, cert } = follow.delete?;
+        Some(KeptOp {
+            op,
+            cert,
+            proof: follow.proof,
+        })
+    }
+
     pub(crate) fn shared(
         &self,
         key: &[u8; 32],
@@ -1896,9 +1923,9 @@ impl App {
     }
 
     /// The evidence the app keeps of the shared state: the record write it holds for each
-    /// record, with the certificate and proof it was checked with, the claim entries it
-    /// keeps, and the SETTLED and tombstone proofs, for the uploads of a move or a recovery
-    /// (Dispatch spec 6.3, 12.5 step 3, 12.6 step 3).
+    /// record, or the delete it keeps a copy over, with the certificate and proof it was checked
+    /// with, the claim entries it keeps, and the SETTLED and tombstone proofs, for the uploads
+    /// of a move or a recovery (Dispatch spec 6.3, 12.5 step 3, 12.6 step 3).
     ///
     /// # Errors
     ///
@@ -1930,11 +1957,7 @@ impl App {
                     gone: held.gone,
                 });
             }
-            ops.push(KeptOp {
-                op: held.op,
-                cert: held.cert,
-                proof: held.proof,
-            });
+            ops.extend(held.into_evidence(&self.protocols));
         }
         let (claim_ops, proofs, claim_entries_left_out) = self
             .claim_evidence_items(if collect_omissions { details } else { None })
@@ -3927,6 +3950,7 @@ impl App {
                 written_at_ms: time,
                 deleted: put.value_sealed.looks_like_delete(),
                 named: false,
+                delete: None,
             };
             // A new view of the same item can change its application. It cannot take away
             // evidence already verified for that operation, including a feed stub.
@@ -4070,11 +4094,22 @@ impl App {
                 }))
             };
         let collection = Collection::new(&collection.name, put.policy.clone());
-        let unnamed = || -> Result<Result<Accepted, Refused>, AppError> {
-            let version = checked
-                .clone()
-                .map(|checked| RefusedVersion::follow(checked, false));
-            Ok(Err(version.map_or(Refused::Ignored, Refused::Unnamed)))
+        let is_delete = put.value_sealed.looks_like_delete();
+        let has_history = self.protocols.has_history(&collection.name, &put.policy);
+        // The write followed without naming its writer, with the delete itself in a collection
+        // with a history: the app uploads it in its copy's place (Dispatch spec 8.2).
+        let followed = |cert: &AppCert| {
+            let mut checked = checked.clone()?;
+            checked.0.delete = (is_delete && has_history).then(|| SignedDelete {
+                op: evidence.op.clone(),
+                cert: cert.signed().clone(),
+            });
+            Some(RefusedVersion::follow(checked, false))
+        };
+        let unnamed = |cert: &AppCert| -> Result<Result<Accepted, Refused>, AppError> {
+            Ok(Err(
+                followed(cert).map_or(Refused::Ignored, Refused::Unnamed)
+            ))
         };
         // Step 4: standing at the write's time, of a certificate of the writer that counts
         // for it (`write_cert`).
@@ -4139,8 +4174,6 @@ impl App {
         if unheld && evidence.cert.is_none() && time.is_some() {
             return Ok(Err(Refused::Unheld(collection)));
         }
-        let is_delete = put.value_sealed.looks_like_delete();
-        let has_history = self.protocols.has_history(&collection.name, &put.policy);
         let delete_forbidden =
             is_delete && !has_history && self.protocols.delete_forbidden(&collection.name);
         // On a delete-forbidden collection, or one whose records belong to a history, a proved
@@ -4185,7 +4218,7 @@ impl App {
         }
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
             if unheld {
-                return unnamed();
+                return unnamed(&cert);
             }
             invalid(reason, &cert)
         };
@@ -4206,7 +4239,7 @@ impl App {
                 // Nothing dates it: the service keeps the proof of every current write (Dispatch
                 // wire 7.4.9), so a missing one is the service's word. The write isn't taken
                 // and names no app; its version is followed.
-                None => return unnamed(),
+                None => return unnamed(&cert),
             },
             Standing::Removed { distrust_from, .. } => match time {
                 Some(t) if !standing.counts_for_write_at(t) => {
@@ -4257,9 +4290,9 @@ impl App {
             && !evidence.settles_own()
             && held.as_ref().is_some_and(HeldRecord::live)
         {
-            return Ok(Err(checked.map_or(Refused::Ignored, |checked| {
-                Refused::KeptCopy(RefusedVersion::follow(checked, false))
-            })));
+            return Ok(Err(
+                followed(&cert).map_or(Refused::Ignored, Refused::KeptCopy)
+            ));
         }
         // Step 7: the content.
         let content = match put
@@ -4920,6 +4953,9 @@ impl App {
                     }
                     if upgraded != *held {
                         self.put_held(tx, &key, &upgraded).await?;
+                    }
+                    if held.kept_over_delete(&self.protocols) && !upgraded.kept_over_delete(&self.protocols) {
+                        self.events.push(AppEvent::RecordChanged { key });
                     }
                     if let Some(h) = placement.historical && !confirms {
                         return Ok(Taken::Historical(h));
