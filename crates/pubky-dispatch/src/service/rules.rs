@@ -173,6 +173,7 @@ pub fn other_app_refusal(call: &Call) -> ApiError {
     match call {
         Call::Feed
         | Call::GetClaim(_)
+        | Call::ListClaims
         | Call::GetAllow
         | Call::GetRecord(_)
         | Call::ListRecords => ApiError::new(
@@ -358,6 +359,7 @@ mod tests {
             Call::DeleteConnect(String::new()),
             Call::Feed,
             Call::GetClaim(String::new()),
+            Call::ListClaims,
             Call::GetAllow,
             Call::GetRecord(String::new()),
             Call::ListRecords,

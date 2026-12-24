@@ -562,6 +562,32 @@ impl ClaimAnswer {
     }
 }
 
+/// A page of `GET /v1/{id}/claims` (Dispatch wire 7.4.8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClaimPage {
+    /// The claims' views, tombstones included, by key.
+    pub claims: Vec<ClaimView>,
+    /// The newest `seq` when the page was read.
+    pub seq: u64,
+    /// The key to pass as `after` for the next page; `None` on the last page.
+    pub next: Option<[u8; 32]>,
+    /// `Dispatch-Head` of the answer the page came with, verified with the service key, which
+    /// every own app's answer carries (Dispatch wire 7.1). Not in the body.
+    pub head: SignedHead,
+}
+
+impl ClaimPage {
+    pub(crate) fn read(o: Obj<'_>, head: SignedHead) -> Result<Self, ClientError> {
+        Ok(Self {
+            claims: o.required_each("claims", |view| ClaimView::from_value(view).ok())?,
+            seq: o.u64("seq")?,
+            next: o.nullable_b64n("next")?,
+            head,
+        })
+    }
+}
+
 /// A record view of `GET /v1/{id}/records` (Dispatch wire 7.4.9). Readers take nothing from
 /// it on trust: the writer, the version, `deleted` and the content come from the checks of
 /// Dispatch wire 6.2 on `op`, `proof` and `cert`.
@@ -1770,6 +1796,19 @@ mod tests {
         let mut zero = record_view();
         zero["revision"]["seq"] = json!(0);
         assert!(SharedRecordView::read(Obj::of(&zero, "record").unwrap()).is_err());
+    }
+
+    #[test]
+    fn test_claim_page_requires_claims() {
+        let claim = json!({ "claim_key": b64(&[4; 32]), "state": "FREE", "step": 1,
+                            "attempts": [] });
+        let page = json!({ "claims": [claim], "seq": 3, "next": b64(&[4; 32]) });
+        requires(&page, "/claims", |value| {
+            let head = SignedHead::from_value(&head_value()).unwrap();
+            let page = ClaimPage::read(Obj::of(value, "claims")?, head)?;
+            assert_eq!((page.claims.len(), page.next), (1, Some([4; 32])));
+            Ok(())
+        });
     }
 
     #[test]

@@ -17,7 +17,7 @@ use pubky_dispatch_core::{
     shared::{ApplicationRef, RecordState},
     sig::SignedDoc,
 };
-use sqlx::Row;
+use sqlx::{Row, postgres::PgRow};
 
 use super::{
     AccountTxn, KeptReason, StoreError, claim_codec, from_db,
@@ -217,6 +217,21 @@ pub struct StoredInvite {
     pub writer: [u8; 16],
     /// When it expires.
     pub expires_at_ms: u64,
+}
+
+/// A claim's key and state, from a row of both.
+pub(super) fn claim_of(row: &PgRow) -> Result<([u8; 32], Claim), StoreError> {
+    let key: Vec<u8> = row.try_get("claim_key")?;
+    let state: Vec<u8> = row.try_get("state")?;
+    Ok((array(&key, "claim_key")?, claim_codec::decode(&state)?))
+}
+
+/// The last entry's time, that or any before, of a claim pinned to no deadline that has aged
+/// out at `base_ms` (Dispatch wire 6.8); none has before the epoch.
+pub(super) fn aged_before(base_ms: u64, max_claim_age_ms: u64) -> Result<i64, StoreError> {
+    base_ms
+        .checked_sub(max_claim_age_ms)
+        .map_or(Ok(-1), |at| to_db(at, "time"))
 }
 
 fn array<const N: usize>(bytes: &[u8], what: &'static str) -> Result<[u8; N], StoreError> {
@@ -899,13 +914,7 @@ impl AccountTxn {
         .fetch_all(self.conn())
         .await
         .map_err(db)?;
-        rows.iter()
-            .map(|row| {
-                let key: Vec<u8> = row.try_get("claim_key")?;
-                let state: Vec<u8> = row.try_get("state")?;
-                Ok((array(&key, "claim_key")?, claim_codec::decode(&state)?))
-            })
-            .collect()
+        rows.iter().map(claim_of).collect()
     }
 
     /// What the per-app claim limits count for `writer` over the claims not at `excluding`
@@ -1010,10 +1019,6 @@ impl AccountTxn {
         bound: u64,
     ) -> Result<u64, StoreError> {
         let id = self.head().id.clone();
-        // A last entry this long ago or more has aged out; none has before the epoch.
-        let aged_before = base_ms
-            .checked_sub(max_claim_age_ms)
-            .map_or(Ok(-1), |at| to_db(at, "time"))?;
         // The entries' seqs are read in the same statement, from the snapshot before the
         // deletion cascades to them, so their documents go too (Dispatch wire 7.5).
         let row = sqlx::query(
@@ -1029,7 +1034,7 @@ impl AccountTxn {
         )
         .bind(&id)
         .bind(to_db(base_ms, "time")?)
-        .bind(aged_before)
+        .bind(aged_before(base_ms, max_claim_age_ms)?)
         .bind(to_db(bound, "bound")?)
         .fetch_one(self.conn())
         .await
@@ -1367,7 +1372,7 @@ fn permanent_of(
     }
 }
 
-pub(super) fn record_of(row: &sqlx::postgres::PgRow) -> Result<StoredRecord, StoreError> {
+pub(super) fn record_of(row: &PgRow) -> Result<StoredRecord, StoreError> {
     let key: Vec<u8> = row.try_get("key")?;
     let collection: Vec<u8> = row.try_get("collection")?;
     let writer: Vec<u8> = row.try_get("writer")?;
@@ -1499,7 +1504,7 @@ pub(super) async fn claim_entries_before_at_generation(
 }
 
 /// An `apps` row as a [`StoredApp`].
-fn app_of(row: &sqlx::postgres::PgRow) -> Result<StoredApp, StoreError> {
+fn app_of(row: &PgRow) -> Result<StoredApp, StoreError> {
     let app_id: Vec<u8> = row.try_get("app_id")?;
     let cursor = match (
         opt_u64(row.try_get("cursor_generation")?, "cursor_generation")?,
