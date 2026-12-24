@@ -41,7 +41,7 @@ use super::context::LocalView;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::identity::{self, DOC_CACHE_MS};
-use super::peer::{Asked, IdentityRead, PeerAnswer, PeerAsk, PeerRead, ReadBegan};
+use super::peer::{Asked, IdentityRead, PeerAnswer, PeerAsk, PeerRead, ReadBegan, ReadEnd};
 use super::state::{SourceReads, Tx};
 use super::{App, AppError};
 use crate::client::answers::Directory;
@@ -556,7 +556,7 @@ impl App {
     /// A read of an `identity.json` brought no copy, which stands for the rest of the call
     /// under way.
     fn read_brought_none(&mut self, read: &IdentityRead) {
-        self.peer_read_ended(&read.pubky, read.began, false);
+        self.peer_read_ended(&read.pubky, read.began, ReadEnd::Failed);
         if self.failed_reads.call.strong_count() > 0 {
             self.failed_reads.identities.insert(read.pubky);
         }
@@ -694,7 +694,7 @@ impl App {
     pub(super) async fn take_identity(&mut self, read: &IdentityRead) -> Result<(), AppError> {
         let mut began = read.began;
         if !self.asked_here(&read.load) {
-            // Asked for by an earlier load, so before this one met any entry.
+            // It judges no entry this load met, nor stands for asking its sender once.
             began.number = 0;
         }
         // No copy is taken of an identity seen equivocating since, nor ever of the own one
@@ -704,17 +704,20 @@ impl App {
             && !self.has_equivocated(&read.pubky).await?
         {
             let source = CopySource::Homeserver(began);
-            match self.take_peer_copy(&read.pubky, copy.clone(), source).await {
+            let copy = copy.clone();
+            match self.observe_peer_copy(&read.pubky, copy, source).await {
+                // Taken, or equivocating, which its message's try is refused for: how the read
+                // ended is noted with it.
+                Ok(_) => return Ok(()),
                 // Its message's try meets the same refusal and gives the message up.
                 Err(AppError::Store(StoreError::TooLarge { .. })) => self.reload_now().await?,
                 // The read counts as not made: a sender is due again.
                 Err(error) if super::send::is_local(&error) => return Err(error),
-                // Taken, or equivocating, which the try is refused for.
-                _ => {}
+                Err(_) => {}
             }
         }
-        // It brought no copy that could be taken, unless one was, which is noted already.
-        self.peer_read_ended(&read.pubky, began, false);
+        // It brought no copy that could be taken.
+        self.peer_read_ended(&read.pubky, began, ReadEnd::Failed);
         Ok(())
     }
 
@@ -1168,6 +1171,7 @@ impl App {
         let reader = self.reader();
         let held = identity::held_copy(&reader, pubky).await?;
         let now = self.now();
+        let version = doc.version();
         let mut tx = self.tx()?;
         let mut observed = SourceReads::default();
         match source {
@@ -1179,11 +1183,17 @@ impl App {
         self.commit(tx).await?;
         // Only now can an entry be judged by it.
         if let CopySource::Homeserver(began) = source {
-            self.peer_read_ended(pubky, began, true);
+            let end = match &taken {
+                Ok((held, reads)) if held.version() > version && !reads.is_fresh(now) => {
+                    ReadEnd::Older
+                }
+                _ => ReadEnd::Taken,
+            };
+            self.peer_read_ended(pubky, began, end);
         }
         match taken {
             Ok((doc, reads)) => {
-                self.sender_read(pubky, reads.is_fresh(now));
+                self.sender_read(pubky, reads.is_fresh(now).then(|| doc.version()));
                 Ok(Some(doc))
             }
             Err(equivocation) => {

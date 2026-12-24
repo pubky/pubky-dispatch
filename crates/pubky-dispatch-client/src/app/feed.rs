@@ -312,6 +312,8 @@ struct Entry {
 /// The read in progress: the writes since the last commit and where the cursor is held.
 struct Read {
     tx: Tx,
+    /// The cursor the service held for this app when it gave the page being handled.
+    held_cursor: Option<u64>,
     admission_declined: BTreeSet<u64>,
     /// The lowest `seq` held in this read (held entries, or entries retried next read).
     blocked: Option<u64>,
@@ -363,6 +365,7 @@ impl Read {
     fn new(tx: Tx, blocked: Option<u64>) -> Self {
         Self {
             tx,
+            held_cursor: None,
             admission_declined: BTreeSet::new(),
             blocked,
             epoch_rose: false,
@@ -502,10 +505,11 @@ impl App {
             };
             // A reopening outside a read is tried whenever it is asked for.
             self.reopen_failures = 0;
-            self.forget_unawaited();
             if result.is_err() {
+                self.peer_requests.read_left_out();
                 self.reload = true;
             }
+            self.forget_unawaited();
             let mut report = match result {
                 // A write of this read found the app left behind: the read stopped there,
                 // and the report and the memory show what the store holds.
@@ -812,6 +816,7 @@ impl App {
             if !self.reader().exists(super::records::REOPEN_DUE).await? {
                 due_at_start = self.awaiting_due();
             }
+            self.peer_requests.entries_met();
             self.retry_parked(Some(budget), admission_declined).await?;
             let mut wait = wait.map(|seconds| self.long_poll_seconds(seconds).0);
             // The read position moves on page by page, past a held entry, while the cursor
@@ -838,7 +843,7 @@ impl App {
             }
             let resumed: Option<FeedAt> = self.reader().get(FEED_AT).await?;
             if resumed.is_some() {
-                self.peer_requests.read_resumes();
+                self.peer_requests.read_left_out();
             }
             if let Some(at) = resumed
                 && at.generation == self.state.cursor.generation
@@ -1226,6 +1231,7 @@ impl App {
         // The cursor the service holds, before anything of the page is processed, and not
         // a frozen service's (Dispatch spec 8.3, 12.4).
         let compared = self.compare_held_cursor(page.cursor).await?;
+        read.held_cursor = Some(page.cursor);
         if self.state.restore_cursor.is_some() || self.state.device.multi_device {
             self.note_put_backs_passed(page.cursor).await?;
         }
@@ -1903,7 +1909,8 @@ impl App {
                         "the pair is processed; the copy's sender standing is unchecked".into(),
                     ));
                 }
-                self.await_sender(&entry.sender, doc.is_some()).await?;
+                let unlisted = doc.as_ref().map(IdentityDoc::version);
+                self.await_sender(&entry.sender, unlisted).await?;
                 if let Some(id) = entry.stored {
                     self.peer_requests.stored_met(id);
                     self.peer_requests.set_turn(id, StoredTurn::Waits);
@@ -2093,7 +2100,8 @@ impl App {
                     &fetched,
                     read.tx.pending_local(),
                     read.tx.pending_writes(),
-                );
+                )
+                .on_page(read.held_cursor.filter(|_| entry.stored.is_none()));
                 let outcome = protocol.receive(&message, &mut cx);
                 (outcome, cx.into_writes())
             };
