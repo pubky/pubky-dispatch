@@ -4384,10 +4384,10 @@ async fn test_app_refresh_identity_takes_a_newer_homeserver_copy() {
 }
 
 /// A store whose commits take `delay_ms` of the test clock.
-struct SlowStore {
-    inner: MemoryStore,
-    clock: Arc<crate::clock::TestClock>,
-    delay_ms: std::sync::atomic::AtomicU64,
+pub(super) struct SlowStore {
+    pub(super) inner: MemoryStore,
+    pub(super) clock: Arc<crate::clock::TestClock>,
+    pub(super) delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl StateStore for SlowStore {
