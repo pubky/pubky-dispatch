@@ -867,15 +867,40 @@ impl HeldRecord {
             return Err(store_corrupt());
         };
         held.check_put(put, key, &collection, identity, naming, natural)?;
+        held.check_delete(key, &collection, identity, naming, natural)?;
         Ok(Some(held))
+    }
+
+    /// Bind the delete stored with the write followed to this record and to that write, as the
+    /// held write is bound: it goes out in uploads and is opened later (Dispatch spec 8.2).
+    pub(super) fn check_delete(
+        &self,
+        key: &[u8; 32],
+        collection: &Collection,
+        identity: &[u8; 32],
+        naming: &NamingKey,
+        natural: Option<&[u8]>,
+    ) -> Result<(), AppError> {
+        let Some(follow) = &self.follow else {
+            return Ok(());
+        };
+        let Some(SignedDelete { op, cert, .. }) = &follow.delete else {
+            return Ok(());
+        };
+        let (_, op) = stored_write(op, cert, &follow.applied.item_hash, identity)?;
+        let OpKind::RecordPut(put) = &op.body().kind else {
+            return Err(store_corrupt());
+        };
+        if !follow.deleted || !put.value_sealed.looks_like_delete() {
+            return Err(store_corrupt());
+        }
+        self.check_put(put, key, collection, identity, naming, natural)
     }
 
     /// Verify the cached writer, certificate and item hash (Dispatch wire 6.2).
     pub(super) fn signed_write(&self, identity: &[u8; 32]) -> Result<SignedOp, AppError> {
-        let cert = AppCert::verify(&self.cert, identity).map_err(|_| store_corrupt())?;
-        let op = SignedOp::verify(&self.op, &cert.signing_key(), identity, Some(&self.writer))
-            .map_err(|_| store_corrupt())?;
-        if cert.app_id() != self.writer || op.item_hash()? != self.item_hash {
+        let (writer, op) = stored_write(&self.op, &self.cert, &self.item_hash, identity)?;
+        if writer != self.writer {
             return Err(store_corrupt());
         }
         Ok(op)
@@ -1116,6 +1141,24 @@ impl HeldRecord {
             divergent,
         }
     }
+}
+
+/// A stored write and its writer, verified with the certificate and the item hash stored with it
+/// (Dispatch wire 6.2).
+fn stored_write(
+    op: &SignedDoc,
+    cert: &SignedDoc,
+    item_hash: &[u8; 32],
+    identity: &[u8; 32],
+) -> Result<([u8; 16], SignedOp), AppError> {
+    let cert = AppCert::verify(cert, identity).map_err(|_| store_corrupt())?;
+    let writer = cert.app_id();
+    let op = SignedOp::verify(op, &cert.signing_key(), identity, Some(&writer))
+        .map_err(|_| store_corrupt())?;
+    if op.item_hash()? != *item_hash {
+        return Err(store_corrupt());
+    }
+    Ok((writer, op))
 }
 
 /// The data epoch a kept `record.put` seals its value at.

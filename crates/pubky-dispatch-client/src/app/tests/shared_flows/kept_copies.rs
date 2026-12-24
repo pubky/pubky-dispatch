@@ -1008,3 +1008,82 @@ async fn test_moved_record_unopened_copy_waits_for_its_key() {
         );
     }
 }
+
+/// A stored delete goes out in uploads and is opened later. One that isn't the delete of this
+/// record that the row follows makes the row corrupt, as a held write that doesn't check does.
+#[tokio::test]
+async fn test_moved_record_stored_delete_is_bound_to_its_record() {
+    let s = Setup::new();
+    let mut creator = s.join("creator").await;
+    let mut phone = s.join("phone").await;
+    let targets = ["first", "second"].map(|natural| s.target(natural));
+    let mut deletes = Vec::new();
+    for target in &targets {
+        let live = value(&["original"]);
+        creator.put_record(target, &live, vec![]).await.unwrap();
+        deletes.push(creator.record_op(target, None, vec![]).await.unwrap().1);
+    }
+    phone.receive(None).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    for delete in deletes {
+        send_delete(&s, delete);
+    }
+    phone.receive(None).await.unwrap();
+    let keys = [0, 1].map(|n| phone.record_key(&targets[n]).unwrap());
+    let path = crate::app::records::record_key_of(&keys[0]);
+    let mut row: serde_json::Value = phone.reader().get(&path).await.unwrap().unwrap();
+    // A proof names the write followed as well, and a row may have none.
+    row["follow"].as_object_mut().unwrap().remove("proof");
+    let other: serde_json::Value = phone
+        .reader()
+        .get(&crate::app::records::record_key_of(&keys[1]))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut changed = Vec::new();
+    let mut change = |what: &'static str, change: &dyn Fn(&mut serde_json::Value)| {
+        let mut row = row.clone();
+        change(&mut row["follow"]);
+        changed.push((what, row));
+    };
+    change("another record's delete", &|follow| {
+        *follow = other["follow"].clone();
+        follow.as_object_mut().unwrap().remove("proof");
+    });
+    change("another item hash", &|follow| {
+        follow["applied"][2] = other["follow"]["applied"][2].clone();
+    });
+    change("another app's certificate", &|follow| {
+        follow["delete"]["cert"] = json!(phone.cert().signed());
+    });
+    change("a row that follows no delete", &|follow| {
+        follow["deleted"] = json!(false);
+    });
+    change("a live write", &|follow| {
+        follow["applied"] = row["applied"].clone();
+        follow["version"]["version"] = row["version"].clone();
+        follow["version"]["expected"] = row["expected"].clone();
+        follow["delete"]["op"] = row["op"].clone();
+        follow["delete"]["cert"] = row["cert"].clone();
+    });
+    for (what, stored) in changed.into_iter().chain([("the row itself", row.clone())]) {
+        // Only the binding tells the changed rows from a whole one.
+        serde_json::from_value::<crate::app::records::HeldRecord>(stored.clone()).unwrap();
+        let mut tx = phone.tx().unwrap();
+        tx.put(&path, &stored).unwrap();
+        phone.commit(tx).await.unwrap();
+        let read = phone.shared_record(&keys[0]).await;
+        let evidence = phone.shared_evidence().await;
+        if stored == row {
+            assert!(read.unwrap().unwrap().deleted);
+            assert_eq!(uploaded(&phone, &keys[0]).await, Some(true));
+            continue;
+        }
+        for result in [read.map(drop), evidence.map(drop)] {
+            assert!(
+                matches!(result, Err(AppError::Store(crate::StoreError::Corrupt))),
+                "{what}: {result:?}"
+            );
+        }
+    }
+}
