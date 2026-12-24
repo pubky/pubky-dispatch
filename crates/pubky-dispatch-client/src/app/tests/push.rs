@@ -439,7 +439,7 @@ async fn test_peek_shows_a_note_and_changes_nothing() {
     let me = app.app_id();
     // Bob's identity.json is held fresh once a first note was read.
     w.note(me, "first");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let (seq, message) = w.note(me, "second");
     let before = snapshot(&w.store, &me);
     let cursor = app.cursor();
@@ -463,7 +463,7 @@ async fn test_peek_shows_a_note_and_changes_nothing() {
     assert_eq!(snapshot(&w.store, &me), before);
     assert_eq!(app.cursor(), cursor);
     // The read processes it after.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::MessageReceived { seq: s, .. } if *s == seq
@@ -489,7 +489,7 @@ async fn test_peek_of_a_body_the_protocol_refuses_is_generic() {
     let mut app = join(&w, &router).await;
     let me = app.app_id();
     w.note(me, "first");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     // Signed by bob's current app, with a number where the kind needs text.
     let (seq, _) = w
         .dispatch
@@ -507,7 +507,7 @@ async fn test_peek_of_a_body_the_protocol_refuses_is_generic() {
     assert_eq!(report.items, vec![Peeked::Generic { seq }]);
     assert_eq!(snapshot(&w.store, &me), before);
     // The read drops it at check 10, as the peek judged it.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::MessageDropped { seq: s, check: 10, .. } if *s == seq
@@ -521,7 +521,7 @@ async fn test_peek_of_a_processed_message_shows_nothing() {
     let mut app = join(&w, &router).await;
     let me = app.app_id();
     let (_, message) = w.note(me, "once");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     // Bob re-sends the same signed message.
     let plaintext = message.sign(&w.bob_keys).unwrap();
     w.dispatch

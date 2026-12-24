@@ -142,7 +142,7 @@ async fn retained_deny_for_both_owners() -> (Pair, App, App) {
     *p.tasks.failing_deny.lock().unwrap() = 1;
     *p.chat.failing_deny.lock().unwrap() = 1;
     writer.deny(&[92; 32]).await.unwrap();
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     assert_eq!(app.owed_protocol_calls().await.unwrap(), 1);
     assert!(!app.lists_copy().await.unwrap().deny.contains(&[92; 32]));
     assert!(p.tasks.denies.lock().unwrap().is_empty());

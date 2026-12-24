@@ -192,7 +192,7 @@ async fn wallet(w: &World, p: &Arc<Admission>) -> App {
     let mut app = App::join(w.env(), p.clone(), World::config(), request)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     app
 }
 
@@ -206,7 +206,7 @@ async fn pair(app: &App, w: &World, m: &Message) -> bool {
 async fn expire(w: &World, app: &mut App) -> Vec<AppEvent> {
     w.clock.advance_ms(MAX_UNVERIFIED_AGE_MS + 1);
     for _ in 0..2 {
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     app.unacknowledged_events().await.unwrap()
 }
@@ -234,7 +234,7 @@ async fn test_admission_discards_staged_effects_and_allows_independent_progress(
     let mut app = wallet(&w, &p).await;
     p.set(Mode::Apply);
     let (_, old) = w.note(app.app_id(), "old");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let effects = w.effects();
     p.set(Mode::Wait);
     let (seq, waiting) = w
@@ -249,7 +249,7 @@ async fn test_admission_discards_staged_effects_and_allows_independent_progress(
         )
         .unwrap();
     let (_, free) = w.note(app.app_id(), "free");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(
         app.stored_at(seq).unwrap().reason,
         ParkReason::AwaitingAdmission,
@@ -291,7 +291,7 @@ async fn test_admission_custody_commits_only_designated_writes() {
     app.protocol_commit("sample", &original).await.unwrap();
     p.set(Mode::Apply);
     let (_, old) = w.note(app.app_id(), "old");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let effects = w.effects();
     p.set(Mode::Custody);
     let (seq, waiting) = w
@@ -315,7 +315,7 @@ async fn test_admission_custody_commits_only_designated_writes() {
             &[app.app_id()],
         )
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
 
     let saved = app.stored_at(seq).unwrap().clone();
     assert_eq!(saved.reason, ParkReason::AwaitingAdmission);
@@ -338,11 +338,11 @@ async fn test_admission_custody_commits_only_designated_writes() {
     let mut app = App::load(w.env(), p.clone(), World::config(), me)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq), Some(&saved));
     assert!(!pair(&app, &w, &waiting).await);
     p.set(Mode::Apply);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(pair(&app, &w, &waiting).await);
     assert!(app.stored_at(seq).is_none());
     assert_eq!(w.effects(), effects + 1);
@@ -355,7 +355,7 @@ async fn test_admission_custody_survives_expiry_after_layered_restore() {
     let mut app = wallet(&w, &p).await;
     p.set(Mode::Custody);
     let (seq, waiting) = w.note(app.app_id(), "evidence");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let original = app.stored_at(seq).unwrap().clone();
     let backup = app.backup_layered().await.unwrap();
     let mut restored = App::restore(
@@ -395,7 +395,7 @@ async fn test_admission_discards_the_context_missing_key_marker() {
     app.refresh_identity().await.unwrap();
     let effects = w.effects();
     let (seq, message) = w.note(app.app_id(), "unsealed");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         app.stored_at(seq).map(|stored| stored.reason),
         Some(ParkReason::AwaitingAdmission),
@@ -420,11 +420,11 @@ async fn test_admission_incoming_oldest_is_dropped_with_its_cursor() {
     let (first, message) = w.note(app.app_id(), "held");
     w.clock.advance_ms(1);
     let later: Vec<_> = (0..64).map(|_| w.note(app.app_id(), "wait").0).collect();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.state.parked.len(), 64);
     let receipt = app.state.held[&first].receipt;
     p.hold.store(false, Ordering::SeqCst);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         app.stored_at(first).is_none(),
         "the incoming earliest input is the selected victim"
@@ -452,7 +452,7 @@ async fn test_admission_held_backup_restore_keeps_the_first_observation() {
         p.hold.store(true, Ordering::SeqCst);
         let (seq, _) = w.note(app.app_id(), "held");
         let (ahead, _) = w.note(app.app_id(), "free");
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         let receipt = app.state.held[&seq].receipt;
         let processed_ahead = app.state.held[&ahead];
         let backup = if layered {
@@ -477,7 +477,7 @@ async fn test_admission_held_backup_restore_keeps_the_first_observation() {
         w.clock.advance_ms(10_000);
         p.hold.store(false, Ordering::SeqCst);
         restored.refresh_identity().await.unwrap();
-        restored.receive(None).await.unwrap();
+        restored.receive_known(None).await.unwrap();
         assert_eq!(
             restored.stored_at(seq).unwrap().receipt,
             receipt,
@@ -496,12 +496,12 @@ async fn test_admission_entries_consumed_ahead_keep_their_observations_until_pas
     p.hold.store(true, Ordering::SeqCst);
     let (held, _) = w.note(me, "held");
     let (parked, _) = w.note(me, "wait");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let first = app.stored_at(parked).unwrap().receipt;
     p.set(Mode::Consume);
     w.clock.advance_ms(1);
     let (direct, message) = w.note(me, "consume");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq < held);
     assert!(app.stored_at(parked).is_none());
     assert!(
@@ -520,7 +520,7 @@ async fn test_admission_entries_consumed_ahead_keep_their_observations_until_pas
     assert!(app.state.held.contains_key(&direct));
     assert_eq!(app.state.held[&parked].receipt, first);
     p.hold.store(false, Ordering::SeqCst);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq >= direct);
     assert!(app.state.held.is_empty());
 }
@@ -539,14 +539,14 @@ async fn test_admission_held_entry_counts_for_its_sender_whatever_it_waits_for()
     let bob = w.bob.public();
     w.homeserver.set_down(true);
     let (held, _) = w.note(me, "held");
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     let first = app.state.held[&held];
     assert!(!app.state.retries.contains_key(&held));
     assert!(app.has_undecided_from(&bob).await.unwrap());
 
     w.homeserver.set_down(false);
     w.clock.advance_ms(1);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     drop(app);
     let mut app = App::load(w.env(), p.clone(), World::config(), me)
         .await
@@ -558,12 +558,12 @@ async fn test_admission_held_entry_counts_for_its_sender_whatever_it_waits_for()
     p.hold.store(false, Ordering::SeqCst);
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_and_look_up(None).await.is_err());
     drop(app);
     let mut app = App::load(w.env(), p, World::config(), me).await.unwrap();
     assert!(app.state.pending_effect.is_some());
     assert!(app.has_undecided_from(&bob).await.unwrap());
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     assert!(!app.has_undecided_from(&bob).await.unwrap());
 }
 
@@ -604,7 +604,7 @@ async fn test_admission_backup_checks_the_first_observation() {
     p.hold.store(true, Ordering::SeqCst);
     let (held, _) = w.note(me, "held");
     let (parked, _) = w.note(me, "wait");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let backup = app.backup().await.unwrap();
     let first = app.stored_at(parked).unwrap().receipt;
     assert!(
@@ -652,7 +652,7 @@ async fn test_admission_retry_is_fair_and_keeps_receipts_across_reload() {
     let p = Admission::new();
     let mut app = wallet(&w, &p).await;
     let initial: Vec<_> = (0..24).map(|_| w.note(app.app_id(), "wait")).collect();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let before: Vec<_> = initial
         .iter()
         .map(|(seq, _)| (*seq, app.stored_at(*seq).unwrap().receipt))
@@ -661,7 +661,7 @@ async fn test_admission_retry_is_fair_and_keeps_receipts_across_reload() {
     let me = app.app_id();
     for _ in 0..3 {
         let prior = p.calls.lock().unwrap().len();
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         assert!(
             p.calls.lock().unwrap().len() - prior <= 16,
             "one due pass is bounded"
@@ -766,7 +766,7 @@ async fn test_admission_backup_restores_custody_or_the_same_payload_free_notice(
         let p = Admission::new();
         let mut app = wallet(&w, &p).await;
         let (seq, _) = w.note(app.app_id(), "secret body");
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         let original = app.stored_at(seq).unwrap().clone();
         let backup = if layered {
             app.backup_layered().await.unwrap()
@@ -831,10 +831,10 @@ async fn test_admission_completion_retires_custody_with_the_existing_semantics()
         let p = Admission::new();
         let mut app = wallet(&w, &p).await;
         let (seq, message) = w.note(app.app_id(), "wait");
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         let id = app.stored_id_at(seq).unwrap();
         p.set(if consume { Mode::Consume } else { Mode::Apply });
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         assert!(
             !app.state.parked.contains_key(&id),
             "completion retires the waiting input"
@@ -935,20 +935,20 @@ async fn test_admission_custody_failure_keeps_payload_notice_and_cursor_atomic()
             let mut app = App::join(w.env_on(store.clone()), p.clone(), World::config(), request)
                 .await
                 .unwrap();
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
             p.hold.store(true, Ordering::SeqCst);
             let (first, message) = w.note(app.app_id(), "held");
             w.clock.advance_ms(1);
             for _ in 0..64 {
                 w.note(app.app_id(), "wait");
             }
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
             let old_cursor = app.cursor();
             let me = app.app_id();
             p.hold.store(false, Ordering::SeqCst);
             p.set(Mode::Custody);
             store.armed.store(true, Ordering::SeqCst);
-            assert!(app.receive(None).await.is_err());
+            assert!(app.receive_known(None).await.is_err());
             assert!(store.fired.load(Ordering::SeqCst));
             let reader = crate::app::state::Reader {
                 ns: app.ns.clone(),
@@ -983,7 +983,7 @@ async fn test_admission_custody_failure_keeps_payload_notice_and_cursor_atomic()
                     .await
                     .unwrap();
             }
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
             assert!(app.stored_at(first).is_none());
             assert_eq!(
                 app.protocol_get("sample", b"evidence")
@@ -1039,7 +1039,7 @@ async fn test_admission_restore_rejects_invalid_custody_before_installing() {
     let p = Admission::new();
     let mut app = wallet(&w, &p).await;
     w.note(app.app_id(), "wait");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let backup = app.backup_layered().await.unwrap();
     let mut changed = Vec::new();
     let mut bad = backup.clone();
@@ -1225,16 +1225,16 @@ async fn test_admission_reason_changes_keep_id_age_and_observation() {
     let mut app = wallet(&w, &p).await;
     w.homeserver.set_down(true);
     let (seq, message) = w.note(app.app_id(), "wait");
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     let receipt = app.state.held[&seq].receipt;
     w.clock.advance_ms(World::config().park_after_ms + 1);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
     let accepted = app.state.parked[&id].accepted_at_ms;
     assert_eq!(app.state.parked[&id].reason, ParkReason::Unverifiable);
     w.homeserver.set_down(false);
     p.set(Mode::Key(2));
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     assert_eq!(
         app.state.parked[&id].reason,
         ParkReason::AwaitingKey { data_epoch: 2 }
@@ -1243,7 +1243,7 @@ async fn test_admission_reason_changes_keep_id_age_and_observation() {
     super::awaiting_key::store_parts(&w, app.app_id(), app.cert(), 1, 2);
     p.set(Mode::Wait);
     let before = p.calls.lock().unwrap().len();
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     assert_eq!(app.state.parked[&id].reason, ParkReason::AwaitingAdmission);
     assert_eq!(
         app.state.parked[&id].receipt, receipt,
@@ -1257,7 +1257,7 @@ async fn test_admission_reason_changes_keep_id_age_and_observation() {
     );
     assert!(!pair(&app, &w, &message).await);
     p.set(Mode::Key(3));
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     assert_eq!(app.stored_id_at(seq), Some(id));
     assert_eq!(
         app.state.parked[&id].reason,
@@ -1274,14 +1274,14 @@ async fn test_admission_spent_budget_and_new_arrivals_do_not_starve_waiting_inpu
     let initial: Vec<_> = (0..24)
         .map(|_| w.note(app.app_id(), "wait").1.msg_id)
         .collect();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     p.calls.lock().unwrap().clear();
     let me = app.app_id();
     for _ in 0..3 {
         for _ in 0..4 {
             w.note(app.app_id(), "wait");
         }
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         drop(app);
         app = App::load(w.env(), p.clone(), World::config(), me)
             .await
@@ -1299,7 +1299,7 @@ async fn test_admission_spent_budget_and_new_arrivals_do_not_starve_waiting_inpu
     app.config.call_budget_ms = 0;
     for _ in 0..3 {
         let before = p.calls.lock().unwrap().len();
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         assert_eq!(
             p.calls.lock().unwrap().len() - before,
             1,
@@ -1315,7 +1315,7 @@ async fn test_admission_restore_commit_failure_leaves_one_complete_snapshot() {
         let p = Admission::new();
         let mut app = wallet(&w, &p).await;
         w.note(app.app_id(), "wait");
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         let backup = app.backup_layered().await.unwrap();
         let me = app.app_id();
         let fresh = Arc::new(MemoryStore::new());
@@ -1375,10 +1375,10 @@ async fn test_waiting_custody_outside_current_body_rules_loads_and_drops() {
     // admission, so the next read tries it again.
     p.set(Mode::Key(9));
     let (keyed, keyed_message) = fraction("keyed");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     p.set(Mode::Wait);
     let (admitted, admitted_message) = fraction("admitted");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.stored_at(keyed).is_some() && app.stored_at(admitted).is_some());
     // A host update narrows the protocol's opaque members.
     p.set_opaque(&[]);
@@ -1402,7 +1402,7 @@ async fn test_waiting_custody_outside_current_body_rules_loads_and_drops() {
         .await
         .expect("kept custody restores under the narrowed rules");
     app.refresh_identity().await.unwrap();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         report.events.iter().any(|event| matches!(event,
             AppEvent::MessageDropped { seq, check: 5, .. } if *seq == admitted)),
@@ -1455,7 +1455,7 @@ async fn test_waiting_page_contradicting_an_entrys_acceptance_is_refused() {
     w.clock.advance_ms(10_000);
     let (seq, message) = w.note(me, "held");
     w.clock.set_ms(w.clock.now_ms() - 5_000);
-    let error = app.receive(None).await.unwrap_err();
+    let error = app.receive_known(None).await.unwrap_err();
     assert!(
         matches!(&error,
             crate::app::AppError::Dispatch(crate::error::ClientError::InvalidResponse(why))
@@ -1476,7 +1476,7 @@ async fn test_waiting_page_contradicting_an_entrys_acceptance_is_refused() {
     let mut app = wallet(&w, &p).await;
     let me = app.app_id();
     let (seq, _) = w.note(me, "wait");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
     let mut stored = app.stored_at(seq).unwrap().clone();
     stored.receipt.read_at_ms = stored.accepted_at_ms - 1;
@@ -1536,7 +1536,7 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
         let (stored_seq, _) = w.note(me, "wait");
         let (ahead_seq, _) = w.note(me, "free");
         p.hold.store(true, Ordering::SeqCst);
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         p.hold.store(false, Ordering::SeqCst);
         let cursor = app.cursor();
         assert!(cursor.seq < held_seq && app.stored_at(stored_seq).is_some());
@@ -1636,7 +1636,7 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
             app.state.held.get(&at).copied(),
             app.stored_at(at).map(|stored| stored.receipt),
         );
-        let error = app.receive(None).await.unwrap_err();
+        let error = app.receive_known(None).await.unwrap_err();
         let alarm = app.alarm().cloned();
         let Some(crate::app::Alarm::Rollback { reason }) = &alarm else {
             panic!("{shown:?}: no rollback alarm: {error:?}");
@@ -1669,7 +1669,7 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
             );
             // Later reads stop on the alarm, raised once, rather than on the page.
             assert_eq!(
-                app.receive(None).await.unwrap_err(),
+                app.receive_known(None).await.unwrap_err(),
                 crate::app::AppError::Refused(crate::app::Refusal::Stopped),
                 "{shown:?}"
             );
@@ -1705,7 +1705,7 @@ async fn test_waiting_page_with_two_items_at_one_seq_is_refused() {
     // The other entry shown at the held entry's `seq` too, right after it.
     at(own_seq, seq);
     p.hold.store(true, Ordering::SeqCst);
-    let error = app.receive(None).await.unwrap_err();
+    let error = app.receive_known(None).await.unwrap_err();
     assert!(
         matches!(&error,
             crate::app::AppError::Dispatch(crate::error::ClientError::InvalidResponse(why))
@@ -1718,7 +1718,7 @@ async fn test_waiting_page_with_two_items_at_one_seq_is_refused() {
     at(seq, own_seq);
     p.hold.store(false, Ordering::SeqCst);
     p.set(Mode::Apply);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(pair(&app, &w, &held).await, "the held entry is processed");
     assert!(pair(&app, &w, &other).await, "and the other");
 }
@@ -1734,13 +1734,13 @@ async fn test_waiting_stored_entry_observation_is_compared_after_a_move() {
     let p = Admission::new();
     let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
     let mut app = moves::join_on(&w, &router, store, p.clone(), &[Permission::ReplyAdd]).await;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let me = app.app_id();
     // An entry held, before an entry the read stores past it.
     let (held_seq, _) = w.note(me, "held");
     let (stored_seq, _) = w.note(me, "wait");
     p.hold.store(true, Ordering::SeqCst);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq < held_seq && app.stored_at(stored_seq).is_some());
     let n_key = moves::next_key();
     w.dispatch
@@ -1748,7 +1748,7 @@ async fn test_waiting_stored_entry_observation_is_compared_after_a_move() {
         .unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(moves::NEXT, &next);
-    let _ = app.receive(None).await;
+    let _ = app.receive_known(None).await;
     // The observation an earlier page left, which the next service's page contradicts.
     let id = app.stored_id_at(stored_seq).unwrap();
     let mut stored = app.stored_at(stored_seq).unwrap().clone();
@@ -1764,7 +1764,7 @@ async fn test_waiting_stored_entry_observation_is_compared_after_a_move() {
         2,
         None,
     );
-    let _ = app.receive(None).await;
+    let _ = app.receive_known(None).await;
     assert_eq!(app.cursor().generation, 2);
     let Some(crate::app::Alarm::Rollback { reason }) = app.alarm() else {
         panic!("no rollback alarm: {:?}", app.alarm());

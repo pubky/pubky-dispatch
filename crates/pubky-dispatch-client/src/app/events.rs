@@ -269,7 +269,8 @@ pub enum AppEvent {
         conflicting: bool,
     },
     /// An entry whose sender can't be checked yet is held; later entries go on (Dispatch
-    /// spec 8.2).
+    /// spec 8.2). Each read that meets it says so again, also the one that has its sender
+    /// looked up first ([`super::ReceiveReport::senders_awaited`]).
     Held {
         /// The entry's `seq`.
         seq: u64,

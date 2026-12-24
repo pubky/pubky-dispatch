@@ -76,7 +76,7 @@ async fn wait_for_key(continuation: Continue) {
         .unwrap();
     }
     for _ in 0..4 {
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert!(app.listing_owed().await.unwrap());
     assert!(
@@ -113,7 +113,7 @@ async fn wait_for_key(continuation: Continue) {
         }
     };
     for _ in 0..3 {
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert!(app.listing_owed().await.unwrap());
     assert!(
@@ -142,7 +142,7 @@ async fn wait_for_key(continuation: Continue) {
         .unwrap();
     }
     for _ in 0..4 {
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert!(app.scope_key(2, "tasks").is_some());
     assert!(
@@ -298,7 +298,7 @@ async fn gap_case(key_before_read: bool, continuation: GapContinue) {
         .unwrap();
     }
     for _ in 0..4 {
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     if !key_before_read {
         assert!(app.listing_owed().await.unwrap());
@@ -332,7 +332,7 @@ async fn gap_case(key_before_read: bool, continuation: GapContinue) {
             .unwrap();
         }
         for _ in 0..4 {
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
         }
     }
     assert_eq!(*p.tasks.gaps.lock().unwrap(), [(0, true)]);

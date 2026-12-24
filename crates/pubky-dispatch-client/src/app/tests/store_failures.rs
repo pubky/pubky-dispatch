@@ -219,7 +219,7 @@ async fn test_receive_retry_keeps_the_entry_and_applies_it_at_the_next_read() {
     let protocol = FlakyProtocol::new(1);
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (seq, message) = w.note(app.app_id(), FLAKY);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(protocol.calls(), 1, "one try in the read, no loop");
     // Not processed: no event of it, the cursor before it, here and at the service.
     assert!(!report.events.iter().any(|e| matches!(
@@ -245,7 +245,7 @@ async fn test_receive_retry_keeps_the_entry_and_applies_it_at_the_next_read() {
     );
 
     // The next read gives it again, and it applies once, with the cursor.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(protocol.calls(), 2);
     assert!(
         report
@@ -275,7 +275,7 @@ async fn test_receive_retry_later_entries_go_on_and_the_cursor_stays_before_it()
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (first, _) = w.note(app.app_id(), FLAKY);
     let (second, _) = w.note(app.app_id(), "steady");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     // The later note is applied past it; the cursor stays before the unprocessed one.
     assert!(
         report
@@ -288,7 +288,7 @@ async fn test_receive_retry_later_entries_go_on_and_the_cursor_stays_before_it()
     app.flush_cursor().await.unwrap();
     assert!(w.dispatch.app(&app.app_id()).cursor < first);
     // The next read applies the first, and passes both without applying the second again.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         report
             .events
@@ -307,10 +307,10 @@ async fn test_receive_retry_repeated_raises_store_failing_and_keeps_the_entry() 
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (seq, _) = w.note(app.app_id(), FLAKY);
     for read in 1..RETRY_EVENT_READS {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert!(store_failing(&report.events).is_empty(), "read {read}");
     }
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(
         store_failing(&report.events),
         vec![(seq, RETRY_EVENT_READS)]
@@ -332,14 +332,14 @@ async fn test_receive_retry_repeated_raises_store_failing_and_keeps_the_entry() 
 
     // The count is kept in the store: an app loaded again counts on, and raises it again.
     let mut app = load_flaky(&w, &protocol, app.app_id()).await;
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(
         store_failing(&report.events),
         vec![(seq, RETRY_EVENT_READS + 1)]
     );
     // Once the store works, the entry applies and the count goes.
     protocol.heal();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(store_failing(&report.events).is_empty());
     assert_eq!(report.cursor.seq, seq);
     assert_eq!(w.effects(), 1);
@@ -369,7 +369,7 @@ async fn test_receive_retry_after_a_need_commits_nothing_and_applies_later() {
     let protocol = FlakyProtocol::failing(1, StoreError::Unavailable, Mode::AfterNeed);
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (seq, message) = w.note(app.app_id(), FLAKY);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     // Asked for the claim, given it, then retried.
     assert_eq!(protocol.calls(), 2);
     assert!(report.cursor.seq < seq);
@@ -377,7 +377,7 @@ async fn test_receive_retry_after_a_need_commits_nothing_and_applies_later() {
     assert_eq!(app.protocol_get("sample", FAILED_STEP).await.unwrap(), None);
     assert_eq!(app.retry_reads_at(seq), Some(1));
     // The next read asks again, and applies.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(protocol.calls(), 4);
     assert!(report.cursor.seq >= seq);
     assert_eq!(w.effects(), 1);
@@ -394,7 +394,7 @@ async fn test_receive_retry_after_a_conflict_commits_nothing_and_applies_later()
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     protocol.sample.contend_reply_grant(&mut app).await;
     let (seq, message) = w.note(app.app_id(), FLAKY);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     // Built, refused with a conflict, built again and retried: no batch kept or applied.
     assert_eq!(protocol.calls(), 2);
     assert!(report.cursor.seq < seq);
@@ -402,7 +402,7 @@ async fn test_receive_retry_after_a_conflict_commits_nothing_and_applies_later()
     assert_eq!(w.effects(), 0);
     assert_eq!(app.protocol_get("sample", FAILED_STEP).await.unwrap(), None);
     assert_eq!(note_kept(&app, &message).await, None);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.cursor.seq >= seq);
     assert_eq!(w.effects(), 1);
     assert_eq!(
@@ -427,7 +427,7 @@ async fn test_protocol_deferral_keeps_the_input_until_its_data_returns() {
         let mut app = join_flaky(&w, &protocol, "wallet").await;
         let accepted_at = w.clock.now_ms();
         let (seq, message) = w.note(app.app_id(), FLAKY);
-        let mut report = app.receive(None).await.unwrap();
+        let mut report = app.receive_known(None).await.unwrap();
         let deferred = |stored_id| AppEvent::ProtocolDeferred {
             seq,
             stored_id,
@@ -438,13 +438,13 @@ async fn test_protocol_deferral_keeps_the_input_until_its_data_returns() {
         if custody == DeferCustody::AfterBoundedWait {
             w.clock.advance_ms(PARK_AFTER_MS - 1);
             for _ in 0..RETRY_EVENT_READS {
-                report = app.receive(None).await.unwrap();
+                report = app.receive_known(None).await.unwrap();
                 assert!(report.cursor.seq < seq);
                 assert!(report.events.contains(&deferred(None)));
                 assert!(store_failing(&report.events).is_empty());
             }
             w.clock.advance_ms(1);
-            report = app.receive(None).await.unwrap();
+            report = app.receive_known(None).await.unwrap();
         }
         assert_eq!(
             parked_for(&report.events, seq),
@@ -457,8 +457,8 @@ async fn test_protocol_deferral_keeps_the_input_until_its_data_returns() {
         let mut app = load_flaky(&w, &protocol, app.app_id()).await;
         // A shared-pool input this old would be dropped once the service time advances.
         w.clock.advance_ms(22 * 86_400_000);
-        app.receive(None).await.unwrap();
-        let report = app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert!(report.events.contains(&deferred(Some(stored.stored_id))));
         assert!(store_failing(&report.events).is_empty());
         assert_eq!(app.parked_entries().await.unwrap(), vec![stored]);
@@ -468,8 +468,8 @@ async fn test_protocol_deferral_keeps_the_input_until_its_data_returns() {
         assert_eq!(app.protocol_get("sample", FAILED_STEP).await.unwrap(), None);
         assert_eq!(w.effects(), 0);
         protocol.heal();
-        app.receive(None).await.unwrap();
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         assert!(app.parked_entries().await.unwrap().is_empty());
         assert_eq!(
             note_kept(&app, &message).await,
@@ -488,7 +488,7 @@ async fn test_protocol_deferral_breaks_the_run_of_store_failures() {
     let id = app.app_id();
     let (seq, _) = w.note(id, FLAKY);
     for _ in 1..RETRY_EVENT_READS {
-        assert!(store_failing(&app.receive(None).await.unwrap().events).is_empty());
+        assert!(store_failing(&app.receive_known(None).await.unwrap().events).is_empty());
     }
     let waiting = FlakyProtocol::failing(
         1,
@@ -496,13 +496,13 @@ async fn test_protocol_deferral_breaks_the_run_of_store_failures() {
         Mode::Defer(DeferCustody::AfterBoundedWait),
     );
     let mut app = load_flaky(&w, &waiting, id).await;
-    assert!(store_failing(&app.receive(None).await.unwrap().events).is_empty());
+    assert!(store_failing(&app.receive_known(None).await.unwrap().events).is_empty());
     let mut app = load_flaky(&w, &failing, id).await;
     for _ in 1..RETRY_EVENT_READS {
-        assert!(store_failing(&app.receive(None).await.unwrap().events).is_empty());
+        assert!(store_failing(&app.receive_known(None).await.unwrap().events).is_empty());
     }
     assert_eq!(
-        store_failing(&app.receive(None).await.unwrap().events),
+        store_failing(&app.receive_known(None).await.unwrap().events),
         vec![(seq, RETRY_EVENT_READS)]
     );
 }
@@ -528,7 +528,7 @@ async fn test_protocol_deferral_propagates_a_failed_custody_commit() {
     let (seq, _) = w.note(app.app_id(), FLAKY);
     fault.fail_put_once(b"parked/");
     assert!(matches!(
-        app.receive(None).await,
+        app.receive_known(None).await,
         Err(AppError::Store(StoreError::Unavailable))
     ));
     assert!(w.dispatch.app(&app.app_id()).cursor < seq);
@@ -537,7 +537,7 @@ async fn test_protocol_deferral_propagates_a_failed_custody_commit() {
         AppEvent::Parked { .. } | AppEvent::ProtocolDeferred { .. }
     )));
     assert!(app.parked_entries().await.unwrap().is_empty());
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     let parked = app.parked_entries().await.unwrap();
     assert_eq!(parked.len(), 1);
     let reported: Vec<_> = report
@@ -560,7 +560,7 @@ async fn test_protocol_deferral_propagates_a_failed_custody_commit() {
     assert_eq!(parked[0].seq, seq);
     assert_eq!(parked[0].reason, ParkReason::ProtocolDeferred);
     protocol.heal();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(parked_for(&report.events, seq), None);
     assert_eq!(w.effects(), 1);
 }
@@ -571,16 +571,16 @@ async fn test_receive_retry_unavailable_is_held_for_the_wait_then_parked_and_pro
     let protocol = FlakyProtocol::new(u32::MAX);
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (seq, message) = w.note(app.app_id(), FLAKY);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.cursor.seq < seq, "held");
     assert_eq!(parked_for(&report.events, seq), None);
     // Just short of the wait: still held.
     w.clock.advance_ms(PARK_AFTER_MS - 1);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.cursor.seq < seq);
     // Past it: stored locally, and the cursor passes it, here and at the service.
     w.clock.advance_ms(1);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(
         parked_for(&report.events, seq),
         Some(ParkReason::StoreUnavailable)
@@ -591,7 +591,7 @@ async fn test_receive_retry_unavailable_is_held_for_the_wait_then_parked_and_pro
     assert_eq!(w.effects(), 0);
     // Stored, it is tried at the next read and stays stored while the store fails.
     let calls = protocol.calls();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(protocol.calls(), calls + 1);
     assert!(app.stored_at(seq).is_some());
     assert!(
@@ -603,7 +603,7 @@ async fn test_receive_retry_unavailable_is_held_for_the_wait_then_parked_and_pro
     assert_eq!(app.protocol_get("sample", FAILED_STEP).await.unwrap(), None);
     // Once the store works it is processed, once.
     protocol.heal();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         report
             .events
@@ -618,7 +618,7 @@ async fn test_receive_retry_unavailable_is_held_for_the_wait_then_parked_and_pro
         note_kept(&app, &message).await,
         Some(FLAKY.as_bytes().to_vec())
     );
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(protocol.applied(), 1);
 }
 
@@ -629,10 +629,10 @@ async fn test_receive_retry_count_goes_on_while_the_entry_is_stored_locally() {
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (seq, _) = w.note(app.app_id(), FLAKY);
     // Read 1: held. Read 2, past the wait: stored locally.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(store_failing(&report.events).is_empty());
     w.clock.advance_ms(PARK_AFTER_MS);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(
         parked_for(&report.events, seq),
         Some(ParkReason::StoreUnavailable)
@@ -642,13 +642,13 @@ async fn test_receive_retry_count_goes_on_while_the_entry_is_stored_locally() {
     // Stored, it is tried at each read with the store still failing: the count goes on,
     // and the host learns of it from the third read in a row.
     for reads in RETRY_EVENT_READS..RETRY_EVENT_READS + 3 {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert_eq!(store_failing(&report.events), vec![(seq, reads)]);
         assert!(app.stored_at(seq).is_some());
     }
     // Kept in the store with the entry: loaded again, the app counts on.
     let mut app = load_flaky(&w, &protocol, app.app_id()).await;
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(
         store_failing(&report.events),
         vec![(seq, RETRY_EVENT_READS + 3)]
@@ -665,9 +665,9 @@ async fn test_receive_retries_a_bounded_number_of_stored_entries_each_read_in_tu
     let count = cap + cap / 2;
     let seqs: Vec<u64> = (0..count).map(|_| w.note(app.app_id(), FLAKY).0).collect();
     // Held, then past the wait stored locally for the store.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(PARK_AFTER_MS);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     for seq in &seqs {
         assert_eq!(
             app.stored_at(*seq).map(|p| p.reason),
@@ -679,7 +679,7 @@ async fn test_receive_retries_a_bounded_number_of_stored_entries_each_read_in_tu
     let mut tried = std::collections::BTreeSet::new();
     for _ in 0..2 {
         let calls = protocol.calls();
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         let tries = u32::try_from(cap).unwrap();
         assert_eq!(protocol.calls(), calls + tries);
         let failing = store_failing(&report.events);
@@ -691,7 +691,7 @@ async fn test_receive_retries_a_bounded_number_of_stored_entries_each_read_in_tu
     // Healed, every one is processed, once.
     protocol.heal();
     for _ in 0..2 {
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert!(app.state.parked.is_empty());
     assert_eq!(protocol.applied(), count);
@@ -706,10 +706,10 @@ async fn test_receive_retry_rotation_goes_on_after_a_load() {
     let seqs: Vec<u64> = (0..cap + 1)
         .map(|_| w.note(app.app_id(), FLAKY).0)
         .collect();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(PARK_AFTER_MS);
-    app.receive(None).await.unwrap();
-    let report = app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         !store_failing(&report.events)
             .iter()
@@ -717,7 +717,7 @@ async fn test_receive_retry_rotation_goes_on_after_a_load() {
     );
     // Loaded again, the next read starts at the one the last read didn't reach.
     let mut app = load_flaky(&w, &protocol, app.app_id()).await;
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     let failing = store_failing(&report.events);
     assert_eq!(failing.first().map(|(seq, _)| *seq), seqs.last().copied());
 }
@@ -728,18 +728,18 @@ async fn test_receive_retry_count_goes_when_a_resumed_effect_applies_a_stored_en
     let protocol = FlakyProtocol::new(u32::MAX);
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (seq, _) = w.note(app.app_id(), FLAKY);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(PARK_AFTER_MS);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.retry_reads_at(seq), Some(2));
     // The store heals; the stored entry's effect is applied, but its answer is lost.
     protocol.heal();
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert!(app.state.pending_effect.is_some());
     // The next read sends it again: applied once, the entry processed, its count gone.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.state.parked.is_empty());
     assert!(app.no_retries(), "{:?}", app.state.retries);
     assert_eq!(w.effects(), 1);
@@ -753,20 +753,20 @@ async fn test_receive_retry_count_goes_when_a_stored_entry_is_parked_as_uncertai
     let protocol = FlakyProtocol::new(u32::MAX);
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (seq, _) = w.note(app.app_id(), FLAKY);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(PARK_AFTER_MS);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.retry_reads_at(seq), Some(2));
     // The store heals; the stored entry's effect is sent, its answer lost.
     protocol.heal();
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert!(app.state.pending_effect.is_some());
     // Past the window it isn't sent again: stored as uncertain, its count gone.
     w.clock
         .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         app.stored_at(seq).map(|p| p.reason),
         Some(ParkReason::Uncertain)
@@ -783,7 +783,7 @@ async fn test_receive_retry_of_the_entry_is_parked_at_once() {
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (seq, _) = w.note(app.app_id(), FLAKY);
     let (later, _) = w.note(app.app_id(), "steady");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(
         parked_for(&report.events, seq),
         Some(ParkReason::StoreRejected)
@@ -794,7 +794,7 @@ async fn test_receive_retry_of_the_entry_is_parked_at_once() {
     assert_eq!(w.effects(), 1, "the later note only");
     assert_eq!(app.protocol_get("sample", FAILED_STEP).await.unwrap(), None);
     // Tried again at the next read, in case the host repaired the store.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         report
             .events
@@ -1018,7 +1018,7 @@ async fn test_restore_of_a_backup_taken_during_a_hold_hands_no_entry_over_twice(
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (held, held_message) = w.note(app.app_id(), FLAKY);
     let (past, past_message) = w.note(app.app_id(), "steady");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq < held, "held");
     assert_eq!(handed(&protocol), vec![past_message.msg_id.clone()]);
     assert_eq!(w.effects(), 1);
@@ -1044,12 +1044,12 @@ async fn test_restore_of_a_backup_taken_during_a_hold_hands_no_entry_over_twice(
         .await
         .unwrap();
     assert!(pair.is_some());
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     // Only the held note is handed over; the one applied past it isn't, again.
     assert_eq!(handed(&again), vec![held_message.msg_id.clone()]);
     assert_eq!(w.effects(), 2, "one effect per message");
     assert!(report.cursor.seq >= past);
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(handed(&again).len(), 1);
 }
 
@@ -1059,7 +1059,7 @@ async fn test_restore_of_a_layered_backup_keeps_the_entries_stored_locally() {
     let protocol = FlakyProtocol::failing(u32::MAX, StoreError::Corrupt, Mode::Plain);
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (seq, message) = w.note(app.app_id(), FLAKY);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.stored_at(seq).is_some());
     assert!(app.cursor().seq >= seq, "passed");
     let backup = layered(&mut app).await;
@@ -1073,7 +1073,7 @@ async fn test_restore_of_a_layered_backup_keeps_the_entries_stored_locally() {
     )
     .await
     .unwrap();
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     assert!(
         report
             .events
@@ -1090,7 +1090,7 @@ async fn test_restore_of_a_layered_backup_stores_the_next_entry_under_a_new_id()
     let protocol = FlakyProtocol::failing(u32::MAX, StoreError::Corrupt, Mode::Plain);
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     let (first, _) = w.note(app.app_id(), FLAKY);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let first_id = app.stored_id_at(first).unwrap();
     let backup = layered(&mut app).await;
     // Restored into an empty store, whose protocol still fails: the next entry stored
@@ -1104,7 +1104,7 @@ async fn test_restore_of_a_layered_backup_stores_the_next_entry_under_a_new_id()
     .await
     .unwrap();
     let (second, _) = w.note(restored.app_id(), FLAKY);
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(restored.stored_id_at(first), Some(first_id));
     let second_id = restored.stored_id_at(second).unwrap();
     assert!(second_id > first_id, "{second_id} after {first_id}");
@@ -1125,7 +1125,7 @@ async fn test_restore_of_a_layered_backup_in_place_keeps_what_the_app_owes_its_p
         code: ErrorCode::PermissionMissing,
         current: serde_json::json!(null),
     });
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     let duties: Vec<AppEvent> = report
         .events
         .into_iter()
@@ -1135,7 +1135,7 @@ async fn test_restore_of_a_layered_backup_in_place_keeps_what_the_app_owes_its_p
     let now = w.clock.now_ms();
     w.dispatch.push_missed(1, now.saturating_sub(1000), now);
     *protocol.sample.failing.lock().unwrap() = 1;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.owed_protocol_calls().await.unwrap(), 1);
     drop(app);
     // Restored in place from the layered backup: both stay, the duty events with their
@@ -1150,14 +1150,14 @@ async fn test_restore_of_a_layered_backup_in_place_keeps_what_the_app_owes_its_p
         .filter_map(AppEvent::id)
         .max_by_key(crate::app::EventId::counter)
         .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     w.note(me, "refused again");
     w.dispatch.fail_next(Fault::Error {
         path: "ops".into(),
         code: ErrorCode::PermissionMissing,
         current: serde_json::json!(null),
     });
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     let next: Vec<_> = report.events.iter().filter_map(AppEvent::id).collect();
     assert!(!next.is_empty(), "{:?}", report.events);
     for id in next {
@@ -1828,13 +1828,13 @@ async fn test_receive_context_reads_the_local_writes_of_earlier_entries_in_the_r
     w.note(app.app_id(), "one");
     w.note(app.app_id(), FLAKY);
     w.note(app.app_id(), "two");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     // Both notes counted in one read; the retried step's write stays unseen.
     assert_eq!(
         count_of(app.protocol_get("sample", COUNT).await.unwrap()),
         2
     );
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         count_of(app.protocol_get("sample", COUNT).await.unwrap()),
         3
@@ -1844,9 +1844,9 @@ async fn test_receive_context_reads_the_local_writes_of_earlier_entries_in_the_r
 // -------------------------------------------------------------------------------------
 // A backup is of committed state
 
-/// The commit of the read below that commits its page, the second of the read: the test
+/// The commit of the read below that commits its page, the first of the read: the test
 /// checks that memory is ahead of the store after it fails.
-const FAILING_COMMIT: u64 = 2;
+const FAILING_COMMIT: u64 = 1;
 
 #[tokio::test]
 async fn test_backup_after_a_failed_commit_is_refused_until_the_store_is_read_again() {
@@ -1861,7 +1861,7 @@ async fn test_backup_after_a_failed_commit_is_refused_until_the_store_is_read_ag
         .unwrap();
     // A first read does what the join left due, so the next read's first commit is its
     // page's.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let me = app.app_id();
     drop(app);
     // The page's commit fails: memory moves past the note, the store doesn't.
@@ -1878,7 +1878,7 @@ async fn test_backup_after_a_failed_commit_is_refused_until_the_store_is_read_ag
     .await
     .unwrap();
     let (seq, _) = w.note(me, "one");
-    let error = app.receive(None).await.unwrap_err();
+    let error = app.receive_known(None).await.unwrap_err();
     assert_eq!(error, AppError::Store(StoreError::Unavailable));
     assert!(app.cursor().seq >= seq, "memory is ahead");
     assert_eq!(
@@ -1892,7 +1892,7 @@ async fn test_backup_after_a_failed_commit_is_refused_until_the_store_is_read_ag
         "{error:?}"
     );
     // The next call reads the store again and processes the note; then it backs up.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         count_of(app.protocol_get("sample", COUNT).await.unwrap()),
         1
@@ -1920,7 +1920,7 @@ async fn test_backup_layered_after_a_failed_commit_is_of_the_store_not_memory() 
     let mut app = App::join(w.env(), protocol.clone(), World::config(), request)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let me = app.app_id();
     drop(app);
     let fault = Arc::new(FaultStore::new(
@@ -1936,7 +1936,7 @@ async fn test_backup_layered_after_a_failed_commit_is_of_the_store_not_memory() 
     .await
     .unwrap();
     let (seq, _) = w.note(me, "one");
-    app.receive(None).await.unwrap_err();
+    app.receive_known(None).await.unwrap_err();
     assert!(app.cursor().seq >= seq, "memory is ahead");
     // The layered backup reads the store: its cursor is before the note, its layer
     // without it.
@@ -1954,7 +1954,7 @@ async fn test_backup_layered_after_a_failed_commit_is_of_the_store_not_memory() 
     assert!(restored.cursor().seq < seq);
     assert_eq!(restored.protocol_get("sample", COUNT).await.unwrap(), None);
     // So the restored app applies the note.
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(
         count_of(restored.protocol_get("sample", COUNT).await.unwrap()),
         1
@@ -1991,7 +1991,7 @@ async fn test_backup_layered_right_after_a_read_restores_exactly_that_state() {
     w.note(app.app_id(), "first");
     w.note(app.app_id(), FLAKY);
     w.note(app.app_id(), "past the held one");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(
         !app.state.seen.is_empty(),
         "a note processed past the held one"
@@ -2020,7 +2020,7 @@ async fn stored_for_good(w: &World, app: &mut App, text: &str) -> u64 {
             code: ErrorCode::PermissionMissing,
             current: serde_json::json!(null),
         });
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         if let Some(id) = app.stored_id_at(seq) {
             return id;
         }
@@ -2039,7 +2039,7 @@ async fn test_restore_in_place_gives_out_no_stored_id_a_carried_duty_event_names
     let backup = app.backup_layered().await.unwrap();
     let old_id = stored_for_good(&w, &mut app, "refused").await;
     w.note(me, "steady");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     drop(app);
     // Restored in place from the older backup: the duty events are carried, and the entry
@@ -2058,7 +2058,7 @@ async fn test_restore_in_place_gives_out_no_stored_id_a_carried_duty_event_names
         })
         .collect();
     assert!(carried.contains(&old_id), "{carried:?}");
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     // An entry stored for good now takes an ID no carried event names.
     let new_id = stored_for_good(&w, &mut restored, "refused again").await;
     assert!(new_id > old_id, "ID {new_id} given out again");
@@ -2075,10 +2075,10 @@ async fn test_restore_of_a_current_backup_gives_out_no_id_of_an_entry_processed_
     let flaky = FlakyProtocol::failing(1, StoreError::Corrupt, Mode::Plain);
     let mut app = load_flaky(&w, &flaky, app_keys("wallet").app_id_bytes()).await;
     let (later, _) = w.note(app.app_id(), FLAKY);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let processed = app.stored_id_at(later).unwrap();
     assert!(processed > first);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_id_at(later), None);
     assert_eq!(app.stored_seqs().len(), 1);
     // A backup of that state, restored onto a new store: the next entry stored takes an
@@ -2092,7 +2092,7 @@ async fn test_restore_of_a_current_backup_gives_out_no_id_of_an_entry_processed_
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let new_id = stored_for_good(&w, &mut restored, "refused again").await;
     assert!(new_id > processed, "ID {new_id} given out again");
 }
@@ -2103,16 +2103,16 @@ async fn test_stored_id_counter_survives_a_reload_after_the_highest_is_processed
     let flaky = FlakyProtocol::failing(1, StoreError::Corrupt, Mode::Plain);
     let mut app = join_flaky(&w, &flaky, "wallet").await;
     let (seq, _) = w.note(app.app_id(), FLAKY);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.stored_seqs().is_empty());
     drop(app);
     // Loaded again with no entry stored: the counter, not the entries, gives the next ID.
     let flaky = FlakyProtocol::failing(1, StoreError::Corrupt, Mode::Plain);
     let mut app = load_flaky(&w, &flaky, app_keys("wallet").app_id_bytes()).await;
     let (next, _) = w.note(app.app_id(), FLAKY);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let next_id = app.stored_id_at(next).unwrap();
     assert!(next_id > id, "ID {next_id} given out again");
 }
@@ -2128,9 +2128,9 @@ async fn test_restore_in_place_of_an_older_backup_gives_out_no_id_the_store_gave
     // After the backup, an entry stored for the store's failure, then processed: no duty
     // event names it, and no entry is stored.
     let (seq, _) = w.note(app.app_id(), FLAKY);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.stored_seqs().is_empty());
     app.flush_cursor().await.unwrap();
     drop(app);
@@ -2140,7 +2140,7 @@ async fn test_restore_in_place_of_an_older_backup_gives_out_no_id_the_store_gave
     let mut restored = App::restore(w.env(), flaky.clone(), flaky_config(), &backup)
         .await
         .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let again = restored.stored_id_at(seq).unwrap();
     assert!(again > id, "ID {again} given out again");
 }
@@ -2163,7 +2163,7 @@ async fn test_restore_in_place_over_an_unreadable_counter_gives_out_no_id_an_eve
     let mut restored = App::restore(w.env(), protocol.clone(), flaky_config(), &backup)
         .await
         .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let new_id = stored_for_good(&w, &mut restored, "refused again").await;
     assert!(new_id > old_id, "ID {new_id} given out again");
 }
@@ -2177,7 +2177,7 @@ async fn test_restore_in_place_over_an_unreadable_counter_gives_out_no_id_the_st
     // An entry stored for the store's failure, which no duty event names; then the
     // store's counter no longer reads.
     let (seq, _) = w.note(app.app_id(), FLAKY);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
     let mut tx = app.tx().unwrap();
     tx.put(crate::app::state::key::STORED_NEXT, &"unreadable")
@@ -2189,7 +2189,7 @@ async fn test_restore_in_place_over_an_unreadable_counter_gives_out_no_id_the_st
     let mut restored = App::restore(w.env(), flaky.clone(), flaky_config(), &backup)
         .await
         .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let again = restored.stored_id_at(seq).unwrap();
     assert!(again > id, "ID {again} given out again");
 }
@@ -2238,7 +2238,7 @@ async fn test_restore_tells_the_protocol_again_of_an_entry_forgotten_after_the_b
     let events = restored.unacknowledged_events().await.unwrap();
     assert_eq!(retold(&events, id), 1, "{events:?}");
     // Once only: a read and a reload don't tell it again.
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let events = restored.unacknowledged_events().await.unwrap();
     assert_eq!(retold(&events, id), 1);
 }
@@ -2371,7 +2371,7 @@ async fn test_restore_in_place_carrying_a_parked_event_tells_the_protocol_once()
         .await
         .unwrap();
     assert!(restored.state.parked.contains_key(&id));
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let events = restored.unacknowledged_events().await.unwrap();
     assert_eq!(retold(&events, id), 1, "{events:?}");
 }
@@ -3297,7 +3297,7 @@ async fn test_restore_past_31_days_of_a_kept_effect_past_a_held_entry_hands_only
     let (past, _) = w.note(app.app_id(), "steady");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert!(app.cursor().seq < held, "held");
     assert!(
         app.state
@@ -3321,12 +3321,12 @@ async fn test_restore_past_31_days_of_a_kept_effect_past_a_held_entry_hands_only
     .await
     .unwrap();
     assert!(restored.state.seen.contains(&past));
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     assert_eq!(handed(&again), vec![held_message.msg_id.clone()]);
     assert_eq!(w.effects(), 2, "one effect per message");
     assert!(report.cursor.seq >= past);
     assert!(restored.state.seen.is_empty(), "seen pruned once passed");
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(handed(&again).len(), 1);
 }
 
@@ -3560,7 +3560,7 @@ async fn cut_off_mid_restore(w: &World) -> (App, Arc<MemoryStore>, [u8; 16]) {
     store.fail_put_once(crate::app::state::key::CURSOR.as_bytes());
 
     assert!(matches!(
-        restored.receive(None).await,
+        restored.receive_known(None).await,
         Err(AppError::Store(StoreError::Unavailable))
     ));
     // The service already accepted `n = 4`, while the store holds it as not answered.

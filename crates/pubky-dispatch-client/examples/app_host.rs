@@ -70,7 +70,9 @@ pub async fn on_wake(
     mut show: impl FnMut(&AppEvent),
     mut writes_for_duty: impl FnMut(&AppEvent) -> Option<Vec<LocalWrite>>,
 ) -> Result<NextRead, AppError> {
-    let mut next = match app.receive(None).await {
+    // A wake reads once, so it asks the senders it needs in the same call. A host with other
+    // work for the app calls `receive`, and `drive_peers` beside it.
+    let mut next = match app.receive_and_look_up(None).await {
         Ok(report) => {
             for event in &report.events {
                 if !event.is_duty() {
