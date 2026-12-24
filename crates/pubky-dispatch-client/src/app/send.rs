@@ -2752,9 +2752,10 @@ impl App {
     }
 
     /// Try the delivery of the queued message `msg_id` once, as [`App::flush_outbox`] does for
-    /// every message, and return where it is; `None` for one the app doesn't keep. The other
-    /// messages queued for the same recipient wait for the next flush, unless one noted them
-    /// already ([`App::flush_outbox_apart`]). The call holds the app until the recipient's
+    /// every message, and return where it is; `None` for one the app doesn't keep. The call ends
+    /// with this message: whatever else is due to the same recipient, such as the messages it
+    /// refused before it accepted this one, goes once the host sends apart from the app
+    /// ([`super::drive_peers`]) or with the next flush. The call holds the app until the recipient's
     /// servers answered, or gave no answer in the time the host allows them, so a host that
     /// uses the app for anything else meanwhile calls [`App::flush_message_apart`]. A message
     /// to a recipient the host is already sending to apart from the app goes with that, and is
@@ -2798,7 +2799,8 @@ impl App {
     /// Send the queued message `msg_id` while the app waits.
     async fn send_queued(&mut self, msg_id: &str) -> Result<(), AppError> {
         match self.note_message(msg_id).await? {
-            Some(to) => self.drive_held(Part::LaneTo(to)).await,
+            // Boxed where it is made, as `App::try_item` says.
+            Some(to) => Box::pin(self.drive_message(to, msg_id)).await,
             None => Ok(()),
         }
     }

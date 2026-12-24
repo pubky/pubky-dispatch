@@ -360,6 +360,32 @@ async fn test_lanes_message_sent_by_itself_goes_alone() {
     assert!(app.work_due().is_empty());
 }
 
+/// A call that sends ends with its own message, accepted or not: what else is due to the same
+/// contact, noted before the call or during it, goes afterwards.
+#[tokio::test]
+async fn test_lanes_call_waits_for_its_own_message_alone() {
+    for down in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+        app.flush_outbox_apart().await.unwrap();
+        carol.dispatch.set_down(down);
+        let (new, delivery) = app.send(note_to(carol.pubky, "new")).await.unwrap();
+        assert_eq!(matches!(delivery, Delivery::Accepted { .. }), !down);
+        assert_eq!(carol.dispatch.received().len(), usize::from(!down));
+        assert_eq!(tries(&app, &ids).await, [0, 0]);
+        assert_eq!(app.messages_to_send(), ids.iter().cloned().collect());
+        assert_eq!(app.work_due().len(), 1);
+        carol.dispatch.set_down(false);
+        drive(&mut app).await;
+        app.flush_outbox().await.unwrap();
+        let mut received = ids;
+        received.insert(if down { 2 } else { 0 }, new);
+        assert_eq!(carol.dispatch.received(), received);
+    }
+}
+
 /// While a lane works through what a flush noted, a message sent by itself goes right after the
 /// one being tried, whether it is new or was due there already. Two of them go in the order of
 /// the calls.
@@ -718,28 +744,41 @@ async fn test_lanes_message_is_kept_as_possibly_sent_before_it_leaves() {
 }
 
 /// The acceptance of a message taken back while it was out changes nothing: it stays unknown,
-/// and the lane goes on with the next one.
+/// nothing is told or written, and the lane goes on with the next one.
 #[tokio::test]
 async fn test_lanes_acceptance_of_a_message_taken_back_changes_nothing() {
-    let s = Setup::new(false);
-    let store = Arc::new(MemoryStore::new());
-    let (mut app, _) = s
-        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
-        .await;
-    let carol = Contact::new(&s, "carol");
-    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
-    app.flush_message_apart(&ids[0]).await.unwrap();
-    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
-    assert!(app.withdraw_message("sample", &ids[0]).await.unwrap());
-    assert_eq!(told(&mut app, &ids[0]).len(), 1);
-    let answer = ask.ask().await;
-    let before = snapshot(&app, &store);
-    assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
-    assert_eq!(snapshot(&app, &store), before);
-    assert!(told(&mut app, &ids[0]).is_empty());
-    assert_eq!(app.delivery(&ids[0]).await.unwrap(), None);
-    app.flush_outbox().await.unwrap();
-    assert_eq!(carol.dispatch.received(), ids, "the first one had left");
+    for alone in [true, false] {
+        let s = Setup::new(false);
+        let store = Arc::new(MemoryStore::new());
+        let (mut app, _) = s
+            .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+            .await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+        if alone {
+            app.flush_message_apart(&ids[0]).await.unwrap();
+        } else {
+            app.flush_outbox_apart().await.unwrap();
+        }
+        let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+        assert!(app.withdraw_message("sample", &ids[0]).await.unwrap());
+        assert_eq!(told(&mut app, &ids[0]).len(), 1);
+        let answer = ask.ask().await;
+        let before = snapshot(&app, &store);
+        let next = app.peer_step(&work, Some(answer)).await.unwrap();
+        assert_eq!(next.is_none(), alone);
+        if alone {
+            assert_eq!(snapshot(&app, &store), before);
+        }
+        assert!(app.take_events().is_empty());
+        assert_eq!(app.delivery(&ids[0]).await.unwrap(), None);
+        match next {
+            Some(ask) => finish(&mut app, &work, ask).await,
+            None => drop(app.flush_outbox().await.unwrap()),
+        }
+        assert_eq!(carol.dispatch.received(), ids, "the first one had left");
+        assert!(told(&mut app, &ids[0]).is_empty());
+    }
 }
 
 /// A contact held while a message is out: its acceptance counts, a refusal is noted, and one the
@@ -943,6 +982,45 @@ async fn test_lanes_request_older_than_its_limit_is_replaced() {
     }
 }
 
+/// The answer to a request that another lane replaced comes while that one has the same message
+/// out: it counts for nothing, an acceptance as little as a refusal. The message ends once, with
+/// the answer of the newer lane.
+#[tokio::test]
+async fn test_lanes_late_answer_counts_for_nothing_while_the_message_is_out_again() {
+    for accepted in [true, false] {
+        let s = Setup::new(false);
+        s.router.set_limit_ms(1_000);
+        let store = Arc::new(MemoryStore::new());
+        let (mut app, _) = s
+            .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+            .await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, late) = lane_after(&mut app, &carol.pubky, APPEND).await;
+        s.w.clock.advance_ms(1_001);
+        let (newer_work, newer) = lane_after(&mut app, &carol.pubky, 0).await;
+        carol.dispatch.set_down(!accepted);
+        let answer = late.ask().await;
+        carol.dispatch.set_down(false);
+        app.take_events();
+        let before = snapshot(&app, &store);
+        assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+        assert_eq!(snapshot(&app, &store), before);
+        assert!(app.take_events().is_empty());
+        assert_eq!(app.messages_to_send(), ids.iter().cloned().collect());
+        finish(&mut app, &newer_work, newer).await;
+        let ended = app.take_events();
+        assert!(
+            matches!(&ended[..], [AppEvent::MessageAccepted { msg_id, .. }] if *msg_id == ids[0]),
+            "{ended:?}"
+        );
+        assert_eq!(carol.dispatch.received(), ids);
+        assert_eq!(carol.asked("POST inbox"), 1 + usize::from(accepted));
+        assert!(app.work_due().is_empty());
+    }
+}
+
 /// Late requests take no place from the others, and one nobody replaced still counts.
 #[tokio::test]
 async fn test_lanes_late_request_nobody_replaced_counts() {
@@ -964,32 +1042,39 @@ async fn test_lanes_late_request_nobody_replaced_counts() {
 
 /// The messages a call asked to send are listed until their try ended. Work that is put off is
 /// due no more, and what was being asked for it counts for nothing: the messages go with the
-/// next flush.
+/// next flush, the first one after a load included, at the same time of the clock.
 #[tokio::test]
 async fn test_lanes_work_put_off_waits_for_the_next_flush() {
-    let s = Setup::new(false);
-    let (mut app, _) = latent_app(&s).await;
-    let carol = Contact::new(&s, "carol");
-    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
-    assert!(app.messages_to_send().is_empty());
-    app.flush_outbox_apart().await.unwrap();
-    app.flush_message_apart(&ids[1]).await.unwrap();
-    let both: BTreeSet<String> = ids.iter().cloned().collect();
-    assert_eq!(app.messages_to_send(), both);
-    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
-    assert_eq!(app.messages_to_send(), both, "one is being tried");
-    app.put_off(&work);
-    assert!(app.work_due().is_empty() && app.messages_to_send().is_empty());
-    let answer = ask.ask().await;
-    assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
-    assert_eq!(tries(&app, &ids).await, [0, 0]);
-    app.flush_outbox_apart().await.unwrap();
-    assert_eq!(app.messages_to_send(), both);
-    drive(&mut app).await;
-    assert!(app.messages_to_send().is_empty());
-    // The one that was out goes again, under its `msg_id`.
-    assert_eq!(carol.asked("POST inbox"), 3);
-    assert_eq!(carol.dispatch.received(), [ids[1].clone(), ids[0].clone()]);
+    for loaded in [false, true] {
+        let s = Setup::new(false);
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+        let (mut app, _) = s.join_latent(Arc::clone(&store)).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+        assert!(app.messages_to_send().is_empty());
+        app.flush_outbox_apart().await.unwrap();
+        app.flush_message_apart(&ids[1]).await.unwrap();
+        let both: BTreeSet<String> = ids.iter().cloned().collect();
+        assert_eq!(app.messages_to_send(), both);
+        let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+        assert_eq!(app.messages_to_send(), both, "one is being tried");
+        app.put_off(&work);
+        assert!(app.work_due().is_empty() && app.messages_to_send().is_empty());
+        let answer = ask.ask().await;
+        assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+        assert_eq!(tries(&app, &ids).await, [0, 0]);
+        if loaded {
+            drop(app);
+            app = s.load_latent(store).await.0;
+        }
+        app.flush_outbox_apart().await.unwrap();
+        assert_eq!(app.messages_to_send(), both);
+        drive(&mut app).await;
+        assert!(app.messages_to_send().is_empty());
+        // The one that was out goes again, under its `msg_id`.
+        assert_eq!(carol.asked("POST inbox"), 3);
+        assert_eq!(carol.dispatch.received(), [ids[1].clone(), ids[0].clone()]);
+    }
 }
 
 /// A message a call sends by itself isn't listed to be sent while it is held. Past its replay

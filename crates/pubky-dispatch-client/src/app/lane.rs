@@ -15,7 +15,8 @@
 //! with the request.
 //!
 //! A message a call sends by itself goes next in its counterparty's lane, before those of a
-//! flush, which may be hundreds after a restore.
+//! flush, which may be hundreds after a restore. The lane stops for a moment after it, so the
+//! call that waits for it can return, and what else is due there goes on without the call.
 //!
 //! The app knows a lane by its mark alone, for as long as somebody holds its request or the
 //! answer. An answer counts only for the lane that is open: one of a lane that was dropped, or
@@ -85,8 +86,8 @@ pub(super) struct Lane {
     pub(super) failed: Option<AppError>,
     /// What the append this try asked for came to.
     pub(super) appended: Option<Box<Appended>>,
-    /// Why its Dispatch gave no answer, for this turn: the messages after the one that asked
-    /// it don't ask it again, which would take as long for each.
+    /// Why its Dispatch gave no answer to the last request: the messages after the one that
+    /// asked it don't ask it again, which would take as long for each.
     pub(super) silent: Option<String>,
     /// Its `identity.json` was read again after an answer that puts the copy held in doubt:
     /// once a lane.
@@ -268,13 +269,17 @@ impl Lanes {
         due.now.first().or(first).map(String::as_str)
     }
 
-    /// `trying`, the try of a message to `to`, ended.
-    fn message_tried(&mut self, to: &[u8; 32], trying: &Trying) {
-        if let Some(due) = self.due.get_mut(to) {
-            due.now.retain(|id| *id != trying.msg_id);
-            due.messages.retain(|place| place.msg_id != trying.msg_id);
-            due.unreached = trying.unreached;
-        }
+    /// `trying`, the try of a message to `to`, ended. Returns whether a call sent it by itself
+    /// and something else is due there.
+    fn message_tried(&mut self, to: &[u8; 32], trying: &Trying) -> bool {
+        let Some(due) = self.due.get_mut(to) else {
+            return false;
+        };
+        let by_itself = due.now.contains(&trying.msg_id);
+        due.now.retain(|id| *id != trying.msg_id);
+        due.messages.retain(|place| place.msg_id != trying.msg_id);
+        due.unreached = trying.unreached;
+        by_itself && (due.identity || !due.now.is_empty() || !due.messages.is_empty())
     }
 
     /// Whether `to`'s Dispatch is owed the own `identity.json`. It is asked for once.
@@ -338,7 +343,9 @@ impl App {
         lane: &mut Lane,
         answer: LaneAnswer,
     ) -> Result<Option<LaneRequest>, AppError> {
-        lane.silent = None;
+        if !matches!(answer, LaneAnswer::Nothing) {
+            lane.silent = None;
+        }
         lane.failed = self.take_lane_answer(lane, answer).await?;
         loop {
             let next = || self.lanes.next_message(&lane.to).map(Trying::of);
@@ -349,10 +356,11 @@ impl App {
                 lane.trying = Some(trying);
                 return Ok(Some(request));
             }
-            self.lanes.message_tried(&lane.to, &trying);
+            let call_waits = self.lanes.message_tried(&lane.to, &trying);
             // A message to the own apps goes within a turn: the app is free for its other calls
             // between two of them.
-            if lane.to == self.state.meta.identity && self.lanes.next_message(&lane.to).is_some() {
+            let own = lane.to == self.state.meta.identity;
+            if call_waits || own && self.lanes.next_message(&lane.to).is_some() {
                 return Ok(Some(LaneRequest::apart(async { LaneAnswer::Nothing })));
             }
         }

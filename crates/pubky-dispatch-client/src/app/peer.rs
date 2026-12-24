@@ -412,8 +412,6 @@ pub(super) enum Part {
     Senders,
     /// Every lane.
     Lanes,
-    /// The lane to one counterparty.
-    LaneTo([u8; 32]),
 }
 
 impl Part {
@@ -422,7 +420,6 @@ impl Part {
             Self::All => true,
             Self::Senders => work.kind == WorkKind::Sender,
             Self::Lanes => work.kind == WorkKind::Lane,
-            Self::LaneTo(to) => work.kind == WorkKind::Lane && work.contact == to,
         }
     }
 }
@@ -697,10 +694,12 @@ impl App {
         }
     }
 
-    /// Leave `work` for later: its messages stay in the outbox until the next flush, and a
-    /// sender is due again once a read of the feed meets an entry of theirs. An answer still
-    /// under way for its lane counts for nothing any more. For a host that can't go on with it
-    /// now, since [`App::work_due`] would list it again at once.
+    /// Leave `work` for later, whatever the clock says: its messages stay in the outbox, and
+    /// the next [`App::flush_outbox`] or [`App::flush_outbox_apart`] makes them due again, as
+    /// does the first one after a load; a sender is due again once a read of the feed meets an
+    /// entry of theirs, and after a load. An answer still under way for its lane counts for
+    /// nothing any more. For a host that can't go on with it now, since [`App::work_due`] would
+    /// list it again at once.
     pub fn put_off(&mut self, work: &PeerWork) {
         match work.kind {
             WorkKind::Lane => self.lanes.close(&work.contact),
@@ -754,6 +753,28 @@ impl App {
             Ok(report)
         })
         .await
+    }
+
+    /// Go on with the lane to `to` with this app held, until the try of `msg_id` ended or somebody
+    /// else has the lane. What else is due there waits for [`drive_peers`] or the next flush.
+    pub(super) async fn drive_message(
+        &mut self,
+        to: [u8; 32],
+        msg_id: &str,
+    ) -> Result<(), AppError> {
+        let work = PeerWork {
+            kind: WorkKind::Lane,
+            contact: to,
+            unreached: false,
+        };
+        let mut next = self.peer_step(&work, None).await?;
+        while let Some(ask) = next
+            && self.lanes.messages().any(|id| id == msg_id)
+        {
+            let answer = ask.ask().await;
+            next = self.peer_step(&work, Some(answer)).await?;
+        }
+        Ok(())
     }
 
     /// [`drive_peers`] for `part` of the work with this app held, so no other call goes on

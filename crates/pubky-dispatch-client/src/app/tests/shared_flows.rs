@@ -1061,7 +1061,7 @@ async fn test_flush_outbox_tries_a_refused_message_once_the_own_certificate_is_r
 }
 
 /// A call that sends to the recipient makes its try whatever the time, and no older message
-/// goes along. Once one is taken, the others go right after it.
+/// goes along. Once one is taken, the others are due, right after it and without the call.
 #[tokio::test]
 async fn test_flush_message_tries_a_refused_message_at_once() {
     let s = Setup::new();
@@ -1078,6 +1078,10 @@ async fn test_flush_message_tries_a_refused_message_at_once() {
     s.peer.lock().admitted = None;
     let (third, delivery) = app.send(s.note("three")).await.unwrap();
     assert!(accepted(&delivery), "{delivery:?}");
+    assert_eq!(s.peer.received(), vec![third.clone()]);
+    let refused = [first.clone(), second.clone()];
+    assert_eq!(app.messages_to_send(), refused.into());
+    assert!(flush_asks_bob(&s, &mut app).await);
     assert_eq!(s.peer.received(), vec![third, first, second]);
     assert!(!flush_asks_bob(&s, &mut app).await);
 }
