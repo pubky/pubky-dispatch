@@ -37,14 +37,13 @@ mod collection;
 mod evidence;
 mod inventory;
 mod page_reader;
-use evidence::{FollowedWrite, Historical, Placement, position};
+use evidence::{FollowedWrite, Historical, Placement, SignedDelete, position};
 pub(super) use page_reader::PageReader;
 pub(super) mod previous;
 
 pub use collection::{Collection, PolicyFamily, RecordTarget};
 pub use inventory::CurrentCollection;
 
-use pubky_dispatch_core::Error as CoreError;
 use pubky_dispatch_core::chain::{ChainEnvelope, SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::{b64, serde_b64, serde_text, unb64_array};
 use pubky_dispatch_core::http::ErrorCode;
@@ -598,8 +597,10 @@ pub struct SharedRecord {
     /// The Dispatch's current write is one the app didn't take on the service's word only, a
     /// missing date or the certificate the service chose: it names nobody and isn't
     /// flagged, the content is what the app trusts, and its next write builds on that
-    /// write's version (Dispatch spec 8.2). A protocol that pauses a record over a write it
-    /// can't trust sees the pause here; it lasts until a write the app takes replaces it.
+    /// write's version (Dispatch spec 8.2). So is what may be the delete of a record that
+    /// belongs to a history, until the app holds the key that opens it. A protocol that pauses
+    /// a record over a write it can't trust sees the pause here; it lasts until a write the app
+    /// takes replaces it.
     pub not_taken: bool,
     /// The Dispatch holds no such record now, and [`Self::content`] is the app's last copy: the
     /// record belongs to a history ([`super::Protocol::history_of`]), so its delete, or its
@@ -1044,8 +1045,55 @@ impl HeldRecord {
     /// Whether the app keeps this copy though the Dispatch shows the record deleted, or holds
     /// nothing at its key (Dispatch spec 8.2).
     fn kept_over_delete(&self, protocols: &super::ProtocolSet) -> bool {
-        let deleted = self.gone || self.follow.as_ref().is_some_and(|f| f.deleted && !f.named);
+        let deleted = self.gone || self.followed_delete().is_some_and(|d| d.opened);
         deleted && self.live() && protocols.has_history(&self.collection, &self.policy)
+    }
+
+    /// The delete the app keeps its copy over, or what may be one: its key isn't held yet.
+    fn followed_delete(&self) -> Option<&SignedDelete> {
+        let follow = self.follow.as_ref().filter(|f| !f.named && self.live())?;
+        follow.delete.as_ref()
+    }
+
+    /// Whether the app can't tell yet what the record is, for want of a key: its copy isn't
+    /// open, or the write in the copy's place may be a delete (Dispatch spec 3.5, 8.2).
+    fn waits_for_key(&self, protocols: &super::ProtocolSet) -> bool {
+        if self.gone && !self.kept_over_delete(protocols) {
+            return false;
+        }
+        self.content.waits_for_key()
+            || (!self.gone && self.followed_delete().is_some_and(|d| !d.opened))
+    }
+
+    /// Whether the record belongs to a history and may be deleted as far as the app knows, with
+    /// a copy or without.
+    fn deleted_in_history(&self, protocols: &super::ProtocolSet) -> bool {
+        (self.gone || self.followed_delete().is_some() || !self.live())
+            && protocols.has_history(&self.collection, &self.policy)
+    }
+
+    /// What the app uploads of the record for a move or a recovery (Dispatch spec 8.2, 12.6
+    /// step 3): the write it holds, or the delete it keeps a copy over, which would make the
+    /// record live again. `None` for a copy whose delete it never read.
+    fn into_evidence(self, protocols: &super::ProtocolSet) -> Option<KeptOp> {
+        if let Some(SignedDelete { op, cert, .. }) = self.followed_delete().cloned() {
+            let proof = self.follow.and_then(|f| f.proof);
+            return Some(KeptOp { op, cert, proof });
+        }
+        (!self.kept_over_delete(protocols)).then_some(KeptOp {
+            op: self.op,
+            cert: self.cert,
+            proof: self.proof,
+        })
+    }
+
+    /// The proof kept of `op`, the write held or the delete the app keeps its copy over.
+    pub(super) fn proof_of(&self, op: &SignedDoc) -> Option<SignedDoc> {
+        if self.op == *op {
+            return self.proof.clone();
+        }
+        self.followed_delete().filter(|d| d.op == *op)?;
+        self.follow.as_ref()?.proof.clone()
     }
 
     pub(crate) fn shared(
@@ -1427,7 +1475,8 @@ enum Refused {
     /// service's word only: a missing date, or the certificate the service chose. It names
     /// nobody, but its version is followed, so the app's next write builds on it and puts
     /// back what it trusts, as over a flagged write (Dispatch spec 8.2). `version` is the one
-    /// step 6 checked: a proof's when one gives it, else the view's.
+    /// step 6 checked: a proof's when one gives it, else the view's. So is what may be a delete
+    /// of a record that belongs to a history, while the app lacks the key that opens it.
     Unnamed(RefusedVersion),
     /// A delete of a record that belongs to a history: the app keeps its copy, names nobody
     /// and follows the delete's version (Dispatch spec 8.2).
@@ -1913,9 +1962,9 @@ impl App {
     }
 
     /// The evidence the app keeps of the shared state: the record write it holds for each
-    /// record, with the certificate and proof it was checked with, the claim entries it
-    /// keeps, and the SETTLED and tombstone proofs, for the uploads of a move or a recovery
-    /// (Dispatch spec 6.3, 12.5 step 3, 12.6 step 3).
+    /// record, or the delete it keeps a copy over, with the certificate and proof it was checked
+    /// with, the claim entries it keeps, and the SETTLED and tombstone proofs, for the uploads
+    /// of a move or a recovery (Dispatch spec 6.3, 12.5 step 3, 12.6 step 3).
     ///
     /// # Errors
     ///
@@ -1947,11 +1996,7 @@ impl App {
                     gone: held.gone,
                 });
             }
-            ops.push(KeptOp {
-                op: held.op,
-                cert: held.cert,
-                proof: held.proof,
-            });
+            ops.extend(held.into_evidence(&self.protocols));
         }
         let (claim_ops, proofs, claim_entries_left_out) = self
             .claim_evidence_items(if collect_omissions { details } else { None })
@@ -3197,8 +3242,9 @@ impl App {
 
     /// Open again, once a fetch took a scope key, the records held `Unreadable` whose value
     /// is sealed under a key the app now holds (Dispatch spec 3.5): their kept write goes
-    /// through the checks again and is taken as opened ([`App::take_write`]). A data-epoch
-    /// rotation and a listing before the keys came both leave such records. A value that
+    /// through the checks again and is taken as opened ([`App::take_write`]). So does what may
+    /// be the delete of a copy the app keeps (Dispatch spec 8.2). A data-epoch rotation
+    /// and a listing before the keys came both leave such records. A value that
     /// still doesn't open with its key held is flagged and stays `Unreadable`; it is tried
     /// only at a fetch that takes a key, and when the write is read again, never at every
     /// read.
@@ -3219,7 +3265,16 @@ impl App {
             let Some(record) = self.check_held(&key, Some(record), None)? else {
                 continue;
             };
-            if !record.content.waits_for_key() {
+            let own = record.content.waits_for_key().then(|| {
+                let applied = (record.version, record.applied);
+                (&record.op, &record.cert, record.proof.as_ref(), applied)
+            });
+            let delete = record.followed_delete().filter(|delete| !delete.opened);
+            let delete = delete.zip(record.follow.as_ref()).map(|(delete, follow)| {
+                let applied = (follow.version.version, follow.applied);
+                (&delete.op, &delete.cert, follow.proof.as_ref(), applied)
+            });
+            if own.is_none() && delete.is_none() {
                 continue;
             }
             let protocol = self
@@ -3230,43 +3285,43 @@ impl App {
                 left = true;
                 continue;
             }
-            let Ok(op) = SignedOp::peek(&record.op) else {
-                continue;
-            };
-            let OpKind::RecordPut(put) = &op.body().kind else {
-                continue;
-            };
-            let sealed = &put.value_sealed;
-            if self
-                .state
-                .scope_keys
-                .get(sealed.data_epoch, &sealed.scope)
-                .is_none()
-            {
-                continue;
-            }
-            if tx.size().saturating_add(LISTED_RECORD_ROOM_BYTES) > crate::store::MAX_BATCH_BYTES {
-                let full = std::mem::replace(&mut tx, self.tx()?);
-                self.commit(full).await?;
-            }
             let collection = Collection::new(&record.collection, record.policy.clone());
-            let evidence = Evidence {
-                op: &record.op,
-                cert: Some(&record.cert),
-                proof: record.proof.as_ref(),
-                stub: None,
-                view_version: Some(record.version),
-                view_revision: Some(record.applied),
-                current_at: CurrentAt::Local,
-                observation: ObservationSource::Reopened,
-            };
-            self.read_write(
-                &evidence,
-                Some(ExpectedRecord::at(&put.key, &collection)),
-                put.key,
-                &mut tx,
-            )
-            .await?;
+            for (op, cert, proof, (version, revision)) in own.into_iter().chain(delete) {
+                let Ok(peeked) = SignedOp::peek(op) else {
+                    continue;
+                };
+                let OpKind::RecordPut(put) = &peeked.body().kind else {
+                    continue;
+                };
+                let sealed = &put.value_sealed;
+                let scope_keys = &self.state.scope_keys;
+                if scope_keys.get(sealed.data_epoch, &sealed.scope).is_none() {
+                    continue;
+                }
+                if tx.size().saturating_add(LISTED_RECORD_ROOM_BYTES)
+                    > crate::store::MAX_BATCH_BYTES
+                {
+                    let full = std::mem::replace(&mut tx, self.tx()?);
+                    self.commit(full).await?;
+                }
+                let evidence = Evidence {
+                    op,
+                    cert: Some(cert),
+                    proof,
+                    stub: None,
+                    view_version: Some(version),
+                    view_revision: Some(revision),
+                    current_at: CurrentAt::Local,
+                    observation: ObservationSource::Reopened,
+                };
+                let expect = Some(ExpectedRecord::at(&put.key, &collection));
+                let read = self.read_write(&evidence, expect, put.key, &mut tx).await?;
+                if read == WriteRead::KeptCopy {
+                    let member = inventory::Member::Absent;
+                    self.observe_member(&put.collection, &key, record.observed, member, &mut tx)
+                        .await?;
+                }
+            }
         }
         if !left && self.reader().exists(REOPEN_DUE).await? {
             tx.delete(REOPEN_DUE)?;
@@ -3807,16 +3862,19 @@ impl App {
             followed.retain(write.version, write.proof.as_ref());
             followed.written_at_ms = time.or(followed.written_at_ms);
             followed.named |= write.named;
+            if let Some(delete) = write.delete.take() {
+                // Its key came: what may have been a delete is one.
+                if delete.opened && followed.delete.is_some_and(|d| !d.opened) {
+                    self.events.push(AppEvent::RecordChanged { key: *key });
+                }
+                followed.delete = Some(delete);
+            }
             if current.is_some() {
                 followed.applied = write.applied;
             }
             write = followed;
         } else if current.is_some() && placement.selects_base && placement.base != Order::Equal {
-            if write.deleted
-                && !write.named
-                && held.live()
-                && self.protocols.has_history(&held.collection, &held.policy)
-            {
+            if held.live() && !write.named && write.delete.as_ref().is_some_and(|d| d.opened) {
                 self.events.push(AppEvent::RecordChanged { key: *key });
             } else if !write.named {
                 self.events.push(AppEvent::WriteNotTaken { key: *key });
@@ -3969,6 +4027,7 @@ impl App {
                 written_at_ms: time,
                 deleted: put.value_sealed.looks_like_delete(),
                 named: false,
+                delete: None,
             };
             // A new view of the same item can change its application. It cannot take away
             // evidence already verified for that operation, including a feed stub.
@@ -4112,12 +4171,8 @@ impl App {
                 }))
             };
         let collection = Collection::new(&collection.name, put.policy.clone());
-        let unnamed = || -> Result<Result<Accepted, Refused>, AppError> {
-            let version = checked
-                .clone()
-                .map(|checked| RefusedVersion::follow(checked, false));
-            Ok(Err(version.map_or(Refused::Ignored, Refused::Unnamed)))
-        };
+        let is_delete = put.value_sealed.looks_like_delete();
+        let has_history = self.protocols.has_history(&collection.name, &put.policy);
         // Step 4: standing at the write's time, of a certificate of the writer that counts
         // for it (`write_cert`).
         let mut doubtful = false;
@@ -4181,8 +4236,28 @@ impl App {
         if unheld && evidence.cert.is_none() && time.is_some() {
             return Ok(Err(Refused::Unheld(collection)));
         }
-        let is_delete = put.value_sealed.looks_like_delete();
-        let has_history = self.protocols.has_history(&collection.name, &put.policy);
+        // The write followed without naming its writer. In a collection with a history that
+        // keeps the delete itself: the app uploads it in its copy's place (Dispatch spec 8.2).
+        let content = self.open_value(put);
+        let opened = match content {
+            Some(RecordContent::Deleted) => Some(true),
+            Some(RecordContent::Unreadable(_)) if is_delete => Some(false),
+            _ => None,
+        };
+        let followed = |cert: &AppCert| {
+            let mut checked = checked.clone()?;
+            checked.0.delete = opened.filter(|_| has_history).map(|opened| SignedDelete {
+                op: evidence.op.clone(),
+                cert: cert.signed().clone(),
+                opened,
+            });
+            Some(RefusedVersion::follow(checked, false))
+        };
+        let unnamed = |cert: &AppCert| -> Result<Result<Accepted, Refused>, AppError> {
+            Ok(Err(
+                followed(cert).map_or(Refused::Ignored, Refused::Unnamed)
+            ))
+        };
         let delete_forbidden =
             is_delete && !has_history && self.protocols.delete_forbidden(&collection.name);
         // On a delete-forbidden collection, or one whose records belong to a history, a proved
@@ -4227,7 +4302,7 @@ impl App {
         }
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
             if unheld {
-                return unnamed();
+                return unnamed(&cert);
             }
             invalid(reason, &cert)
         };
@@ -4248,7 +4323,7 @@ impl App {
                 // Nothing dates it: the service keeps the proof of every current write (Dispatch
                 // wire 7.4.9), so a missing one is the service's word. The write isn't taken
                 // and names no app; its version is followed.
-                None => return unnamed(),
+                None => return unnamed(&cert),
             },
             Standing::Removed { distrust_from, .. } => match time {
                 Some(t) if !standing.counts_for_write_at(t) => {
@@ -4291,51 +4366,34 @@ impl App {
                 "Dispatch spec 10.3: protocol forbids deleting records in this collection",
             );
         }
+        // Step 7: the content.
+        let Some(content) = content else {
+            return Ok(Err(Refused::invalid(
+                writer,
+                item_hash,
+                "Dispatch wire 6.2 step 7: the value doesn't open",
+                FailedCheck::Opening,
+                refused_version(&cert, Unopened::DoesNotOpen, doubtful),
+            )));
+        };
         // The delete of a record that belongs to a history leaves the app its copy, which goes
         // once a history file shows everything in it. An own delete the app settles was made
-        // on such a file (Dispatch spec 8.2, 10.4).
+        // on such a file (Dispatch spec 8.2, 10.4). Without its key the app can't tell a delete
+        // from a value that doesn't open. The copy stays either way.
         if is_delete
             && has_history
             && !evidence.settles_own()
             && held.as_ref().is_some_and(HeldRecord::live)
         {
-            return Ok(Err(checked.map_or(Refused::Ignored, |checked| {
-                Refused::KeptCopy(RefusedVersion::follow(checked, false))
-            })));
+            let Some(followed) = followed(&cert) else {
+                return Ok(Err(Refused::Ignored));
+            };
+            return Ok(Err(if content == RecordContent::Deleted {
+                Refused::KeptCopy(followed)
+            } else {
+                Refused::Unnamed(followed)
+            }));
         }
-        // Step 7: the content.
-        let content = match put
-            .value_sealed
-            .open_with(&self.state.scope_keys, &identity, &put.key)
-        {
-            Ok(RecordValue::Delete) => RecordContent::Deleted,
-            Ok(RecordValue::Json(json)) => RecordContent::Value(json),
-            Err(CoreError::Crypto(_))
-                if self
-                    .state
-                    .scope_keys
-                    .get(put.value_sealed.data_epoch, &put.value_sealed.scope)
-                    .is_none() =>
-            {
-                RecordContent::Unreadable(Unopened::KeyNotHeld {
-                    data_epoch: put.value_sealed.data_epoch,
-                })
-            }
-            Err(
-                CoreError::Crypto(_)
-                | CoreError::Invalid(_)
-                | CoreError::Signature(_)
-                | CoreError::LaterVersion(_),
-            ) => {
-                return Ok(Err(Refused::invalid(
-                    writer,
-                    item_hash,
-                    "Dispatch wire 6.2 step 7: the value doesn't open",
-                    FailedCheck::Opening,
-                    refused_version(&cert, Unopened::DoesNotOpen, doubtful),
-                )));
-            }
-        };
         let Some((write, placement)) = checked else {
             return Ok(Err(Refused::Ignored));
         };
@@ -4377,6 +4435,24 @@ impl App {
             content,
             doubtful,
         }))
+    }
+
+    /// The value of `put`, opened with its scope key and its padding removed, or that the app
+    /// doesn't hold that key. `None` where it doesn't open (Dispatch wire 6.2 step 7).
+    fn open_value(&self, put: &RecordPut) -> Option<RecordContent> {
+        let sealed = &put.value_sealed;
+        let keys = &self.state.scope_keys;
+        if keys.get(sealed.data_epoch, &sealed.scope).is_none() {
+            let data_epoch = sealed.data_epoch;
+            return Some(RecordContent::Unreadable(Unopened::KeyNotHeld {
+                data_epoch,
+            }));
+        }
+        match sealed.open_with(keys, &self.state.meta.identity, &put.key) {
+            Ok(RecordValue::Delete) => Some(RecordContent::Deleted),
+            Ok(RecordValue::Json(json)) => Some(RecordContent::Value(json)),
+            Err(_) => None,
+        }
     }
 
     /// The writer's certificates whose key verifies the operation: the record view's, and
@@ -4971,6 +5047,9 @@ impl App {
                     }
                     if upgraded != *held {
                         self.put_held(tx, &key, &upgraded).await?;
+                    }
+                    if held.kept_over_delete(&self.protocols) && !upgraded.kept_over_delete(&self.protocols) {
+                        self.events.push(AppEvent::RecordChanged { key });
                     }
                     if let Some(h) = placement.historical && !confirms {
                         return Ok(Taken::Historical(h));
@@ -5854,7 +5933,10 @@ impl App {
     /// instead of calling `change` with `None`, and the caller decides again from what the
     /// app now holds (Dispatch spec 10.3). So it does when a try finds that the app now keeps
     /// its copy over a delete ([`SharedRecord::deleted`]); called on such a copy, it hands
-    /// `change` the copy and writes the record again over the delete.
+    /// `change` the copy and writes the record again over the delete. Where the app only knows
+    /// that the record is gone, as from a listing, and the Dispatch still has a delete, the call
+    /// returns the `409 conflict` that shows it: that delete may be of a later write the app
+    /// never saw.
     ///
     /// The app makes at most four update tries. Each further try must begin within
     /// [`super::AppConfig::call_budget_ms`] (20 s by default). Across these tries the
@@ -5900,8 +5982,10 @@ impl App {
                         ))
                     }));
                 }
-                let current = held.as_ref().filter(|h| !h.gone);
-                if current.is_some_and(|r| r.content.waits_for_key()) {
+                if held
+                    .as_ref()
+                    .is_some_and(|h| h.waits_for_key(&self.protocols))
+                {
                     return Err(Refusal::NotNow(
                         "Dispatch spec 3.5: the record's value is sealed under a key the app \
                          doesn't hold yet"

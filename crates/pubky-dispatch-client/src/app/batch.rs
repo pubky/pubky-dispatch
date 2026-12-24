@@ -2003,21 +2003,21 @@ impl App {
             return Ok(false);
         };
         let evidence = self.shared_evidence().await?;
-        let signed: Option<Vec<_>> = batch
-            .ops()
-            .iter()
-            .map(|op| {
-                evidence
-                    .ops
-                    .iter()
-                    .find(|held| held.op == *op.signed())?
-                    .proof
-                    .clone()
-            })
-            .collect();
-        let Some(signed) = signed else {
-            return Ok(false);
-        };
+        let mut signed = Vec::with_capacity(batch.ops().len());
+        for op in batch.ops() {
+            // A record write the app keeps only as a copy over a delete is no upload.
+            let proof = if let OpKind::RecordPut(put) = &op.body().kind {
+                let held = self.held_record(&put.key).await?;
+                held.and_then(|held| held.proof_of(op.signed()))
+            } else {
+                let held = evidence.ops.iter().find(|held| held.op == *op.signed());
+                held.and_then(|held| held.proof.clone())
+            };
+            let Some(proof) = proof else {
+                return Ok(false);
+            };
+            signed.push(proof);
+        }
         let Ok(proofs) =
             pubky_dispatch_core::chain::bind_answer(batch.ops(), &signed, &service, &identity)
         else {

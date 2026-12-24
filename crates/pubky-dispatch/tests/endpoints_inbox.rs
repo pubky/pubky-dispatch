@@ -171,6 +171,10 @@ async fn move_wallet_cursor(replay: &Replay, seq: u64) {
 /// held, delivered by his shop.
 async fn with_bob(replay: &Replay) {
     replay_chain_through_revoke(replay).await;
+    keep_bob(replay).await;
+}
+
+async fn keep_bob(replay: &Replay) {
     wallet_op(
         replay,
         OpKind::AllowPut {
@@ -1421,6 +1425,41 @@ async fn test_inbox_retry_gets_the_original_answer() {
     let retry = from_shop(&replay, envelope, Some(version), None).await;
     assert_eq!(retry.status, 200);
     assert_eq!(retry.body, first.body);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_inbox_unknown_admission_uses_the_peer_list() {
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let prev = alice_version_3();
+    let mut next: Value = prev.peek().expect("identity");
+    next["version"] = json!(4);
+    next["policy"]["admission"] = json!("everyone");
+    let key = IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]));
+    let delivery = wire_http::IdentityDelivery {
+        identity: key.sign_doc(
+            pubky_dispatch_core::labels::sig::IDENTITY,
+            &[],
+            serde_json::to_vec(&next).expect("body"),
+        ),
+        prev: Some(prev.doc_hash().expect("hash")),
+    };
+    let path = format!("/v1/{}/identity", alice_id());
+    let answer = replay
+        .service
+        .handle(signer_request("PUT", &path, delivery.to_json(), ms(&at())))
+        .await;
+    assert_eq!(answer.status, 200);
+    let page = feed(&replay, "1:9").await;
+    assert_eq!(page["items"][0]["item"], json!(delivery.identity));
+
+    let version = apps_version(&replay).await;
+    let answer = from_shop(&replay, to_wallet(1, false), Some(version), None).await;
+    assert_eq!(code_of(&answer), (403, json!("not_admitted")));
+    keep_bob(&replay).await;
+    let answer = from_shop(&replay, to_wallet(2, false), Some(version), None).await;
+    assert_eq!(answer.status, 200);
     replay.db.drop_database().await.expect("drop");
 }
 
