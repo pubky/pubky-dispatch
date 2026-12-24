@@ -147,12 +147,12 @@ pub(super) struct PeerRequests {
     /// The waits for the feed handed out ([`super::FeedWait`]).
     waits: Mutex<Vec<Weak<WaitEnd>>>,
     /// The one page of the last read, when a sender is awaited.
-    page: Option<KeptPage>,
+    pub(super) page: Option<KeptPage>,
 }
 
 /// The page of the feed that left an entry waiting for its sender. The next read judges it
 /// again in place of a new request, once the sender's document came.
-struct KeptPage {
+pub(super) struct KeptPage {
     page: FeedPage,
     /// The cursor after it.
     cursor: Position,

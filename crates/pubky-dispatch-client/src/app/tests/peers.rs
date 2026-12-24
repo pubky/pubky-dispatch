@@ -737,8 +737,7 @@ async fn test_peers_page_is_judged_again_once_without_a_request() {
     assert!(report.coverage.is_some_and(|now| !Arc::ptr_eq(&now, &read)));
 }
 
-/// A page counts for one read: a second sender's document has the next one ask the feed, also
-/// where the cursor stayed.
+/// A page counts for one read: a second sender's document has the next one ask the feed.
 #[tokio::test]
 async fn test_peers_page_counts_for_one_read() {
     let s = Setup::new(false);
@@ -754,6 +753,7 @@ async fn test_peers_page_counts_for_one_read() {
         let report = app.receive(None).await.unwrap();
         assert_eq!(received(&report.events), [seq]);
         assert_eq!(feed_requests(&s), asked + requests);
+        assert!(app.peer_requests.page.is_none());
     }
 }
 

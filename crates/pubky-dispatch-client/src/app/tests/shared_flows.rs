@@ -8104,7 +8104,7 @@ async fn test_batch_carries_the_deferred_cursor_move() {
                 &[me],
             )
             .unwrap();
-    app.receive_known(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     assert!(app.cursor().seq >= seq);
     assert!(s.w.dispatch.app(&me).cursor < seq);
     app.submit_batch(OpBatch::new().op(OpKind::DenyPut { pubky: [9; 32] }))
@@ -8133,7 +8133,7 @@ async fn test_batch_sent_again_never_takes_the_service_cursor_back() {
     // A dropped note defers the cursor move; the next batch carries it, but the service
     // is unavailable, so the batch is kept with that cursor move.
     let (first, _) = dropped(&s);
-    app.receive_known(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     s.w.dispatch.fail_next(Fault::Error {
         path: "ops".into(),
         code: ErrorCode::Unavailable,
@@ -8146,7 +8146,7 @@ async fn test_batch_sent_again_never_takes_the_service_cursor_back() {
     );
     // The cursor moves on past a later note, on its own.
     let (second, _) = dropped(&s);
-    app.receive_known(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     assert!(s.w.dispatch.app(&me).cursor >= second && second > first);
     // The kept batch goes again with its signed operations, but not its stale cursor move.
@@ -11738,7 +11738,7 @@ async fn test_records_refused_first_delete_is_written_over_after_a_forget() {
 
 /// `app` reads its feed and moves its cursor at the Dispatch past what it read.
 async fn read_on(app: &mut App) {
-    app.receive_known(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     app.flush_cursor().await.unwrap();
 }
 
@@ -12508,10 +12508,10 @@ async fn test_records_reopening_too_large_for_one_commit_keeps_reads_going() {
     let s = Setup::new();
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
-    wallet.receive_known(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     s.w.next_doc(|body| body.data_epoch = 2);
     store_parts_for(&s, &phone.cert().clone());
-    phone.receive_known(None).await.unwrap();
+    phone.receive_and_look_up(None).await.unwrap();
     let pad = "x".repeat(200 * 1024);
     let mut keys = Vec::new();
     for n in 0..80 {
@@ -12524,7 +12524,7 @@ async fn test_records_reopening_too_large_for_one_commit_keeps_reads_going() {
     }
     // The records take more pages than one read's budget: reads go on while it says so.
     for _ in 0..8 {
-        if !wallet.receive_known(None).await.unwrap().more {
+        if !wallet.receive_and_look_up(None).await.unwrap().more {
             break;
         }
     }
@@ -12533,12 +12533,12 @@ async fn test_records_reopening_too_large_for_one_commit_keeps_reads_going() {
         assert!(held.content.value().is_none(), "held unreadable for now");
     }
     store_parts_for(&s, &wallet.cert().clone());
-    let first = wallet.receive_known(None).await;
+    let first = wallet.receive_and_look_up(None).await;
     // A note sent after the key: a read that gets to the feed takes it.
     let (seq, _) = s.w.note(wallet.app_id(), "after the key");
     let mut results = Vec::new();
     for _ in 0..3 {
-        results.push(wallet.receive_known(None).await.map(|_| ()));
+        results.push(wallet.receive_and_look_up(None).await.map(|_| ()));
     }
     assert!(
         results.iter().all(Result::is_ok),
@@ -23322,7 +23322,7 @@ async fn test_record_put_back_older_backup_in_place_tells_the_gap_a_kept_move_hi
             path: "feed".into(),
             after: 0,
         });
-        let _ = reader.receive_known(None).await;
+        let _ = reader.receive_and_look_up(None).await;
         assert!(
             replacement_at(&reader, &key)
                 .unwrap()
@@ -24383,7 +24383,7 @@ async fn test_restore_after_a_scope_removal_hands_nothing_over_before_its_key() 
         path: "ops".into(),
         after: 2,
     });
-    assert!(restored.receive_known(None).await.is_err());
+    assert!(restored.receive_and_look_up(None).await.is_err());
     assert_eq!(restored.cert().hash(), renewed.hash());
     assert_eq!(restored.cursor(), start);
     assert!(restored.restore_key_open());
@@ -24391,7 +24391,7 @@ async fn test_restore_after_a_scope_removal_hands_nothing_over_before_its_key() 
 
     let mut events = Vec::new();
     loop {
-        let report = restored.receive_known(None).await.unwrap();
+        let report = restored.receive_and_look_up(None).await.unwrap();
         assert!(!restored.restore_key_open());
         events.extend(report.events);
         if !report.more {
