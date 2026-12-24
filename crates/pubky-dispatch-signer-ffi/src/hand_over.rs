@@ -1388,4 +1388,23 @@ pub(crate) mod tests {
             AppKeys::from_secrets([10; 32], [50; 32]).app_id_bytes()
         );
     }
+
+    #[test]
+    fn test_hand_over_key_from_takes_only_a_secret_and_its_public_key() {
+        let key = HandoverKey::from_secret([7; 32]);
+        let bytes = HandOverVault::bytes(&key);
+        let read = hand_over_key_from(bytes.clone()).unwrap();
+        assert_eq!(read.secret(), key.secret());
+
+        let (secret, public) = bytes.split_at(32);
+        for other in [
+            vec![],
+            secret.to_vec(),
+            [secret, &public[..31]].concat(),
+            [secret, public, &[0]].concat(),
+            app_keys(0),
+        ] {
+            assert!(hand_over_key_from(other).is_err());
+        }
+    }
 }
