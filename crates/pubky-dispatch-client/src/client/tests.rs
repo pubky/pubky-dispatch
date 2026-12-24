@@ -773,13 +773,25 @@ async fn test_unknown_code_is_read_by_its_status() {
         (404, None),
         (409, None),
         (499, None),
-        (408, Some(Retry::Yes)),
-        (425, Some(Retry::Yes)),
+        (408, Some(Retry::AfterRetryAfter)),
+        (425, Some(Retry::AfterRetryAfter)),
         (429, Some(Retry::AfterRetryAfter)),
-        (500, Some(Retry::Yes)),
-        (503, Some(Retry::Yes)),
-        (599, Some(Retry::Yes)),
+        (500, Some(Retry::AfterRetryAfter)),
+        (503, Some(Retry::AfterRetryAfter)),
+        (599, Some(Retry::AfterRetryAfter)),
     ] {
+        // Without a `retry_after` only a `429` still names a wait.
+        let bare = ClientError::UnknownCode {
+            status,
+            code: "teapot_2".into(),
+            retry_after: None,
+        };
+        let later = if status == 429 {
+            retry
+        } else {
+            retry.map(|_| Retry::Yes)
+        };
+        assert_eq!(bare.retry(), later, "{status}");
         for text in ["teapot_2", longest.as_str()] {
             let body = json!({ "code": text, "message": "secret text", "retry_after": 9 });
             let client = client_with(
