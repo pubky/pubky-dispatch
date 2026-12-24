@@ -337,11 +337,9 @@ mod tests {
     enum Row {
         ErasedAgain,
         None,
-        NoneErased,
         StagedNoChain,
         StagedImport,
         Serving,
-        Frozen,
     }
 
     fn account(row: Row) -> Option<Account> {
@@ -376,9 +374,8 @@ mod tests {
             unheld_key: false,
         };
         match row {
-            Row::None | Row::NoneErased => None,
+            Row::None => None,
             Row::ErasedAgain | Row::Serving => Some(serving(AccountState::Serving(STATE))),
-            Row::Frozen => Some(serving(AccountState::Frozen(STATE))),
             Row::StagedNoChain => Some(staged(AccountState::StagedNoChain)),
             Row::StagedImport => Some(staged(AccountState::StagedImport(STATE))),
         }
@@ -396,7 +393,7 @@ mod tests {
     ) -> Judgement {
         let account = account(row);
         let erasure_at_ms = match row {
-            Row::ErasedAgain | Row::NoneErased => Some(ERASED_AT),
+            Row::ErasedAgain => Some(ERASED_AT),
             _ => None,
         };
         judge(&Inputs {
@@ -434,13 +431,6 @@ mod tests {
         }
     }
 
-    fn bounded(generation: u64, permanent: bool) -> Verdict {
-        Verdict::Bounded {
-            notice: notice(generation, NoticeReason::Behind, permanent),
-            abort_allowed: true,
-        }
-    }
-
     fn lost(generation: u64, permanent: bool) -> Verdict {
         Verdict::Lost {
             notice: notice(generation, NoticeReason::Behind, permanent),
@@ -448,603 +438,125 @@ mod tests {
     }
 
     const NOT_HOSTED: Verdict = Verdict::NotHosted { delete_mark: false };
-    const LEFTOVER: Verdict = Verdict::NotHosted { delete_mark: true };
-
-    /// The marks of the column "Mark records a head; state at or past it": at the state,
-    /// and behind it.
-    fn at_or_past_marks() -> [MarkInput; 2] {
-        [mark(2, 10, 1), mark(2, 5, 7)]
-    }
-
-    /// The marks of the column "state behind it": a higher `seq`, a later generation.
-    fn behind_marks() -> [MarkInput; 2] {
-        [mark(2, 12, 7), mark(3, 1, 7)]
-    }
-
-    /// The mark of the column "Mark at the state's pair, another chain hash".
-    fn fork_mark() -> MarkInput {
-        mark(2, 10, 9)
-    }
-
-    fn assert_erased_again(mark: MarkInput, retired: &[u64], then: Verdict) {
-        let judgement = judged(Row::ErasedAgain, mark, retired);
-        assert!(judgement.decision.erase_account_again);
-        assert_eq!(judgement.decision.verdict, then);
-    }
-
-    // Table 1, row "Any, created at or before the time of an erasure's record".
-
-    #[test]
-    fn test_verdict_rule_fork_stub_of_the_marks_generation_whatever_the_states() {
-        let marked = AccountMark {
-            state_tag: [0; 16],
-            generation: 1,
-            seq: 5,
-            chain_hash: [1; 32],
-            key: CURRENT,
-            creation_anchor: Default::default(),
-            state_version: 0,
-            time_floor_ms: 0,
-            created_at_ms: 0,
-        };
-        // Past the mark in its generation, and at a later generation: the stub at the
-        // mark's generation and `seq` counts either way (Dispatch wire 7.3 under Table 1).
-        assert_eq!(stub_for_fork_rule(Some((1, 6)), &marked), Some((1, 5)));
-        assert_eq!(stub_for_fork_rule(Some((2, 3)), &marked), Some((1, 5)));
-        // At or behind the mark, without a state, or at a mark that records no head: none.
-        assert_eq!(stub_for_fork_rule(Some((1, 5)), &marked), None);
-        assert_eq!(stub_for_fork_rule(Some((1, 4)), &marked), None);
-        assert_eq!(stub_for_fork_rule(None, &marked), None);
-        assert_eq!(
-            stub_for_fork_rule(Some((2, 3)), &AccountMark::zero(CURRENT, 0)),
-            None
-        );
-        // A later generation's state over another hash there is a fork.
-        let serving = Account {
-            model: account::Account {
-                activation: pubky_dispatch_core::records::AccountActivation::Ordinary,
-                state: AccountState::Serving(ChainTip {
-                    generation: 2,
-                    seq: 3,
-                    chain_hash: [2; 32],
-                }),
-                count: crate::account::Count {
-                    version: 0,
-                    tag: [0; 16],
-                },
-                created_at_ms: 0,
-                document_generation: Some(2),
-                enrolled_generation: 2,
-            },
-            named_key: Some(CURRENT),
-            unheld_key: false,
-        };
-        let judged = judge(&Inputs {
-            account: Some(&serving),
-            mark: &MarkInput::Mark(marked),
-            stub_at_mark: Some([9; 32]),
-            tag_at_mark: None,
-            erasure_at_ms: None,
-            retired: &[],
-            current_key: CURRENT,
-        });
-        assert!(
-            matches!(
-                judged.decision.verdict,
-                Verdict::Failing {
-                    notice: RecoveryNotice {
-                        reason: NoticeReason::Fork,
-                        ..
-                    },
-                    ..
-                }
-            ),
-            "{:?}",
-            judged.decision.verdict
-        );
-    }
-
-    #[test]
-    fn test_verdict_erased_again_no_mark() {
-        for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-            assert_erased_again(
-                mark,
-                &[],
-                if matches!(mark, MarkInput::NotAMark) {
-                    Verdict::Unknown
-                } else {
-                    NOT_HOSTED
-                },
-            );
-        }
-    }
-
-    #[test]
-    fn test_verdict_erased_again_zero_mark() {
-        assert_erased_again(mark(0, 0, 0), &[], LEFTOVER);
-    }
-
-    #[test]
-    fn test_verdict_erased_again_at_or_past() {
-        for mark in at_or_past_marks() {
-            assert_erased_again(mark, &[], LEFTOVER);
-        }
-    }
-
-    #[test]
-    fn test_verdict_erased_again_behind() {
-        for mark in behind_marks() {
-            assert_erased_again(mark, &[], LEFTOVER);
-        }
-    }
-
-    #[test]
-    fn test_verdict_erased_again_fork() {
-        assert_erased_again(fork_mark(), &[], LEFTOVER);
-    }
-
-    #[test]
-    fn test_verdict_erased_again_store_unreadable() {
-        let judgement = judged(Row::ErasedAgain, MarkInput::StoreUnreadable, &[]);
-        assert!(!judgement.decision.erase_account_again);
-        assert_eq!(judgement.decision.verdict, Verdict::Unknown);
-    }
-
-    #[test]
-    fn test_verdict_erased_again_retired() {
-        assert_erased_again(mark(2, 12, 7), &[2], LEFTOVER);
-    }
-
-    // Table 1, row "None".
-
-    #[test]
-    fn test_verdict_none_no_mark() {
-        for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-            assert_eq!(
-                verdict(Row::None, mark, &[]),
-                if matches!(mark, MarkInput::NotAMark) {
-                    Verdict::Unknown
-                } else {
-                    NOT_HOSTED
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn test_verdict_none_zero_mark() {
-        assert_eq!(verdict(Row::None, mark(0, 0, 0), &[]), NOT_HOSTED);
-    }
-
-    #[test]
-    fn test_verdict_none_at_or_past() {
-        // With no account there is no state: a mark that records a head is a lost
-        // account's, whatever it records.
-        assert_eq!(verdict(Row::None, mark(2, 10, 1), &[]), lost(2, false));
-    }
-
-    #[test]
-    fn test_verdict_none_behind() {
-        assert_eq!(verdict(Row::None, mark(3, 1, 7), &[]), lost(3, false));
-    }
-
-    #[test]
-    fn test_verdict_none_fork() {
-        assert_eq!(verdict(Row::None, fork_mark(), &[]), lost(2, false));
-    }
-
-    #[test]
-    fn test_verdict_none_store_unreadable() {
-        let judgement = judged(Row::None, MarkInput::StoreUnreadable, &[]);
-        assert_eq!(judgement.decision.verdict, Verdict::Unknown);
-        assert!(!judgement.decision.erase_account_again);
-    }
-
-    #[test]
-    fn test_verdict_none_retired() {
-        assert_eq!(verdict(Row::None, mark(2, 12, 7), &[2]), lost(2, true));
-        // A retirement of another generation doesn't count.
-        assert_eq!(verdict(Row::None, mark(2, 12, 7), &[1, 3]), lost(2, false));
-    }
-
-    // Table 1, row "None, erased".
-
-    #[test]
-    fn test_verdict_none_erased_no_mark() {
-        for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-            assert_eq!(
-                verdict(Row::NoneErased, mark, &[]),
-                if matches!(mark, MarkInput::NotAMark) {
-                    Verdict::Unknown
-                } else {
-                    NOT_HOSTED
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn test_verdict_none_erased_zero_mark() {
-        assert_eq!(verdict(Row::NoneErased, mark(0, 0, 0), &[]), LEFTOVER);
-    }
-
-    #[test]
-    fn test_verdict_none_erased_at_or_past() {
-        assert_eq!(verdict(Row::NoneErased, mark(2, 10, 1), &[]), LEFTOVER);
-    }
-
-    #[test]
-    fn test_verdict_none_erased_behind() {
-        assert_eq!(verdict(Row::NoneErased, mark(3, 1, 7), &[]), LEFTOVER);
-    }
-
-    #[test]
-    fn test_verdict_none_erased_fork() {
-        assert_eq!(verdict(Row::NoneErased, fork_mark(), &[]), LEFTOVER);
-    }
-
-    #[test]
-    fn test_verdict_none_erased_store_unreadable() {
-        assert_eq!(
-            verdict(Row::NoneErased, MarkInput::StoreUnreadable, &[]),
-            Verdict::Unknown
-        );
-    }
-
-    #[test]
-    fn test_verdict_none_erased_retired() {
-        assert_eq!(verdict(Row::NoneErased, mark(2, 12, 7), &[2]), LEFTOVER);
-    }
-
-    // Table 1, row "Staged, holding no chain".
-
-    #[test]
-    fn test_verdict_staged_no_chain_no_mark() {
-        for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-            assert_eq!(
-                verdict(Row::StagedNoChain, mark, &[]),
-                failing(0, NoticeReason::MarkLost, false, true)
-            );
-        }
-    }
-
-    #[test]
-    fn test_verdict_staged_no_chain_zero_mark() {
-        assert_eq!(
-            verdict(Row::StagedNoChain, mark(0, 0, 0), &[]),
-            Verdict::Staged
-        );
-    }
-
-    #[test]
-    fn test_verdict_staged_no_chain_at_or_past() {
-        assert_eq!(
-            verdict(Row::StagedNoChain, mark(2, 10, 1), &[]),
-            bounded(2, false)
-        );
-    }
-
-    #[test]
-    fn test_verdict_staged_no_chain_behind() {
-        assert_eq!(
-            verdict(Row::StagedNoChain, mark(2, 12, 7), &[]),
-            bounded(2, false)
-        );
-    }
-
-    #[test]
-    fn test_verdict_staged_no_chain_fork() {
-        assert_eq!(
-            verdict(Row::StagedNoChain, fork_mark(), &[]),
-            bounded(2, false)
-        );
-    }
-
-    #[test]
-    fn test_verdict_staged_no_chain_store_unreadable() {
-        assert_eq!(
-            verdict(Row::StagedNoChain, MarkInput::StoreUnreadable, &[]),
-            Verdict::Unknown
-        );
-    }
-
-    #[test]
-    fn test_verdict_staged_no_chain_retired() {
-        assert_eq!(
-            verdict(Row::StagedNoChain, mark(2, 12, 7), &[2]),
-            bounded(2, true)
-        );
-    }
-
-    // Table 1, rows "Staged, holding an activated import", "Serving" and "Frozen".
-
-    const STATE_ROWS: [Row; 3] = [Row::StagedImport, Row::Serving, Row::Frozen];
-
-    /// Whether the abort goes through at `row` with a mark of generation 2 or none: only at
-    /// a staged account.
-    fn abort_at(row: Row) -> bool {
-        matches!(row, Row::StagedImport)
-    }
-
-    fn assert_no_mark(row: Row) {
-        for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-            assert_eq!(
-                verdict(row, mark, &[]),
-                failing(
-                    STATE.generation,
-                    NoticeReason::MarkLost,
-                    false,
-                    abort_at(row)
-                )
-            );
-        }
-    }
-
-    fn assert_zero_mark(row: Row) {
-        assert_eq!(verdict(row, mark(0, 0, 0), &[]), Verdict::Healthy);
-    }
-
-    fn assert_at_or_past(row: Row) {
-        for mark in at_or_past_marks() {
-            assert_eq!(verdict(row, mark, &[]), Verdict::Healthy);
-        }
-        // Past the mark in a later generation.
-        assert_eq!(verdict(row, mark(1, 30, 7), &[]), Verdict::Healthy);
-    }
-
-    fn assert_behind(row: Row) {
-        assert_eq!(
-            verdict(row, mark(2, 12, 7), &[]),
-            failing(2, NoticeReason::Behind, false, abort_at(row))
-        );
-        // Of an earlier generation than the mark: the abort only while the mark's
-        // generation isn't above the enrolled one's.
-        assert_eq!(
-            verdict(row, mark(3, 1, 7), &[]),
-            failing(3, NoticeReason::Behind, false, false)
-        );
-    }
-
-    fn assert_fork(row: Row) {
-        assert_eq!(
-            verdict(row, fork_mark(), &[]),
-            failing(2, NoticeReason::Fork, false, abort_at(row))
-        );
-    }
-
-    fn assert_store_unreadable(row: Row) {
-        assert_eq!(
-            verdict(row, MarkInput::StoreUnreadable, &[]),
-            Verdict::Unknown
-        );
-    }
-
-    fn assert_retired(row: Row) {
-        // "Permanent" keeps the reason the account had before it was retired.
-        assert_eq!(
-            verdict(row, mark(2, 12, 7), &[2]),
-            failing(2, NoticeReason::Behind, true, abort_at(row))
-        );
-        assert_eq!(
-            verdict(row, fork_mark(), &[2]),
-            failing(2, NoticeReason::Fork, true, abort_at(row))
-        );
-        // Where the mark is lost, the retirement is of the account's generation, which
-        // counts while the state isn't of a later one.
-        let lost_mark = verdict(row, MarkInput::Missing, &[STATE.generation]);
-        assert_eq!(
-            lost_mark,
-            failing(
-                STATE.generation,
-                NoticeReason::MarkLost,
-                true,
-                abort_at(row)
-            )
-        );
-    }
-
-    #[test]
-    fn test_verdict_staged_import_no_mark() {
-        assert_no_mark(Row::StagedImport);
-    }
-
-    #[test]
-    fn test_verdict_staged_import_zero_mark() {
-        assert_zero_mark(Row::StagedImport);
-    }
-
-    #[test]
-    fn test_verdict_staged_import_at_or_past() {
-        assert_at_or_past(Row::StagedImport);
-    }
-
-    #[test]
-    fn test_verdict_staged_import_behind() {
-        assert_behind(Row::StagedImport);
-    }
-
-    #[test]
-    fn test_verdict_staged_import_fork() {
-        assert_fork(Row::StagedImport);
-    }
-
-    #[test]
-    fn test_verdict_staged_import_store_unreadable() {
-        assert_store_unreadable(Row::StagedImport);
-    }
-
-    #[test]
-    fn test_verdict_staged_import_retired() {
-        assert_retired(Row::StagedImport);
-    }
-
-    #[test]
-    fn test_verdict_serving_no_mark() {
-        assert_no_mark(Row::Serving);
-    }
-
-    #[test]
-    fn test_verdict_serving_zero_mark() {
-        assert_zero_mark(Row::Serving);
-    }
-
-    #[test]
-    fn test_verdict_serving_at_or_past() {
-        assert_at_or_past(Row::Serving);
-    }
-
-    #[test]
-    fn test_verdict_serving_behind() {
-        assert_behind(Row::Serving);
-    }
-
-    #[test]
-    fn test_verdict_serving_fork() {
-        assert_fork(Row::Serving);
-    }
-
-    #[test]
-    fn test_verdict_serving_store_unreadable() {
-        assert_store_unreadable(Row::Serving);
-    }
-
-    #[test]
-    fn test_verdict_serving_retired() {
-        assert_retired(Row::Serving);
-    }
-
-    #[test]
-    fn test_verdict_frozen_no_mark() {
-        assert_no_mark(Row::Frozen);
-    }
-
-    #[test]
-    fn test_verdict_frozen_zero_mark() {
-        assert_zero_mark(Row::Frozen);
-    }
-
-    #[test]
-    fn test_verdict_frozen_at_or_past() {
-        assert_at_or_past(Row::Frozen);
-    }
-
-    #[test]
-    fn test_verdict_frozen_behind() {
-        assert_behind(Row::Frozen);
-    }
-
-    #[test]
-    fn test_verdict_frozen_fork() {
-        assert_fork(Row::Frozen);
-    }
-
-    #[test]
-    fn test_verdict_frozen_store_unreadable() {
-        assert_store_unreadable(Row::Frozen);
-    }
-
-    #[test]
-    fn test_verdict_frozen_retired() {
-        assert_retired(Row::Frozen);
-    }
 
     // The rule sentences under Table 1.
 
     #[test]
-    fn test_verdict_rule_store_unreadable_before_retired_and_first_row() {
-        for row in [
-            Row::ErasedAgain,
-            Row::None,
-            Row::StagedNoChain,
-            Row::Serving,
-        ] {
-            let judgement = judged(row, MarkInput::StoreUnreadable, &[0, 1, 2, 3]);
-            assert_eq!(judgement.decision.verdict, Verdict::Unknown);
-            assert!(!judgement.decision.erase_account_again);
-        }
-    }
-
-    #[test]
-    fn test_verdict_rule_first_row_by_creation_time() {
-        let serving = account(Row::Serving).expect("account");
-        let mark = mark(2, 10, 1);
-        let at = |erasure_at_ms| {
-            judge(&Inputs {
-                account: Some(&serving),
-                mark: &mark,
-                stub_at_mark: None,
-                tag_at_mark: None,
-                erasure_at_ms: Some(erasure_at_ms),
-                retired: &[],
-                current_key: CURRENT,
-            })
+    fn test_verdict_hands_every_input_to_the_shared_model() {
+        // The rules of Tables 1 and 2 are the model's and are tested there ([`crate::account`]):
+        // here, each input reaches it unchanged and its decision and route come back unchanged
+        // (Dispatch wire 7.3).
+        let modelled = |mark: &AccountMark| account::Mark {
+            generation: mark.generation,
+            seq: mark.seq,
+            chain_hash: mark.chain_hash,
+            count: account::Count {
+                version: mark.state_version,
+                tag: mark.state_tag,
+            },
+            created_at_ms: mark.created_at_ms,
         };
-        // Created at 100: a record at 100 erases it again, one at 99 doesn't.
-        assert!(at(100).decision.erase_account_again);
-        let later = at(99);
-        assert!(!later.decision.erase_account_again);
-        assert_eq!(later.decision.verdict, Verdict::Healthy);
-    }
-
-    #[test]
-    fn test_verdict_rule_mark_created_after_the_erasure_is_a_later_account() {
-        let later = MarkInput::Mark(mark_created(2, 12, 7, ERASED_AT + 1));
-        assert_eq!(verdict(Row::NoneErased, later, &[]), lost(2, false));
-        // Also after the first row erased an earlier account again.
-        let judgement = judged(Row::ErasedAgain, later, &[]);
-        assert!(judgement.decision.erase_account_again);
-        assert_eq!(judgement.decision.verdict, lost(2, false));
-        let zero = MarkInput::Mark(mark_created(0, 0, 0, ERASED_AT + 1));
-        assert_eq!(verdict(Row::NoneErased, zero, &[]), NOT_HOSTED);
-        // A record at the mark's creation covers it.
-        let covered = MarkInput::Mark(mark_created(2, 12, 7, ERASED_AT));
-        assert_eq!(verdict(Row::NoneErased, covered, &[]), LEFTOVER);
-    }
-
-    #[test]
-    fn test_verdict_rule_fork_past_the_mark_by_the_stub() {
-        let past = mark(2, 5, 7);
-        for row in STATE_ROWS {
-            let fork = judged_with(row, past, Some([8; 32]), &[]).decision.verdict;
-            assert_eq!(fork, failing(2, NoticeReason::Fork, false, abort_at(row)));
-            let same = judged_with(row, past, Some([7; 32]), &[]).decision.verdict;
-            assert_eq!(same, Verdict::Healthy);
-            assert_eq!(
-                judged_with(row, past, None, &[]).decision.verdict,
-                Verdict::Healthy
-            );
+        let mut accounts = vec![None];
+        for state in [
+            AccountState::StagedNoChain,
+            AccountState::StagedImport(STATE),
+            AccountState::Serving(STATE),
+            AccountState::Frozen(STATE),
+        ] {
+            for activation in [AccountActivation::Ordinary, AccountActivation::Recovery] {
+                let mut account = account(Row::Serving).expect("account");
+                account.model.activation = activation;
+                account.model.state = state;
+                account.model.count.version = 5;
+                accounts.push(Some(account));
+            }
         }
-    }
-
-    #[test]
-    fn test_verdict_rule_retirement_counts_only_up_to_the_mark_generation() {
-        // The state at generation 2 is of a later generation than the mark's 1: the
-        // retirement of 1 doesn't count.
-        for row in STATE_ROWS {
-            assert_eq!(verdict(row, mark(1, 30, 7), &[1]), Verdict::Healthy);
-            assert_eq!(
-                verdict(row, mark(1, 30, 7), &[2]),
-                Verdict::Healthy,
-                "a retirement of another generation"
-            );
+        let mut marks = vec![
+            (
+                MarkInput::StoreUnreadable,
+                account::MarkInput::StoreUnreadable,
+            ),
+            (MarkInput::Missing, account::MarkInput::Missing),
+            (MarkInput::NotAMark, account::MarkInput::NotAMark),
+        ];
+        // At the state and past it, behind it in each way, forked at it, and made later.
+        for (generation, seq, hash, version, created_at_ms) in [
+            (0, 0, 0, 0, 100),
+            (2, 10, 1, 5, 100),
+            (2, 8, 7, 4, 100),
+            (2, 12, 7, 5, 100),
+            (3, 1, 7, 5, 100),
+            (2, 10, 1, 6, 100),
+            (2, 10, 9, 5, 100),
+            (2, 10, 1, 5, 300),
+        ] {
+            let mark = AccountMark {
+                state_version: version,
+                state_tag: [if version == 0 { 0 } else { 4 }; 16],
+                ..mark_created(generation, seq, hash, created_at_ms)
+            };
+            marks.push((
+                MarkInput::Mark(mark),
+                account::MarkInput::Mark(modelled(&mark)),
+            ));
+            for state in [None, Some((2, 10)), Some((3, 1))] {
+                assert_eq!(
+                    stub_for_fork_rule(state, &mark),
+                    account::stub_for_fork_rule(state, &modelled(&mark))
+                );
+            }
         }
-        // A retirement of the mark's generation counts with the state behind it in an
-        // earlier one.
-        assert_eq!(
-            verdict(Row::Serving, mark(3, 1, 7), &[3]),
-            failing(3, NoticeReason::Behind, true, false)
-        );
-        // Where the mark is lost, the retirement is of the account's generation, its
-        // state's: it counts; one of another generation doesn't.
-        for row in STATE_ROWS {
-            assert_eq!(
-                verdict(row, MarkInput::Missing, &[2]),
-                failing(2, NoticeReason::MarkLost, true, abort_at(row))
-            );
-            assert_eq!(
-                verdict(row, MarkInput::Missing, &[0, 1]),
-                failing(2, NoticeReason::MarkLost, false, abort_at(row))
-            );
+        let classes = [
+            RequestClass::Enroll,
+            RequestClass::Ordinary,
+            RequestClass::Erase,
+            RequestClass::Move(MoveStep::Activate { clears_mark: true }),
+            put(3, None),
+            put(4, Some(3)),
+        ];
+        for account in &accounts {
+            for (mark, model_mark) in &marks {
+                for stub_at_mark in [None, Some([7; 32]), Some([9; 32])] {
+                    for tag_at_mark in [None, Some([4; 16]), Some([6; 16])] {
+                        for erasure_at_ms in [None, Some(200)] {
+                            for retired in [&[][..], &[2], &[3]] {
+                                let judgement = judge(&Inputs {
+                                    account: account.as_ref(),
+                                    mark,
+                                    stub_at_mark,
+                                    tag_at_mark,
+                                    erasure_at_ms,
+                                    retired,
+                                    current_key: CURRENT,
+                                });
+                                let model = account::judge(&account::Inputs {
+                                    account: account.as_ref().map(|account| &account.model),
+                                    mark: model_mark,
+                                    stub_at_mark,
+                                    tag_at_mark,
+                                    erasure_at_ms,
+                                    retired,
+                                });
+                                assert_eq!(judgement.decision, model, "{account:?} {mark:?}");
+                                for class in &classes {
+                                    assert_eq!(
+                                        answer(&judgement, class, CURRENT).route,
+                                        account::request_route(&model, class)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    retirement_generation(account.as_ref(), mark, Some(200)),
+                    account::retirement_generation(
+                        account.as_ref().map(|account| &account.model),
+                        model_mark,
+                        Some(200)
+                    )
+                );
+            }
         }
     }
 
@@ -1129,71 +641,6 @@ mod tests {
     }
 
     #[test]
-    fn test_verdict_rule_retired_reason_per_column() {
-        // Under a retired generation the reason is the one the columns to its left give the
-        // account as it now is, with `permanent` true.
-        for row in STATE_ROWS {
-            let abort = abort_at(row);
-            for lost_mark in [MarkInput::Missing, MarkInput::NotAMark] {
-                assert_eq!(
-                    verdict(row, lost_mark, &[2]),
-                    failing(2, NoticeReason::MarkLost, true, abort)
-                );
-            }
-            assert_eq!(
-                verdict(row, mark(2, 12, 7), &[2]),
-                failing(2, NoticeReason::Behind, true, abort)
-            );
-            assert_eq!(
-                verdict(row, fork_mark(), &[2]),
-                failing(2, NoticeReason::Fork, true, abort)
-            );
-            // A fork past the mark by the stub at its `seq`.
-            assert_eq!(
-                judged_with(row, mark(2, 5, 7), Some([8; 32]), &[2])
-                    .decision
-                    .verdict,
-                failing(2, NoticeReason::Fork, true, abort)
-            );
-            // No notice to its left: `behind`.
-            assert_eq!(
-                verdict(row, mark(2, 5, 7), &[2]),
-                failing(2, NoticeReason::Behind, true, abort)
-            );
-            // A (0, 0) mark's generation 0 is below every state's: its retirement doesn't
-            // count.
-            assert_eq!(verdict(row, mark(0, 0, 0), &[0]), Verdict::Healthy);
-        }
-        // A lost account: `behind`.
-        assert_eq!(verdict(Row::None, mark(2, 12, 7), &[2]), lost(2, true));
-        assert_eq!(verdict(Row::None, fork_mark(), &[2]), lost(2, true));
-    }
-
-    #[test]
-    fn test_verdict_rule_retired_at_the_mark_keeps_behind() {
-        // The state at the mark of a retired generation: no reason before the retirement,
-        // and `behind` is kept as for a lost account.
-        for row in STATE_ROWS {
-            assert_eq!(
-                verdict(row, mark(2, 10, 1), &[2]),
-                failing(2, NoticeReason::Behind, true, abort_at(row))
-            );
-        }
-    }
-
-    #[test]
-    fn test_verdict_rule_bounded_retired_is_permanent() {
-        assert_eq!(
-            verdict(Row::StagedNoChain, mark(0, 0, 0), &[0]),
-            bounded(0, true)
-        );
-        assert_eq!(
-            verdict(Row::StagedNoChain, mark(2, 12, 7), &[1]),
-            bounded(2, false)
-        );
-    }
-
-    #[test]
     fn test_verdict_rule_staged_no_chain_retired_with_the_mark_lost_fails() {
         // The retirement is of the account's generation, 0 while it holds neither chain nor
         // document: it fails stop as one that lost its mark, signed with failing's
@@ -1222,80 +669,6 @@ mod tests {
             current_key: CURRENT,
         });
         assert_eq!(judgement.key, DOC_KEY);
-    }
-
-    #[test]
-    fn test_verdict_rule_none_retired_without_a_mark_is_not_hosted() {
-        for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-            assert_eq!(
-                verdict(Row::None, mark, &[0, 1, 2]),
-                if matches!(mark, MarkInput::NotAMark) {
-                    Verdict::Unknown
-                } else {
-                    NOT_HOSTED
-                }
-            );
-        }
-        assert_eq!(verdict(Row::None, mark(0, 0, 0), &[0]), lost(0, true));
-    }
-
-    #[test]
-    fn test_verdict_rule_notice_generation_is_the_higher() {
-        // The account's generation above the mark's: the notice names the account's.
-        let mut serving = account(Row::Serving).expect("account");
-        serving.model.state = AccountState::Serving(tip(5, 1, 1));
-        serving.model.document_generation = Some(5);
-        let judgement = judge(&Inputs {
-            account: Some(&serving),
-            mark: &MarkInput::Missing,
-            stub_at_mark: None,
-            tag_at_mark: None,
-            erasure_at_ms: None,
-            retired: &[],
-            current_key: CURRENT,
-        });
-        assert_eq!(
-            judgement.decision.verdict,
-            failing(5, NoticeReason::MarkLost, false, false)
-        );
-        // The mark's above the account's.
-        assert_eq!(
-            verdict(Row::Serving, mark(4, 1, 7), &[]),
-            failing(4, NoticeReason::Behind, false, false)
-        );
-    }
-
-    #[test]
-    fn test_verdict_rule_abort_while_the_mark_is_not_above_the_enrolled_generation() {
-        let mut staged = account(Row::StagedNoChain).expect("account");
-        let at = |staged: &Account, mark: MarkInput| {
-            judge(&Inputs {
-                account: Some(staged),
-                mark: &mark,
-                stub_at_mark: None,
-                tag_at_mark: None,
-                erasure_at_ms: None,
-                retired: &[],
-                current_key: CURRENT,
-            })
-            .decision
-            .verdict
-        };
-        staged.model.enrolled_generation = 2;
-        assert_eq!(at(&staged, mark(2, 12, 7)), bounded(2, false));
-        staged.model.enrolled_generation = 1;
-        assert_eq!(
-            at(&staged, mark(2, 12, 7)),
-            Verdict::Bounded {
-                notice: notice(2, NoticeReason::Behind, false),
-                abort_allowed: false,
-            }
-        );
-        // Always where the mark is lost.
-        assert_eq!(
-            at(&staged, MarkInput::Missing),
-            failing(0, NoticeReason::MarkLost, false, true)
-        );
     }
 
     #[test]
@@ -1620,95 +993,6 @@ mod tests {
         assert_key(&judged(Row::None, MarkInput::StoreUnreadable, &[]), CURRENT);
     }
 
-    // The bounded activation's condition.
-
-    #[test]
-    fn test_answer_bounded_activation_clears_the_mark() {
-        let marked = mark_created(2, 10, 1, 50);
-        let clears = |head, at_mark, retired: &[u64]| {
-            activation_clears_mark(head, at_mark, Some(&marked), retired)
-        };
-        assert!(clears(tip(2, 10, 1), Some([1; 32]), &[]));
-        assert!(clears(tip(2, 15, 4), Some([1; 32]), &[]));
-        assert!(
-            clears(tip(3, 2, 4), None, &[]),
-            "reaches no stub at the mark's seq"
-        );
-        assert!(!clears(tip(2, 9, 1), None, &[]), "behind the mark");
-        assert!(
-            !clears(tip(2, 10, 6), None, &[]),
-            "at the mark with another hash"
-        );
-        assert!(
-            !clears(tip(2, 15, 4), Some([6; 32]), &[]),
-            "another hash at the mark's seq"
-        );
-        assert!(!clears(tip(3, 2, 4), None, &[3]), "of a retired generation");
-        assert!(clears(tip(3, 2, 4), None, &[2]));
-        // With the mark lost, only the retirement bounds it.
-        assert!(activation_clears_mark(tip(1, 1, 1), None, None, &[]));
-        assert!(!activation_clears_mark(tip(1, 1, 1), None, None, &[1]));
-    }
-
-    #[test]
-    fn test_answer_recovery_held_document_bounds_start() {
-        for row in [
-            Row::Serving,
-            Row::Frozen,
-            Row::StagedImport,
-            Row::StagedNoChain,
-        ] {
-            let mut account = account(row).expect("account");
-            account.model.document_generation = Some(3);
-            let judgement = judge(&Inputs {
-                account: Some(&account),
-                mark: &MarkInput::Missing,
-                stub_at_mark: None,
-                tag_at_mark: None,
-                erasure_at_ms: None,
-                retired: &[],
-                current_key: CURRENT,
-            });
-            let notice = notice(account.model.generation(), NoticeReason::MarkLost, false);
-            assert_eq!(
-                answer(&judgement, &RequestClass::Ordinary, CURRENT).route,
-                Route::Notice(notice)
-            );
-            for generation in [2, 3] {
-                assert_eq!(
-                    answer(&judgement, &put(generation, Some(generation - 1)), CURRENT).route,
-                    Route::Notice(notice)
-                );
-            }
-            assert_eq!(
-                answer(&judgement, &put(4, Some(3)), CURRENT).route,
-                Route::StartAfresh
-            );
-        }
-    }
-
-    #[test]
-    fn test_answer_recovery_lost_mark_uses_document_floor() {
-        let mut account = account(Row::Serving).expect("account");
-        account.model.document_generation = Some(1);
-        let judgement = judge(&Inputs {
-            account: Some(&account),
-            mark: &MarkInput::Missing,
-            stub_at_mark: None,
-            tag_at_mark: None,
-            erasure_at_ms: None,
-            retired: &[],
-            current_key: CURRENT,
-        });
-        assert_eq!(
-            answer(&judgement, &RequestClass::Ordinary, CURRENT).route,
-            Route::Notice(notice(2, NoticeReason::MarkLost, false))
-        );
-        assert_eq!(
-            answer(&judgement, &put(2, Some(1)), CURRENT).route,
-            Route::StartAfresh
-        );
-    }
     #[test]
     fn test_account_association_older_mark_uses_sql_key() {
         let held = account(Row::Serving).expect("account");

@@ -312,5 +312,5 @@ The service's store begins every transaction through a helper of its own, becaus
 
 ## Not yet covered by tests or measurements
 
-Some checks for write-lock ownership, recovery evidence and pending work still lack a test that fails when the individual check is removed. Large recovery transactions, slow connections and outbox operations that repeatedly scan and verify retained messages need measurements at realistic sizes. Cleanup remains in duplicated decision logic, test fixtures and host guidance.
+Some checks for write-lock ownership, recovery evidence and pending work still lack a test that fails when the individual check is removed. Large recovery transactions and slow connections need measurements at realistic sizes. Cleanup remains in duplicated decision logic, test fixtures and host guidance.
 

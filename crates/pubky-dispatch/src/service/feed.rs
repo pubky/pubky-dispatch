@@ -30,6 +30,7 @@ use crate::{
         error::{ApiError, ErrorCode},
     },
     keys::{ServiceSigner, sign_head},
+    limits::fixed,
     marks::MarkTarget,
     store::{
         AccountHead, AccountTxn, CurrentDocs, FeedRow, FeedSnapshot, PageReader, ServiceRun,
@@ -39,12 +40,12 @@ use crate::{
 
 /// Positions one page examines at most, before it runs on to the end of a batch (Dispatch
 /// wire 7.4.4).
-pub(crate) const POSITIONS_PER_PAGE: u64 = 1000;
+pub(crate) const POSITIONS_PER_PAGE: u64 = fixed::FEED_SCAN_LIMIT;
 /// Items per page by default, and at most (Dispatch wire 7.4.4).
-pub(crate) const DEFAULT_LIMIT: usize = 100;
-pub(crate) const MAX_LIMIT: usize = 500;
+pub(crate) const DEFAULT_LIMIT: usize = fixed::FEED_LIMIT_DEFAULT as usize;
+pub(crate) const MAX_LIMIT: usize = fixed::FEED_LIMIT_MAX as usize;
 /// The longest long-poll, in seconds (Dispatch wire 7.4.4).
-pub(crate) const MAX_WAIT_SECONDS: u64 = 25;
+pub(crate) const MAX_WAIT_SECONDS: u64 = fixed::FEED_MAX_WAIT_S;
 
 /// A feed request's query (Dispatch wire 7.4.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

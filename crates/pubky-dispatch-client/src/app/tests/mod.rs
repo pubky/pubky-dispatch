@@ -3,6 +3,7 @@
 
 mod alarm_ends;
 mod awaiting_key;
+mod claim_evidence;
 mod consumed;
 mod feed_wait;
 mod flows;
