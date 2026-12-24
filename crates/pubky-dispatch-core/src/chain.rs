@@ -1421,12 +1421,14 @@ impl Verifier {
     }
 
     /// Take a head whose signature the caller verified (Dispatch wire 6.7): one at or before the
-    /// verified chain must match its chain hash there; one beyond waits for the stubs. Heads
-    /// at or before an accepted checkpoint are no longer compared.
+    /// verified chain must match its chain hash there; one beyond waits for the stubs, and must
+    /// match the one that waits at the same `seq`. Heads at or before an accepted checkpoint
+    /// are no longer compared.
     ///
     /// # Errors
     ///
-    /// [`ChainError::Head`] for a head that doesn't match the chain: a rollback or a fork.
+    /// [`ChainError::Head`] for a head that doesn't match the chain, or another head: a
+    /// rollback or a fork.
     pub fn head(&mut self, head: SignedHead) -> std::result::Result<(), ChainError> {
         if self.pruned_seq > 0 && head.seq <= self.pruned_seq {
             return Ok(());
@@ -1435,8 +1437,14 @@ impl Verifier {
             if self.at.get(&head.seq) != Some(&head.chain_hash) {
                 return Err(ChainError::Head { seq: head.seq });
             }
-        } else if !self.pending_heads.contains(&head) {
-            self.pending_heads.push(head);
+        } else {
+            let mut same_seq = self.pending_heads.iter().filter(|h| h.seq == head.seq);
+            if same_seq.any(|h| h.chain_hash != head.chain_hash) {
+                return Err(ChainError::Head { seq: head.seq });
+            }
+            if !self.pending_heads.contains(&head) {
+                self.pending_heads.push(head);
+            }
         }
         Ok(())
     }
@@ -1946,6 +1954,8 @@ mod tests {
             },
         );
         w.head(wrong).unwrap();
+        // Two heads of one seq with different hashes are a fork before the stubs reach them.
+        assert_eq!(w.head(ahead).unwrap_err(), ChainError::Head { seq: 2 });
         assert_eq!(w.push(&stubs[1]).unwrap_err(), ChainError::Head { seq: 2 });
         // The head before any item is the zero hash.
         let zero = SignedHead::sign(
