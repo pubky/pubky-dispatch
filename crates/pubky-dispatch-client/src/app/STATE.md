@@ -482,7 +482,7 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
 | `dutye` | the store's event epoch, random, chosen once when the store starts empty (the first join, or a restore onto a store without one); every duty event ID carries it with its counter | |
 
 Deleting the keys on a leave removes `keys`, `naming`, `naming-part`, `rk/`, `scope/`, `parked/`,
-`pending/`, `p/` (every protocol's), `duty/`, `owed/` and `told/`, and marks `leave`.
+`held/`, `pending/`, `p/` (every protocol's), `duty/`, `owed/` and `told/`, and marks `leave`.
 
 ## Extending the schema
 

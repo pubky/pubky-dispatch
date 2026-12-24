@@ -8,7 +8,10 @@ use super::moves::has;
 use super::sender_document::{note_under, publish_renewal};
 use super::unverified::peer;
 use super::*;
-use crate::app::{AppError, AppEvent, DropReason, MAX_UNVERIFIED_AGE_MS, ParkReason};
+use crate::app::{
+    AppError, AppEvent, DropReason, LeaveMode, MAX_UNVERIFIED_AGE_MS, ParkReason, UserConfirmed,
+    key,
+};
 use crate::error::StoreError;
 use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, Write, WriteBatch};
 
@@ -60,6 +63,21 @@ async fn test_undecided_held_entry_counts_for_its_sender_until_processed() {
         |e| matches!(e, AppEvent::MessageReceived { seq: s, .. } if *s == seq)
     ));
     assert!(!app.has_undecided_from(&bob).await.unwrap());
+}
+
+/// Leaving removes what the feed held back too, with the senders it names.
+#[tokio::test]
+async fn test_undecided_held_entry_goes_when_the_app_leaves() {
+    let w = World::new();
+    let (mut app, seq) = app_with_bobs_note_held(&w).await;
+    let bob = w.bob.public();
+    assert!(app.has_undecided_from(&bob).await.unwrap());
+    w.homeserver.set_down(false);
+    app.leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    assert!(!app.has_undecided_from(&bob).await.unwrap());
+    assert!(!app.reader().exists(&key::held(seq)).await.unwrap());
 }
 
 /// An entry processed past another sender's held one keeps its observation, and counts for
@@ -322,8 +340,8 @@ impl StateStore for Asked {
     }
 }
 
-/// Only the read that observes an entry keeps its sender and what it waits for: a read that
-/// brings nothing neither reads nor writes a held entry's record, with one held or none.
+/// Only the read that observes an entry keeps its sender: a read that brings nothing
+/// neither reads nor writes a held entry's record, with one held or none.
 #[tokio::test]
 async fn test_undecided_read_that_brings_nothing_leaves_held_entries_alone() {
     let w = World::new();
