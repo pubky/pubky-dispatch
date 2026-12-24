@@ -399,6 +399,9 @@ pub(crate) struct ChainRecord {
     /// Continuity since `verified_seq` is unverified: the app continued from the
     /// checkpoint at `checkpoint_seq` (Dispatch spec 8.3).
     pub(crate) gap: Option<(u64, u64)>,
+    /// The checkpoint the app last went on from with its continuity unverified, 0 before
+    /// any, kept once the gap is over.
+    pub(crate) unlinked_through: u64,
     /// Heads and own-write stubs held beyond the verified position, with the service time
     /// of the answer that carried them.
     pub(crate) held: BTreeMap<u64, u64>,

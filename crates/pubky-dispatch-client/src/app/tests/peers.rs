@@ -1142,6 +1142,8 @@ async fn test_peers_page_after_a_gap_in_the_chain() {
             log.retain(|request| !request.contains("/feed?"));
             let of_the_list = log.iter().filter(|r| r.contains("/allow")).count();
             assert_eq!(of_the_list, usize::from(reads_lists), "{log:?}");
+            let listings = log.iter().filter(|r| r.contains("/records?")).count();
+            assert_eq!(listings, 1, "{log:?}");
             asked.push(log);
         }
         assert_eq!(asked[0], asked[1]);

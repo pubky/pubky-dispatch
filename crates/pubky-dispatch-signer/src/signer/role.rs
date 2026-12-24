@@ -71,7 +71,13 @@ impl Signer {
     ///
     /// Of two copies of one install, as after a device backup was put back, the one restored
     /// last signs: it gets a new signer ID, so the same call on the other one answers
-    /// [`SignerError::NotNamed`] and changes nothing.
+    /// [`SignerError::NotNamed`]. That one's records then say which install signs
+    /// ([`crate::SignerStatus::ManagedBy`]), and nothing else is changed.
+    ///
+    /// Records that still hold a first setup, a provider loss whose enrollment has no answer
+    /// yet, or a recovery with the key alone ([`Signer::pending_key_recovery`]) don't change at
+    /// [`SignerError::NotNamed`]: that operation's own calls still go on with it or end it, and
+    /// the answer, not [`Signer::status`], says that another install signs.
     ///
     /// Close an open signer for this identity first ([`Signer::close`]). A backup taken while
     /// a provider was being replaced restores that recovery too: follow [`Signer::status`]
@@ -161,14 +167,53 @@ impl Signer {
             let first = Box::pin(signer.restore_or_recover(own)).await;
             (signer, first)
         };
-        let cut_off = match first {
+        let restored = match first {
             // A copy changed between the survey and the signing. What is there now decides.
             Err(SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged))) => {
-                Box::pin(signer.restore_or_recover(own)).await?
+                Box::pin(signer.restore_or_recover(own)).await
             }
-            restored => restored?,
+            restored => restored,
         };
-        Ok(signer.restored(cut_off))
+        match restored {
+            Ok(cut_off) => Ok(signer.restored(cut_off)),
+            Err(SignerError::NotNamed { install }) => Err(signer.left_to(install).await),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The answer of a call that leaves the role with `install`, which a version the identity
+    /// key signed names. The records it didn't replace say so from then on
+    /// ([`Signer::managed_by`]), so that the signer opened on them next doesn't take itself for
+    /// the one that signs. That commit ends the flow, so it is made only where nothing in
+    /// progress is lost by it: with no flow, or with one that only delivers a version this
+    /// install signed, which lost to `install`'s and ends at any other look that finds it too.
+    /// Records that hold anything else in progress are left as they are, for the calls that go
+    /// on with it or end it, and so are records that don't read.
+    async fn left_to(&mut self, install: [u8; 16]) -> SignerError {
+        let left = SignerError::NotNamed { install };
+        let (state, flow) = match state::load(&self.store, &self.state.identity).await {
+            Ok(Some(records)) => records,
+            Ok(None) => return left,
+            Err(error) => return local_damage(error).err().unwrap_or(left),
+        };
+        let goes_on = match &flow {
+            None | Some(Flow::Renew { .. } | Flow::Deliver { .. }) => false,
+            // The account a first setup found, or the creation it signed: the restore the user
+            // confirms goes on from it (Dispatch account binding 3).
+            Some(Flow::Enroll { .. } | Flow::FirstAccountPresent { .. }) => true,
+            // An enrollment that may have been applied: only its answer or the user ends it
+            // (Dispatch account binding 3, Dispatch spec 12.8).
+            Some(Flow::Recover { .. } | Flow::KeyRecover { .. }) => true,
+            // Refused before the restore ([`Signer::check_no_other_operation`]).
+            Some(Flow::TakingOver { .. } | Flow::Erase { .. }) => true,
+        };
+        if state.managed_by == Some(install) || check_local_restore(&state, goes_on).is_err() {
+            return left;
+        }
+        self.state = state;
+        self.flow = flow;
+        self.unsure = false;
+        self.managed_by(install).await.err().unwrap_or(left)
     }
 
     /// Refuse records that hold an operation only its own calls continue or end, as a restore
