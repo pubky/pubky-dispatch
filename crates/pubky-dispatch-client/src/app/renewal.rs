@@ -749,6 +749,8 @@ impl App {
         self.commit(tx).await?;
         self.state.cert = cert;
         self.renewed_since_base = true;
+        // What a Dispatch refused under the earlier certificate goes again in the next pass.
+        self.refused.clear();
         self.state.rotation = next_rotation;
         self.state.cert_refused = None;
         self.time_fresh_at = None;
