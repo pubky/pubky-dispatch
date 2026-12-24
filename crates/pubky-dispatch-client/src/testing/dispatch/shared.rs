@@ -392,7 +392,6 @@ impl Shared {
             &op.body().conditions,
             held.map(|h| (&h.state, h.revision)),
             cx.data_epoch,
-            cx.may_read(&put.policy.read_scope),
             view.as_ref(),
         )?;
         proof_state(op, &StateAfter::Record(RecordVersion::new(generation, seq)))
