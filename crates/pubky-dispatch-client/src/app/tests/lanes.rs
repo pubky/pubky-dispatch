@@ -942,10 +942,9 @@ async fn test_lanes_step_without_a_request_takes_its_contact_off_the_list() {
 }
 
 /// The own `identity.json` owed to a Dispatch written to lately goes in its contact's lane, once
-/// its messages went, and once: an answer older than the contact's move isn't noted for the new
-/// Dispatch.
+/// to each address: an answer older than the contact's move isn't noted for the new Dispatch.
 #[tokio::test]
-async fn test_lanes_owed_identity_goes_after_the_messages() {
+async fn test_lanes_owed_identity_goes_to_the_address_named_now() {
     let s = Setup::new(false);
     let (mut app, _) = latent_app(&s).await;
     let carol = Contact::new(&s, "carol");
@@ -966,6 +965,80 @@ async fn test_lanes_owed_identity_goes_after_the_messages() {
     let own = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
     let copy = new.dispatch.peer_copy(&s.w.alice.public()).unwrap();
     assert_eq!(json!(copy.version()), json!(own.version()));
+}
+
+/// An own `identity.json` taken while a message is out goes in the same lane, after it.
+#[tokio::test]
+async fn test_lanes_owed_identity_goes_after_the_message_out() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+    s.remove_an_app(&mut app).await;
+    finish(&mut app, &work, ask).await;
+    assert_eq!(carol.dispatch.received(), ids);
+    let went = ["PUT peers", "GET directory", "POST inbox", "PUT peers"];
+    assert_eq!(carol.dispatch.routes(), went);
+    let copy = carol.dispatch.peer_copy(&s.w.alice.public()).unwrap();
+    assert_eq!(copy.version(), app.own_identity().version());
+}
+
+/// The delivery of an own `identity.json` owed to a contact is no message's. A host that drops
+/// it finds it due again, one refused for its time goes once more, and one refused for good
+/// says nothing of a message queued meanwhile, which goes in the same lane. A Dispatch that gave
+/// a message no answer isn't asked for it, nor is it due then: the next message brings it.
+#[tokio::test]
+async fn test_lanes_owed_identity_stays_owed_until_it_is_answered() {
+    for case in ["dropped", "wrong time", "refused", "silent"] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        app.send(note_to(carol.pubky, "first")).await.unwrap();
+        s.remove_an_app(&mut app).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+        match case {
+            "dropped" => {
+                drop(ask);
+                drive(&mut app).await;
+                assert_eq!(carol.asked("PUT peers"), 2, "{case}");
+            }
+            "wrong time" => {
+                carol.refuse_time(&s, "peers");
+                finish(&mut app, &work, ask).await;
+                assert_eq!(carol.asked("PUT peers"), 3, "{case}");
+            }
+            "silent" => {
+                let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+                app.flush_outbox_apart().await.unwrap();
+                carol.dispatch.set_down(true);
+                finish(&mut app, &work, ask).await;
+                let requests = s.router.log().len();
+                assert!(app.work_due().is_empty(), "{case}");
+                drive(&mut app).await;
+                assert_eq!(s.router.log().len(), requests, "{case}");
+                carol.dispatch.set_down(false);
+                app.flush_outbox().await.unwrap();
+                assert_eq!(carol.dispatch.received().last(), ids.last());
+            }
+            _ => {
+                let refused = ErrorCode::NotAdmitted;
+                carol.dispatch.fail_next("peers", refused, json!(null));
+                let answer = ask.ask().await;
+                let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+                app.flush_outbox_apart().await.unwrap();
+                let next = app.peer_step(&work, Some(answer)).await.unwrap();
+                assert_eq!(tries(&app, &ids).await, [0], "{case}");
+                finish(&mut app, &work, next.expect("the message's")).await;
+                assert_eq!(carol.dispatch.received().last(), ids.last());
+            }
+        }
+        let copy = carol.dispatch.peer_copy(&s.w.alice.public()).unwrap();
+        assert_eq!(copy.version(), app.own_identity().version(), "{case}");
+        assert!(app.work_due().is_empty(), "{case}");
+    }
 }
 
 /// What the app told of the message `id`.

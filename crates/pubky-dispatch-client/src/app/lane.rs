@@ -338,10 +338,17 @@ impl Lanes {
         by_itself && (due.identity || !due.now.is_empty() || !due.messages.is_empty())
     }
 
-    /// Whether `to`'s Dispatch is owed the own `identity.json`. It is asked for once.
-    fn take_identity_due(&mut self, to: &[u8; 32]) -> bool {
-        let due = self.due.get_mut(to);
-        due.is_some_and(|due| std::mem::take(&mut due.identity))
+    /// Whether `to`'s Dispatch is owed the own `identity.json`.
+    fn owes_identity(&self, to: &[u8; 32]) -> bool {
+        self.due.get(to).is_some_and(|due| due.identity)
+    }
+
+    /// `to`'s Dispatch answered to the own `identity.json`, the request failed, or there is none
+    /// to make: it is asked once.
+    fn identity_answered(&mut self, to: &[u8; 32]) {
+        if let Some(due) = self.due.get_mut(to) {
+            due.identity = false;
+        }
     }
 }
 
@@ -478,6 +485,7 @@ impl App {
                 if !self.is_at(&lane.to, &handed.at).await? {
                     return Ok(None);
                 }
+                self.lanes.identity_answered(&lane.to);
                 let taken = self.take_handed_over(&lane.to, *handed).await;
                 if let (Ok(()), Some(trying)) = (&taken, &mut lane.trying) {
                     trying.handed_over();
@@ -604,28 +612,35 @@ impl App {
         LaneRequest { call, limit_ms }
     }
 
-    /// The delivery of the own `identity.json` that `lane` still owes once its messages went.
+    /// The delivery of the own `identity.json` that `lane` still owes once its messages went. It
+    /// is due until its answer is taken, so a request the host drops is made again; when there
+    /// is none to make, the next message to the counterparty brings it.
     async fn hand_over_owed(&mut self, lane: &mut Lane) -> Result<Option<LaneRequest>, AppError> {
-        let is_due = self.lanes.take_identity_due(&lane.to);
-        if !is_due
-            || lane.silent.is_some()
-            || !self.owes_identity(&lane.to).await?
-            || self.may_ask_others().await?.is_err()
-        {
+        if !self.lanes.owes_identity(&lane.to) {
             return Ok(None);
         }
-        let request = match self.lane_doc(&lane.to).await {
-            Ok(Some(doc)) => self.ask_hand_over(&lane.to, &doc, None),
-            Ok(None) => {
-                self.lanes.identity_due(lane.to);
-                Ok(self.ask_lane_doc(&lane.to))
-            }
+        let request = match lane.silent {
+            None => self.ask_owed(&lane.to).await,
+            Some(_) => Ok(None),
+        };
+        if !matches!(request, Ok(Some(_))) {
+            self.lanes.identity_answered(&lane.to);
+        }
+        request
+    }
+
+    async fn ask_owed(&mut self, to: &[u8; 32]) -> Result<Option<LaneRequest>, AppError> {
+        if !self.owes_identity(to).await? || self.may_ask_others().await?.is_err() {
+            return Ok(None);
+        }
+        let request = match self.lane_doc(to).await {
+            Ok(Some(doc)) => self.ask_hand_over(to, &doc, None),
+            Ok(None) => Ok(self.ask_lane_doc(to)),
             Err(error) => Err(error),
         };
         match request {
             Ok(request) => Ok(Some(request)),
             Err(error) if is_local(&error) => Err(error),
-            // It stays owed.
             Err(_) => Ok(None),
         }
     }
