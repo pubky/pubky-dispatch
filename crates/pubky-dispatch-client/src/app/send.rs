@@ -1367,7 +1367,12 @@ impl OutboxItem {
     }
 
     fn complete(&self) -> bool {
-        self.accepted_at_ms.is_some() && !self.resend && (self.record.is_none() || self.record_done)
+        self.accepted_at_ms.is_some() && !self.resend && !self.record_job_owed()
+    }
+
+    /// Whether the record job of an accepted message is still to be done.
+    fn record_job_owed(&self) -> bool {
+        self.accepted_at_ms.is_some() && self.record.is_some() && !self.record_done
     }
 
     fn is_resend(&self) -> bool {
@@ -1551,7 +1556,7 @@ impl OutboxItem {
         if self.delivery_pending() {
             duties.push(self.give_up_duty(self.is_resend()));
         }
-        if self.accepted_at_ms.is_some() && self.record.is_some() && !self.record_done {
+        if self.record_job_owed() {
             duties.push(Duty::RecordJobDropped {
                 msg_id: self.msg_id.clone(),
                 batch_id: self.record_batch.clone(),
@@ -3537,11 +3542,14 @@ impl App {
     /// Whether the passes leave a message out for now: it was refused as not admitted or not
     /// current for longer than [`UNDELIVERABLE_QUICK_MS`], the last time less than
     /// [`UNDELIVERABLE_RETRY_MS`] ago, and nothing suggests another answer since. One past its
-    /// firm bound goes to its end, and one accepted before to its record job.
+    /// replay deadline or its firm bound goes to its end, and one accepted before to its record
+    /// job while that is owed.
     fn rests(&self, item: &OutboxItem) -> bool {
         let now = self.now();
         let last = self.refused.get(&item.msg_id).map(|(_, at)| *at);
-        item.accepted_at_ms.is_none()
+        let deadline = item.replay_until_ms;
+        !item.record_job_owed()
+            && deadline.is_none_or(|deadline| self.kept_window_now() <= deadline)
             && last.is_some_and(|last| is_within(now, last, UNDELIVERABLE_RETRY_MS))
             && item.undeliverable_ms.is_some_and(|since| {
                 !is_within(now, since, UNDELIVERABLE_QUICK_MS)
