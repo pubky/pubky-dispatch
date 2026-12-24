@@ -1003,6 +1003,26 @@ async fn test_flush_outbox_tries_a_refused_message_often_at_first_then_hourly() 
     assert_eq!(report.done, vec![msg_id], "{report:?}");
 }
 
+/// The first flush past a message's replay deadline ends it, also within the hour after its
+/// last try, and asks its recipient nothing.
+#[tokio::test]
+async fn test_flush_outbox_ends_a_refused_message_at_its_replay_deadline() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let msg_id = refused_for_a_while(&s, &mut app).await;
+    let record = app.outbox_record(&msg_id).await.unwrap();
+    let deadline = record.replay_until_ms().unwrap();
+    s.w.clock.set_ms(deadline);
+    assert!(flush_asks_bob(&s, &mut app).await);
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    s.w.clock.set_ms(deadline + 1);
+    let before = asked_of_bob(&s);
+    let report = app.flush_outbox().await.unwrap();
+    assert!(report.queued.is_empty(), "{report:?}");
+    assert_eq!(asked_of_bob(&s), before);
+    assert_eq!(app.delivery(&msg_id).await.unwrap(), None);
+}
+
 #[tokio::test]
 async fn test_flush_outbox_tries_a_refused_message_once_after_each_load() {
     let s = Setup::new();
@@ -1127,7 +1147,8 @@ async fn test_flush_outbox_leaves_twenty_refused_messages_out_without_a_request(
     assert_eq!(report.done, vec![next]);
 }
 
-/// A refused re-send of an accepted message holds up no record job that is still owed.
+/// A refused re-send of an accepted message holds up no record job that is still owed, and
+/// rests once the job is done.
 #[tokio::test]
 async fn test_flush_outbox_writes_the_record_job_of_a_refused_resend() {
     let s = Setup::new();
@@ -1160,6 +1181,9 @@ async fn test_flush_outbox_writes_the_record_job_of_a_refused_resend() {
     s.w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
     app.flush_outbox().await.unwrap();
     assert!(s.w.dispatch.record(&key).is_some());
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    s.w.clock.advance_ms(UNDELIVERABLE_RETRY_MS);
+    assert!(flush_asks_bob(&s, &mut app).await);
 }
 
 /// One message alone is told as the list of all tells it, one the passes leave out too.
