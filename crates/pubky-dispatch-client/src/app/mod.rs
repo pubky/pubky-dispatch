@@ -881,6 +881,8 @@ pub(crate) struct AppState {
 
 #[derive(Clone)]
 struct ServiceTimeSample {
+    /// The key of the service whose time it is.
+    key: [u8; 32],
     local: ClockSample,
     service_ms: u64,
 }
@@ -5313,7 +5315,7 @@ impl App {
             // The App ID is the other copy's too: one left behind doesn't leave with it
             // (Dispatch spec 3.6). Nothing takes a leave back, so it looks each time, however
             // recently the app did.
-            self.own_key_checked = false;
+            self.uncheck_own_key();
             self.check_own_key().await?;
             if !self.leave_at_service(two_step).await? {
                 return Ok(false);
@@ -5836,6 +5838,7 @@ impl App {
                 let local = self.clock.sample();
                 let now = local.at_ms;
                 self.time_fresh_at = Some(ServiceTimeSample {
+                    key,
                     local,
                     service_ms: time,
                 });

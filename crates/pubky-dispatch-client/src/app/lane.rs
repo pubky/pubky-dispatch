@@ -206,6 +206,11 @@ impl Lanes {
         self.own_silent = None;
     }
 
+    /// The app has to look at its own entry again ([`App::uncheck_own_key`]).
+    pub(super) fn own_entry_unchecked(&mut self) {
+        self.own_entry = None;
+    }
+
     /// The message at `place` in the outbox is to be sent to `to` with the others due there.
     pub(super) fn message_due(&mut self, to: [u8; 32], place: Place, unreached: bool) {
         let due = self.due.entry(to).or_default();

@@ -18,8 +18,8 @@ use super::feed_wait::{
 use super::*;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
-    Alarm, AppError, AppEvent, DOC_CACHE_MS, Delivery, PEERS_ASKED_AT_ONCE, PeerAsk, PeerWork,
-    Refusal, ReplyGrantOnRelease, SENT_RETENTION_MS, drive_peers,
+    Alarm, AppError, AppEvent, DOC_CACHE_MS, Delivery, LeaveMode, PEERS_ASKED_AT_ONCE, PeerAsk,
+    PeerWork, Refusal, ReplyGrantOnRelease, SENT_RETENTION_MS, drive_peers,
 };
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -1061,8 +1061,7 @@ async fn test_lanes_answer_counts_before_the_own_entry_is_read_again() {
     let refused = ErrorCode::NotAdmitted;
     carol.dispatch.fail_next("inbox", refused, json!(null));
     let answer = ask.ask().await;
-    app.own_key_checked = false;
-    app.flush_outbox_apart().await.unwrap();
+    app.uncheck_own_key();
     let silent = SlowFailing::new(&s, 1_000);
     s.router.add(ORIGIN, Arc::new(silent) as Arc<dyn Transport>);
     assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
@@ -1138,6 +1137,76 @@ async fn test_lanes_message_without_a_service_time_is_not_tried() {
         assert_eq!((left.tries, left.unreached), (tries, unreached));
         app.flush_outbox().await.unwrap();
     }
+    assert_eq!(carol.dispatch.received(), ids);
+}
+
+/// The service time one step of a lane goes by serves the next, but only while the app follows
+/// the same service: another one's is asked for anew.
+#[tokio::test]
+async fn test_lanes_service_time_is_of_the_service_followed_now() {
+    for changed in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+        // Each may have arrived, so its deadline is judged by a verified time from now on.
+        *carol.silent.fails.lock().unwrap() = Some("inbox");
+        for id in &ids {
+            app.flush_message_apart(id).await.unwrap();
+            drive(&mut app).await;
+        }
+        *carol.silent.fails.lock().unwrap() = None;
+        s.w.clock.advance_ms(FRESH_SERVICE_TIME_MS + 1);
+        let requests = s.router.log().len();
+        let times = |s: &Setup| {
+            let own = s.sent_since(requests);
+            own.iter().filter(|line| line.contains("/feed")).count()
+        };
+        app.flush_outbox_apart().await.unwrap();
+        let (work, mut ask) = lane_after(&mut app, &carol.pubky, 0).await;
+        while times(&s) == 0 {
+            let answer = ask.ask().await;
+            let next = app.peer_step(&work, Some(answer)).await.unwrap();
+            ask = next.expect("the time is asked before the message goes");
+        }
+        assert_eq!(times(&s), 1);
+        if changed {
+            app.state.meta.service_key = identity("dave").public();
+            app.rebuild_client().unwrap();
+        }
+        finish(&mut app, &work, ask).await;
+        assert_eq!(times(&s), 1 + usize::from(changed));
+        let went = if changed { 1 } else { 2 };
+        assert_eq!(carol.dispatch.received(), ids[..went]);
+    }
+}
+
+/// An app that has to look at its own entry again, as after a leave that got no answer, does so
+/// before the lane's next request, however lately the lane saw it checked.
+#[tokio::test]
+async fn test_lanes_own_entry_is_read_again_before_the_next_request() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 1).await;
+    let answer = ask.ask().await;
+    let own = s.own_dispatch();
+    let silent = SlowFailing::new(&s, 1_000);
+    s.router.add(ORIGIN, Arc::new(silent) as Arc<dyn Transport>);
+    app.leave(LeaveMode::TwoStep).await.unwrap_err();
+    let requests = s.router.log().len();
+    assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+    let asked = s.sent_since(requests);
+    assert!(
+        asked.len() == 1 && asked[0].contains("directory"),
+        "{asked:?}"
+    );
+    assert_eq!(carol.asked("GET directory"), 0);
+    assert_eq!(tries(&app, &ids).await, [0]);
+    s.router.add(ORIGIN, own);
+    app.flush_outbox().await.unwrap();
     assert_eq!(carol.dispatch.received(), ids);
 }
 
