@@ -472,6 +472,53 @@ async fn test_claim_list_with_a_head_that_goes_back() {
     }
 }
 
+/// A first page older than what the app has seen says nothing: a claim it doesn't show may be
+/// there. A page out of order is a rollback, however old it is.
+#[tokio::test]
+async fn test_claim_list_with_a_first_page_of_an_earlier_head() {
+    for out_of_order in [false, true] {
+        let (w, _, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+        for key in [2, 3] {
+            leave(&w, &w.dispatch, &phone, key, Wrote::Done, DEADLINE);
+        }
+        app.receive(None).await.unwrap();
+        if out_of_order {
+            let page = app.client.claims(None, None).await.unwrap();
+            let views: Vec<_> = page.claims.iter().rev().map(ClaimView::to_value).collect();
+            w.dispatch.fail_next(Fault::Replace {
+                path: "/claims".into(),
+                member: "claims".into(),
+                value: json!(views),
+            });
+            // As after an answer of a later state.
+            let chain = app.state.chain.as_mut().unwrap();
+            chain.newest.as_mut().unwrap().seq += 1;
+        } else {
+            let at = w.dispatch.lock().seq - 1;
+            w.dispatch.fail_next(Fault::Head {
+                path: "/claims".into(),
+                at: Some(at),
+                forked: false,
+            });
+        }
+        let asked = [1, 2, 3].map(|key| [key; 32]);
+        let error = app.read_claims(&asked).await.unwrap_err();
+        if out_of_order {
+            assert!(
+                matches!(error, AppError::Alarm(Alarm::Rollback { .. })),
+                "{error:?}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(error, AppError::Refused(Refusal::NotNow(_))),
+            "{error:?}"
+        );
+        assert!(app.claim_evidence(&[2; 32]).await.unwrap().is_none());
+        assert_eq!(app.read_claims(&asked).await.unwrap().len(), 3);
+    }
+}
+
 /// A claim the app holds that the list doesn't show is a rollback before its deletion time, as
 /// for a read of that claim.
 #[tokio::test]

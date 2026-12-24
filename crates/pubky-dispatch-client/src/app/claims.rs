@@ -1266,7 +1266,7 @@ impl App {
     /// As [`Self::read_claim`]; a rollback also for a page whose head contradicts the chain,
     /// whose claims aren't in order or that shows as a tombstone a claim that isn't finished;
     /// [`Refusal::NotNow`] for a page of another generation than the one the app follows, or
-    /// older than the page before it: call again.
+    /// older than the newest state the app has seen: call again.
     pub async fn read_claims(
         &mut self,
         claim_keys: &[[u8; 32]],
@@ -1314,20 +1314,22 @@ impl App {
                     chain.write(&mut tx)?;
                 }
             }
-            let older = before
-                .as_ref()
-                .is_some_and(|before| page.head.seq < before.head.seq || page.seq < before.seq);
-            if !followed || older {
-                self.commit(tx).await?;
-                return Err(Refusal::NotNow(
-                    "a page of claims isn't of the state the ones before it are of".into(),
-                )
-                .into());
-            }
-            if let Err(reason) = check_claim_page(after, &page) {
+            if followed && let Err(reason) = check_claim_page(after, &page) {
                 self.commit(tx).await?;
                 let reason = reason.into();
                 return Err(self.raise(Alarm::Rollback { reason }).await);
+            }
+            // The newest head seen counts for the first page too: a claim an older page
+            // doesn't show may be there by now.
+            let newest = self.state.chain.as_ref().and_then(|chain| chain.newest);
+            let older = newest.is_some_and(|newest| page.head.seq < newest.seq)
+                || before.as_ref().is_some_and(|before| page.seq < before.seq);
+            if !followed || older {
+                self.commit(tx).await?;
+                return Err(Refusal::NotNow(
+                    "a page of claims isn't of the state the app has seen".into(),
+                )
+                .into());
             }
             for view in &page.claims {
                 let claim_key = view.claim_key;
