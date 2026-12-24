@@ -1111,7 +1111,8 @@ impl App {
         }
         let taken = identity::take_peer_read(&reader, &mut tx, doc, held, observed, now).await?;
         self.commit(tx).await?;
-        // Only now can an entry be judged by it.
+        // Only now can an entry be judged by it, if it is still fresh.
+        let now = self.now();
         if let CopySource::Homeserver(began) = source {
             let end = match &taken {
                 Ok((_, reads)) if reads.is_fresh(now) => ReadEnd::Taken,

@@ -5,14 +5,15 @@
 use std::collections::BTreeSet;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Waker};
 use std::time::Duration;
 
 use pubky_dispatch_core::keys::IdentityKey;
-use pubky_dispatch_core::records::{AppCert, IdentityDoc, ListedApp};
+use pubky_dispatch_core::records::{AppCert, IDENTITY_PATH, IdentityDoc, ListedApp};
 
 use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, received};
-use super::flows::{denies, join_holding, manager_of};
+use super::flows::{SlowStore, denies, join_holding, manager_of};
 use super::moves::{NEXT, has, next_key};
 use super::shared_flows::ItemsProtocol;
 use super::*;
@@ -1103,6 +1104,37 @@ async fn test_peers_receive_and_look_up_tries_a_failed_call_once() {
     assert_eq!(reader.senders_awaited(), 0);
 }
 
+/// The second read of such a call fails: what the first told, the held messages among it, stays
+/// queued. One that goes well tells a message still held once.
+#[tokio::test]
+async fn test_peers_receive_and_look_up_keeps_what_the_first_read_told() {
+    for fails in [true, false] {
+        let s = Setup::new(false);
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()),
+            StoreFault::None,
+        ));
+        let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
+        let me = app.app_id();
+        let [carol, dave] = ["carol", "dave"].map(|name| Sender::new(&s.w, name));
+        s.w.homeserver.remove(dave.pubky(), IDENTITY_PATH);
+        let seqs = [&dave, &carol].map(|sender| sender.note(&s.w, me));
+        if fails {
+            // No message of the first read has an effect.
+            store.fail_put_once(b"pending/effect");
+        }
+        let result = app.receive_and_look_up(None).await;
+        assert_eq!(result.is_err(), fails);
+        let events = result.map_or_else(|_| app.take_events(), |report| report.events);
+        if fails {
+            assert!(held(&events).starts_with(&seqs), "{events:?}");
+        } else {
+            assert_eq!(held(&events), seqs[..1], "{events:?}");
+        }
+        assert_eq!(received(&events) == seqs[1..], !fails);
+    }
+}
+
 /// A restored app isn't caught up before each sender was asked once, those past the places
 /// included. The end of the last request has it read again at once, also with several who don't
 /// answer, and only then. After a load they are asked once more. No sender who can't be read
@@ -1341,6 +1373,54 @@ async fn test_peers_failed_first_try_is_still_to_be_judged() {
         }
         assert!(!app.awaits_first_answers());
     }
+}
+
+/// The device slept while the document was committed: it is too old to judge by, as after a
+/// sleep during the request, and its sender is asked again at once.
+#[tokio::test]
+async fn test_peers_document_that_aged_in_its_commit_judges_nothing() {
+    let s = Setup::new(false);
+    let store = Arc::new(SlowStore {
+        inner: MemoryStore::new(),
+        clock: Arc::clone(&s.w.clock),
+        delay_ms: 0.into(),
+    });
+    let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
+    let carol = Sender::new(&s.w, "carol");
+    carol.note(&s.w, app.app_id());
+    app.receive(None).await.unwrap();
+    let (work, ask) = ask_of(&mut app, &carol).await;
+    let answer = ask.ask().await;
+    store.delay_ms.store(DOC_CACHE_MS, Ordering::SeqCst);
+    take(&mut app, &work, answer).await;
+    store.delay_ms.store(0, Ordering::SeqCst);
+    assert!(!app.peer_requests.to_judge());
+    assert_eq!(app.work_due(), [work]);
+}
+
+/// An older request that failed is taken after a newer one, whose document aged on the way: the
+/// sender is still asked again at once for that.
+#[tokio::test]
+async fn test_peers_older_failed_answer_leaves_the_sender_due() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Sender::new(&s.w, "carol");
+    carol.note(&s.w, app.app_id());
+    app.receive(None).await.unwrap();
+    let work = app.work_due().remove(0);
+    let mut answers = Vec::new();
+    for down in [true, false] {
+        s.w.homeserver.set_down(down);
+        let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
+        answers.push(lookup.ask().await);
+    }
+    s.w.clock.advance_ms(DOC_CACHE_MS);
+    // The newer one first.
+    while let Some(answer) = answers.pop() {
+        take(&mut app, &work, answer).await;
+        assert_eq!(app.senders_awaited(), 1);
+    }
+    assert_eq!(app.work_due(), [work]);
 }
 
 /// An answer that was taken counts until a read judged the message by it.

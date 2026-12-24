@@ -395,10 +395,14 @@ impl PeerRequests {
 
     /// Note how a read of `pubky`'s document ended, once for each read, and once the copy it
     /// brought is committed. A sender whom it could help isn't asked again before a read of
-    /// the feed says so, unless the copy aged on the way.
+    /// the feed says so, unless the copy aged on the way. The end of a read that began before
+    /// the last one noted says nothing new.
     fn note_ended(&mut self, pubky: &[u8; 32], began: ReadBegan, end: ReadEnd, now: u64) {
         self.forget_ended(now);
         let last = self.ended.get(pubky);
+        if last.is_some_and(|last| last.began.number >= began.number) {
+            return;
+        }
         let mut sender = self.awaited.get_mut(pubky);
         let again = sender
             .as_ref()
@@ -413,14 +417,12 @@ impl PeerRequests {
         {
             sender.due = false;
         }
-        if last.is_none_or(|last| last.began.number < began.number) {
-            let ended = EndedRead {
-                began,
-                end,
-                again_ms,
-            };
-            self.ended.insert(*pubky, ended);
-        }
+        let ended = EndedRead {
+            began,
+            end,
+            again_ms,
+        };
+        self.ended.insert(*pubky, ended);
     }
 
     /// How many senders are awaited, entries stored locally and held on the feed are known, and
@@ -703,7 +705,9 @@ impl App {
     /// [`App::receive`] for a host that makes no request to others itself: it asks for the
     /// senders the read awaits with [`drive_peers`], and reads once more if an entry can then
     /// be judged. After a read that stopped ([`ReceiveReport::stopped`]) it asks them too, but
-    /// leaves their entries to the next read. It holds the app until the last of them answered
+    /// leaves their entries to the next read. After one with more to do at once
+    /// ([`ReceiveReport::more`]), stopped or not, it asks nobody: the host calls it again
+    /// without waiting, and they are asked then. It holds the app until the last of them answered
     /// or failed, so a host that uses the app for anything else meanwhile calls
     /// [`App::receive`] and [`drive_peers`].
     /// The report is that of both reads: the events of both, an entry the second met again
@@ -727,9 +731,16 @@ impl App {
             // A read that stopped stops there again, whatever the senders answered. The next
             // one judges their entries, each in its place on the feed.
             if self.peer_requests.to_judge() && !report.stopped {
-                self.events
-                    .retain(|event| !matches!(event, AppEvent::Held { .. }));
-                return Ok(self.read_feed(None).await?.after(&report));
+                // The second read tells again what it still holds. If it fails, the events of
+                // the first stay queued as they are.
+                let told = self.events.len();
+                let mut both = self.read_feed(None).await?.after(&report);
+                let mut index = 0;
+                both.events.retain(|event| {
+                    index += 1;
+                    index > told || !matches!(event, AppEvent::Held { .. })
+                });
+                return Ok(both);
             }
             report.senders_awaited = self.senders_awaited();
             report.events = self.take_events();
