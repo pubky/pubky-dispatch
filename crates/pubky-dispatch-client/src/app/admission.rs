@@ -481,18 +481,23 @@ impl App {
     /// a denied sender through:
     /// - the copy of the lists is still known complete from that answer: every gap noted
     ///   since, a provider loss and a renewal that adds `lists.read` delete `lc/lists_at`;
-    /// - the answer's head is of the current generation, and at or past the chain the app has
-    ///   verified, which holds every deny list change the feed showed it;
+    /// - the answer's head is of the current generation, and at or past the newest head the
+    ///   app has seen and the chain it has verified. An answer from before the app's own
+    ///   acknowledged deny would take that deny out of the copy, and the feed's item of it
+    ///   wouldn't put it back;
     /// - no deny list change since is in the copy, the app's own included, nor an entry a
     ///   provider loss's upload still owes.
     pub(super) async fn take_own_lists(&mut self) -> Result<Option<Vec<[u8; 32]>>, AppError> {
         let Some(own) = self.own_lists.take() else {
             return Ok(None);
         };
-        let verified = self.state.chain.as_ref().map(|chain| chain.verified_seq());
+        let seen = self.state.chain.as_ref().map(|chain| {
+            let newest = chain.newest.map_or(0, |head| head.seq);
+            newest.max(chain.verified_seq())
+        });
         if self.reader().get::<u64>(LISTS_AT).await? != Some(own.at_ms)
             || own.position.generation != self.state.cursor.generation
-            || verified.is_none_or(|verified| own.position.seq < verified)
+            || seen.is_none_or(|seen| own.position.seq < seen)
         {
             return Ok(None);
         }

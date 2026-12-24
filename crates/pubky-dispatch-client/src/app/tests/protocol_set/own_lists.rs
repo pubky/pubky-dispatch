@@ -209,6 +209,37 @@ async fn test_own_list_read_at_an_earlier_head_reads_the_lists_again() {
 }
 
 #[tokio::test]
+async fn test_own_list_read_from_before_an_own_change_reads_the_lists_again() {
+    // The service took the app's change, which the feed hasn't shown yet, and answers the
+    // list read with its lists and its head from before it.
+    for deny in [true, false] {
+        let mut c = Box::pin(OwnRead::new()).await;
+        let before = c.lists_read();
+        let dispatch = Arc::clone(&c.pair.w.dispatch);
+        let earlier = dispatch.tip_seq();
+        let denied = if deny {
+            c.app.deny(&Y).await.unwrap();
+            vec![X, Y]
+        } else {
+            c.app.undeny(&X).await.unwrap();
+            Vec::new()
+        };
+        let now = std::mem::replace(&mut dispatch.lock().shared.deny, [X].into());
+        dispatch.fail_next(Fault::Head {
+            path: "/allow".into(),
+            at: Some(earlier),
+            forked: false,
+        });
+        let (list, head) = c.app.allow_list_with_head().await.unwrap();
+        assert_eq!((list.deny, head.unwrap().seq), (vec![X], earlier));
+        dispatch.lock().shared.deny = now;
+        read(&mut c.app, 1).await;
+        assert_eq!(c.lists_read(), before + 2, "deny: {deny}");
+        c.assert_told(&denied).await;
+    }
+}
+
+#[tokio::test]
 async fn test_own_list_read_gap_waits_for_a_call_one_protocol_owes() {
     let mut c = Box::pin(OwnRead::new()).await;
     // `chat` fails the call at the read that meets it, and once more after the app's read.
