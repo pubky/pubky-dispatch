@@ -226,15 +226,16 @@ impl Signer {
             Err(error) => return local_damage(error).err().unwrap_or(left),
         };
         let goes_on = match &flow {
-            None | Some(Flow::Renew { .. } | Flow::Deliver { .. }) => false,
+            // A take-over in progress is refused by what the state says ([`check_local_restore`]).
+            None | Some(Flow::Renew { .. } | Flow::Deliver { .. } | Flow::TakingOver { .. }) => {
+                false
+            }
             // The account a first setup found, or the creation it signed: the restore the user
             // confirms goes on from it (Dispatch account binding 3).
             Some(Flow::Enroll { .. } | Flow::FirstAccountPresent { .. }) => true,
             // An enrollment that may have been applied: only its answer or the user ends it
             // (Dispatch account binding 3, Dispatch spec 12.8).
             Some(Flow::Recover { .. } | Flow::KeyRecover { .. }) => true,
-            // A take-over that hasn't won: its own call may go on with it still.
-            Some(Flow::TakingOver { .. }) => true,
             // Refused before the restore ([`Signer::check_no_other_operation`]).
             Some(Flow::Erase { .. }) => true,
         };
