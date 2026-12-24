@@ -128,7 +128,7 @@ impl NamingKey {
 /// A shared record's fixed read, create, update and delete authority and permanence (Dispatch spec 10.3).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Policy {
-    /// The scope needed to read; values are sealed under its key.
+    /// The scope needed to read and to write; values are sealed under its key.
     pub read_scope: String,
     /// The scopes that allow updates, and creation when no create scope is set.
     /// Sorted ascending by bytes, without duplicates.
@@ -203,13 +203,18 @@ impl Policy {
         self.create_scope.is_some() || self.delete_scope.is_some()
     }
 
-    /// Whether one certificate grants every scope this signed write needs (Dispatch wire 6.2).
+    /// Whether one certificate grants every scope this signed write needs, the read scope
+    /// among them (Dispatch wire 6.2): only a holder of the read scope's key can have sealed
+    /// the value it signs.
     pub fn allows_write(
         &self,
         base: crate::ops::RecordVersion,
         delete: bool,
         cert: &crate::records::AppCert,
     ) -> bool {
+        if !cert.holds_scope(&self.read_scope) {
+            return false;
+        }
         if base.is_none() {
             if delete {
                 return false;

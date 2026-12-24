@@ -16,15 +16,15 @@
 //!   write) passes the checks of Dispatch wire 6.2 "Accepting a write" before it is taken: the
 //!   writer's certificate and signature, the proof or stub that dates it and gives its
 //!   version, the collection's fixed policy and the key's derivation, the writer's standing
-//!   at the write's time, its write scope, and the sealed value opening. Signed evidence of
-//!   misbehaviour is a rollback (Dispatch spec 10.1). A failure that is only the service's
-//!   word, and any failure of the app's own write but a value that doesn't open, leaves the
-//!   write ignored, naming no app. Of those, a write refused for the certificate the service
-//!   shows or a missing date, at a plausible version, is followed, so the next write builds
-//!   on it; the others (a write served for another record, a signature that doesn't verify,
-//!   a version missing or not plausible, an own write) aren't. Any other failure leaves the
-//!   write ignored and shown with the app it names (Dispatch spec 8.2), once for each write,
-//!   at most eight for a record, and followed.
+//!   at the write's time, the scopes the write needs, and the sealed value opening. Signed
+//!   evidence of misbehaviour is a rollback (Dispatch spec 10.1). A failure that is only
+//!   the service's word, and any failure of the app's own write but a value that doesn't
+//!   open, leaves the write ignored, naming no app. Of those, a write refused for the
+//!   certificate the service shows or a missing date, at a plausible version, is followed,
+//!   so the next write builds on it; the others (a write served for another record, a
+//!   signature that doesn't verify, a version missing or not plausible, an own write)
+//!   aren't. Any other failure leaves the write ignored and shown with the app it names
+//!   (Dispatch spec 8.2), once for each write, at most eight for a record, and followed.
 //! - **A write replaces the one held** only if it is newer by the core's rule
 //!   ([`WriteVersion::replaces`]), and only if the protocol finds it doesn't go back on what
 //!   the app has seen there ([`super::Protocol::record_regression`]). A write refused that
@@ -4144,8 +4144,8 @@ impl App {
         let delete_forbidden =
             is_delete && !has_history && self.protocols.delete_forbidden(&collection.name);
         // On a delete-forbidden collection, or one whose records belong to a history, a proved
-        // delete by a writer whose certificates in force do not grant the write and delete
-        // scopes the policy requires (when the reader holds all such certificates) is service
+        // delete by a writer whose certificates in force do not grant the scopes the policy
+        // requires of a delete (when the reader holds all such certificates) is service
         // misbehaviour (Dispatch spec 10.3).
         // Keep a removed writer's legitimate pre-removal delete (which may fail standing only
         // due to a backdated `distrust_from`) and a newer certificate not yet in the held
@@ -4180,7 +4180,7 @@ impl App {
                 .any(excused_by_standing)
         {
             return Ok(Err(Refused::Misbehaviour(
-                "Dispatch spec 10.3: proved delete without the required delete scope".into(),
+                "Dispatch spec 10.3: proved delete without the required scopes".into(),
             )));
         }
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
@@ -4226,13 +4226,11 @@ impl App {
         if !uniform_own && time.is_some_and(|t| cert.expired_at(t)) {
             return invalid("Dispatch wire 6.2 step 4: the certificate had expired at the write");
         }
-        // Step 5: a write scope.
+        // Step 5: the scopes the write needs, the read scope among them.
         if !uniform_own && !holds_write_role(&cert, put, time) {
-            return invalid(if put.policy.has_operation_scopes() {
-                "Dispatch wire 6.2 step 5: the writer lacks the required record scope at the write"
-            } else {
-                "Dispatch wire 6.2 step 5: the writer holds none of the write scopes"
-            });
+            return invalid(
+                "Dispatch wire 6.2 step 5: the writer lacks a scope the write needs, at the write",
+            );
         }
         // Step 6: the version. It is the service's word, not the writer's: a write whose
         // version is missing or not plausible is ignored, naming no app and followed by
@@ -4390,7 +4388,7 @@ impl App {
     /// The certificate a write is judged with (Dispatch wire 6.2 "Accepting a write" steps 1,
     /// 4 and 5, 7.4.9). A write names no certificate: every certificate of its writer has
     /// the signing key that verifies it. So it is judged with one of the writer's
-    /// certificates that counts for it, in force at its time and holding a write scope:
+    /// certificates that counts for it, in force at its time and holding the scopes it needs:
     /// the record view's `cert`, the one the service checked the write against, when it
     /// counts, so a renewal later doesn't change what an earlier write is judged with;
     /// else a known certificate, of those the one in the best standing now, which still

@@ -1494,8 +1494,8 @@ pub trait Protocol: Send + Sync {
     /// requests. When `true`:
     /// - local delete operations on `collection` are refused as [`Refusal::Usage`];
     /// - an authenticated delete (backed by a current-service transition proof or
-    ///   verified stub) by a writer whose certificates in force do not grant the required
-    ///   write and delete scopes (when the reader holds all such certificates) raises the
+    ///   verified stub) by a writer whose certificates in force do not grant the scopes the
+    ///   policy requires of a delete (when the reader holds all such certificates) raises the
     ///   rollback alarm (Dispatch spec 10.1, 10.3);
     /// - any other delete (including one by a writer holding the delete scope, or an
     ///   unproved delete) is refused under the protocol's rule without raising the
