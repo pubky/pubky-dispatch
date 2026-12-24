@@ -9300,16 +9300,19 @@ async fn test_claims_read_again_at_most_a_bound_per_read() {
     let s = Setup::new();
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
-    let claims: Vec<[u8; 32]> = (0..=crate::app::CLAIM_REREADS_PER_READ)
+    let claims: Vec<[u8; 32]> = (0..crate::app::CLAIM_REREADS_PER_READ + 2)
         .map(|n| [u8::try_from(n).unwrap() + 0x50; 32])
         .collect();
     for claim in &claims {
         attempt_as(&mut wallet, *claim, 0, ATTEMPT).await;
     }
     phone.receive(None).await.unwrap();
-    // One claim's done compacts it: every claim the phone follows is marked, and one read
-    // reads the bound of them; the rest wait for the next read, which sees no new stub.
+    // One claim's done compacts it: every claim the phone follows is marked. The list of claims
+    // answers for that one, but not for the others, whose attempts are orphaned by then: one
+    // read reads the bound of them, and the rest wait for the next read, which sees no new
+    // stub.
     report_as(&mut wallet, claims[0], 1, ATTEMPT, true).await;
+    s.w.clock.advance_ms(3_601_000);
     let from = s.log().len();
     phone.receive(None).await.unwrap();
     assert_eq!(claim_reads(&s, from), crate::app::CLAIM_REREADS_PER_READ);

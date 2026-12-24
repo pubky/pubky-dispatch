@@ -98,7 +98,7 @@ The client's `RESIDUAL_WINDOW_MS` is now `LOSS_WINDOW_MS` and is the whole resid
 
 A service without trusted time answers every API request with `503 unavailable`, where it answered some before (Dispatch spec 10.1, wire 7.3). Clients retry it like any other `503`. `GET /health/ready` answers `503` then too, `pubky_dispatch_time_refusals_total` has no `call` label any more, and `trusted_time.max_uncertainty_ms` and `trusted_time.max_disagreement_ms` may be at most 5 minutes. Operators read "Without trusted time" in `docs/configuration.md`. An embedded service needs `TrustedTime::run_sampler` with a time source running, or `trusted_time.required = false` in tests.
 
-`App::read_claims` and `DispatchClient::claims` use `GET /v1/{id}/claims`, the list of an account's claims (Dispatch wire 7.4.8). A service built before it answers the call with an error, so update the service before an app that uses it. Apps that only call `read_claim` are unchanged.
+`App::read_claims` and `DispatchClient::claims` use `GET /v1/{id}/claims`, the list of an account's claims (Dispatch wire 7.4.8). A service built before it answers the call with an error, so update the service before an app that uses it. `App::receive` asks for the list too, when it has five or more claims to read again, and reads them one by one, as before, where the service doesn't know the call.
 
 The core no longer has `ops::depends_on_time` and `claims::entry_depends_on_time`, since no answer depends on the operation any more: a service without trusted time refuses the request before reading it. `Claim::deletable` takes the time base as `u64`, in place of `Option<u64>`.
 
