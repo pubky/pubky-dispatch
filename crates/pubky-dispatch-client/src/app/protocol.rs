@@ -1287,7 +1287,8 @@ pub trait Protocol: Send + Sync {
     /// A gap in the deny list's history, with the list as it stands now ([`DenyListGap`]):
     /// the protocol starts again from it, or fails closed for what the gap covers
     /// (Dispatch spec 8.3). Made by a read, after the owed calls and before any later change
-    /// or item is handed, once the app has read the list for the gap (`GET /allow`).
+    /// or item is handed, once the app has read the list for the gap (`GET /allow`). The gap
+    /// of an [`super::App::allow_list`] is told from that call's own answer while it stands.
     ///
     /// A gap comes after a restore, a provider loss, a checkpoint past the cursor, a change
     /// whose writer the directory no longer lists, a join, a renewal that adds `lists.read`
@@ -1295,9 +1296,10 @@ pub trait Protocol: Send + Sync {
     /// the lists is taken whole from a list read, every protocol is given that list as a
     /// gap. It is told to every protocol in turn, each response in a separate commit.
     /// The gap stays owed to all until one complete pass takes the same answer. The
-    /// final callback's commit then deletes the gap and marks the copy of the
-    /// lists unknown. The copy is then replaced from the same answer in a commit of its
-    /// own, best effort. A failed replacement leaves the copy unknown after reload too;
+    /// final callback's commit then deletes the gap. After an [`super::App::allow_list`] whose
+    /// answer was told, the copy already is that answer. Otherwise the same commit marks the
+    /// copy of the lists unknown, and the copy is then replaced from the same answer in a
+    /// commit of its own, best effort. A failed replacement leaves the copy unknown after reload too;
     /// the next read owes a fresh gap, except while a whole copy that was too large waits
     /// for its retry time ([`super::App::allow_list`]). When one protocol fails,
     /// the writes of those that took it remain committed with the gap still owed to every

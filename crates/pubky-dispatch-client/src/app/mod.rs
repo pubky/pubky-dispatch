@@ -1010,6 +1010,10 @@ pub struct App {
     /// taken into its report. In memory only.
     held_cursor_read: Option<HeldCursor>,
     last_collection_read: Option<Arc<feed::ReadCoverage>>,
+    /// The answer of the app's own list read ([`App::allow_list`]) whose gap no read has told
+    /// yet ([`App::take_own_lists`]). In memory only: an app loaded again reads the lists
+    /// for the gap.
+    own_lists: Option<admission::OwnLists>,
     /// Which local certificate a checked own directory establishes at one signed service head.
     record_page_reader: Option<records::PageReader>,
     /// The sequence and highest held cursor reported ahead with
@@ -1414,6 +1418,7 @@ impl App {
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
+                own_lists: None,
                 record_page_reader: None,
                 held_ahead_told: None,
                 listed_before_items: false,
@@ -1633,6 +1638,7 @@ impl App {
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
+                own_lists: None,
                 record_page_reader: None,
                 held_ahead_told: None,
                 listed_before_items: false,
@@ -3645,6 +3651,7 @@ impl App {
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
+                own_lists: None,
                 record_page_reader: None,
                 held_ahead_told: None,
                 listed_before_items: false,
