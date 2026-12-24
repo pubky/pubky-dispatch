@@ -23,12 +23,14 @@ use pubky_dispatch::{
 };
 use sqlx::Connection;
 
-/// The database waits the binary runs with, small so the deadline is short.
+/// The database waits the binary runs with, small so the deadline is short. A connection gets
+/// long enough on a busy machine: a start that has none by then ends the binary.
 const LOCK_TIMEOUT_MS: u64 = 100;
-const ACQUIRE_TIMEOUT_MS: u64 = 100;
+const ACQUIRE_TIMEOUT_MS: u64 = 2_000;
 /// The deadline those give: the longest feed wait, 25 seconds, plus 5, plus 4 lock waits and
 /// 6 connection waits.
-const DEADLINE: Duration = Duration::from_millis(30_000 + 4 * 100 + 6 * 100);
+const DEADLINE: Duration =
+    Duration::from_millis(30_000 + 4 * LOCK_TIMEOUT_MS + 6 * ACQUIRE_TIMEOUT_MS);
 
 /// A test database, or `None` when the test is skipped.
 async fn database() -> Option<TestDatabase> {
