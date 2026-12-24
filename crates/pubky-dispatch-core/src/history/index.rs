@@ -115,7 +115,7 @@ impl IndexPage {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::LaterVersion`] for another `v`; [`crate::Error::Invalid`] for JSON that
+    /// [`crate::Error::LaterVersion`] for a later `v`; [`crate::Error::Invalid`] for JSON that
     /// isn't a page's, one without a file or with one twice.
     pub fn read(json: &[u8]) -> Result<Self> {
         let page: Self = read_versioned(json)?;
@@ -247,7 +247,7 @@ impl IndexRoot {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::LaterVersion`] for another `v`; [`crate::Error::Invalid`] for JSON that
+    /// [`crate::Error::LaterVersion`] for a later `v`; [`crate::Error::Invalid`] for JSON that
     /// isn't a root's, and as [`IndexRoot::new`].
     pub fn read(json: &[u8]) -> Result<Self> {
         let RootWire {

@@ -123,6 +123,7 @@ fn test_history_stored_file_refuses_a_delete_and_a_long_one() {
     let longest = vec![b'1'; MAX_JSON_LEN];
     let stored = history.seal(kind, &keys, 1, &longest).unwrap();
     assert!(stored.bytes.len() <= MAX_STORED_LEN);
+    assert_eq!(MAX_STORED_LEN, 350_571);
     let mut padded = stored.bytes;
     padded.resize(MAX_STORED_LEN + 1, b' ');
     let name = stored_name(&padded);
@@ -141,7 +142,8 @@ fn test_history_pointer_reads_its_own_version_only() {
         HistoryPointer::read(later.as_bytes()),
         Err(Error::LaterVersion(_))
     ));
-    for broken in ["{\"v\":1}", "{\"v\":1,\"index\":\"AAAA\"}", "[]", ""] {
+    let none = format!("{{\"v\":0,\"index\":\"{name}\"}}");
+    for broken in [&none, "{\"v\":1}", "{\"v\":1,\"index\":\"AAAA\"}", "[]", ""] {
         assert!(matches!(
             HistoryPointer::read(broken.as_bytes()),
             Err(Error::Invalid(_))

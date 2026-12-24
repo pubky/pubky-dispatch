@@ -30,8 +30,8 @@ use crate::sealed::{MAX_CT_LEN, RecordValue, SealedValue};
 
 /// The most bytes a stored file takes: a sealed value's JSON with the longest `ct` in base64url
 /// and 1 KiB for its other members, whose longest is a scope of 255 characters (Dispatch wire
-/// 6.2, 3.14). A longer one is never read.
-pub const MAX_STORED_LEN: usize = MAX_CT_LEN.div_ceil(3) * 4 + 1024;
+/// 6.2, 3.14): 350,571. A longer one is never read.
+pub const MAX_STORED_LEN: usize = (MAX_CT_LEN * 4).div_ceil(3) + 1024;
 
 /// What a stored file holds. Its folder says so, since a name is only a hash and an app that
 /// looks for the roots after a provider loss lists no other file, and so does the AAD it is sealed
@@ -117,7 +117,7 @@ impl HistoryPointer {
     ///
     /// # Errors
     ///
-    /// [`Error::LaterVersion`] for another `v`, which this app must not write over;
+    /// [`Error::LaterVersion`] for a later `v`, which this app must not write over;
     /// [`Error::Invalid`] for JSON that isn't a history record's.
     pub fn read(json: &[u8]) -> Result<Self> {
         read_versioned(json)
@@ -255,12 +255,13 @@ fn read_versioned<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T> {
     struct Version {
         v: u64,
     }
-    if parse_json::<Version>(json)?.v != 1 {
-        return Err(Error::LaterVersion(
-            "Dispatch wire 3.14: a history of another version".into(),
-        ));
+    match parse_json::<Version>(json)?.v {
+        0 => invalid("Dispatch wire 3.14: a history has no version 0"),
+        1 => parse_json(json),
+        _ => Err(Error::LaterVersion(
+            "Dispatch wire 3.14: a history of a later version".into(),
+        )),
     }
-    parse_json(json)
 }
 
 #[cfg(test)]

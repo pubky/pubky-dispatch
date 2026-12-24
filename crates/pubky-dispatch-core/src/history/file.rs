@@ -155,7 +155,7 @@ impl HistoryFile {
     ///
     /// # Errors
     ///
-    /// [`Error::LaterVersion`] for another `v`; [`Error::Invalid`] for JSON that isn't a file's,
+    /// [`Error::LaterVersion`] for a later `v`; [`Error::Invalid`] for JSON that isn't a file's,
     /// one without a record, or keys that don't ascend.
     pub fn read(json: &[u8]) -> Result<Self> {
         let Wire { records, .. } = read_versioned(json)?;
