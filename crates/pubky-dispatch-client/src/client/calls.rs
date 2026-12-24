@@ -755,22 +755,9 @@ impl DispatchClient {
     ///
     /// [`ClientError::Usage`] for credentials other than an app's; otherwise as every call.
     pub async fn leave(&self) -> Result<WriteAnswer, ClientError> {
-        self.leave_with_head().await.map_err(ClientError::from)
-    }
-
-    /// Keep a refusal's own verified head, which says at which generation it was given.
-    pub(crate) async fn leave_with_head(&self) -> Result<WriteAnswer, super::CallError> {
         let app = Self::app_segment(&self.own_app_id()?);
-        let checked = self
-            .call_with_head(
-                "POST",
-                &self.path(&format!("apps/{app}/leave")),
-                Vec::new(),
-                Body::Empty,
-                Auth::new(TimeoutClass::Ordinary),
-            )
-            .await?;
-        Ok(self.write_answer(&checked, Expect::Transition(app))?)
+        let checked = self.post_empty(&format!("apps/{app}/leave")).await?;
+        self.write_answer(&checked, Expect::Transition(app))
     }
 
     /// `GET /v1/{id}/apps` (signer, Dispatch wire 7.4.12).

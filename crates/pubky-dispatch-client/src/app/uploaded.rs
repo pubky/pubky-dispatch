@@ -333,7 +333,7 @@ impl App {
                 {
                     Some((record.view, record.at))
                 }
-                Ok(RecordAnswer::Absent) => None,
+                Ok(RecordAnswer::Absent(_)) => None,
                 Ok(
                     RecordAnswer::Inconclusive | RecordAnswer::NotHosted(_) | RecordAnswer::View(_),
                 ) => {
