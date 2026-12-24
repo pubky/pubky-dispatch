@@ -195,8 +195,10 @@ impl App {
     /// - one stored locally because its sender couldn't be checked
     ///   ([`ParkReason::Unverifiable`]);
     /// - one stored locally, for whatever reason, that doesn't read as a message
-    ///   ([`ParkedSummary::readable`] `false`). No read decides it: it counts until the host
-    ///   forgets it ([`App::forget_parked`]).
+    ///   ([`ParkedSummary::readable`] `false`), as after damage to the store. Stored for a
+    ///   reason that is tried again ([`ParkReason::tried_again`]), its next retry drops it, or
+    ///   fails with [`StoreError::Corrupt`] when its bytes don't decode. Stored for any other
+    ///   reason, no read ends it: it counts until the host forgets it ([`App::forget_parked`]).
     ///
     /// Any other stored entry doesn't count: its sender was checked and it reads as a message,
     /// so the host judges by its reason, sender and kind whether it matters

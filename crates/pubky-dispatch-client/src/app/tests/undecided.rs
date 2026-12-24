@@ -2,12 +2,14 @@
 //! the cursor stays before that isn't processed, or one stored locally because its sender
 //! couldn't be checked or that doesn't read as a message (Dispatch spec 8.2).
 
+use pubky_dispatch_core::message::MessagePlaintext;
+
 use super::moves::has;
 use super::sender_document::{note_under, publish_renewal};
 use super::unverified::peer;
 use super::*;
 use crate::app::state::{HeldEntry, key};
-use crate::app::{AppEvent, ParkReason};
+use crate::app::{AppError, AppEvent, DropReason, MAX_UNVERIFIED_AGE_MS, ParkReason};
 use crate::error::StoreError;
 use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, Write, WriteBatch};
 
@@ -172,6 +174,67 @@ async fn test_undecided_stored_entry_counts_until_it_is_dropped() {
     assert!(app.stored_at(seq).is_none());
     assert!(w.protocol.received.lock().unwrap().is_empty());
     assert!(!app.has_undecided_from(&bob).await.unwrap());
+}
+
+/// The same, where the sender can never be checked: the entry goes past the bounds of what is
+/// stored unverified.
+#[tokio::test]
+async fn test_undecided_stored_entry_counts_until_it_is_dropped_past_its_bounds() {
+    let w = World::new();
+    let bob = w.bob.public();
+    let (mut app, seq) = app_with_bobs_note_stored(&w).await;
+    w.clock.advance_ms(MAX_UNVERIFIED_AGE_MS);
+    // The age is judged on the service time verified: the first read verifies it.
+    app.receive(None).await.unwrap();
+    let report = app.receive(None).await.unwrap();
+    let events = [report.events, app.kept_duties().await.unwrap()].concat();
+    assert!(has(&events, |e| matches!(
+        e,
+        AppEvent::StoredEntryDropped { seq: s, reason: DropReason::Age, .. } if *s == seq
+    )));
+    assert!(app.stored_at(seq).is_none());
+    assert!(w.protocol.received.lock().unwrap().is_empty());
+    assert!(!app.has_undecided_from(&bob).await.unwrap());
+}
+
+/// An entry that doesn't read ends at its next retry: dropped by its checks, or, when its
+/// bytes don't even decode, as the corrupt store it is.
+#[tokio::test]
+async fn test_undecided_stored_entry_that_doesnt_read_ends_at_its_retry() {
+    let w = World::new();
+    let bob = w.bob.public();
+    for decodes in [true, false] {
+        let mut app = w.join(if decodes { "wallet" } else { "tablet" }).await;
+        w.homeserver.set_down(true);
+        let (seq, _) = w.note(app.app_id(), "waits");
+        app.receive(None).await.unwrap();
+        w.clock.advance_ms(World::config().park_after_ms + 1);
+        app.receive(None).await.unwrap();
+        w.homeserver.set_down(false);
+        let id = app.stored_id_at(seq).unwrap();
+        let stored = app.state.parked.get_mut(&id).unwrap();
+        stored.reason = ParkReason::StoreUnavailable;
+        let read = MessagePlaintext::decode(&stored.plaintext).unwrap();
+        stored.plaintext = if decodes {
+            let json = b"no message".to_vec();
+            MessagePlaintext::from_parts(read.sender_app_id(), read.signature(), json)
+                .unwrap()
+                .encode()
+        } else {
+            b"no message".to_vec()
+        };
+        assert!(app.has_undecided_from(&bob).await.unwrap());
+        let read = app.receive(None).await;
+        if decodes {
+            assert!(has(
+                &read.unwrap().events,
+                |e| matches!(e, AppEvent::MessageDropped { seq: s, .. } if *s == seq)
+            ));
+        } else {
+            assert!(matches!(read, Err(AppError::Store(StoreError::Corrupt))));
+        }
+        assert_eq!(app.has_undecided_from(&bob).await.unwrap(), !decodes);
+    }
 }
 
 /// Every reason of an entry whose sender was checked before it was stored.
