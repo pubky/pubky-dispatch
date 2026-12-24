@@ -613,6 +613,30 @@ async fn test_lanes_document_taken_late_keeps_the_newer_copy() {
     assert_eq!(s.reads_of(&dave), 2);
 }
 
+/// The answer to a read that began over 10 minutes ago, as on a device that slept, doesn't
+/// count as a failed read, whether it brought a document or not: the lane reads once more, and
+/// the message goes in the same try.
+#[tokio::test]
+async fn test_lanes_document_asked_for_long_ago_is_read_once_more() {
+    for failed in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+        s.w.homeserver.set_down(failed);
+        let answer = ask.ask().await;
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(DOC_CACHE_MS);
+        let again = app.peer_step(&work, Some(answer)).await.unwrap();
+        assert_eq!(tries(&app, &ids).await, [0], "failed: {failed}");
+        finish(&mut app, &work, again.expect("another read")).await;
+        assert_eq!(s.reads_of(&carol.pubky), 2, "failed: {failed}");
+        assert_eq!(carol.dispatch.received(), ids);
+    }
+}
+
 /// A contact written to before, whose Homeserver doesn't answer now: the lane reads its
 /// document once for all its messages, and they go on the copy held. When its Dispatch refuses
 /// them too, they are told as messages to a contact out of reach; once a read is answered they
