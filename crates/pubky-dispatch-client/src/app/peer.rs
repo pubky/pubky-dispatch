@@ -87,7 +87,7 @@ impl PeerAsk {
     pub async fn ask(self) -> PeerAnswer {
         let kind = match self.kind {
             Asked::Sender(read) => Answered::Sender(read_of(read).await),
-            Asked::Lane(lane, request) => Answered::Lane(lane, request.await),
+            Asked::Lane(lane, request) => Answered::Lane(lane, request.answer().await),
         };
         PeerAnswer { kind }
     }
@@ -594,8 +594,11 @@ impl App {
 
     /// The counterparties whose servers are to be asked for something now, from memory alone:
     /// each sender a read of the feed, or the load, found an entry waiting for, and each
-    /// recipient a call asked to send to, unless it is being asked already. Empty for an app
-    /// that is stopped. The host takes them up with [`App::peer_step`], one by one and
+    /// recipient a call asked to send to, unless it is being asked already. A request to a
+    /// recipient's Dispatch that is older than the transport lets one get
+    /// ([`crate::transport::Transport::limit_ms`]), as after the device slept, doesn't count:
+    /// its answer, should it still come, is as good as lost once another is made. Empty for an
+    /// app that is stopped. The host takes them up with [`App::peer_step`], one by one and
     /// independent of each other, or has [`drive_peers`] do it.
     ///
     /// Anyone who may write to the user can do so under many identities, so no more senders
@@ -640,7 +643,7 @@ impl App {
                 *places = places.saturating_sub(1);
                 free
             });
-        let lanes = self.lanes.to_open().into_iter();
+        let lanes = self.lanes.to_open(self.now()).into_iter();
         let lanes = lanes.map(|(contact, unreached)| PeerWork {
             kind: WorkKind::Lane,
             contact,

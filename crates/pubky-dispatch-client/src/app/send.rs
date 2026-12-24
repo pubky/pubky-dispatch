@@ -3829,7 +3829,8 @@ impl App {
             let client = self.peer_client(&item.to, doc)?;
             let at = Address::of(doc);
             let invite = item.invite_code.clone();
-            return Ok(Tried::Ask(Box::pin(async move {
+            // Without its second call: that is another request.
+            return Ok(Tried::Ask(self.lane_request(1, async move {
                 let invite = invite.as_deref();
                 let sent = match client.start_append(envelope, apps_version, invite).await {
                     Ok(call) if call.needs_retry() => Sent::Corrected(Box::new((client, call))),
@@ -3885,7 +3886,7 @@ impl App {
         if let Some(stopped) = self.before_append(item, !trying.sets_deadline).await? {
             return Ok(stopped);
         }
-        Ok(Tried::Ask(Box::pin(async move {
+        Ok(Tried::Ask(self.lane_request(1, async move {
             let sent = Sent::Answered(client.finish_append(call).await.map_err(Into::into));
             LaneAnswer::Appended(Box::new(Appended { at, sent }))
         })))
@@ -3950,9 +3951,10 @@ impl App {
         invite_code: Option<String>,
     ) -> Result<LaneRequest, AppError> {
         let request = self.ask_hand_over(to, doc, invite_code)?;
-        Ok(Box::pin(async move {
-            LaneAnswer::HandedOver(Box::new(request.await))
-        }))
+        Ok(self.lane_request(
+            2,
+            async move { LaneAnswer::HandedOver(Box::new(request.await)) },
+        ))
     }
 
     /// [`App::ask_directory`] for the lane of `to`.
@@ -3963,9 +3965,10 @@ impl App {
         invite_code: Option<String>,
     ) -> Result<LaneRequest, AppError> {
         let request = self.ask_directory(to, doc, invite_code)?;
-        Ok(Box::pin(async move {
-            LaneAnswer::Directory(Box::new(request.await))
-        }))
+        Ok(self.lane_request(
+            2,
+            async move { LaneAnswer::Directory(Box::new(request.await)) },
+        ))
     }
 
     /// Whether the delivery of an outbox message waits: the host holds its counterparty

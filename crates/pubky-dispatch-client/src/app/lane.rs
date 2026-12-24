@@ -38,10 +38,28 @@ use super::send::{Appended, Place, Trying, diagnostic, is_local};
 use super::state::SourceReads;
 use super::{App, AppError, Refusal, ServiceTimeSample};
 use crate::error::StoreError;
-use crate::transport::BoxFuture;
+use crate::transport::{BoxFuture, TimeoutClass};
 
 /// A request of a lane, made without the app.
-pub(super) type LaneRequest = BoxFuture<'static, LaneAnswer>;
+pub(super) struct LaneRequest {
+    call: BoxFuture<'static, LaneAnswer>,
+    /// The longest it takes before the transport gives it up, if that is known.
+    limit_ms: Option<u64>,
+}
+
+impl LaneRequest {
+    /// Nothing is asked of a Dispatch.
+    fn apart(call: impl Future<Output = LaneAnswer> + Send + 'static) -> Self {
+        Self {
+            call: Box::pin(call),
+            limit_ms: None,
+        }
+    }
+
+    pub(super) async fn answer(self) -> LaneAnswer {
+        self.call.await
+    }
+}
 
 /// What a request of a lane came to.
 pub(super) enum LaneAnswer {
@@ -107,14 +125,25 @@ struct Due {
 
 struct OpenLane {
     mark: Weak<()>,
+    /// When its request began, app clock, and the longest it takes, if that is known.
+    asked: Option<(u64, u64)>,
     /// The last read of its `identity.json` made for the lane, and whether it failed. The lane
     /// makes no other while a copy read then would be fresh.
     read: Option<(SourceReads, bool)>,
 }
 
 impl OpenLane {
-    fn is_open(&self) -> bool {
+    /// Whether somebody still holds its request or the answer.
+    fn is_held(&self) -> bool {
         self.mark.strong_count() > 0
+    }
+
+    /// Whether it still stands in the way of another. By the device clock its request may be
+    /// older than it can get while the device is awake: the timers of a transport can stand
+    /// still while the device sleeps, and the connection is dead then.
+    fn is_open(&self, now: u64) -> bool {
+        let is_late = |(began, limit): (u64, u64)| now.saturating_sub(began) > limit;
+        self.is_held() && !self.asked.is_some_and(is_late)
     }
 }
 
@@ -147,24 +176,24 @@ impl Lanes {
         self.due.entry(to).or_default().identity = true;
     }
 
-    fn is_open(&self, to: &[u8; 32]) -> bool {
-        self.open.get(to).is_some_and(OpenLane::is_open)
+    fn is_open(&self, to: &[u8; 32], now: u64) -> bool {
+        self.open.get(to).is_some_and(|lane| lane.is_open(now))
     }
 
     /// Whom to open a lane to now, each with whether its servers gave no answer last: those a
     /// call sends to by itself, and as many others as make [`PEERS_ASKED_AT_ONCE`] with the
     /// lanes open, for those that answered and those that didn't.
-    pub(super) fn to_open(&self) -> Vec<([u8; 32], bool)> {
+    pub(super) fn to_open(&self, now: u64) -> Vec<([u8; 32], bool)> {
         let places = |unreached| {
             let due = self.due.iter();
             let taken = due.filter(|(to, due)| {
-                due.now.is_empty() && due.unreached == unreached && self.is_open(to)
+                due.now.is_empty() && due.unreached == unreached && self.is_open(to, now)
             });
             PEERS_ASKED_AT_ONCE.saturating_sub(taken.count())
         };
         let (mut others, mut unreached) = (places(false), places(true));
         let mut to_open = Vec::new();
-        for (to, due) in self.due.iter().filter(|(to, _)| !self.is_open(to)) {
+        for (to, due) in self.due.iter().filter(|(to, _)| !self.is_open(to, now)) {
             let places = if due.unreached {
                 &mut unreached
             } else {
@@ -181,15 +210,16 @@ impl Lanes {
         to_open
     }
 
-    /// Open the lane to `to`, if something is due there and none is open.
-    fn open(&mut self, to: &[u8; 32]) -> Option<Lane> {
-        self.open.retain(|_, lane| lane.is_open());
-        if self.open.contains_key(to) || !self.due.contains_key(to) {
+    /// Open the lane to `to`, if something is due there and none is open at `now`.
+    fn open(&mut self, to: &[u8; 32], now: u64) -> Option<Lane> {
+        self.open.retain(|_, lane| lane.is_held());
+        if self.is_open(to, now) || !self.due.contains_key(to) {
             return None;
         }
         let mark = Arc::new(());
         let open = OpenLane {
             mark: Arc::downgrade(&mark),
+            asked: None,
             read: None,
         };
         self.open.insert(*to, open);
@@ -218,7 +248,7 @@ impl Lanes {
     /// Whether the lane open to `to` read its `identity.json` so lately that a copy read then
     /// would be fresh at `now`, and then whether that failed.
     pub(super) fn just_read(&self, to: &[u8; 32], now: u64) -> Option<bool> {
-        let open = self.open.get(to).filter(|open| open.is_open())?;
+        let open = self.open.get(to).filter(|open| open.is_held())?;
         let (_, failed) = open.read.filter(|(read, _)| read.is_fresh(now))?;
         Some(failed)
     }
@@ -259,7 +289,8 @@ impl App {
     /// The first request of a new lane to `to`; `None` when nothing is left to ask, or its lane
     /// is open already.
     pub(super) async fn open_lane(&mut self, to: &[u8; 32]) -> Result<Option<PeerAsk>, AppError> {
-        match self.lanes.open(to) {
+        let now = self.now();
+        match self.lanes.open(to, now) {
             Some(lane) => self.lane_turn(Box::new(lane), LaneAnswer::Nothing).await,
             None => Ok(None),
         }
@@ -283,6 +314,10 @@ impl App {
         let step = Box::pin(self.lane_step(&mut lane, answer)).await;
         self.lanes.time = self.time_fresh_at.clone();
         if let Ok(Some(request)) = step {
+            let asked = request.limit_ms.map(|limit| (self.now(), limit));
+            if let Some(open) = self.lanes.entry(&lane) {
+                open.asked = asked;
+            }
             return Ok(Some(PeerAsk::of_lane(lane, request)));
         }
         self.lanes.close(&lane.to);
@@ -309,7 +344,7 @@ impl App {
             // A message to the own apps goes within a turn: the app is free for its other calls
             // between two of them.
             if lane.to == self.state.meta.identity && self.lanes.next_message(&lane.to).is_some() {
-                return Ok(Some(Box::pin(async { LaneAnswer::Nothing })));
+                return Ok(Some(LaneRequest::apart(async { LaneAnswer::Nothing })));
             }
         }
         self.hand_over_owed(lane).await
@@ -428,7 +463,20 @@ impl App {
     /// The read of `to`'s `identity.json`, for its lane.
     pub(super) fn ask_lane_doc(&mut self, to: &[u8; 32]) -> LaneRequest {
         let read = self.ask_identity(to);
-        Box::pin(async move { LaneAnswer::Identity(read_of(read).await) })
+        LaneRequest::apart(async move { LaneAnswer::Identity(read_of(read).await) })
+    }
+
+    /// A request of a lane to its counterparty's Dispatch that makes at most `calls` calls.
+    pub(super) fn lane_request(
+        &self,
+        calls: u64,
+        call: impl Future<Output = LaneAnswer> + Send + 'static,
+    ) -> LaneRequest {
+        let limit = self.env.transport.limit_ms(TimeoutClass::Bulk);
+        LaneRequest {
+            call: Box::pin(call),
+            limit_ms: limit.and_then(|limit| limit.checked_mul(calls)),
+        }
     }
 
     /// The delivery of the own `identity.json` that `lane` still owes once its messages went.

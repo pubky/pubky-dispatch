@@ -874,3 +874,65 @@ async fn test_lanes_corrected_time_is_another_request() {
         assert_eq!(carol.dispatch.received().len(), usize::from(arrives));
     }
 }
+
+/// A request out for longer, by the device clock, than the transport lets one take, as after
+/// the device slept, doesn't keep the contact from its messages: another lane is due for them,
+/// and what the old request still brings counts for nothing. Until then it does, and so does
+/// one whose limit nobody knows.
+#[tokio::test]
+async fn test_lanes_request_older_than_its_limit_is_replaced() {
+    let limit = 40_000;
+    for answered in 0..FIRST_MESSAGE.len() {
+        for knows_limit in [true, false] {
+            let s = Setup::new(false);
+            if knows_limit {
+                s.router.set_limit_ms(limit);
+            }
+            let (mut app, _) = latent_app(&s).await;
+            let carol = Contact::new(&s, "carol");
+            let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+            app.flush_outbox_apart().await.unwrap();
+            let (work, late) = lane_after(&mut app, &carol.pubky, answered).await;
+            // The delivery of the own document and the read of the directory may be made once
+            // more, at the time a refusal names.
+            let calls = if answered == APPEND { 1 } else { 2 };
+            s.w.clock.advance_ms(calls * limit);
+            assert!(app.work_due().is_empty(), "{answered}");
+            s.w.clock.advance_ms(1);
+            if !knows_limit || answered == 0 {
+                assert!(app.work_due().is_empty(), "{answered}");
+                finish(&mut app, &work, late).await;
+                assert_eq!(carol.dispatch.received(), ids);
+                continue;
+            }
+            assert_eq!(app.work_due().len(), 1, "{answered}");
+            drive(&mut app).await;
+            assert_eq!(carol.dispatch.received(), ids);
+            let sent = app.delivery(&ids[0]).await.unwrap();
+            carol.dispatch.set_down(true);
+            let answer = late.ask().await;
+            assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+            assert_eq!(app.delivery(&ids[0]).await.unwrap(), sent, "a late refusal");
+            assert!(app.work_due().is_empty());
+        }
+    }
+}
+
+/// Late requests take no place from the others, and one nobody replaced still counts.
+#[tokio::test]
+async fn test_lanes_late_request_nobody_replaced_counts() {
+    let s = Setup::new(false);
+    s.router.set_limit_ms(1_000);
+    let (mut app, _) = latent_app(&s).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| Contact::new(&s, name));
+    let ids = queue_to(&s, &mut app, &[carol.pubky, dave.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, late) = lane_after(&mut app, &carol.pubky, APPEND).await;
+    s.w.clock.advance_ms(1_001);
+    let (other, ask) = lane_after(&mut app, &dave.pubky, 0).await;
+    finish(&mut app, &other, ask).await;
+    finish(&mut app, &work, late).await;
+    assert_eq!(carol.dispatch.received(), ids[..1]);
+    assert_eq!(dave.dispatch.received(), ids[1..]);
+    assert!(app.work_due().is_empty());
+}
