@@ -1043,6 +1043,18 @@ async fn test_flush_outbox_tries_a_refused_message_once_its_recipient_writes() {
     app.receive(None).await.unwrap();
     assert!(flush_asks_bob(&s, &mut app).await);
     assert!(!flush_asks_bob(&s, &mut app).await);
+    // So does one whose effect the app sends again, its first answer lost.
+    let body = json!({ "text": "hello again" });
+    s.peer
+        .send_to(&s.w.dispatch, shop, "sample.note", body, &[app.app_id()])
+        .unwrap();
+    s.w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.receive(None).await.is_err());
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    app.receive(None).await.unwrap();
+    assert!(flush_asks_bob(&s, &mut app).await);
+    assert!(!flush_asks_bob(&s, &mut app).await);
 }
 
 #[tokio::test]

@@ -2261,10 +2261,8 @@ impl App {
             .filter(|(_, item)| item.delivery_pending())
             .map(|(_, item)| (item, None))
             .collect();
-        let mut batches = self.kept_batches().await?;
-        batches.sort_by_key(|(id, pending)| (pending.queued_n, *id));
         let mut listed = BTreeSet::new();
-        for (batch_id, pending) in batches {
+        for (batch_id, pending) in self.kept_in_order().await? {
             for item in pending.queued {
                 if kept_message_owed(&reader, &item.msg_id, self.now()).await?
                     && listed.insert(item.msg_id.clone())
