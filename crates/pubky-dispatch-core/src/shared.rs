@@ -177,9 +177,8 @@ pub fn version_holds<'a>(
 ///   (Dispatch spec 10.3.1);
 /// - `expected_version` holds by [`version_holds`] against the held write (`current`, with
 ///   its application) and the operation's `conditions`; else `409 conflict`, whose `current`
-///   carries `record` and the current write's `record_view` to a writer with the read scope
-///   (`may_read`), `{}` to one without, and `record` at `{0, 0}` with a null `record_view`
-///   to every writer when the service holds nothing at the key.
+///   carries `record` and the current write's `record_view`, or `record` at `{0, 0}` with a
+///   null `record_view` when the service holds nothing at the key.
 ///
 /// # Errors
 ///
@@ -189,7 +188,6 @@ pub fn check_record_put<'a>(
     conditions: impl IntoIterator<Item = &'a Condition>,
     current: Option<(&RecordState, ApplicationRef)>,
     data_epoch: u64,
-    may_read: bool,
     record_view: Option<&Value>,
 ) -> std::result::Result<(), Refusal> {
     if put.value_sealed.data_epoch != data_epoch {
@@ -210,8 +208,8 @@ pub fn check_record_put<'a>(
     if version_holds(&put.key, put.expected_version, held, conditions) {
         return Ok(());
     }
-    let current = match (current, may_read) {
-        (Some((held, _)), true) => json!({
+    let current = match current {
+        Some((held, _)) => json!({
             "record": {
                 "key": b64(&held.key),
                 "generation": held.version.generation,
@@ -219,8 +217,7 @@ pub fn check_record_put<'a>(
             },
             "record_view": record_view.cloned().unwrap_or(Value::Null),
         }),
-        (Some(_), false) => json!({}),
-        (None, _) => json!({
+        None => json!({
             "record": { "key": b64(&put.key), "generation": 0, "version": 0 },
             "record_view": null,
         }),
@@ -484,35 +481,30 @@ mod tests {
     fn test_record_put_compare_and_swap() {
         let create = put(RecordVersion::NONE, 1, false);
         let none: [Condition; 0] = [];
-        assert!(check_record_put(&create, &none, None, 1, true, None).is_ok());
+        assert!(check_record_put(&create, &none, None, 1, None).is_ok());
         let held = RecordState::after(&create, 1, 6);
         assert_eq!(held.version, RecordVersion::new(1, 6));
         let current = Some((&held, applied(1, 6)));
-        // A create at a live record conflicts; with the read scope, current shows it.
+        // A create at a live record conflicts, and current shows it.
         let refused =
-            check_record_put(&create, &none, current, 1, true, Some(&json!({"v": 1}))).unwrap_err();
+            check_record_put(&create, &none, current, 1, Some(&json!({"v": 1}))).unwrap_err();
         assert_eq!(refused.status(), 409);
         let shown = refused.current.unwrap();
         assert_eq!(shown["record"]["version"], 6);
         assert_eq!(shown["record_view"], json!({"v": 1}));
-        let blind = check_record_put(&create, &none, current, 1, false, None).unwrap_err();
-        assert_eq!(blind.current, Some(json!({})));
         let update = put(RecordVersion::new(1, 6), 1, false);
-        assert!(check_record_put(&update, &none, current, 1, true, None).is_ok());
+        assert!(check_record_put(&update, &none, current, 1, None).is_ok());
         let stale = put(RecordVersion::new(1, 5), 1, false);
-        assert!(check_record_put(&stale, &none, current, 1, true, None).is_err());
-        // A key the service holds nothing for, never written or forgotten, shows version 0
-        // to every writer.
-        for may_read in [true, false] {
-            let forgotten = check_record_put(&update, &none, None, 1, may_read, None).unwrap_err();
-            assert_eq!(
-                forgotten.current,
-                Some(json!({
-                    "record": {"key": b64(&update.key), "generation": 0, "version": 0},
-                    "record_view": null,
-                }))
-            );
-        }
+        assert!(check_record_put(&stale, &none, current, 1, None).is_err());
+        // A key the service holds nothing for, never written or forgotten, shows version 0.
+        let forgotten = check_record_put(&update, &none, None, 1, None).unwrap_err();
+        assert_eq!(
+            forgotten.current,
+            Some(json!({
+                "record": {"key": b64(&update.key), "generation": 0, "version": 0},
+                "record_view": null,
+            }))
+        );
     }
 
     /// The service's state at one record key, for its conditions.
@@ -604,7 +596,7 @@ mod tests {
                 (state, revision)
             });
             let current = state.as_ref().map(|(state, revision)| (state, *revision));
-            let written = check_record_put(&write, &conditions, current, 1, true, None);
+            let written = check_record_put(&write, &conditions, current, 1, None);
             assert_eq!(written.is_ok(), holds, "record.put, case {i}: {written:?}");
             for readable in [true, false] {
                 let at = AtKey {
@@ -630,14 +622,14 @@ mod tests {
     #[test]
     fn test_record_put_stale_epoch_and_fixed_policy() {
         let create = put(RecordVersion::NONE, 1, false);
-        let refused = check_record_put(&create, &[], None, 2, true, None).unwrap_err();
+        let refused = check_record_put(&create, &[], None, 2, None).unwrap_err();
         assert_eq!(refused.code, ErrorCode::StaleEpoch);
         assert_eq!(refused.current, Some(json!({"data_epoch": 2})));
         let held = RecordState::after(&create, 1, 6);
         let mut other = put(RecordVersion::new(1, 6), 1, false);
         other.policy = Policy::new("scope-a", &["scope-a", "scope-b"]);
         assert_eq!(
-            check_record_put(&other, &[], Some((&held, applied(1, 6))), 1, true, None)
+            check_record_put(&other, &[], Some((&held, applied(1, 6))), 1, None)
                 .unwrap_err()
                 .status(),
             400
@@ -645,7 +637,7 @@ mod tests {
         let mut moved = put(RecordVersion::new(1, 6), 1, false);
         moved.collection = [0; 32];
         assert_eq!(
-            check_record_put(&moved, &[], Some((&held, applied(1, 6))), 1, true, None)
+            check_record_put(&moved, &[], Some((&held, applied(1, 6))), 1, None)
                 .unwrap_err()
                 .status(),
             400
@@ -675,7 +667,7 @@ mod tests {
                 RecordState::after(&put_at(&policy, RecordVersion::new(1, 2), 1, deleted), 1, 6);
             let mut write = put_at(&policy, base, 1, false);
             let current = Some((&held, applied(1, 6)));
-            assert!(check_record_put(&write, &[], current, 1, true, None).is_ok());
+            assert!(check_record_put(&write, &[], current, 1, None).is_ok());
             for different in [
                 policy.clone().with_create_scope("scope-other"),
                 policy.clone().with_delete_scope("scope-other"),
@@ -683,7 +675,7 @@ mod tests {
             ] {
                 write.policy = different;
                 assert_eq!(
-                    check_record_put(&write, &[], current, 1, true, None)
+                    check_record_put(&write, &[], current, 1, None)
                         .unwrap_err()
                         .code,
                     ErrorCode::BadRequest
@@ -703,9 +695,7 @@ mod tests {
             let held = RecordState::after(&put_at(&policy, RecordVersion::NONE, 1, false), 1, 6);
             let at = RecordVersion::new(1, 6);
             let mut same = put_at(&policy, at, 1, false);
-            assert!(
-                check_record_put(&same, &[], Some((&held, applied(1, 6))), 1, true, None).is_ok()
-            );
+            assert!(check_record_put(&same, &[], Some((&held, applied(1, 6))), 1, None).is_ok());
             for other in [
                 ordinary.clone(),
                 ordinary.clone().permanent(Some(3)),
@@ -714,9 +704,8 @@ mod tests {
                     .permanent(if named.is_some() { None } else { Some(2) }),
             ] {
                 same.policy = other.clone();
-                let refused =
-                    check_record_put(&same, &[], Some((&held, applied(1, 6))), 1, true, None)
-                        .unwrap_err();
+                let refused = check_record_put(&same, &[], Some((&held, applied(1, 6))), 1, None)
+                    .unwrap_err();
                 assert_eq!(refused.status(), 400, "{policy:?} then {other:?}");
                 assert_eq!(refused.code, ErrorCode::BadRequest);
             }
@@ -724,7 +713,7 @@ mod tests {
             let mut dropped = put_at(&policy, at, 1, true);
             dropped.policy = ordinary.clone();
             assert_eq!(
-                check_record_put(&dropped, &[], Some((&held, applied(1, 6))), 1, true, None)
+                check_record_put(&dropped, &[], Some((&held, applied(1, 6))), 1, None)
                     .unwrap_err()
                     .status(),
                 400
@@ -747,18 +736,15 @@ mod tests {
         assert_eq!(filled.key, create.key);
         let mut delete = put_at(&permanent, RecordVersion::new(1, 4), 1, true);
         delete.policy = filled.policy.clone();
-        assert!(
-            check_record_put(&delete, &[], Some((&filled, applied(1, 4))), 1, true, None).is_ok()
-        );
+        assert!(check_record_put(&delete, &[], Some((&filled, applied(1, 4))), 1, None).is_ok());
         let deleted = RecordState::after(&delete, 2, 9);
         assert!(deleted.deleted);
         let refused =
-            check_record_put(&create, &[], Some((&deleted, applied(2, 9))), 1, true, None)
-                .unwrap_err();
+            check_record_put(&create, &[], Some((&deleted, applied(2, 9))), 1, None).unwrap_err();
         assert_eq!(refused.status(), 400);
         // Over the live record too, before the compare-and-swap.
-        let refused = check_record_put(&create, &[], Some((&filled, applied(1, 4))), 1, true, None)
-            .unwrap_err();
+        let refused =
+            check_record_put(&create, &[], Some((&filled, applied(1, 4))), 1, None).unwrap_err();
         assert_eq!(refused.status(), 400);
         // A create of the held policy passes the policy check and meets the compare-and-swap:
         // `{0, 0}` doesn't hold over a kept delete, only once the service forgets the key.
@@ -769,12 +755,11 @@ mod tests {
             &[],
             Some((&deleted, applied(2, 9))),
             1,
-            true,
             None,
         )
         .unwrap_err();
         assert_eq!(refused.status(), 409);
-        assert!(check_record_put(&ordinary_create, &[], None, 1, true, None).is_ok());
+        assert!(check_record_put(&ordinary_create, &[], None, 1, None).is_ok());
     }
 
     /// A record write, chained at (`generation`, `seq`), and the proof of it signed by

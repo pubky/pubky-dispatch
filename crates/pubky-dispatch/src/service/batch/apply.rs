@@ -224,7 +224,6 @@ fn apply_op(
                 &op.body().conditions,
                 held.map(|h| (&h.state, h.revision)),
                 state.data_epoch(),
-                cert.holds_scope(&put.policy.read_scope),
                 view.as_ref(),
             )?;
             let record = RecordState::after(put, state.generation, seq);

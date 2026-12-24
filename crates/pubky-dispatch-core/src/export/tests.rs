@@ -122,8 +122,9 @@ fn record_at_policy(policy: Policy) -> RecordPut {
     let collection = collection_id(&id.public(), &naming, "sample.collection");
     let blinded = naming.record_blind(&collection, b"natural");
     let key = record_key_from_blinded(&collection, &blinded, &policy.hash().unwrap());
+    let scope = policy.read_scope.as_str();
     let sealed =
-        SealedValue::seal(&id.scope_key(1, SCOPE), &id.public(), 1, SCOPE, &key, b"{}").unwrap();
+        SealedValue::seal(&id.scope_key(1, scope), &id.public(), 1, scope, &key, b"{}").unwrap();
     RecordPut {
         key,
         collection,
@@ -2002,33 +2003,31 @@ fn test_activation_records() {
 #[test]
 fn test_activation_records_require_the_original_operation_scopes() {
     let update = RecordVersion::new(1, 1);
-    for (base, create, write, delete_scope, delete, accepted) in [
-        (RecordVersion::NONE, SCOPE, "scope-b", SCOPE, false, true),
-        (RecordVersion::NONE, "scope-b", SCOPE, SCOPE, false, false),
-        (update, "scope-b", SCOPE, SCOPE, false, true),
-        (update, SCOPE, "scope-b", SCOPE, false, false),
-        (update, SCOPE, "scope-b", SCOPE, true, false),
-        (update, SCOPE, SCOPE, "scope-b", true, false),
-        (update, SCOPE, SCOPE, SCOPE, true, true),
-        (RecordVersion::NONE, SCOPE, SCOPE, SCOPE, true, false),
+    let none = RecordVersion::NONE;
+    for (base, read, create, write, delete_scope, delete, accepted) in [
+        (none, SCOPE, SCOPE, "scope-b", SCOPE, false, true),
+        (none, SCOPE, "scope-b", SCOPE, SCOPE, false, false),
+        (none, "scope-b", SCOPE, SCOPE, SCOPE, false, false),
+        (update, SCOPE, "scope-b", SCOPE, SCOPE, false, true),
+        (update, SCOPE, SCOPE, "scope-b", SCOPE, false, false),
+        (update, "scope-b", SCOPE, SCOPE, SCOPE, false, false),
+        (update, SCOPE, SCOPE, "scope-b", SCOPE, true, false),
+        (update, SCOPE, SCOPE, SCOPE, "scope-b", true, false),
+        (update, "scope-b", SCOPE, SCOPE, SCOPE, true, false),
+        (update, SCOPE, SCOPE, SCOPE, SCOPE, true, true),
+        (none, SCOPE, SCOPE, SCOPE, SCOPE, true, false),
     ] {
         let mut put = record_at_policy(
-            Policy::new(SCOPE, &[write])
+            Policy::new(read, &[write])
                 .with_create_scope(create)
                 .with_delete_scope(delete_scope),
         );
         put.expected_version = base;
         if delete {
             let id = identity();
-            put.value_sealed = SealedValue::seal(
-                &id.scope_key(1, SCOPE),
-                &id.public(),
-                1,
-                SCOPE,
-                &put.key,
-                b"",
-            )
-            .unwrap();
+            put.value_sealed =
+                SealedValue::seal(&id.scope_key(1, read), &id.public(), 1, read, &put.key, b"")
+                    .unwrap();
         }
         let result = fixture_of(&app(), &app(), put).run();
         if accepted {
