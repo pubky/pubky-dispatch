@@ -561,7 +561,8 @@ impl App {
             return None;
         }
         let answer = self.ask_identity(pubky).ask().await;
-        self.peer_requests.note_ended(&answer.read);
+        let now = self.now();
+        self.peer_requests.note_ended(&answer.read, now);
         if answer.read.copy.is_none() && self.failed_reads.call.strong_count() > 0 {
             self.failed_reads.identities.insert(*pubky);
         }
@@ -571,30 +572,23 @@ impl App {
     }
 
     /// Whether this call couldn't read `pubky`'s `identity.json`, or a lookup of it whose
-    /// [`LookedUpRecipient`] is still held was made, and then whether one couldn't read it.
+    /// [`LookedUpRecipient`] is still held was made, and then whether the latest one couldn't.
     pub(super) fn just_looked_up(&self, pubky: &[u8; 32], now: u64) -> Option<bool> {
         if self.read_failed(pubky) {
             return Some(true);
         }
         let held = self.looked_up.iter().filter_map(Weak::upgrade);
         held.filter(|lookup| lookup.pubky == *pubky && lookup.read.is_fresh(now))
+            .max_by_key(|lookup| lookup.read.homeserver_ms)
             .map(|lookup| lookup.unread)
-            .max()
     }
 
-    /// Whether `pubky` can't be reached, for the order of the messages to it, when the last
-    /// try said `before`. A failed lookup of its `identity.json` shows it, but only once
-    /// something else answered since that read began, the own Dispatch or the lookup of
-    /// another: otherwise the app itself may be offline, and `before` stands.
-    pub(super) async fn recipient_unreached(
-        &self,
-        pubky: &[u8; 32],
-        before: bool,
-    ) -> Result<bool, AppError> {
-        let mut held = self.looked_up.iter().filter_map(Weak::upgrade);
-        let unreached = held
-            .any(|lookup| lookup.pubky == *pubky && self.answered_ms >= lookup.read.homeserver_ms);
-        Ok((before || unreached) && self.read_is_due(pubky).await?)
+    /// Whether the try under way couldn't read `pubky`'s `identity.json` and holds no fresh copy
+    /// of it, for the order of the messages to it. An app that is offline itself finds so of
+    /// everyone it tries.
+    pub(super) async fn recipient_unreached(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
+        let unread = self.just_looked_up(pubky, self.now()) == Some(true);
+        Ok(unread && self.read_is_due(pubky).await?)
     }
 
     /// Whether a send to `pubky` would read its `identity.json` ([`App::peer_identity`]).
@@ -634,24 +628,32 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            self.lookup_due(recipient).await
+            Ok(self.lookups_due([*recipient].into()).await?.pop())
         })
         .await
     }
 
-    async fn lookup_due(&mut self, pubky: &[u8; 32]) -> Result<Option<PeerAsk>, AppError> {
-        let asked = self.just_looked_up(pubky, self.now()).is_some();
-        if asked || !self.read_is_due(pubky).await? {
-            return Ok(None);
+    /// The lookups of those of `recipients` a send would read now.
+    async fn lookups_due(
+        &mut self,
+        mut recipients: BTreeSet<[u8; 32]>,
+    ) -> Result<Vec<PeerAsk>, AppError> {
+        for pubky in recipients.clone() {
+            let asked = self.just_looked_up(&pubky, self.now()).is_some();
+            if asked || !self.read_is_due(&pubky).await? {
+                recipients.remove(&pubky);
+            }
         }
-        // A try looks at the own entry before it reads the recipient's document, and goes no
-        // further when that fails.
+        if recipients.is_empty() {
+            return Ok(Vec::new());
+        }
+        // A try looks at the own entry before it reads its recipient's document, and goes no
+        // further when that fails. One look stands for all of them.
         match self.check_own_key().await {
-            Ok(_) => {}
-            Err(error) if super::send::is_local(&error) => return Err(error),
-            Err(_) => return Ok(None),
+            Ok(_) => Ok(recipients.iter().map(|to| self.ask_identity(to)).collect()),
+            Err(error) if super::send::is_local(&error) => Err(error),
+            Err(_) => Ok(Vec::new()),
         }
-        Ok(Some(self.ask_identity(pubky)))
     }
 
     /// Take what a [`PeerAsk`] of [`App::recipient_lookup`] read, however long ago and whatever
@@ -694,11 +696,11 @@ impl App {
 
     /// Take what a [`PeerAsk`] read of an `identity.json`.
     pub(super) async fn take_identity(&mut self, read: &IdentityRead) -> Result<(), AppError> {
-        self.peer_requests.note_ended(read);
+        let now = self.now();
+        self.peer_requests.note_ended(read, now);
         let Some(copy) = read.copy.clone() else {
             return Ok(());
         };
-        self.answered_ms = self.answered_ms.max(Some(read.ended_ms));
         // No copy is taken of an identity seen equivocating since, nor ever of the own one
         // here, whose copies have checks of their own.
         if read.pubky == self.state.meta.identity || self.has_equivocated(&read.pubky).await? {
@@ -731,10 +733,7 @@ impl App {
         recipients: BTreeSet<[u8; 32]>,
         budget: &mut super::CallBudget,
     ) -> Result<Vec<LookedUpRecipient>, AppError> {
-        let mut lookups = Vec::new();
-        for pubky in recipients {
-            lookups.extend(self.lookup_due(&pubky).await?);
-        }
+        let lookups = self.lookups_due(recipients).await?;
         let started = self.now();
         let asks = lookups.into_iter().map(PeerAsk::ask);
         let answers = futures_util::future::join_all(asks).await;

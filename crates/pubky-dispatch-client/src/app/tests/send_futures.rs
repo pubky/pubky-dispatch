@@ -33,6 +33,9 @@ fn futures_are_send(
     assert_send(&app.publish_record());
     assert_send(&app.forget_processed("sample", [0; 32], "", &[]));
     assert_send(&app.flush_outbox());
+    assert_send(&app.send_kept_batches());
+    assert_send(&app.queue_again(""));
+    assert_send(&app.outbox_delivery(""));
     assert_send(&app.listing_owed());
     assert_send(&app.send(OutgoingMessage::new([0; 32], "sample.note", Map::new())));
     assert_send(&app.queue_stored(plaintext));

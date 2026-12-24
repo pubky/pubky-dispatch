@@ -94,9 +94,8 @@ impl std::fmt::Debug for PeerAnswer {
 #[derive(Clone)]
 pub(super) struct IdentityRead {
     pub(super) pubky: [u8; 32],
-    /// When the read began and ended, app clock.
+    /// When the read began, app clock.
     pub(super) began_ms: u64,
-    pub(super) ended_ms: u64,
     /// `None` when it couldn't be read or there is none.
     pub(super) copy: Option<IdentityDoc>,
 }
@@ -302,8 +301,7 @@ impl PeerRequests {
 
     /// Note how a read ended, before its copy is taken. The sender isn't asked again before
     /// a read of the feed says so.
-    pub(super) fn note_ended(&mut self, read: &IdentityRead) {
-        let now = read.ended_ms;
+    pub(super) fn note_ended(&mut self, read: &IdentityRead, now: u64) {
         let awaited = &self.awaited;
         self.ended.retain(|pubky, read| {
             now.saturating_sub(read.began_ms) < super::DOC_CACHE_MS
@@ -464,7 +462,6 @@ impl App {
             IdentityRead {
                 pubky,
                 began_ms,
-                ended_ms: clock.now_ms(),
                 copy: read.ok().flatten(),
             }
         });
