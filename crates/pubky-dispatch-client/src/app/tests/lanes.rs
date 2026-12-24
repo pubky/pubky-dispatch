@@ -768,6 +768,97 @@ async fn test_lanes_leave_equivocating_and_stopped_alone() {
     assert_eq!(s.reads_of(&carol.pubky), reads);
 }
 
+/// What was due to a contact came to nothing before its lane asked for anything. Each lane is
+/// over with its one step, and not listed again, so a host that goes on until nothing is listed
+/// comes to an end: also with more such contacts than places, who leave theirs to the last one.
+#[tokio::test]
+async fn test_lanes_step_without_a_request_takes_its_contact_off_the_list() {
+    for case in ["taken back", "held", "too old", "equivocating", "identity"] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let contacts: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE + 2)
+            .map(|n| Contact::new(&s, &format!("contact-{n}")))
+            .collect();
+        let to: Vec<[u8; 32]> = contacts.iter().map(|contact| contact.pubky).collect();
+        let first = queue_to(&s, &mut app, &to).await;
+        if case == "too old" {
+            // Only a message sealed before has a deadline.
+            for contact in &contacts {
+                let limited = ErrorCode::RateLimited;
+                contact.dispatch.fail_next("inbox", limited, json!(null));
+            }
+        }
+        if ["too old", "identity"].contains(&case) {
+            app.flush_outbox().await.unwrap();
+        }
+        if case == "identity" {
+            s.remove_an_app(&mut app).await;
+        }
+        app.flush_outbox_apart().await.unwrap();
+        assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE, "{case}");
+        let listed = |app: &App| -> BTreeSet<_> {
+            let due = app.work_due();
+            due.iter().map(PeerWork::contact).collect()
+        };
+        let stays = *to.iter().max().unwrap();
+        assert!(
+            !listed(&app).contains(&stays),
+            "{case}: it has no place yet"
+        );
+        for (n, (to, id)) in to.iter().zip(&first).enumerate() {
+            if *to == stays {
+                continue;
+            }
+            match case {
+                "taken back" => assert!(app.withdraw_message("sample", id).await.unwrap()),
+                "held" => assert!(app.hold_message("sample", id).await.unwrap()),
+                "too old" => {}
+                "equivocating" => {
+                    let version = s.w.homeserver.identity_doc(to).unwrap().version();
+                    app.know(to).await;
+                    let other = document(&format!("contact-{n}"), version, "https://two.example");
+                    s.w.homeserver.publish(&other).unwrap();
+                    app.peer_identity(to, true).await.unwrap_err();
+                }
+                _ => {
+                    let own = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+                    app.note_known_version(to, Some(own.version()))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        if case == "too old" {
+            s.w.clock.advance_ms(SENT_RETENTION_MS + 1);
+        }
+        let mut steps = 0;
+        while listed(&app).iter().any(|to| *to != stays) {
+            for work in app.work_due() {
+                if work.contact() != stays {
+                    steps += 1;
+                    assert!(
+                        app.peer_step(&work, None).await.unwrap().is_none(),
+                        "{case}"
+                    );
+                    assert!(!listed(&app).contains(&work.contact()), "{case}");
+                }
+            }
+        }
+        assert_eq!(steps, contacts.len() - 1, "{case}: one step each");
+        assert_eq!(listed(&app), [stays].into(), "{case}");
+        drive(&mut app).await;
+        assert!(app.work_due().is_empty() && app.messages_to_send().is_empty());
+        for contact in &contacts {
+            let messages = usize::from(case == "identity" || contact.pubky == stays);
+            let asked = usize::from(contact.pubky == stays) + usize::from(case == "identity");
+            if case != "too old" {
+                assert_eq!(contact.dispatch.received().len(), messages, "{case}");
+                assert_eq!(contact.asked("PUT peers"), asked, "{case}");
+            }
+        }
+    }
+}
+
 /// The own `identity.json` owed to a Dispatch written to lately goes in its contact's lane, once
 /// its messages went, and once: an answer older than the contact's move isn't noted for the new
 /// Dispatch.
