@@ -21,14 +21,14 @@ use crate::app::{
 use crate::testing::DISPATCH_ORIGIN;
 
 /// Another person with one app, who writes to alice.
-struct Sender {
+pub(super) struct Sender {
     key: IdentityKey,
     keys: AppKeys,
     cert: AppCert,
 }
 
 impl Sender {
-    fn new(w: &World, name: &str) -> Self {
+    pub(super) fn new(w: &World, name: &str) -> Self {
         let named = identity(name);
         let keys = named.app_keys("shop");
         let cert = cert_for(named.key(), &keys, START - 1000, &["sample-a"]);
@@ -73,7 +73,7 @@ impl Sender {
             .0
     }
 
-    fn note(&self, w: &World, to: [u8; 16]) -> u64 {
+    pub(super) fn note(&self, w: &World, to: [u8; 16]) -> u64 {
         self.note_under(w, &self.cert, to)
     }
 }
@@ -123,7 +123,7 @@ fn poll_pending<F: Future>(call: &mut std::pin::Pin<Box<F>>) {
     assert!(call.as_mut().poll(cx).is_pending());
 }
 
-async fn drive(app: &mut App) {
+pub(super) async fn drive(app: &mut App) {
     let app = &tokio::sync::Mutex::new(app);
     drive_peers(|turn| async move { turn.run(&mut **app.lock().await).await })
         .await

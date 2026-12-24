@@ -593,7 +593,7 @@ impl App {
             if self.peer_requests.to_judge() {
                 self.events
                     .retain(|event| !matches!(event, AppEvent::Held { .. }));
-                return Ok(self.read_feed(None).await?.after(&report));
+                return Ok(self.read_feed(None, None).await?.after(&report));
             }
             report.senders_awaited = self.peer_requests.senders_awaited();
             report.events = self.take_events();
