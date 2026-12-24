@@ -1431,6 +1431,8 @@ impl UploadAnswer {
 
 #[cfg(test)]
 mod tests {
+    mod future;
+
     use super::*;
     use ed25519_dalek::SigningKey;
     use pubky_dispatch_core::chain::{ChainTip, ZERO_HASH};
