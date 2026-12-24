@@ -149,6 +149,73 @@ async fn test_moved_records_missing_from_one_listing_all_need_care() {
     assert_eq!(care, [keys[0], keys[2]].into());
 }
 
+/// A listing after a gap in the chain leaves out records whose deletes the feed never brings. A
+/// record that belongs to a history keeps its copy at once. Any other is read by its key, which
+/// shows the delete.
+#[tokio::test]
+async fn test_moved_record_from_before_a_gap_keeps_its_copy_unread() {
+    for has_history in [true, false] {
+        let s = Setup::new();
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            at_head: true,
+            ..Default::default()
+        }));
+        let mut writer = s.join("writer").await;
+        let mut reader = s.join("reader").await;
+        let targets = ["a", "b"].map(|natural| s.target(natural));
+        for target in &targets {
+            let first = value(&["first"]);
+            writer.put_record(target, &first, vec![]).await.unwrap();
+        }
+        reader.receive(None).await.unwrap();
+        writer.receive(None).await.unwrap();
+        // The reader never sees the second write either.
+        for target in &targets {
+            let second = value(&["first", "second"]);
+            writer.put_record(target, &second, vec![]).await.unwrap();
+            writer.delete_record(target, vec![]).await.unwrap();
+        }
+        for _ in 0..2 {
+            s.w.clock.advance_ms(31 * DAY_MS);
+            writer.receive(None).await.unwrap();
+            let later = value(&["later"]);
+            writer
+                .put_record(&s.target("later"), &later, vec![])
+                .await
+                .unwrap();
+        }
+        let keys = [&targets[0], &targets[1]].map(|target| writer.record_key(target).unwrap());
+        let (_, dropped) = s.w.dispatch.retained();
+        for key in &keys {
+            let deleted = held(&writer, key).await;
+            assert!(deleted.version.version <= dropped, "the feed still has it");
+        }
+        s.protocol.has_history.store(has_history, SeqCst);
+        s.w.dispatch.lock().shared.record_reads.clear();
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            events.extend(reader.receive(None).await.unwrap().events);
+        }
+        assert!(reader.chain_gap());
+        let read = s.w.dispatch.lock().shared.record_reads.clone();
+        for key in &keys {
+            let record = held(&reader, key).await;
+            assert!(events.contains(&AppEvent::RecordChanged { key: *key }));
+            assert_eq!(read.contains(key), !has_history);
+            assert_eq!(record.deleted, has_history);
+            if has_history {
+                assert_eq!(ids(record.content.value()), ["first"]);
+            } else {
+                assert_eq!(record.content, RecordContent::Deleted);
+            }
+        }
+        let care = reader.records_needing_care(&items().name).await.unwrap();
+        assert_eq!(care.len(), if has_history { 2 } else { 0 });
+        assert_eq!(reader.alarm(), None);
+    }
+}
+
 /// A copy whose key arrives after its record was gone still needs care once it opens.
 #[tokio::test]
 async fn test_moved_record_opened_late_still_needs_care() {
