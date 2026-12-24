@@ -3637,8 +3637,8 @@ impl Stopped {
 async fn test_role_signs_over_a_take_over_that_lost_its_one_time_key() {
     // Nothing opens its hand-over any more, but whoever holds the identity key signs from the
     // same store: when the user starts it, and by itself where its own install is named. The
-    // version the take-over signed stays spent, whether or not the service has it, and its
-    // alerts go with it.
+    // version the take-over signed, which both of its records show, stays spent, whether or not
+    // the service has it, and its alerts go with it.
     for reached in [
         Reached::Saved,
         Reached::Signed,
@@ -3726,7 +3726,7 @@ async fn test_role_leaves_a_take_over_that_can_go_on_until_it_signs() {
 #[tokio::test]
 async fn test_role_signs_over_a_take_over_whose_records_do_not_read() {
     // Its own call can't go on with them, whatever became of its one-time key. The version it
-    // signed still counts where its delivery reads.
+    // signed stays spent by the one record that still shows it: the delivery, or the state.
     for damaged in ["state", "delivery"] {
         let case = Stopped::at(Reached::Signed).await;
         let (world, store) = (&case.world, &case.store);
@@ -3743,5 +3743,7 @@ async fn test_role_signs_over_a_take_over_whose_records_do_not_read() {
         assert_eq!(snapshot(world, store), records, "{damaged}");
         let restored = case.signs_with(Call::TakeOver, damaged).await;
         assert!(restored.records_replaced, "{damaged}");
+        let first = world.sent_docs().into_iter().rev().nth(1).unwrap();
+        assert_eq!(first.version(), case.handed.version() + 2, "{damaged}");
     }
 }
