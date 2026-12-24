@@ -71,7 +71,8 @@ impl Signer {
     ///
     /// Of two copies of one install, as after a device backup was put back, the one restored
     /// last signs: it gets a new signer ID, so the same call on the other one answers
-    /// [`SignerError::NotNamed`] and changes nothing.
+    /// [`SignerError::NotNamed`]. That one's records then say which install signs
+    /// ([`crate::SignerStatus::ManagedBy`]), and nothing else is changed.
     ///
     /// Close an open signer for this identity first ([`Signer::close`]). A backup taken while
     /// a provider was being replaced restores that recovery too: follow [`Signer::status`]
@@ -161,14 +162,43 @@ impl Signer {
             let first = Box::pin(signer.restore_or_recover(own)).await;
             (signer, first)
         };
-        let cut_off = match first {
+        let restored = match first {
             // A copy changed between the survey and the signing. What is there now decides.
             Err(SignerError::Refused(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged))) => {
-                Box::pin(signer.restore_or_recover(own)).await?
+                Box::pin(signer.restore_or_recover(own)).await
             }
-            restored => restored?,
+            restored => restored,
         };
-        Ok(signer.restored(cut_off))
+        match restored {
+            Ok(cut_off) => Ok(signer.restored(cut_off)),
+            Err(SignerError::NotNamed { install }) => Err(signer.left_to(install).await),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The answer of a call that leaves the role with `install`, which a version the identity
+    /// key signed names. The records it didn't replace say so from then on
+    /// ([`Signer::managed_by`]), so that the signer opened on them next doesn't take itself for
+    /// the one that signs. Records that don't read are left as they are, and so are those of a
+    /// first setup that found the account set up already: they still hold what goes on with it,
+    /// and don't say that this install signs.
+    async fn left_to(&mut self, install: [u8; 16]) -> SignerError {
+        let left = SignerError::NotNamed { install };
+        let (state, flow) = match state::load(&self.store, &self.state.identity).await {
+            Ok(Some(records)) => records,
+            Ok(None) => return left,
+            Err(error) => return local_damage(error).err().unwrap_or(left),
+        };
+        if state.managed_by == Some(install)
+            || state.handed_over_to.is_some()
+            || matches!(flow, Some(Flow::FirstAccountPresent { .. }))
+        {
+            return left;
+        }
+        self.state = state;
+        self.flow = flow;
+        self.unsure = false;
+        self.managed_by(install).await.err().unwrap_or(left)
     }
 
     /// Refuse records that hold an operation only its own calls continue or end, as a restore

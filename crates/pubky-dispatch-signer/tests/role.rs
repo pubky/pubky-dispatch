@@ -57,6 +57,21 @@ impl Call {
     }
 }
 
+/// The records in `store`, read again as after a restart, say that `named` signs, not this
+/// install, and it takes no request to know that.
+async fn says_who_signs(world: &World, store: &Arc<MemoryStore>, named: [u8; 16], label: &str) {
+    let sent = world.transport.requests().len();
+    let env = world.env(store.clone());
+    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+    let status = SignerStatus::ManagedBy { install: named };
+    assert_eq!(signer.status(), status, "{label}");
+    let managed = Alert::ManagedByOtherInstall { install: named };
+    assert!(signer.alerts().contains(&managed), "{label}");
+    let refused = signer.run_due().await.unwrap_err();
+    assert_eq!(refused, not_named(named), "{label}");
+    assert_eq!(world.transport.requests().len(), sent, "{label}");
+}
+
 fn empty() -> Arc<MemoryStore> {
     Arc::new(MemoryStore::new())
 }
@@ -416,7 +431,8 @@ async fn test_restore_own_goes_on_while_its_own_install_is_named() {
 #[tokio::test]
 async fn test_restore_own_leaves_the_role_with_another_install() {
     // Another install took over. The install it took over from, and an empty store with that
-    // one's signer ID, leave the role there, whatever the Homeserver shows, and write nothing.
+    // one's signer ID, leave the role there, whatever the Homeserver shows. The records say so
+    // from then on, and an empty store stays empty.
     for files in ["current", "older", "no backup", "unreadable backup"] {
         let case = Enrolled::new().await;
         let (_, older_doc, older_backup) = case.held();
@@ -437,13 +453,16 @@ async fn test_restore_own_leaves_the_role_with_another_install() {
         let held = case.held();
         let sent = case.world.transport.requests().len();
         for store in [case.store.clone(), empty()] {
-            let records = snapshot(&case.world, &store);
+            let mut left = Vec::new();
             for _ in 0..2 {
                 let refused = Call::Own(case.install).on(&case.world, &store).await;
                 assert_eq!(refused.unwrap_err(), not_named(other_id), "{files}");
+                left.push(snapshot(&case.world, &store));
             }
-            assert_eq!(snapshot(&case.world, &store), records, "{files}");
+            assert_eq!(left[0], left[1], "{files}");
+            assert_eq!(left[0].is_empty(), !Arc::ptr_eq(&store, &case.store));
         }
+        says_who_signs(&case.world, &case.store, other_id, files).await;
         assert_eq!(case.held(), held, "{files}");
         case.world
             .assert_request_attempts(sent, "PUT", "/identity", 0);
@@ -461,6 +480,81 @@ async fn test_restore_own_leaves_the_role_with_another_install() {
         assert_eq!(taken.cut_off, Vec::<[u8; 16]>::new(), "{files}");
         case.signs_with_kept(&mut taken).await;
     }
+}
+
+#[tokio::test]
+async fn test_restore_own_goes_on_after_a_refused_one_with_the_id_of_the_signer() {
+    // The records say that another install signs since a restore was refused. That keeps
+    // nobody out: with the ID of the install that signs, the same call goes on over them.
+    for files in ["current", "no backup"] {
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        let other = Call::TakeOver.on(world, &empty()).await.unwrap();
+        let other_id = other.signer.install_id();
+        drop(other);
+        if files == "no backup" {
+            case.lose_backup("missing");
+        }
+        let refused = Call::Own(case.install).on(world, &case.store).await;
+        assert_eq!(refused.unwrap_err(), not_named(other_id), "{files}");
+        says_who_signs(world, &case.store, other_id, files).await;
+
+        let own = Call::Own(other_id);
+        let mut restored = own.on(world, &case.store).await.expect(files);
+        assert_eq!(restored.signer.status(), SignerStatus::Signing, "{files}");
+        let managed = |alert: &Alert| matches!(alert, Alert::ManagedByOtherInstall { .. });
+        assert!(!restored.signer.alerts().iter().any(managed), "{files}");
+        case.signs_with_kept(&mut restored).await;
+    }
+}
+
+#[tokio::test]
+async fn test_restore_own_refused_keeps_what_a_first_setup_found() {
+    // A first setup found the account of another install. Its records hold what goes on from
+    // there and don't say that this install signs, so a refused restore leaves them as they are.
+    let case = Enrolled::new().await;
+    let world = &case.world;
+    let store = empty();
+    let env = world.env(store.clone());
+    let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+        .await
+        .unwrap();
+    let found = signer.resume().await.unwrap_err();
+    assert_eq!(found, Refusal::FirstAccountPresent.into());
+    drop(signer);
+    let records = snapshot(world, &store);
+    let refused = Call::Own(OTHER).on(world, &store).await.unwrap_err();
+    assert_eq!(refused, not_named(case.install));
+    assert_eq!(snapshot(world, &store), records);
+    let mut taken = Call::TakeOver.on(world, &store).await.unwrap();
+    case.signs_with_kept(&mut taken).await;
+}
+
+#[tokio::test]
+async fn test_restore_own_refused_past_a_key_recovery_says_who_signs() {
+    // A recovery with the key alone waits for the service, and another install takes over
+    // meanwhile. The next call ends the recovery, since what it was confirmed on changed, and
+    // finds the other install in the survey it reads after that.
+    let case = Enrolled::new().await;
+    let world = &case.world;
+    let store = copy_of(world, &case.store);
+    case.signs_ahead().await;
+    case.lose_backup("missing");
+    world.dispatch.fail_next(Fault::Unreachable {
+        path: "/enroll".into(),
+        after: 0,
+    });
+    let own = Call::Own(case.install);
+    let stopped = own.on(world, &store).await.unwrap_err();
+    assert!(matches!(stopped, SignerError::Dispatch(_)), "{stopped:?}");
+    let other = Call::TakeOver.on(world, &empty()).await.unwrap();
+    let other_id = other.signer.install_id();
+    drop(other);
+    let refused = own.on(world, &store).await.unwrap_err();
+    assert_eq!(refused, not_named(other_id));
+    says_who_signs(world, &store, other_id, "ended").await;
+    let mut taken = Call::TakeOver.on(world, &store).await.unwrap();
+    case.signs_with_kept(&mut taken).await;
 }
 
 #[tokio::test]
@@ -1889,8 +1983,8 @@ async fn test_role_two_copies_of_one_install_take_no_turns() {
 #[tokio::test]
 async fn test_role_account_started_again_elsewhere_is_taken_over() {
     // The account these records name is gone, and another install started it again: this one
-    // never goes on by itself and changes nothing, and signs once the user takes over, with
-    // the other's backup or without any it can use. The other then finds it named.
+    // never goes on by itself, its records say who signs, and it signs once the user takes
+    // over, with the other's backup or without any it can use. The other then finds it named.
     for gone in GONE {
         for backup in ["current", "missing", "unreadable", "stale"] {
             let label = format!("{gone:?}, {backup}");
@@ -1900,13 +1994,13 @@ async fn test_role_account_started_again_elsewhere_is_taken_over() {
             if backup != "current" {
                 case.lose_backup(backup);
             }
-            let (held, records) = (case.held(), snapshot(world, &case.store));
+            let held = case.held();
             let sent = world.transport.requests().len();
             for _ in 0..2 {
                 let refused = Call::Own(case.install).on(world, &case.store).await;
                 assert_eq!(refused.unwrap_err(), not_named(other), "{label}");
             }
-            assert_eq!(snapshot(world, &case.store), records, "{label}");
+            says_who_signs(world, &case.store, other, &label).await;
             assert_eq!(case.held(), held, "{label}");
             for (method, path) in [("POST", "/enroll"), ("PUT", "/identity"), ("POST", "/ops")] {
                 world.assert_request_attempts(sent, method, path, 0);
@@ -2030,7 +2124,8 @@ impl Enrolled {
 #[tokio::test]
 async fn test_role_account_started_again_replaces_what_the_records_still_held() {
     // Nothing the records still had to do for the account that is gone holds the take-over
-    // back, whatever backup is there, or is dropped before the restore replaces it.
+    // back, whatever backup is there. The call an app makes by itself has the records say who
+    // signs, and asks for nothing they held.
     for gone in GONE {
         for held in HELD {
             for shown in SHOWN {
@@ -2045,10 +2140,15 @@ async fn test_role_account_started_again_replaces_what_the_records_still_held() 
                     let ended = Refusal::KeyRecovery(KeyRecoveryStop::NotServing);
                     assert_eq!(own().await.unwrap_err(), ended.into(), "{label}");
                 }
-                let (at_service, records) = (case.held(), snapshot(world, &store));
+                let at_service = case.held();
                 let (sent, asked) = (world.sent_docs().len(), world.transport.requests().len());
                 assert_eq!(own().await.unwrap_err(), not_named(other), "{label}");
-                assert_eq!(snapshot(world, &store), records, "{label}");
+                if held == "a key recovery" {
+                    // It started on an empty store.
+                    assert_eq!(snapshot(world, &store), [], "{label}");
+                } else {
+                    says_who_signs(world, &store, other, &label).await;
+                }
                 world.assert_request_attempts(asked, "POST", "/revoke", 0);
                 if held != "a provider loss not enrolled" {
                     world.assert_request_attempts(asked, "POST", "/enroll", 0);
@@ -2075,10 +2175,11 @@ async fn test_role_account_started_again_replaces_what_the_records_still_held() 
 }
 
 #[tokio::test]
-async fn test_restore_own_with_a_removal_not_backed_up_changes_nothing() {
+async fn test_restore_own_with_a_removal_not_backed_up_leaves_the_role() {
     // The backup on the Homeserver still lacks the removal, so it is read to be written again
     // before the service is asked for anything: the other install it shows, or the service's
-    // conflict where it shows none, ends the call with the records as they were.
+    // conflict where it shows none, ends the call. The records say who signs, and still hold
+    // the removal for the take-over.
     for shown in ["all", "missing", "unreadable"] {
         let case = Enrolled::new().await;
         let world = &case.world;
@@ -2093,10 +2194,10 @@ async fn test_restore_own_with_a_removal_not_backed_up_changes_nothing() {
         assert!(matches!(pending, Err(SignerError::Dispatch(_))), "{shown}");
         drop(signer);
         let (_, other) = case.started_again(Gone::Notice, shown).await;
-        let (held, records) = (case.held(), snapshot(world, &case.store));
+        let held = case.held();
         let refused = case.call(true).on(world, &case.store).await.unwrap_err();
         assert_eq!(refused, not_named(other), "{shown}");
-        assert_eq!(snapshot(world, &case.store), records, "{shown}");
+        says_who_signs(world, &case.store, other, shown).await;
         assert_eq!(case.held(), held, "{shown}");
         let mut taken = Call::TakeOver.on(world, &case.store).await.expect(shown);
         case.signs_with_kept(&mut taken).await;
@@ -2185,10 +2286,6 @@ async fn test_restore_own_keeps_an_alert_about_the_account_that_was_started_agai
             start_again(world).await.1
         };
         let records = snapshot(world, &case.store);
-        let refused = case.call(true).on(world, &case.store).await.unwrap_err();
-        assert_eq!(refused, not_named(other), "{alert:?}");
-        assert_eq!(snapshot(world, &case.store), records, "{alert:?}");
-
         *world.homeserver.down.lock().unwrap() = true;
         let env = world.env(case.store.clone());
         let mut signer = Signer::open(env, world.keyring()).await.unwrap();
@@ -2197,6 +2294,14 @@ async fn test_restore_own_keeps_an_alert_about_the_account_that_was_started_agai
         drop(signer);
         assert_eq!(snapshot(world, &case.store), records, "{alert:?}");
         *world.homeserver.down.lock().unwrap() = false;
+
+        let refused = case.call(true).on(world, &case.store).await.unwrap_err();
+        assert_eq!(refused, not_named(other), "{alert:?}");
+        says_who_signs(world, &case.store, other, "refused").await;
+        let env = world.env(case.store.clone());
+        let signer = Signer::open(env, world.keyring()).await.unwrap();
+        assert!(signer.alerts().contains(&alert), "{alert:?}");
+        drop(signer);
 
         let mut taken = Call::TakeOver.on(world, &case.store).await.unwrap();
         assert!(!taken.signer.alerts().contains(&alert), "{alert:?}");
