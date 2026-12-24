@@ -703,6 +703,43 @@ async fn test_peers_senders_of_stored_messages_are_asked_again_in_turn() {
     }
 }
 
+/// A read asked for before the app was closed may bring a document older than a message met
+/// since the load, so it drops nothing, and its sender is still to be asked once, also when it
+/// failed. The next read does judge it.
+#[tokio::test]
+async fn test_peers_read_of_an_earlier_load_drops_nothing() {
+    for failed in [false, true] {
+        let w = World::new();
+        let mut app = w.join("wallet").await;
+        let me = app.app_id();
+        let carol = Sender::new(&w, "carol");
+        app.know(&carol.pubky()).await;
+        w.clock.advance_ms(DOC_CACHE_MS);
+        let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
+        w.homeserver.set_down(failed);
+        let older = lookup.ask().await;
+        w.homeserver.set_down(false);
+        drop(app);
+        let mut app = App::load(w.env(), w.protocol.clone(), World::config(), me)
+            .await
+            .unwrap();
+        w.clock.advance_ms(1_000);
+        let renewed = carol.renewed(&w);
+        carol.publish(&w, &[&renewed]);
+        let seq = carol.note_under(&w, &renewed, me);
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(held(&report.events), [seq]);
+        let _held = app.take_recipient(older).await.unwrap();
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(held(&report.events), [seq], "{:?}", report.events);
+        assert_eq!(report.senders_awaited, 1);
+        assert!(app.awaits_first_answers(), "failed {failed}");
+        drive(&mut app).await;
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+    }
+}
+
 /// Once the messages of senders who never answered are gone, evicted by the bounds of saved
 /// inputs or forgotten by the host, nothing is kept of those senders.
 #[tokio::test]

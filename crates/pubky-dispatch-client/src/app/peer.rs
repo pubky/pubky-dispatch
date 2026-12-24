@@ -102,10 +102,12 @@ pub(super) struct IdentityRead {
 }
 
 /// The place of a read of a counterparty's `identity.json` among all of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct ReadBegan {
     /// Its number, one higher for each read ([`PeerRequests::reads`]).
     pub(super) number: u64,
+    /// The app value that asked, whose number it is.
+    pub(super) load: Weak<()>,
     /// When it began, app clock: how old its copy is.
     pub(super) at_ms: u64,
 }
@@ -149,6 +151,8 @@ pub(super) struct PeerRequests {
     met: BTreeMap<u64, u64>,
     /// The last read of each counterparty's `identity.json` made, while somebody holds it.
     open: HashMap<[u8; 32], WeakShared<BoxFuture<'static, IdentityRead>>>,
+    /// Marks the reads this app value asked for.
+    pub(super) load: Arc<()>,
     /// How each counterparty's last read ended, for as long as its copy counts, or a sender
     /// asked in vain is awaited.
     ended: HashMap<[u8; 32], EndedRead>,
@@ -201,7 +205,6 @@ pub(super) enum ReadEnd {
     Taken,
 }
 
-#[derive(Clone, Copy)]
 struct EndedRead {
     began: ReadBegan,
     end: ReadEnd,
@@ -386,6 +389,12 @@ impl PeerRequests {
             .filter(|since| began.number > *since)
             .map(|_| began.at_ms)
             .or(last.and_then(|last| last.again_ms));
+        if let Some(sender) = &mut sender
+            && end != ReadEnd::Aged
+            && again.is_none_or(|since| began.number > since)
+        {
+            sender.due = false;
+        }
         if last.is_none_or(|last| last.began.number < began.number) {
             let ended = EndedRead {
                 began,
@@ -393,12 +402,6 @@ impl PeerRequests {
                 again_ms,
             };
             self.ended.insert(*pubky, ended);
-        }
-        if let Some(sender) = &mut sender
-            && end != ReadEnd::Aged
-            && again.is_none_or(|since| began.number > since)
-        {
-            sender.due = false;
         }
     }
 
@@ -576,6 +579,7 @@ impl App {
         }
         requests.reads += 1;
         let number = requests.reads;
+        let load = Arc::downgrade(&requests.load);
         let homeserver = Arc::clone(&self.env.homeserver);
         let clock = Arc::clone(&self.env.clock);
         let pubky = *pubky;
@@ -584,7 +588,11 @@ impl App {
             let read = identity::read_homeserver(homeserver.as_ref(), &pubky).await;
             IdentityRead {
                 pubky,
-                began: ReadBegan { number, at_ms },
+                began: ReadBegan {
+                    number,
+                    load,
+                    at_ms,
+                },
                 copy: read.ok().flatten(),
             }
         });
@@ -727,8 +735,13 @@ impl App {
     }
 
     /// [`PeerRequests::note_ended`]. The last of those a restored app waits for has the next
-    /// read come at once, also without an answer.
+    /// read come at once, also without an answer. The end of a read another app value asked for is
+    /// never noted: its number says nothing of what this one met, so it judges no entry, nor
+    /// does it stand for asking the sender once.
     pub(super) fn peer_read_ended(&mut self, pubky: &[u8; 32], began: ReadBegan, end: ReadEnd) {
+        if !self.asked_here(&began.load) {
+            return;
+        }
         let waited = self.peer_requests.asks_first();
         let now = self.now();
         let requests = &mut self.peer_requests;
