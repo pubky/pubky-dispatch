@@ -251,6 +251,10 @@ async fn test_moved_record_is_written_again_from_the_copy() {
         let key = phone.record_key(&target).unwrap();
         send_delete(&s, delete);
         learn(&s, &mut phone, &target, how).await;
+        if how == Learned::Feed {
+            // A listing after it doesn't take the delete's version away again.
+            phone.list_collection(&target.collection).await.unwrap();
+        }
         let next = value(&["original", "next"]);
         // A listing doesn't tell a delete the service keeps from one it forgot. The app takes it
         // for forgotten, and the conflict shows it the delete.

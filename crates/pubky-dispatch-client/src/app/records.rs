@@ -5384,11 +5384,15 @@ impl App {
             self.check_absent(&held, at.generation).await?;
             // One whose read scope the certificate no longer holds is left out of a listing
             // too (Dispatch wire 7.4.9): that says nothing of it.
+            // Of a copy kept already it says nothing new either: a listing leaves a deleted
+            // record out whether the service still has the delete or not, and the app may know
+            // the version that its next write goes over.
             let moved = held.live()
                 && self.protocols.has_history(&held.collection, &held.policy)
-                && self.state.cert.holds_scope(&held.policy.read_scope);
+                && self.state.cert.holds_scope(&held.policy.read_scope)
+                && !held.kept_over_delete(&self.protocols);
             if (from == MissingFrom::Key || moved) && (!held.gone || held.observed != at) {
-                if moved && !held.kept_over_delete(&self.protocols) {
+                if moved {
                     self.events.push(AppEvent::RecordChanged { key: *key });
                 }
                 held.reconcile_base(at, None);
