@@ -694,3 +694,47 @@ async fn test_moved_record_older_than_a_delete_at_the_new_service_is_a_rollback(
         "{read:?}"
     );
 }
+
+/// A moved record is no member of its collection any more, and leaves nothing uncertain.
+#[tokio::test]
+async fn test_moved_record_is_not_in_the_current_collection() {
+    for how in [
+        Learned::Read,
+        Learned::Feed,
+        Learned::Listing,
+        Learned::Forgotten,
+    ] {
+        let (s, mut creator, mut phone, target, delete) = Box::pin(moving_record()).await;
+        let other = s.target("other");
+        let stays = value(&["stays"]);
+        creator.put_record(&other, &stays, vec![]).await.unwrap();
+        let mut report = phone.receive(None).await.unwrap();
+        let there = phone
+            .current_collection(&items(), &report)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(there.live.len(), 2);
+        send_delete(&s, delete);
+        if how == Learned::Feed {
+            report = phone.receive(None).await.unwrap();
+        } else {
+            learn(&s, &mut phone, &target, how).await;
+        }
+        let key = phone.record_key(&other).unwrap();
+        // The feed brings the delete after another way did, too.
+        for later in [false, true] {
+            if later {
+                report = phone.receive(None).await.unwrap();
+            }
+            let current = phone
+                .current_collection(&items(), &report)
+                .await
+                .unwrap()
+                .unwrap();
+            let live: Vec<_> = current.live.iter().map(|record| record.key).collect();
+            assert_eq!(live, [key], "{how:?} {later}");
+            assert!(current.uncertain_keys.is_empty(), "{how:?} {later}");
+        }
+    }
+}

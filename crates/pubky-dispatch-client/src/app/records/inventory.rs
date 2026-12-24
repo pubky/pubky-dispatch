@@ -48,6 +48,18 @@ pub(super) struct ListedMember {
     pub(super) member: Member,
 }
 
+impl Member {
+    /// What reading the write `shown` says of its record. A delete the app keeps its copy over
+    /// takes the record out of the collection.
+    fn read(shown: ApplicationRef, read: WriteRead) -> Self {
+        match read {
+            WriteRead::Taken | WriteRead::Equal => Self::Shown(shown),
+            WriteRead::KeptCopy => Self::Absent,
+            _ => Self::Uncertain,
+        }
+    }
+}
+
 impl ListedMember {
     pub(super) fn new(
         view: &SharedRecordView,
@@ -55,11 +67,8 @@ impl ListedMember {
         read: WriteRead,
         covers: bool,
     ) -> Self {
-        let member = if covers
-            && view.collection == *id
-            && matches!(read, WriteRead::Taken | WriteRead::Equal)
-        {
-            Member::Shown(view.revision)
+        let member = if covers && view.collection == *id {
+            Member::read(view.revision, read)
         } else {
             Member::Uncertain
         };
@@ -157,15 +166,12 @@ impl App {
             return Ok(());
         }
         let at = position(envelope.generation, envelope.seq);
-        let member = if matches!(read, WriteRead::Taken | WriteRead::Equal) {
-            Member::Shown(ApplicationRef {
-                generation: at.generation,
-                seq: at.seq,
-                item_hash: envelope.item_hash,
-            })
-        } else {
-            Member::Uncertain
+        let shown = ApplicationRef {
+            generation: at.generation,
+            seq: at.seq,
+            item_hash: envelope.item_hash,
         };
+        let member = Member::read(shown, read);
         self.observe_member(&put.collection, &put.key, at, member, tx)
             .await
     }
@@ -298,6 +304,10 @@ impl App {
                     && held.base_write().1 == revision
                 {
                     let record = held.shared(&key, self.is_divergent(&key).await?, &self.protocols);
+                    // The app found it gone after this write, and keeps the copy only.
+                    if record.deleted {
+                        continue;
+                    }
                     if record.authenticated
                         && !record.doubtful
                         && !record.flagged
