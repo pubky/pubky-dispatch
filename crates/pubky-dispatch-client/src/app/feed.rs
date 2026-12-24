@@ -1656,8 +1656,10 @@ impl App {
             service_key: page.service_key,
             read_at_ms: page.server_time_ms,
         };
+        let since_ms = self.now();
+        self.peer_requests.entry_met(&entry.sender, since_ms);
         let held = HeldEntry {
-            since_ms: self.now(),
+            since_ms,
             receipt,
             accepted_at_ms: entry.accepted_at,
             sender: entry.sender,

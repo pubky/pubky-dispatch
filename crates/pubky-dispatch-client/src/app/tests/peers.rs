@@ -375,7 +375,8 @@ async fn test_peers_removed_app_is_not_accepted_on_an_aged_copy() {
 }
 
 /// A request that began before a message was first held doesn't drop it, though its answer
-/// comes after: the sender is asked again a minute later, and that answer does.
+/// comes after: the sender is asked once more, and that answer does. The next message under a
+/// certificate their document doesn't list has them asked again a minute later.
 #[tokio::test]
 async fn test_peers_answer_older_than_the_message_drops_nothing() {
     let s = Setup::new(false);
@@ -393,13 +394,38 @@ async fn test_peers_answer_older_than_the_message_drops_nothing() {
     let _ = app.take_recipient(answer).await.unwrap();
     let report = app.receive(None).await.unwrap();
     assert_eq!(held(&report.events), [seq], "{:?}", report.events);
-    assert_eq!(report.senders_awaited, 0, "asked less than a minute ago");
-    s.w.clock.advance_ms(SENDER_REREAD_MS);
-    let report = app.receive(None).await.unwrap();
     assert_eq!(report.senders_awaited, 1);
     drive(&mut app).await;
     let report = app.receive(None).await.unwrap();
     assert!(dropped(&report.events, seq), "{:?}", report.events);
+    s.w.clock.advance_ms(1_000);
+    let seq = carol.note_under(&s.w, &renewed, app.app_id());
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(held(&report.events), [seq], "{:?}", report.events);
+    assert_eq!(report.senders_awaited, 0, "asked less than a minute ago");
+    s.w.clock.advance_ms(SENDER_REREAD_MS);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(report.senders_awaited, 1);
+}
+
+/// A contact read a moment ago renews their app and writes: they are asked at once, however
+/// lately they were, and the next read takes the message.
+#[tokio::test]
+async fn test_peers_renewal_right_after_a_look_up() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Sender::new(&s.w, "carol");
+    s.w.clock.advance_ms(1_000);
+    app.know(&carol.pubky()).await;
+    let renewed = carol.renewed(&s.w);
+    carol.publish(&s.w, &[&renewed]);
+    let seq = carol.note_under(&s.w, &renewed, app.app_id());
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(held(&report.events), [seq], "{:?}", report.events);
+    assert_eq!(report.senders_awaited, 1);
+    drive(&mut app).await;
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq], "{:?}", report.events);
 }
 
 /// An answer with an older document, taken after a newer one, takes nothing back.
@@ -711,6 +737,26 @@ async fn test_peers_page_is_judged_again_once_without_a_request() {
     assert!(report.coverage.is_some_and(|now| !Arc::ptr_eq(&now, &read)));
 }
 
+/// A page counts for one read: a second sender's document has the next one ask the feed, also
+/// where the cursor stayed.
+#[tokio::test]
+async fn test_peers_page_counts_for_one_read() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| Sender::new(&s.w, name));
+    let seqs = [&dave, &carol].map(|sender| sender.note(&s.w, app.app_id()));
+    app.receive(None).await.unwrap();
+    let asked = feed_requests(&s);
+    for (sender, seq, requests) in [(&carol, seqs[1], 0), (&dave, seqs[0], 1)] {
+        let (work, ask) = ask_of(&mut app, sender).await;
+        let answer = ask.ask().await;
+        take(&mut app, &work, answer).await;
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [seq]);
+        assert_eq!(feed_requests(&s), asked + requests);
+    }
+}
+
 /// The message comes all the same, by a request for the feed, when the page no longer counts:
 /// another read came between, a write of the app's moved the feed's head, the app was loaded
 /// anew, or the page's service time no longer counts as fresh.
@@ -750,6 +796,7 @@ async fn test_peers_page_is_dropped_once_something_changed() {
         let report = app.receive(None).await.unwrap();
         assert_eq!(received(&report.events), [seq], "{case}");
         // The read between kept its own page.
+        assert_eq!(report.page_kept, case == "read", "{case}");
         let requests = usize::from(case != "read");
         assert_eq!(feed_requests(&s), asked + requests, "{case}");
     }
@@ -758,13 +805,18 @@ async fn test_peers_page_is_dropped_once_something_changed() {
 /// An alarm ends the page, also one that the user resolved since.
 #[tokio::test]
 async fn test_peers_page_is_dropped_by_an_alarm() {
-    let s = Setup::new(false);
-    let (mut app, ..) = answered(&s, Arc::new(MemoryStore::new())).await;
-    let reason = "test".to_owned();
-    app.raise(Alarm::Rollback { reason }).await;
-    app.state.alarm = None;
-    app.reads_begun += 1;
-    assert!(app.take_page().is_none());
+    for alarm in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, ..) = answered(&s, Arc::new(MemoryStore::new())).await;
+        if alarm {
+            let reason = "test".to_owned();
+            app.raise(Alarm::Rollback { reason }).await;
+            app.state.alarm = None;
+        }
+        app.peer_requests.read_begins(None);
+        app.reads_begun += 1;
+        assert_eq!(app.take_page().is_none(), alarm);
+    }
 }
 
 /// The service no longer shows the message it showed before, but that it is missed: the app

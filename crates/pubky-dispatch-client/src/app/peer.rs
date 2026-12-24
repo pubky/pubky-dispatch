@@ -168,6 +168,9 @@ struct KeptPage {
 struct EndedRead {
     began_ms: u64,
     answered: bool,
+    /// When the last read that also looked for a certificate the fresh copy didn't list
+    /// began.
+    again_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -219,6 +222,14 @@ impl WaitEnd {
 }
 
 impl PeerRequests {
+    /// An entry of `pubky` is met for the first time at `now`: a read that ended by then began
+    /// before it, also one of the same millisecond.
+    pub(super) fn entry_met(&mut self, pubky: &[u8; 32], now: u64) {
+        if let Some(read) = self.ended.get_mut(pubky) {
+            read.began_ms = read.began_ms.min(now.saturating_sub(1));
+        }
+    }
+
     /// Whether a read of `pubky`'s document begun from `since_ms` to `now` was answered: one
     /// begun later was timed before the device clock was set back, and tells nothing. The
     /// answer may be a copy older than the one held, which then stays the newest there is.
@@ -312,10 +323,18 @@ impl PeerRequests {
                 || (!read.answered && awaited.contains_key(pubky))
         });
         let newer = self.ended.get(&read.pubky);
+        let again = awaited
+            .get(&read.pubky)
+            .and_then(|sender| sender.begun_since_ms);
+        let again_ms = again
+            .filter(|since| *since <= read.began_ms)
+            .map(|_| read.began_ms)
+            .or(newer.and_then(|newer| newer.again_ms));
         if newer.is_none_or(|newer| newer.began_ms <= read.began_ms) {
             let ended = EndedRead {
                 began_ms: read.began_ms,
                 answered: read.copy.is_some(),
+                again_ms,
             };
             self.ended.insert(read.pubky, ended);
         }
@@ -634,7 +653,8 @@ impl App {
         }
         let now = self.now();
         let lately = |read: &EndedRead| {
-            now.checked_sub(read.began_ms)
+            read.again_ms
+                .and_then(|began| now.checked_sub(began))
                 .is_some_and(|age| age < SENDER_REREAD_MS)
         };
         let due = if unlisted {
