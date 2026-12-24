@@ -397,7 +397,7 @@ impl App {
             LaneAnswer::Nothing => return Ok(None),
             LaneAnswer::Identity(answer) => {
                 let read = SourceReads {
-                    homeserver_ms: Some(answer.read.began_ms),
+                    homeserver_ms: Some(answer.read.began.at_ms),
                     dispatch_ms: None,
                 };
                 if let Some(open) = self.lanes.entry(lane) {

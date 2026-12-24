@@ -6428,7 +6428,7 @@ async fn test_submit_batch_local_writes_over_the_bound_are_refused_unkept() {
 }
 
 /// An own app of alice's, `name`, holding `permissions`, joined on its own store.
-async fn join_holding(w: &World, name: &str, permissions: &[Permission]) -> App {
+pub(super) async fn join_holding(w: &World, name: &str, permissions: &[Permission]) -> App {
     let request = w
         .signer
         .approve(
@@ -6573,7 +6573,7 @@ async fn test_scripted_feed_visibility_follows_a_listed_renewal() {
 }
 
 /// The deny list changes `protocol` was handed, as (pubky, added) pairs.
-fn denies(protocol: &SampleProtocol) -> Vec<([u8; 32], bool)> {
+pub(super) fn denies(protocol: &SampleProtocol) -> Vec<([u8; 32], bool)> {
     protocol
         .denies
         .lock()
@@ -7039,7 +7039,7 @@ impl Protocol for KindsProtocol {
 }
 
 /// A manager with `lists.manage` and a protocol of its own.
-async fn manager_of(w: &World) -> App {
+pub(super) async fn manager_of(w: &World) -> App {
     join_with(
         w,
         "manager",
@@ -8101,9 +8101,9 @@ async fn assert_reads_go_on(
         .await
         .unwrap();
         let later = w.note(me, "later").0;
-        app.receive(None).await.unwrap();
-        app.receive(None).await.unwrap();
-        let report = app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         let log = protocol.log.lock().unwrap().clone();
         assert!(!report.stopped, "load {load}: {report:?}, log {log:?}");
         assert!(
@@ -8144,7 +8144,8 @@ async fn away_past_a_held_entry(store: Arc<MemoryStore>) -> AwayPastAHeldEntry {
     let held = w.note(reader.app_id(), "held").0;
     manager.deny(&[7; 32]).await.unwrap();
     let change = w.dispatch.seq();
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
+    assert_eq!(*kinds.retries.lock().unwrap(), 0, "held by the protocol");
     assert!(reader.cursor().seq < held, "the entry isn't held");
     assert!(kinds.log.lock().unwrap().contains(&("deny", change)));
     let denied = deny_after_a_long_time_away(&w, &mut manager).await;
@@ -8195,7 +8196,7 @@ async fn test_deny_list_gap_past_a_held_entry_resumes_after_a_crash_at_each_comm
         )
         .await?;
         for _ in 0..3 {
-            app.receive(None).await?;
+            app.receive_known(None).await?;
         }
         Ok(())
     }
