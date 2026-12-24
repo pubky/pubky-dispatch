@@ -375,7 +375,7 @@ impl<'a> RestoreContext<'a> {
                 local.ns,
                 self.cert,
                 self.naming,
-                local.name,
+                (local.name, previous.protocols),
                 members,
             )
         })
@@ -624,7 +624,7 @@ impl<'a> ReceiveContext<'a> {
         let divergent = self
             .app_get(&super::uploaded::divergent_key(key))?
             .is_some();
-        Ok(Some(held.shared(key, divergent)))
+        Ok(Some(held.shared(key, divergent, self.protocols)))
     }
 
     /// The protocol's mark of what the app has seen in record `key`, its high water.
@@ -882,11 +882,8 @@ impl<'a> ReceiveContext<'a> {
     ) -> Result<[u8; 32], AppError> {
         self.room()?;
         super::records::refuse_foreign_collection(self.protocols, self.name, member)?;
-        if value.is_none() && self.protocols.delete_forbidden(&member.name) {
-            return Err(Refusal::Usage(
-                "protocol forbids deleting records in this collection".into(),
-            )
-            .into());
+        if value.is_none() {
+            self.protocols.check_delete(member)?;
         }
         super::records::refuse_non_json(value)?;
         if let Some(value) = value {

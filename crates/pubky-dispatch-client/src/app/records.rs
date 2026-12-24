@@ -582,6 +582,12 @@ pub struct SharedRecord {
     /// write's version (Dispatch spec 8.2). A protocol that pauses a record over a write it
     /// can't trust sees the pause here; it lasts until a write the app takes replaces it.
     pub not_taken: bool,
+    /// The Dispatch holds no such record now, and [`Self::content`] is the app's last copy: the
+    /// record belongs to a history ([`super::Protocol::history_of`]), so its delete, or its
+    /// absence from an answer that covers what the app has seen of it, leaves the copy until
+    /// a history file shows everything in it (Dispatch spec 8.2). Nobody is named. The next
+    /// write builds on the delete, or creates the record where the service forgot that.
+    pub deleted: bool,
     /// The next write builds on a different signed operation at [`Self::version`] than the
     /// one that supplied [`Self::content`]. Two uploads after a provider loss can share a
     /// record version (Dispatch spec 8.2, 12.6).
@@ -804,12 +810,13 @@ impl HeldRecord {
             || self.follow.is_some()
     }
 
-    fn live_permanent(&self) -> bool {
-        self.live_in.is_some() && self.content != RecordContent::Deleted
+    /// Whether the app holds a copy of the record, not its delete.
+    fn live(&self) -> bool {
+        self.content != RecordContent::Deleted
     }
 
-    fn check_index(&self, collection: &str, live_permanent: bool) -> Result<(), AppError> {
-        if self.collection != collection || self.live_permanent() != live_permanent {
+    fn check_index(&self, collection: &str, live: bool) -> Result<(), AppError> {
+        if self.collection != collection || self.live() != live {
             return Err(store_corrupt());
         }
         Ok(())
@@ -996,8 +1003,21 @@ impl HeldRecord {
         }
     }
 
-    pub(crate) fn shared(&self, key: &[u8; 32], divergent: bool) -> SharedRecord {
+    /// Whether the app keeps this copy though the Dispatch shows the record deleted, or holds
+    /// nothing at its key (Dispatch spec 8.2).
+    fn kept_over_delete(&self, protocols: &super::ProtocolSet) -> bool {
+        let deleted = self.gone || self.follow.as_ref().is_some_and(|f| f.deleted && !f.named);
+        deleted && self.live() && protocols.has_history(&self.collection, &self.policy)
+    }
+
+    pub(crate) fn shared(
+        &self,
+        key: &[u8; 32],
+        divergent: bool,
+        protocols: &super::ProtocolSet,
+    ) -> SharedRecord {
         let (base_version, base_application, _) = self.base_write();
+        let deleted = self.kept_over_delete(protocols);
         SharedRecord {
             key: *key,
             collection: self.collection.clone(),
@@ -1019,7 +1039,8 @@ impl HeldRecord {
             doubtful: self.doubtful,
             flagged: self.follow.as_ref().is_some_and(|f| f.named)
                 || self.content == RecordContent::Unreadable(Unopened::Refused),
-            not_taken: self.follow.as_ref().is_some_and(|f| !f.named),
+            not_taken: !deleted && self.follow.as_ref().is_some_and(|f| !f.named),
+            deleted,
             different_write_at_held_version: !self.gone
                 && base_version == self.version
                 && base_application.item_hash != self.item_hash,
@@ -1052,6 +1073,13 @@ pub(crate) struct Evidence<'a> {
     /// What the answer showing the write is current at.
     pub(crate) current_at: CurrentAt,
     observation: ObservationSource,
+}
+
+impl Evidence<'_> {
+    /// Whether it is this app's own write, settled by the answer to its batch.
+    fn settles_own(&self) -> bool {
+        self.stub.is_none() && matches!(self.observation, ObservationSource::Applied)
+    }
 }
 
 /// What an answer showing a write is current at (Dispatch spec 10.3): what an older write
@@ -1363,6 +1391,9 @@ enum Refused {
     /// back what it trusts, as over a flagged write (Dispatch spec 8.2). `version` is the one
     /// step 6 checked: a proof's when one gives it, else the view's.
     Unnamed(RefusedVersion),
+    /// A delete of a record that belongs to a history: the app keeps its copy, names nobody
+    /// and follows the delete's version (Dispatch spec 8.2).
+    KeptCopy(RefusedVersion),
     /// A write without a record view, that no certificate the app holds authorizes, while
     /// the newest own `identity.json` names a certificate of the writer in force at its
     /// time that the app doesn't hold: the record's view decides (Dispatch wire 6.2
@@ -1427,6 +1458,8 @@ pub(crate) enum WriteRead {
     /// Refused: a failed check, a regression the protocol found, or a write the app doesn't
     /// take.
     Refused,
+    /// A delete over which the app keeps its copy ([`SharedRecord::deleted`]).
+    KeptCopy,
     /// Not judged: the protocol of its collection isn't told through everything before
     /// the write yet ([`App::may_tell`]); nothing was written for it.
     Waits,
@@ -1492,7 +1525,9 @@ pub enum RecordRead {
 #[non_exhaustive]
 pub enum KeptReason {
     /// The current service holds no record at the key, or forgot it. Its signed hosted
-    /// `404` covers the app's observations at the key, within its current read scope.
+    /// `404` covers the app's observations at the key, within its current read scope. Or it
+    /// shows the delete of a record over which the app keeps its copy
+    /// ([`SharedRecord::deleted`]).
     NotFound,
     /// The Dispatch's write was refused: a failed check, or one that goes back on what the
     /// app has seen ([`super::AppEvent::WriteFlagged`]).
@@ -1647,8 +1682,8 @@ impl App {
     ) -> Result<(), AppError> {
         tx.put(&record_key_of(key), held)?;
         let index = collection_prefix(&self.collection_id(&held.collection));
-        tx.put(&format!("{index}{}", b64(key)), &held.live_permanent())?;
-        if held.needs_care() {
+        tx.put(&format!("{index}{}", b64(key)), &held.live())?;
+        if held.needs_care() || held.kept_over_delete(&self.protocols) {
             self.set_care(key, &held.collection, true, tx).await?;
         }
         Ok(())
@@ -1739,7 +1774,11 @@ impl App {
         let Some(held) = self.held_for(key, natural).await? else {
             return Ok(None);
         };
-        Ok(Some(held.shared(key, self.is_divergent(key).await?)))
+        Ok(Some(held.shared(
+            key,
+            self.is_divergent(key).await?,
+            &self.protocols,
+        )))
     }
 
     /// Every record the app holds of `collection`, without reading the Dispatch.
@@ -1755,15 +1794,15 @@ impl App {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        for (rest, live_permanent) in rows {
+        for (rest, live) in rows {
             let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
             let held = reader
                 .get::<HeldRecord>(&record_key_of(&key))
                 .await?
                 .ok_or_else(store_corrupt)?;
-            held.check_index(collection, live_permanent)?;
+            held.check_index(collection, live)?;
             if let Some(held) = self.check_held(&key, Some(held), None)? {
-                out.push(held.shared(&key, self.is_divergent(&key).await?));
+                out.push(held.shared(&key, self.is_divergent(&key).await?, &self.protocols));
             }
         }
         Ok(out)
@@ -1778,6 +1817,7 @@ impl App {
     /// - when its next write builds on another write than the one held
     ///   ([`SharedRecord::flagged`], [`SharedRecord::not_taken`],
     ///   [`SharedRecord::different_write_at_held_version`]);
+    /// - when it is a copy kept over a delete ([`SharedRecord::deleted`]);
     /// - when its latest view shows divergent uploads ([`SharedRecord::divergent`]).
     ///
     /// It leaves the list in the commit that observes it with none of these left, or, for a
@@ -1811,7 +1851,7 @@ impl App {
                 .filter(|held| held.collection == collection)
                 .ok_or_else(store_corrupt)?;
             if let Some(held) = self.check_held(&key, Some(held), None)? {
-                out.push(held.shared(&key, self.is_divergent(&key).await?));
+                out.push(held.shared(&key, self.is_divergent(&key).await?, &self.protocols));
             }
         }
         Ok(out)
@@ -2100,6 +2140,13 @@ impl App {
                     }
                     KeptReason::Refused
                 }
+                Ok((Fetched::Read(WriteRead::KeptCopy), read)) => {
+                    absent_at = read.map(|(_, _, head)| head);
+                    match absent_at {
+                        Some(_) => KeptReason::NotFound,
+                        None => KeptReason::Inconclusive,
+                    }
+                }
                 Ok((Fetched::Read(WriteRead::Older(write)), _)) => KeptReason::Older(write),
                 Ok((Fetched::Read(WriteRead::Overtaken(write, current_at)), _)) => {
                     KeptReason::Overtaken { write, current_at }
@@ -2175,7 +2222,7 @@ impl App {
         if held.gone || held.follow.is_some() || held.applied != application {
             return Ok(None);
         }
-        let record = held.shared(&key, self.is_divergent(&key).await?);
+        let record = held.shared(&key, self.is_divergent(&key).await?, &self.protocols);
         Ok(Some(RecordApplication {
             record,
             installed_version,
@@ -3429,6 +3476,7 @@ impl App {
             ))
             .await?;
         }
+        let mut read = WriteRead::Refused;
         let refused = match outcome {
             Ok(accepted) => {
                 let key = accepted.key;
@@ -3501,6 +3549,10 @@ impl App {
                 checked
             }
             Err(Refused::Unnamed(checked)) => Some(checked),
+            Err(Refused::KeptCopy(checked)) => {
+                read = WriteRead::KeptCopy;
+                Some(checked)
+            }
             Err(Refused::Ignored | Refused::Unheld(_)) => None,
         };
         match refused {
@@ -3514,7 +3566,7 @@ impl App {
             }
             None => {}
         }
-        Ok(WriteRead::Refused)
+        Ok(read)
     }
 
     /// Withdraw only the matching content when its authenticated date disqualifies
@@ -3677,7 +3729,13 @@ impl App {
             }
             write = followed;
         } else if current.is_some() && placement.selects_base && placement.base != Order::Equal {
-            if !write.named {
+            if write.deleted
+                && !write.named
+                && held.live()
+                && self.protocols.has_history(&held.collection, &held.policy)
+            {
+                self.events.push(AppEvent::RecordChanged { key: *key });
+            } else if !write.named {
                 self.events.push(AppEvent::WriteNotTaken { key: *key });
             }
         } else {
@@ -4040,11 +4098,14 @@ impl App {
         if unheld && evidence.cert.is_none() && time.is_some() {
             return Ok(Err(Refused::Unheld(collection)));
         }
-        let delete_forbidden = put.value_sealed.looks_like_delete()
-            && self.protocols.delete_forbidden(&collection.name);
-        // On a delete-forbidden collection, a proved delete by a writer whose certificates in
-        // force do not grant the write and delete scopes the policy requires (when the reader
-        // holds all such certificates) is service misbehaviour (Dispatch spec 10.3).
+        let is_delete = put.value_sealed.looks_like_delete();
+        let has_history = self.protocols.has_history(&collection.name, &put.policy);
+        let delete_forbidden =
+            is_delete && !has_history && self.protocols.delete_forbidden(&collection.name);
+        // On a delete-forbidden collection, or one whose records belong to a history, a proved
+        // delete by a writer whose certificates in force do not grant the write and delete
+        // scopes the policy requires (when the reader holds all such certificates) is service
+        // misbehaviour (Dispatch spec 10.3).
         // Keep a removed writer's legitimate pre-removal delete (which may fail standing only
         // due to a backdated `distrust_from`) and a newer certificate not yet in the held
         // `identity.json` out of this alarm.
@@ -4066,7 +4127,7 @@ impl App {
                 Standing::Listed | Standing::RenewedOpen | Standing::RenewedClosed { .. } => false,
             }
         };
-        if delete_forbidden
+        if (delete_forbidden || (is_delete && has_history))
             && !unheld
             && proven.is_some()
             && !uniform_own
@@ -4146,6 +4207,18 @@ impl App {
             return invalid(
                 "Dispatch spec 10.3: protocol forbids deleting records in this collection",
             );
+        }
+        // The delete of a record that belongs to a history leaves the app its copy, which goes
+        // once a history file shows everything in it. An own delete the app settles was made
+        // on such a file (Dispatch spec 8.2, 10.4).
+        if is_delete
+            && has_history
+            && !evidence.settles_own()
+            && held.as_ref().is_some_and(HeldRecord::live)
+        {
+            return Ok(Err(checked.map_or(Refused::Ignored, |checked| {
+                Refused::KeptCopy(RefusedVersion::follow(checked, false))
+            })));
         }
         // Step 7: the content.
         let content = match put
@@ -4875,6 +4948,10 @@ impl App {
             // spec 3.1). An owner can qualify its mark against this key on either
             // device. The ordinary regression report names only another app.
             let own = settling_own || accepted.writer == self.state.meta.app_id;
+            // A delete the app holds no copy under: its record belongs to a history, so the
+            // delete goes back on nothing and nothing waits for a repair (Dispatch spec 8.2).
+            let moved = accepted.content == RecordContent::Deleted
+                && self.protocols.has_history(&accepted.collection.name, &accepted.collection.policy);
             // Every write of another app the app would take is checked, the first of a
             // record included, against nothing seen yet (Dispatch spec 8.2).
             let (marked_value, regression, name_writer) = match qualified {
@@ -4882,11 +4959,11 @@ impl App {
                 Some(Ok(mark)) if mark.len() > MAX_SEEN_MARK_BYTES => (None, Some("the qualified record mark exceeds the client limit".to_owned()), false),
                 Some(Ok(mark)) => (Some(mark), None, false),
                 Some(Err(reason)) => (None, Some(reason), !own),
-                None => (None, (!own).then(|| self.protocols.record_regression(
+                None => (None, (!own && !moved).then(|| self.protocols.record_regression(
                     &accepted.collection.name, prior_mark, new_value, WriteBase { repair, ..base.clone() },
                 )).flatten(), true),
             };
-            if !own && accepted.content == RecordContent::Deleted
+            if !own && !moved && accepted.content == RecordContent::Deleted
                 && let Some(owner) = self.protocols.of_collection(&accepted.collection.name) {
                 let predecessor = held.as_ref().filter(|h| h.authenticated
                     && h.policy == accepted.collection.policy && h.content.value().is_some())
@@ -5126,8 +5203,8 @@ impl App {
         let divergent = source.divergent(current, prior_divergence, newer);
         // A delete makes no call: it has no value to observe.
         if record.content.value().is_some() {
-            let accepted = record.shared(key, divergent);
-            let before = previous.map(|held| held.shared(key, prior_divergence));
+            let accepted = record.shared(key, divergent, &self.protocols);
+            let before = previous.map(|held| held.shared(key, prior_divergence, &self.protocols));
             let input = super::RecordObservation {
                 record: &accepted,
                 previous: before.as_ref(),
@@ -5264,7 +5341,15 @@ impl App {
             can_report_absence && held.as_ref().is_none_or(|h| self.covers_record_base(h, at));
         if let Some(mut held) = held.filter(|_| current) {
             self.check_absent(&held, at.generation).await?;
-            if from == MissingFrom::Key && (!held.gone || held.observed != at) {
+            // One whose read scope the certificate no longer holds is left out of a listing
+            // too (Dispatch wire 7.4.9): that says nothing of it.
+            let moved = held.live()
+                && self.protocols.has_history(&held.collection, &held.policy)
+                && self.state.cert.holds_scope(&held.policy.read_scope);
+            if (from == MissingFrom::Key || moved) && (!held.gone || held.observed != at) {
+                if moved && !held.kept_over_delete(&self.protocols) {
+                    self.events.push(AppEvent::RecordChanged { key: *key });
+                }
                 held.reconcile_base(at, None);
                 self.put_held(tx, key, &held).await?;
             }
@@ -5302,8 +5387,8 @@ impl App {
     /// listing page covered, after `after` and through `last` (to the end for `None`), and
     /// that the page didn't list.
     ///
-    /// Check the collection's records the index (`recc/`) says are held live at a permanent
-    /// policy. Deleted keys are normally absent from these pages (Dispatch wire 7.4.9).
+    /// Check the collection's records the index (`recc/`) says are held live. Deleted keys are
+    /// normally absent from these pages (Dispatch wire 7.4.9).
     async fn note_unlisted(
         &mut self,
         collection: &str,
@@ -5319,8 +5404,8 @@ impl App {
             .reader()
             .scan_after::<bool>(&index, after.as_deref(), last.as_deref())
             .await?;
-        for (rest, live_permanent) in rows {
-            if !live_permanent {
+        for (rest, live) in rows {
+            if !live {
                 continue;
             }
             let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
@@ -5423,6 +5508,7 @@ impl App {
                 }
                 | Refused::Ignored
                 | Refused::Unnamed(_)
+                | Refused::KeptCopy(_)
                 | Refused::Unheld(_),
             ) => WriteRead::Refused,
         };
@@ -5506,11 +5592,8 @@ impl App {
     ) -> Result<(Vec<Condition>, OpKind), AppError> {
         self.refuse_when_stopped()?;
         self.may_write_own()?;
-        if value.is_none() && self.protocols.delete_forbidden(&collection.name) {
-            return Err(Refusal::Usage(
-                "protocol forbids deleting records in this collection".into(),
-            )
-            .into());
+        if value.is_none() {
+            self.protocols.check_delete(collection)?;
         }
         refuse_non_json(value)?;
         let epoch = self.state.own_doc.data_epoch();
@@ -5634,7 +5717,9 @@ impl App {
     /// record built on another delete than the one the call started from, or a delete where
     /// it started from a value or from nothing, it returns the `409 conflict` it last met
     /// instead of calling `change` with `None`, and the caller decides again from what the
-    /// app now holds (Dispatch spec 10.3).
+    /// app now holds (Dispatch spec 10.3). So it does when a try finds that the app now keeps
+    /// its copy over a delete ([`SharedRecord::deleted`]); called on such a copy, it hands
+    /// `change` the copy and writes the record again over the delete.
     ///
     /// The app makes at most four update tries. Each further try must begin within
     /// [`super::AppConfig::call_budget_ms`] (20 s by default). Across these tries the
@@ -5658,7 +5743,8 @@ impl App {
             let key = self.record_key(target)?;
             let budget = self.begin_budget();
             let mut last = None;
-            // The delete the record's next write built on at the first try, if any.
+            // The delete the record's next write built on at the first try, if any, and whether
+            // the app kept its copy over a delete then.
             let mut base = None;
             for attempt in 0..UPDATE_TRIES {
                 // A further try only within the call's time budget: past it the call returns
@@ -5668,8 +5754,11 @@ impl App {
                 }
                 let held = self.held_for(&key, Some(&target.natural_key)).await?;
                 let now = held.as_ref().and_then(HeldRecord::delete_base);
-                let from = *base.get_or_insert(now);
-                if now.is_some() && from != now {
+                let kept = held
+                    .as_ref()
+                    .is_some_and(|h| h.kept_over_delete(&self.protocols));
+                let from = *base.get_or_insert((now, kept));
+                if (now.is_some() && from.0 != now) || (kept && !from.1) {
                     return Err(last.unwrap_or_else(|| {
                         AppError::Dispatch(ClientError::Usage(
                             "the record was deleted since the call began".into(),

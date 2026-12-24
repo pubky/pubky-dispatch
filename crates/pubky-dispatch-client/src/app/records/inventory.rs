@@ -297,7 +297,7 @@ impl App {
                     && held.applied == revision
                     && held.base_write().1 == revision
                 {
-                    let record = held.shared(&key, self.is_divergent(&key).await?);
+                    let record = held.shared(&key, self.is_divergent(&key).await?, &self.protocols);
                     if record.authenticated
                         && !record.doubtful
                         && !record.flagged

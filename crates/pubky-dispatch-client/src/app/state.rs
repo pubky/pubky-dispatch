@@ -31,7 +31,7 @@ use crate::error::StoreError;
 use crate::store::{StoreHandle, Write, WriteBatch};
 
 /// The schema version of every value the app layer writes.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// The prefix of the protocol's own keys in the app's namespace.
 pub const PROTOCOL_PREFIX: &[u8] = b"p/";
@@ -1426,7 +1426,7 @@ mod tests {
             sent: 6,
         };
         let bytes = encode(&cursor).unwrap();
-        assert!(bytes.starts_with(b"{\"v\":4,\"d\":"));
+        assert!(bytes.starts_with(b"{\"v\":5,\"d\":"));
         assert_eq!(decode::<Cursor>(&bytes).unwrap(), cursor);
     }
 
