@@ -895,7 +895,7 @@ For example, `tasks` keeps one record per closed task in a collection `task_clos
 
 ### 10.4 History at the Homeserver
 
-The Dispatch coordinates what is in use. Records that are finished can move to the user's Homeserver: an app writes them into a sealed file there, lists the file in an index, and deletes them at the Dispatch. The service takes no part beyond the operations of Section 10.3.
+The Dispatch coordinates what is in use. Records that are finished can move to the user's Homeserver: an app writes them into a sealed file there, lists the file in an index, and deletes them at the Dispatch. The service takes no part beyond the operations of Section 10.3. Formats are in `spec/wire-format.md` Section 3.14.
 
 **What a protocol says.** A protocol may give collections of ordinary records a history. It then fixes:
 
@@ -904,6 +904,15 @@ The Dispatch coordinates what is in use. Records that are finished can move to t
 - which records are finished and since when, what an app may do with a copy kept over a delete (Section 8.2), and what it means for the protocol that a record isn't at the service.
 
 For example, `tasks` could keep one history for its closed tasks, with the history record in `task_history` and the folder `/priv/tasks/v1/history/`.
+
+**What there is:**
+
+- A **history file** holds the moved records with their keys and values.
+- An **index page** lists history files, each with a short prefix of every key in it.
+- The **index root** lists the pages.
+- The history record names the current root.
+
+Files, pages and roots are sealed under the read scope's key as record values are, named by the hash of their bytes, and never changed: other content is another file.
 
 ## 11. Delivery
 
