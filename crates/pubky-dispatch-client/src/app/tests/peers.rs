@@ -13,7 +13,7 @@ use pubky_dispatch_core::records::{AppCert, IdentityDoc, ListedApp};
 
 use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, received};
 use super::flows::{denies, join_holding, manager_of};
-use super::moves::has;
+use super::moves::{NEXT, has, next_key};
 use super::shared_flows::ItemsProtocol;
 use super::*;
 use crate::app::directory::CopySource;
@@ -1239,6 +1239,50 @@ async fn test_peers_answer_counts_on_after_a_read_that_did_not_get_there() {
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [seq], "{:?}", report.events);
     assert!(!app.awaits_first_answers());
+}
+
+/// A read that begins with the entries and doesn't get to the feed's end, on its budget or
+/// stopped by a frozen service, leaves the answer to the reads after it, until one gets there.
+#[tokio::test]
+async fn test_peers_answer_counts_until_a_read_gets_to_the_end() {
+    for stopped in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Sender::new(&s.w, "carol");
+        let seqs = [(); 3].map(|()| carol.note(&s.w, app.app_id()));
+        assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+        drive(&mut app).await;
+        let mut told = Vec::new();
+        if stopped {
+            // The service time of the page kept isn't fresh any more, so the read asks.
+            s.w.clock.advance_ms(FRESH_SERVICE_TIME_MS + 1);
+            app.know(&carol.pubky()).await;
+            let freeze = s.freeze();
+            let next = s.w.dispatch.import_into(next_key().to_bytes());
+            s.router.add_dispatch(NEXT, &next);
+            let report = app.receive(None).await.unwrap();
+            assert!(report.stopped && received(&report.events).is_empty());
+            assert!(app.awaits_first_answers(), "stopped");
+            assert_ne!(app.feed_wait(1).wait().await, Woken::Ready, "it pauses");
+            s.w.dispatch.unfreeze(&freeze).unwrap();
+        } else {
+            // The feed's head moved, so the page kept no longer counts and the read asks.
+            app.invite(&s.w.bob.public()).await.unwrap();
+            s.w.dispatch.lock().max_page_scan = Some(1);
+            app.config.call_budget_ms = 0;
+        }
+        for left in (0..10).rev() {
+            assert!(app.awaits_first_answers(), "{told:?}");
+            let report = app.receive(None).await.unwrap();
+            told.extend(received(&report.events));
+            if !report.more {
+                break;
+            }
+            assert!(left > 0, "the reads get to the end");
+        }
+        assert_eq!(told, seqs);
+        assert!(!app.awaits_first_answers() && !app.peer_requests.to_judge());
+    }
 }
 
 fn feed_requests(s: &Setup) -> usize {

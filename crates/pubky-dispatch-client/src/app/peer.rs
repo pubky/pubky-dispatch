@@ -161,8 +161,10 @@ pub(super) struct PeerRequests {
     /// A copy came that the next read can judge an entry by, or none is to come any more that
     /// a restored app waits for.
     to_judge: bool,
-    /// What `to_judge` was as the last read began.
-    read_judges: bool,
+    /// The same for copies that came before the walk of the feed under way began, by one read or
+    /// several that go on from each other. It meets every entry they may judge by its end, and
+    /// they count until then.
+    walk_judges: bool,
     /// The waits for the feed handed out ([`super::FeedWait`]).
     waits: Mutex<Vec<Weak<WaitEnd>>>,
     /// The one page of the last read, when a sender is awaited.
@@ -314,25 +316,23 @@ impl PeerRequests {
         self.stored.retain(|id, _| tried(*id));
     }
 
-    /// A read begins. What came to judge by counts on until it gets to the entries
-    /// ([`PeerRequests::entries_met`]): it may end before.
+    /// A read begins.
     pub(super) fn read_begins(&mut self, last_read: Option<Arc<ReadCoverage>>) {
-        self.read_judges = self.to_judge;
         if let Some(kept) = &mut self.page {
             kept.coverage = last_read;
         }
     }
 
-    /// The read gets to the entries. It judges what it meets by the copies that came until now,
-    /// so only a part it leaves out keeps the next wait for the feed from waiting.
-    pub(super) fn entries_met(&mut self) {
-        self.to_judge = false;
+    /// The read gets to the entries, from the first one on. It judges what it meets by the
+    /// copies that came until now, so they don't end the next wait for the feed again.
+    pub(super) fn walk_begins(&mut self) {
+        self.walk_judges |= std::mem::take(&mut self.to_judge);
     }
 
-    /// The read left out entries a copy came for: it goes on where an earlier one stopped, past
-    /// those held before it, or it failed.
-    pub(super) fn read_left_out(&mut self) {
-        self.to_judge |= self.read_judges;
+    /// The walk met every entry. One that stops before goes on or begins anew with a later
+    /// read, and what it judges by counts on.
+    pub(super) fn walk_ends(&mut self) {
+        self.walk_judges = false;
     }
 
     /// The read tried entries stored locally, and left some whose turn is first.
@@ -348,6 +348,11 @@ impl PeerRequests {
     /// Whether the next read judges an entry by a copy that came since the last.
     pub(super) fn to_judge(&self) -> bool {
         self.to_judge
+    }
+
+    /// Whether a copy came that no read has judged every entry by yet.
+    fn answers_count(&self) -> bool {
+        self.to_judge || self.walk_judges
     }
 
     /// What ends one wait for the feed.
@@ -541,7 +546,7 @@ impl App {
     pub(super) fn take_page(&mut self) -> Option<FeedPage> {
         let kept = self.peer_requests.page.take()?;
         let chain = self.state.chain.as_ref()?;
-        let usable = self.peer_requests.read_judges
+        let usable = self.peer_requests.answers_count()
             && self.is_fresh(kept.time.as_ref())
             && kept.read.wrapping_add(1) == self.reads_begun
             && kept.cursor == self.cursor()
@@ -718,7 +723,7 @@ impl App {
     #[must_use]
     pub fn awaits_first_answers(&self) -> bool {
         self.refuse_when_stopped().is_ok()
-            && (self.peer_requests.to_judge || self.peer_requests.asks_first())
+            && (self.peer_requests.answers_count() || self.peer_requests.asks_first())
     }
 
     /// [`PeerRequests::note_ended`]. The last of those a restored app waits for has the next
