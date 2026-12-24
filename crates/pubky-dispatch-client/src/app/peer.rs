@@ -213,10 +213,9 @@ struct EndedRead {
     again_ms: Option<u64>,
 }
 
-#[derive(Default)]
 struct AwaitedSender {
-    /// The fresh copy held doesn't list an entry's certificate. `None` where any fresh copy
-    /// helps.
+    /// Each waiting entry was tried by the fresh copy held, which doesn't list its certificate.
+    /// `None` where one wasn't, so any fresh copy helps, also the one held.
     unlisted: Option<Unlisted>,
     /// To be asked for now. Otherwise the next read of the feed that meets the entry says so.
     due: bool,
@@ -897,10 +896,12 @@ impl App {
             self.just_looked_up(pubky, now) != Some(true)
         };
         let asked = self.peer_requests.reads;
-        let sender = self.peer_requests.awaited.entry(*pubky).or_default();
-        sender.due |= due;
         let unlisted = unlisted.map(|version| Unlisted { version, asked });
-        sender.unlisted = sender.unlisted.or(unlisted);
+        let new = AwaitedSender { unlisted, due };
+        let sender = self.peer_requests.awaited.entry(*pubky).or_insert(new);
+        sender.due |= due;
+        // Another entry may still wait for any fresh copy, as after a load.
+        sender.unlisted = unlisted.and(sender.unlisted);
         Ok(())
     }
 

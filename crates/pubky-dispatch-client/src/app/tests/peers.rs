@@ -554,6 +554,65 @@ async fn test_peers_newer_document_from_elsewhere_judges_a_message() {
     }
 }
 
+/// Two messages of one sender, whose Homeserver is down, and a fresh document that lists the
+/// app of the first alone. That the second was tried by it doesn't keep the first, stored
+/// before the app was loaded or while no fresh copy was held, from being tried by it too.
+#[tokio::test]
+async fn test_peers_message_not_tried_by_the_copy_held_is_tried() {
+    for loaded in [true, false] {
+        let s = Setup::new(false);
+        let store = Arc::new(MemoryStore::new());
+        let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
+        let me = app.app_id();
+        let carol = Sender::new(&s.w, "carol");
+        let unlisted = carol.renewed(&s.w);
+        let doc = s.w.homeserver.identity_doc(&carol.pubky()).unwrap();
+        s.w.homeserver.set_down(true);
+        let from_dispatch = || (doc.clone(), CopySource::Dispatch(s.w.clock.now_ms()));
+        let first = if loaded {
+            app.config.park_after_ms = 0;
+            let first = carol.note(&s.w, me);
+            app.receive(None).await.unwrap();
+            let (copy, source) = from_dispatch();
+            app.observe_peer_copy(&carol.pubky(), copy, source)
+                .await
+                .unwrap();
+            drop(app);
+            app = s.load_latent(store).await.0;
+            carol.note_under(&s.w, &unlisted, me);
+            app.receive(None).await.unwrap();
+            first
+        } else {
+            let (copy, source) = from_dispatch();
+            app.observe_peer_copy(&carol.pubky(), copy, source)
+                .await
+                .unwrap();
+            app.config.park_after_ms = 0;
+            carol.note_under(&s.w, &unlisted, me);
+            app.receive(None).await.unwrap();
+            s.w.clock.advance_ms(DOC_CACHE_MS);
+            let first = carol.note(&s.w, me);
+            app.receive(None).await.unwrap();
+            let (copy, source) = from_dispatch();
+            app.observe_peer_copy(&carol.pubky(), copy, source)
+                .await
+                .unwrap();
+            first
+        };
+        assert!(app.stored_seqs().contains(&first));
+        drive(&mut app).await;
+        assert!(app.awaits_first_answers());
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [first], "{:?}", report.events);
+        // The other waits on, and its sender is asked for it.
+        assert_eq!(report.senders_awaited, 1);
+        let asked = s.reads_of(&carol.pubky());
+        drive(&mut app).await;
+        assert_eq!(s.reads_of(&carol.pubky()), asked + 1);
+        assert!(!app.awaits_first_answers());
+    }
+}
+
 /// An answer with an older document, taken after a newer one, takes nothing back.
 #[tokio::test]
 async fn test_peers_older_answer_after_a_newer_copy() {
