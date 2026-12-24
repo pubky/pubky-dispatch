@@ -36,7 +36,7 @@ use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::IdentityDoc;
 
 use super::events::ParkReason;
-use super::feed::SENDER_REREAD_MS;
+use super::feed::{ReadCoverage, SENDER_REREAD_MS};
 use super::{App, AppError, AppEvent, ReceiveReport, ServiceTimeSample, identity};
 use crate::client::answers::FeedPage;
 use crate::transport::BoxFuture;
@@ -160,6 +160,8 @@ struct KeptPage {
     read: u64,
     /// The service time it brought.
     time: Option<ServiceTimeSample>,
+    /// What that read covered, noted once the next begins.
+    coverage: Option<Arc<ReadCoverage>>,
 }
 
 #[derive(Clone, Copy)]
@@ -252,8 +254,11 @@ impl PeerRequests {
     /// A read begins. It judges what it meets by the copies that came until now, so only a
     /// part it leaves out keeps the next wait for the feed from waiting: a read that can't
     /// reach the entries doesn't make the host read again at once, over and over.
-    pub(super) fn read_begins(&mut self) {
+    pub(super) fn read_begins(&mut self, last_read: Option<Arc<ReadCoverage>>) {
         self.read_judges = std::mem::take(&mut self.to_judge);
+        if let Some(kept) = &mut self.page {
+            kept.coverage = last_read;
+        }
     }
 
     /// The read goes on where an earlier one stopped, past the entries held before it.
@@ -416,13 +421,15 @@ impl App {
             cursor,
             read: self.reads_begun,
             time: self.time_fresh_at.clone(),
+            coverage: None,
         });
     }
 
     /// The page the read before this one kept, for this read alone: if a copy came to judge an
     /// entry by, the page's service time still counts as fresh, and neither the cursor nor the
     /// service's head the app knows moved since. The page brings that time with it, as old as
-    /// it is ([`App::fresh_service_time`]). A restore and an app whose devices share its cursor always ask.
+    /// it is ([`App::fresh_service_time`]), and what that read covered. A restore and an app
+    /// whose devices share its cursor always ask.
     pub(super) fn take_page(&mut self) -> Option<FeedPage> {
         let kept = self.peer_requests.page.take()?;
         let chain = self.state.chain.as_ref()?;
@@ -438,6 +445,7 @@ impl App {
             return None;
         }
         self.time_fresh_at = self.time_fresh_at.take().or(kept.time);
+        self.last_collection_read = kept.coverage;
         Some(kept.page)
     }
 

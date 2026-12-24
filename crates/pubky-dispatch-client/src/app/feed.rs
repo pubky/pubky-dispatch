@@ -190,16 +190,12 @@ pub struct ReceiveReport {
 
 impl ReceiveReport {
     /// The report of two reads made by one call, this one after `first`, whose events this one
-    /// has already. All else is as this read left it, but for what is told of every page, and
-    /// the end of the feed, which the first reached if this one judged its page again.
+    /// has already. All else is as this read left it, but for what is told of every page.
     pub(super) fn after(mut self, first: &Self) -> Self {
         self.held_cursor = match (first.held_cursor, self.held_cursor) {
             (Some(first), Some(second)) => Some(first.worse(second)),
             (first, second) => second.or(first),
         };
-        if self.page_kept {
-            self.coverage.clone_from(&first.coverage);
-        }
         self
     }
 }
@@ -483,9 +479,9 @@ impl App {
     /// ([`ReceiveReport::page_kept`]).
     pub(super) async fn read_feed(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
-            self.last_collection_read = None;
+            let last_read = self.last_collection_read.take();
             self.ready_local().await?;
-            self.peer_requests.read_begins();
+            self.peer_requests.read_begins(last_read);
             let paused = self.state.pause.is_some();
             // Local age selection runs even when an alarm forbids intake or callbacks.
             self.bound_unverified().await?;
@@ -1063,7 +1059,10 @@ impl App {
         };
         report.cursor = self.cursor();
         report.held_cursor = self.held_cursor_read.take();
-        if !report.stopped
+        if report.page_kept {
+            // The last completed read is still the one that got the page.
+            report.coverage = self.last_collection_read.clone();
+        } else if !report.stopped
             && !report.more
             && let Some((through, head)) = reached.zip(end_head)
             && through.generation == self.state.meta.generation

@@ -697,15 +697,18 @@ async fn test_peers_page_is_judged_again_once_without_a_request() {
     let meanwhile = carol.note(&s.w, app.app_id());
     s.w.clock.advance_ms(1_000);
     let asked = feed_requests(&s);
+    let read = app.last_collection_read.clone().unwrap();
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [seq]);
     assert_eq!(feed_requests(&s), asked);
-    assert!(report.more && report.page_kept && report.coverage.is_none());
+    assert!(report.more && report.page_kept);
+    assert!(report.coverage.is_some_and(|now| Arc::ptr_eq(&now, &read)));
 
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [meanwhile]);
     assert_eq!(feed_requests(&s), asked + 1);
-    assert!(!report.more && !report.page_kept && report.coverage.is_some());
+    assert!(!report.more && !report.page_kept);
+    assert!(report.coverage.is_some_and(|now| !Arc::ptr_eq(&now, &read)));
 }
 
 /// The message comes all the same, by a request for the feed, when the page no longer counts:

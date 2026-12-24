@@ -171,15 +171,10 @@ async fn test_undecided_stored_entry_counts_until_it_is_dropped_past_its_bounds(
 /// bytes don't even decode, as the corrupt store it is.
 #[tokio::test]
 async fn test_undecided_stored_entry_that_doesnt_read_ends_at_its_retry() {
-    let w = World::new();
-    let bob = w.bob.public();
     for decodes in [true, false] {
-        let mut app = w.join(if decodes { "wallet" } else { "tablet" }).await;
-        w.homeserver.set_down(true);
-        let (seq, _) = w.note(app.app_id(), "waits");
-        app.receive_known(None).await.unwrap();
-        w.clock.advance_ms(World::config().park_after_ms + 1);
-        app.receive_known(None).await.unwrap();
+        let w = World::new();
+        let bob = w.bob.public();
+        let (mut app, seq) = app_with_bobs_note_stored(&w).await;
         w.homeserver.set_down(false);
         let id = app.stored_id_at(seq).unwrap();
         let stored = app.state.parked.get_mut(&id).unwrap();
