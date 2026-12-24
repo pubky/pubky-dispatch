@@ -3547,17 +3547,10 @@ impl App {
         {
             return Ok(Some((doc.clone(), false)));
         }
-        let Some(fetched) = self.read_once(sender).await else {
+        let Some((fetched, source)) = self.read_once(sender).await else {
             return Ok(None);
         };
-        let Some((doc, read_ms)) = self
-            .observe_peer_copy(
-                sender,
-                fetched,
-                super::directory::CopySource::Homeserver(now),
-            )
-            .await?
-        else {
+        let Some((doc, read_ms)) = self.observe_peer_copy(sender, fetched, source).await? else {
             return Ok(None);
         };
         if !read_ms

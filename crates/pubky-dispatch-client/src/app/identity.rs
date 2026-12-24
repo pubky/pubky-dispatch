@@ -189,7 +189,7 @@ pub trait HomeserverReader: Send + Sync {
     ///
     /// The app may have several reads of different identities under way at the same time
     /// ([`super::App::flush_outbox`]), and a host may run some beside the app's other calls
-    /// ([`super::RecipientLookup`]).
+    /// ([`super::PeerAsk`]).
     ///
     /// # Errors
     ///

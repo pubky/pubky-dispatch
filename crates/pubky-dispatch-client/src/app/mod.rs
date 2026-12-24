@@ -53,6 +53,7 @@ mod own_record;
 mod parked;
 mod pause;
 mod peek;
+mod peer;
 mod protocol;
 mod protocols;
 mod provider;
@@ -99,6 +100,7 @@ pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordEx
 pub use parked::{ParkedMessage, ParkedSummary};
 pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
+pub use peer::{PeerAnswer, PeerAsk};
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
     FeedPosition, LOCAL_WRITE_OVERHEAD_BYTES, LocalWrite, MAX_CLAIM_READS, MAX_LOSS_REPLY_PEERS,
@@ -144,7 +146,7 @@ pub use claims::{
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{
     DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, IdentityLookup, Initiator,
-    LookedUpRecipient, MayAct, PEER_DELIVERY_MS, PeerIdentity, RecipientCopy, RecipientLookup,
+    LookedUpRecipient, MayAct, PEER_DELIVERY_MS, PeerIdentity,
 };
 pub use records::{
     Collection, CollectionListed, CurrentCollection, FlaggedWrite, KeptOp, KeptReason,
@@ -995,6 +997,8 @@ pub struct App {
     /// The identities whose `identity.json` the public call under way couldn't read from their
     /// Homeservers, which it asks no second time ([`App::begin_reads`]).
     failed_reads: directory::FailedReads,
+    /// The requests to other people's servers under way (`peer.rs`).
+    peer_requests: peer::PeerRequests,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
     /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
@@ -1402,6 +1406,7 @@ impl App {
                 looked_up: Vec::new(),
                 answered_ms: None,
                 failed_reads: directory::FailedReads::default(),
+                peer_requests: peer::PeerRequests::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -1621,6 +1626,7 @@ impl App {
                 looked_up: Vec::new(),
                 answered_ms: None,
                 failed_reads: directory::FailedReads::default(),
+                peer_requests: peer::PeerRequests::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -3632,6 +3638,7 @@ impl App {
                 looked_up: Vec::new(),
                 answered_ms: None,
                 failed_reads: directory::FailedReads::default(),
+                peer_requests: peer::PeerRequests::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,

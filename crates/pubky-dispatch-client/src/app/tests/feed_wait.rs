@@ -2725,9 +2725,9 @@ async fn held_of(app: &App, pubky: &[u8; 32]) -> Option<(u64, Option<u64>)> {
 }
 
 /// Look up `recipient` without the app, and return what was read.
-async fn look_up(app: &mut App, recipient: &[u8; 32]) -> crate::app::RecipientCopy {
+async fn look_up(app: &mut App, recipient: &[u8; 32]) -> crate::app::PeerAnswer {
     let lookup = app.recipient_lookup(recipient).await.unwrap();
-    lookup.expect("due").read().await
+    lookup.expect("due").ask().await
 }
 
 /// While a recipient's Homeserver doesn't answer, the app sends, reads and queues. The flush
@@ -2741,8 +2741,8 @@ async fn test_recipient_lookup_leaves_the_app_free() {
     let mut ids = queue_to(&s, &mut app, &[carol]).await;
     *latent.hangs.lock().unwrap() = Some(carol);
     let lookup = app.recipient_lookup(&carol).await.unwrap().unwrap();
-    assert_eq!(format!("{lookup:?}"), "RecipientLookup");
-    let reading = tokio::spawn(lookup.read());
+    assert_eq!(format!("{lookup:?}"), "PeerAsk");
+    let reading = tokio::spawn(lookup.ask());
     while s.reads_of(&carol) == 0 {
         tokio::task::yield_now().await;
     }
@@ -2757,7 +2757,7 @@ async fn test_recipient_lookup_leaves_the_app_free() {
     assert!(!reading.is_finished());
     *latent.hangs.lock().unwrap() = None;
     let copy = reading.await.unwrap();
-    assert_eq!(format!("{copy:?}"), "RecipientCopy");
+    assert_eq!(format!("{copy:?}"), "PeerAnswer");
     let unread = app.take_recipient(copy).await.unwrap();
     app.flush_outbox().await.unwrap();
     assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [1, 1]);
@@ -2988,7 +2988,7 @@ async fn test_recipient_lookup_dropped_changes_nothing() {
     let before = snapshot(&app, &store);
     drop(unread);
     assert_eq!(s.reads_of(&carol), 0);
-    let mut read = Box::pin(lookup.read());
+    let mut read = Box::pin(lookup.ask());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(read.as_mut().poll(&mut cx).is_pending());
     drop(read);
